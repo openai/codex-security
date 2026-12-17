@@ -1,7 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { resolvePluginPython } from "../src/runtime.js";
 import {
   measuredScanCost,
   measurementFromUsage,
@@ -60,7 +59,7 @@ test.each(["fail-scan", "cancel-scan"])(
     const scanDirectory = join(root, "scan");
     await mkdir(repository);
     await mkdir(scanDirectory, { mode: 0o700 });
-    const workbench = workbenchCommand(await resolvePluginPython(), () => ({
+    const workbench = workbenchCommand(() => ({
       PATH: process.env["PATH"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       CODEX_HOME: join(root, "codex-home"),

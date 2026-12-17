@@ -88,22 +88,11 @@ for (const reportable of [0, 1]) {
       /another continuation/,
     );
     assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
-    const scopes = db
-      .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
-      .get(scanId)!.source_scopes_json;
-    const setScopes = db.prepare(
-      "UPDATE scans SET source_scopes_json=? WHERE id=?",
+    // Older registrations predate persisted source scopes. A matching
+    // canonical draft should still prepare without altering the original scope.
+    db.prepare("UPDATE scans SET source_scopes_json=NULL WHERE id=?").run(
+      scanId,
     );
-    setScopes.run(null, scanId);
-    const draft = await readFile(manifest);
-    assert.deepEqual(await native("complete-scan"), { requiresPython: true });
-    assert.deepEqual(await readFile(manifest), draft);
-    assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
-    assert.equal(
-      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
-      "running",
-    );
-    setScopes.run(scopes, scanId);
     // A recurrence can require legacy timestamp parsing even when the
     // running scan has no indexed occurrences of its own yet.
     const { deriveFindingIdentity } = await importSource(
@@ -131,18 +120,7 @@ for (const reportable of [0, 1]) {
       `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
       VALUES(?,?,'previous','title','summary','high','high','fix','then')`,
     ).run(previous.occurrenceId, previous.findingId);
-    assert.deepEqual(await native("complete-scan"), { requiresPython: true });
-    assert.deepEqual(await readFile(manifest), draft);
-    assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
-    assert.equal(
-      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
-      "running",
-    );
-    db.exec(
-      "DELETE FROM finding_occurrences WHERE scan_id='previous'; DELETE FROM scans WHERE id='previous'; DELETE FROM workspaces WHERE id='history'",
-    );
-    db.prepare("DELETE FROM findings WHERE id=?").run(previous.findingId);
-    await writeFile(join(repository, "fixture.py"), "print('changed')");
+    await writeFile(join(repository, "fixture.py"), "console.log('changed');");
     const prepared = await native("prepare-scan-completion");
     assert.ok("scan" in prepared);
     assert.equal(prepared.scan.progress.status, "running");
@@ -216,6 +194,17 @@ for (const reportable of [0, 1]) {
   });
 }
 
+test("cost limit warnings show six significant digits with ties to even", async () => {
+  const { estimatedDollars } = await importSource(
+    "src/workbench/completion-budget.ts",
+  );
+  assert.equal(estimatedDollars(1.015625), "1.01562");
+  assert.equal(estimatedDollars(1.046875), "1.04688");
+  assert.equal(estimatedDollars(999999.5), "1e+06");
+  assert.equal(estimatedDollars(0.00009999999), "0.0001");
+  assert.equal(estimatedDollars(0.000012345678), "1.23457e-05");
+});
+
 test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",
   linux,
@@ -260,7 +249,7 @@ test(
       cacheWriteInputTokens: 0,
       cachedInputTokens: 0,
       outputTokens: 1,
-      estimatedUsd: 2,
+      estimatedUsd: 2.12345678,
     });
     const native = async () =>
       completionCommand(
@@ -277,6 +266,10 @@ test(
     const completed = await native();
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
+    assert.match(
+      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+      /estimated \$2\.12346;/,
+    );
     const row = db
       .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
       .get(scanId)!;
@@ -347,7 +340,7 @@ test(
     await writeFile(extra, "{}");
     const complete = async () =>
       completionCommand(db, state, "complete-scan", { scanId }, pluginRoot);
-    assert.deepEqual(await complete(), { requiresPython: true });
+    await assert.rejects(complete(), /checkpoint/);
     assert.ok(!(await readdir(scanDir)).includes("checkpoint-heads"));
     await unlink(extra);
     const denied = process.getuid?.() !== 0;

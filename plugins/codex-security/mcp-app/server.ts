@@ -1,12 +1,8 @@
-import {
-  isScanStart,
-  isHandoffCommand,
-  isFindingAction,
-} from "./src/workbench-operations.js";
-import {
-  workbenchArgs,
-  type WorkbenchFields,
-} from "./src/workbench-arguments.js";
+import type { WorkbenchFields } from "./src/workbench-arguments.js";
+import type {
+  PayloadCommand,
+  ScanStartName,
+} from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
@@ -20,7 +16,6 @@ import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
-import { resolvePythonCommand } from "./src/python_command.js";
 import {
   readSkillRuntimeInstructions,
   skillRuntimeTopics,
@@ -61,7 +56,7 @@ import type {
 import {
   PLUGIN_ROOT,
   runWorkbench,
-  savedScanCommand,
+  savedScanCommand as workbench,
   scanRoot,
 } from "./src/workbench-client.js";
 import {
@@ -590,10 +585,7 @@ export function createCodexSecurityServer(): McpServer {
   const deepScanPublications = new Map<string, DeepScanCompletion>();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(
-    runWorkbench,
-    savedScanCommand,
-  );
+  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench, workbench);
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -1228,11 +1220,10 @@ export function createCodexSecurityServer(): McpServer {
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
-          savedScanCommand,
+          savedScanCommand: workbench,
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
-          pythonCommand: await resolvePythonCommand(),
           pluginRoot: PLUGIN_ROOT,
           log: logDeepScanEvent,
           handoffClaimToken,
@@ -1885,7 +1876,7 @@ export function createCodexSecurityServer(): McpServer {
       message:
         "Marked the local Codex Security finding remediation request as delivered.",
     },
-  ]) {
+  ] as const) {
     server.registerTool(
       name,
       {
@@ -1971,7 +1962,7 @@ export function createCodexSecurityServer(): McpServer {
   registerFindingIssueTools(server, runWorkbench);
   registerCompactArtifactTools(server, {
     runWorkbench,
-    savedScanCommand,
+    savedScanCommand: workbench,
     threadIdFromExtra,
     isSubagent: (extra) =>
       isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id),
@@ -2013,7 +2004,7 @@ async function startConversationScan(
 }
 
 async function startWithValidation(
-  command: string,
+  command: ScanStartName,
   args: WorkbenchFields,
   projectConfigPath?: string,
   userContext?: string,
@@ -2458,40 +2449,7 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
   );
 }
 
-function workbench(
-  command: string,
-  fields: WorkbenchFields,
-  input?: string | Buffer,
-) {
-  if (
-    isFindingAction(command) ||
-    (process.platform === "linux" && isScanStart(command)) ||
-    command === "list-scans" ||
-    command === "rename-scan" ||
-    (process.platform === "linux" &&
-      (command === "inspect-target" ||
-        command === "inspect-setup" ||
-        command === "get-workspace" ||
-        command === "create-workspace" ||
-        command === "save-workspace")) ||
-    command === "get-scan" ||
-    (command === "complete-scan" && process.platform === "linux") ||
-    isHandoffCommand(command) ||
-    command === "cancel-scan" ||
-    command === "recover-scan-results" ||
-    command === "fail-scan" ||
-    (command === "export-findings" && process.platform === "linux") ||
-    command === "list-findings" ||
-    command === "acknowledge-deep-scan-result" ||
-    command === "list-global-findings" ||
-    command === "list-repositories" ||
-    (command === "update-progress" && fields.modelUpdate)
-  )
-    return savedScanCommand(command, fields, undefined, input);
-  return runWorkbench(workbenchArgs(command, fields), input);
-}
-
-function workbenchAction(command: string, summary: string) {
+function workbenchAction(command: PayloadCommand, summary: string) {
   return async (input: WorkbenchFields) =>
     scanActionResult(await workbench(command, input), summary);
 }

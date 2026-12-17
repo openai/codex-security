@@ -3,7 +3,6 @@ import { lstatSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 
 export function decodePosixBytes(bytes: Buffer): string {
-  // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
   // A bounded source preview can end partway through a UTF-8 character.
   // Decode the complete prefix at once and leave up to three bytes to escape.
@@ -33,6 +32,7 @@ export function decodePosixBytes(bytes: Buffer): string {
 }
 
 export function encodePosixPath(value: string): Buffer {
+  if (value.isWellFormed()) return Buffer.from(value);
   if (/[\ud800-\udc7f\udd00-\udfff]/u.test(value)) {
     throw new Error("UTF-8 cannot encode an unpaired surrogate");
   }
@@ -59,14 +59,14 @@ export function resolvePosixPath(value: Buffer, strict = true): Buffer {
         "latin1",
       );
     } catch (error) {
-      if (
-        strict ||
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        lstatSync(current, { throwIfNoEntry: false }) !== undefined
-      )
+      if (strict || (error as NodeJS.ErrnoException).code !== "ENOENT")
         throw error;
-      // Existing dangling links are rejected above; only absent components
-      // may be appended to a canonical existing ancestor.
+      // Another process may have just created this entry. Resolve it once
+      // in strict mode so a dangling symlink still fails.
+      if (lstatSync(current, { throwIfNoEntry: false })) {
+        strict = true;
+        continue;
+      }
       const path = current.toString("latin1");
       const name = posix.basename(path);
       // Cancelling an unresolved component can expose an unresolved symlink.

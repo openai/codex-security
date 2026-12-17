@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
@@ -9,7 +9,7 @@ import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
 
 test(
-  "handoff leases, thread ownership and investigation policy survive mixed runtimes",
+  "handoff leases, thread ownership and investigation policy match the CLI",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { command, request, state, openDatabase } =
@@ -139,6 +139,154 @@ test(
     );
   },
 );
+
+async function pendingLaunch(t: TestContext, mode: "deep" | "standard") {
+  const fixture = await createWorkbenchFixture(t);
+  const { command, targetPath, scanRoot } = fixture;
+  const workspaceId = randomUUID();
+  const setup = { workspaceId, targetPath, mode, scope: "." };
+  await command("create-workspace", { ...setup, threadId: "owner" });
+  await command("save-workspace", setup);
+  const {
+    results: { scanId },
+  } = await command("start-scan", { workspaceId, scanRoot });
+  return { ...fixture, scanId };
+}
+
+test("racing claims begin one Standard review and preserve submillisecond allowances", async (t) => {
+  const { command, scanId } = await pendingLaunch(t, "standard");
+  const claim = (claimToken: string) =>
+    command("claim-handoff-delivery", { scanId, claimToken });
+  const tokens = [randomUUID(), randomUUID()];
+  const [a, b] = await Promise.all(tokens.map(claim));
+  const claimToken = a.results.handoffClaimToken;
+  assert.equal(b.results.handoffClaimToken, claimToken);
+  assert.ok(tokens.includes(claimToken));
+  const other = tokens.find((t) => t !== claimToken)!;
+  await assert.rejects(
+    command("mark-handoff-delivered", { scanId, claimToken: other }),
+    /delivery could not be recorded/,
+  );
+  const owner = { scanId, claimToken, threadId: "owner" };
+  await assert.rejects(
+    command("mark-handoff-delivered", {
+      ...owner,
+      returnContext: true,
+      occurrenceId: randomUUID(),
+    }),
+    /finding was not found/,
+  );
+  const delivered = await command("get-scan", { scanId });
+  assert.equal(delivered.scan.handoffStatus, "delivered");
+  assert.equal(delivered.scan.progress.phase, "preflight");
+  const deliver = () =>
+    command("mark-handoff-delivered", { ...owner, returnContext: true });
+  const pair = await Promise.all([deliver(), deliver()]);
+  assert.equal(pair.filter((r) => r.beganStandardReview).length, 1);
+  for (const response of pair)
+    assert.equal(response.scan.progress.phase, "threat_model");
+  const { investigationPolicy } = await command("update-scan-context", {
+    ...owner,
+    maxTimeMinutes: 1e-6,
+  });
+  assert.match(investigationPolicy, /allows 0\.000001 minutes/);
+  assert.match(investigationPolicy, /by \S+\.\d{3}060Z/);
+});
+
+for (const mode of ["deep", "standard"] as const) {
+  test(
+    mode +
+      " handoff gives only the attached continuation control of context and cancellation",
+    async (t) => {
+      const { command, scanId } = await pendingLaunch(t, mode);
+      const claim = { scanId, claimToken: randomUUID() };
+      await command("claim-handoff-delivery", claim);
+      const owner = { ...claim, threadId: "continuation" };
+      await command("attach-scan-continuation-thread", owner);
+      const update = { ...owner, userContext: "Prioritize password reset." };
+      const saved = await command("update-scan-context", update);
+      assert.equal(saved.scan.userContext, update.userContext);
+      assert.equal(saved.workspace.userContext, update.userContext);
+      await assert.rejects(
+        command("update-scan-context", { ...update, threadId: "owner" }),
+        /current Codex thread/,
+      );
+      await assert.rejects(
+        command("update-scan-context", { ...update, claimToken: randomUUID() }),
+        /owned by another continuation/,
+      );
+      const canceled = await command("cancel-scan", {
+        scanId,
+        threadId: owner.threadId,
+      });
+      assert.equal(canceled.results.progress.status, "canceled");
+    },
+  );
+}
+
+test("a replacement continuation alone can begin Deep orchestration", async (t) => {
+  const { command, scanId } = await pendingLaunch(t, "deep");
+  const previous = { scanId, claimToken: randomUUID() };
+  await command("claim-handoff-delivery", previous);
+  await command("attach-scan-continuation-thread", {
+    ...previous,
+    threadId: "first",
+  });
+  await command("release-handoff-delivery", previous);
+  const replacement = { scanId, claimToken: randomUUID() };
+  await command("claim-handoff-delivery", replacement);
+  await assert.rejects(
+    command("begin-deep-scan", { ...previous, threadId: "first" }),
+    /owning Codex thread/,
+  );
+  await assert.rejects(
+    command("begin-deep-scan", { ...previous, threadId: "owner" }),
+    /owned by another continuation/,
+  );
+  const successor = { ...replacement, threadId: "second" };
+  await command("attach-scan-continuation-thread", successor);
+  const delivery = await command("mark-handoff-delivered", successor);
+  assert.deepEqual(delivery.results.progress.phaseProgress, {
+    completed: 0,
+    total: 0,
+    unit: null,
+  });
+  await assert.rejects(
+    command("mark-handoff-delivered", previous),
+    /another continuation/,
+  );
+  assert.equal(
+    (await command("begin-deep-scan", successor)).startDisposition,
+    "created",
+  );
+});
+
+test("concurrent target requests reuse the same launch and preserve its original configuration", async (t) => {
+  const { command, request, writeConfig, openDatabase } =
+    await createWorkbenchFixture(t);
+  await writeConfig("[deep_scan]\nsubagents = -1\n");
+  const begin = () => command("begin-deep-scan", request);
+  await assert.rejects(begin(), /subagents must be a non-negative integer/);
+  const db = openDatabase();
+  assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+  await writeConfig("[deep_scan]\nworkers = 7\nmax_time_hours = 2.5\n");
+  const pair = await Promise.all([begin(), begin()]);
+  assert.deepEqual(pair.map((r) => r.startDisposition).sort(), [
+    "created",
+    "joined",
+  ]);
+  assert.equal(pair[0].deepScan.scanId, pair[1].deepScan.scanId);
+  await writeConfig("[deep_scan]\nworkers = -1\n");
+  const joined = await begin();
+  assert.equal(joined.deepScan.config.workers, 7);
+  assert.equal(joined.deepScan.config.maxTimeHours, 2.5);
+  db.exec("UPDATE scans SET updated_at='invalid'");
+  const pending = await command("begin-deep-scan", {
+    ...request,
+    threadId: "other",
+  });
+  assert.equal(pending.confirmationRequired, true);
+});
 
 test("fractional investigation time survives the second boundary until expiry", async () => {
   const { scanTimeBudget } = await importSource("src/scan-time-budget.ts");

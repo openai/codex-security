@@ -558,10 +558,6 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   const source = decodeUtf8(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
-    if (!token)
-      fail(
-        "build-explorer requires Node.js 22.13.0 or later. Set CODEX_MCP_NODE_PATH to a supported Node executable.",
-      );
     return /^-?\d+$/.test(token) ? BigInt(token) : value;
   });
   const assessment = decodeUtf8(bytes);

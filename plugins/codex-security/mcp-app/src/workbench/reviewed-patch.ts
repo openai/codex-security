@@ -1,90 +1,75 @@
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
+import { constants, lstatSync, readlinkSync, symlinkSync } from "node:fs";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
-import { checkoutGit } from "./checkout-digest";
-import { readScan, remediationCheckoutSnapshot } from "./remediation-checkout";
+import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { portableRelativePath } from "../contract-values";
+import {
+  checkoutGit,
+  type CheckoutReplay,
+  directoryContentDigest,
+  gitSelection,
+  retainedUnder,
+  worktreeContentDigest,
+  untrackedNames,
+} from "./checkout-digest";
+import {
+  prepareCheckoutSnapshot,
+  readScan,
+  remediationCheckoutSnapshot,
+} from "./remediation-checkout";
 import type { Attempt } from "./remediation-requests";
-import { repositoryScope } from "./repository-scope";
-import { cleanWorktreeDigest } from "./scan-source";
+import { checkPatchSections } from "./patch-sections";
+import { repositoryScope, setupTools } from "./repository-scope";
 
-// Accept only complete regular-file modifications. Git can silently skip an
-// incomplete trailing file, so count each header and both sides of every hunk.
-function modifications(bytes: Buffer) {
-  if (!isUtf8(bytes) || bytes.includes(0) || bytes.at(-1) !== 10) return;
-  const lines = bytes.toString("utf8").split("\n");
-  lines.pop();
-  const files = new Map<string, string>();
-  let i = 0;
-  while (i < lines.length) {
-    const header = lines[i].startsWith("diff --git ") ? lines[i++] : undefined;
-    if (
-      header &&
-      /^index [0-9a-f]+\.\.[0-9a-f]+ 100(?:644|755)$/u.test(lines[i])
-    )
-      i++;
-    const path = /^--- a\/([\w./-]+)$/u.exec(lines[i++])?.[1];
-    if (
-      !path ||
-      path
-        .split("/")
-        .some(
-          (p) => !p || p === "." || p === ".." || p.toLowerCase() === ".git",
-        ) ||
-      files.has(path) ||
-      lines[i++] !== "+++ b/" + path ||
-      (header && header !== `diff --git a/${path} b/${path}`)
-    )
-      return;
-    const start = i;
-    while (i < lines.length && lines[i].startsWith("@@ ")) {
-      const hunk = /^(@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@)(?: .*)?$/u.exec(
-        lines[i],
+export function validatePatchBytes(git: string, target: string, patch: Buffer) {
+  const env = {
+    LC_ALL: "C",
+    GIT_NO_REPLACE_OBJECTS: "1",
+  };
+  const top = checkoutGit(git, target, ["rev-parse", "--show-toplevel"], env);
+  const root =
+    top.status === 0 ? top.stdout.toString().replace(/\n$/u, "") : target;
+  const run = (input: Buffer, ...args: string[]) => {
+    const result = checkoutGit(git, root, args, env, input);
+    if (result.status === 127 || result.error)
+      throw new Error(
+        "Validating a new remediation patch requires a trusted Git executable.",
       );
-      if (!hunk) return;
-      lines[i++] = hunk[1];
-      let old = Number(hunk[2] ?? 1),
-        next = Number(hunk[3] ?? 1);
-      if (!Number.isSafeInteger(old) || !Number.isSafeInteger(next)) return;
-      while (old || next) {
-        const prefix = lines[i++]?.[0];
-        if (prefix !== " " && prefix !== "-" && prefix !== "+") return;
-        if (prefix !== "+") old--;
-        if (prefix !== "-") next--;
-        if (old < 0 || next < 0) return;
-        if (lines[i] === "\\ No newline at end of file") i++;
-      }
-    }
-    if (i === start) return;
-    files.set(path, lines.slice(start, i).join("\n"));
-  }
-  return files.size ? files : undefined;
-}
-
-function gitForPatch(database: DatabaseSync, scanId: string) {
-  const scan = readScan(database, scanId);
-  const scope = repositoryScope(database, scan.path, scan.decoder);
-  if (
-    !scope?.checkout ||
-    scope.generation !== scan.generation ||
-    scope.checkout.root !== scan.path
-  )
-    return;
-  const { git } = scope.checkout;
-  return (args: string[], bytes?: Buffer) =>
-    checkoutGit(
-      git,
-      scan.path,
-      args,
-      {
-        LC_ALL: "C",
-        GIT_NO_REPLACE_OBJECTS: "1",
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_DIFF_OPTS: "",
-      },
-      bytes,
-    );
+    const reason = result.stderr?.toString().trim() ?? "";
+    if (result.status !== 0 || /^error: /m.test(reason))
+      throw new Error("Could not parse the remediation patch: " + reason);
+    return result.stdout;
+  };
+  let width: number | undefined;
+  const verify = checkPatchSections(
+    patch,
+    () =>
+      (width ??= run(Buffer.alloc(0), "hash-object", "--no-filters", "--stdin")
+        .toString()
+        .trim().length),
+  );
+  const apply = ["apply", "--no-index", "--whitespace=nowarn"];
+  run(patch, ...apply, "--check", "--exclude=*", "-");
+  const stats = run(patch, ...apply, "--numstat", "-z", "-");
+  verify(stats);
+  return decodeGitPath(stats)
+    .split("\0")
+    .filter(Boolean)
+    .map((row) => row.replace(/^[^\t]+\t[^\t]+\t/u, ""));
 }
 
 export function validateNewPatch(
@@ -92,102 +77,309 @@ export function validateNewPatch(
   scanId: string,
   patch: Buffer,
 ) {
-  const files = modifications(patch);
-  const git = gitForPatch(database, scanId);
-  if (!files || !git) return false;
-  const apply = ["apply", "--no-index", "--whitespace=nowarn"];
-  const check = git([...apply, "--check", "--exclude=*", "-"], patch);
-  if (check.status !== 0 || check.stderr.length) return false;
-  const stats = git([...apply, "--numstat", "-z", "-"], patch);
-  if (stats.status !== 0 || stats.stderr.length) return false;
-  return stats.stdout.toString().split("\0").length === files.size + 1;
+  const { path } = readScan(database, scanId);
+  const git = setupTools(path, database)?.git;
+  if (!git)
+    throw new Error(
+      "Validating a new remediation patch requires a trusted Git executable.",
+    );
+  const paths = validatePatchBytes(git, path, patch);
+  if (gitDirectory(git, path)) {
+    // New rules can hide both reviewed edits and existing untracked files.
+    // Git lists nested repositories as a single entry ending in a slash.
+    const rules = paths.filter((name) => basename(name) === ".gitignore");
+    if (!rules.length) return null;
+    const retained = new Set(paths);
+    const roots = [""];
+    for (const prefix of roots) {
+      const names = untrackedNames(git, join(path, prefix), ["."]);
+      if (!names)
+        throw new Error(
+          "Could not inspect files in the selected Git working tree.",
+        );
+      for (const name of names) {
+        const entry = prefix + name;
+        retained.add(entry);
+        if (name.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
+          roots.push(entry);
+      }
+    }
+    return JSON.stringify([...retained]);
+  }
+  // git apply prunes newly empty ancestors. Only those present at
+  // review time belong in an unversioned directory's base digest.
+  const parents = new Set<string>();
+  for (const name of paths) {
+    let dir = path;
+    for (const part of name.split("/").slice(0, -1)) {
+      if (!part || part === "." || part === ".." || basename(part) !== part)
+        break;
+      dir = join(dir, part);
+      if (!lstatSync(fsPath(dir), { throwIfNoEntry: false })?.isDirectory())
+        break;
+      parents.add(relative(path, dir));
+    }
+  }
+  return JSON.stringify([...parents]);
 }
 
-// For a clean Git base, prove the entire current tracked diff consists of
-// exactly the reviewed hunks. Git must also accept their reverse. Other
-// bases and ambiguous diff representations need Python's isolated replay.
+function gitDirectory(git: string, source: string, nested = false) {
+  // Never fall back to the enclosing repository for a nested checkout.
+  const args = nested ? ["--resolve-git-dir", ".git"] : ["--absolute-git-dir"];
+  const metadata = checkoutGit(git, source, ["rev-parse", ...args]);
+  if (metadata.status !== 0) return;
+  const path = decodeGitPath(metadata.stdout).replace(/\n$/u, "");
+  if (nested && path === ".git") return resolvedPathText(join(source, path));
+  if ((!nested && !isUtf8(metadata.stdout)) || !isAbsolute(path))
+    throw new Error("Could not inspect the selected Git working tree.");
+  return resolvedPathText(path);
+}
+
+export async function readPatch(
+  directory: string,
+  path: string,
+  digest: string | null,
+) {
+  const reader = openScanReadRoot(directory, true);
+  try {
+    const file = reader.openFile(portableRelativePath(path, "Patch path"));
+    if (!file)
+      throw new Error("Patch path must identify a scan-local regular file.");
+    const bytes = await file.readAndClose();
+    if ("sha256:" + hash("sha256", bytes) !== digest)
+      throw new Error("Patch digest does not match the scan-local patch file.");
+    return bytes;
+  } finally {
+    reader.close();
+  }
+}
+
+/** Prove that reversing exactly the reviewed bytes restores the recorded base.
+ * Git only modifies a private copy, including for untracked files or dirty bases. */
 export async function appliedDigest(
   database: DatabaseSync,
   scanId: string,
   current: Attempt,
 ) {
-  if (current.base_content_digest !== cleanWorktreeDigest) return;
-  const snapshot = await remediationCheckoutSnapshot(
+  const {
+    base_revision: revision,
+    base_content_digest: base,
+    patch_path: path,
+  } = current;
+  if (!base || !path) return;
+  const scan = readScan(database, scanId);
+  const snapshot = await prepareCheckoutSnapshot(
     database,
-    scanId,
-    current.base_revision,
-  );
+    scan,
+    revision,
+    base,
+    { replayPaths: current.replay_paths_json },
+  )?.();
   if (!snapshot) return;
-  if (snapshot.digest === cleanWorktreeDigest)
+  if (snapshot.digest === base)
     throw new Error(
       "The selected checkout is unchanged; apply the reviewed patch before recording it as applied.",
     );
-  const git = gitForPatch(database, scanId);
-  if (!git || !current.patch_path) return;
-  const { directory } = readScan(database, scanId);
-  const root = openScanReadRoot(directory, true);
-  let bytes: Buffer;
-  try {
-    const file = root.openFile(
-      trackingPortableRelativePath(current.patch_path, "Patch path"),
-    );
-    if (!file) return;
-    bytes = await file.readAndClose();
-    if ("sha256:" + hash("sha256", bytes) !== current.patch_digest)
-      throw new Error("Patch digest does not match the scan-local patch file.");
-  } finally {
-    root.close();
+  const unversioned = revision === "unversioned";
+  const checkout = unversioned
+    ? undefined
+    : repositoryScope(database, scan.path, scan.decoder)?.checkout;
+  const git = checkout?.git ?? setupTools(scan.path, database)?.git;
+  if (!git || (!unversioned && !checkout)) return;
+  const source = checkout?.root ?? scan.path;
+  const gitDir = gitDirectory(git, source);
+  if (checkout && !gitDir)
+    throw new Error("Could not inspect the selected Git working tree.");
+  let scope = relative(source, scan.path).split(sep).join("/") || ".";
+  if (unversioned && gitDir) {
+    // A target below an unborn repository still uses root-relative index entries.
+    const prefix = checkoutGit(git, source, ["rev-parse", "--show-prefix"]);
+    if (prefix.status !== 0 || !isUtf8(prefix.stdout)) return;
+    scope = prefix.stdout.toString().replace(/\/?\n$/u, "") || ".";
+    if (isAbsolute(scope) || scope.split("/").includes("..")) return;
   }
 
-  const reviewed = modifications(bytes);
-  if (!reviewed) return;
-  // Conversion, index flags, symlinks and submodules complicate replay.
-  const config = git([
-    "config",
-    "--get-regexp",
-    "^(core\\.(autocrlf|eol)|apply\\.|filter\\.)",
-  ]);
-  if (config.status !== 1) return;
-  // A whole-checkout snapshot can include untracked files. A tracked
-  // diff alone cannot prove those additions belong to the reviewed patch.
-  const extra = git(["ls-files", "--others", "--exclude-standard", "-z"]);
-  if (extra.status !== 0 || extra.stdout.length) return;
-  const index = git(["ls-files", "-v", "--stage", "-z"]);
-  if (
-    index.status !== 0 ||
-    index.stdout
-      .toString()
-      .split("\0")
-      .some((line) => line && !/^H 100(?:644|755) [0-9a-f]+ 0\t/u.test(line))
-  )
-    return;
-  const paths = Buffer.from([...reviewed.keys()].join("\0") + "\0");
-  const attrs = git(["check-attr", "-z", "--all", "--stdin"], paths);
-  if (attrs.status !== 0 || attrs.stdout.length) return;
-  const diff = git([
-    "diff",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-color",
-    "--binary",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "HEAD",
-    "--",
-  ]);
-  if (diff.status !== 0) return;
-  const actual = modifications(diff.stdout);
-  if (!actual || actual.size !== reviewed.size) return;
-  for (const [path, hunks] of reviewed) if (actual.get(path) !== hunks) return;
-  const reverse = git(
-    ["apply", "--reverse", "--whitespace=nowarn", "--check", "-"],
-    bytes,
+  const bytes = await readPatch(scan.directory, path, current.patch_digest);
+  const retained = new Set<string>(
+    JSON.parse(current.replay_paths_json ?? "[]"),
   );
-  if (reverse.status !== 0 || reverse.stderr.length) return;
-  const after = await remediationCheckoutSnapshot(
-    database,
-    scanId,
-    current.base_revision,
+
+  const replaySelection = (root: string) =>
+    gitSelection(
+      git,
+      root,
+      undefined,
+      retainedUnder(retained, scan.path, root),
+    );
+
+  const temporary = await mkdtemp(
+    join(tmpdir(), "codex-security-remediation-"),
   );
-  return after?.digest === snapshot.digest ? snapshot.digest : undefined;
+  try {
+    const replay = async (lf: boolean) => {
+      const tree = join(temporary, lf ? "checkout-lf" : "checkout");
+      const copy = join(tree, scope);
+      const state: CheckoutReplay = {
+        modes: new Map(),
+        repositories: new Map(),
+      };
+      const copyFiles = async (
+        root: string,
+        to: string,
+        selection?: ReturnType<typeof gitSelection>,
+        prefix = "",
+        outer = false,
+      ): Promise<void> => {
+        // fs.cp decodes filenames and symlink targets as UTF-8. Match Git
+        // on decoded names but preserve POSIX bytes in every filesystem call.
+        for (const bytes of await readdir(fsPath(root), {
+          encoding: "buffer",
+        })) {
+          const part = decodeGitPath(bytes);
+          const name = prefix + part;
+          const path = join(root, part);
+          if (
+            part === ".git" ||
+            part === ".svn" ||
+            path === temporary ||
+            path === scan.directory ||
+            (selection && !selection.includes(name))
+          )
+            continue;
+          const destination = join(to, part);
+          const from = fsPath(path),
+            dest = fsPath(destination);
+          const info = lstatSync(from);
+          if (info.isSymbolicLink()) {
+            if (process.platform === "win32")
+              await cp(path, destination, { verbatimSymlinks: true });
+            else symlinkSync(readlinkSync(from, { encoding: "buffer" }), dest);
+            continue;
+          }
+          state.modes.set(destination, info.mode);
+          if (info.isFile()) {
+            await copyFile(from, dest, constants.COPYFILE_EXCL);
+            continue;
+          }
+          if (!info.isDirectory())
+            throw new Error("Unsupported local file type: " + name);
+          await mkdir(dest, { mode: 0o700 });
+          if (
+            !selection?.names.has(name) ||
+            (outer && !selection.nested.has(name))
+          ) {
+            // Leave gitlinks empty. A file replaced by a directory can have selected children.
+            if (!selection || selection.directories.has(name))
+              await copyFiles(path, destination, selection, name + "/", outer);
+            continue;
+          }
+          const nested = gitDirectory(git, path, true);
+          if (!nested) {
+            if (
+              selection.nested.has(name) ||
+              lstatSync(fsPath(join(path, ".git")), { throwIfNoEntry: false })
+            )
+              throw new Error("Could not inspect the nested Git working tree.");
+            await copyFiles(path, destination);
+            continue;
+          }
+          await copyFiles(path, destination, replaySelection(path));
+          // Let Git discover the original index without encoding its path in the environment.
+          await writeFile(
+            fsPath(join(destination, ".git")),
+            encodeGitPath("gitdir: " + nested + "/\n"),
+            { flag: "wx", mode: 0o600 },
+          );
+          state.repositories.set(destination, { GIT_WORK_TREE: "." });
+        }
+      };
+      await mkdir(copy, { recursive: true, mode: 0o700 });
+      if (gitDir)
+        state.repositories.set(checkout ? tree : copy, {
+          GIT_DIR: gitDir,
+          GIT_WORK_TREE: tree,
+        });
+      await copyFiles(
+        scan.path,
+        copy,
+        gitDir ? replaySelection(scan.path) : undefined,
+        "",
+        Boolean(checkout),
+      );
+      // Git still consults ancestor rules for a scoped diff. No other
+      // sibling is part of the snapshot or needs to be read.
+      for (let from = scan.path, to = copy; to !== tree;) {
+        from = dirname(from);
+        to = dirname(to);
+        for (const rule of [".gitignore", ".gitattributes"]) {
+          const path = join(from, rule);
+          if (lstatSync(path, { throwIfNoEntry: false })?.isFile())
+            await cp(path, join(to, rule), { verbatimSymlinks: true });
+        }
+      }
+      const env: NodeJS.ProcessEnv = {
+        GIT_CEILING_DIRECTORIES: temporary,
+        ...state.repositories.get(checkout ? tree : copy),
+      };
+      const reverse = checkoutGit(
+        git,
+        tree,
+        [
+          ...(lf ? ["-c", "core.autocrlf=input"] : []),
+          "apply",
+          "--reverse",
+          "--whitespace=nowarn",
+          ...(unversioned ? ["--no-index"] : []),
+          ...(scope === "." ? [] : ["--directory=" + scope]),
+          "-",
+        ],
+        env,
+        bytes,
+      );
+      if (reverse.status !== 0)
+        throw new Error(
+          "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied.",
+        );
+      if (!gitDir && retained.size) {
+        // Walk copied paths in parent-first order. Never follow a link
+        // introduced by reversal or use a stored path as a write target.
+        const directories = new Set([copy]);
+        for (const dest of state.modes.keys()) {
+          if (
+            !retained.has(relative(copy, dest)) ||
+            !directories.has(dirname(dest))
+          )
+            continue;
+          const info = lstatSync(fsPath(dest), { throwIfNoEntry: false });
+          if (!info) await mkdir(fsPath(dest), { mode: 0o700 });
+          else if (!info.isDirectory()) continue;
+          directories.add(dest);
+        }
+      }
+      return unversioned
+        ? directoryContentDigest(copy, [], "checkout", git, {
+            replay: state,
+            expected: base,
+          })
+        : worktreeContentDigest(git, tree, scope, base, state);
+    };
+    if (
+      (await replay(false)) !== base &&
+      (!unversioned || (await replay(true)) !== base)
+    )
+      throw new Error(
+        "The selected checkout contains changes outside the reviewed patch. Remove them before recording the patch as applied.",
+      );
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+  return (
+    await remediationCheckoutSnapshot(
+      database,
+      scanId,
+      revision,
+      snapshot.digest,
+      current.replay_paths_json,
+    )
+  )?.digest;
 }

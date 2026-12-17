@@ -2,8 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
-import { contractJson } from "../contract-json";
-import { parseJsonNumbers } from "../helpers/json";
+import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -20,23 +19,18 @@ import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
 
-// A checkpoint commits to the exact Python JSON number representation.
+// Preserve decimal tokens in checkpoint digests, including integral floats.
 export function completionDocument(bytes: Buffer): Document | undefined {
-  let supported = true;
-  const document = parseJsonNumbers(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    (value, token) => {
-      if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        (Number.isInteger(value) &&
-          (!Number.isSafeInteger(value) || !/^-?\d+$/u.test(token)))
-      )
-        supported = false;
-      return value;
-    },
-  );
-  return supported && isRecord(document) ? document : undefined;
+  const value = parseContractJson(bytes);
+  return isRecord(value) ? value : undefined;
+}
+
+// Initial publication, replay and interrupted writes must derive identical
+// content-addressed names from the same canonical JSON bytes.
+export function checkpointSnapshot(folder: string, value: unknown) {
+  const bytes = Buffer.from(contractJson(value));
+  const digest = hash("sha256", bytes);
+  return { name: folder + "/" + digest + ".json", digest, bytes };
 }
 
 // An accepted head takes precedence over a partially published canonical set.
@@ -73,7 +67,10 @@ function observation(dir: string, input: string, allowHead: boolean) {
             return;
           const path = "checkpoints/" + name,
             time = mtime(path);
-          if (time === undefined || time > head) return;
+          if (time === undefined)
+            throw new Error(
+              "Saved checkpoint changed after the accepted head.",
+            );
           checkpoints.set(path, time);
         }
       } catch (error) {
@@ -102,6 +99,8 @@ export function captureParent(
   manifest: Document,
   allowHead = false,
   workers?: Observations,
+  validatedReduction = false,
+  allowPendingProgress = false,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
@@ -164,15 +163,15 @@ export function captureParent(
       throw new Error("The retained import source has changed.");
     inputs.set(importSource, retained);
   }
-  if (!simpleParent(findings, coverage, importSource)) return;
+  // A deadline can retain a reducer that has already passed the full contract checks.
+  if (!validatedReduction && !simpleParent(findings, coverage, importSource))
+    return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
   const saved = new Map<string, Buffer>();
   const preservedSources: Record<string, string> = {};
   function record(directory: string, value: unknown) {
-    const bytes = Buffer.from(contractJson(value)),
-      digest = hash("sha256", bytes);
-    const name = directory + "/" + digest + ".json";
+    const { name, digest, bytes } = checkpointSnapshot(directory, value);
     saved.set(name, bytes);
     preservedSources[name] = digest;
     return name;
@@ -188,6 +187,7 @@ export function captureParent(
   const canonical = record("checkpoints", current);
   let checkpoint = preservedSources[canonical] + ".json";
   let inputCheckpoint: string | undefined;
+  let pendingProgress = false;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
     if (
@@ -205,7 +205,7 @@ export function captureParent(
     checkpoint = accepted.checkpoint;
     inputCheckpoint = accepted.inputCheckpoint as string | undefined;
     const entries = new Map<string, Document>();
-    for (const path of checkpoints.keys()) {
+    for (const [path, modified] of checkpoints) {
       const payload = read(path);
       const name = path.slice("checkpoints/".length);
       if (!payload || name !== hash("sha256", inputs.get(path)!) + ".json")
@@ -213,7 +213,25 @@ export function captureParent(
       const digest = hash("sha256", contractJson(payload));
       if ((inputCheckpoint || name === checkpoint) && name !== digest + ".json")
         return;
-      entries.set(name, payload);
+      // Typed progress can arrive between accepting a Deep aggregate and
+      // finishing it. Only a partial input linked to this exact head can
+      // follow it without changing which aggregate the coordinator selected.
+      if (
+        allowPendingProgress &&
+        inputCheckpoint &&
+        payload.scanId === scanId &&
+        payload.complete === false &&
+        isDeepStrictEqual(payload.publication, {
+          previousCheckpoint: checkpoint,
+          previousInputCheckpoint: inputCheckpoint,
+        })
+      )
+        pendingProgress = true;
+      else {
+        if (modified > head)
+          throw new Error("Saved checkpoint changed after the accepted head.");
+        entries.set(name, payload);
+      }
       preservedSources[path] = digest;
       saved.delete(path);
     }
@@ -225,7 +243,7 @@ export function captureParent(
     inputCheckpoint,
     observedAtNs: String(head ?? modified),
   });
-  record("source-order", {
+  const order = record("source-order", {
     scanId,
     parentContext: {
       canonical,
@@ -268,17 +286,10 @@ export function captureParent(
     };
   for (const key of ["sealedAt", "artifacts", "coverageRef"])
     delete merged[key];
-  const review: Document = { openQuestions: [], ...coverage };
-  if (Array.isArray(review.surfaces))
-    review.surfaces = review.surfaces.map((row) => ({
-      receiptRefs: [],
-      ...row,
-    }));
-  delete review.completeness;
   const documents: [Document, Document, Document] = [
     { ...manifest, scan: merged },
     { findings },
-    review,
+    parentReview(coverage),
   ];
   function verify() {
     if (
@@ -291,6 +302,8 @@ export function captureParent(
   }
   return {
     documents,
+    order: saved.get(order),
+    pendingProgress,
     verify,
     async publishCheckpoint() {
       verify();
@@ -312,6 +325,18 @@ export function captureParent(
   };
 }
 
+export function parentReview(coverage: Document) {
+  const review: Document = { openQuestions: [], ...coverage };
+  if (Array.isArray(review.surfaces))
+    review.surfaces = review.surfaces.map((row) => ({
+      receiptRefs: [],
+      ...row,
+    }));
+  delete review.completeness;
+
+  return review;
+}
+
 export function simpleParent(
   findings: unknown[],
   coverage: Document,
@@ -322,7 +347,8 @@ export function simpleParent(
     if (
       !isRecord(finding) ||
       "candidateId" in finding ||
-      (isRecord(finding.extensions) &&
+      (!importSource &&
+        isRecord(finding.extensions) &&
         ["candidateId", "reportId", "ledgerRowId"].some((key) =>
           Object.hasOwn(finding.extensions as Document, key),
         )) ||

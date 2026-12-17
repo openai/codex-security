@@ -7,7 +7,7 @@ import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import type { PreparedScanFinalization } from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
@@ -172,30 +172,59 @@ export function readCompletionArtifact(
   name: string,
   maximum = Infinity,
 ) {
-  if (process.platform !== "linux" || resolve(dir) !== dir)
-    throw new Error("Expected a canonical Linux scan directory.");
+  return withCompletionFile(dir, name, (file) => {
+    const before = file.stat();
+    if (before.size > maximum) throw new Error("Oversized scan artifact.");
+    const data = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < data.length) {
+      const chunk = file.read(data.subarray(offset));
+      if (!chunk.length)
+        throw new Error("Scan artifact changed during completion.");
+      offset += chunk.length;
+    }
+    if (before.ctimeNs !== file.stat().ctimeNs)
+      throw new Error("Scan artifact changed during completion.");
+    return { data, modified: before.mtimeNs };
+  });
+}
+
+export function hasCompletionFile(dir: string, name: string) {
+  return withCompletionFile(dir, name, () => true) === true;
+}
+
+type ScanRoot = ReturnType<typeof openScanReadRoot>;
+function withCompletionFile<T>(
+  dir: string,
+  name: string,
+  read: (file: NonNullable<ReturnType<ScanRoot["openFile"]>>) => T,
+) {
+  if (!dir.isWellFormed() || resolve(dir) !== dir)
+    throw new Error("Expected a canonical scan directory.");
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root))
       throw new Error("Scan directory and parents must have trusted owners.");
-    const file = root.openFile(
-      trackingPortableRelativePath(name, "scan artifact"),
-    );
+    let file;
+    try {
+      file = root.openFile(portableRelativePath(name, "scan artifact"));
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "Expected a regular non-symlink scan file"
+      )
+        throw new Error(
+          name + ": expected a regular file inside the scan directory",
+          { cause: error },
+        );
+      throw error;
+    }
     if (!file) return null;
     try {
-      const before = file.stat();
-      if (before.size > maximum) throw new Error("Oversized scan artifact.");
-      const data = Buffer.alloc(Number(before.size));
-      let offset = 0;
-      while (offset < data.length) {
-        const chunk = file.read(data.subarray(offset));
-        if (!chunk.length)
-          throw new Error("Scan artifact changed during completion.");
-        offset += chunk.length;
-      }
-      if (before.ctimeNs !== file.stat().ctimeNs || !trustedRoot(dir, root))
+      const result = read(file);
+      if (!trustedRoot(dir, root))
         throw new Error("Scan artifact changed during completion.");
-      return { data, modified: before.mtimeNs };
+      return result;
     } finally {
       file.close();
     }

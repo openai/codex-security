@@ -20,7 +20,6 @@ import {
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -250,8 +249,7 @@ posix(
     await mkdir(child);
     await symlink(child, join(root, "linked"));
     await binary(join(root, "python"));
-    // Keep the valid wrapper executable in the physical parent of the link.
-    await binary(intended, '#!/bin/sh\nexec "$TEST_INTERPRETER" "$@"\n');
+    await binary(intended);
     const runtime = join(root, "runtime.mjs");
     const built = spawnSync(
       process.execPath,
@@ -272,9 +270,9 @@ posix(
     import {relative} from "node:path";
     const {resolveTrustedExecutable} = await import(process.argv[1]);
     const {resolvePluginPython} = await import(process.argv[2]);
-    const [root,source,tools,python]=process.argv.slice(3);
+    const [root,source,tools]=process.argv.slice(3);
     const executable=tools+"/python", suffix="/linked/../python";
-    const env={HOME:root,PATH:"",TEST_INTERPRETER:python};
+    const env={HOME:root,PATH:""};
     const select=(parent,protectedRoot=source)=>resolveTrustedExecutable(parent+suffix,env,protectedRoot);
     assert.equal((await select(root)).executable,executable);
     assert.equal(await resolvePluginPython({environment:env,configuredPath:"~"+suffix,protectedRoot:source}),executable);
@@ -297,7 +295,6 @@ posix(
         root,
         repository,
         trusted,
-        Bun.which(PYTHON) ?? PYTHON,
       ],
       { encoding: "utf8" },
     );

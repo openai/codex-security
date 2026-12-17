@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
@@ -8,7 +8,7 @@ import {
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
-  normalizeIntegerField,
+  normalizeFindingLines,
   parseContractJson,
 } from "./contract-json";
 import {
@@ -18,26 +18,30 @@ import {
   safeRelativePath,
   SealedContractError,
 } from "./contract-values";
+import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";
 import { compareCodePoints, escapeControls } from "./helpers/json";
 import type {
   CoverageDocument,
-  Finding,
   FindingsDocument,
   ScanManifest,
 } from "./models";
 import { asRecord, isRecord } from "./record";
 import { sarifSourceHashes } from "./sarif-source";
-import { openScanReadRoot } from "./scan-read-root";
+import { openScanReadRoot, restoreScanArtifact } from "./scan-read-root";
 import { scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
+  defaultPluginRoot,
   loadSealedContract,
+  isSealedExport,
+  readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
   trackingReviewState,
   validatePreparedDocuments,
 } from "./sealed-contract";
+import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
 
@@ -55,6 +59,7 @@ export interface FinalizationOptions {
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
   pluginRoot?: string;
+  schemaDirectory?: string;
 }
 
 export interface PreparedScanFinalization {
@@ -66,6 +71,7 @@ export interface PreparedScanFinalization {
   reportMarkdownBytes: Buffer;
   warnings: string[];
   pluginRoot?: string;
+  schemaDirectory?: string;
   identity: { dev: bigint; ino: bigint };
   inputDigests: Map<string, string>;
   validate: () => void;
@@ -165,12 +171,7 @@ function verifyBinding(
 }
 
 function strip(value: unknown) {
-  return typeof value === "string"
-    ? value.replace(
-        /^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,
-        "",
-      )
-    : "";
+  return typeof value === "string" ? stripScanText(value) : "";
 }
 
 function populateArtifactEnvelope(
@@ -249,6 +250,9 @@ function populateDocuments(
       return [{ ...row, question }];
     });
   } else delete coverage.openQuestions;
+}
+
+function populateReview(scan: Scan, coverage: CoverageDocument) {
   if (!scan.coverageRef) {
     scan.mode = coverage.mode;
     scan.review = {
@@ -258,11 +262,14 @@ function populateDocuments(
       deferredCount: coverage.deferred?.length ?? 0,
     };
   }
+}
+
+function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   try {
     const seen = new Set<string>();
     for (const finding of findings.findings) {
       const { findingId, occurrenceId, fingerprints, ...authored } = finding;
-      parseCurrentFindings([authored]);
+      if (scan.status === "completed") parseCurrentFindings([authored]);
       Object.assign(
         finding,
         deriveFindingIdentity(
@@ -277,13 +284,7 @@ function populateDocuments(
           "Duplicate occurrence identity; use identity.instance to split siblings.",
         );
       seen.add(finding.occurrenceId);
-      for (const row of [
-        ...finding.locations,
-        ...(finding.codeEvidence ?? []),
-      ]) {
-        normalizeIntegerField(row, "startLine");
-        normalizeIntegerField(row, "endLine");
-      }
+      normalizeFindingLines(finding);
     }
   } catch (cause) {
     throw new RecoverableContractError(
@@ -294,8 +295,8 @@ function populateDocuments(
   }
 }
 
-function scoped(
-  findings: Finding[],
+export function scopedFindings<T extends { locations: { path: string }[] }>(
+  findings: T[],
   scope?: FindingScope,
   exclusions: string[] = [],
 ) {
@@ -369,13 +370,7 @@ export async function prepareScanFinalization(
   scanDir: string,
   options: FinalizationOptions = {},
 ): Promise<PreparedScanFinalization | undefined> {
-  if (
-    process.platform !== "linux" ||
-    !existsSync("/proc/self/fd") ||
-    !scanDir.isWellFormed() ||
-    resolve(scanDir) !== scanDir
-  )
-    return;
+  if (!scanDir.isWellFormed() || resolve(scanDir) !== scanDir) return;
   if (
     !realpathSync
       .native(scanDir, { encoding: "buffer" })
@@ -398,7 +393,10 @@ export async function prepareScanFinalization(
         );
       const bytes = await file.readAndClose();
       inputDigests.set(name, hash("sha256", bytes));
-      return parseContractJson(bytes);
+      const value = parseContractJson(bytes);
+      if (!isRecord(value))
+        throw new SealedContractError(name + ": expected an object.");
+      return value;
     }
     const manifest = (await document(0, manifestFile)) as ScanManifest;
     const { scan } = manifest;
@@ -416,7 +414,7 @@ export async function prepareScanFinalization(
         scan.coverageRef = coverageFile;
       populateManifest(manifest, binding);
     }
-    const findings = (await document(1, findingsFile)) as FindingsDocument;
+    let findings = (await document(1, findingsFile)) as FindingsDocument;
     if (
       !draft &&
       !scan.coverageRef &&
@@ -431,18 +429,50 @@ export async function prepareScanFinalization(
         : trackingReviewState(scan)
     ) as CoverageDocument;
     if (!wasSealed) {
-      // Stopped-result recovery can repair malformed historical records. Only
-      // valid current drafts can proceed here, before any output is touched.
-      try {
-        populateDocuments(scan, findings, coverage, binding);
-      } catch (error) {
-        if (options.recoverUnsealed) return;
-        throw error;
-      }
+      populateDocuments(scan, findings, coverage, binding);
       if (options.expectedCoverageMode === "deep_repository")
         coverage.inventoryStrategy = "repository";
-      if (!scan.hardening && available(reader, portfolio))
-        scan.hardening = { portfolioPath: portfolio };
+      let discarded: string[] = [];
+      if (options.recoverUnsealed && scan.status !== "completed") {
+        // Recovery uses the workbench database. Standalone helpers also run
+        // on Node installations without node:sqlite.
+        const { recoverUnsealedFindings } =
+          await import("./workbench/retained-findings");
+        discarded = await recoverUnsealedFindings(
+          scan,
+          findings,
+          scanDir,
+          warnings,
+          options.schemaDirectory ??
+            join(options.pluginRoot ?? defaultPluginRoot(), "schemas"),
+        );
+      } else populateFindingIdentities(scan, findings);
+      if (options.recoverUnsealed) {
+        const { recoverUnsealedCoverage } =
+          await import("./workbench/retained-coverage");
+        await recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+      }
+      populateReview(scan, coverage);
+      if (options.recoverUnsealed || !("hardening" in scan)) {
+        const explicit = "hardening" in scan;
+        try {
+          if (explicit && scan.hardening?.portfolioPath !== portfolio)
+            throw new SealedContractError("Expected hardening/hardening.md");
+          if (!available(reader, portfolio))
+            throw new SealedContractError(
+              "Expected a portfolio file inside the scan directory",
+            );
+          scan.hardening = { portfolioPath: portfolio };
+        } catch (error) {
+          if (explicit)
+            warnings.push(
+              "Skipped malformed hardening portfolio: " +
+                (error as Error).message +
+                ".",
+            );
+          delete scan.hardening;
+        }
+      }
       scan.artifacts = [
         record(findingsFile, findings),
         ...(scan.coverageRef ? [record(coverageFile, coverage)] : []),
@@ -459,6 +489,7 @@ export async function prepareScanFinalization(
     if (wasSealed) {
       const result = await loadSealedContract(scanDir, {
         pluginRoot: options.pluginRoot,
+        schemaDirectory: options.schemaDirectory,
         profile: "findings-export",
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
       });
@@ -469,28 +500,22 @@ export async function prepareScanFinalization(
           );
         inputDigests.set(path, digest);
       }
-      // Preserve historical normalized views and their raw bytes in Python.
-      if (!isDeepStrictEqual(result.contract.findings, findings)) return;
+      // Render the normalized view while retaining the original sealed bytes.
+      findings = result.contract.findings;
     }
-    let validate: () => void;
-    try {
-      validate = await validatePreparedDocuments(
-        manifest,
-        findings,
-        coverage,
-        options.pluginRoot,
-      );
-    } catch (error) {
-      if (options.recoverUnsealed || wasSealed) return;
-      throw error;
-    }
+    const validate = await validatePreparedDocuments(
+      manifest,
+      findings,
+      coverage,
+      options.pluginRoot,
+      options.schemaDirectory,
+    );
     if (scan.hardening && !available(reader, scan.hardening.portfolioPath)) {
-      if (options.recoverUnsealed) return;
       throw new SealedContractError(
         "manifest.scan.hardening.portfolioPath: expected a file inside the scan directory",
       );
     }
-    const selected = scoped(
+    const selected = scopedFindings(
       findings.findings,
       options.findingScope,
       binding?.scope.excludePaths,
@@ -512,7 +537,6 @@ export async function prepareScanFinalization(
         if (!finding.writeup || available(reader, finding.writeup.reportPath))
           continue;
         const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
-        if (options.recoverUnsealed) return;
         if (wasSealed || !options.allowMissingWriteups)
           throw new SealedContractError(message);
         delete finding.writeup;
@@ -559,6 +583,7 @@ export async function prepareScanFinalization(
       inputDigests,
       validate,
       pluginRoot: options.pluginRoot,
+      schemaDirectory: options.schemaDirectory,
     };
   } finally {
     reader.close();
@@ -618,12 +643,12 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const { contract, decimalFields, deferredReasons } =
-        await loadSealedContract(scanDir, {
-          profile: "findings-export",
-          findingsFormat: "sarif",
-          pluginRoot,
-        });
+      const { contract, deferredReasons } = await loadSealedContract(scanDir, {
+        profile: "findings-export",
+        findingsFormat: "sarif",
+        pluginRoot,
+        schemaDirectory: prepared.schemaDirectory,
+      });
       const hashes =
         source &&
         (await sarifSourceHashes(
@@ -636,7 +661,6 @@ async function publishProjections(
         findingsSarif(
           {
             ...contract,
-            decimalFields,
             deferredReasons,
             deferredCount: scan.coverageRef ? 0 : scan.review?.deferredCount,
           },
@@ -653,6 +677,10 @@ async function publishProjections(
   }
   assertIdentity(root, identity);
   publishScanModel(root, manifest, warnings);
+}
+
+function threatModelWarning(error: unknown) {
+  return `Automatic threat model save failed: ${error instanceof Error ? error.message : String(error)}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`;
 }
 
 export function publishScanModel(
@@ -676,16 +704,14 @@ export function publishScanModel(
     });
     root.publishFile("threatmodel.md", Buffer.from(markdown), true);
   } catch (error) {
-    const warning =
-      `Automatic threat model save failed: ${error instanceof Error ? error.message : error}. ` +
-      "Saved canonical content can be exported with `codex-security export <result-dir> --artifact threat-model`.";
+    const warning = threatModelWarning(error);
     warn(warning);
     if (warnings && !warnings.includes(warning)) warnings.push(warning);
   }
 }
 
 export async function writePreparedScanFinalization(
-  prepared: PreparedScanFinalization,
+  prepared: PreparedScanFinalization & { beforeSeal?: (bytes: Buffer) => void },
   sourceRoot?: string,
   projectionWarnings?: string[],
 ): Promise<void> {
@@ -759,8 +785,10 @@ export async function writePreparedScanFinalization(
       reader.publishFile("report.html", null);
     if (!prepared.wasSealed) {
       // Publish the manifest last. A failure after this point must never
-      // restart the operation in a second interpreter.
-      reader.publishFile(manifestFile, canonicalManifestBytes(manifest));
+      // restart the operation or overwrite a committed seal.
+      const bytes = canonicalManifestBytes(manifest);
+      prepared.beforeSeal?.(bytes);
+      reader.publishFile(manifestFile, bytes);
       const seal = new Map(
         scan.artifacts.map(({ path, sha256 }) => [path, sha256]),
       );
@@ -774,24 +802,153 @@ export async function writePreparedScanFinalization(
   }
 }
 
+export async function projectSavedModel(
+  scanDir: string,
+  signal?: AbortSignal,
+  schemaDirectory?: string,
+): Promise<string> {
+  try {
+    signal?.throwIfAborted();
+    const model = await readThreatModelExport(
+      scanDir,
+      signal,
+      undefined,
+      undefined,
+      schemaDirectory,
+    );
+    const name = "threatmodel.md";
+    const output = lstatSync(join(scanDir, name), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (await isSealedExport(scanDir, name, output, signal, model.unsealed))
+      return "";
+    signal?.throwIfAborted();
+    const { dev, ino } = model.scanIdentity;
+    await restoreScanArtifact(
+      [
+        resolve(scanDir),
+        String(BigInt.asUintN(64, dev)),
+        String(BigInt.asUintN(64, ino)),
+      ],
+      name,
+      model.contents,
+      true,
+    );
+    return "";
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (
+      error instanceof Error &&
+      error.message === "No saved threat model is available for this result."
+    )
+      return "";
+    return threatModelWarning(error);
+  }
+}
+
 export async function finalizeScanCommand(args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
       help: { type: "boolean", short: "h" },
       "scan-dir": { type: "string" },
+      "schema-dir": { type: "string" },
       "source-root": { type: "string" },
+      "sarif-only": { type: "boolean" },
+      "sarif-output": { type: "string" },
+      "export-artifact": { type: "string" },
+      "export-format": { type: "string" },
+      "avit-template": { type: "string" },
+      "export-output": { type: "string" },
+      "saved-deferred-count": { type: "string" },
+      "no-clobber": { type: "boolean" },
+      "export-metadata": { type: "boolean" },
+      "describe-threat-model": { type: "boolean" },
+      "write-threat-model": { type: "boolean" },
     },
   });
   if (values.help) {
     console.log(
-      "Usage: finalize-scan-contract --scan-dir <absolute path> [--source-root <directory>]",
+      "Usage: finalize-scan-contract --scan-dir <directory> [--schema-dir <directory>] [--source-root <directory>]\n" +
+        "  [--describe-threat-model | --write-threat-model | --sarif-only [--sarif-output <file>]]\n" +
+        "  [--export-artifact findings|threat-model] [--export-format json|sarif|csv|servicenow-avit|md]\n" +
+        "  [--avit-template <file>] [--export-output <file>] [--no-clobber] [--export-metadata]",
     );
     return;
   }
   const path = values["scan-dir"];
   if (!path) throw new Error("--scan-dir is required.");
-  const prepared = await prepareScanFinalization(path);
-  if (!prepared) throw new Error("This scan requires the Python finalizer.");
+  const scanDir = realpathSync.native(path);
+  const schemaDirectory = values["schema-dir"];
+  if (values["describe-threat-model"]) {
+    const { threatModel, provenance, path } = await readThreatModelExport(
+      scanDir,
+      undefined,
+      undefined,
+      undefined,
+      schemaDirectory,
+    );
+    process.stdout.write(
+      canonicalManifestBytes({ threatModel, provenance, path }),
+    );
+    return;
+  }
+  if (values["write-threat-model"]) {
+    const warning = await projectSavedModel(
+      scanDir,
+      undefined,
+      schemaDirectory,
+    );
+    if (warning) warn(warning);
+    return;
+  }
+
+  const artifact = values["export-artifact"] ?? "findings";
+  const format =
+    values["export-format"] ?? (artifact === "threat-model" ? "md" : undefined);
+  const output = values["export-output"];
+  const sarif = values["sarif-only"];
+  if (values["export-metadata"] && (artifact !== "threat-model" || !output))
+    throw new Error(
+      "--export-metadata requires a threat-model export with --export-output",
+    );
+  if (sarif && format !== undefined)
+    throw new Error("--sarif-only cannot be combined with --export-format");
+  if (output !== undefined && format === undefined)
+    throw new Error("--export-output requires --export-format");
+  if (values["sarif-output"] !== undefined && !sarif)
+    throw new Error("--sarif-output requires --sarif-only");
+  if (values["avit-template"] !== undefined && format !== "servicenow-avit")
+    throw new Error(
+      "--avit-template is only supported with --export-format servicenow-avit",
+    );
+  if (artifact !== "threat-model" && artifact !== "findings")
+    throw new Error("--export-artifact must be findings or threat-model.");
+  const selected = sarif ? "sarif" : format;
+  if (selected !== undefined) {
+    const saved = values["saved-deferred-count"];
+    if (saved !== undefined && !/^-?\d+$/u.test(saved))
+      throw new Error("--saved-deferred-count must be an integer");
+    const { contents, metadata, stderr } = await exportScanArtifact({
+      scanDir,
+      schemaDirectory,
+      artifact,
+      format: selected,
+      output: (sarif ? values["sarif-output"] : output) ?? "-",
+      savedDeferredCount: saved === undefined ? undefined : Number(saved),
+      avitTemplate: values["avit-template"],
+      sourceRoot: values["source-root"],
+      noClobber: values["no-clobber"],
+      includeMetadata: values["export-metadata"],
+    });
+    if (stderr) process.stderr.write(stderr);
+    if (contents) process.stdout.write(contents);
+    if (metadata)
+      process.stdout.write(canonicalManifestBytes(JSON.parse(metadata)));
+    return;
+  }
+  const prepared = await prepareScanFinalization(scanDir, { schemaDirectory });
+  if (!prepared) throw new Error("Cannot finalize this scan directory.");
   await writePreparedScanFinalization(prepared, values["source-root"]);
 }

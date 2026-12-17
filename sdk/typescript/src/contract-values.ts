@@ -25,7 +25,7 @@ export class SealedContractSchemaError extends SealedContractError {}
 export const SEALED_DEFERRED_PATH_RULE = "invalidSealedDeferredPath";
 export const DEFERRED_PATH_LOCATION = /^\/deferred\/(\d+)\/paths\/(\d+)$/u;
 
-/** Match the producer's Python str.strip without changing saved text. */
+/** Match the producer's whitespace rules without changing saved text. */
 export function hasRequiredFindingText(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -40,7 +40,7 @@ export function normalizedScanRelativePath(
 ): string | undefined {
   if (
     value.length === 0 ||
-    Buffer.from(value, "utf8").toString("utf8") !== value ||
+    !value.isWellFormed() ||
     value.startsWith("/") ||
     /^[A-Za-z]:/.test(value) ||
     value.split("/").includes("..") ||
@@ -48,7 +48,7 @@ export function normalizedScanRelativePath(
     /[\u0000-\u001f]/u.test(value)
   )
     return;
-  const normalized = posix.normalize(value).replace(/\/+$/, "");
+  const normalized = posix.normalize(value).replace(/\/$/, "");
   if (
     (!allowDot && normalized === ".") ||
     normalized.startsWith("../") ||
@@ -74,7 +74,7 @@ export function safeRelativePath(
 export function portableRelativePath(value: string, context: string): string {
   const normalized = safeRelativePath(value, context);
   if (
-    value.trim().length === 0 ||
+    !/[^\s\u0085]/u.test(value) ||
     value.split("/").some(isWindowsUnsafePathComponent)
   ) {
     throw new SealedContractError(

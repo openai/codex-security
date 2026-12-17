@@ -19,7 +19,6 @@ export interface ScanArtifactContextOptions {
   modelThreadId?: string;
   handoffClaimToken?: string;
   pluginRoot?: string;
-  pythonCommand?: string;
 }
 
 /**
@@ -39,7 +38,7 @@ export async function createScanArtifactContext(
   const command = options.command ?? "get-scan";
   const fields = { scanId, modelThreadId: options.modelThreadId };
   const result = options.savedScanCommand
-    ? await options.savedScanCommand(command, fields, runWorkbench)
+    ? await options.savedScanCommand(command, fields)
     : await runWorkbench(workbenchArgs(command, fields));
   const scan = scanRecord(result, scanId);
   const progress = asRecord(scan.progress);
@@ -98,7 +97,6 @@ export async function createScanArtifactContext(
     ...defined("scope", optionalString(scan.scope)),
     ...defined("pluginRoot", options.pluginRoot),
     ...defined("modelThreadId", options.modelThreadId),
-    ...defined("pythonCommand", options.pythonCommand),
     ...defined("targetContract", targetContract),
     ...defined("targetRevision", optionalString(scan.targetRevision)),
     ...defined("handoffClaimToken", suppliedClaim ?? expectedClaim),

@@ -66,7 +66,7 @@ async function fixture(t: TestContext, deep = false) {
 }
 
 test(
-  "bound drafts, checkpoints, model and Standard progress match Python",
+  "bound drafts, checkpoints, model and Standard progress match the CLI",
   linux,
   async (t) => {
     const f = await fixture(t);
@@ -101,6 +101,46 @@ test(
     assert.deepEqual(await outputs(), current);
   },
 );
+
+test("appending leads retains checkpoint metadata and refuses a different selected draft", async (t) => {
+  const f = await fixture(t);
+  const { req, scanDir, scanId, draft, read } = f;
+  const write = async (value: unknown) => {
+    await writeFile(req.draftPath, JSON.stringify(value));
+    return f.native(writeCommand, {
+      scanId,
+      draftPath: req.draftPath,
+      modelThreadId: req.modelThreadId,
+    });
+  };
+  await write({
+    ...draft,
+    reviewState: { ...draft.reviewState, inventoryStrategy: "custom" },
+  });
+  const original = await read("findings.json");
+  const append = {
+    ...draft,
+    findings: {
+      findings: [...draft.findings.findings, finding("other", "src/api.py")],
+    },
+    requireMatchingCheckpoint: true,
+  };
+  assert.equal((await write(append)).status, "draft_written");
+  const head = await read("checkpoint-head.json");
+  const selected = JSON.parse(
+    await read("checkpoints/" + JSON.parse(head).checkpoint),
+  );
+  assert.equal(selected.reviewState.inventoryStrategy, "custom");
+  // The selected checkpoint has an extra finding even though the canonical
+  // files were written more recently.
+  await writeFile(join(scanDir, "findings.json"), original);
+  assert.deepEqual(await write(append), {
+    scanId,
+    status: "checkpoint_conflict",
+  });
+  assert.equal(await read("checkpoint-head.json"), head);
+  assert.equal(await read("findings.json"), original);
+});
 
 test(
   "Deep receipts replay across interpreters and reject changed results or lease",
@@ -176,13 +216,11 @@ test(
 );
 
 test(
-  "bundled MCP saves and reads evidence and records scoped drafts with Python unavailable",
+  "bundled MCP saves and reads evidence and records scoped drafts with an empty PATH",
   linux,
   async (t) => {
     const { repo, connect, root } = await artifactFixture(t);
-    const client = await connect({
-      CODEX_SECURITY_PYTHON_COMMAND: join(root, "no-python"),
-    });
+    const client = await connect({});
     const { scanId, scanDir, handoffClaimToken } = await client.call<ScanClaim>(
       "start_codex_security_standard_scan",
       { targetPath: repo },
@@ -215,6 +253,57 @@ test(
     assert.match(
       await readFile(join(scanDir, "threatmodel.md"), "utf8"),
       /Scan-specific controls/,
+    );
+  },
+);
+
+test(
+  "a stopped prepared Deep draft recovers its projected and input checkpoints",
+  linux,
+  async (t) => {
+    const f = await fixture(t, true);
+    const { req, db, scanId, read } = f;
+    const partial = { ...f.input, complete: false, findings: [] };
+    const partialDraft = {
+      ...f.draft,
+      deepScanPublication: undefined,
+      findings: { findings: [] },
+      manifest: { scan: { ...f.draft.manifest.scan, complete: false } },
+    };
+    await writeFile(req.checkpointPath, JSON.stringify(partial));
+    await writeFile(req.draftPath, JSON.stringify(partialDraft));
+    await f.native(writeCommand, req);
+    const previous = JSON.parse(await read("checkpoint-head.json"));
+    await writeFile(req.checkpointPath, JSON.stringify(f.input));
+    await writeFile(req.draftPath, JSON.stringify(f.draft));
+    await f.native(writeCommand, req);
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated' WHERE scan_id=?",
+    ).run(scanId);
+    const head = JSON.parse(await read("checkpoint-head.json"));
+    assert.notEqual(head.checkpoint, head.inputCheckpoint);
+    await f.command("prepare-scan-completion", { scanId });
+    const inputPath = join(f.scanDir, "checkpoints", head.inputCheckpoint);
+    const input = await readFile(inputPath);
+    await writeFile(inputPath, Buffer.concat([input, Buffer.from(" ")]));
+    const stopped = await f.command("fail-scan", {
+      scanId,
+      message: "stopped",
+    });
+    assert.equal(stopped.scan.sealManifestDigest, null);
+    await writeFile(inputPath, input);
+    const restored = await f.command("recover-scan-results", { scanId });
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.resultsRecoveryNeeded, false);
+    const saved = JSON.parse(await read("scan-manifest.json")).scan
+      .preservedSources;
+    assert.ok(saved["checkpoints/" + head.inputCheckpoint]);
+    assert.ok(saved["checkpoints/" + head.checkpoint]);
+    assert.equal(saved["checkpoints/" + previous.checkpoint], undefined);
+    assert.equal(saved["checkpoints/" + previous.inputCheckpoint], undefined);
+    assert.deepEqual(
+      await f.command("preserve-scan-results", { scanId }),
+      restored,
     );
   },
 );

@@ -1,5 +1,5 @@
-import { decodePosixBytes } from "./posix-path";
-import { readChunks } from "./helper-files";
+import { decodePosixBytes } from "./posix-path.ts";
+import { readChunks } from "./helper-files.ts";
 
 export const PREVIEW_BYTES = 1024;
 export const PREVIEW_READ_BYTES = 64 * 1024;

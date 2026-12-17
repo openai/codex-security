@@ -1,6 +1,4 @@
 import { hash } from "node:crypto";
-import { statSync } from "node:fs";
-import { relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
@@ -17,18 +15,15 @@ import {
 import { completionDocument } from "./completion-parent";
 import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
-import { checkoutFailure } from "./scan-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import {
-  directoryContentDigest,
-  worktreeContentDigest,
-} from "./checkout-digest";
-import { filesystemId } from "./running-scan";
+import { checkoutFailure } from "./scan-target";
+import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
+import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
 
-const defer = { requiresPython: true } as const;
+const retry = "The saved scan changed during lookup. Retry the command.";
 const replaced =
   "Cannot resume: the original checkout is missing or was replaced.";
 const changed =
@@ -46,14 +41,30 @@ async function resumePublication(scan: CompletionScan) {
   const dir = String(scan.scan_dir);
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
-  const draft =
-    scan.seal_manifest_digest === null && scan.finalized_review_json === null
-      ? {}
-      : undefined;
-  if (!bytes) return draft;
+  function resumeDraft() {
+    if (scan.seal_manifest_digest !== null) return;
+    if (scan.finalized_review_json === null) return {};
+    // The checkpoint selection may have committed just before the seal write.
+    // Budget recovery can create the first manifest, so a missing draft
+    // digest must match an absent file. Both projected files are required.
+    const review = parseJson(String(scan.finalized_review_json));
+    if (!isRecord(review) || !isRecord(review.pendingDraft)) return;
+    const pending = review.pendingDraft;
+    const head = readCompletionFile(dir, "checkpoint-head.json");
+    const findings = readCompletionFile(dir, "findings.json");
+    if (
+      pending.manifest === (bytes ? hash("sha256", bytes) : undefined) &&
+      head &&
+      pending.head === hash("sha256", head) &&
+      findings &&
+      pending.findings === hash("sha256", findings)
+    )
+      return {};
+  }
+  if (!bytes) return resumeDraft();
   const manifest = completionDocument(bytes);
   if (!isRecord(manifest?.scan)) return;
-  if (!manifestIsSealed(manifest.scan)) return draft;
+  if (!manifestIsSealed(manifest.scan)) return resumeDraft();
   const binding = workbenchCompletionBinding(
     scan,
     String(scan.started_at),
@@ -81,10 +92,12 @@ async function resumePublication(scan: CompletionScan) {
   return { sealedProducerVersion: prepared.manifest.scan.producer.version };
 }
 
-// Only translate failures with the same meaning in both validators. Legacy
-// shapes and filesystem errors still need the original reader's diagnostics.
+// Preserve existing sealed-scan diagnostics when returning an unavailable reason.
 function resumeSealProblem(error: unknown) {
-  if (!(error instanceof SealedContractError)) return;
+  if (!(error instanceof SealedContractError))
+    return error instanceof Error
+      ? error.message
+      : "Could not verify the scan manifest.";
   const { message, rejection } = error;
   if (rejection?.reason === "artifact_digest_mismatch")
     return message.replace(/\.$/u, "");
@@ -93,8 +106,7 @@ function resumeSealProblem(error: unknown) {
     return message.replace(/^Coverage/u, "coverage");
   if (message === "manifest.scan.producer: must match the workbench scan")
     return "manifest.scan.producer: must match the workbench producer";
-  if (message === "manifest.scan.id: must match the workbench scan")
-    return message;
+  return message;
 }
 
 export async function resumeCliScan(
@@ -102,7 +114,6 @@ export async function resumeCliScan(
   requested: string,
   allowUnavailable = false,
 ) {
-  if (process.platform !== "linux") return defer;
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
   const id = resolveScanId(db, requested);
@@ -150,37 +161,26 @@ export async function resumeCliScan(
       !["running", "succeeded"].includes(String(scan.run_status)))
   )
     return unavailable("This Deep Scan has stopped and cannot resume.");
-  if (!scan.snapshot) return defer;
+  if (!scan.snapshot)
+    return unavailable("Scan lifecycle details are unavailable.");
   const path = String(scan.target_path);
-  const alive = () => checkoutFailure(path, scan.target_inode);
-  const checkout = alive();
-  if (checkout === undefined) return defer;
-  if (checkout) return unavailable(replaced);
-  const inspected = inspectTarget(path, db);
-  if (!inspected) return defer;
-  const { targetMetadata: metadata } = inspected.target;
-  const revision = (metadata.isGit && metadata.revision) || "unversioned";
-  if (
-    revision !== scan.target_revision ||
-    filesystemId(statSync(path, { bigint: true }).dev) !== scan.target_device
-  )
+  // Recheck both parts of the original directory identity after each asynchronous read.
+  const alive = () =>
+    checkoutFailure(
+      path,
+      scan.target_inode,
+      scan.target_device,
+      process.platform !== "win32" ||
+        scan.windows_resume_target_identity == null,
+    ) === null;
+  if (!alive()) return unavailable(replaced);
+  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  if (!checkout || checkout.revision !== scan.target_revision)
     return unavailable(changed);
-  let digest: string | undefined;
-  if (revision === "unversioned") digest = await directoryContentDigest(path);
-  else {
-    const root = inspected.git("rev-parse", "--show-toplevel");
-    if (!root) return defer;
-    digest = await worktreeContentDigest(
-      inspected.tools.git,
-      root,
-      relative(root, path) || ".",
-      String(scan.target_snapshot_digest),
-    );
-  }
-  if (!digest || alive() !== null || version() !== before) return defer;
-  const currentRevision = () =>
-    inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned";
-  if (digest !== scan.target_snapshot_digest || currentRevision() !== revision)
+  const digest = await checkout.digest(String(scan.target_snapshot_digest));
+  if (version() !== before) return unavailable(retry);
+  if (!alive()) return unavailable(replaced);
+  if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
   let recipe: unknown;
   try {
@@ -190,8 +190,9 @@ export async function resumeCliScan(
   }
   const scanDir = String(scan.scan_dir);
   try {
-    if (!validateRecipe(path, recipe)) return defer;
+    validateRecipe(path, recipe);
     requireScanDirectory(scanDir);
+    if (process.platform === "win32") verifyResumeIdentity(scan, path, scanDir);
   } catch (error) {
     if (!(error instanceof Error) || "code" in error) throw error;
     return unavailable(error.message);
@@ -203,11 +204,17 @@ export async function resumeCliScan(
       publication = await resumePublication(scan);
     } catch (error) {
       const problem = resumeSealProblem(error);
-      if (!problem || version() !== before) return defer;
+      if (version() !== before) return unavailable(retry);
       return unavailable("Cannot resume sealed scan: " + problem);
     }
-    if (!publication || version() !== before || alive() !== null) return defer;
-    if (currentRevision() !== revision) return unavailable(changed);
+    if (version() !== before) return unavailable(retry);
+    if (!alive()) return unavailable(replaced);
+    if (process.platform === "win32") verifyResumeIdentity(scan, path, scanDir);
+    if (!publication)
+      return unavailable(
+        "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",
+      );
+    if (!checkout.current()) return unavailable(changed);
   }
   return {
     ...publication,
@@ -220,7 +227,7 @@ export async function resumeCliScan(
       scan.scope_file_count === null ? null : Number(scan.scope_file_count),
     startedAt: scan.started_at,
     targetId: scan.target_id,
-    targetRevision: revision,
+    targetRevision: checkout.revision,
     threadId,
     userContext,
   };

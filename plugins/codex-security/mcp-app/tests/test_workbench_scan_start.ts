@@ -17,7 +17,7 @@ const { startScan } = await importSource("src/workbench/scan-start.ts");
 const linux = { skip: process.platform !== "linux" };
 
 test(
-  "prompt and headless launches join the same selection as Python",
+  "prompt and headless launches join the same selection as the CLI",
   linux,
   async (t) => {
     const { state, command, targetPath, scanRoot, openDatabase } =
@@ -67,9 +67,9 @@ test(
       assert.equal((await stat(created.scan.scanDir)).mode & 0o777, 0o700);
       const joined = await start(true);
       assert.equal(joined.startDisposition, "joined");
-      const python = await command(name, { ...args, joinOnly: true });
-      assert.deepEqual(joined, python);
-      assert.deepEqual(created, { ...python, startDisposition: "created" });
+      const expected = await command(name, { ...args, joinOnly: true });
+      assert.deepEqual(joined, expected);
+      assert.deepEqual(created, { ...expected, startDisposition: "created" });
       assert.deepEqual(
         await startScan(
           dbPath,
@@ -193,6 +193,80 @@ test(
     assert.deepEqual(otherRunningDeepScans(db, launched.results.scanId), []);
   },
 );
+
+test(
+  "Git submodules must match the recorded commit and have a clean worktree",
+  linux,
+  async (t) => {
+    const { git, targetPath, request, command } =
+      await createRepositoryHistory(t);
+    const commit = (...args: string[]) =>
+      git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "test",
+        ...args,
+      );
+    commit("--allow-empty");
+    git(
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "-q",
+      targetPath,
+      "vendor/dependency",
+    );
+    commit("-a");
+    const workspaceId = randomUUID();
+    const options = {
+      workspaceId,
+      targetPath,
+      scope: ".",
+      mode: "standard",
+      threadId: request.threadId,
+    };
+    await command("create-workspace", options);
+    const { threadId: _, ...save } = options;
+    await command("save-workspace", save);
+    const start = () =>
+      command("start-scan", { workspaceId, scanRoot: request.scanRoot });
+    const submodule = join(targetPath, "vendor/dependency");
+    await writeFile(join(submodule, "fixture.py"), "dirty");
+    await assert.rejects(start(), /Dirty Git submodules/);
+    git("-C", submodule, "checkout", "-fq", "HEAD~");
+    git("config", "submodule.vendor/dependency.ignore", "all");
+    await assert.rejects(start(), /revision recorded by the parent repository/);
+    git("submodule", "deinit", "-q", "-f", "--", "vendor/dependency");
+    assert.equal((await start()).results.progress.status, "running");
+  },
+);
+
+test(
+  "concurrent prompt launches join the winner without a duplicate workspace",
+  linux,
+  async (t) => {
+    const { command, request, openDatabase } = await createWorkbenchFixture(t);
+    const start = () =>
+      command("start-prompt-only-scan", { ...request, mode: "standard" });
+    const results = await Promise.all([start(), start()]);
+    assert.deepEqual(results.map((r) => r.startDisposition).sort(), [
+      "created",
+      "joined",
+    ]);
+    assert.equal(results[0].scan.scanId, results[1].scan.scanId);
+    assert.equal(
+      openDatabase().prepare("SELECT COUNT(*) n FROM workspaces").get()?.n,
+      1,
+    );
+  },
+);
+
 test(
   "saved working-tree launch rechecks edits made by the previous writer",
   linux,

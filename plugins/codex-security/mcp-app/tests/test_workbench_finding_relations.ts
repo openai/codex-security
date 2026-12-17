@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { runWorkbenchPython } from "./support/python-migrations.ts";
+import { expectedResult } from "./support/expected.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { open } from "./workbench-database-fixture.ts";
 
@@ -62,35 +62,18 @@ test("paged relations follow recurring identities and confirmed links in both di
     }),
   );
 
-  function compare() {
+  function compare(index: number) {
     const results = Object.entries(times).map(([scan, started]) => {
       const ids = scan === "c" ? ["c", "x"] : [scan];
       const page = findingRelations(db, scan, started, ids);
       assert.ok(page);
       return [scan, started, Object.fromEntries(page)];
     });
-    runWorkbenchPython(
-      `
-import json, sqlite3, sys
-from workbench_scan_history import finding_relations, finding_matches
-with sqlite3.connect(sys.argv[1]) as db:
-    db.row_factory = sqlite3.Row
-    for scan, started, page in json.load(sys.stdin):
-        related = finding_relations(db, scan, page)
-        for id, actual in page.items():
-            matches, since, scans = finding_matches(db, id, scan, started)
-            expected = {"matches": matches, "knownSince": since, "knownScanIds": scans} if matches else {}
-            if id in related:
-                expected["related"] = related[id]
-            assert actual == expected, (id, actual, expected)
-`,
-      [path],
-      JSON.stringify(results),
-    );
+    assert.deepEqual(results, expectedResult("finding-relations")[index]);
   }
-  compare();
+  compare(0);
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='b'");
-  compare();
+  compare(1);
 
   db.exec(
     "INSERT INTO scan_comparison_matches VALUES ('d','c','a','x','wrong owner')",
@@ -99,6 +82,21 @@ with sqlite3.connect(sys.argv[1]) as db:
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='d'");
 
   db.exec("UPDATE scans SET started_at='20260101T000000Z' WHERE id='b'");
+  const proposed = findingRelations(db, "d", times.d, { proposed: "a" })?.get(
+    "proposed",
+  );
+  assert.equal(proposed?.knownSince, "20260101T000000Z");
+  assert.deepEqual(proposed.knownScanIds, ["b", "d"]);
+  assert.deepEqual(
+    proposed.matches?.map((link) => link.occurrenceId),
+    ["a", "b", "d"],
+  );
+  const indexed = findingRelations(db, "a", times.a, ["a"])?.get("a");
+  assert.equal(indexed?.knownSince, "20260101T000000Z");
+  assert.deepEqual(indexed.knownScanIds, ["b", "d"]);
+
+  // Invalid timestamps only prevent traversal of the affected component.
+  db.exec("UPDATE scans SET started_at='20260230T000000Z' WHERE id='b'");
   assert.equal(
     findingRelations(db, "d", times.d, { proposed: "a" }),
     undefined,

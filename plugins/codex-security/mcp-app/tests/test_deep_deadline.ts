@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, readdir, writeFile, utimes } from "node:fs/promises";
@@ -7,7 +6,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
@@ -15,27 +13,6 @@ import {
 } from "./workbench-command-fixture.ts";
 
 const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
-const reference = `
-import json,sys,sqlite3,tempfile,shutil
-from pathlib import Path
-import workbench_db as wb
-from workbench_saved_results import preserve_deep_deadline_draft
-path,id,reduced=sys.argv[1:]
-db=sqlite3.connect(":memory:")
-db.row_factory=sqlite3.Row
-sqlite3.connect(path).backup(db)
-with tempfile.TemporaryDirectory() as temp:
-    root=Path(temp)/"scan"
-    scan=dict(wb.require_scan(db,id))
-    shutil.copytree(scan["scan_dir"],root)
-    db.execute("update deep_scan_workers set artifact_dir=replace(artifact_dir,?,?)",
-        (scan["scan_dir"],str(root)))
-    scan["scan_dir"]=str(root)
-    preserve_deep_deadline_draft(wb,db,scan,preserve_reduction=reduced=="true")
-    print(json.dumps([json.loads((root/name).read_bytes()) for name in
-        ("scan-manifest.json","findings.json","checkpoint-head.json")]))
-`;
-
 for (const stage of [
   "before reduction",
   "with only setup completed",
@@ -141,19 +118,6 @@ for (const stage of [
       db.prepare(
         "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z',completion_sequence=?",
       ).run(Number(reduced));
-      const [expected, findings, head] = JSON.parse(
-        execFileSync(
-          fixturePython,
-          [
-            "-c",
-            reference,
-            join(state, "workbench.sqlite3"),
-            scanId,
-            String(reduced),
-          ],
-          { cwd: join(pluginRoot, "scripts"), encoding: "utf8" },
-        ),
-      );
       const args = { scanId, manifestPath, terminalReason: "capped" };
       const finish = () =>
         deepScanCommand("finish-deep-scan", state, args, pluginRoot);
@@ -172,17 +136,38 @@ for (const stage of [
       const finished = await finish();
       assert.equal(finished.deepScan.status, "succeeded");
       const actual = JSON.parse(await readFile(manifestPath, "utf8"));
-      actual.scan.completedAt = expected.scan.completedAt;
-      assert.deepEqual(actual, expected);
+      const pending = stage !== "without worker drafts";
+      assert.equal(actual.scan.id, scanId);
+      assert.equal(actual.scan.status, "completed");
+      assert.ok(Number.isFinite(Date.parse(actual.scan.completedAt)));
+      assert.equal(actual.scan.review.deferredCount, pending ? 2 : 1);
+      const review = actual.scan.reviewState;
       assert.deepEqual(
-        JSON.parse(await readFile(findingsPath, "utf8")),
-        findings,
+        review.surfaces.map((s: { id: string }) => s.id),
+        pending ? [worker.id + "/api"] : [],
       );
       assert.deepEqual(
-        JSON.parse(
-          await readFile(join(scanDir, "checkpoint-head.json"), "utf8"),
-        ),
-        head,
+        review.deferred.map((d: { id: string }) => d.id),
+        [
+          ...(pending ? [worker.id + "/todo"] : []),
+          reduced ? "scan-deadline" : "scan-stopped",
+        ],
+      );
+      const findings = JSON.parse(await readFile(findingsPath, "utf8"));
+      const labels = [
+        ...(reduced ? ["reduced"] : []),
+        ...(pending ? ["pending"] : []),
+      ];
+      assert.deepEqual(
+        findings.findings.map((f: { title: string }) => f.title),
+        labels.map((label) => "Unsafe request output " + label),
+      );
+      const head = JSON.parse(
+        await readFile(join(scanDir, "checkpoint-head.json"), "utf8"),
+      );
+      assert.equal(
+        Object.keys(actual.scan.preservedSources).length > 0,
+        pending,
       );
       assert.equal(
         hash(

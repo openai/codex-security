@@ -19,9 +19,8 @@ const aliases = {
   finding_description: "description",
 };
 type Chunks = AsyncIterable<readonly [string, Uint8Array]>;
-const blank = /^[\p{White_Space}\u001c-\u001f]*$/u;
 
-// Like csv.reader(strict=True), a quote only opens at the start of a field.
+// A quote only opens at the start of a field.
 // Keep embedded newlines intact, including CRLF, and track physical line numbers.
 function* records(bytes: Uint8Array) {
   const csv = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -34,18 +33,17 @@ function* records(bytes: Uint8Array) {
       for (;;) {
         let value = "";
         if (csv[pos] === '"') {
-          pos++;
+          const start = ++pos;
           for (;;) {
             const end = csv.indexOf('"', pos);
             if (end === -1) throw new Error("unexpected end of data");
-            value += csv.slice(pos, end);
             pos = end + 1;
             if (csv[pos] !== '"') break;
-            value += '"';
             pos++;
           }
           if (pos < csv.length && !",\r\n".includes(csv[pos]!))
             throw new Error("',' expected after '\"'");
+          value = csv.slice(start, pos - 1).replaceAll('""', '"');
           for (const _ of value.matchAll(/\r\n|[\r\n]/gu)) line++;
         } else {
           separator.lastIndex = pos;
@@ -69,9 +67,10 @@ function* records(bytes: Uint8Array) {
 
 async function* rows(
   chunks: Chunks,
-  required: string[],
+  kind: "asset" | "finding",
   sourceColumns: string[] = [],
 ) {
+  const required = kind === "asset" ? assetFields : findingFields;
   let first: string | undefined;
   for await (const [path, bytes] of chunks) {
     const reader = records(bytes);
@@ -81,7 +80,7 @@ async function* rows(
     const missing = new Set(
       sourceColumns.filter((column) => !index.has(column)),
     );
-    if (required === findingFields) {
+    if (kind === "finding") {
       for (const [source, name] of Object.entries(aliases))
         if (index.has(source) && !index.has(name))
           index.set(name, index.get(source)!);
@@ -107,8 +106,7 @@ async function* rows(
         return Object.fromEntries(
           required.map((name) => {
             const value = get(name);
-            if (blank.test(value))
-              throw new Error(context + ": missing " + name);
+            if (!value.trim()) throw new Error(context + ": missing " + name);
             return [name, value];
           }),
         );
@@ -120,7 +118,7 @@ async function* rows(
 
 export async function readAsset(chunks: Chunks, id: string, exact = false) {
   let asset: Selection["asset"] | undefined;
-  for await (const { get, selected, context } of rows(chunks, assetFields)) {
+  for await (const { get, selected, context } of rows(chunks, "asset")) {
     if (get("asset_id").toLowerCase() !== id) {
       if (exact)
         throw new Error(context + ": API returned an unrequested asset");
@@ -152,7 +150,7 @@ export async function readFindings(
   const findings = new Map<string, Selection["findings"][number]>();
   for await (const { get, selected, context } of rows(
     chunks,
-    findingFields,
+    "finding",
     [path, line].filter(Boolean),
   )) {
     if (get("asset_id").toLowerCase() !== id)
@@ -167,17 +165,15 @@ export async function readFindings(
       );
     for (const field of ["description", "solution"])
       if (get(field)) finding[field] = get(field);
-    if (path && !blank.test(get(path))) finding["code_file_path"] = get(path);
-    if (line && !blank.test(get(line))) {
-      const digits =
-        /^[\p{White_Space}\u001c-\u001f]*([0-9]+)[\p{White_Space}\u001c-\u001f]*$/u.exec(
-          get(line),
-        );
-      if (!digits)
+    const file = path && get(path);
+    if (file.trim()) finding["code_file_path"] = file;
+    const digits = line && get(line).trim();
+    if (digits) {
+      if (!/^\d+$/u.test(digits))
         throw new Error(
           context + ": " + line + " must be a nonnegative integer",
         );
-      const number = Number(digits[1]);
+      const number = Number(digits);
       if (!Number.isSafeInteger(number))
         throw new Error(
           context + ": " + line + " exceeds the maximum exact line number",

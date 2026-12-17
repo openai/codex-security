@@ -25,11 +25,7 @@ Before version `1.0.0`, minor releases may change the public API.
 Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for full workflow support. On Linux, the [bundled plugin](../README.md#install)
-  can run supported scans and imports without Python, including scan resume
-  and archiving existing output.
-  See [exports and CI](#exports-and-ci) for exports that run without Python.
-  Python 3.10 also needs `tomli`.
+- The [bundled plugin](../README.md#install) uses the Node.js SQLite module for saved scans.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
 versions. The bundled streaming decoder reads concatenated frames and reports
@@ -299,8 +295,9 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The bundled runtime and plugin are used by default. `pythonPath` overrides the
-`PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. It accepts `pythonPath`
+for compatibility and ignores it for bundled operations. To choose a model,
+set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
@@ -365,7 +362,7 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-It does not verify credentials, model access, Python, or the plugin. The CLI
+It does not verify credentials, model access, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 
 For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
@@ -671,7 +668,7 @@ Export reads saved results, so you don't need to rerun the scan or sign in.
 
 `exportArtifact()` can verify a sealed scan directory and write its original
 `findings.json` bytes to stdout with Node.js. On Linux, this uses
-`/proc/self/fd` and falls back to Python if that directory is unavailable.
+`/proc/self/fd` for file verification.
 
 ```ts
 import { exportArtifact } from "@openai/codex-security";
@@ -684,14 +681,11 @@ await exportArtifact({
 ```
 
 On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
-or `format: "servicenow-avit"` with `avitTemplate` without invoking Python.
+or `format: "servicenow-avit"` with `avitTemplate`.
 SARIF accepts `sourceRoot` on both systems. To export a saved model as
 Markdown, set `artifact: "threat-model"` and omit `format`. This also works
-for policy drafts and historical Markdown. On Linux, Node.js can write
-findings and models to files and uses Python if a path aliases the scan
-directory. Other platforms use Python for file output. On Linux, the bundled
-plugin can also export by scan ID when it can verify the saved artifacts.
-Setting `pythonPath` uses that interpreter.
+for policy drafts and historical Markdown. To export by scan ID, the plugin
+must be able to verify the saved artifacts.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
@@ -1020,7 +1014,7 @@ on behalf of older workbench implementations.
 
 ### Older progress integrations
 
-The helper-derived `kind: "preflight"` event, `config_preflight.py` helper, and
+The helper-derived `kind: "preflight"` event, preflight helper, and
 custom capability registries are retired. This includes the `preflightChecks`
 progress-tool input and workbench `--preflight-issues-json` /
 `--preflight-issues-json-stdin` arguments. Scans use available runtime tools and

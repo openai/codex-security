@@ -1,31 +1,31 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, rmdirSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
-import { DeepRequiresPython } from "./deep-coordinator";
+import {
+  discardEmptyScanDirectory,
+  launchBinding,
+  inspectScanTarget,
+  recheckScanTarget,
+  RetryStart,
+  retryScanStart,
+} from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
 import { registrationTarget } from "./registration-target";
 import {
   createScanDirectory,
   filesystemId,
   insertRunningScan,
-  needsFeedback,
   saved,
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
-import { inspectScanTarget, recheckScanTarget } from "./scan-start";
 import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
 import { transaction } from "./transaction";
-import { targetBinding } from "./workspace-setup";
 
-export const launch = begin.omit({ scanId: true, claimToken: true }).extend({
+export const launch = begin.omit({ scanId: true }).extend({
   targetPath: z.string(),
-  scope: z.string().optional(),
   scanRoot: upsert.shape.promptPath,
-  userContextStdin: z.boolean().optional(),
-  userContext: z.string().optional(),
-  confirmedConcurrentScanId: z.array(z.string()).optional(),
 });
 
 // Terminal results may be recovered by another thread until acknowledged.
@@ -51,12 +51,31 @@ export async function launchDeepScan<T>(
   result: (scanId: string, extra: Record<string, unknown>) => T,
   pluginRoot?: string,
 ) {
+  if (args.claimToken !== undefined)
+    throw new Error("claim-token is only valid with scan-id.");
+  return retryScanStart(db, () =>
+    attemptLaunch(db, decode, args, result, pluginRoot),
+  );
+}
+
+async function attemptLaunch<T>(
+  db: DatabaseSync,
+  decode: TextDecoder,
+  args: z.infer<typeof launch>,
+  result: (scanId: string, extra: Record<string, unknown>) => T,
+  pluginRoot?: string,
+) {
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
+  const checkCurrent = () => {
+    if (before !== version())
+      throw new RetryStart(
+        "The selected scan target changed while the scan was starting. Try again.",
+      );
+  };
   const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
-  if (!inspected) throw new DeepRequiresPython();
   const {
     setup: { target, scope },
     tools,
@@ -75,22 +94,20 @@ export async function launchDeepScan<T>(
   });
   if (existing) {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      if (version() !== before) throw new DeepRequiresPython();
+      checkCurrent();
       const scanId = String(existing.id);
-      return result(
+      const extra = beginRegistered(db, decode, {
         scanId,
-        beginRegistered(db, decode, {
-          scanId,
-          threadId,
-          modelThreadId: args.modelThreadId,
-          joinOnly: args.joinOnly,
-          workflowVersion: args.workflowVersion,
-          model: args.model,
-          reasoningEffort: args.reasoningEffort,
-          serviceTier: args.serviceTier,
-          deepScanProjectJson: args.deepScanProjectJson,
-        }),
-      );
+        threadId,
+        modelThreadId: args.modelThreadId,
+        joinOnly: args.joinOnly,
+        workflowVersion: args.workflowVersion,
+        model: args.model,
+        reasoningEffort: args.reasoningEffort,
+        serviceTier: args.serviceTier,
+        deepScanProjectJson: args.deepScanProjectJson,
+      });
+      return "newScanTarget" in extra ? extra : result(scanId, extra);
     });
   }
   const userContext = optionalText(args.userContext);
@@ -99,16 +116,16 @@ export async function launchDeepScan<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = targetBinding(db, target, tools);
-  if (!binding) throw new DeepRequiresPython();
+  const binding = launchBinding(db, inspected, checkCurrent);
   const identity = await registrationTarget(
     { target, tools, git },
     { kind: "repository" },
     [scope],
   );
-  if (!identity) throw new DeepRequiresPython();
+  if (!identity)
+    throw new Error("Could not snapshot the selected working-tree changes.");
   await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
-    inspectScanTarget(db, { ...args, mode: "deep" }),
+    inspectScanTarget(db, { ...args, mode: "deep" }, checkCurrent),
   );
   let scanDir: string | undefined;
   try {
@@ -126,7 +143,7 @@ export async function launchDeepScan<T>(
         );
       // A concurrent launch or checkout repair invalidates the admission and
       // owner checks. Retry through the workbench before publishing any state.
-      if (before !== version()) throw new DeepRequiresPython();
+      checkCurrent();
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
@@ -143,7 +160,10 @@ export async function launchDeepScan<T>(
           threadId,
         );
       if (previous) {
-        if (previous.target_id !== binding.id) throw new DeepRequiresPython();
+        if (previous.target_id !== binding.id)
+          throw new Error(
+            "The saved scan no longer matches the selected repository checkout.",
+          );
         const config = JSON.parse(String(previous.deep_scan_config_json));
         return result(String(previous.id), {
           startDisposition: "joined",
@@ -155,7 +175,6 @@ export async function launchDeepScan<T>(
       const consent = pending();
       if (consent) return consent;
       const config = deepSetup(args.deepScanProjectJson);
-      if (!config || needsFeedback(db, binding)) throw new DeepRequiresPython();
       const model = optionalText(args.model, 200);
       const now = timestamp(),
         workspaceId = randomUUID(),
@@ -217,9 +236,7 @@ export async function launchDeepScan<T>(
       });
     });
   } catch (error) {
-    if (scanDir) rmdirSync(scanDir);
-    if ((error as { errcode?: number }).errcode === 5)
-      throw new DeepRequiresPython();
+    discardEmptyScanDirectory(scanDir);
     throw error;
   }
 }

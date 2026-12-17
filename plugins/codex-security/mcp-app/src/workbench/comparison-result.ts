@@ -32,21 +32,55 @@ export function posixPath(value: string) {
   );
 }
 
-// Python fnmatchcase permits '*' and '?' to span directory separators.
-// Character classes are deferred at admission. Keep wildcard matching free
-// of untrusted regular expressions and exponential backtracking.
-function glob(name: string, pattern: string) {
+// Wildcards span path separators. Parse bracket classes once so retries
+// after '*' never compile user-provided regular expressions.
+export function glob(name: string, pattern: string) {
   const target = Array.from(name),
-    tokens = Array.from(pattern);
+    source = Array.from(pattern);
+  const tokens: ("*" | ((value: string) => boolean))[] = [];
+  const last = source.lastIndexOf("]");
+  for (let i = 0; i < source.length; i++) {
+    const token = source[i];
+    if (token === "*") {
+      tokens.push("*");
+      continue;
+    }
+    if (token === "[") {
+      const negate = source[i + 1] === "!";
+      const start = i + 1 + Number(negate);
+      // A closing bracket as the first member is a literal.
+      const from = start + Number(source[start] === "]");
+      if (from <= last) {
+        const end = source.indexOf("]", from);
+        const ranges: [number, number][] = [];
+        for (let j = start; j < end; j++) {
+          const low = source[j].codePointAt(0)!;
+          if (j + 2 < end && source[j + 1] === "-") j += 2;
+          ranges.push([low, source[j].codePointAt(0)!]);
+        }
+        tokens.push((value) => {
+          const point = value.codePointAt(0)!;
+          return (
+            ranges.some(([left, right]) => left <= point && point <= right) !==
+            negate
+          );
+        });
+        i = end;
+        continue;
+      }
+    }
+    tokens.push((value) => token === "?" || token === value);
+  }
   let i = 0,
     j = 0,
     star = -1,
     retry = 0;
   while (i < target.length) {
-    if (tokens[j] === "*") {
+    const token = tokens[j];
+    if (token === "*") {
       star = j++;
       retry = i;
-    } else if (tokens[j] === "?" || tokens[j] === target[i]) {
+    } else if (token?.(target[i])) {
       i++;
       j++;
     } else if (star >= 0) {

@@ -4,12 +4,9 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import Papa from "papaparse";
 import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
-import { runNodePython } from "./support/python-probe.js";
-import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
-const cli = join(import.meta.dir, "../../../examples/tenable-one/capture.py");
-const python = useTestPython();
+const cli = join(import.meta.dir, "../../../examples/tenable-one/capture.mts");
 const temporary = createTemporaryDirectoriesSync(true);
 afterEach(temporary.cleanup);
 
@@ -58,44 +55,29 @@ function capture(
     ...files,
     ...flags,
   ];
-  const result = runNodePython(python()!, [
-    "-X",
-    "utf8",
-    cli,
-    ...args,
-    "--output",
-    path,
-  ]);
+  const result = spawnSync(
+    "node",
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--experimental-strip-types",
+      cli,
+      ...args,
+      "--output",
+      path,
+    ],
+    { encoding: "utf8" },
+  );
   if (result.error) throw result.error;
-  if (process.platform === "linux") {
-    const nativePath = join(directory, "node-" + output);
-    const native = spawnSync(
-      "node",
-      [
-        "--experimental-strip-types",
-        cli.replace(/py$/u, "mts"),
-        ...args,
-        "--output",
-        nativePath,
-      ],
-      { encoding: "utf8" },
-    );
-    expect(native.status, native.stderr).toBe(result.status);
-    if (typeof expected === "string") expect(native.stderr).toContain(expected);
-    expect(
-      existsSync(nativePath) ? readFileSync(nativePath) : undefined,
-    ).toStrictEqual(bytes());
-    if (native.status === 0)
-      expect(statSync(nativePath).mode & 0o777).toBe(0o600);
-  }
   if (typeof expected === "string") {
     expect(result.status, result.stderr).toBe(1);
-    expect(result.stderr).toStartWith("capture.py: ");
+    expect(result.stderr).toStartWith("capture.mts: ");
     expect(result.stderr).toContain(expected);
     expect(bytes()).toStrictEqual(previous);
     return;
   }
   expect(result.status, result.stderr).toBe(0);
+  if (process.platform !== "win32")
+    expect(statSync(path).mode & 0o777).toBe(0o600);
   expect(JSON.parse(readFileSync(path, "utf8"))).toStrictEqual({
     ...selection,
     findings: expected,

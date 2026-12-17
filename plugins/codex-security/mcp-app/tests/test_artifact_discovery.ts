@@ -15,6 +15,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -26,7 +27,6 @@ const {
   define: bundledMcpDefine("server"),
 });
 const windows = process.platform === "win32";
-const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
 async function fixture(
   t: TestContext,
@@ -218,7 +218,7 @@ test(
 );
 
 test(
-  "source reads happen outside the request thread without a Python installation",
+  "source reads happen outside the request thread",
   { skip: windows },
   async (t) => {
     const { context, repo } = await sources(t);
@@ -245,13 +245,10 @@ test(
     );
     syncBuiltinESMExports();
     try {
-      assert.deepEqual(
-        await record(
-          { candidates: [candidate] },
-          { ...context, pythonCommand: path.join(repo, "missing-python") },
-        ),
-        { operation: "replace", candidatesRecorded: 1 },
-      );
+      assert.deepEqual(await record({ candidates: [candidate] }, context), {
+        operation: "replace",
+        candidatesRecorded: 1,
+      });
     } finally {
       t.mock.restoreAll();
       syncBuiltinESMExports();
@@ -293,7 +290,6 @@ async function gitFixture(t: TestContext, paths: string[]) {
   ) {
     return {
       ...f.context,
-      pluginRoot,
       mode: "diff",
       targetContract: { diffTarget: { kind, baseRevision, headRevision } },
     };
@@ -318,7 +314,7 @@ async function gitFixture(t: TestContext, paths: string[]) {
   async function reject(
     context: ArtifactContext,
     locations: Source[],
-    reason: RegExp | { code: string },
+    reason: RegExp,
   ) {
     const before = await readFile(f.ledger);
     await assert.rejects(write(context, locations), reason);
@@ -397,15 +393,20 @@ test("revision diffs use the selected head and deleted base blobs after the chec
     /candidate input row 1: path: expected a repository-relative path without traversal/,
   );
   await reject(
-    { ...range, pythonCommand: path.join(repo, "missing-python") },
-    [changed],
-    { code: "ENOENT" },
-  );
-  await reject(
     select("range", "missing-revision", head),
     [changed],
     /fatal: (?:ambiguous argument|bad revision)/,
   );
+
+  // A missing Git executable must not make revision scans read the checkout.
+  t.after(
+    replaceEnvironment({ CODEX_SECURITY_GIT: path.join(repo, "missing-git") }),
+  );
+  await reject(range, [changed], /Git exited with status 127/);
+  const localGit = path.join(repo, windows ? "git.exe" : "git");
+  await writeFile(localGit, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  process.env.CODEX_SECURITY_GIT = localGit;
+  await reject(range, [changed], /must stay outside the protected repository/);
 });
 
 test("working diffs distinguish live sources from deleted, ignored and metadata paths", async (t) => {

@@ -67,7 +67,6 @@ test.each(["CLI", "SDK"] as const)(
       { pluginPath: await copyCredentialTestPlugin(root) },
       {
         environment,
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scanDir,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) => {

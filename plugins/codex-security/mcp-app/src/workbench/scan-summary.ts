@@ -1,11 +1,11 @@
-import type { SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   compareCodePoints,
   parseJson,
   requireFiniteNumbers,
 } from "../helpers/json.ts";
 import { isRecord } from "../record.ts";
-import { completionTime } from "./migrations.ts";
+import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
 const textColumns = [
@@ -48,21 +48,31 @@ export const scanSummaryColumns = `${textColumns},
 const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
 
 export function scanStartKey(timestamp: string): string | null {
-  const time = completionTime(timestamp);
-  if (time === "legacy" || time === null) return time;
+  const time = historicalTime(timestamp);
+  if (time === null) return null;
   return (
     String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
   );
 }
 
-export function latestActivity(
-  scan: string,
-  progress: string,
-): string | undefined {
+// The index compares datetime values at microsecond precision. Feedback
+// source ranking uses the original timestamps, including finer fractions.
+export function microsecondKey(key: string) {
+  const [seconds, fraction] = key.split(".");
+  return seconds + fraction.slice(0, 6).padEnd(6, "0");
+}
+
+// Use the same precise time keys for SQL pagination and in-memory summaries.
+export function registerScanTime(database: DatabaseSync, decoder: TextDecoder) {
+  database.function("scan_time", { deterministic: true }, (value) =>
+    value === null ? null : scanStartKey(decoder.decode(value as Uint8Array)),
+  );
+}
+
+export function latestActivity(scan: string, progress: string) {
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
-  if (a === "legacy" || b === "legacy") return;
   if (a === b) return compareCodePoints(scan, progress) >= 0 ? scan : progress;
   return a > b ? scan : progress;
 }
@@ -92,7 +102,6 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     String(row.updated_at),
     String(row.progress_updated_at),
   );
-  if (updatedAt === undefined) return;
   const summary = {
     completedAt: row.completed_at,
     logCompletedAt: row.log_completed_at,

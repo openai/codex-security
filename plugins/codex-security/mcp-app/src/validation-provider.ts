@@ -278,7 +278,6 @@ async function completedScanValidation(
               "get-scan",
               { scanId, checkTarget: true },
               undefined,
-              undefined,
               signal,
             );
             if (sharingBlocked(configurationPath(scanId)))

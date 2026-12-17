@@ -3,10 +3,8 @@ import { appendFile, cp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const python = useTestPython();
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("contract-receipts-");
 afterEach(cleanup);
@@ -16,26 +14,28 @@ async function example(name: string) {
   await cp(join(PLUGIN_ROOT, "examples", name), dir, { recursive: true });
   const path = join(dir, "scan-manifest.json");
   const original = await readFile(path, "utf8");
-  function compare(status = 2, structured = true) {
+  function compare(reason?: string, location?: string, structured = true) {
     const args = ["--scan-dir", dir, ...(structured ? ["--json-errors"] : [])];
-    const ref = spawnSync(
-      python()!,
-      [
-        "-I",
-        "-B",
-        join(PLUGIN_ROOT, "scripts/validate_scan_contract.py"),
-        ...args,
-      ],
-      { encoding: "utf8" },
-    );
     const actual = spawnSync(
       Bun.which("node")!,
       [join(PLUGIN_ROOT, "mcp/helpers.mjs"), "validate-scan-contract", ...args],
       { encoding: "utf8" },
     );
-    expect(ref.status, ref.stderr).toBe(status);
+    const status = reason ? 2 : 0;
     expect(actual.status, actual.stderr).toBe(status);
-    expect(actual.stdout.trimEnd()).toBe(ref.stdout.trimEnd());
+    if (reason && !structured) expect(actual.stdout).toBe("");
+    else
+      expect(JSON.parse(actual.stdout)).toEqual(
+        reason
+          ? { status: "invalid", reason, ...(location ? { location } : {}) }
+          : {
+              status: "valid",
+              scanDir: dir,
+              manifestPath: path,
+              reportPath: join(dir, "report.md"),
+              findingsPath: join(dir, "findings.json"),
+            },
+      );
     if (status)
       expect(actual.stderr).toStartWith("scan contract validation failed:");
     else expect(actual.stderr).toBe("");
@@ -52,32 +52,37 @@ test("standalone validation preserves terminal receipts and legacy artifact fail
   const { dir, compare, original, path, edit } = await example(
     "legacy-completed-scan",
   );
-  compare(0, false);
+  compare(undefined, undefined, false);
   expect(await readFile(path, "utf8")).toBe(original);
   const file = join(dir, "findings.json");
   await appendFile(file, "\n");
-  compare();
+  compare("artifact_digest_mismatch", "findings.json");
   await writeFile(file, "{}");
-  compare();
+  compare("artifact_digest_mismatch", "findings.json");
   await writeFile(file, "{");
-  compare();
+  compare("invalid_json", "findings.json");
   await rm(file);
-  compare();
+  compare("missing_artifact", "findings.json");
   await edit({
     artifacts: JSON.parse(original).scan.artifacts.filter(
       (entry: { path: string }) => entry.path !== "findings.json",
     ),
   });
-  compare();
+  compare("missing_artifact_record", "findings.json");
 }, 120000);
 
 test("inline validation preserves completion fields and omits private paths from rejection stdout", async () => {
   const { dir, compare, original, path, edit } =
     await example("completed-scan");
-  compare(0);
+  compare();
   for (const field of ["completedAt", "status", "mode", "review"]) {
     await edit({ [field]: undefined });
-    compare();
+    compare(
+      "missing_required_field",
+      (["completedAt", "status"].includes(field)
+        ? "manifest.scan."
+        : "scan-manifest.schema.scan.") + field,
+    );
   }
   for (const field of [
     "producer",
@@ -87,12 +92,12 @@ test("inline validation preserves completion fields and omits private paths from
     "coverageRef",
   ]) {
     await edit({ [field]: null });
-    compare();
+    compare("missing_required_field");
   }
   await edit({ target: [] });
-  compare();
+  compare("invalid_required_field");
   await edit({ status: [] });
-  compare();
+  compare("invalid_required_field", "manifest.scan.status");
   const scan = JSON.parse(original).scan;
   await edit({
     artifacts: [
@@ -104,13 +109,13 @@ test("inline validation preserves completion fields and omits private paths from
       },
     ],
   });
-  compare();
+  compare("missing_artifact");
   await edit({ target: { ...scan.target, kind: "unknown" } });
-  compare();
+  compare("validation_failed");
   await writeFile(path, original);
   await rm(join(dir, "report.md"));
-  compare(2, false);
-  compare();
+  compare("missing_artifact", undefined, false);
+  compare("missing_artifact", "report.md");
 }, 120000);
 
 test("the installed launcher validates a scan without Python", () => {

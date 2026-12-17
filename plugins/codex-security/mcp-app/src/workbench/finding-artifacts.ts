@@ -5,18 +5,13 @@ import { ancestors, lstat } from "../helpers/inventory-paths";
 import { decodeUtf8 } from "../helpers/utf8";
 import { isRecord } from "../record";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 
 type Root = ReturnType<typeof openScanReadRoot>;
 type File = NonNullable<ReturnType<Root["openFile"]>>;
 
 function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
-  if (
-    process.platform !== "linux" ||
-    !scanDir.isWellFormed() ||
-    resolve(scanDir) !== scanDir
-  )
-    return;
+  if (!scanDir.isWellFormed() || resolve(scanDir) !== scanDir) return;
   try {
     const root = openScanReadRoot(scanDir, true);
     try {
@@ -28,7 +23,7 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
       root.close();
     }
   } catch {
-    // Defer inaccessible directories, unsupported paths and concurrent changes.
+    // Never expose artifacts through inaccessible or replaced directories.
     return;
   }
 }
@@ -36,8 +31,9 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
 // Remediation patches and top-level artifact paths require a trusted scan
 // directory. The writeup and feedback lists check only local file identity.
 export function trustedRoot(scanDir: string, root: Root) {
-  const uid = process.geteuid!();
-  if (root.verify().uid !== BigInt(uid)) return false;
+  const uid = process.geteuid?.();
+  const current = root.verify();
+  if (uid !== undefined && current.uid !== BigInt(uid)) return false;
   for (const parent of ancestors(dirname(scanDir))) {
     if (scanParentProblem(lstat(parent), uid)) return false;
   }
@@ -138,7 +134,7 @@ function readPatch(file: File, expectedDigest: string) {
   if ("sha256:" + digest.digest("hex") !== expectedDigest) return noPatch;
   const previewTruncated = size > previewBytes;
   let head = preview.subarray(0, size);
-  // Python's incremental decoder buffers an incomplete surrogate encoding.
+  // Keep incomplete surrogate encodings out of a truncated preview.
   const surrogate =
     previewTruncated && head.at(-2) === 0xed && (head.at(-1)! & 0xe0) === 0xa0;
   if (surrogate) head = head.subarray(0, -2);
@@ -161,9 +157,9 @@ function readPatch(file: File, expectedDigest: string) {
 
 function openFile(root: Root, path: string) {
   try {
-    return root.openFile(trackingPortableRelativePath(path, "scan artifact"));
+    return root.openFile(portableRelativePath(path, "scan artifact"));
   } catch {
-    // Python omits files it cannot open as portable, scan-local regular files.
+    // Only include portable, scan-local regular files.
     return null;
   }
 }
@@ -231,7 +227,7 @@ export function artifactPaths(
       let entries;
       try {
         entries = root.readDirectory(
-          trackingPortableRelativePath(dir, "poc directory"),
+          portableRelativePath(dir, "poc directory"),
         );
       } catch (error) {
         if (
@@ -242,7 +238,7 @@ export function artifactPaths(
           continue;
         throw error;
       }
-      // UTF-8 byte order agrees with Python's Unicode code-point order.
+      // UTF-8 byte order preserves Unicode code-point order.
       entries.sort((a, b) => a.name.compare(b.name));
       for (const entry of entries) {
         if (entry.isDirectory() && directories.length < 80) {

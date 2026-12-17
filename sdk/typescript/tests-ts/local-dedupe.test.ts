@@ -150,7 +150,7 @@ test.skipIf(process.platform === "win32")(
     const marker = join(f.root, "python-probed");
     await writeFile(
       python,
-      '#!/bin/sh\nprintf "probed" > "$TEST_PYTHON_PROBE"\nprintf "codex-security-python-ok\\n"\n',
+      '#!/bin/sh\nprintf "probed" > "$TEST_PYTHON_PROBE"\nexit 1\n',
       { mode: 0o700 },
     );
     const deps = {
@@ -166,12 +166,9 @@ test.skipIf(process.platform === "win32")(
     await f.dedupe(resumed);
     f.embed.mockClear();
     for (const options of [resumed, { workflowId: "fresh" }]) {
-      await expect(
-        f.dedupe(options, {
-          ...deps,
-          runWorkbench: rejecting("Repository Python reached workbench"),
-        }),
-      ).rejects.toThrow("PYTHON interpreter is unavailable or unusable");
+      expect((await f.dedupe(options, deps)).deduplicationStatus).toBe(
+        "completed",
+      );
     }
     expect(existsSync(marker)).toBe(false);
     expect(f.embed).not.toHaveBeenCalled();

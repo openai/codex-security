@@ -3,18 +3,16 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import {
   createRepositoryHistory,
   gitPath,
 } from "./workbench-repository-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 type Filters = Record<string, string | number | boolean>;
 
 test(
-  "Linux repository history matches Python across linked and missing checkouts",
+  "repository history follows linked and missing checkouts on Linux",
   {
     skip: process.platform !== "linux",
   },
@@ -59,58 +57,83 @@ test(
 
     const component = join(linked, "src");
     mkdirSync(component);
-    writeFileSync(join(component, "file.py"), "pass");
+    writeFileSync(join(component, "file.ts"), "export {};");
     const nested = await start(component, "2099-03-01T00:00:00Z");
     await compare(subdir, { preferWorktree: true }, [nested]);
 
     // A checkout can expose a real system executable through a local link.
     symlinkSync(gitPath, join(linked, "git"));
+    const checkoutPath = list(
+      { repository: targetPath },
+      {
+        ...process.env,
+        CODEX_SECURITY_GIT: undefined,
+        PATH: linked + ":/usr/bin",
+      },
+    );
     assert.deepEqual(
+      new Set(
+        checkoutPath.scans.map((scan: { scanId: string }) => scan.scanId),
+      ),
+      new Set([main, other]),
+    );
+
+    const db = openDatabase();
+    // A legacy target can lack a saved checkout root. Never execute an
+    // arbitrary PATH entry in this case, or hide unrelated Git history.
+    db.prepare(
+      "UPDATE security_targets SET git_checkout_root=NULL WHERE current_path=?",
+    ).run(component);
+    const legacy = (path: string) =>
       list(
         { repository: targetPath },
-        {
-          ...process.env,
-          CODEX_SECURITY_GIT: undefined,
-          PATH: linked + ":/usr/bin",
-        },
-      ),
-      { requiresPython: true },
-    );
+        { ...process.env, CODEX_SECURITY_GIT: undefined, PATH: path },
+      );
+    assert.deepEqual(legacy(linked + ":/usr/bin:/bin"), checkoutPath);
+    assert.throws(() => legacy(linked), /Could not verify the checkout/);
+    db.prepare(
+      "UPDATE security_targets SET git_checkout_root=? WHERE current_path=?",
+    ).run(linked, component);
 
     // Replacing the object store must not inherit the original Git generation.
     const objects = join(targetPath, ".git", "objects");
     renameSync(objects, objects + "-old");
     mkdirSync(objects);
-    assert.deepEqual(list({ repository: targetPath }), {
-      requiresPython: true,
-    });
+    assert.throws(
+      () => list({ repository: targetPath }),
+      /Could not verify the checkout/,
+    );
+    assert.deepEqual(
+      list({ repository: targetPath, skipUnverifiedRepository: true }),
+      { scans: [] },
+    );
     renameSync(objects + "-old", objects);
 
-    const db = openDatabase();
-    // A recorded migration can still need repair. A legacy completion in
-    // another scope can defer ordering of an otherwise ordinary local scan.
+    // An offset with fractional seconds in another scope must not prevent
+    // recovery of an unsequenced local completion.
     db.prepare("UPDATE scans SET completion_sequence=NULL WHERE id=?").run(
       main,
     );
     db.prepare(
       "UPDATE scans SET completed_at='2099-03-01T00:00:00+01:00:00.5' WHERE id=?",
     ).run(nested);
-    assert.deepEqual(
-      list({ repository: targetPath, status: "complete", limit: 1 }),
-      { requiresPython: true },
-    );
+    await compare(targetPath, { limit: 1 }, [main]);
     db.prepare("UPDATE scans SET completed_at=updated_at WHERE id=?").run(
       nested,
     );
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       main,
     );
-    assert.deepEqual(list({ repository: targetPath }), {
-      requiresPython: true,
-    });
+    assert.throws(
+      () => list({ repository: targetPath }),
+      /Could not verify the checkout/,
+    );
     db.prepare(
       "UPDATE scans SET target_inode=target_inode-1, repository_generation='wrong' WHERE id=?",
     ).run(main);
-    assert.deepEqual(list({ repository: alias }), { requiresPython: true });
+    assert.throws(
+      () => list({ repository: alias }),
+      /Could not verify the checkout/,
+    );
   },
 );

@@ -1,8 +1,7 @@
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 
-// The Python usage collector uses the plugin's required Node runtime to read
-// cold rollouts without requiring a separate Python compression dependency.
+// Decode compressed Codex rollouts using the plugin runtime.
 try {
   const path = process.argv[2];
   if (!path) throw new Error("A Codex rollout path is required.");

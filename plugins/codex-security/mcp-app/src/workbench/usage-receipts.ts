@@ -8,7 +8,7 @@ import { usageCounts } from "./rollout-snapshots";
 import {
   parseUsageJson,
   timestamp,
-  UsageRequiresPython,
+  UsageError,
   type Tokens,
 } from "./usage-values";
 
@@ -44,7 +44,7 @@ export function usageReceipts(
         .native(directory, { encoding: "buffer" })
         .equals(Buffer.from(directory))
     )
-      throw new UsageRequiresPython();
+      throw new UsageError();
     entries = readdirSync(directory).sort(compareCodePoints);
   } catch (error) {
     if (
@@ -54,8 +54,10 @@ export function usageReceipts(
       )
     )
       return result;
-    if (scan.mode === "deep") throw new UsageRequiresPython();
-    scan.warnings.add("session_usage_receipt_unavailable");
+    if (scan.mode === "deep") {
+      scan.warnings.add("worker_usage_receipt_unavailable");
+      missing.add("worker-receipts");
+    } else scan.warnings.add("session_usage_receipt_unavailable");
     return result;
   }
   for (const file of entries) {
@@ -65,11 +67,10 @@ export function usageReceipts(
     if (!session && (sessionsOnly || scan.mode !== "deep")) continue;
     try {
       const path = rolloutPath(join(directory, file));
-      if (!path || !attempt || file.includes("\ufffd"))
-        throw new UsageRequiresPython();
+      if (!path || !attempt || file.includes("\ufffd")) throw new UsageError();
       const bytes = readReceipt(path);
       if (bytes.subarray(0, 3).equals(Buffer.from("\ufeff")))
-        throw new UsageRequiresPython();
+        throw new UsageError();
       const receipt = parseUsageJson(bytes);
       if (
         !isRecord(receipt) ||
@@ -84,16 +85,16 @@ export function usageReceipts(
             : ["discovery", "compare", "dedup"]
         ).includes(receipt.kind as string)
       )
-        throw new UsageRequiresPython();
+        throw new UsageError();
       const started = timestamp(receipt.startedAt);
       const updated = timestamp(receipt.observedAt);
       if (started === undefined || updated === undefined)
-        throw new UsageRequiresPython();
+        throw new UsageError();
       if (started < begin || started > end) continue;
       if (!session) scope.add(`worker-attempt:${attempt}`);
       const id = receipt.threadId;
       if (typeof id !== "string" || !id) {
-        if (session) throw new UsageRequiresPython();
+        if (session) throw new UsageError();
         missing.add(`worker-attempt:${attempt}`);
         continue;
       }
@@ -102,7 +103,7 @@ export function usageReceipts(
       scope.add(`thread:${id}`);
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
-        if (!session) missing.add(id);
+        if (!session) missing.add(`thread:${id}`);
         continue;
       }
       const previous = receipts.get(id);
@@ -113,9 +114,12 @@ export function usageReceipts(
       )
         receipts.set(id, { tokens, updated });
     } catch {
-      // Retain the existing fallback for malformed worker attempts.
-      if (!session) throw new UsageRequiresPython();
-      scan.warnings.add("session_usage_receipt_unavailable");
+      // One damaged attempt must not erase other measurements.
+      if (session) scan.warnings.add("session_usage_receipt_unavailable");
+      else {
+        scan.warnings.add("worker_usage_receipt_unavailable");
+        missing.add("worker-attempt:" + attempt);
+      }
     }
   }
   return result;

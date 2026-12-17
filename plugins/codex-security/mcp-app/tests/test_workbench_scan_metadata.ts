@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { fixturePython } from "./support/python.ts";
-import { runWorkbenchPython } from "./support/python-migrations.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
@@ -33,7 +32,7 @@ function fixture(t: TestContext, path?: string) {
   return db;
 }
 
-test("Node and Python return the public recipe and rename only the requested scan", async (t) => {
+test("Metadata updates return the public recipe and rename only the requested scan", async (t) => {
   const path = join(
     await temporary.create("scan-metadata-"),
     "workbench.sqlite3",
@@ -56,25 +55,19 @@ test("Node and Python return the public recipe and rename only the requested sca
   const name = "\u001c\u0085  " + label + "\u3000";
   const renamed = renameScan(db, "urn:uuid:" + id, name);
   assert.deepEqual(renamed, { scanId: id, name: label });
-  runWorkbenchPython(
-    `
-import json, sqlite3, sys
-from workbench_db import require_scan
-from workbench_scan_history import rename_scan, scan_recipe
-
-saved, public, name, renamed = json.load(sys.stdin)
-with sqlite3.connect(sys.argv[1]) as db:
-    db.row_factory = sqlite3.Row
-    scan = require_scan(db, sys.argv[2])
-    assert scan["recipe_json"] == saved
-    assert scan["name"] == renamed["name"] and scan["updated_at"] == "updated"
-    assert require_scan(db, scan["parent_scan_id"])["name"] is None
-    assert scan_recipe(scan) == public
-    assert rename_scan(db, scan, name) == renamed
-`,
-    [path, prefix],
-    stringifyJson([saved, publicRecipe, name, renamed]),
+  const reader = openRaw(t, path);
+  const savedRow = reader
+    .prepare("SELECT recipe_json,name,updated_at FROM scans WHERE id=?")
+    .get(id)!;
+  assert.equal(savedRow.recipe_json, saved);
+  assert.equal(savedRow.name, label);
+  assert.equal(savedRow.updated_at, "updated");
+  assert.equal(
+    reader.prepare("SELECT name FROM scans WHERE id=?").get(parent)?.name,
+    null,
   );
+  assert.deepEqual(readScanRecipe(reader, prefix), publicRecipe);
+  assert.deepEqual(renameScan(reader, id, name), renamed);
 });
 
 test("scan metadata rejects missing, ambiguous and invalid input without changing the name", (t) => {
@@ -127,54 +120,94 @@ test("UTF-16 databases decode recipe text in the database encoding and keep UTF-
   }
 });
 
-const skip = process.platform !== "linux" || !existsSync("/usr/bin/flock");
+test("portable completion locks serialize callers and release on failure", async () => {
+  const { withScanCompletionLock } = (await importSource(
+    "src/workbench/completion-lock.ts",
+    { define: { "process.platform": JSON.stringify("darwin") } },
+  )) as typeof import("../src/workbench/completion-lock.ts");
+  const state = await temporary.create("portable-lock-");
+  await assert.rejects(
+    withScanCompletionLock(state, id.toUpperCase(), async () => {
+      const contender = spawnSync(process.execPath, [
+        "-e",
+        `
+        const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+        db.exec("PRAGMA busy_timeout = 0");
+        try {
+          db.exec("BEGIN EXCLUSIVE");
+        } catch (error) {
+          if (error.errcode === 5) process.exit(5);
+          throw error;
+        }
+        db.close();
+        `,
+        join(state, "completion-locks", id + ".lock.sqlite"),
+      ]);
+      assert.equal(contender.status, 5, contender.stderr.toString());
+      assert.equal(await withScanCompletionLock(state, parent, () => 42), 42);
+      throw new Error("interrupted");
+    }),
+    /interrupted/,
+  );
+  let active = false;
+  const native = (await importSource(
+    "src/workbench/completion-lock.ts",
+  )) as typeof import("../src/workbench/completion-lock.ts");
+  const publish = (lock: typeof withScanCompletionLock) =>
+    lock(state, id, async () => {
+      assert.equal(active, false);
+      active = true;
+      await delay(20);
+      active = false;
+    });
+  await Promise.all([
+    publish(withScanCompletionLock),
+    publish(native.withScanCompletionLock),
+  ]);
+});
+
+test("budget increases retain private recipe data and reject invalid updates", async (t) => {
+  const state = await temporary.create("budget-");
+  const db = fixture(t, join(state, "workbench.sqlite3"));
+  const update = (maxCostUsd: number, scanId = id.toUpperCase()) =>
+    setScanCostLimit(db, state, { scanId, maxCostUsd });
+  await assert.rejects(update(5, id.slice(0, 8)), /scan-id must be a UUID/);
+  await assert.rejects(update(5), /Only a running CLI scan/);
+  const save = db.prepare(
+    "UPDATE scans SET status = 'running', recipe_json = ? WHERE id = ?",
+  );
+  for (const invalid of ["{}", '{"maxCostUsd":true}', '{"maxCostUsd":"3"}']) {
+    save.run(invalid, id);
+    await assert.rejects(update(5), /must exceed the current limit/);
+  }
+  const recipe = {
+    maxCostUsd: 3,
+    _codexSecurityFileScopes: ["private/λ"],
+    _codexSecurityHostedScanId: "private",
+    config: { large: 9007199254740993n },
+  };
+  const stored = stringifyJson(recipe, 0);
+  save.run(stored, id);
+  for (const value of [0, -1, Infinity, NaN])
+    await assert.rejects(update(value), /positive finite USD amount/);
+  await assert.rejects(update(3), /must exceed the current limit/);
+  const row = () =>
+    db
+      .prepare("SELECT updated_at, recipe_json FROM scans WHERE id = ?")
+      .get(id)!;
+  assert.equal(row().recipe_json, stored);
+  assert.equal(row().updated_at, "updated");
+  assert.deepEqual(await update(4.25), { scanId: id, maxCostUsd: 4.25 });
+  assert.notEqual(row().updated_at, "updated");
+  assert.equal(
+    row().recipe_json,
+    stringifyJson({ ...recipe, maxCostUsd: 4.25 }, 0),
+  );
+});
 
 test(
-  "budget increases retain private recipe data and reject invalid updates",
-  { skip },
-  async (t) => {
-    const state = await temporary.create("budget-");
-    const db = fixture(t, join(state, "workbench.sqlite3"));
-    const update = (maxCostUsd: number, scanId = id.toUpperCase()) =>
-      setScanCostLimit(db, state, { scanId, maxCostUsd });
-    await assert.rejects(update(5, id.slice(0, 8)), /scan-id must be a UUID/);
-    await assert.rejects(update(5), /Only a running CLI scan/);
-    const save = db.prepare(
-      "UPDATE scans SET status = 'running', recipe_json = ? WHERE id = ?",
-    );
-    for (const invalid of ["{}", '{"maxCostUsd":true}', '{"maxCostUsd":"3"}']) {
-      save.run(invalid, id);
-      await assert.rejects(update(5), /must exceed the current limit/);
-    }
-    const recipe = {
-      maxCostUsd: 3,
-      _codexSecurityFileScopes: ["private/λ"],
-      _codexSecurityHostedScanId: "private",
-      config: { large: 9007199254740993n },
-    };
-    const stored = stringifyJson(recipe, 0);
-    save.run(stored, id);
-    for (const value of [0, -1, Infinity, NaN])
-      await assert.rejects(update(value), /positive finite USD amount/);
-    await assert.rejects(update(3), /must exceed the current limit/);
-    const row = () =>
-      db
-        .prepare("SELECT updated_at, recipe_json FROM scans WHERE id = ?")
-        .get(id)!;
-    assert.equal(row().recipe_json, stored);
-    assert.equal(row().updated_at, "updated");
-    assert.deepEqual(await update(4.25), { scanId: id, maxCostUsd: 4.25 });
-    assert.notEqual(row().updated_at, "updated");
-    assert.equal(
-      row().recipe_json,
-      stringifyJson({ ...recipe, maxCostUsd: 4.25 }, 0),
-    );
-  },
-);
-
-test(
-  "budget updates share Python's completion lock and see its committed changes",
-  { skip },
+  "budget updates share the completion lock with another process and see its committed changes",
+  { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
     const { withScanCompletionLock } = await importSource(
       "src/workbench/completion-lock.ts",
@@ -184,34 +217,32 @@ test(
     db.prepare(
       `UPDATE scans SET status = 'running', recipe_json = '{"maxCostUsd":1}' WHERE id = ?`,
     ).run(id);
-    const python = spawn(
-      fixturePython,
+    const locks = join(state, "completion-locks");
+    mkdirSync(locks, { mode: 0o700 });
+    const writer = spawn(
+      "/usr/bin/flock",
       [
-        "-I",
-        "-B",
-        "-c",
+        "-x",
+        join(locks, id + ".lock"),
+        process.execPath,
+        "-e",
         `
-import sys, sqlite3
-sys.path.insert(0, sys.argv[1])
-from workbench_db import scan_completion_lock, database_path
-with scan_completion_lock(sys.argv[2]), sqlite3.connect(database_path()) as db:
-    print("locked", flush=True)
-    sys.stdin.read()
-    db.execute("UPDATE scans SET status = 'complete' WHERE id = ?", (sys.argv[2],))
-`,
-        join(import.meta.dirname, "../../scripts"),
+      const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+      console.log("locked");
+      require("node:fs").readFileSync(0);
+      db.prepare("UPDATE scans SET status = 'complete' WHERE id = ?").run(process.argv[2]);
+      db.close();
+    `,
+        join(state, "workbench.sqlite3"),
         id,
       ],
-      {
-        env: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
-        stdio: ["pipe", "pipe", "inherit"],
-      },
+      { stdio: ["pipe", "pipe", "inherit"] },
     );
-    const exited = once(python, "close");
+    const exited = once(writer, "close");
     t.after(() => {
-      python.kill();
+      writer.kill();
     });
-    const [ready] = await Promise.race([once(python.stdout, "data"), exited]);
+    const [ready] = await Promise.race([once(writer.stdout, "data"), exited]);
     assert.equal(String(ready).trim(), "locked");
     const update = assert.rejects(
       setScanCostLimit(db, state, { scanId: id, maxCostUsd: 2 }),
@@ -220,21 +251,18 @@ with scan_completion_lock(sys.argv[2]), sqlite3.connect(database_path()) as db:
     // While the update waits, a different scan's lock is available and
     // remains exclusive after the flock subprocess exits.
     await withScanCompletionLock(state, parent.toUpperCase(), () => {
-      runWorkbenchPython(
-        `
-import fcntl
-with open(sys.argv[1], "r+") as lock:
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        pass
-    else:
-        raise AssertionError("Node did not retain the lock")
-`,
-        [join(state, "completion-locks", parent + ".lock")],
+      const contender = spawnSync("/usr/bin/flock", [
+        "-n",
+        join(locks, parent + ".lock"),
+        "true",
+      ]);
+      assert.equal(
+        contender.status,
+        1,
+        "The process did not retain the exclusive lock",
       );
     });
-    python.stdin.end();
+    writer.stdin.end();
     assert.equal((await exited)[0], 0);
     await update;
     assert.equal(readScanRecipe(db, id).recipe.maxCostUsd, 1);

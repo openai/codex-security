@@ -61,17 +61,21 @@ async function translateContractError<T>(
     return await operation(await contractHelper());
   } catch (error) {
     if (signal?.aborted) throw abortReason(signal);
-    if (error instanceof ContractValidationError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof Error && error.name === "SealedContractSchemaError")
-      throw new ContractSchemaError(message, { cause: error.cause });
-    throw new ContractValidationError(message, {
-      cause:
-        error instanceof Error && error.name === "SealedContractError"
-          ? error.cause
-          : error,
-    });
+    throw contractError(error);
   }
+}
+
+export function contractError(error: unknown) {
+  if (error instanceof ContractValidationError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && error.name === "SealedContractSchemaError")
+    return new ContractSchemaError(message, { cause: error.cause });
+  return new ContractValidationError(message, {
+    cause:
+      error instanceof Error && error.name === "SealedContractError"
+        ? error.cause
+        : error,
+  });
 }
 
 export async function digestScanFiles(
@@ -105,52 +109,6 @@ export async function loadContract(
   options: LoadContractOptions,
 ): Promise<LoadedContract> {
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
-}
-
-export interface SealedFindingsExport extends LoadedContract {
-  scanIdentity: { dev: bigint; ino: bigint };
-  findingsBytes: Buffer;
-  decimalFields: ReadonlyMap<object, ReadonlySet<string>>;
-  deferredCount: number | undefined;
-  deferredReasons: string[];
-}
-
-export async function readSealedFindingsExport(
-  scanDirectory: string,
-  signal?: AbortSignal,
-  findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
-  expectedManifestDigest?: string,
-): Promise<SealedFindingsExport> {
-  return translateContractError(signal, async (helper) => {
-    const {
-      findingsBytes,
-      decimalFields,
-      deferredReasons,
-      contract,
-      scanIdentity,
-    } = await helper.loadSealedContract(scanDirectory, {
-      profile: "findings-export",
-      findingsFormat,
-      expectedManifestDigest,
-      signal,
-    });
-    const { manifest, review } = contract as LoadedContract;
-    // Legacy SARIF lists each reason. Other legacy exports print the count.
-    // For inline reviews a missing count can be supplied by saved history.
-    const deferredCount = manifest.scan.coverageRef
-      ? findingsFormat === "sarif"
-        ? 0
-        : (review.deferredCount ?? 0)
-      : manifest.scan.review?.deferredCount;
-    return {
-      ...(contract as LoadedContract),
-      scanIdentity,
-      findingsBytes,
-      decimalFields,
-      deferredCount,
-      deferredReasons,
-    };
-  });
 }
 
 export async function loadContractWithScanDirectory(
@@ -216,32 +174,27 @@ export function safeScopePath(value: string): string {
   }
 }
 
-export async function readThreatModelExport(
-  scanDirectory: string,
-  signal?: AbortSignal,
-  expectedManifestDigest?: string,
-): Promise<{
-  scanIdentity: SealedFindingsExport["scanIdentity"];
-  contents: Buffer;
-  provenance: Record<string, unknown>;
-  threatModel: Record<string, unknown>;
-  unsealed: boolean;
-}> {
-  return translateContractError(signal, (helper) =>
-    helper.readThreatModelExport(scanDirectory, signal, expectedManifestDigest),
-  );
-}
-
 export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,
   signal?: AbortSignal,
+  pluginRoot?: string,
 ): Promise<string | null> {
-  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  // Bind the optional document to the manifest the SDK already validated.
   const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
   if (!digest) return null;
   const helper = await contractHelper();
+  if (!manifest.scan.threatModel) {
+    const historical = await helper.readThreatModelExport(
+      directory,
+      signal,
+      "sha256:" + digest,
+      pluginRoot,
+    );
+    return historical.path;
+  }
   const { threatModelPath } = await helper.loadSealedContract(directory, {
+    pluginRoot,
     profile: "threat-model",
     expectedManifestDigest: `sha256:${digest}`,
     signal,

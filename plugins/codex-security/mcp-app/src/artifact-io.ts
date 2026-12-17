@@ -15,6 +15,8 @@ export interface DiscoveryBoardContext {
  */
 export interface ArtifactContext {
   root: string;
+  /** The owning scan directory when recovering a saved worker layout. */
+  scanRoot?: string;
   repoRoot: string;
   layout: "scan" | "worker";
   discoveryBoard?: DiscoveryBoardContext;
@@ -24,7 +26,6 @@ export interface ArtifactContext {
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
   pluginRoot?: string;
-  pythonCommand?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
   handoffClaimToken?: string;

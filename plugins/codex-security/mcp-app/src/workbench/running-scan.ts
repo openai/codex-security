@@ -1,11 +1,14 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { contains } from "./scan-archive";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
-import { scanParentProblem } from "../scan-read-root";
+import { reviewedFeedback } from "./scan-feedback";
+import { stringifyJson } from "../helpers/json";
+import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
 import type { registrationTarget } from "./registration-target";
 import type { targetBinding } from "./workspace-setup";
 
@@ -29,24 +32,21 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must stay within the scan root.",
     );
-  const suffix = relative(repository, parent);
-  if (suffix !== ".." && !suffix.startsWith("../"))
+  if (contains(repository, parent))
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );
   for (const path of [...ancestors(parent)].reverse()) {
     if (!lstatSync(path, { throwIfNoEntry: false }))
       mkdirSync(path, { mode: 0o700 });
-    const problem = scanParentProblem(lstatSync(path), process.geteuid!());
+    const problem = scanParentProblem(lstatSync(path), process.geteuid?.());
     if (problem) throw new Error(`Scan output parent ${problem}.`);
   }
   const date = timestamp.replace(/[-:]|\.\d+/gu, "");
   return mkdtempSync(join(parent, segment(revision) + "_" + date + "_"));
 }
 
-// Python publishes historical dismissals in the new scan directory.
-// Keep that write with the original registrar until it moves as a unit.
-export function needsFeedback(db: DatabaseSync, binding: Binding) {
+function needsFeedback(db: DatabaseSync, binding: Binding) {
   return !!db
     .prepare(
       `
@@ -192,4 +192,24 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   db.prepare(
     "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
   ).run(scanId, now, workspace);
+  if (!cli && needsFeedback(db, binding)) {
+    const { falsePositives } = reviewedFeedback(
+      db,
+      binding.generation ?? null,
+      scanId,
+      binding.id,
+    );
+    if (falsePositives.length) {
+      const root = openScanReadRoot(scanDir, true);
+      try {
+        root.publishFile(
+          "artifacts/01_context/false_positive_feedback.json",
+          Buffer.from(stringifyJson(falsePositives, 0) + "\n"),
+          true,
+        );
+      } finally {
+        root.close();
+      }
+    }
+  }
 }

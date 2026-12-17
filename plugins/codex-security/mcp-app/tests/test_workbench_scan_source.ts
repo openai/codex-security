@@ -81,10 +81,7 @@ test(
     db.prepare("UPDATE scans SET source_scopes_json = NULL WHERE id = ?").run(
       scanId,
     );
-    assert.equal(
-      sourceForScan(db, scanId)!.excerpt([location("other")]),
-      undefined,
-    );
+    assert.equal(sourceForScan(db, scanId)!.excerpt([location("other")]), null);
     db.prepare(
       "UPDATE scans SET target_inode = target_inode+1 WHERE id = ?",
     ).run(scanId);

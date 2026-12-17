@@ -1,49 +1,120 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 
-// A comparison may connect different finding IDs through several scans.
-// Both endpoints must be in the verified repository generation.
-function matchedFindings(database: DatabaseSync, generation?: string) {
-  const parents = new Map<string, string>();
-  function root(id: string): string {
-    while (parents.has(id)) {
-      const parent = parents.get(id)!;
-      const next = parents.get(parent) ?? parent;
-      parents.set(id, next);
-      id = next;
+export type ScanFilter = { clause: string; values: string[] };
+
+// Infer a legacy scan's group only when every saved generation for its
+// target agrees. Filter the original rows first, before inferring aliases.
+export function indexedScans(scope?: ScanFilter) {
+  return `WITH generations AS (
+    SELECT target_id, min(repository_generation) AS generation FROM scans
+    WHERE repository_generation IS NOT NULL GROUP BY target_id
+    HAVING count(DISTINCT repository_generation) = 1
+  ), selected AS (
+    SELECT scans.*, coalesce(scans.repository_generation, generations.generation,
+      'target:' || scans.target_id) AS group_key
+    FROM scans LEFT JOIN generations USING(target_id)
+    WHERE ${scope?.clause ?? "1"}
+  )`;
+}
+
+export class FindingAliases {
+  private parents = new Map<string, string>();
+  root(id: string) {
+    while (this.parents.has(id)) {
+      const next = this.parents.get(id)!;
+      if (id === next) break;
+      const parent = this.parents.get(next)!;
+      this.parents.set(id, parent);
+      id = parent;
     }
     return id;
   }
-  const key = (scope: string, id: string) => root(JSON.stringify([scope, id]));
-  const matches = database.prepare(`
-    SELECT json_array(sa.repository_generation, a.finding_id, b.finding_id) AS pair
-    FROM scan_comparison_matches m
-    JOIN finding_occurrences a ON a.id = m.before_occurrence_id
-    JOIN finding_occurrences b ON b.id = m.after_occurrence_id
-    JOIN scans sa ON sa.id = a.scan_id
-    JOIN scans sb ON sb.id = b.scan_id
-    WHERE sa.repository_generation = sb.repository_generation
-    ${generation ? "AND sa.repository_generation = ?" : ""}`);
-  for (const row of iterateRows(matches, generation ? [generation] : [])) {
-    const [scope, a, b] = JSON.parse(String(row.pair)) as [
-      string,
-      string,
-      string,
-    ];
-    const left = key(scope, a),
-      right = key(scope, b);
-    if (left !== right) parents.set(right, left);
+  link(a: string, b: string) {
+    const left = this.root(a),
+      right = this.root(b);
+    this.parents.set(left, left);
+    this.parents.set(right, left);
   }
-  return key;
+  groups() {
+    return [...Map.groupBy(this.parents.keys(), (id) => this.root(id)).values()]
+      .filter((group) => group.length > 1)
+      .map((group) => group.sort(compareCodePoints))
+      .sort((a, b) => compareCodePoints(a[0], b[0]));
+  }
+}
+
+// Foreign keys validate the pair and occurrences independently. Only use
+// links where each occurrence belongs to the recorded side of the pair.
+export const matchedOccurrences = `
+    FROM scan_comparison_matches m
+    JOIN finding_occurrences a ON a.id=m.before_occurrence_id AND a.scan_id=m.before_scan_id
+    JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id`;
+
+// A comparison may connect different finding IDs through several scans.
+// Require the same resolved group even on one target. A legacy scan has
+// no reliable generation when that target has been replaced. Cross-target
+// links also require explicit generations on both sides.
+function matchedFindings(
+  database: DatabaseSync,
+  entries: Map<string, Occurrence>,
+  scope?: ScanFilter,
+) {
+  const aliases = new FindingAliases();
+  const identity = (entry: Occurrence) =>
+    JSON.stringify([entry.generation, entry.finding]);
+  const siteSensitive = new Set<string>();
+  for (const entry of entries.values())
+    if (entry.lead) siteSensitive.add(identity(entry));
+  const matches = database.prepare(`
+    ${indexedScans(scope)} SELECT json_array(a.id, b.id) AS pair
+    ${matchedOccurrences}
+    JOIN selected sa ON sa.id = a.scan_id
+    JOIN selected sb ON sb.id = b.scan_id
+    WHERE sa.group_key = sb.group_key
+      AND (sa.target_id = sb.target_id OR sa.repository_generation = sb.repository_generation)`);
+  for (const row of iterateRows(matches, scope?.values ?? [])) {
+    const [a, b] = JSON.parse(String(row.pair)) as string[];
+    const before = entries.get(a)!;
+    const after = entries.get(b)!;
+    if (before.lead || after.lead) {
+      siteSensitive.add(identity(before));
+      siteSensitive.add(identity(after));
+    }
+    aliases.link(a, b);
+  }
+  // A lead and a Standard finding can reuse an ID for different callers.
+  // Only infer links by ID across those scans when the primary sites agree.
+  const location = database.prepare(`
+    SELECT json_array(relative_path, start_line) AS site FROM finding_locations
+    WHERE occurrence_id=? ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT 1`);
+  const first = new Map<string, string>();
+  for (const entry of entries.values()) {
+    const id = identity(entry);
+    const key = siteSensitive.has(id)
+      ? JSON.stringify([
+          entry.generation,
+          entry.finding,
+          location.get(entry.id)?.site,
+        ])
+      : id;
+    const prior = first.get(key);
+    if (prior === undefined) first.set(key, entry.id);
+    else aliases.link(prior, entry.id);
+  }
+  return (id: string) => JSON.stringify(aliases.root(id));
 }
 
 type Occurrence = {
   id: string;
   finding: string;
+  lead: number | null;
   severity: string;
   generation: string;
+  recorded: string | null;
+  targetId: string;
   scanId: string;
   created: string;
   started: string;
@@ -62,14 +133,7 @@ type Group = {
   scans: Map<string, string>;
 };
 
-// The index compares datetime values at microsecond precision. Feedback
-// source ranking uses the original timestamps, including finer fractions.
-export function microsecondKey(key: string) {
-  const [seconds, fraction] = key.split(".");
-  return seconds + fraction.slice(0, 6).padEnd(6, "0");
-}
-
-export function findingGroups(database: DatabaseSync, generation?: string) {
+export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const times = new Map<string, string>();
   const micros = new Map<string, string>();
   const compare = (a: string, b: string) => {
@@ -77,25 +141,35 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     const right = micros.get(b)!;
     return left === right ? 0 : left < right ? -1 : 1;
   };
-  const root = matchedFindings(database, generation);
   const groups = new Map<string, Group>();
   const rows = database.prepare(`
-    SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.repository_generation,
+    ${indexedScans(scope)} SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.group_key,'recorded',s.repository_generation,'targetId',s.target_id,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
-      'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status
-    ) AS history,
-    CASE WHEN json_valid(s.recipe_json) THEN
-      CASE WHEN json_array_length(s.recipe_json, '$.leadSources') AND json_valid(o.details_json)
-        THEN json_type(o.details_json, '$.provenance.lead') = 'object'
+      'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status,
+      'lead',CASE WHEN json_valid(s.recipe_json) THEN
+        CASE WHEN json_array_length(s.recipe_json, '$.leadSources') AND json_valid(o.details_json)
+          THEN json_type(o.details_json, '$.provenance.lead') = 'object'
+        END
       END
-    END AS is_lead
-    FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
-    LEFT JOIN finding_triage t ON t.occurrence_id = o.id
-    ${generation ? "WHERE s.repository_generation = ?" : ""}`);
-  for (const row of iterateRows(rows, generation ? [generation] : [])) {
-    // Python splits reused lead IDs by caller before applying comparisons.
-    if (row.is_lead) return;
+    ) AS history
+    FROM finding_occurrences o JOIN selected s ON s.id = o.scan_id
+    LEFT JOIN finding_triage t ON t.occurrence_id = o.id`);
+  const entries = new Map<string, Occurrence>();
+  for (const row of iterateRows(rows, scope?.values ?? [])) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
+    entries.set(entry.id, entry);
+  }
+  const root = matchedFindings(database, entries, scope);
+  const targets = new Map<string, string>();
+  const linked = new Set<string>();
+  for (const entry of entries.values()) {
+    if (scope || entry.recorded === null) continue;
+    const key = root(entry.id);
+    if (targets.has(key) && targets.get(key) !== entry.targetId)
+      linked.add(key);
+    targets.set(key, entry.targetId);
+  }
+  for (const entry of entries.values()) {
     for (const time of [
       entry.created,
       entry.started,
@@ -105,11 +179,20 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     ]) {
       if (time === null || times.has(time)) continue;
       const key = scanStartKey(time);
-      if (!key || key === "legacy") return;
+      if (!key) throw new Error("Could not order saved finding decisions.");
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
-    const key = root(entry.generation, entry.finding);
+    // An unbound decision can follow a same-target upgrade. Once a
+    // component spans multiple targets, only recorded generations can
+    // carry decisions between them.
+    const component = root(entry.id);
+    const key = linked.has(component)
+      ? JSON.stringify([
+          component,
+          entry.recorded ?? "target:" + entry.targetId,
+        ])
+      : component;
     let group = groups.get(key);
     if (!group) {
       group = {

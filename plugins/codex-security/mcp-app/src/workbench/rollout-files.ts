@@ -14,18 +14,16 @@ import { normalizePath } from "../helpers/helper-files";
 import { openScanReadRoot } from "../scan-read-root";
 import { createZstdDecompress } from "../session-decompression";
 import { stripScanText } from "./scan-text";
-import { UsageRequiresPython } from "./usage-values";
+import { expandHome } from "../helpers/resolve-security-md";
 
 function expand(path: string) {
-  if (path === "~" || path.startsWith("~/")) path = homedir() + path.slice(1);
-  else if (path.startsWith("~")) throw new UsageRequiresPython();
-  if (!path.isWellFormed()) throw new UsageRequiresPython();
-  return normalizePath(path);
+  if (!path.isWellFormed()) throw new Error("Invalid rollout path.");
+  return normalizePath(expandHome(path, homedir()));
 }
 
 function canonical(path: string): string {
   const resolved = realpathSync.native(path, { encoding: "buffer" });
-  if (!isUtf8(resolved)) throw new UsageRequiresPython();
+  if (!isUtf8(resolved)) throw new Error("Invalid state path.");
   return resolved.toString();
 }
 
@@ -43,10 +41,7 @@ export function stateDatabase(env: NodeJS.ProcessEnv): string | undefined {
   const setting = (name: string) => {
     const value = env[name];
     if (!value || !stripScanText(value)) return;
-    const path = expand(value);
-    if (!isAbsolute(path) || path.split("/").includes(".."))
-      throw new UsageRequiresPython();
-    return path;
+    return expand(value);
   };
   const explicit = setting("CODEX_STATE_DB");
   if (explicit) return readable(explicit) ? canonical(explicit) : undefined;
@@ -59,18 +54,24 @@ export function stateDatabase(env: NodeJS.ProcessEnv): string | undefined {
     if (!root) continue;
     let best: { path: string; version: bigint } | undefined;
     try {
-      for (const name of readdirSync(root)) {
+      const resolvedRoot = canonical(root);
+      for (const name of readdirSync(resolvedRoot)) {
         const match = /^state_(\p{Nd}+)\.sqlite$/u.exec(name);
         if (!match) continue;
-        const path = join(root, name);
+        const path = join(resolvedRoot, name);
         if (!readable(path)) continue;
-        if (!/^\d+$/u.test(match[1])) throw new UsageRequiresPython();
-        const version = BigInt(match[1]);
+        const version = BigInt(
+          match[1].replace(/[^\d]/gu, (digit) => {
+            // Decimal digit blocks are contiguous, with ten code points per set.
+            const point = digit.codePointAt(0)!;
+            let base = point;
+            while (/\p{Nd}/u.test(String.fromCodePoint(base - 1))) base--;
+            return String((point - base) % 10);
+          }),
+        );
         if (!best || version > best.version) best = { path, version };
-        else if (version === best.version) throw new UsageRequiresPython();
       }
-    } catch (error) {
-      if (error instanceof UsageRequiresPython) throw error;
+    } catch {
       continue;
     }
     if (best) return canonical(best.path);
@@ -80,17 +81,23 @@ export function stateDatabase(env: NodeJS.ProcessEnv): string | undefined {
 /** Native cold storage may replace an indexed JSONL file in place. */
 export function rolloutPath(value: unknown) {
   if (typeof value !== "string") return;
-  let path = expand(value);
-  if (!isAbsolute(path)) return;
   try {
+    let path = expand(value);
+    if (!isAbsolute(path)) return;
     if (
       !lstatSync(path, { throwIfNoEntry: false }) &&
       extname(path) === ".jsonl"
     )
       path += ".zst";
-    if (canonical(path) === path && lstatSync(path).isFile()) return path;
-  } catch (error) {
-    if (error instanceof UsageRequiresPython) throw error;
+    const resolved = canonical(path);
+    const systemAlias =
+      process.platform === "darwin" &&
+      /^\/(?:var|tmp)\//u.test(path) &&
+      resolved === "/private" + path;
+    if ((resolved === path || systemAlias) && lstatSync(resolved).isFile())
+      return resolved;
+  } catch {
+    return;
   }
 }
 

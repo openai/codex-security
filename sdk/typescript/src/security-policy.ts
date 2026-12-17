@@ -7,7 +7,6 @@ import { constants } from "node:fs";
 import {
   lstat,
   open,
-  readdir,
   readlink,
   realpath,
   rename,
@@ -48,7 +47,9 @@ import {
   normalizeSourceTarget,
   pathAncestors,
   readGitPointer,
+  readTargetDirectory,
   relativePathIsOutside,
+  targetNameBytes,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -481,14 +482,7 @@ async function securityPolicyPaths(
     signal?.throwIfAborted();
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
-    // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves the
-    // original POSIX bytes until we have checked the names used for descent.
-    const entries = process.versions["bun"]
-      ? await readdir(directory, {
-          withFileTypes: true,
-          encoding: process.platform === "win32" ? "utf8" : "latin1",
-        })
-      : await readdir(directory, { withFileTypes: true, encoding: "buffer" });
+    const entries = await readTargetDirectory(directory);
     // Ignored trees can still point to Git storage outside the tree. Walk
     // their directories, but use the listing to avoid probing absent files.
     // Fall back to filesystem lookup for DOS aliases and Unicode folding.
@@ -555,11 +549,8 @@ async function securityPolicyPaths(
     // Match the plugin inventory: do not follow directory links or Git data.
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const bytes =
-        typeof entry.name === "string" && process.platform !== "win32"
-          ? Buffer.from(entry.name, "latin1")
-          : entry.name;
-      if (typeof bytes !== "string" && !isUtf8(bytes))
+      const bytes = targetNameBytes(entry.name);
+      if (!isUtf8(bytes))
         throw new InvalidTargetError(
           `Security-policy discovery requires valid UTF-8 directory names under ${directory}.`,
         );
@@ -770,8 +761,6 @@ export async function runSecurityPolicyStages(options: {
   model: string;
   reasoningEffort: string;
   pluginVersion: string;
-  pythonPath?: string;
-  protectedRoot?: string;
   signal: AbortSignal;
   onWarning?: (message: string) => void;
   onStage?: SecurityPolicyOptions["onStage"];
@@ -939,8 +928,6 @@ export async function runSecurityPolicyStages(options: {
     try {
       warning = await writeThreatModel(outputDir, {
         pluginRoot: options.pluginRoot,
-        pythonPath: options.pythonPath,
-        protectedRoot: options.protectedRoot,
         signal,
       });
     } catch (error) {

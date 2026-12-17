@@ -3,13 +3,44 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runCommand } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
+test.each(["requiresCompatibility", "requiresPython"])(
+  "rejects unhandled %s requests from a workbench helper",
+  async (flag) => {
+    const fixtures = createApiTestFixtures();
+    try {
+      const pluginRoot = await fixtures.temporaryDirectory();
+      const directory = join(pluginRoot, "mcp");
+      await mkdir(directory);
+      await writeFile(
+        join(directory, "helpers.mjs"),
+        "console.log(JSON.stringify({" + flag + ":true}));",
+      );
+      await expect(
+        runWorkbench(
+          {
+            pluginRoot,
+            environment: {
+              CODEX_SECURITY_STATE_DIR: join(pluginRoot, "state"),
+            },
+          },
+          ["finding-workflow"],
+          JSON.stringify({ action: "begin" }),
+        ),
+      ).rejects.toThrow("does not support this operation");
+    } finally {
+      await fixtures.cleanup();
+    }
+  },
+);
+
 test.skipIf(process.platform !== "linux")(
-  "bundled Node registers, resumes, writes, seals and archives SDK scans with a pinned but unavailable Python",
+  "bundled Node registers, resumes, writes, seals and archives SDK scans without an interpreter",
   async () => {
     const fixtures = createApiTestFixtures();
     const bundle = await mkdtemp(join(import.meta.dir, "..", ".registration-"));
@@ -26,7 +57,7 @@ test.skipIf(process.platform !== "linux")(
         bundle,
       );
       const program = `
-import {runWorkbench,tryBundledScanHistory} from ${JSON.stringify(pathToFileURL(module).href)};
+import {runWorkbench} from ${JSON.stringify(pathToFileURL(module).href)};
 import {DatabaseSync} from "node:sqlite";
 import assert from "node:assert/strict";
 import {mkdir,writeFile} from "node:fs/promises";
@@ -35,7 +66,7 @@ import {randomUUID} from "node:crypto";
 import {join} from "node:path";
 const [pluginRoot, repository, scanDir, scanId, state] = process.argv.slice(1);
 const environment = {...process.env, CODEX_SECURITY_STATE_DIR:state};
-const options = {pluginRoot,environment,python:join(state,"missing-python")};
+const options = {pluginRoot,environment};
 const args = ["register-cli-scan","--repository",repository,"--scan-dir",scanDir,"--registration-json-stdin"];
 const workflowId="registration";
 const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action,stage:"scan"}));
@@ -48,10 +79,9 @@ const {scans} = await runWorkbench(options,["list-scans","--scan-root",scanDir])
 assert.equal(scans[0].scanId,scanId);
 const {recipe} = await runWorkbench(options,["get-scan-recipe","--scan-id",scans[0].scanId]);
 assert.equal(recipe.providerProfile.name,"saved-profile");
-const history={pluginRoot,environment};
-const selected=await tryBundledScanHistory(history,["finding-workflow"],JSON.stringify({id:workflowId,action:"get"}));
+const selected=await runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action:"get"}));
 assert.equal(selected.workflow.scanId,scanId);
-await assert.rejects(tryBundledScanHistory(history,["get-deep-scan","--scan-id",scanId,"--thread-id","foreign"]), /owning Codex thread/);
+await assert.rejects(runWorkbench(options,["get-deep-scan","--scan-id",scanId,"--thread-id","foreign"]), /owning Codex thread/);
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
 db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);

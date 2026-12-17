@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundledMcpUrl } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
@@ -21,56 +21,83 @@ import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
 type Fields = Record<string, string | number | boolean>;
 
+async function setup(t: TestContext) {
+  const { start, targetPath, command, state, openDatabase } =
+    await createRepositoryHistory(t);
+  const time = "2026-01-01T00:00:00Z";
+  const id = await start(targetPath, time);
+  const cliDb = openDatabase();
+  cliDb
+    .prepare(
+      `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+    VALUES ('test','key','rule','anchor',?,?)`,
+    )
+    .run(time, time);
+  cliDb
+    .prepare(
+      `INSERT INTO finding_occurrences
+      (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      VALUES ('test','test',?,'title','summary','high','high','fix','{"rootCause":"cause"}',?)`,
+    )
+    .run(id, time);
+  const scan = cliDb
+    .prepare("SELECT scan_dir,target_revision FROM scans WHERE id=?")
+    .get(id)!;
+  const dir = String(scan.scan_dir),
+    baseRevision = String(scan.target_revision);
+  const grant = {
+    occurrenceId: "test",
+    requestId: randomUUID(),
+    actionToken: randomUUID(),
+  };
+  await command("request-finding-remediation", grant);
+  const manifest = join(dir, "scan-manifest.json");
+  const sealed = JSON.stringify({ scan: { id } });
+  writeFileSync(manifest, sealed);
+  const seal = "sha256:" + hash("sha256", sealed);
+  cliDb
+    .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
+    .run(seal, id);
+  return {
+    targetPath,
+    command,
+    state,
+    cliDb,
+    dir,
+    baseRevision,
+    grant,
+    manifest,
+    sealed,
+    seal,
+  };
+}
+
 test(
   "worker updates verify ownership, sealed patch bytes and the exact Git edit",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, command, state, openDatabase } =
-      await createRepositoryHistory(t);
-    const time = "2026-01-01T00:00:00Z";
-    const id = await start(targetPath, time);
-    const python = openDatabase();
-    python
-      .prepare(
-        `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-    VALUES ('test','key','rule','anchor',?,?)`,
-      )
-      .run(time, time);
-    python
-      .prepare(
-        `INSERT INTO finding_occurrences
-      (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-      VALUES ('test','test',?,'title','summary','high','high','fix','{"rootCause":"cause"}',?)`,
-      )
-      .run(id, time);
-    const scan = python
-      .prepare("SELECT scan_dir,target_revision FROM scans WHERE id=?")
-      .get(id)!;
-    const dir = String(scan.scan_dir),
-      baseRevision = String(scan.target_revision);
-    const grant = {
-      occurrenceId: "test",
-      requestId: randomUUID(),
-      actionToken: randomUUID(),
-    };
-    await command("request-finding-remediation", grant);
-    const manifest = join(dir, "scan-manifest.json");
-    const sealed = JSON.stringify({ scan: { id } });
-    writeFileSync(manifest, sealed);
-    const seal = "sha256:" + hash("sha256", sealed);
-    python
-      .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
-      .run(seal, id);
+    const {
+      targetPath,
+      command,
+      state,
+      cliDb,
+      dir,
+      baseRevision,
+      grant,
+      manifest,
+      sealed,
+      seal,
+    } = await setup(t);
     const copy = join(state, "other");
     mkdirSync(copy);
     const path = join(copy, "workbench.sqlite3");
-    python.prepare("VACUUM INTO ?").run(path);
+    cliDb.prepare("VACUUM INTO ?").run(path);
     const native = new DatabaseSync(path);
     try {
       const update = "set-finding-remediation";
       const action = "request-finding-remediation-action";
       const patch = Buffer.from(
-        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-print('fixture')\n+print('fixed')\n",
+        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-console.log('fixture');\n+console.log('fixed');\n",
       );
       const generate = {
         ...grant,
@@ -111,7 +138,6 @@ test(
       }
       async function compare(name: string, fields: Fields, bytes?: Buffer) {
         const result = run(name, fields, bytes);
-        assert.equal(result.requiresPython, undefined, JSON.stringify(fields));
         const expected = await command(name, fields, bytes);
         assert.deepEqual(
           JSON.parse(withoutClock(result)),
@@ -127,7 +153,7 @@ test(
           const query = `SELECT ${column} FROM finding_remediation_attempts`;
           assert.deepEqual(
             native.prepare(query).get(),
-            python.prepare(query).get(),
+            cliDb.prepare(query).get(),
           );
         }
       }
@@ -136,7 +162,6 @@ test(
           .prepare("SELECT version FROM finding_remediation_attempts")
           .get()!.version;
       }
-      const fallback = { requiresPython: true };
       assert.throws(
         () => run(update, { ...generate, actionToken: randomUUID() }, patch),
         /different action token/,
@@ -145,7 +170,10 @@ test(
         patch,
         Buffer.from("diff --git a/b b/b\n"),
       ]);
-      assert.deepEqual(run(update, generate, incomplete), fallback);
+      assert.throws(
+        () => run(update, generate, incomplete),
+        /omits file content|Could not parse/,
+      );
       const outside = join(state, "outside");
       mkdirSync(outside);
       const alias = join(dir, "artifacts/remediation");
@@ -158,7 +186,7 @@ test(
       assert.throws(() => run(update, generate, patch), /manifest changed/);
       writeFileSync(manifest, sealed);
       native.exec("UPDATE scans SET seal_manifest_digest=NULL");
-      assert.deepEqual(run(update, generate, patch), fallback);
+      assert.throws(() => run(update, generate, patch), /Could not save/);
       native.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
       assert.equal(version(), 1);
       assert.equal(existsSync(patchPath), false);
@@ -176,11 +204,14 @@ test(
       };
       assert.throws(() => run(update, apply), /checkout is unchanged/);
       const file = join(targetPath, "fixture.py");
-      writeFileSync(file, "print('different')\n");
-      assert.deepEqual(run(update, apply), fallback);
-      writeFileSync(file, "print('fixed')\n");
+      writeFileSync(file, "console.log('different');\n");
+      assert.throws(() => run(update, apply), /does not contain the reviewed/);
+      writeFileSync(file, "console.log('fixed');\n");
       writeFileSync(join(targetPath, "extra"), "untracked");
-      assert.deepEqual(run(update, apply), fallback);
+      assert.throws(
+        () => run(update, apply),
+        /changes outside the reviewed patch/,
+      );
       unlinkSync(join(targetPath, "extra"));
       writeFileSync(patchPath, "tampered");
       assert.throws(() => run(update, apply), /Patch digest/);
@@ -219,5 +250,65 @@ test(
     } finally {
       native.close();
     }
+  },
+);
+
+test(
+  "verification and closure require the reviewed file even when the patch ignores it",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, command, baseRevision, grant } = await setup(t);
+    const update = "set-finding-remediation";
+    const action = "request-finding-remediation-action";
+    const assigned = { ...grant, assignedFinding: true };
+    await command(
+      update,
+      {
+        ...assigned,
+        state: "generated",
+        expectedVersion: 1,
+        patchStdin: true,
+      },
+      "--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.conf\n" +
+        "--- /dev/null\n+++ b/local.conf\n@@ -0,0 +1 @@\n+requireAuth = true\n",
+    );
+    await command(action, { ...grant, action: "apply", expectedVersion: 2 });
+    const file = join(targetPath, "local.conf");
+    const fixed = "requireAuth = true\n";
+    writeFileSync(join(targetPath, ".gitignore"), "*.conf\n");
+    writeFileSync(file, fixed);
+    const applied = { ...assigned, baseRevision };
+    await command(update, { ...applied, state: "applied", expectedVersion: 3 });
+    const verify = { ...grant, action: "verify", expectedVersion: 4 };
+    writeFileSync(file, "requireAuth = false\n");
+    await assert.rejects(command(action, verify), /contents changed/);
+    writeFileSync(file, fixed);
+    // An unrelated ignored file is outside the reviewed patch.
+    writeFileSync(join(targetPath, "other.conf"), "unrelated");
+    await command(action, verify);
+    await command(update, {
+      ...applied,
+      state: "verifying",
+      expectedVersion: 5,
+    });
+    const finish = {
+      ...applied,
+      state: "verified",
+      verificationSummary: "Checked",
+      expectedVersion: 6,
+    };
+    unlinkSync(file);
+    await assert.rejects(command(update, finish), /contents changed/);
+    writeFileSync(file, fixed);
+    await command(update, finish);
+    unlinkSync(file);
+    await assert.rejects(
+      command("set-finding-triage", {
+        occurrenceId: "test",
+        status: "closed",
+        closeReason: "already_fixed",
+      }),
+      /contents changed/,
+    );
   },
 );

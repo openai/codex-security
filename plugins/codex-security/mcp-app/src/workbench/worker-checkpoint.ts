@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { recoverThreatModel } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -8,7 +9,8 @@ import {
   readCompletionArtifact,
   readCompletionFile,
 } from "./completion-binding";
-import { completionDocument } from "./completion-parent";
+import { deadlineHistory } from "./deep-worker-history";
+import { checkpointSnapshot, completionDocument } from "./completion-parent";
 import type { Observations } from "./worker-observation";
 
 type Fields = Record<string, unknown>;
@@ -49,10 +51,16 @@ function included(previous: Fields, current: Fields) {
   );
 }
 
-function read(dir: string, path: string) {
+function read(dir: string, path: string, allowInterruptedWrite = false) {
   const file = readCompletionArtifact(dir, path);
   if (!file) return;
-  const value = completionDocument(file.data);
+  let value;
+  try {
+    value = completionDocument(file.data);
+  } catch (error) {
+    if (allowInterruptedWrite && error instanceof SyntaxError) return;
+    throw error;
+  }
   if (!value) throw new Error("Unsupported worker evidence.");
   return {
     path,
@@ -68,7 +76,10 @@ export function selectWorkerCheckpoint(
   path: string,
   observations: Observations,
   saved: Map<string, Buffer>,
+  warnings: string[],
+  deadline: boolean,
 ) {
+  const deadlineWarnings = deadline ? warnings : undefined;
   function names(suffix: string) {
     try {
       return root
@@ -80,13 +91,15 @@ export function selectWorkerCheckpoint(
       throw error;
     }
   }
-  const result = read(dir, path + "/result.json");
   const head = read(dir, path + "/checkpoint-head.json");
   const files = names("checkpoints");
+  // A stopped worker may have only partially written its live result. The
+  // checkpoint and its head still have to pass the normal selection checks.
+  const result = read(dir, path + "/result.json", files.length > 0);
   const snapshots = names("checkpoint-heads");
   if (
     snapshots.length > 1 ||
-    (!head && (snapshots.length || files.length > 1)) ||
+    (!head && (snapshots.length || (!deadlineWarnings && files.length > 1))) ||
     (head &&
       (Object.keys(head.value).length !== 1 ||
         typeof head.value.checkpoint !== "string" ||
@@ -108,6 +121,7 @@ export function selectWorkerCheckpoint(
     !isDeepStrictEqual(result.value, checkpoint.value);
   if (
     stale &&
+    !deadlineWarnings &&
     (!head ||
       BigInt(result.observedAtNs) >= BigInt(head.observedAtNs) ||
       result.value.scanId !== checkpoint.value.scanId ||
@@ -121,11 +135,14 @@ export function selectWorkerCheckpoint(
   if (result) observe(result);
   if (checkpoint) observe(checkpoint);
   if (head) {
-    const bytes = Buffer.from(
-      contractJson({ checkpoint: name, observedAtNs: head.observedAtNs }),
-    );
-    const digest = hash("sha256", bytes),
-      key = path + "/checkpoint-heads/" + digest + ".json";
+    const {
+      name: key,
+      digest,
+      bytes,
+    } = checkpointSnapshot(path + "/checkpoint-heads", {
+      checkpoint: name,
+      observedAtNs: head.observedAtNs,
+    });
     if (
       snapshots.length &&
       (snapshots[0] !== basename(key) ||
@@ -137,21 +154,23 @@ export function selectWorkerCheckpoint(
     observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
   }
   if (!checkpoint && !result) return {};
+  const priorDrafts: NonNullable<typeof result>[] = [];
   for (const file of files) {
     if (file === name) continue;
     const prior = read(dir, path + "/checkpoints/" + file);
     if (
       !prior ||
-      !head ||
       !checkpoint ||
       prior.value.scanId !== checkpoint.value.scanId ||
-      BigInt(prior.observedAtNs) > BigInt(head.observedAtNs) ||
-      !included(prior.value, checkpoint.value)
+      (!head && !deadlineWarnings) ||
+      (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) ||
+      (!deadlineWarnings && !included(prior.value, checkpoint.value))
     )
       return;
+    priorDrafts.push(prior);
     observe(prior);
   }
-  const current =
+  let current =
     result &&
     (!checkpoint ||
       (result.value.complete !== false &&
@@ -160,13 +179,37 @@ export function selectWorkerCheckpoint(
       ? result
       : checkpoint;
   if (!current) return;
+  if (deadlineWarnings) {
+    if (checkpoint)
+      priorDrafts.push({
+        ...checkpoint,
+        observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
+      });
+    if (result) priorDrafts.push(result);
+    if (
+      priorDrafts.length > 1 ||
+      (current.value.complete !== undefined &&
+        typeof current.value.complete !== "boolean")
+    )
+      current = deadlineHistory(priorDrafts, deadlineWarnings);
+  }
   const payload = current.value;
-  if ("threatModel" in payload && !isRecord(payload.threatModel)) return;
-  const model = isRecord(payload.threatModel)
-    ? {
-        source: current.path,
-        value: { ...payload.threatModel, origin: "recovered" },
-      }
-    : undefined;
+  const selected =
+    deadlineWarnings && payload.threatModel === undefined
+      ? priorDrafts
+          .filter((entry) => entry.value.threatModel !== undefined)
+          .sort((a, b) =>
+            Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
+          )[0]
+      : current;
+  const value =
+    selected &&
+    recoverThreatModel(
+      selected.value.threatModel,
+      selected.path,
+      warnings,
+      true,
+    );
+  const model = value && { source: selected!.path, value };
   return { hasResult: !!result && !stale, payload, model };
 }

@@ -2315,9 +2315,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
       maxDiscoveryRuns: 10,
       maxTimeHours: 1.5,
     });
+    expect(pathConfig?.pythonPath).toBeUndefined();
     expect(pathConfig).toMatchObject({
       pluginPath: "plugin.zip",
-      pythonPath: "/managed/python",
       codexOverrides: { features: { goals: true } },
     });
 

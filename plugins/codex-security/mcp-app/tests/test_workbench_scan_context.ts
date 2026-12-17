@@ -2,16 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { parseJson } from "../src/helpers/json.ts";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
-
 test(
-  "local scan context agrees with Python for running and saved scans",
+  "local scan context agrees with the CLI for running and saved scans",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { command, openDatabase, request, state, runWorkbench } =
@@ -39,13 +36,14 @@ test(
     const db = openDatabase();
 
     type Options = { occurrenceId?: string; includeCoverageDetails?: boolean };
-    function get(options: Options) {
+    function get(options: Options, requested = scanId) {
       return parseJson(
         execFileSync(process.execPath, [helper, "get-scan"], {
           encoding: "utf8",
+          stdio: "pipe",
           input: JSON.stringify({
             stateDirectory: state,
-            payload: { scanId, ...options },
+            payload: { scanId: requested, ...options },
           }),
         }),
       );
@@ -108,6 +106,35 @@ test(
     await compare();
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
-    assert.deepEqual(get({}), { requiresPython: true });
+    // Equal-length timestamps can sort backwards as text across historical formats.
+    db.exec(`INSERT INTO finding_triage (occurrence_id,status,updated_at)
+      VALUES ('00','open','20990101T000000.123Z'),('01','open','2099-12-01T00:00:00Z')`);
+    const legacy = get({ occurrenceId: "20" }) as {
+      scan: {
+        findings: { occurrenceId: string; title: string }[];
+        updatedAt: string;
+      };
+    };
+    assert.equal(legacy.scan.updatedAt, "2099-12-01T00:00:00Z");
+    assert.equal(
+      legacy.scan.findings.find((row) => row.occurrenceId === "20")?.title,
+      "title",
+    );
+
+    // Node 22 truncates plain SQLite TEXT at NUL. Never attach an occurrence
+    // from a different scan whose stored ID starts with the requested UUID.
+    const foreignId = id + "\0other";
+    db.prepare(
+      `INSERT INTO scans (id,workspace_id,target_id,target_path,
+      target_revision,scope,mode,scan_dir,status,phase,started_at,created_at,updated_at)
+      SELECT ?,workspace_id,target_id,target_path,target_revision,scope,mode,
+        scan_dir || '-other',status,phase,started_at,created_at,updated_at
+      FROM scans WHERE id=?`,
+    ).run(foreignId, id);
+    occurrence.run("foreign", "20", foreignId, time);
+    assert.throws(
+      () => get({ occurrenceId: "foreign" }, id),
+      /does not belong/,
+    );
   },
 );

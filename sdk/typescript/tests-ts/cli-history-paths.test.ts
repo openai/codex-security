@@ -6,7 +6,9 @@ import {
   readFile,
   realpath,
   rm,
+  rename,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,7 +18,6 @@ import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
 import { captureCli } from "./support/cli-run.js";
-import { useTestPython } from "./support/python.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -27,8 +28,6 @@ import {
   copyRegisteredDraft,
   registerFixtureScans,
 } from "./support/workbench-fixtures.js";
-
-const python = useTestPython();
 
 async function bundledHistory(cwd: string, state: string, path = "") {
   const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
@@ -68,7 +67,7 @@ test.skipIf(process.platform === "win32")(
     const alias = join(root, "alias");
     await mkdir(repository);
     await symlink(repository, alias);
-    const command = seedAliasFindings(python()!, state, repository, alias);
+    const command = seedAliasFindings(state, repository, alias);
     await symlink(state, join(root, "outputs"));
     const saved = await list("--scan-root", "outputs/alias");
     expect(saved.status, saved.stderr).toBe(0);
@@ -81,8 +80,72 @@ test.skipIf(process.platform === "win32")(
     expect(JSON.parse(saved.stdout)).toEqual(expected);
 
     const scoped = await list(repository, "--scan-root", state);
-    expect(scoped.status).toBe(2);
-    expect(scoped.stderr).toContain("missing-python");
+    expect(scoped.status, scoped.stderr).toBe(0);
+    expect(JSON.parse(scoped.stdout).scans).toMatchObject([
+      { scanId: "canonical" },
+    ]);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Node reads findings through a state alias without confusing raw bytes with U+FFFD or following it into the checkout",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("history-alias-");
+    const root = await realpath(dir.path);
+    const repository = join(root, "repository");
+    const alias = join(root, "alias");
+    await mkdir(repository);
+    await symlink(repository, alias);
+    const state = join(root, "state");
+    seedAliasFindings(state, repository, alias);
+    const raw = (parent: string) =>
+      Buffer.concat([Buffer.from(parent + "/"), Buffer.from([0xff])]);
+    const outside = raw(root);
+    const inside = raw(repository);
+    const link = join(root, "history");
+    const sibling = join(root, "\ufffd");
+    await mkdir(sibling);
+    await rename(state, outside);
+    await symlink(outside, link);
+    const history = await bundledHistory(repository, link);
+    const result = await history("findings", "list");
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).findings).toMatchObject([
+      { occurrenceId: "canonical" },
+    ]);
+    expect(existsSync(join(sibling, "workbench.sqlite3"))).toBe(false);
+    await mkdir(inside);
+    await unlink(link);
+    await symlink(inside, link);
+    const blocked = await history("findings", "list");
+    expect(blocked.status).toBe(2);
+    expect(blocked.stderr).toContain("outside the protected scan root");
+    expect(existsSync(join(link, "workbench.sqlite3"))).toBe(false);
+
+    // A caller in a subdirectory can still see history for its enclosing
+    // Git checkout. Reject that checkout's database before opening SQLite.
+    initGitFixture(repository, { "src/file.ts": "export {};" });
+    await rename(outside, inside);
+    const nested = await bundledHistory(
+      join(repository, "src"),
+      link,
+      "/usr/bin",
+    );
+    const fromChild = await nested("findings", "list");
+    expect(fromChild.status, fromChild.stderr).toBe(2);
+    expect(fromChild.stderr).toContain("outside the protected scan root");
+    const byId = await nested("scans", "show", "canonical");
+    expect(byId.status, byId.stderr).toBe(2);
+    expect(byId.stderr).toContain("outside the protected scan root");
+    const decision = await nested(
+      "findings",
+      "false-positive",
+      "canonical",
+      "--reason",
+      "Unreachable code",
+    );
+    expect(decision.status, decision.stderr).toBe(2);
+    expect(decision.stderr).toContain("outside the protected scan root");
   },
 );
 
@@ -95,9 +158,8 @@ test.skipIf(process.platform !== "linux")(
     const repository = join(root, "repo");
     const other = join(root, "other");
     for (const target of [repository, other])
-      initGitFixture(target, { "source.py": "value = 1\n" });
+      initGitFixture(target, { "source.ts": "const value = 1;\n" });
     const [local] = await registerFixtureScans(
-      python()!,
       { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
       [
         { target: repository, scanDir: join(root, "local-results") },
@@ -179,10 +241,9 @@ test.skipIf(process.platform !== "linux")(
     const root = await realpath(dir.path);
     const state = join(root, "state");
     const target = join(root, "repo");
-    initGitFixture(target, { "source.py": "value=1\n" });
+    initGitFixture(target, { "source.ts": "const value = 1;\n" });
     const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" };
     const scans = await registerFixtureScans(
-      python()!,
       environment,
       [1, 2, 3].map((n) => ({ target, scanDir: join(root, "results-" + n) })),
     );
@@ -190,7 +251,7 @@ test.skipIf(process.platform !== "linux")(
       await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
       await writeJson(join(scanDir, "findings.json"), { findings: [] });
     }
-    await completeFixtureScans(python()!, environment, scans);
+    await completeFixtureScans(environment, scans);
     const history = await bundledHistory(target, state, "/usr/bin");
     const match = await history("scans", "match", "--all");
     expect(match.status, match.stderr).toBe(0);
@@ -232,12 +293,12 @@ test.skipIf(process.platform !== "linux")(
       target = join(root, "target");
     await mkdir(target);
     const environment = { CODEX_SECURITY_STATE_DIR: state };
-    const scans = await registerFixtureScans(python()!, environment, [
+    const scans = await registerFixtureScans(environment, [
       { target, scanDir: join(root, "results") },
     ]);
     const { scanId, scanDir } = scans[0]!;
     await copyRegisteredDraft(scanDir, scanId);
-    await completeFixtureScans(python()!, environment, scans);
+    await completeFixtureScans(environment, scans);
     const history = await bundledHistory(target, state);
     const run = (destination: string) =>
       history(

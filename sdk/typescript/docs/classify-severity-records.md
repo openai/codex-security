@@ -60,12 +60,11 @@ must be resolved by the caller; do not invent evidence or scan metadata.
 
 Compute both hashes as lowercase SHA-256 hex over the exact UTF-8 string bytes.
 Do not normalize newlines, whitespace, Unicode, object key order, or JSON numbers.
-Hash `findingJson` itself, not a parsed and reserialized object. Node can use
-`createHash("sha256").update(text, "utf8").digest("hex")`; Python can use
-`hashlib.sha256(text.encode("utf-8")).hexdigest()`.
+Hash `findingJson` before parsing it. In Node.js, use
+`createHash("sha256").update(text, "utf8").digest("hex")` from `node:crypto`.
 
 The CLI recomputes supplied hashes before requesting a review. Rubric revisions
-must be positive safe integers; record revisions must be nonnegative safe
+must be positive safe integers. Record revisions must be nonnegative safe
 integers. Duplicate canonical IDs or invalid records reject the whole input
 before host work begins.
 The implementation snapshots caller input before awaiting model execution. It

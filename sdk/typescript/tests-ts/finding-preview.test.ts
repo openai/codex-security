@@ -1,16 +1,16 @@
+import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
-import { execNodePython } from "./support/python-probe.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-const python = useTestPython();
-const scripts = join(PLUGIN_ROOT, "scripts");
 const fixture = fileURLToPath(
-  new URL("./fixtures/source_scopes.py", import.meta.url),
+  new URL(
+    "../../../plugins/codex-security/mcp-app/tests/source-scopes-fixture.ts",
+    import.meta.url,
+  ),
 );
 // Source-scope scenarios exercise many native Git commands on Windows.
 const timeout = process.platform === "win32" ? 180_000 : 30_000;
@@ -46,7 +46,9 @@ const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
 );
 
 function runFixture(...args: string[]) {
-  execNodePython(python()!, [fixture, scripts, ...args], process.env);
+  execFileSync("node", ["--experimental-strip-types", fixture, ...args], {
+    stdio: "pipe",
+  });
 }
 
 for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
@@ -101,7 +103,13 @@ test(
     expect(names.get(43)).toBe("preserve severity assessments per scan");
     expect(names.get(50)).toBe("persist authorized source excerpt scopes");
     expect(upgraded.scans).toMatchObject([
-      { ...original.scans[0], source_scopes_json: null },
+      {
+        ...original.scans[0],
+        target_id:
+          "target_sha256_" +
+          hash("sha256", "local-workspace\0synthetic-target"),
+        source_scopes_json: null,
+      },
     ]);
     migrate("upgrade");
     expect(snapshot()).toEqual(upgraded);

@@ -43,14 +43,14 @@ import {
   childUuid7Thread,
   higherUuid7Turn,
   lowerUuid7Turn,
-  ownedPythonUsage,
+  ownedPluginUsage,
   ownedSdkUsage,
   parentMetadata,
   writeRollout,
   writeSession,
   writeSessionEvents,
   ownershipRollout,
-  readPythonRolloutUsage,
+  readPluginRolloutUsage,
   scanThreadId,
 } from "./support/usage-rollout.js";
 
@@ -68,7 +68,7 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     readBudgetUsage: (threadId) =>
       readScanBudgetUsage(
         async () => ({
-          ...ownedPythonUsage,
+          ...ownedPluginUsage,
           threadCount: 1,
           coverage: "partial",
           coverageScope: ["thread:primary"],
@@ -85,7 +85,7 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     threadCount: 1,
     missingThreadCount: 0,
     warnings: ["turn_interrupted"],
-    totalTokens: ownedPythonUsage.totalTokens,
+    totalTokens: ownedPluginUsage.totalTokens,
   });
 });
 
@@ -128,7 +128,7 @@ test("a partial owned subtotal includes spending absent from local session logs"
     readBudgetUsage: (threadId) =>
       readScanBudgetUsage(
         async () => ({
-          ...ownedPythonUsage,
+          ...ownedPluginUsage,
           cachedInputTokens: complete ? 17 : 0,
           cacheWriteInputTokens: complete ? 9 : 0,
           reasoningOutputTokens: complete ? 3 : 0,
@@ -777,8 +777,8 @@ describe("scan cost", () => {
         ],
       },
     ]);
-    expect(readPythonRolloutUsage(BUNDLED_PLUGIN_ROOT, path)).toEqual({
-      usage: ownedPythonUsage,
+    expect(readPluginRolloutUsage(BUNDLED_PLUGIN_ROOT, path)).toEqual({
+      usage: ownedPluginUsage,
       warnings: [],
     });
   });
@@ -2299,17 +2299,17 @@ describe("live scan cost tracking", () => {
     });
     tracker.start(scanThreadId);
     const tracked = await tracker.stop();
-    const python = readPythonRolloutUsage(BUNDLED_PLUGIN_ROOT, rolloutPath);
+    const plugin = readPluginRolloutUsage(BUNDLED_PLUGIN_ROOT, rolloutPath);
 
     expect({
       trackedUsage: tracked.measurement.usage,
       estimatedUsd: tracked.measurement.cost?.estimatedUsd,
-      python,
+      plugin,
     }).toMatchObject({
       trackedUsage: ownedSdkUsage,
       estimatedUsd: 0.0008,
-      python: {
-        usage: ownedPythonUsage,
+      plugin: {
+        usage: ownedPluginUsage,
         warnings: [],
       },
     });

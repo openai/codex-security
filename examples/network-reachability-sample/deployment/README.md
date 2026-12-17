@@ -8,6 +8,8 @@ vulnerable code, so keep real data and credentials out of the deployed workloads
 
 ## Deploy
 
+Use Node.js 22.18 or later and `zip` on the packaging host. Each EC2 instance installs Node.js 22 and `unzip` from the Amazon Linux 2023 repositories.
+
 Set a profile and Region for the test account and confirm the identity. Choose
 a unique bucket and stack name. Run from the sample root:
 
@@ -18,8 +20,8 @@ aws sts get-caller-identity
 run_dir=$(mktemp -d "${TMPDIR:-/tmp}/reachability.XXXXXX")
 artifact_bucket=<unique-test-bucket>
 stack_name=<test-stack-name>
-external_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
-python3 deployment/package.py "$run_dir"
+external_id=$(node -p 'crypto.randomUUID()')
+node deployment/package.mts "$run_dir"
 aws s3 mb "s3://$artifact_bucket" --region "$AWS_REGION"
 aws s3 cp "$run_dir/gateway.zip" "s3://$artifact_bucket/nr/gateway.zip"
 aws s3 cp "$run_dir/worker.zip" "s3://$artifact_bucket/nr/worker.zip"

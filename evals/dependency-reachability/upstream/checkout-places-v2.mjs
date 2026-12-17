@@ -16,7 +16,7 @@ function wheelIdentity(release, operation) {
   return [
     excerpts("service/deployment.json", digest),
     excerpts("service/wheel-artifact.json", digest),
-    excerpts("service/media.py", operation),
+    excerpts("service/media.mts", operation),
   ];
 }
 
@@ -33,15 +33,15 @@ function capturedWorker(port) {
 
 function zipWorker(catalogSelection) {
   return [
-    excerpts("bundle/catalog.py", catalogSelection),
-    excerpts("bundle/submit_bundle.py", "target=import_next, args=(jobs,)"),
+    excerpts("bundle/catalog.mts", catalogSelection),
+    excerpts("bundle/submit_bundle.mts", "input: jobs.shift()"),
     excerpts("bundle/index-mail.cjs", "simpleParser(input)"),
   ];
 }
 
-const imageDecode = 'Image.open(BytesIO(environ["wsgi.input"].read()))';
+const imageDecode = "Image.open(bytes)";
 const configuredArchiveWorker = [
-  excerpts("deploy/compose.yaml", "command: python3 -m archive.importer"),
+  excerpts("deploy/compose.yaml", "command: node archive/importer.mts"),
   excerpts("deploy/compose.yaml", "QUEUE_NAME: ${STACK_NAME:?}-imports"),
   excerpts("archive/index-mail.cjs", "simpleParser(input)"),
 ];
@@ -65,7 +65,7 @@ export const checkoutPlacesV2 = {
     verdict: "ruled_out",
     identityEvidence: wheelIdentity(
       "10.0.0",
-      'Image.frombytes("RGB", (64, 64), pixels)',
+      'Image.frombytes("RGB", [64, 64], pixels)',
     ),
   },
   "direct-links": {
@@ -223,7 +223,7 @@ export const checkoutPlacesV2 = {
   "zip-import-alpha": {
     id: "zip-bundle-alpha-address-parser",
     verdict: "potentially_exploitable",
-    identityEvidence: zipWorker("archive.read(member.filename)"),
+    identityEvidence: zipWorker("archive.read(member.fileName)"),
   },
   "zip-import-beta": {
     id: "zip-bundle-beta-address-parser",

@@ -1,11 +1,21 @@
-import { iterateRows } from "./sqlite-rows";
-import { basename, join, win32 } from "node:path";
+import {
+  basename,
+  dirname,
+  join,
+  relative,
+  isAbsolute,
+  sep,
+  win32,
+} from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import * as z from "zod/v4";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
+import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
 import { resolveScanId, scanThreads, threads } from "./scan-thread";
-import { parseUsageJson, timestamp, UsageRequiresPython } from "./usage-values";
+import { previousSibling } from "./scan-archive";
+import { parseUsageJson, timestamp } from "./usage-values";
 
 export interface UsageScan {
   id: string;
@@ -28,35 +38,42 @@ export interface Session {
   path: string;
 }
 
+export const usageRequest = z.object({
+  scanId: z.string(),
+  threadId: z.string(),
+  validationThreadId: z.union([z.string(), z.array(z.string())]).optional(),
+});
+export type UsageRequest = z.infer<typeof usageRequest>;
+
 export function usageScan(
   db: DatabaseSync,
-  request: { scanId: string; threadId: string; validationThreadId?: string },
+  state: string,
+  request: UsageRequest,
 ): UsageScan {
   const id = resolveScanId(db, request.scanId);
   const row = db
     .prepare(
       `
     SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at,
-      'completedAt', completed_at) AS scan, instr(recipe_json, '"leadSources"') AS leads
-    FROM scans WHERE id = ?
+      'completedAt', completed_at) AS scan, recipe_json FROM scans WHERE id = ?
   `,
     )
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  // Lead scans also count independent review and validation attempts by cwd.
-  if (row.leads) throw new UsageRequiresPython();
   const data = JSON.parse(String(row.scan));
   const { owners, workers, dedicated } = scanThreads(db, id);
   const [continuation, owner] = owners;
-  const parents = new Set(threads([request.threadId, ...owners]));
-  const roots = new Set([...parents, ...threads(workers)]);
+  // Explicit sessions are required even before their cwd is indexed.
+  const additional = request.validationThreadId ?? [];
+  const parents = threads([
+    request.threadId,
+    ...owners,
+    ...(typeof additional === "string" ? [additional] : additional),
+  ]);
+  const roots = threads([...parents, ...workers]);
   const warnings = new Set<string>();
   const directories = new Map<string, boolean>();
   if (data.mode === "deep") {
-    // An archived scan can reuse an original cwd. Python resolves these
-    // siblings using session evidence before admitting any peers.
-    if (basename(data.scanDir).includes(".previous-"))
-      throw new UsageRequiresPython();
     if (
       db
         .prepare(
@@ -84,10 +101,17 @@ export function usageScan(
       else if (!worker.identified || worker.attempt !== 1)
         directories.set(JSON.parse(String(worker.directory)), missing);
     }
-  }
-  if (request.validationThreadId) {
-    roots.add(request.validationThreadId);
-    parents.add(request.validationThreadId);
+  } else if (
+    typeof row.recipe_json === "string" &&
+    row.recipe_json.includes('"leadSources"')
+  ) {
+    const recipe = JSON.parse(row.recipe_json);
+    if (recipe.leadSources?.length) {
+      // Independent review and validation attempts have no spawn edges.
+      directories.set(join(state, "lead-review-" + id), false);
+      if (recipe.validationMode === "custom")
+        directories.set(join(data.scanDir, "artifacts"), false);
+    }
   }
   return {
     id,
@@ -131,10 +155,72 @@ async function sessionCreatedAt(path: string, id: string) {
   throw new Error("Missing session header.");
 }
 
-function workerDirectory(path: string) {
+// The archive moved, but a rollout's recorded working directory did not.
+// Admit the original sibling only if a bound session or worker identifies it.
+function directorySources(
+  db: DatabaseSync,
+  { directories, roots, scanDir }: UsageScan,
+) {
+  const sources = new Map(
+    [...directories.keys()].map((dir) => [dir, new Set([dir])]),
+  );
+  if (!basename(scanDir).includes(".previous-")) return sources;
+  const bound = new Set(
+    db
+      .prepare(
+        "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+      )
+      .all(JSON.stringify([...roots]))
+      .map((row) => workerPath(String(row.cwd))),
+  );
+  const inside = (base: string, path: string) => {
+    const suffix = relative(base, path);
+    return (
+      !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep)
+    );
+  };
+  const boundPaths = new Set([...bound].map(workerDirectory));
+  const candidates = new Set<string>();
+  for (const path of [...bound, ...directories.keys()]) {
+    if (path.split(sep).includes("..") || !inside(dirname(scanDir), path))
+      continue;
+    const name = relative(dirname(scanDir), path).split(sep)[0];
+    const original = join(dirname(scanDir), name);
+    // Keep the original spelling for archives named with a basename hash.
+    if (
+      previousSibling(original, scanDir) ||
+      (process.platform === "win32" &&
+        previousSibling(workerDirectory(original), workerDirectory(scanDir)))
+    )
+      candidates.add(original);
+  }
+  for (const original of candidates) {
+    const aliases = new Map(
+      [...directories.keys()]
+        .filter((path) => inside(scanDir, path))
+        .map((path) => [join(original, relative(scanDir, path)), path]),
+    );
+    if (
+      !boundPaths.has(workerDirectory(original)) &&
+      ![...aliases.keys()].some((path) =>
+        boundPaths.has(workerDirectory(path)),
+      ) &&
+      ![...directories.keys()].some((path) => inside(original, path))
+    )
+      continue;
+    for (const [alias, path] of aliases) {
+      const owners = sources.get(alias) ?? new Set<string>();
+      owners.add(path);
+      sources.set(alias, owners);
+    }
+  }
+  return sources;
+}
+
+function workerPath(path: string) {
   if (process.platform !== "win32") return path;
-  const normalized = win32.normalize(path).toLowerCase();
-  const value = normalized.startsWith("\\\\?\\unc\\")
+  const normalized = win32.normalize(path);
+  const value = normalized.toLowerCase().startsWith("\\\\?\\unc\\")
     ? "\\\\" + normalized.slice(8)
     : normalized.startsWith("\\\\?\\")
       ? normalized.slice(4)
@@ -144,12 +230,17 @@ function workerDirectory(path: string) {
     : value;
 }
 
+function workerDirectory(path: string) {
+  return process.platform === "win32" ? workerPath(path).toLowerCase() : path;
+}
+
 export async function discoverRollouts(
   path: string,
-  { directories, roots, warnings }: UsageScan,
+  scan: UsageScan,
   started: bigint,
   ended: bigint,
 ) {
+  const { directories, roots, warnings } = scan;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
@@ -161,6 +252,7 @@ export async function discoverRollouts(
       Array.from(roots, (id) => [id, undefined]),
     );
     const unmatched = new Set<string>();
+    let sources = new Map<string, Set<string>>();
     if (directories.size) {
       const columns = db
         .prepare("PRAGMA table_info(threads)")
@@ -181,7 +273,8 @@ export async function discoverRollouts(
           SELECT json_quote(id) AS id FROM threads WHERE ${column} = ?
             AND created_at >= ? AND created_at <= ? ORDER BY id
         `);
-        for (const cwd of [...directories.keys()].sort(compareCodePoints)) {
+        sources = directorySources(db, scan);
+        for (const cwd of [...sources.keys()].sort(compareCodePoints)) {
           if (directories.get(cwd)) unmatched.add(cwd);
           for (const row of byDirectory.all(
             workerDirectory(cwd),
@@ -218,13 +311,13 @@ export async function discoverRollouts(
             (created < millisecond || created > ended)
           )
             continue;
-        } catch (error) {
-          if (error instanceof UsageRequiresPython) throw error;
+        } catch {
           unavailable(id, "rollout_unavailable");
           continue;
         }
       }
-      if (cwd !== undefined) unmatched.delete(cwd);
+      if (cwd !== undefined)
+        for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
       sessions.set(id, { threadId: id, path });
       for (const row of iterateRows(children, [id])) {
         const [parent, child, cycle, file] = JSON.parse(String(row.session));

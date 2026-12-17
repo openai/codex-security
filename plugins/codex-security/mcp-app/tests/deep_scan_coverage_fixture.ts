@@ -1,8 +1,8 @@
 import {
   createWorkbenchRunner,
-  isolatedScript,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -11,6 +11,8 @@ import type { TestContext } from "node:test";
 
 import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
+import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
 import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -70,31 +72,73 @@ export async function readFixtureCoverage(
   scanDir: string,
   stateDir = path.resolve(scanDir, "../../../state"),
 ): Promise<PublishedCoverage> {
-  const { stdout } = await isolatedScript(
-    "-c",
-    `import json,sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_test_support import read_review_state
-print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
-    path.join(pluginRoot, "tests"),
-    stateDir,
-    scanDir,
+  const manifest = await readJson(scanDir, "scan-manifest.json");
+  const summary = manifest.scan;
+  if (summary.coverageRef) return readJson(scanDir, "coverage.json");
+  if (summary.reviewState) return summary.reviewState;
+  if (
+    !summary.preservedSources ||
+    (summary.status === "completed" && summary.mode === "deep_repository")
+  ) {
+    const { checkpoint } = await readJson(scanDir, "checkpoint-head.json");
+    return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
+  }
+  const {
+    workbenchCompletionBinding,
+    completionScan,
+    requestedFindingScope,
+    savedWorkers,
+    markStopped,
+    captureSavedResults,
+    prepareScanFinalization,
+  } = runtime;
+  const { scan, workers } = withDatabase(stateDir, (db) => ({
+    scan: completionScan(db, summary.id),
+    workers: savedWorkers(db, summary.id),
+  }));
+  const binding = workbenchCompletionBinding(
+    scan,
+    summary.completedAt,
+    manifest,
+    pluginRoot,
   );
-  return JSON.parse(stdout);
+  const findingScope = requestedFindingScope(scan);
+  const { documents } = await captureSavedResults(
+    scanDir,
+    summary.id,
+    binding,
+    workers,
+    [],
+    {
+      frozenSourceDigests: summary.preservedSources,
+      checkpointHeads: { ...summary.preservedCheckpointHeads },
+      scanMode: scan.mode,
+      findingScope,
+    },
+  );
+  if (summary.status !== "completed")
+    markStopped(documents[2], summary.status, scan.failure_message);
+  const prepared = await prepareScanFinalization(scanDir, {
+    pluginRoot,
+    completionBinding: { ...binding, status: summary.status },
+    expectedCoverageMode: binding.coverageMode,
+    draftDocuments: documents,
+    recoverUnsealed: true,
+    allowMissingWriteups: summary.status === "completed",
+    findingScope,
+  });
+  assert.ok(prepared);
+  return prepared.coverage;
 }
 
-const {
-  archiveDirectory,
-  getCodexSecurityCompletedScan,
-  DeepScanCoordinator,
-  WorkbenchDeepScanStore,
-  createScanArtifactContext,
-  recordCodexSecurityScanDraftViaWorkbench,
-  recordCodexSecurityWorkerScanDraft,
-} = (await importModule({
+const runtime = await importModule({
   stdin: {
     contents: [
+      'export { workbenchCompletionBinding, completionScan, requestedFindingScope } from "./src/workbench/completion-binding.ts";',
+      'export { savedWorkers } from "./src/workbench/worker-observation.ts";',
+      'export { markStopped } from "./src/workbench/scan-retention.ts";',
+      'export { captureSavedResults } from "./src/workbench/retained-coverage.ts";',
+      'export { prepareScanFinalization } from "./src/scan-finalization.ts";',
       'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
       'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
@@ -103,8 +147,20 @@ const {
     ].join("\n"),
     resolveDir: path.join(pluginRoot, "mcp-app"),
   },
-  define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-})) as FixtureRuntime;
+  define: {
+    "import.meta.url": JSON.stringify(bundledMcpServerUrl),
+    __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)),
+  },
+});
+const {
+  archiveDirectory,
+  getCodexSecurityCompletedScan,
+  DeepScanCoordinator,
+  WorkbenchDeepScanStore,
+  createScanArtifactContext,
+  recordCodexSecurityScanDraftViaWorkbench,
+  recordCodexSecurityWorkerScanDraft,
+} = runtime as FixtureRuntime;
 export async function writeReceipt(
   root: string,
   ref: string,
@@ -414,6 +470,8 @@ export async function publishCoverageFixture(
   for (const [file, bytes] of rawSources)
     assert.equal(await readFile(file, "utf8"), bytes);
   return {
+    runWorkbench,
+    scanId: run.scanId,
     scanDir: run.scanDir,
     beforeCancellation,
     coverage: await readFixtureCoverage(run.scanDir),

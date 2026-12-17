@@ -1,19 +1,18 @@
 import { hash } from "node:crypto";
-import { join, posix } from "node:path";
+import { posix, resolve } from "node:path";
+import { expectedCoverageMode } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
+  comparisonReader,
+  legacyModelPaths,
   loadSealedContract,
-  scanProvenance,
+  readThreatModelExport,
   trackingReviewState,
 } from "../sealed-contract";
-import {
-  renderThreatModel,
-  type ThreatModelRenderInput,
-} from "../threat-model-render";
 import { scanLocalRegularFile } from "./finding-artifacts";
 import { scanContract } from "./scan-contract";
 
@@ -101,6 +100,25 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
   );
 }
 
+// A lost report can be reproduced from an intact seal without a new draft.
+// Comparison verifies the same inputs and linked files without rendering.
+export async function recoverableReport(scan: Row) {
+  try {
+    const { contract } = await comparisonReader()(
+      String(scan.scan_dir),
+      String(scan.id),
+      String(scan.seal_manifest_digest),
+    );
+    return (
+      contract.mode === expectedCoverageMode(scan) &&
+      manifestBound(scan, contract.manifest.scan)
+    );
+  } catch {
+    // Damaged evidence must not prevent reading or triaging saved findings.
+    return false;
+  }
+}
+
 export function finalizedReview(scan: Row) {
   if (scan.seal_manifest_digest === null) return;
   try {
@@ -139,16 +157,26 @@ async function coverageFields(
   scan: Row,
   saved: ObjectValue,
   includeDetails: boolean,
+  digest: string,
+  pluginRoot?: string,
 ) {
   // A pinned digest allows coverage to survive removal of findings or receipts.
   // Older rows without it need the full legacy validation path.
-  if (!scan.seal_manifest_digest) return;
+  if (!scan.seal_manifest_digest) {
+    if (!manifestBound(scan, saved)) return {};
+    const { contract } = await loadSealedContract(String(scan.scan_dir), {
+      expectedScanId: String(scan.id),
+      expectedManifestDigest: digest,
+      pluginRoot,
+      profile: "findings-export",
+    });
+    if (contract.mode !== expectedCoverageMode(scan)) return {};
+  }
   const trusted = scanLocalRegularFile(
     String(scan.scan_dir),
     "scan-manifest.json",
     true,
   );
-  if (trusted === undefined) return;
   if (!trusted) return {};
   let coverage: ObjectValue;
   let deferred: ObjectValue | undefined;
@@ -170,7 +198,7 @@ async function coverageFields(
     coverage = trackingReviewState(
       saved as Parameters<typeof trackingReviewState>[0],
     );
-    if (includeDetails)
+    if (includeDetails && scan.seal_manifest_digest)
       deferred = deferredFields(
         finalizedReview(scan) ?? saved.reviewState,
         isRecord(saved.review) ? saved.review.deferredCount : undefined,
@@ -196,12 +224,6 @@ async function coverageFields(
 }
 
 const unavailable = { threatModelAvailable: false };
-const legacyPaths = [
-  "threatmodel.md",
-  "THREAT_MODEL.md",
-  "artifacts/01_context/threat_model.md",
-  "threat_model.md",
-];
 
 async function modelFields(
   reader: Reader,
@@ -212,54 +234,35 @@ async function modelFields(
   pluginRoot?: string,
 ) {
   if (!manifestBound(scan, saved)) return unavailable;
+  // An unsealed Markdown projection can only represent a legacy model on
+  // an unsealed scan. Sealed results require an explicit artifact receipt.
   if (!("threatModel" in saved)) {
     if (sealed) {
       if (
-        (saved.artifacts as ObjectValue[]).some((row) =>
-          legacyPaths.includes(posix.normalize(String(row.path))),
+        !(saved.artifacts as ObjectValue[]).some((row) =>
+          legacyModelPaths.includes(posix.normalize(String(row.path))),
         )
       )
-        return;
+        return unavailable;
     } else {
-      for (const path of legacyPaths) {
+      const existing = legacyModelPaths.some((path) => {
         const file = reader.openFile(path);
-        if (file) {
-          file.close();
-          return;
-        }
-      }
-    }
-    return unavailable;
-  }
-  const provenance = scanProvenance(saved, sealed);
-  let path: string | null = null;
-  if (sealed) {
-    // The saved-model reader verifies every sealed artifact and matches only
-    // recognized Markdown projections. Bind its second read to these bytes.
-    const verified = await loadSealedContract(String(scan.scan_dir), {
-      expectedScanId: String(scan.id),
-      expectedManifestDigest: digest,
-      profile: "threat-model",
-      pluginRoot,
-    });
-    path = verified.threatModelPath;
-  } else {
-    const text = renderThreatModel({
-      threatModel: saved.threatModel,
-      provenance: provenance as ThreatModelRenderInput["provenance"],
-    });
-    const file = reader.openFile("threatmodel.md");
-    if (file) {
-      file.close();
-      // Defer older projection spellings to the provisional-model reader.
-      if (!(await reader.matches("threatmodel.md", Buffer.from(text)))) return;
-      path = join(String(scan.scan_dir), "threatmodel.md");
+        file?.close();
+        return !!file;
+      });
+      if (!existing) return unavailable;
     }
   }
+  const model = await readThreatModelExport(
+    String(scan.scan_dir),
+    undefined,
+    digest,
+    pluginRoot,
+  );
   return {
     threatModelAvailable: true,
-    threatModelProvenance: provenance,
-    ...(path ? { threatModelPath: path } : {}),
+    threatModelProvenance: model.provenance,
+    ...(model.path ? { threatModelPath: model.path } : {}),
   };
 }
 
@@ -274,7 +277,8 @@ export async function manifestFields(
   scan: Row,
   includeDetails?: boolean,
   pluginRoot?: string,
-): Promise<ManifestFields | undefined> {
+): Promise<ManifestFields> {
+  if (resolve(String(scan.scan_dir)) !== scan.scan_dir) return unavailable;
   let reader: Reader | undefined;
   try {
     reader = openScanReadRoot(String(scan.scan_dir), true);
@@ -293,7 +297,7 @@ export async function manifestFields(
       manifest.value.documentType === "codex-security.policy-draft" ||
       (saved.artifacts != null && !Array.isArray(saved.artifacts))
     )
-      return;
+      return unavailable;
     const sealed =
       Array.isArray(saved.artifacts) && saved.artifacts.length !== 0;
     const coverage =
@@ -303,7 +307,9 @@ export async function manifestFields(
             scan,
             saved,
             includeDetails && scan.status === "complete",
-          )
+            digest,
+            pluginRoot,
+          ).catch(() => undefined)
         : {};
     const model = await modelFields(
       reader,
@@ -312,14 +318,13 @@ export async function manifestFields(
       sealed,
       digest,
       pluginRoot,
-    );
+    ).catch(() => unavailable);
     reader.verify();
-    if (coverage && model) return { ...coverage, ...model };
-  } catch (error) {
-    if (!reader && (error as NodeJS.ErrnoException).code === "ENOENT")
-      return unavailable;
-    // Defer layouts, schema versions or file bindings the native readers
-    // cannot verify; never downgrade a sealed model to a provisional one.
+    return { ...coverage, ...model };
+  } catch {
+    // History remains available when a manifest was removed or replaced.
+    // Never downgrade a failed seal to a provisional model.
+    return unavailable;
   } finally {
     reader?.close();
   }

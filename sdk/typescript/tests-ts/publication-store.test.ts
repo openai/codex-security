@@ -25,7 +25,6 @@ import * as runtime from "../src/runtime.js";
 import type { FindingsDocument } from "../src/models.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { sha256 } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import {
@@ -171,13 +170,10 @@ async function emptyDatabase() {
   return f;
 }
 
-test("inspection cancellation reaches interpreter discovery and the workbench", async () => {
+test("inspection cancellation reaches the workbench", async () => {
   const f = await emptyDatabase();
   const controller = new AbortController();
   const reason = new Error("Canceled during inspection");
-  using python = spyOn(runtime, "resolvePluginPython").mockResolvedValue(
-    "unused",
-  );
   using _workbench = spyOn(runtime, "runWorkbench").mockImplementation(
     async ({ signal }) => {
       controller.abort(reason);
@@ -188,7 +184,7 @@ test("inspection cancellation reaches interpreter discovery and the workbench", 
   await expect(
     inspectPublicationStore(f.publication, f.environment, controller.signal),
   ).rejects.toBe(reason);
-  expect(python.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
+  expect(_workbench.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
 });
 
 test("the workbench must acknowledge the selected occurrence, destination and accepted issue", async () => {
@@ -202,10 +198,6 @@ test("the workbench must acknowledge the selected occurrence, destination and ac
     findingCount: 1,
     receipts: [receipt],
   };
-  using _runtime = spyOn(runtime, "resolveWorkbenchRuntime").mockResolvedValue([
-    "unused",
-    PLUGIN_ROOT,
-  ]);
   using workbench = spyOn(runtime, "runWorkbench");
   const invalid = "invalid persisted Linear publication records";
   for (const patch of [

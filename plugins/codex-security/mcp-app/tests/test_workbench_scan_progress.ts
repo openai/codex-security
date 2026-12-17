@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 import type { WorkbenchFields } from "../src/workbench-arguments.ts";
 import { bundledMcpUrl } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import {
+  applyMigrations,
+  migrationsThrough,
+} from "./workbench-database-fixture.ts";
 
 function native(
   stateDirectory: string,
@@ -28,7 +32,7 @@ function native(
   );
 }
 
-test("Standard model progress enforces the same ownership and counter transitions as Python", async (t) => {
+test("Standard model progress enforces ownership and monotonic counters", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
   const {
@@ -139,6 +143,81 @@ test("Standard model progress enforces the same ownership and counter transition
   assert.deepEqual(read(), before);
 });
 
+test("progress-only never returns scan context when combined with other get-scan options", async (t) => {
+  const { state, request, command, openDatabase } =
+    await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const token = randomUUID();
+  openDatabase()
+    .prepare(
+      `UPDATE scans SET handoff_status='delivered', handoff_claim_token=?,
+      continuation_thread_id='owner', user_context='private context' WHERE id=?`,
+    )
+    .run(token, scanId);
+  const other = { modelThreadId: "other", contextClaimToken: randomUUID() };
+  await assert.rejects(
+    command("get-scan", { scanId, ...other }),
+    /owned by another continuation/,
+  );
+  const expected = native(state, "get-scan-progress", { scanId });
+  assert.deepEqual(Object.keys(expected), ["scan"]);
+  assert.deepEqual(Object.keys(expected.scan), ["progress"]);
+  for (const options of [
+    { includeCoverageDetails: true },
+    { modelThreadId: "owner", contextClaimToken: token },
+    other,
+    {
+      ...other,
+      checkTarget: true,
+      requestId: randomUUID(),
+      actionToken: randomUUID(),
+    },
+  ]) {
+    assert.deepEqual(
+      await command("get-scan", { scanId, progressOnly: true, ...options }),
+      expected,
+    );
+  }
+  await assert.rejects(
+    command("get-scan", {
+      scanId,
+      progressOnly: true,
+      occurrenceId: randomUUID(),
+    }),
+    /not allowed with argument/,
+  );
+});
+
+test("progress-only upgrades a legacy progress record without loading the workspace", async (t) => {
+  const { state, command, openDatabase, targetPath, scanRoot } =
+    await createWorkbenchFixture(t);
+  await mkdir(state);
+  const db = openDatabase();
+  applyMigrations(db, migrationsThrough(1));
+  const scanId = randomUUID();
+  const time = "2025-01-01T00:00:00Z";
+  db.prepare(
+    "INSERT INTO workspaces (id, created_at, updated_at) VALUES ('workspace', ?, ?)",
+  ).run(time, time);
+  db.prepare(
+    `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope,
+      mode, scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'workspace', ?, 'revision', '.', 'standard', ?, 'running', 'discovery', ?, ?, ?)`,
+  ).run(scanId, targetPath, scanRoot, time, time, time);
+  db.prepare(
+    "INSERT INTO scan_progress (scan_id, updated_at, reportable_findings_count) VALUES (?, ?, 3)",
+  ).run(scanId, time);
+  const result = await command("get-scan", {
+    scanId: scanId.slice(0, 8),
+    progressOnly: true,
+    includeCoverageDetails: true,
+  });
+  assert.equal(result.scan.progress.candidates.reportable, 3);
+  assert.deepEqual(result, native(state, "get-scan-progress", { scanId }));
+});
+
 test("Deep model preflight observes committed progress without a writer lock", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -205,9 +284,10 @@ test("Deep coordinator updates fence stale writers and reset counters only betwe
     threadId: "owner",
   });
   const fields = { scanId, coordinatorGeneration, phase: "discovery" };
-  assert.deepEqual(native(state, "update-progress", fields), {
-    requiresPython: true,
-  });
+  assert.equal(
+    native(state, "update-progress", fields).scan.progress.phase,
+    "discovery",
+  );
   const update = (values: WorkbenchFields) =>
     native(state, "update-progress", { ...fields, ackOnly: true, ...values });
   const reject = async (values: WorkbenchFields, error: RegExp) => {
@@ -283,3 +363,68 @@ test(
     );
   },
 );
+
+test("full progress updates retain preflight issues and reset reportable counts at validation", async (t) => {
+  const { command, request, openDatabase } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const issues = [
+    {
+      capability: "delegated_workers",
+      reason: "Unavailable",
+      severity: "warn",
+      status: "fail",
+    },
+  ];
+  const db = openDatabase();
+  db.exec(
+    "UPDATE scans SET phase='preflight',handoff_status='delivered',handoff_claim_token=NULL,continuation_thread_id='owner'",
+  );
+  db.prepare(
+    "UPDATE scan_progress SET preflight_issues_json=? WHERE scan_id=?",
+  ).run(JSON.stringify(issues), scanId);
+  async function advance(fields: WorkbenchFields) {
+    const { scan } = await command("update-progress", { scanId, ...fields });
+    return scan.progress;
+  }
+  assert.deepEqual(
+    (await advance({ phase: "threat_model" })).preflightIssues,
+    issues,
+  );
+  const discovery = await advance({
+    phase: "discovery",
+    reportableFindingsCount: 8,
+    phaseItemsTotal: 6,
+    phaseItemsCompleted: 2,
+    phaseProgressUnit: "review_receipts",
+  });
+  assert.deepEqual(discovery.candidates, { reportable: 8 });
+  assert.deepEqual(discovery.phaseProgress, {
+    completed: 2,
+    total: 6,
+    unit: "review_receipts",
+  });
+  await assert.rejects(
+    advance({ phaseItemsCompleted: 1 }),
+    /Completed phase items cannot decrease/,
+  );
+  const validation = await advance({ phase: "validation" });
+  assert.deepEqual(validation.candidates, { reportable: 0 });
+  assert.deepEqual(validation.phaseProgress, {
+    completed: 0,
+    total: 0,
+    unit: null,
+  });
+  const after = await advance({
+    phaseItemsTotal: 3,
+    phaseItemsCompleted: 1,
+    phaseProgressUnit: "candidate_findings",
+  });
+  assert.deepEqual(after.phaseProgress, {
+    completed: 1,
+    total: 3,
+    unit: "candidate_findings",
+  });
+  assert.deepEqual(after.preflightIssues, issues);
+});

@@ -48,25 +48,18 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   const management = iterateRows(
     database.prepare(
       `
-    SELECT json_quote(MAX(updated_at)) AS time FROM (
-      SELECT t.updated_at FROM finding_triage t
-      JOIN finding_occurrences o ON o.id=t.occurrence_id WHERE o.scan_id=?
-      UNION ALL
-      SELECT r.updated_at FROM finding_remediation_attempts r
-      JOIN finding_occurrences o ON o.id=r.occurrence_id WHERE o.scan_id=?
-    )
-    GROUP BY CASE WHEN updated_at GLOB '*T*Z' THEN length(updated_at) ELSE updated_at END
+    SELECT json_quote(t.updated_at) AS time FROM finding_triage t
+    JOIN finding_occurrences o ON o.id=t.occurrence_id WHERE o.scan_id=?
+    UNION
+    SELECT json_quote(r.updated_at) FROM finding_remediation_attempts r
+    JOIN finding_occurrences o ON o.id=r.occurrence_id WHERE o.scan_id=?
   `,
     ),
     [scanId, scanId],
   );
-  for (const row of management) times.push(JSON.parse(String(row.time)));
-  let latest = "";
-  for (const time of times) {
-    const next = latestActivity(latest, time);
-    if (next === undefined) return;
-    latest = next;
-  }
+  let latest = times.reduce(latestActivity, "");
+  for (const row of management)
+    latest = latestActivity(latest, JSON.parse(String(row.time)));
   return latest;
 }
 
@@ -137,12 +130,7 @@ export function scanResult(
     .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   const scan = parseJson(String(row.data)) as Row;
-  const findings = scanFindings(
-    database,
-    scanId,
-    scan.status === "complete",
-    occurrenceId,
-  );
+  const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database
     .prepare(
@@ -158,7 +146,6 @@ export function scanResult(
     String(progress.updatedAt),
     reviewUpdatedAt,
   );
-  if (latest === undefined) return;
 
   const recipe =
     scan.recipe_json === null
@@ -201,7 +188,6 @@ export function scanResult(
     includeCoverageDetails,
     pluginRoot,
   );
-  if (!loadFiles) return;
   return { scan, result, recipe, loadFiles };
 }
 
@@ -218,7 +204,6 @@ export async function getScan(
   }
   const render = await readHistory(
     path,
-    false,
     (database) => {
       const id = resolveScanId(database, request.scanId);
       authorizeContext(database, id, request);
@@ -231,18 +216,27 @@ export async function getScan(
       );
       if (!request.checkTarget || !load) return load;
       const check = prepareTargetCheck(database, id);
-      if (!check) return;
-      return async () => ((await check()) ? load() : undefined);
+      return async () => {
+        if (!(await check?.()))
+          throw new Error(
+            "Could not verify the saved scan target. Run a new scan before validating its findings.",
+          );
+        return load();
+      };
     },
-    (db) =>
-      backfillLegacyDetails(db, request.scanId, {
+    async (db) => {
+      // Missing optional details must not hide the indexed history. Authorization
+      // errors still propagate before any repair and again on the snapshot.
+      await backfillLegacyDetails(db, request.scanId, {
         authorize: (id) => authorizeContext(db, id, request),
         checkTarget: request.checkTarget,
         pluginRoot,
-      }),
+      });
+    },
   );
-  const result = typeof render === "function" ? await render() : undefined;
-  return result ?? { requiresPython: true };
+  if (typeof render !== "function")
+    throw new Error("Could not load the registered scan and its workspace.");
+  return render();
 }
 
 // Plain get-scan asks for verified coverage and the live investigation policy.
@@ -263,12 +257,10 @@ export function scanContext(
   );
   if (!saved) return;
   const others = otherRunningDeepScans(database, scanId);
-  if (!others) return;
   const workspace = workspaceState(database, String(saved.scan.workspace_id));
   const { scan, result, loadFiles, recipe } = saved;
   return async () => {
     const files = await loadFiles();
-    if (!files) return;
     const { coverage, reviewerFeedbackPath, ...artifacts } = files;
     const full = { ...result, ...artifacts };
     const filesTotal = result.progress.coverage.filesTotal;

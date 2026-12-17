@@ -17,14 +17,12 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
-import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
-const python = useTestPython();
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
@@ -35,7 +33,7 @@ async function directories() {
   const scanDir = join(root, "scan");
   await mkdir(repository);
   await mkdir(home);
-  await writeFile(join(repository, "source.py"), "value = 1\n");
+  await writeFile(join(repository, "source.ts"), "const value = 1;\n");
   const environment = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
@@ -71,10 +69,7 @@ async function directories() {
 test("Node rerun reads saved recipes and reports unavailable ones without Python", async () => {
   const { root, repository, scanDir, environment } = await directories();
   await mkdir(scanDir, { mode: 0o700 });
-  const saved = await workbenchCommand(
-    python()!,
-    () => environment,
-  )(
+  const saved = await workbenchCommand(() => environment)(
     workbenchArgs("register-cli-scan", {
       repository,
       scanDir,
@@ -124,11 +119,11 @@ test("Node rerun reads saved recipes and reports unavailable ones without Python
 });
 
 test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
-  "Node raises a Python-registered budget without launching Python again",
+  "Node raises a saved budget without discovering any executables",
   async () => {
     const { root, repository, scanDir, environment } = await directories();
     await mkdir(scanDir, { mode: 0o700 });
-    const workbench = workbenchCommand(python()!, () => environment);
+    const workbench = workbenchCommand(() => environment);
     const saved = await workbench(
       workbenchArgs("register-cli-scan", {
         repository,
@@ -152,14 +147,21 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       bundle,
     );
     const script = `
-      const [runtime, pluginRoot, scanId] = process.argv.slice(1);
-      const { runWorkbench, setScanCostLimit } = await import(runtime);
-      const options = { pluginRoot, environment: process.env, python: process.env.PYTHON };
-      console.log(JSON.stringify(await setScanCostLimit(runWorkbench, options, { scanId, maxCostUsd: 2.50 })));
+      const [runtime, pluginRoot, ...args] = process.argv.slice(1);
+      const { runWorkbench } = await import(runtime);
+      const options = { pluginRoot, environment: process.env };
+      console.log(JSON.stringify(await runWorkbench(options, args)));
     `;
     const result = await runCommand(
       nodeCommand().command,
-      ["--input-type=module", "-e", script, runtime, PLUGIN_ROOT, scanId],
+      [
+        "--input-type=module",
+        "-e",
+        script,
+        runtime,
+        PLUGIN_ROOT,
+        ...workbenchArgs("set-scan-cost-limit", { scanId, maxCostUsd: 2.5 }),
+      ],
       {
         cwd: root,
         timeout: 30_000,
@@ -222,7 +224,7 @@ type Launch = { config: JsonObject; providers: unknown; profile?: string };
 async function campaign(mode: Mode) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
-  const command = workbenchCommand(python()!, () => environment);
+  const command = workbenchCommand(() => environment);
   let threads = 0;
   async function run(args: string[], overrides?: JsonObject) {
     const { runCli, stderr } = createCliTest(main);
@@ -239,7 +241,6 @@ async function campaign(mode: Mode) {
               ...preparedRuntime(home),
               deepScanConfigPath: join(home, "deep.toml"),
             }),
-            resolvePluginPython: async () => python()!,
             runWorkbench: async (_, args, input) => {
               // Leave the interrupted deep scan resumable.
               if (mode === "deep" && args[0] === "fail-scan")

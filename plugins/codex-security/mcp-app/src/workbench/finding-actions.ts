@@ -1,16 +1,19 @@
+import { remediationStatusError } from "./scan-availability";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
-import { remediationStatusError } from "./scan-availability";
-import { isFindingAction } from "../workbench-operations";
+import { isFindingAction } from "./cli-options";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { occurrenceColumns, type FindingOccurrence } from "./finding-page";
 import { renderFindings } from "./finding-result";
 import { requireFiniteNumbers } from "../helpers/json";
-import { openWorkbenchDatabase, readHistory } from "./database";
-import { DeferredRepositoryRepair } from "./migrations";
+import {
+  openWorkbenchDatabase,
+  readHistory,
+  requireSqliteText,
+} from "./database";
 import { remediationCheckoutSnapshot } from "./remediation-checkout";
 import {
   activeClaim,
@@ -70,7 +73,6 @@ async function setTriage(
     const current = latestAttempt(database, id);
     if (current && current.pending_action !== null) {
       const active = current.state === "failed" ? activeClaim(current) : true;
-      if (active === undefined) return;
       if (active)
         throw new Error(
           "Wait for the pending remediation operation to finish before closing this finding.",
@@ -82,8 +84,9 @@ async function setTriage(
         scanId,
         current.base_revision,
         current.applied_content_digest,
+        current.replay_paths_json,
       );
-      if (!proof) return;
+      if (!proof) throw new Error("Could not verify the remediation checkout.");
     }
   }
   database
@@ -144,9 +147,7 @@ export async function findingAction(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  const fallback = { requiresPython: true };
-  if (!isFindingAction(command) || process.platform !== "linux")
-    return fallback;
+  if (!isFindingAction(command)) throw new Error("Unknown finding action.");
   const schema =
     command === "set-finding-remediation"
       ? workerUpdate
@@ -155,28 +156,21 @@ export async function findingAction(
         : command === "request-finding-remediation-action"
           ? action
           : credential;
-  const parsed = schema.safeParse(payload);
-  if (!parsed.success) return fallback;
-  const request = parsed.data as z.infer<
-    typeof triage | typeof credential | typeof workerUpdate | typeof action
+  const request = schema.parse(payload) as z.infer<
+    typeof triage | typeof credential | typeof action | typeof workerUpdate
   >;
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
-  if (!id.isWellFormed() || (note && !note.isWellFormed())) return fallback;
-  const database = await openWorkbenchDatabase(path, { deferred: true }).catch(
-    (error) => {
-      if (error instanceof DeferredRepositoryRepair) return undefined;
-      throw error;
-    },
-  );
-  if (!database) return fallback;
+  requireSqliteText([id, note]);
+  const database = await openWorkbenchDatabase(path);
   try {
     const scanId = scanForOccurrence(database, id, command);
     const worker =
       "state" in request
         ? await prepareWorker(database, scanId, request)
         : undefined;
-    if ("state" in request && !worker) return fallback;
+    if ("state" in request && !worker)
+      throw new Error("Could not verify the remediation patch or checkout.");
     let prepared;
     if (
       "requestId" in request &&
@@ -184,53 +178,42 @@ export async function findingAction(
         command === "request-finding-remediation-action")
     ) {
       prepared = await prepareRequest(database, scanId, request);
-      if (!prepared) return fallback;
+      if (!prepared)
+        throw new Error("Could not verify the remediation checkout.");
     }
-    database.exec("BEGIN IMMEDIATE");
+    let active = false;
     try {
-      if (
-        scanForOccurrence(database, id, command) !== scanId ||
-        database
-          .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-          .get()
-      )
-        return fallback;
+      database.exec("BEGIN IMMEDIATE");
+      active = true;
+      if (scanForOccurrence(database, id, command) !== scanId)
+        throw new Error("The finding occurrence changed during this action.");
       const time = new Date().toISOString();
       if ("status" in request) {
-        if (!(await setTriage(database, scanId, request, note, time)))
-          return fallback;
+        await setTriage(database, scanId, request, note, time);
       } else if (worker) worker.record(time);
       else if (prepared) {
         requireOpen(database, id);
-        if (!prepared(time)) return fallback;
-      } else if (!updateClaim(database, scanId, command, request, time))
-        return fallback;
-
-      // This includes the selected occurrence for triage, but an ordinary
-      // first page for remediation. If the context needs Python, roll back
-      // before returning so that fallback performs the only committed write.
-      const selected = "status" in request || worker ? id : undefined;
-      let context;
-      try {
-        context =
-          "state" in request && request.assignedFinding
-            ? renderAssigned(
-                database,
-                { scanId, ...request },
-                request.expectedVersion + 1,
-              )
-            : await scanContext(database, scanId, selected, pluginRoot)?.();
-      } catch {
-        // A Python context error follows the write. Defer the entire operation
-        // while we still hold a reversible transaction.
-        return fallback;
+        prepared(time);
+      } else if (!updateClaim(database, scanId, command, request, time)) {
+        throw new Error("Unknown remediation claim action.");
       }
-      if (!context) return fallback;
+
+      // Render before commit. A context failure must leave no partial decision.
+      const selected = "status" in request || worker ? id : undefined;
+      const context =
+        "state" in request && request.assignedFinding
+          ? renderAssigned(
+              database,
+              { scanId, ...request },
+              request.expectedVersion + 1,
+            )
+          : await scanContext(database, scanId, selected, pluginRoot)?.();
+      if (!context) throw new Error("Could not render the updated finding.");
       // Prove we can return the complete response before publishing bytes.
       // Only the patch preview depends on the new file. Workspace and scan
       // share the finding object, so both get the verified preview.
-      if (worker?.publish) {
-        if (!(await worker.publish())) return fallback;
+      if (worker?.publication) {
+        await worker.publication.publish();
         if ("scan" in context && context.scan) {
           const state = context.scan.findings.find(
             (f) => f.occurrenceId === id,
@@ -255,9 +238,14 @@ export async function findingAction(
           ? { ...context, actionToken: request.actionToken }
           : context;
       database.exec("COMMIT");
+      active = false;
       return result;
     } finally {
-      if (database.isTransaction) database.exec("ROLLBACK");
+      try {
+        if (active) database.exec("ROLLBACK");
+      } finally {
+        worker?.publication?.close();
+      }
     }
   } finally {
     database.close();
@@ -274,13 +262,14 @@ const notOwned =
 
 export async function assignedRemediation(path: string, payload: unknown) {
   const parsed = assigned.safeParse(payload);
-  if (!parsed.success || process.platform !== "linux")
-    return { requiresPython: true };
+  if (!parsed.success) throw new Error(notOwned);
   return readHistory(
     path,
-    false,
-    (database) =>
-      renderAssigned(database, parsed.data) ?? { requiresPython: true },
+    (database) => {
+      const context = renderAssigned(database, parsed.data);
+      if (!context) throw new Error("Could not render the assigned finding.");
+      return context;
+    },
     (db) =>
       backfillLegacyDetails(db, parsed.data.scanId, {
         assignedOccurrence: parsed.data.occurrenceId,
@@ -300,7 +289,7 @@ function assignedRow(
       `
       SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action,
         json_object('scanId',s.id,'targetPath',s.target_path,'targetRevision',s.target_revision,
-                    'scanDir',s.scan_dir) AS scan, s.status
+                    'scanDir',s.scan_dir) AS scan
       FROM finding_remediation_attempts a
       JOIN finding_occurrences o ON o.id=a.occurrence_id
       JOIN scans s ON s.id=o.scan_id
@@ -329,7 +318,6 @@ function renderAssigned(
   const row = assignedRow(database, request, writtenVersion);
   const occurrence = JSON.parse(String(row.occurrence)) as FindingOccurrence;
   if (
-    (occurrence.details_json === "{}" && row.status === "complete") ||
     !occurrenceId ||
     stripScanText(occurrenceId) !== occurrenceId ||
     [...occurrenceId].length > 256

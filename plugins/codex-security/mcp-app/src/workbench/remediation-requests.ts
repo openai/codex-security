@@ -4,7 +4,7 @@ import {
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
-import { scanStartKey } from "./scan-summary";
+import { timestamp } from "./usage-values";
 
 type Credential = {
   occurrenceId: string;
@@ -21,6 +21,7 @@ export type Attempt = {
   applied_content_digest: string | null;
   patch_path: string | null;
   patch_digest: string | null;
+  replay_paths_json: string | null;
   pending_action: string | null;
   pending_action_claimed_at: string | null;
   pending_action_delivered_at: string | null;
@@ -29,7 +30,7 @@ export type Attempt = {
 
 const columns = `
   request_id occurrence_id version state base_revision base_content_digest applied_content_digest
-  patch_path patch_digest pending_action pending_action_claimed_at pending_action_delivered_at pending_action_claim_token
+  patch_path patch_digest replay_paths_json pending_action pending_action_claimed_at pending_action_delivered_at pending_action_claim_token
 `
   .trim()
   .split(/\s+/u)
@@ -86,14 +87,13 @@ export function requireOpen(database: DatabaseSync, occurrenceId: string) {
 export function activeClaim(row: Attempt) {
   if (row.pending_action_claim_token === null) return false;
   const delivered = row.pending_action_delivered_at;
-  const when = scanStartKey(delivered || row.pending_action_claimed_at || "");
-  if (when === "legacy") return;
-  // A claim without an interpretable expiry remains active.
-  if (!when) return true;
-  const seconds = delivered ? 900 : 120;
-  return (
-    when > scanStartKey(new Date(Date.now() - seconds * 1000).toISOString())!
+  const when = timestamp(
+    (delivered || row.pending_action_claimed_at)?.replace(/z$/u, "Z"),
   );
+  // A claim without an interpretable expiry remains active.
+  if (when === undefined) return true;
+  const seconds = delivered ? 900 : 120;
+  return when > BigInt(Date.now() - seconds * 1000) * 1000n;
 }
 
 function release(
@@ -123,7 +123,6 @@ function generate(
   const latest = latestAttempt(database, occurrenceId);
   if (latest) {
     const active = latest.state === "failed" ? activeClaim(latest) : false;
-    if (active === undefined) return;
     if (latest.state === "failed" && !active) {
       // Cancellation can restore this failed attempt, including its retry action.
       if (latest.pending_action_claim_token)
@@ -226,6 +225,7 @@ export async function prepareRequest(
       scanId,
       current.base_revision,
       digest,
+      verify ? current.replay_paths_json : null,
     ))
   )
     return;
@@ -316,7 +316,6 @@ function resend(database: DatabaseSync, request: Credential, time: string) {
     );
   if (current.pending_action_claim_token === actionToken) return true;
   const active = activeClaim(current);
-  if (active === undefined) return;
   if (current.pending_action_delivered_at !== null) {
     if (current.pending_action_claim_token === null || active)
       throw new Error(

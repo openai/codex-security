@@ -63,7 +63,7 @@ async function scanAt(
     return point;
   }
   await mkdir(target);
-  await writeFile(join(target, "fixture.py"), "value = 1\n");
+  await writeFile(join(target, "fixture.py"), "const value = 1;\n");
   await mkdir(config, {
     recursive: true,
   });

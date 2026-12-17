@@ -1,35 +1,29 @@
 import { lstatSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { resolvedPathText } from "../helpers/helper-files";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { decodeGitPath } from "../helpers/inventory-git";
 import {
   checkoutGit,
+  gitSelection,
   directoryContentDigest,
   worktreeContentDigest,
   untrackedNames,
 } from "./checkout-digest";
-import { cleanWorktreeDigest, gitTreeReader } from "./scan-source";
-import { inspectTarget, commitResolver } from "./setup-inspection";
+import { cleanWorktreeDigest } from "./scan-source";
+import { captureSourceScopes, type SourceScopes } from "./source-scopes";
+import {
+  inspectTarget,
+  commitResolver,
+  requireDiffHead,
+} from "./setup-inspection";
 
-type Inspection = NonNullable<ReturnType<typeof inspectTarget>>;
+type Inspection = ReturnType<typeof inspectTarget>;
 type Diff = {
   kind: "range" | "commit" | "working_tree";
   base: string;
   head: string;
   digest?: string;
-};
-type SourceScope = {
-  path: string;
-  canonicalPath: string;
-  kind: string;
-  objectId: string;
-};
-type Scopes = {
-  version: number;
-  revision: string;
-  scopes: SourceScope[];
-  targetTree?: string;
-  diffPaths?: string[];
 };
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -39,20 +33,12 @@ function selectedDiff(
   target: Record<string, unknown>,
 ): Diff | undefined {
   if (target.kind !== "working_tree" && target.kind !== "refs") return;
-  const metadata = inspected.target.targetMetadata;
-  if (!metadata.isGit || !metadata.hasHead || !metadata.isWorktree)
-    throw new Error(
-      "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
-    );
-  if (!metadata.reviewChangesSupported)
-    throw new Error(
-      "Review changes requires the checked-out Git repository root as the target.",
-    );
+  const current = requireDiffHead(inspected.target.targetMetadata);
   const commit = commitResolver(inspected.git);
   const base = commit(target.base as string, "Base revision");
   const head = commit(target.head as string, "Head revision");
   if (target.kind === "refs") return { kind: "range", base, head };
-  if (head !== metadata.revision)
+  if (head !== current)
     throw new Error("Working-tree HEAD changed before the scan started.");
   return { kind: "working_tree", base, head };
 }
@@ -68,16 +54,23 @@ function changes(git: string, root: string, args: string[]) {
     "--",
   ]);
   if (result.status !== 0) return;
-  const fields = utf8.decode(result.stdout).split("\0");
+  const fields = (
+    process.platform === "win32"
+      ? utf8.decode(result.stdout)
+      : decodeGitPath(result.stdout)
+  ).split("\0");
+  if (fields.at(-1) === "") fields.pop();
+  for (const name of fields)
+    if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
   const entries: [string, string][] = [];
-  for (let index = 0; index < fields.length - 1;) {
+  for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
     const regular = before.startsWith(":100");
     if (status === "R" && regular) entries.push([fields[index], "D"]);
     if (status === "R" || status === "C") index++;
     const name = fields[index++];
-    if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
+    if (!name) return;
     if (after.startsWith("100")) entries.push([name, status]);
     else if (regular && (status === "D" || status === "T"))
       entries.push([name, "D"]);
@@ -85,7 +78,7 @@ function changes(git: string, root: string, args: string[]) {
   return entries;
 }
 
-function diffPaths(git: string, root: string, diff: Diff) {
+export function diffPaths(git: string, root: string, diff: Diff) {
   if (diff.kind !== "working_tree")
     return changes(git, root, [diff.base + ".." + diff.head])?.map(
       ([name]) => name,
@@ -94,76 +87,42 @@ function diffPaths(git: string, root: string, diff: Diff) {
   const current = changes(git, root, [diff.base]);
   if (!staged || !current) return;
   // A staged deletion can be undone. Keep removals from the worktree view.
-  const files = new Map([
+  const changesByPath = new Map([
     ...staged.filter(([, status]) => status !== "D"),
     ...current,
   ]);
+  // A deletion and an untracked replacement can share a name. Filter them
+  // independently so skipping a symlink cannot erase the deleted file.
+  const files = [...changesByPath];
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
-  for (const name of untracked) files.set(name, "A");
-  const selected: string[] = [];
+  for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
+  const selected = new Set<string>();
   for (const [name, status] of files) {
     if (name.split("/").some((part) => part === ".git" || part === ".svn"))
       continue;
     if (status !== "D") {
       const file = join(root, name);
-      if (resolvedPathText(file, false) !== file) return;
-      if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      const parent = dirname(file);
+      if (resolvedPathText(parent, false) !== parent) return;
+      const entry = lstatSync(fsPath(file), { throwIfNoEntry: false });
+      if (!entry || entry.isSymbolicLink()) continue;
+      // Git reports an untracked repository as a single directory. Expand it
+      // using its own index and exclusions, including any nested repositories.
+      if (entry.isDirectory() && status === "A") {
+        for (const child of gitSelection(git, file).names)
+          files.push([name + "/" + child, "A"]);
+        continue;
+      }
+      if (!entry.isFile()) continue;
     }
-    selected.push(name);
+    selected.add(name);
   }
-  // Python sorts pathlib components, so a directory sorts before a sibling
+  // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
-  return selected.sort((a, b) =>
+  return [...selected].sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
-}
-
-// Bind only exact, ordinary filesystem paths and unambiguous Git entries.
-// Python handles filesystem aliases, case-fold collisions and raw byte names.
-function captureTree(
-  git: string,
-  root: string,
-  prefix: string,
-  paths: string[],
-  scopes: Scopes,
-) {
-  const { read, folded, tree: entries } = gitTreeReader(git, root);
-  if (read("replace", "--list").length) return true;
-  const tree = read("rev-parse", "--verify", scopes.revision + "^{tree}")
-    .toString("utf8")
-    .trim();
-  if (!objectId.test(tree)) return false;
-  function select(id: string, base: string, path: string) {
-    const parts = path.split("/").filter((p) => p && p !== ".");
-    const canonicalPath = parts.join("/") || ".";
-    let kind = "directory";
-    for (const name of parts) {
-      if (kind !== "directory") return;
-      const key = folded(name);
-      if (key === undefined) return;
-      const entry = entries(id)?.get(key);
-      if (!entry || entry.name !== name) return;
-      base = join(base, name);
-      const info = lstatSync(base);
-      if (entry.mode === "040000 tree" && info.isDirectory())
-        kind = "directory";
-      else if (/^(100644|100755) blob$/u.test(entry.mode) && info.isFile())
-        kind = "file";
-      else return;
-      id = entry.id;
-    }
-    return { path: canonicalPath, canonicalPath, kind, objectId: id };
-  }
-  const selected = select(tree, root, prefix);
-  if (selected?.kind !== "directory") return false;
-  scopes.targetTree = selected.objectId;
-  for (const path of paths.length ? paths : ["."]) {
-    const entry = select(selected.objectId, join(root, prefix), path);
-    if (!entry) return false;
-    scopes.scopes.push(entry);
-  }
-  return true;
 }
 
 export async function registrationTarget(
@@ -174,60 +133,87 @@ export async function registrationTarget(
   return captureTarget(inspected, paths, selectedDiff(inspected, target));
 }
 
+// Git for Windows reports POSIX separators. Open untracked files under
+// the native absolute root, but pass Git a repository-relative POSIX path.
+export function worktreeLocation(inspected: Inspection) {
+  const root = inspected
+    .git("rev-parse", "--show-toplevel")
+    ?.replaceAll("/", sep);
+  if (!root || !isAbsolute(root)) return;
+  const prefix =
+    relative(root, inspected.target.targetPath).split(sep).join("/") || ".";
+  if (isAbsolute(prefix) || prefix === ".." || prefix.startsWith("../")) return;
+  return { root, prefix };
+}
+
+// Resume must use the original registration rules, including Git exclusions
+// in a worktree that has an index but no commit yet.
+export function checkoutSnapshot(inspected: Inspection) {
+  const { targetMetadata: metadata, targetPath } = inspected.target;
+  const { git } = inspected.tools;
+  const revision = (metadata.isGit && metadata.revision) || "unversioned";
+  const location =
+    revision === "unversioned" ? undefined : worktreeLocation(inspected);
+  if (revision !== "unversioned" && (!location || !objectId.test(revision)))
+    return;
+  return {
+    revision,
+    root: location?.root,
+    current: () =>
+      (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") ===
+      revision,
+    digest: (expected?: string) =>
+      location
+        ? worktreeContentDigest(git, location.root, location.prefix, expected)
+        : directoryContentDigest(targetPath, [], "checkout", git, { expected }),
+  };
+}
+
 export async function captureTarget(
   inspected: Inspection,
   paths: string[],
   diff?: Diff,
 ) {
-  const { targetPath: path, targetMetadata: metadata } = inspected.target;
-  const revision =
-    diff?.head ??
-    (metadata.isGit ? metadata.revision : undefined) ??
-    "unversioned";
-  const scopes: Scopes = { version: 1, revision, scopes: [] };
-  let snapshot: string | null = null;
-  if (revision === "unversioned") {
-    const digest = await directoryContentDigest(path);
-    if (!digest) return;
-    snapshot = digest;
-  } else {
-    const git = inspected.tools.git;
-    const root = inspected.git("rev-parse", "--show-toplevel");
-    if (!root || !objectId.test(revision)) return;
-    const prefix = relative(root, path) || ".";
-    if (prefix === ".." || prefix.startsWith("../")) return;
-    const live = !diff || diff.kind === "working_tree";
-    if (live) {
-      const digest =
-        diff?.digest ?? (await worktreeContentDigest(git, root, prefix));
-      if (!digest) return;
-      if (diff) diff.digest = digest;
-      else snapshot = digest;
-    }
+  const checkout = checkoutSnapshot(inspected);
+  if (!checkout) return;
+  const { root } = checkout;
+  const { git } = inspected.tools;
+  const revision = diff?.head ?? checkout.revision;
+  const live = !diff || diff.kind === "working_tree";
+  if (diff && (!root || !objectId.test(revision))) return;
+  const digest = live ? (diff?.digest ?? (await checkout.digest())) : null;
+  if (live && !digest) return;
+  if (diff && digest) diff.digest = digest;
+  const scopes: SourceScopes = { version: 1, revision, scopes: [] };
+  if (root) {
     try {
       if (diff) {
         scopes.diffPaths = diffPaths(git, root, diff);
         if (!scopes.diffPaths) return;
       }
-      if (
-        (!live || snapshot === cleanWorktreeDigest) &&
-        !captureTree(git, root, prefix, paths, scopes)
-      )
-        return;
+      if (!live || (!diff && digest === cleanWorktreeDigest)) {
+        Object.assign(
+          scopes,
+          captureSourceScopes(
+            git,
+            root,
+            inspected.target.targetPath,
+            revision,
+            paths.length ? paths : ["."],
+          ),
+        );
+      }
     } catch {
-      // Let the original reader resolve partial clones and ambiguous names.
       return;
     }
-    if (
-      live &&
-      ((diff &&
-        (await worktreeContentDigest(git, root, prefix, diff.digest)) !==
-          diff.digest) ||
-        inspected.git("rev-parse", "--verify", "HEAD") !== revision)
-    )
-      throw new Error(
-        "The selected scan target changed while the scan was starting. Try again.",
-      );
   }
-  return { diff, revision, snapshot, scopes };
+  if (
+    live &&
+    ((diff && (await checkout.digest(diff.digest)) !== digest) ||
+      !checkout.current())
+  )
+    throw new Error(
+      "The selected scan target changed while the scan was starting. Try again.",
+    );
+  return { diff, revision, snapshot: diff ? null : (digest ?? null), scopes };
 }

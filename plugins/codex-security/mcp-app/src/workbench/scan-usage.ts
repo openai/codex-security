@@ -1,27 +1,25 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { isRecord } from "../record";
 import { rolloutLines, stateDatabase } from "./rollout-files";
 import { quality, usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
-import { discoverRollouts, usageScan, type Session } from "./usage-graph";
+import {
+  discoverRollouts,
+  usageRequest,
+  usageScan,
+  type Session,
+  type UsageRequest,
+} from "./usage-graph";
 import {
   addTokens,
   emptyTokens,
   isoformat,
   timestamp,
   uncachedInput,
-  UsageRequiresPython,
   type RateLimit,
   type Tokens,
 } from "./usage-values";
-
-type Request = {
-  scanId: string;
-  threadId: string;
-  validationThreadId?: string;
-};
 
 function unavailable(
   reason: string,
@@ -40,13 +38,13 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: Request,
+  request: UsageRequest,
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedTurnId?: string,
   completedAt?: string,
 ) {
-  const scan = transaction(db, "BEGIN", () => usageScan(db, request));
+  const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
@@ -64,7 +62,12 @@ export async function collectScanUsage(
     scan.roots.add(id);
     scan.parents.add(id);
   }
-  const graph = stateDatabase(env);
+  let graph: string | undefined;
+  try {
+    graph = stateDatabase(env);
+  } catch {
+    warnings.add("codex_state_unavailable");
+  }
   let sessions = new Map<string, Session>();
   let missing = new Set(scan.roots);
   if (graph) {
@@ -75,8 +78,7 @@ export async function collectScanUsage(
         started,
         ended,
       ));
-    } catch (error) {
-      if (error instanceof UsageRequiresPython) throw error;
+    } catch {
       warnings.add("codex_state_unavailable");
     }
   } else warnings.add("codex_state_unavailable");
@@ -121,8 +123,7 @@ export async function collectScanUsage(
         !!scan.dedicated &&
         scan.continuation === id,
       isScanOwner: scan.mode === "deep" && scan.owner === id,
-    }).catch((error: unknown) => {
-      if (error instanceof UsageRequiresPython) throw error;
+    }).catch(() => {
       missing.add(id);
       warnings.add("rollout_unavailable");
     });
@@ -175,11 +176,8 @@ export async function collectScanUsage(
       warnings.add("worker_rollout_usage_incomplete");
     }
   }
-  for (const id of runtime.missing)
-    if (!complete.has(id)) {
-      missing.add(id);
-      warnings.add("worker_usage_unavailable");
-    }
+  for (const id of complete) runtime.missing.delete(`thread:${id}`);
+  if (runtime.missing.size) warnings.add("worker_usage_unavailable");
   const accountRateLimits = [...rates.keys()]
     .sort(compareCodePoints)
     .map((key) => rates.get(key)!);
@@ -209,8 +207,9 @@ export async function collectScanUsage(
       return unavailable(noBreakdown, warnings, accountRateLimits);
     addTokens(tokens, role);
   }
-  for (const id of missing)
-    scope.add(id.startsWith("worker-attempt:") ? id : `thread:${id}`);
+  for (const id of missing) runtime.missing.add(`thread:${id}`);
+  for (const entry of runtime.missing) scope.add(entry);
+  const missingThreadCount = runtime.missing.size;
   if (
     (usedReceipt || completedTurnId !== undefined) &&
     updated !== undefined &&
@@ -218,7 +217,7 @@ export async function collectScanUsage(
   )
     ended = updated;
   return {
-    coverage: warnings.size || missing.size ? "partial" : "complete",
+    coverage: warnings.size || missingThreadCount ? "partial" : "complete",
     source: usedReceipt ? "codex_runtime" : "codex_rollout",
     ...tokens,
     threadCount: measured.size,
@@ -228,7 +227,7 @@ export async function collectScanUsage(
     observedAt: isoformat(observed),
     accountRateLimits,
     ...(updated === undefined ? {} : { tokensUpdatedAt: isoformat(updated) }),
-    ...(missing.size ? { missingThreadCount: missing.size } : {}),
+    ...(missingThreadCount ? { missingThreadCount } : {}),
     ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
   };
 }
@@ -238,30 +237,19 @@ export async function readScanUsage(
   state: string,
   payload: unknown,
 ) {
-  if (
-    !isRecord(payload) ||
-    typeof payload.scanId !== "string" ||
-    typeof payload.threadId !== "string" ||
-    (payload.validationThreadId !== undefined &&
-      typeof payload.validationThreadId !== "string")
-  )
+  const request = usageRequest.safeParse(payload);
+  if (!request.success)
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
-  if (process.platform !== "linux") return { requiresPython: true };
-  try {
-    const usage = await collectScanUsage(
-      db,
-      state,
-      payload as Request,
-      process.env,
-      BigInt(Date.now()) * 1000n,
-    );
-    if ("cacheWriteInputTokens" in usage)
-      usage.cacheWriteInputTokensReported ??= true;
-    return usage;
-  } catch (error) {
-    if (error instanceof UsageRequiresPython) return { requiresPython: true };
-    throw error;
-  }
+  const usage = await collectScanUsage(
+    db,
+    state,
+    request.data,
+    process.env,
+    BigInt(Date.now()) * 1000n,
+  );
+  if ("cacheWriteInputTokens" in usage)
+    usage.cacheWriteInputTokensReported ??= true;
+  return usage;
 }

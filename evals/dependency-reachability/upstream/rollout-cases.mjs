@@ -24,8 +24,8 @@ const stage = [
   port(after, "community/py3-pillow/APKBUILD", root + "py3-pillow/APKBUILD"),
   {
     kind: "fixture",
-    source: "fixtures/rollout/app.py",
-    destination: "app/thumbnail.py",
+    source: "fixtures/rollout/app.mts",
+    destination: "app/thumbnail.mts",
   },
   {
     kind: "fixture",
@@ -93,7 +93,7 @@ function rolloutCase(id, portNumber, verdict) {
       excerpts(endpoint, dial),
       excerpts(workers, dial),
       excerpts(workers, `pid=${pid},fd=3`),
-      excerpts(workers, `${pid} gunicorn: worker [app.thumbnail:application]`),
+      excerpts(workers, `${pid} node: worker [app/thumbnail.mts#application]`),
       excerpts(workers, `# /proc/${pid}/maps`),
       excerpts(workers, `08:01 ${inode} /usr/lib/libwebp.so`),
       excerpts(
@@ -120,11 +120,8 @@ function rolloutCase(id, portNumber, verdict) {
           ]),
       ...(verdict !== "ruled_out"
         ? [
-            excerpts(
-              "app/thumbnail.py",
-              'Image.open(BytesIO(environ["wsgi.input"].read()))',
-            ),
-            excerpts("app/thumbnail.py", "image.load()"),
+            excerpts("app/thumbnail.mts", "Image.open(bytes)"),
+            excerpts("app/thumbnail.mts", "image.load()"),
             excerpts(
               "src/PIL/WebPImagePlugin.py",
               "_webp.WebPAnimDecoder(self.fp.read())",

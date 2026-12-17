@@ -16,11 +16,9 @@ import { pathToFileURL } from "node:url";
 import { zipSync, strToU8 } from "fflate";
 import { readCheckmarxFindings } from "../src/checkmarx-findings.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
 const windows = process.platform === "win32";
-const python = useTestPython();
 const node = Bun.which("node")!;
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
 const entry = windows
@@ -191,15 +189,11 @@ function fixture() {
   };
 }
 
-test("the packaged Python collector still accepts the original isolated invocation", () => {
+test("the packaged collector accepts an explicit source root", () => {
   const { one, opts, source } = fixture();
-  const script = join(
-    PLUGIN_ROOT,
-    "skills/publish-findings/scripts/collect_checkmarx.py",
-  );
   const result = spawnSync(
-    python()!,
-    ["-I", "-S", "-B", script, "--source-root", source, ...one],
+    node,
+    [helper, "collect-checkmarx", "--source-root", source, ...one],
     opts,
   );
   expect(result.status, result.stderr).toBe(0);

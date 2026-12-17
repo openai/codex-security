@@ -51,7 +51,6 @@ import {
   sdkNodeSearchPath,
 } from "../src/runtime.js";
 import { readSavedScanLifecycle } from "../src/saved-scan-bootstrap.js";
-import { useTestPython } from "./support/python.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -62,8 +61,6 @@ import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
 import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
-
-const pythonExecutable = useTestPython();
 
 const { severityRubric } = hostedContract.run.params;
 const { cleanup, temporaryDirectory } = createApiTestFixtures("hosted-scan-");
@@ -222,9 +219,7 @@ process.exitCode = await runHostedScanProtocol(process.stdin, process.stdout);`;
         { id: "run", method: "run", params: input },
         async (message, send) => {
           if (message.method !== "execution.run") return;
-          expect(message.params.runtime.environment.PYTHON).toBe(
-            "/dev/null/codex-security-python",
-          );
+          expect(message.params.runtime.environment.PYTHON).toBeUndefined();
           await writeDraft(message.params);
           send({ id: message.id, result: receipt(message.params) });
         },
@@ -576,7 +571,7 @@ test("hosted execution preserves inspected runtime tool paths", async () => {
         : await sdkNodeSearchPath([input.repository]),
     );
     expect(isAbsolute(environment["CODEX_SECURITY_GIT"] ?? "")).toBe(true);
-    expect(isAbsolute(environment["PYTHON"] ?? "")).toBe(true);
+    expect(environment["CODEX_SECURITY_PYTHON_COMMAND"]).toBeUndefined();
   } finally {
     if (previousPath === undefined) delete process.env["PATH"];
     else process.env["PATH"] = previousPath;
@@ -853,16 +848,13 @@ test.each([false, true])(
         async run(request) {
           if (prebound) {
             const { pluginRoot, environment } = request.runtime;
-            await runWorkbench(
-              { pluginRoot, environment, python: pythonExecutable()! },
-              [
-                "set-scan-thread",
-                "--scan-id",
-                request.scanId,
-                "--thread-id",
-                owner,
-              ],
-            );
+            await runWorkbench({ pluginRoot, environment }, [
+              "set-scan-thread",
+              "--scan-id",
+              request.scanId,
+              "--thread-id",
+              owner,
+            ]);
           } else {
             await using unrelated = await hostedDraftTool(request, {
               CODEX_SECURITY_SCAN_ID: "other-scan",
@@ -1655,7 +1647,6 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
 async function hostedHistory(input: HostedScanInput, scanId: string) {
   return runWorkbench(
     {
-      python: pythonExecutable()!,
       pluginRoot: PLUGIN_ROOT,
       environment: {
         PATH: process.env["PATH"],
@@ -1714,10 +1705,11 @@ test("an executor failure preserves a cancellation committed by the workbench", 
     executor: {
       async run(request) {
         const { pluginRoot, environment } = request.runtime;
-        await runWorkbench(
-          { pluginRoot, environment, python: pythonExecutable()! },
-          ["cancel-scan", "--scan-id", request.scanId],
-        );
+        await runWorkbench({ pluginRoot, environment }, [
+          "cancel-scan",
+          "--scan-id",
+          request.scanId,
+        ]);
         return receipt(request, { status: "failed" });
       },
     },

@@ -47,7 +47,6 @@ async function scanFixture() {
   const pluginPath = await copyCredentialTestPlugin(files.root);
   const dependencies = {
     environment: files.environment,
-    resolvePluginPython: async () => "/managed/python",
     repositoryRevision: async () => "deadbeef",
   };
   return { ...files, repository, pluginPath, dependencies };

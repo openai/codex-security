@@ -270,9 +270,6 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "AWS_CONTAINER_CREDENTIALS_FULL_URI",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-      "PYTHON",
-      "PYTHONUTF8",
-      "CODEX_SECURITY_PYTHON_COMMAND",
       "CODEX_SECURITY_GIT",
       "CODEX_SECURITY_KNOWLEDGE_BASE",
       "CODEX_SECURITY_EXCLUDE_PATHS",
@@ -761,7 +758,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   assert.equal(log.data.error.stack, undefined);
   assert.ok(!JSON.stringify(log.data).includes(choice.question));
 });
-test("the packaged launcher starts without a system runtime and finds Python installed later", async (t) => {
+test("the packaged launcher starts with only its managed Node runtime", async (t) => {
   const { root: emptyPath, connect } = await fixture(t);
   const launcherPath = path.join(
     pluginRoot,
@@ -799,8 +796,6 @@ test("the packaged launcher starts without a system runtime and finds Python ins
       CODEX_ELECTRON_RESOURCES_PATH: undefined,
       CODEX_MCP_NODE_PATH: windows ? process.execPath : undefined,
       CODEX_SECURITY_TEST_NODE: process.execPath,
-      PYTHON: undefined,
-      CODEX_SECURITY_PYTHON_COMMAND: undefined,
       PATH: emptyPath,
       XDG_CACHE_HOME: emptyPath,
     },
@@ -815,34 +810,21 @@ test("the packaged launcher starts without a system runtime and finds Python ins
     await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
     "bundled",
   );
-  const bundledPythonPath = path.join(
-    emptyPath,
-    "codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
-  );
-  await mkdir(path.dirname(bundledPythonPath), { recursive: true });
-  await writeFile(
-    bundledPythonPath,
-    "#!/bin/sh\necho late-managed-python >&2\nexit 1\n",
-    { mode: 0o755 },
-  );
-  await server.reject(
-    "inspect_codex_security_setup",
-    {
-      targetPath: "~",
-      scope: ".",
-      mode: "diff",
-      diffTarget: { kind: "working_tree" },
-    },
-    /late-managed-python/,
+  assert.deepEqual(
+    await server.read(
+      continuationQuestion.name,
+      continuationQuestion.arguments,
+    ),
+    { status: "unavailable" },
   );
 });
 
-test("the bundled app lists, renames and updates a saved scan without Python", async (t) => {
+test("the bundled app lists, renames and updates a saved scan with an empty PATH", async (t) => {
   const { root, stateDir, connect } = await fixture(t);
   const command = "rename_codex_security_scan";
   const scanId = randomUUID();
   const env = {
-    CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+    PATH: "",
   };
   await mkdir(stateDir);
   const server = await connect({ env });
@@ -898,8 +880,12 @@ test("the bundled app lists, renames and updates a saved scan without Python", a
   const alternate = await connect({
     env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
   });
-  await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
-  await alternate.reject(listScans, {}, /absent-python/);
+  await alternate.reject(
+    command,
+    { scanId, name: "other" },
+    /Cannot find module.*helpers\.mjs/i,
+  );
+  await alternate.reject(listScans, {}, /Cannot find module.*helpers\.mjs/i);
   const handoffClaimToken = randomUUID();
   withDatabase(stateDir, (db) => {
     db.prepare(
@@ -907,7 +893,11 @@ test("the bundled app lists, renames and updates a saved scan without Python", a
     ).run(handoffClaimToken, scanId);
   });
   const progress = { scanId, handoffClaimToken, phase: "discovery" };
-  await alternate.reject(updateProgress, progress, /absent-python/);
+  await alternate.reject(
+    updateProgress,
+    progress,
+    /Cannot find module.*helpers\.mjs/i,
+  );
   assert.equal(
     (await server.read(updateProgress, progress)).scan.progress.phase,
     "discovery",
@@ -920,17 +910,11 @@ test("the bundled app lists, renames and updates a saved scan without Python", a
   });
 });
 
-test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
+test("missing or broken helpers report their cause and a broken stdin pipe is recoverable", async (t) => {
   const { root, connect } = await fixture(t);
-  const python = path.join(root, "python");
-  const server = await connect({
-    // An external plugin deliberately uses the Python protocol for every action.
-    env: {
-      PYTHON: python,
-      CODEX_SECURITY_PYTHON_COMMAND: undefined,
-      CODEX_SECURITY_PLUGIN_ROOT: root,
-    },
-  });
+  const helper = path.join(root, "mcp/helpers.mjs");
+  await mkdir(path.dirname(helper), { recursive: true });
+  const server = await connect({ env: { CODEX_SECURITY_PLUGIN_ROOT: root } });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
       "inspect_codex_security_setup",
@@ -944,19 +928,12 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
     );
     return result.content[0].text;
   };
-  const missingText = await inspect(/ENOENT/);
-  assert.ok(missingText.includes(`spawn ${python} ENOENT`), missingText);
-  assert.match(missingText, /could not start its Python 3 helper/);
-  assert.match(missingText, /bundled Python runtime/);
-  assert.match(missingText, /set the PYTHON environment variable/);
-
-  if (!windows) {
-    await writeFile(python, "#!/bin/sh\nexit 43\n", { mode: 0o600 });
-    const deniedText = await inspect(/EACCES/);
-    assert.ok(deniedText.includes(`spawn ${python} EACCES`), deniedText);
-    assert.doesNotMatch(deniedText, /Reinstall or update/);
-
-    await chmod(python, 0o755);
+  const missingText = await inspect(/Cannot find module/i);
+  assert.match(missingText, /helpers\.mjs/);
+  await writeFile(helper, 'throw new Error("Synthetic helper failure")');
+  await inspect(/Synthetic helper failure/);
+  {
+    await writeFile(helper, "process.exit(43);");
     await server.reject(
       updateContext,
       { scanId: randomUUID(), userContext: "x".repeat(2 * 1024 * 1024) },
@@ -968,7 +945,7 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
 });
 
 test(
-  "the bundled app inspects and submits setup without Python",
+  "the bundled app inspects and submits setup with an empty PATH",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { root, stateDir, repository, connect } = await fixture(t);
@@ -976,7 +953,7 @@ test(
     const server = await connect({
       env: {
         CODEX_SECURITY_GIT: "/usr/bin/git",
-        CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+        PATH: "",
         CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "settings.toml"),
       },
     });
@@ -1075,10 +1052,10 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   for (const name of new Set([scope, "-sub", " component", "component"])) {
     await mkdir(path.join(targetPath, name));
-    await writeFile(path.join(targetPath, name, "source.py"), "pass\n");
+    await writeFile(path.join(targetPath, name, "source.py"), "export {};\n");
   }
   await writeFile(path.join(targetPath, "SECURITY.md"), "Review this scope.");
-  await writeFile(path.join(targetPath, "outside.py"), "pass\n");
+  await writeFile(path.join(targetPath, "outside.py"), "export {};\n");
   const userContext = "--data\nUnicode Ä 日本語";
   const inspected = await server.read("inspect_codex_security_target", {
     targetPath: windows ? targetPath : alias,

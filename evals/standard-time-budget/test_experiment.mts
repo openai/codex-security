@@ -34,6 +34,27 @@ const result = {
   semanticResult,
 };
 
+test("the staged account portal type-checks", async (context) => {
+  const repo = await mkdtemp(join(tmpdir(), "portal-types-"));
+  context.after(() => rm(repo, { recursive: true, force: true }));
+  await writeFixture(repo, {
+    files: {
+      ...preparedStub.fixture.files,
+      "tsconfig.json": JSON.stringify({
+        extends: join(import.meta.dirname, "../tsconfig.json"),
+        include: ["src/*.mts"],
+      }),
+    },
+  });
+  const tsc = join(
+    import.meta.dirname,
+    "../../sdk/typescript/node_modules/typescript/bin/tsc",
+  );
+  execFileSync(process.execPath, [tsc, "--project", repo], {
+    stdio: "inherit",
+  });
+});
+
 test("readers keep the last complete attempt list during an update", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
   context.after(() => rm(root, { recursive: true, force: true }));
@@ -54,6 +75,18 @@ test("readers keep the last complete attempt list during an update", async (cont
   await mkdir(blocked);
   await assert.rejects(saveJson(blocked, {}));
   assert.deepEqual((await readdir(root)).sort(), ["runs.json", "summary.json"]);
+});
+
+test("source snapshots include nested files and special object keys", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "time-budget-files-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  await writeFixture(root, {
+    files: { "nested/index.ts": "file", ["__proto__"]: "special" },
+  });
+  assert.deepEqual(await snapshotFiles(root), {
+    ["__proto__"]: hash("sha256", "special"),
+    "nested/index.ts": hash("sha256", "file"),
+  });
 });
 
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {

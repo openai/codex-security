@@ -24,7 +24,7 @@ type Access = {
   pluginRoot?: string;
 };
 
-// Python restores the whole scan even when the requested page is empty.
+// Restore every matching legacy row, even when the requested page is empty.
 // An assigned worker only initiates a repair for its own missing details.
 export async function backfillLegacyDetails(
   db: DatabaseSync,
@@ -55,7 +55,6 @@ export async function backfillLegacyDetails(
     return true;
   access.authorize?.(id);
   if (
-    process.platform !== "linux" ||
     access.checkTarget ||
     db.prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1").get() ||
     usesScanAdmissions(db)
@@ -95,11 +94,13 @@ export async function backfillLegacyDetails(
   for (const fields of legacy) {
     const occurrence = fields[0];
     const f = findings.get(occurrence);
-    if (!f || !isDeepStrictEqual(occurrenceFields(f), fields)) return false;
+    if (!f || !isDeepStrictEqual(occurrenceFields(f), fields)) continue;
     updates.push({ occurrence, details: contractJson(f) });
   }
 
+  if (!updates.length) return false;
   db.exec("BEGIN IMMEDIATE");
+  let committed = false;
   try {
     // Do not refresh reports or pin history against changed authorization,
     // occurrence fields, directory ownership or manifest bytes.
@@ -108,7 +109,7 @@ export async function backfillLegacyDetails(
     try {
       await writePreparedScanFinalization(prepared);
     } catch (error) {
-      // A read-only archive can still be served by the legacy reader.
+      // Read-only archives retain their indexed occurrence summaries.
       const cause = error instanceof Error ? error.cause : undefined;
       if (
         typeof (error as NodeJS.ErrnoException)?.errno === "number" ||
@@ -128,8 +129,11 @@ export async function backfillLegacyDetails(
       "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
     ).run(digest, id);
     db.exec("COMMIT");
+    committed = true;
     return true;
   } finally {
-    if (db.isTransaction) db.exec("ROLLBACK");
+    // Early returns must release the writer lock even on Node versions
+    // without DatabaseSync.isTransaction.
+    if (!committed) db.exec("ROLLBACK");
   }
 }

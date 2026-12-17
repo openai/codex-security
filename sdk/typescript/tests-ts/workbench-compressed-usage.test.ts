@@ -9,7 +9,6 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
 import {
@@ -17,7 +16,6 @@ import {
   scanRegistrationArguments,
 } from "./support/workbench-command.js";
 
-const python = useTestPython();
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "workbench-compressed-usage-",
 );
@@ -57,7 +55,7 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   };
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbenchCommand(python()!, () => env);
+  const command = workbenchCommand(() => env);
   const registered = await command(
     scanRegistrationArguments(repository, scanDir, kind ? "deep" : "standard"),
   );
@@ -157,46 +155,54 @@ async function nodeReader({
     join(import.meta.dir, "../src/runtime.ts"),
     dir,
   );
-  const scripts = join(root, "scripts");
-  await mkdir(scripts);
-  // Observe the selected executable in Python even when it provides its own zstd decoder.
+  // Observe the selected executable in the process that actually reads the rollout.
+  const mcp = join(root, "mcp");
+  await mkdir(mcp);
   await writeFile(
-    join(scripts, "workbench_db.py"),
-    `import os, runpy, sys
-assert os.environ["CODEX_MCP_NODE_PATH"] == os.environ["EXPECTED_RUNTIME"]
-sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "scripts"))})
-runpy.run_module("workbench_db", run_name="__main__")
-`,
+    join(mcp, "helpers.mjs"),
+    `
+    import assert from "node:assert/strict";
+    import {realpathSync} from "node:fs";
+    import {toNamespacedPath} from "node:path";
+    import {fileURLToPath} from "node:url";
+    const canonical = path => toNamespacedPath(realpathSync.native(path));
+    assert.equal(canonical(process.execPath),canonical(process.env.EXPECTED_RUNTIME));
+    const helper=${JSON.stringify(pathToFileURL(join(PLUGIN_ROOT, "mcp", "helpers.mjs")).href)};
+    process.argv[1]=fileURLToPath(helper);
+    await import(helper);
+  `,
   );
   const script = `
 import { basename, dirname, sep } from "node:path";
 import { runWorkbench } from ${JSON.stringify(pathToFileURL(runtime).href)};
-const [python, pluginRoot, mode, ...args] = process.argv.slice(1);
+const [pluginRoot, mode, ...args] = process.argv.slice(1);
 const node = process.execPath;
 const selected = mode === "configured" ? dirname(node) + sep + "." + sep + basename(node) : undefined;
 const environment = { ...process.env, EXPECTED_RUNTIME: selected ?? node };
 if (selected) environment.CODEX_MCP_NODE_PATH = selected;
-const usage = await runWorkbench({ python, pluginRoot, environment: Object.freeze(environment) }, args);
+const usage = await runWorkbench({ pluginRoot, environment: Object.freeze(environment) }, args);
 console.log(JSON.stringify(usage));`;
   const node = env.CODEX_MCP_NODE_PATH;
   const childEnv: NodeJS.ProcessEnv = { ...env, PATH: "" };
   for (const key of Object.keys(childEnv)) {
     if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
-    if (key.toUpperCase() === "PATH") childEnv[key] = "";
+    if (key.toUpperCase() === "PATH") delete childEnv[key];
   }
   const invoke = ["--input-type=module", "--eval", script];
   return async (
-    mode: "automatic" | "configured" | "bundled",
+    mode: "automatic" | "configured" | "bundled" | "untrusted",
     args = readArgs,
   ) => {
-    const plugin =
-      mode === "bundled"
-        ? [join(root, "absent-python"), PLUGIN_ROOT]
-        : [python()!, root];
+    const plugin = mode === "bundled" ? PLUGIN_ROOT : root;
     const { stdout } = await promisify(execFile)(
       node,
-      [...invoke, ...plugin, mode, ...args],
-      { env: childEnv },
+      [...invoke, plugin, mode, ...args],
+      {
+        env: {
+          ...childEnv,
+          PATH: mode === "untrusted" ? join(root, "repository") : "",
+        },
+      },
     );
     return JSON.parse(stdout);
   };
@@ -296,6 +302,22 @@ test("reads complete compressed frames without PATH using the current or configu
   }
 }, 30000);
 
+test("the compressed usage reader ignores a repository-provided Node on PATH", async () => {
+  const scan = await setup("compressed");
+  const path = join(scan.root, "compressed.jsonl.zst");
+  indexRollouts(scan.native, [["compressed", path]]);
+  await writeFile(path, firstFrame);
+  const executable = process.platform === "win32" ? "node.exe" : "node";
+  await writeFile(join(scan.root, "repository", executable), "not a runtime", {
+    mode: 0o700,
+  });
+  const readInNode = await nodeReader(scan);
+  expect(await readInNode("untrusted")).toMatchObject({
+    ...complete,
+    ...counts(10, 2),
+  });
+}, 30000);
+
 test.skipIf(process.platform !== "linux")(
   "the bundled Node reader measures compressed usage without Python",
   async () => {
@@ -378,8 +400,8 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
     });
     expect(context.workspace.results.usage).toEqual(context.scan.usage);
     expect((await finalize("finish")).scan.usage).toEqual(context.scan.usage);
-    // The existing Python projection must see the committed receipt too.
-    const read = workbenchCommand(python()!, () => scan.env);
+    // The workbench projection must see the committed receipt too.
+    const read = workbenchCommand(() => scan.env);
     const savedContext = await read(["get-scan", ...scan.readArgs.slice(1, 3)]);
     expect(savedContext["scan"]).toMatchObject({ usage: context.scan.usage });
   },
@@ -459,5 +481,5 @@ test.each(["discovery", "dedup"] as const)(
       },
     });
   },
-  30000,
+  process.platform === "win32" ? 120_000 : 30_000,
 );

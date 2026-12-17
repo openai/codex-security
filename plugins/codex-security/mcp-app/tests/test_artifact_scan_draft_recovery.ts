@@ -1,3 +1,4 @@
+import { mergeSavedResults } from "./support/retained-results.ts";
 import { importSource } from "./import-module.ts";
 import {
   finding,
@@ -6,10 +7,9 @@ import {
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
 import { apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
+import { runHelper } from "./support/commands.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
 import {
@@ -24,8 +24,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import {
   draftApi,
   fixture,
@@ -36,7 +35,6 @@ import {
 
 const { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } =
   draftApi;
-const execFileAsync = promisify(execFile);
 const generic = { reason: "Review remains.", paths: ["src/example.py"] };
 const close = (id: string, reason = "Review completed.") => ({ id, reason });
 
@@ -65,13 +63,7 @@ async function finalizeParentFindings({
     document.scanId = context.scanId;
     await writeJson(filePath, document);
   }
-  await execFileAsync(fixturePython, [
-    fileURLToPath(
-      new URL("../../scripts/finalize_scan_contract.py", import.meta.url),
-    ),
-    "--scan-dir",
-    root,
-  ]);
+  await runHelper("finalize-scan-contract", "--scan-dir", root);
   return (await readJson(root, "findings.json")).findings;
 }
 
@@ -464,30 +456,45 @@ for (const headTime of [1, 2, 3]) {
     await utimes(headPath, headTime, headTime);
     await utimes(selectedPath, headTime, headTime);
     const originals = await snapshotFiles(f.root);
-    const { stdout } = await execFileAsync(fixturePython, [
-      "-c",
-      `import json,sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_saved_results import merge_saved_results
-root,output=Path(sys.argv[2]),Path(sys.argv[3])
-worker={"id":"worker","kind":"discovery","artifact_dir":str(output),"result_manifest_path":None,"attempt":1,"status":"failed","merged_output_path":None}
-binding={"status":"interrupted","allowedTargetKinds":["git_revision"],"target":{"kind":"git_revision","repository":"synthetic","revision":"head"},"scope":{"includePaths":["."],"excludePaths":[]},"coverageMode":"repository"}
-first=merge_saved_results(root,sys.argv[4],binding,[worker],[],stopped=True,reason="interrupted")
-replay=merge_saved_results(root,sys.argv[4],binding,[worker],[],stopped=True,reason="interrupted",frozen_source_digests=first[0]["scan"]["preservedSources"])
-print(json.dumps([first[2],replay[2]]))`,
-      path.join(import.meta.dirname, "../../scripts"),
-      path.dirname(f.root),
-      f.root,
-      f.context.scanId!,
-    ]);
-    const [reviewState, replay] = JSON.parse(stdout);
+    const worker = {
+      id: "worker",
+      kind: "discovery",
+      artifactDir: f.root,
+      resultManifestPath: null,
+      attempt: 1,
+      status: "failed",
+    };
+    const binding = {
+      status: "interrupted",
+      allowedTargetKinds: ["git_revision"],
+      target: {
+        kind: "git_revision",
+        repository: "synthetic",
+        revision: "head",
+      },
+      scope: { includePaths: ["."], excludePaths: [] },
+      coverageMode: "repository",
+    };
+    const merge = (frozenSourceDigests?: Record<string, string>) =>
+      mergeSavedResults(
+        path.dirname(f.root),
+        f.context.scanId!,
+        binding,
+        [worker],
+        [],
+        { frozenSourceDigests },
+      );
+    const [manifest, , reviewState] = await merge();
+    const [, , replay] = await merge(manifest.scan.preservedSources);
     assert.deepEqual(replay, reviewState);
     for (const [field, rows] of Object.entries(added)) {
       assert.equal(
         (reviewState[field] ?? []).some((row: Record<string, unknown>) =>
           Object.entries(rows[0]).every(([key, value]) =>
-            isDeepStrictEqual(row[key], value),
+            isDeepStrictEqual(
+              row[key],
+              key === "id" ? "worker/" + value : value,
+            ),
           ),
         ),
         headTime >= 2,
@@ -495,7 +502,7 @@ print(json.dumps([first[2],replay[2]]))`,
     }
     assert.ok(
       reviewState.surfaces.some(
-        (row: Record<string, unknown>) => row.id === "existing",
+        (row: Record<string, unknown>) => row.id === "worker/existing",
       ),
     );
     for (const [file, bytes] of originals)

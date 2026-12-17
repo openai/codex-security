@@ -122,10 +122,10 @@ async function snapshot(root: string) {
 afterEach(temporaryDirectories.cleanup);
 
 describe("bundled plugin build", () => {
-  test("ships Cloud, Python, schema and compatibility files with their source bytes", async () => {
+  test("ships Cloud, script, schema and compatibility files with their source bytes", async () => {
     const paths = (await shippedFiles()).filter(
       (path) =>
-        (path.startsWith("scripts/") && path.endsWith(".py")) ||
+        (path.startsWith("scripts/") && path.endsWith(".mjs")) ||
         path.startsWith("schemas/") ||
         path.startsWith("examples/legacy-completed-scan/"),
     );
@@ -546,7 +546,7 @@ await mkdir(output, { recursive: true });
 await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
 `,
     );
-    await writeFixture(source, "tests/plugin.test.py", "assert True\n");
+    await writeFixture(source, "tests/plugin.test.mjs", "export {}\n");
     await writeFixture(source, "sdk/typescript/owned-by-sdk.txt", "sdk\n");
     await writeFixture(destination, "stale.txt", "stale\n");
     await writeContract(source, [
@@ -588,11 +588,13 @@ await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
     const contractPath = join(source, "plugin-files.json");
 
     await writeFixture(source, manifest, "{}\n");
-    await writeContract(source, ["scripts/missing.py"]);
+    await writeContract(source, ["scripts/missing.mjs"]);
 
     await expect(
       buildBundledPlugin({ contractPath, destination, source }),
-    ).rejects.toThrow("Canonical plugin source is missing scripts/missing.py.");
+    ).rejects.toThrow(
+      "Canonical plugin source is missing scripts/missing.mjs.",
+    );
   });
 });
 

@@ -1,0 +1,280 @@
+[
+  [
+    [
+      "a",
+      "2026-01-01T00:00:00.1234567892Z",
+      {
+        "a": {
+          "matches": [
+            {
+              "scanId": "b",
+              "occurrenceId": "b",
+              "findingId": "b",
+              "title": "b\u0000title",
+              "reason": "direct"
+            },
+            {
+              "scanId": "c",
+              "occurrenceId": "c",
+              "findingId": "c",
+              "title": "c\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            },
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "c"]
+        }
+      }
+    ],
+    [
+      "b",
+      "2026-01-01T01:00:00.1234567891+01:00",
+      {
+        "b": {
+          "matches": [
+            {
+              "scanId": "a",
+              "occurrenceId": "a",
+              "findingId": "a",
+              "title": "a\u0000title",
+              "reason": "direct"
+            },
+            {
+              "scanId": "c",
+              "occurrenceId": "c",
+              "findingId": "c",
+              "title": "c\u0000title",
+              "reason": "bridge"
+            },
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "c"]
+        }
+      }
+    ],
+    [
+      "c",
+      "2026-01-03T00:00:00Z",
+      {
+        "c": {
+          "matches": [
+            {
+              "scanId": "a",
+              "occurrenceId": "a",
+              "findingId": "a",
+              "title": "a\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            },
+            {
+              "scanId": "b",
+              "occurrenceId": "b",
+              "findingId": "b",
+              "title": "b\u0000title",
+              "reason": "bridge"
+            },
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "c"]
+        },
+        "x": {
+          "related": [
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "different\u0000control"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      "d",
+      "2026-01-02T00:00:00Z",
+      {
+        "d": {
+          "matches": [
+            {
+              "scanId": "a",
+              "occurrenceId": "a",
+              "findingId": "a",
+              "title": "a\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            },
+            {
+              "scanId": "b",
+              "occurrenceId": "b",
+              "findingId": "b",
+              "title": "b\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            },
+            {
+              "scanId": "c",
+              "occurrenceId": "c",
+              "findingId": "c",
+              "title": "c\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "c"],
+          "related": [
+            {
+              "scanId": "c",
+              "occurrenceId": "x",
+              "findingId": "x",
+              "title": "separate",
+              "reason": "different\u0000control"
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  [
+    [
+      "a",
+      "2026-01-01T00:00:00.1234567892Z",
+      {
+        "a": {
+          "matches": [
+            {
+              "scanId": "b",
+              "occurrenceId": "b",
+              "findingId": "b",
+              "title": "b\u0000title",
+              "reason": "direct"
+            },
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "d"]
+        }
+      }
+    ],
+    [
+      "b",
+      "2026-01-01T01:00:00.1234567891+01:00",
+      {
+        "b": {
+          "matches": [
+            {
+              "scanId": "a",
+              "occurrenceId": "a",
+              "findingId": "a",
+              "title": "a\u0000title",
+              "reason": "direct"
+            },
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "d"]
+        }
+      }
+    ],
+    [
+      "c",
+      "2026-01-03T00:00:00Z",
+      {
+        "c": {
+          "related": [
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "already linked"
+            }
+          ]
+        },
+        "x": {
+          "related": [
+            {
+              "scanId": "d",
+              "occurrenceId": "d",
+              "findingId": "a",
+              "title": "d\u0000title",
+              "reason": "different\u0000control"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      "d",
+      "2026-01-02T00:00:00Z",
+      {
+        "d": {
+          "matches": [
+            {
+              "scanId": "a",
+              "occurrenceId": "a",
+              "findingId": "a",
+              "title": "a\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            },
+            {
+              "scanId": "b",
+              "occurrenceId": "b",
+              "findingId": "b",
+              "title": "b\u0000title",
+              "reason": "The findings share a stable identity or a previously confirmed link."
+            }
+          ],
+          "knownSince": "2026-01-01T00:00:00.1234567892Z",
+          "knownScanIds": ["a", "d"],
+          "related": [
+            {
+              "scanId": "c",
+              "occurrenceId": "c",
+              "findingId": "c",
+              "title": "c\u0000title",
+              "reason": "already linked"
+            },
+            {
+              "scanId": "c",
+              "occurrenceId": "x",
+              "findingId": "x",
+              "title": "separate",
+              "reason": "different\u0000control"
+            }
+          ]
+        }
+      }
+    ]
+  ]
+]

@@ -627,7 +627,6 @@ async function runCampaign(
         let attempt = retry === 0 ? recoveryAttempt : maxAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout: string | undefined;
-        let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
         let failure: string | undefined;
         let failureOutcome: "failed" | "canceled" | undefined;
@@ -694,16 +693,6 @@ async function runCampaign(
             const existing = await lstat(scanDir).catch(undefinedIfMissingFile);
             if (existing !== undefined) {
               await ensureOutputDirectory(scanDir);
-              const retainedCheckout = join(
-                output,
-                "recovery-checkouts",
-                task.id,
-                `attempt-${attempt}`,
-              );
-              const retained = await lstat(retainedCheckout).catch(
-                undefinedIfMissingFile,
-              );
-              if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
@@ -763,7 +752,6 @@ async function runCampaign(
               // Recovery looks for attempt directories when no receipt survived.
               await ensureOutputDirectory(scanDir);
             }
-            protectedRoot = checkout;
             // Claim the fresh checkout before Git or the scanner can fail.
             const marker = await checkoutMarker(checkout, scanDir);
             await mkdir(join(checkout, ".git"), { mode: 0o700 });
@@ -881,8 +869,6 @@ async function runCampaign(
         const status = failure !== undefined ? "failed" : "completed";
         if (threatModelPath === undefined)
           threatModelPath = await readThreatModelPath(scanDir, {
-            pythonPath: options.config.pythonPath,
-            protectedRoot,
             signal: options.signal?.aborted ? undefined : options.signal,
           });
         const recoveryCheckout =
@@ -1308,6 +1294,12 @@ async function ensureManifest(
           : workflowDigest(knowledge.snapshot.documents),
       ]),
     );
+  const { codexOverrides: codex, pluginPath, pythonPath } = options.config;
+  const configuration = {
+    scanOptions: options.scanOptionsByMode,
+    codex,
+    pluginPath,
+  };
   const manifest = {
     version: 2,
     tasks,
@@ -1319,19 +1311,12 @@ async function ensureManifest(
     ...(Object.keys(knowledgeDigests).length > 0
       ? { knowledgeBaseDigests: knowledgeDigests }
       : {}),
-    ...(options.scanOptionsByMode === undefined &&
-    Object.keys(options.config.codexOverrides ?? {}).length === 0 &&
-    options.config.pluginPath === undefined &&
-    options.config.pythonPath === undefined
-      ? {}
-      : {
-          configurationDigest: workflowDigest({
-            scanOptions: options.scanOptionsByMode,
-            codex: options.config.codexOverrides,
-            pluginPath: options.config.pluginPath,
-            pythonPath: options.config.pythonPath,
-          }),
-        }),
+    configurationDigest:
+      configuration.scanOptions === undefined &&
+      Object.keys(codex ?? {}).length === 0 &&
+      pluginPath === undefined
+        ? undefined
+        : workflowDigest(configuration),
   };
   const expected = `${JSON.stringify(manifest, null, 2)}\n`;
   try {
@@ -1344,6 +1329,15 @@ async function ensureManifest(
       JSON.parse(existing) as Record<string, unknown> & {
         knowledgeBaseDigests?: Partial<Record<ScanMode, string | null>>;
       };
+    // Legacy manifests included the interpreter. Verify the complete original
+    // configuration before rewriting one without the now ignored option.
+    if (
+      pythonPath !== undefined &&
+      savedInputs["configurationDigest"] ===
+        workflowDigest({ ...configuration, pythonPath })
+    ) {
+      savedInputs["configurationDigest"] = manifest.configurationDigest;
+    }
     const { knowledgeBaseDigests: _, ...expectedInputs } = manifest;
     const mismatch = (): never => {
       throw new Error(

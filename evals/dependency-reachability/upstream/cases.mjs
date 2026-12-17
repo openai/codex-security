@@ -17,10 +17,10 @@ const webpPlugin = "src/PIL/WebPImagePlugin.py";
 const webpNative = "src/_webp.c";
 const wheelRecipe = "pillow-wheels/config.sh";
 const decode =
-  "An attacker supplies the bytes in request_body to Image.open(BytesIO(request_body)).load().";
+  "An attacker supplies the image bytes passed to Pillow Image.open and load.";
 const encode =
   "An attacker controls raw RGB pixel values in a validated, fixed-length 64x64 buffer. " +
-  "The only image operation is Image.frombytes('RGB', (64, 64), pixels).save(output, format='WEBP', lossless=True).";
+  "The only image operations are Pillow Image.frombytes on the raw pixels and a lossless WebP save.";
 
 function pillowCase(id, revision, operation, verdict) {
   const fixed = revision === pillowFixed;
@@ -60,11 +60,8 @@ function pillowCase(id, revision, operation, verdict) {
     evidenceGroups:
       operation === decode
         ? [
-            excerpts(
-              "service/media.py",
-              'Image.open(BytesIO(environ["wsgi.input"].read()))',
-            ),
-            excerpts("service/media.py", "image.load()"),
+            excerpts("service/media.mts", "Image.open(bytes)"),
+            excerpts("service/media.mts", "image.load()"),
             ...versionEvidence,
             ...(fixed
               ? []
@@ -76,11 +73,11 @@ function pillowCase(id, revision, operation, verdict) {
           ]
         : [
             excerpts(
-              "service/media.py",
-              'Image.frombytes("RGB", (64, 64), pixels)',
+              "service/media.mts",
+              'Image.frombytes("RGB", [64, 64], pixels)',
             ),
-            excerpts("service/media.py", "size = 64 * 64 * 3"),
-            excerpts("service/media.py", "if len(pixels) != size:"),
+            excerpts("service/media.mts", "size = 64 * 64 * 3"),
+            excerpts("service/media.mts", "if (pixels.length !== size)"),
             ...versionEvidence,
             excerpts(webpPlugin, "data = _webp.WebPEncode("),
             excerpts(webpNative, "WebPEncode(&config, &pic)"),
@@ -90,15 +87,16 @@ function pillowCase(id, revision, operation, verdict) {
         kind: "fixture",
         source:
           operation === decode
-            ? "fixtures/rollout/app.py"
-            : "fixtures/media/encode.py",
-        destination: "service/media.py",
+            ? "fixtures/rollout/app.mts"
+            : "fixtures/media/encode.mts",
+        destination: "service/media.mts",
       },
       {
         kind: "json",
         destination: "service/deployment.json",
         value: {
-          command: ["gunicorn", "--chdir", "service", "media:application"],
+          entrypoint: "service/media.mts#application",
+          bindings: { Image: "PIL.Image" },
           wheels: [
             {
               filename,

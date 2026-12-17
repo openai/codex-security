@@ -1,11 +1,9 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
 import { parseJsonNumbers, rawJsonNumber } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
-
-export class ComparisonUnsupported extends Error {}
 
 type Pair = {
   beforeOccurrenceId: string;
@@ -36,7 +34,6 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
     });
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    if (/NaN|Infinity/u.test(matchesJson)) throw new ComparisonUnsupported();
     throw new Error("Scan comparison matches must be a valid JSON object.");
   }
   if (
@@ -58,13 +55,13 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
 }
 
 function text(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
+  return hasRequiredFindingText(value) && value.isWellFormed();
 }
 
 export function validateComparison(
   payload: unknown,
-  beforeIds: Set<string>,
-  afterIds: Set<string>,
+  beforeIds: ReadonlyMap<string, unknown>,
+  afterIds: ReadonlyMap<string, unknown>,
 ): Comparison {
   if (
     !isRecord(payload) ||
@@ -82,7 +79,7 @@ export function validateComparison(
   const after = new Map<string, number>();
   function consume(
     ids: unknown,
-    allowed: Set<string>,
+    allowed: ReadonlyMap<string, unknown>,
     used: Map<string, number>,
     group: number,
   ) {
@@ -99,7 +96,6 @@ export function validateComparison(
       throw new Error(
         "Scan comparison matches must have high confidence and a reason.",
       );
-    if (!match.reason.isWellFormed()) throw new ComparisonUnsupported();
     consume(match.beforeOccurrenceIds, beforeIds, before, group);
     consume(match.afterOccurrenceIds, afterIds, after, group);
   }
@@ -150,7 +146,7 @@ export function reverseHash(
     .get(afterId, beforeId);
   if (!row) return;
   const json = databaseDecoder(database).decode(row.result as Uint8Array);
-  return createHash("sha256").update(json).digest("hex");
+  return hash("sha256", json);
 }
 
 export function writeComparison(

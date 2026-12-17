@@ -1,3 +1,5 @@
+import { relative } from "node:path";
+import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {
   compareCodePoints,
@@ -6,10 +8,14 @@ import {
 } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { ComparisonUnsupported } from "./comparison-save";
+import { checkoutGit } from "./checkout-digest";
+import {
+  repositoryScopeReader,
+  type RepositoryScope,
+} from "./repository-scope";
 import { databaseDecoder } from "./database";
-import { microsecondKey } from "./finding-groups";
-import { scanStartKey } from "./scan-summary";
+import { FindingAliases } from "./finding-groups";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -54,16 +60,92 @@ export function selectedScan(database: DatabaseSync, id: string) {
   return scan;
 }
 
-export function sameRepository(a: Scan, b: Scan) {
-  if (a.generation !== null && a.generation === b.generation) return true;
-  if (a.target && a.target === b.target)
-    return a.generation === null || b.generation === null;
-  // Distinct checkouts may share an origin. Python resolves and verifies each
-  // owner's live identity before allowing this less common comparison.
-  throw new ComparisonUnsupported();
+// Compare repository paths without retaining user names or credentials. Keep
+// project names case-sensitive, including the portion after the host.
+export function repositoryOrigin(remote: string) {
+  let host: string, path: string;
+  if (remote.includes("://")) {
+    const match = /^(https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
+    if (!match) return;
+    try {
+      const url = new URL(remote);
+      host = url.hostname;
+      if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
+        host += ":" + url.port;
+    } catch {
+      return;
+    }
+    path = match[3];
+  } else {
+    const separator = remote.indexOf(":");
+    if (separator < 1) return;
+    host = remote.slice(0, separator).split("@").at(-1)!;
+    path = remote.slice(separator + 1);
+    if (path.includes("#") || path.includes("?")) return;
+  }
+  path = path.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
+  if (host && path) return JSON.stringify([host.toLowerCase(), path]);
 }
 
-export function requirePair(a: Scan, b: Scan) {
+// Explicit comparisons can span clones. Resolve each owner only once within
+// this database snapshot, and never run Git in a missing or replaced target.
+export function repositoryMatcher(database: DatabaseSync) {
+  let reader: ReturnType<typeof repositoryScopeReader> | undefined;
+  const scopes = new Map<string, RepositoryScope | undefined>();
+  const origins = new Map<string, string | undefined>();
+  function live(scan: Scan) {
+    if (!scopes.has(scan.path)) {
+      reader ??= repositoryScopeReader(database, databaseDecoder(database));
+      scopes.set(scan.path, reader(scan.path));
+    }
+    const scope = scopes.get(scan.path);
+    if (
+      !scope?.checkout ||
+      scope.targetId !== scan.target ||
+      (scan.generation && scope.generation !== scan.generation)
+    )
+      return;
+    return scope;
+  }
+  function origin(scope: RepositoryScope) {
+    if (!origins.has(scope.path)) {
+      const result = checkoutGit(scope.checkout!.git, scope.path, [
+        "remote",
+        "get-url",
+        "origin",
+      ]);
+      origins.set(
+        scope.path,
+        result.status === 0 && isUtf8(result.stdout)
+          ? repositoryOrigin(result.stdout.toString().replace(/\n$/u, ""))
+          : undefined,
+      );
+    }
+    return origins.get(scope.path);
+  }
+  return (a: Scan, b: Scan) => {
+    if (a.generation !== null && a.generation === b.generation) return true;
+    if (a.target && a.target === b.target)
+      return a.generation === null || b.generation === null;
+    const left = live(a),
+      right = live(b);
+    if (!left || !right) return false;
+    if (left.generation === right.generation) return true;
+    if (
+      relative(left.checkout!.root, left.path) !==
+      relative(right.checkout!.root, right.path)
+    )
+      return false;
+    const remote = origin(left);
+    return !!remote && remote === origin(right);
+  };
+}
+
+export function requirePair(
+  a: Scan,
+  b: Scan,
+  sameRepository: ReturnType<typeof repositoryMatcher>,
+) {
   if (a.id === b.id) throw new Error("Select two different scans to compare.");
   if (a.status !== "complete" || b.status !== "complete")
     throw new Error("Only completed scans can be compared.");
@@ -84,25 +166,20 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
         : compareCodePoints(a.id, b.id);
   }
   const key = (scan: Scan) => {
-    const timestamp = byCompletion
-      ? (scan.completed ?? scan.started)
-      : scan.started;
-    const time = scanStartKey(timestamp);
-    if (!time || time === "legacy") throw new ComparisonUnsupported();
-    return time;
+    // Saved comparison membership follows the original microsecond
+    // timestamps. Completion repair retains every fractional digit.
+    if (byCompletion)
+      return (
+        scanStartKey(scan.completed ?? "") ??
+        scanStartKey(scan.started) ??
+        scanStartKey("1970-01-01T00:00:00Z")!
+      );
+    const time = scanStartKey(scan.started);
+    if (!time)
+      throw new Error("Cannot order scans with an invalid start time.");
+    return microsecondKey(time);
   };
-  const left = key(a),
-    right = key(b);
-  const tie = compareCodePoints(a.id, b.id);
-  const precise = compareCodePoints(left, right) || tie;
-  if (!byCompletion) {
-    // Older matching readers discard submicroseconds before breaking ties.
-    const legacy =
-      compareCodePoints(microsecondKey(left), microsecondKey(right)) || tie;
-    if (Math.sign(precise) !== Math.sign(legacy))
-      throw new ComparisonUnsupported();
-  }
-  return precise;
+  return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
 }
 
 export type Occurrence = {
@@ -148,13 +225,14 @@ export function occurrences(
 
 export function matchingInput(row: Occurrence): Record<string, unknown> {
   // Empty legacy details can trigger a write-back after seal validation.
-  if (!row.details || row.details === "{}") throw new ComparisonUnsupported();
+  if (!row.details || row.details === "{}")
+    throw new Error("Saved finding details are missing.");
   const finding = parseJson(row.details);
   if (
     !isRecord(finding) ||
     (finding.severity !== undefined && !isRecord(finding.severity))
   )
-    throw new ComparisonUnsupported();
+    throw new Error("Saved finding details are invalid.");
   requireFiniteNumbers(finding);
   return {
     ...finding,
@@ -167,38 +245,6 @@ export function matchingInput(row: Occurrence): Record<string, unknown> {
   };
 }
 
-export class FindingAliases {
-  private parents = new Map<string, string>();
-  root(id: string) {
-    while (this.parents.has(id)) {
-      const next = this.parents.get(id)!;
-      if (id === next) break;
-      const parent = this.parents.get(next)!;
-      this.parents.set(id, parent);
-      id = parent;
-    }
-    return id;
-  }
-  link(a: string, b: string) {
-    const left = this.root(a),
-      right = this.root(b);
-    this.parents.set(left, left);
-    this.parents.set(right, left);
-  }
-  groups() {
-    const groups = new Map<string, string[]>();
-    for (const id of this.parents.keys()) {
-      const key = this.root(id);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(id);
-    }
-    return [...groups.values()]
-      .filter((group) => group.length > 1)
-      .map((group) => group.sort(compareCodePoints))
-      .sort((a, b) => compareCodePoints(a[0], b[0]));
-  }
-}
-
 // Traverse only reachable stable finding IDs. UNION terminates cycles and
 // follows links supplied by other occurrences of the same stable finding.
 export function confirmedAliases(database: DatabaseSync, ids: string[]) {
@@ -207,7 +253,9 @@ export function confirmedAliases(database: DatabaseSync, ids: string[]) {
     CROSS JOIN finding_occurrences a ON a.finding_id=linked.id
     CROSS JOIN scan_comparison_matches m ON m.before_occurrence_id=a.id OR m.after_occurrence_id=a.id
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
-      THEN m.after_occurrence_id ELSE m.before_occurrence_id END`;
+      THEN m.after_occurrence_id ELSE m.before_occurrence_id END
+    WHERE (m.before_occurrence_id=a.id AND m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id)
+       OR (m.after_occurrence_id=a.id AND m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id)`;
   const aliases = new FindingAliases();
   for (const row of iterateRows(
     database.prepare(

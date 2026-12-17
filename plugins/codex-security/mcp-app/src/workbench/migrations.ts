@@ -9,10 +9,12 @@ import {
 import { transaction } from "./transaction.ts";
 import {
   backfillTargets,
-  canRepairRepositoryIdentities,
-  canUpgradeLinuxGenerations,
+  normalizePreviewIdentities,
+  upgradeLinuxGenerations,
 } from "./repository-migrations.ts";
 export { stableTargetId } from "./repository-migrations.ts";
+
+import { historicalTime, type CompletionTime } from "./completion-time.ts";
 
 const repairHistory = JSON.stringify(history);
 
@@ -22,10 +24,10 @@ export interface Migration {
   statements: readonly string[];
 }
 
-// A new shared migration can require a Python backfill in addition to its SQL.
+// A new shared migration can require a data backfill in addition to its SQL.
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
-  ({ version }) => version <= 72 || (version >= 81 && version <= 83),
+  ({ version }) => version <= 72 || (version >= 81 && version <= 85),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -113,10 +115,7 @@ function repairDeepScan(database: DatabaseSync): void {
   }
 }
 
-function repairStableTargets(
-  database: DatabaseSync,
-  recordedRepository: boolean,
-): boolean {
+function repairStableTargets(database: DatabaseSync): boolean {
   const existing = database
     .prepare(
       "SELECT name FROM sqlite_master WHERE name IN ('security_targets', 'scans_by_target')",
@@ -145,12 +144,6 @@ function repairStableTargets(
       )
       .get()!.missing;
     if (!missing) return false;
-  } else if (recordedRepository) {
-    // Keep a missing workspace column or index visible to Python until we
-    // know whether we can finish the backfill for the recorded migration 67.
-    const [table, , scanColumn] = migration(16).statements;
-    applyRepairStatement(database, table);
-    addColumn(database, scanColumn);
   } else {
     repairSchema(database, 16);
   }
@@ -158,41 +151,6 @@ function repairStableTargets(
   database.exec(`UPDATE scans SET target_id = NULL WHERE target_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM security_targets WHERE id = scans.target_id)`);
   return true;
-}
-
-type CompletionTime = { second: number; fraction: string };
-
-export function completionTime(
-  value: unknown,
-): CompletionTime | "legacy" | null {
-  if (typeof value !== "string") return null;
-  const match =
-    /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d+))?([Zz]|[+-]\d\d:\d\d)$/u.exec(
-      value,
-    );
-  if (!match) {
-    // Older datetime.fromisoformat inputs can have compact or fractional
-    // offsets. Leave their order to Python instead of guessing with Date.parse.
-    return /^\d{4}.{6,}(?:[Zz]|[+-][\d:.,]+)$/su.test(value) ? "legacy" : null;
-  }
-  const [, date, clock, fraction = "", zone] = match;
-  const local = date + "T" + clock;
-  const millis = Date.parse(local + "Z");
-  if (
-    !Number.isFinite(millis) ||
-    date.startsWith("0000") ||
-    !new Date(millis).toISOString().startsWith(local)
-  )
-    return null;
-  const minutes =
-    zone.length === 1
-      ? 0
-      : Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4));
-  if (minutes >= 24 * 60) return null;
-  return {
-    second: millis / 1000 + (zone[0] === "-" ? minutes : -minutes) * 60,
-    fraction: fraction.replace(/0+$/u, ""),
-  };
 }
 
 type Completion = CompletionTime & { id: string };
@@ -209,16 +167,15 @@ function compareCompletion(left: Completion, right: Completion) {
   );
 }
 
-function completionOrder(database: DatabaseSync): string[] | undefined {
+function completionOrder(database: DatabaseSync): string[] {
   const sequence = columns(database, "scans").has("completion_sequence");
   const select =
     "SELECT id, started_at, completed_at FROM scans WHERE status='complete'";
   function completions(filter: string) {
     const result: Completion[] = [];
     for (const row of database.prepare(select + filter).all()) {
-      const time = completionTime(row.completed_at) ??
-        completionTime(row.started_at) ?? { second: 0, fraction: "" };
-      if (time === "legacy") return;
+      const time = historicalTime(row.completed_at) ??
+        historicalTime(row.started_at) ?? { second: 0, fraction: "" };
       result.push({ ...time, id: String(row.id) });
     }
     return result;
@@ -226,14 +183,12 @@ function completionOrder(database: DatabaseSync): string[] | undefined {
   const pending = completions(
     sequence ? " AND completion_sequence IS NULL" : "",
   );
-  if (!pending) return;
   if (!pending.length) return [];
   const recorded = sequence
     ? completions(
         " AND completion_sequence IS NOT NULL ORDER BY completion_sequence",
       )
     : [];
-  if (!recorded) return;
   pending.sort(compareCompletion);
   // Preserve recorded order even across a clock rollback. Merge unsequenced
   // completions before the first recorded scan with a later completion time.
@@ -248,12 +203,10 @@ function completionOrder(database: DatabaseSync): string[] | undefined {
   return ids;
 }
 
-type RepositoryRepair = "ready" | "backfill" | "deferred";
-
 function repairRepositorySchema(
   database: DatabaseSync,
   needsTargets: boolean,
-): RepositoryRepair {
+): boolean {
   const backfill =
     needsTargets ||
     !columns(database, "security_targets").has("repository_identity") ||
@@ -262,11 +215,9 @@ function repairRepositorySchema(
         "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'security_targets_by_repository_identity'",
       )
       .get();
-  // Preserve missing columns, indexes and receipts when Python must finish the repair.
-  if (!canRepairRepositoryIdentities(database, backfill)) return "deferred";
-  const order = completionOrder(database);
-  if (!order) return "deferred";
+  normalizePreviewIdentities(database);
   repairSchema(database, 67);
+  const order = completionOrder(database);
   if (order.length) {
     database.exec(
       "UPDATE scans SET completion_sequence = NULL WHERE status='complete'",
@@ -282,7 +233,7 @@ function repairRepositorySchema(
     update.setReadBigInts(true);
     for (const id of order) update.run(++sequence, id);
   }
-  return backfill ? "backfill" : "ready";
+  return backfill;
 }
 
 function migrateWorkflowResults(database: DatabaseSync): void {
@@ -321,13 +272,10 @@ function migrateWorkflowResults(database: DatabaseSync): void {
   }
 }
 
-export class DeferredRepositoryRepair extends Error {}
-
 export function applyMigrations(
   database: DatabaseSync,
   selected: readonly Migration[] = migrations,
   immediate = false,
-  requireRepository = false,
 ): void {
   transaction(database, immediate ? "BEGIN IMMEDIATE" : "BEGIN", () => {
     database.exec(
@@ -349,35 +297,22 @@ export function applyMigrations(
           .run(item.version, item.name, new Date().toISOString());
       }
     };
-    const recordedRepository = applied.has(67);
-    let targets: Migration | undefined;
-    let repository: RepositoryRepair | undefined = recordedRepository
-      ? "ready"
-      : undefined;
+    let repairTargets = false;
     for (const item of selected) {
       if (item.version === 6) {
         // Preserve the original one-line index declaration in sqlite_schema.
         for (const statement of migration(6).statements)
           applyRepairStatement(database, statement.replaceAll("\n", " "));
       } else if (item.version === 16) {
-        if (repairStableTargets(database, recordedRepository)) {
-          targets = item;
-          if (recordedRepository) continue;
-        }
+        repairTargets = repairStableTargets(database);
       } else if (item.version === 67) {
-        repository = repairRepositorySchema(
+        repairTargets = repairRepositorySchema(
           database,
-          !!targets || !recordedRepository,
+          repairTargets || !applied.has(67),
         );
-        if (repository === "deferred") continue;
       } else if (item.version === 68 && !applied.has(68)) {
-        if (
-          !repository ||
-          repository === "deferred" ||
-          !canUpgradeLinuxGenerations(database)
-        )
-          continue;
-      } else if ([69, 70, 71, 81, 82, 83].includes(item.version)) {
+        upgradeLinuxGenerations(database);
+      } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);
       } else if (applied.has(item.version)) {
@@ -399,19 +334,7 @@ export function applyMigrations(
       if (addColumn(database, threshold)) database.exec(backfillThreshold);
       addColumn(database, count);
     }
-    // Older receipts can remain present while target or completion-order
-    // repair is deferred. Scoped history must let Python finish the upgrade.
-    if (
-      requireRepository &&
-      (repository === "deferred" || !canUpgradeLinuxGenerations(database))
-    )
-      throw new DeferredRepositoryRepair();
-    if (repository === "deferred") return;
-    if (targets || repository === "backfill") {
-      if (targets && recordedRepository) {
-        repairSchema(database, 16);
-        record(targets);
-      }
+    if (repairTargets) {
       database.exec(`UPDATE workspaces SET target_id = NULL WHERE target_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM security_targets WHERE id = workspaces.target_id)`);
       backfillTargets(database);

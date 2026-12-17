@@ -1,4 +1,4 @@
-import { completionTime } from "./migrations";
+import { historicalTime } from "./completion-time";
 
 const empty = {
   inputTokens: 0,
@@ -34,7 +34,11 @@ export interface RolloutUsage {
   rateLimits: Map<string, RateLimit>;
 }
 
-export class UsageRequiresPython extends Error {}
+export class UsageError extends Error {
+  constructor(message = "Scan cost includes invalid measured token usage.") {
+    super(message);
+  }
+}
 
 export function emptyTokens(): Tokens {
   return { ...empty };
@@ -43,7 +47,7 @@ export function emptyTokens(): Tokens {
 export function addTokens(total: Tokens, addition: Tokens) {
   for (const key of tokenFields) {
     total[key] += addition[key];
-    if (!Number.isSafeInteger(total[key])) throw new UsageRequiresPython();
+    if (!Number.isSafeInteger(total[key])) throw new UsageError();
   }
   if (addition.cacheWriteInputTokensReported === false)
     total.cacheWriteInputTokensReported = false;
@@ -55,11 +59,10 @@ export function uncachedInput(tokens: Tokens) {
   );
 }
 
-// Python compares aware UTC datetimes at microsecond precision.
+// Usage receipts compare UTC instants at microsecond precision.
 export function timestamp(value: unknown): bigint | undefined {
   if (typeof value !== "string" || value.endsWith("z")) return;
-  const parts = completionTime(value);
-  if (parts === "legacy") throw new UsageRequiresPython();
+  const parts = historicalTime(value);
   if (!parts || parts.second < -62135596800 || parts.second >= 253402300800)
     return;
   return (
@@ -80,43 +83,56 @@ export function isoformat(time: bigint) {
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-export function parseUsageJson(line: Buffer, stored = false): unknown {
+function decodeUsage(line: Buffer) {
+  // The rollout reader accepts the byte encodings specified for JSON.
+  const little = line[0] === 0xff && line[1] === 0xfe;
+  const big = line[0] === 0xfe && line[1] === 0xff;
   if (
-    !stored &&
-    (line[0] === 0 || line[1] === 0 || line[0] === 0xff || line[0] === 0xfe)
-  )
-    throw new UsageRequiresPython(); // json.loads also accepts UTF-16 and UTF-32 bytes.
-  const text = decoder.decode(line);
-  try {
-    return JSON.parse(
-      text,
-      (key, value: unknown, context?: { source?: string }) => {
-        // A decimal spelled 1.0 passes JS integer checks but Python rejects it
-        // as a token count. Never silently round a budget measurement.
-        if (
-          typeof value === "number" &&
-          (key.endsWith("_tokens") ||
-            key === "window_minutes" ||
-            key === "resets_at" ||
-            (stored &&
-              /(?:Tokens|Count|windowMinutes|resetsAt)$/u.test(key))) &&
-          (!Number.isSafeInteger(value) ||
-            !context?.source ||
-            /[.eE]/u.test(context.source))
-        )
-          throw new UsageRequiresPython();
-        if (
-          stored &&
-          typeof value === "number" &&
-          Math.abs(value) > Number.MAX_SAFE_INTEGER
-        )
-          throw new UsageRequiresPython();
-        return value;
-      },
-    );
-  } catch (error) {
-    if (error instanceof SyntaxError && /NaN|Infinity/u.test(text))
-      throw new UsageRequiresPython();
-    throw error;
+    line.length >= 4 &&
+    ((line[0] === 0 && line[1] === 0) ||
+      ((little || line[1] === 0) && line[2] === 0 && line[3] === 0))
+  ) {
+    if (line.length % 4) throw new SyntaxError("Invalid UTF-32 record.");
+    const le = little || line[0] !== 0;
+    let out = "";
+    for (let i = 0; i < line.length; i += 4) {
+      const point = le ? line.readUInt32LE(i) : line.readUInt32BE(i);
+      if (i === 0 && point === 0xfeff) continue;
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff))
+        throw new SyntaxError("Invalid UTF-32 record.");
+      out += String.fromCodePoint(point);
+    }
+    return out;
   }
+  if (little || big || line[0] === 0 || line[1] === 0)
+    return new TextDecoder(little || line[1] === 0 ? "utf-16le" : "utf-16be", {
+      fatal: true,
+    }).decode(line);
+  return decoder.decode(line);
+}
+
+export function parseUsageJson(line: Buffer, stored = false): unknown {
+  const text = stored ? decoder.decode(line) : decodeUsage(line);
+  return JSON.parse(
+    text,
+    (key, value: unknown, context?: { source?: string }) => {
+      // Decimal and exponential spellings are not integer counters. In a
+      // rollout mark just the field invalid so earlier measurements survive.
+      if (typeof value !== "number") return value;
+      const counter =
+        key.endsWith("_tokens") ||
+        key === "window_minutes" ||
+        key === "resets_at" ||
+        (stored && /(?:Tokens|Count|windowMinutes|resetsAt)$/u.test(key));
+      if (
+        counter &&
+        (!Number.isSafeInteger(value) || /[.eE]/u.test(context?.source ?? ""))
+      ) {
+        if (stored) throw new UsageError();
+        return null;
+      }
+      if (stored && !Number.isFinite(value)) throw new UsageError();
+      return value;
+    },
+  );
 }

@@ -11,6 +11,17 @@ const fields = [
   "threatModel",
 ];
 
+// Binding a draft fills omitted path lists from the registered scan. Every
+// explicitly submitted path list and all other scope metadata must still match.
+function matchesSubmittedScope(input: unknown, projection: unknown) {
+  if (input === undefined || equal(input, projection)) return true;
+  if (!isRecord(input) || !isRecord(projection)) return false;
+  const scope = { ...projection };
+  for (const key of ["includePaths", "excludePaths"])
+    if (!(key in input)) delete scope[key];
+  return equal(input, scope);
+}
+
 // Deep drafts bind each projected checkpoint to the submitted batch and both
 // predecessor names. Only admit a complete unbranched publication whose
 // current projection accounts for the full history; pending inputs need replay.
@@ -68,7 +79,7 @@ export function matchesParentCheckpoints(
           row.complete === undefined &&
           projection.complete !== false
         )) ||
-      (row.scope !== undefined && !equal(row.scope, projection.scope)) ||
+      !matchesSubmittedScope(row.scope, projection.scope) ||
       !equal(row.threatModel, projection.threatModel) ||
       !equal(row.findings, projection.findings) ||
       !equal(row.reviewState, inlineReview)

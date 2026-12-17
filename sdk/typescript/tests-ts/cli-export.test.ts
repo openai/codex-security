@@ -1,9 +1,9 @@
 import { scanRegistrationArguments } from "./support/workbench-command.js";
-import { waitForExit } from "./support/publication.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal } from "./support/sealed-scan.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import {
+import { hash } from "node:crypto";
+import fs, {
   chmod,
   lstat,
   mkdir,
@@ -16,10 +16,9 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, test, mock, afterEach } from "bun:test";
+import { describe, expect, test, mock, spyOn, afterEach } from "bun:test";
 import {
   runArtifactExport,
-  runArtifactHelper,
   writeArtifactOutput,
 } from "../src/artifact-export.js";
 import { exportEnvironment, main } from "../src/cli.js";
@@ -29,7 +28,7 @@ import {
   type CoverageDocument,
   type FindingsDocument,
 } from "../src/index.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import {
   SYNTHETIC_CREDENTIALS,
   capture,
@@ -66,7 +65,7 @@ describe("CLI", () => {
     ["invalid identity", 2],
     ["unsealed manifest", 2],
   ] as const)(
-    "CLI directory JSON stdout matches Python with %s",
+    "CLI directory JSON stdout preserves the sealed bytes with %s",
     async (scenario, status) => {
       const directory = await copyCompletedScan(await temporaryDirectory());
       const findingsPath = join(directory, "findings.json");
@@ -104,7 +103,7 @@ describe("CLI", () => {
 
       const expected = status === 0 ? bytes : Buffer.alloc(0);
       const args = ["export", directory, "--export-format=json", "--output=-"];
-      const python = await resolvePluginPython();
+      const python = join(directory, "missing-python");
       for (const extra of [[], ["--python", python]]) {
         const cli = createCliTest(main);
         const code = await cli.runCli([...args, ...extra], undefined);
@@ -118,6 +117,7 @@ describe("CLI", () => {
     expect(
       exportEnvironment({
         Path: "C:\\Python;C:\\Windows\\System32",
+        ProgramFiles: "C:\\Program Files",
         PYTHON: "/managed/python",
         XDG_CACHE_HOME: "/managed/cache",
         LD_LIBRARY_PATH: "/managed/libraries",
@@ -131,9 +131,8 @@ describe("CLI", () => {
       }),
     ).toEqual({
       Path: "C:\\Python;C:\\Windows\\System32",
-      PYTHON: "/managed/python",
+      ProgramFiles: "C:\\Program Files",
       XDG_CACHE_HOME: "/managed/cache",
-      PYTHONUTF8: "1",
       TMPDIR: "/tmp",
     });
   });
@@ -226,6 +225,36 @@ describe("CLI", () => {
     },
   );
 
+  test("saved JSON exports keep the manifest pin without hard links", async () => {
+    const directory = await temporaryDirectory();
+    const scanDir = await copyCompletedScan(directory);
+    const manifestDigest =
+      "sha256:" +
+      hash("sha256", await readFile(join(scanDir, "scan-manifest.json")));
+    const deps = {
+      ...dependencies({ currentDirectory: directory }),
+      exportFindings: runArtifactExport,
+      runWorkbench: async () => ({ scan: { scanDir, manifestDigest } }),
+    };
+    using link = spyOn(fs, "link").mockRejectedValue(
+      Object.assign(new Error("Links unsupported"), { code: "ENOTSUP" }),
+    );
+    const args = [
+      "export",
+      "--scan",
+      "scan_example_001",
+      "--export-format",
+      "json",
+    ];
+    for (const output of [[], ["--output", "saved.json"]]) {
+      expect(await runCapturedCli(main, [...args, ...output], deps)).toBe(0);
+      expect(
+        await readFile(join(directory, output[1] ?? "findings.json")),
+      ).toEqual(await readFile(join(scanDir, "findings.json")));
+    }
+    expect(link).toHaveBeenCalledTimes(1);
+  });
+
   test("atomically preserves the default file and explicitly replaces a requested output", async () => {
     const directory = await temporaryDirectory("export-no-clobber-");
     const scan = await copyCompletedScan(directory);
@@ -311,11 +340,10 @@ describe("CLI", () => {
   });
 
   const saved =
-    "exports a saved model with the selected Python and rejects a changed manifest";
+    "exports a saved model without an interpreter and rejects a changed manifest";
   test(saved, async () => {
     const root = await temporaryDirectory();
-    const python =
-      process.env["TEST_EXPORT_PYTHON"] ?? (await resolvePluginPython());
+    const python = join(root, "missing-python");
     if (
       runTestInSubprocess(
         import.meta.path,
@@ -324,7 +352,6 @@ describe("CLI", () => {
           CODEX_HOME: join(root, "codex-home"),
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           PYTHON: join(root, "missing-python"),
-          TEST_EXPORT_PYTHON: python,
         },
         root,
       )
@@ -335,7 +362,7 @@ describe("CLI", () => {
     await mkdir(scanDir, { mode: 0o700 });
     const environment = process.env;
     const workbench = (args: readonly string[]) =>
-      runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, args);
+      runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args);
     const registered = await workbench(
       scanRegistrationArguments(repository, scanDir),
     );
@@ -443,8 +470,6 @@ describe("CLI", () => {
     }
     await expect(exportWithSdk()).rejects.toThrow(diagnostic);
     expect(await readFile(output, "utf8")).toBe(previous);
-    // This isolated subprocess can resolve the workbench for the JSON stdout route.
-    process.env["PYTHON"] = python;
     await expect(
       exportArtifact({ source: { scanId }, format: "json", output: "-" }),
     ).rejects.toThrow(diagnostic);
@@ -724,26 +749,12 @@ describe("CLI", () => {
   ] as const)(
     "forwards a live export through write %s with high water mark %i",
     async (outcome, highWaterMark) => {
-      const pluginRoot = await temporaryDirectory();
-      const scripts = join(pluginRoot, "scripts");
-      const pidFile = join(pluginRoot, "pid");
-      await mkdir(scripts);
-      await writeFile(
-        join(scripts, "finalize_scan_contract.py"),
-        `import os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-sys.stdout.buffer.write(b"A")
-sys.stdout.buffer.flush()
-deadline = time.monotonic() + 5
-while not os.path.exists(sys.argv[1] + ".received"):
-    if time.monotonic() > deadline:
-        open(sys.argv[1] + ".expired", "w").close()
-        sys.exit("The destination never received the first byte")
-    time.sleep(0.01)
-sys.stdout.buffer.write(b"B")
-`,
-      );
+      const receivedFirst = Promise.withResolvers<void>();
+      async function* source() {
+        yield Buffer.from("A");
+        await receivedFirst.promise;
+        yield Buffer.from("B");
+      }
       const error = new Error("destination closed");
       let received = "";
       const output = new Writable({
@@ -752,12 +763,13 @@ sys.stdout.buffer.write(b"B")
           received += chunk.toString();
           if (outcome === "failure") queueMicrotask(() => cb(error));
           else if (received === "A") {
-            writeFile(pidFile + ".received", "").then(() => cb(), cb);
+            receivedFirst.resolve();
+            cb();
           } else cb();
         },
       });
       try {
-        const pending = runArtifactHelper([pidFile], { output, pluginRoot });
+        const pending = writeArtifactOutput(output, source());
         if (outcome === "failure") {
           await expect(pending).rejects.toThrow(error.message);
           expect(received).toBe("A");
@@ -765,9 +777,8 @@ sys.stdout.buffer.write(b"B")
           await pending;
           expect(received).toBe("AB");
         }
-        await waitForExit(Number(await readFile(pidFile, "utf8")));
-        expect(await Bun.file(pidFile + ".expired").exists()).toBe(false);
       } finally {
+        receivedFirst.resolve();
         output.destroy();
       }
     },

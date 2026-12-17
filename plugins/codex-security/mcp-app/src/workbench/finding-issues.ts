@@ -215,8 +215,53 @@ function record(
 
 export async function findingIssues(path: string, payload: unknown) {
   const parsed = request.safeParse(payload);
-  if (process.platform !== "linux" || !parsed.success)
-    return { requiresPython: true };
+  if (!parsed.success) {
+    const {
+      path: [field, index, member],
+      code,
+    } = parsed.error.issues[0]!;
+    if (field === "destination") {
+      if (index === "type")
+        throw new Error("Unsupported finding issue destination.");
+      if (code === "too_small")
+        throw new Error(
+          "Finding issue destination fields must be nonempty strings.",
+        );
+      throw new Error(
+        "Finding issues require the exact provider destination fields.",
+      );
+    }
+    if (field === "receipts") {
+      if (index === undefined)
+        throw new Error("Finding issue receipts must be an array.");
+      if (member === "operation")
+        throw new Error(
+          "A finding issue receipt requires create, update, or reuse.",
+        );
+      if (member === "readback")
+        throw new Error(
+          "A finding issue readback requires verified or failed status.",
+        );
+      if (member === "url")
+        throw new Error(
+          "A finding issue URL must be a nonempty string when supplied.",
+        );
+      if (member === undefined)
+        throw new Error("Each finding issue receipt must be an object.");
+      throw new Error(
+        "A finding issue receipt is missing its source or issue identity.",
+      );
+    }
+    if (field === "scanDirectory")
+      throw new Error("Finding issues require a sealed scan directory.");
+    if (field === "requireHistory")
+      throw new Error("requireHistory must be a boolean.");
+    if (field === "findingIds")
+      throw new Error("Selected finding IDs must belong to the sealed scan.");
+    throw new Error(
+      "Finding issues require inspect, prepare, or record action.",
+    );
+  }
   const data = parsed.data;
   const { action, destination } = data;
   const key = destinationKey(destination);
@@ -225,7 +270,8 @@ export async function findingIssues(path: string, payload: unknown) {
     const directory = resolvedPathText(
       expandHome(data.scanDirectory, process.env.HOME),
     );
-    if (!directory.isWellFormed()) return { requiresPython: true };
+    if (!directory.isWellFormed())
+      throw new Error("A Unicode scan directory is required.");
     source = await loadSealedContract(directory, { profile: "tracking" });
   } catch (error) {
     throw new Error(

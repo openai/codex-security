@@ -3,10 +3,25 @@ export type WorkbenchFields = Record<
   string | number | boolean | readonly string[] | undefined
 >;
 
+// Older helpers can request a retry instead of performing the operation.
+// Never report such a reply as a successful write or replay the mutation.
+export function unsupportedWorkbenchResponse(result: Record<string, unknown>) {
+  return (
+    result["requiresCompatibility"] === true ||
+    result["requiresPython"] === true
+  );
+}
+
 export function workbenchArgs(
   command: string,
   fields: WorkbenchFields,
 ): string[] {
+  if (
+    command === "get-scan" &&
+    fields["checkTarget"] !== undefined &&
+    fields["checkTarget"] !== true
+  )
+    throw new Error("checkTarget must be true when provided.");
   const args = [command];
   for (const [name, value] of Object.entries(fields)) {
     if (value === undefined || value === false) continue;
@@ -23,40 +38,14 @@ export function workbenchArgs(
   return args;
 }
 
-// Recognize only the staged file operations emitted by the bundled clients.
-export function scanWritePayload(args: readonly string[]) {
-  const allowed =
-    args[0] === "write-scan-draft"
-      ? [
-          "scan-id",
-          "draft-path",
-          "checkpoint-path",
-          "expected-draft-digest",
-          "claim-token",
-          "model-thread-id",
-        ]
-      : args[0] === "save-scan-artifact"
-        ? ["scan-id", "artifact-path", "claim-token", "model-thread-id"]
-        : args[0] === "save-artifact"
-          ? ["artifact-root", "artifact-path"]
-          : undefined;
-  if (!allowed) return;
-  const fields: Record<string, string> = {};
-  for (let i = 1; i < args.length; i++) {
-    const pair = /^--([\w-]+)(?:=(.*))?$/su.exec(args[i]!);
-    if (!pair || !allowed.includes(pair[1]!)) return;
-    const field = pair[1]!.replace(/-([a-z])/gu, (_, letter: string) =>
-      letter.toUpperCase(),
-    );
-    const value = pair[2] ?? args[++i];
-    if (
-      field in fields ||
-      value === undefined ||
-      (pair[2] === undefined && value.startsWith("-")) ||
-      !value.isWellFormed()
-    )
-      return;
-    fields[field] = value;
-  }
-  return fields;
+// Accept the same full UUID spellings as existing saved scan commands.
+export function scanUuid(requested: string): string | undefined {
+  const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
+  const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
+    .exec(value)?.[1]
+    ?.replaceAll("-", "");
+  if (compact?.length === 32)
+    return compact
+      .toLowerCase()
+      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }

@@ -44,7 +44,8 @@ import {
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
 import { expect, spyOn, test, mock } from "bun:test";
 import {
@@ -3596,8 +3597,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });

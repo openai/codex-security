@@ -33,4 +33,4 @@ pnpm --dir evals/triage-finding install --frozen-lockfile
 pnpm --dir sdk/typescript run build:evals
 ```
 
-For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner), which also builds the native policy helper for your platform.
+For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner).

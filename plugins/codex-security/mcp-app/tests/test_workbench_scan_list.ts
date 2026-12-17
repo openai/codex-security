@@ -3,15 +3,13 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { fixturePython } from "./support/python.ts";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
+import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 type Filters = Record<string, string | number>;
 
-test("Node and Python list the same unscoped scan history and pages", async (t) => {
+test("The helper and CLI list the same unscoped scan history and pages", async (t) => {
   const { command, state, openDatabase, scanRoot, targetPath } =
     await createWorkbenchFixture(t);
   function list(payload: Filters) {
@@ -87,17 +85,13 @@ test("Node and Python list the same unscoped scan history and pages", async (t) 
   await compare({ status: "failed" }, []);
   await compare({ status: "canceled" }, ["stopped"]);
   await compare({ scanId: "DONE", targetId: "target", mode: "deep" }, ["done"]);
-  if (process.platform === "win32") {
-    assert.deepEqual(list({ scanRoot: root }), { requiresPython: true });
-  } else {
-    await compare({ scanRoot: root }, ["active", "done"]);
-  }
+  await compare({ scanRoot: root }, ["active", "done"]);
 
   db.prepare(
     "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('other',?,'then','then')",
   ).run(join(targetPath, "unscanned"));
   db.exec("UPDATE scans SET target_id=NULL WHERE id='done'");
-  assert.deepEqual(list({ targetId: "target" }), { requiresPython: true });
+  await compare({ targetId: "target" }, ["active", "done", "stopped"]);
   await command("database-info", {});
   await compare({ targetId: "target", status: "complete" }, ["done"]);
 
@@ -117,42 +111,38 @@ test("Node and Python list the same unscoped scan history and pages", async (t) 
   await compare({ query: "\u0085%\u3000" }, ["done"]); // Literal % after the NUL.
   await compare({ query: "οσ" }, ["active", "stopped"]);
   await compare({ query: "STANDARD" }, ["active", "stopped"]);
-  assert.deepEqual(list({ query: "\u1c89" }), { requiresPython: true });
+  await compare({ query: "\u1c89" }, []);
   folder.run(join(targetPath, "\u1c89"), "stopped");
-  assert.deepEqual(list({ sort: "name_desc", limit: 1 }), {
-    requiresPython: true,
-  });
-  assert.deepEqual(list({ query: "unmatched" }), { requiresPython: true });
+  await compare({ query: "\u1c89" }, ["stopped"]);
+  await compare({ sort: "name_desc", limit: 1 }, ["stopped"]);
+  await compare({ query: "unmatched" }, []);
 
   db.exec(
     "UPDATE scans SET started_at='2026-01-01T00:00:00+01:00:00.500000' WHERE id='done'",
   );
-  assert.deepEqual(list({ sort: "started_desc", limit: 1 }), {
-    requiresPython: true,
-  });
+  // Fractional offset seconds put "done" before both other starts, even
+  // though its local clock reads midnight.
+  await compare({ sort: "started_desc", limit: 1 }, ["active"]);
   db.exec("UPDATE scans SET updated_at=started_at WHERE id='done'");
-  assert.deepEqual(list({ scanId: "done" }), { requiresPython: true });
+  await compare({ scanId: "done" }, ["done"]);
+
+  // Progress can be newer even when both instants round to the same millisecond.
+  db.prepare("UPDATE scans SET started_at=?, updated_at=?").run(
+    earlier,
+    earlier,
+  );
+  db.prepare(
+    "UPDATE scan_progress SET updated_at=CASE WHEN scan_id='stopped' THEN ? ELSE ? END",
+  ).run(later, earlier);
+  await compare({ limit: 2 }, ["active", "stopped"]);
 });
 
-test("native search folding agrees with Python's Unicode table", async () => {
+test("search folds Unicode without locale or context dependent casing", async () => {
   const { caseFold } = (await importSource(
     "src/workbench/scan-text.ts",
   )) as typeof import("../src/workbench/scan-text.ts");
-  const mappings = JSON.parse(
-    execFileSync(
-      fixturePython,
-      [
-        "-I",
-        "-c",
-        "import json; print(json.dumps({ord(c): c.casefold() for c in map(chr, range(0x110000)) if c != c.casefold()}))",
-      ],
-      { encoding: "utf8" },
-    ),
-  );
-  for (let point = 0; point <= 0x10ffff; point++) {
-    const value = String.fromCodePoint(point);
-    const folded = caseFold(value);
-    if (folded !== undefined && folded !== (mappings[point] ?? value))
-      assert.fail(`Case folding differs at U+${point.toString(16)}`);
-  }
+  assert.equal(caseFold("Straße ẞ ﬂ"), "strasse ss fl");
+  assert.equal(caseFold("ΟΣ ος οσ"), "οσ οσ οσ");
+  assert.equal(caseFold("I İ ı"), "i i\u0307 ı");
+  assert.equal(caseFold("Ꭰ ꭰ"), "Ꭰ Ꭰ");
 });

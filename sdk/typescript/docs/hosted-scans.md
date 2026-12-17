@@ -194,7 +194,7 @@ required `params.requestId`. Params contain `version: 2`, normalized
 
 - `pluginRoot` and `pluginVersion`: the matching bundled plugin.
 - `stateDirectory` and `outputDirectory`: writable paths outside the repository.
-- `environment`: explicit runtime paths and interpreter settings, never host
+- `environment` carries runtime paths and settings. The executor supplies
   inference credentials.
 
 The CLI and executor must share these filesystem paths or explicitly transfer
@@ -211,11 +211,9 @@ the same state. This includes:
   by preflight and scope binding, even though they can live outside the state
   and output directories.
 
-Pass the supplied interpreter settings through unchanged. A fresh bundled
-Linux scan can run with Node.js when no trusted Python interpreter is
-available. In that case the host sets `PYTHON` to a path that cannot execute.
-Do not replace it with an interpreter from the target or the executor's PATH.
-Workflows that require Python need a trusted interpreter on both hosts.
+Keep the supplied Node.js executable and plugin settings on the executor.
+Select executables from the trusted host environment and keep them outside
+the target checkout.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -261,9 +259,9 @@ scan ID and executor thread ID as JSON on standard input.
 }
 ```
 
-Hosts using Python can run
-`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-with the supplied interpreter. Confirm that the binding succeeded before using
+The equivalent command from the installed plugin directory is
+`node scripts/workbench_db.mjs set-scan-thread --scan-id ID --thread-id THREAD`.
+Confirm that the binding succeeded before using
 the tools. Send the same thread ID in MCP request metadata
 (`_meta["openai/threadId"]`).
 

@@ -1,13 +1,17 @@
-import { iterateRows } from "./sqlite-rows";
 import { lstatSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
-import { repositoryScope } from "./repository-scope";
+import { decodedRows } from "./sqlite-rows";
+import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
-import { databaseDecoder, readHistory } from "./database";
+import { databaseDecoder, readHistory, requireSqliteText } from "./database";
 import { caseFold, folderName, stripScanText } from "./scan-text";
-import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
+import {
+  registerScanTime,
+  scanSummary,
+  scanSummaryColumns,
+} from "./scan-summary";
 
 export type ScanList = {
   scanId?: string;
@@ -18,6 +22,7 @@ export type ScanList = {
   query?: string;
   scanRoot?: string;
   repository?: string;
+  skipUnverifiedRepository?: boolean;
   preferWorktree?: boolean;
   offset?: number;
   limit?: number;
@@ -28,17 +33,28 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const values: SQLInputValue[] = [];
   const decoder = databaseDecoder(database);
   const scope = request.repository
-    ? repositoryScope(database, request.repository, decoder)
+    ? repositoryScopeReader(database, decoder, "scan-list")(request.repository)
     : undefined;
-  if (request.repository && !scope) return { requiresPython: true };
+  if (request.repository && !scope) {
+    // Explicitly disabling Git excludes Git history. SDK latest selection
+    // can also skip an unverified candidate to try the next checkout.
+    if (
+      request.skipUnverifiedRepository === true ||
+      process.env.CODEX_SECURITY_GIT === ""
+    )
+      return page([], 0, limit, request.offset);
+    throw new Error(
+      "Could not verify the checkout against its saved scan history. Check the repository and CODEX_SECURITY_GIT, or list by --scan-root.",
+    );
+  }
   if (scope) {
     filters.push(scope.clause);
     values.push(...scope.values);
   }
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
-    if (!root.isWellFormed()) return { requiresPython: true };
-    const prefix = root.endsWith("/") ? root : root + "/";
+    requireSqliteText([root]);
+    const prefix = root.endsWith(sep) ? root : root + sep;
     filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
     values.push(root, Array.from(prefix).length, prefix);
   }
@@ -58,21 +74,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     filters.push("scans.status = ? AND scans.canceled_at IS NULL");
     values.push(request.status);
   }
-  // Some SQLite bindings swallow exceptions in callbacks. Remember
-  // unsupported values even when filtering or LIMIT excludes their row.
-  let requiresPython = false;
-  function fold(value: string) {
-    const folded = caseFold(value);
-    if (folded === undefined) requiresPython = true;
-    return folded ?? "";
-  }
-  const query = fold(stripScanText(request.query ?? ""));
-  if (requiresPython) return { requiresPython: true };
+  const query = caseFold(stripScanText(request.query ?? ""));
   if (query) {
     database.function("scan_matches", { deterministic: true }, (value) =>
       Number(
         value !== null &&
-          fold(decoder.decode(value as Uint8Array)).includes(query),
+          caseFold(decoder.decode(value as Uint8Array)).includes(query),
       ),
     );
     const matches = [
@@ -89,20 +96,15 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     JOIN scan_progress AS progress ON progress.scan_id = scans.id
     JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
     ${filters.length ? "WHERE " + filters.join(" AND ") : ""}`;
-  database.function("scan_time", { deterministic: true }, (value) => {
-    const key = scanStartKey(decoder.decode(value as Uint8Array));
-    if (key !== "legacy") return key;
-    requiresPython = true;
-    return null;
-  });
+  registerScanTime(database, decoder);
   const start = "scan_time(CAST(scans.started_at AS BLOB))";
   const completed = scope && request.status === "complete" && !request.sort;
   let order: string;
   if (completed) {
     // Remediation changes activity dates. Completed repository scans use
     // completion sequence, then precise completion time and descending ID.
-    order =
-      "scans.completion_sequence DESC, scan_time(CAST(COALESCE(scans.completed_at, scans.started_at) AS BLOB)) DESC NULLS LAST";
+    order = `scans.completion_sequence DESC,
+      COALESCE(scan_time(CAST(scans.completed_at AS BLOB)), ${start}) DESC`;
   } else if (request.sort) {
     const direction = request.sort === "started_asc" ? "ASC" : "DESC";
     order = `${start} ${direction} NULLS LAST`;
@@ -115,7 +117,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
 
   if (request.sort === "name_asc" || request.sort === "name_desc") {
     database.function("scan_folder", { deterministic: true }, (value) =>
-      fold(folderName(decoder.decode(value as Uint8Array))),
+      caseFold(folderName(decoder.decode(value as Uint8Array))),
     );
     const direction = request.sort === "name_asc" ? "ASC" : "DESC";
     order = `scan_folder(CAST(scans.target_path AS BLOB)) ${direction}, ${order}`;
@@ -149,22 +151,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     database.prepare(`SELECT ${scanSummaryColumns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
-  const scans = [];
-  for (const row of iterateRows(select, values)) {
-    if (requiresPython) return { requiresPython: true };
-    for (const [column, value] of Object.entries(row)) {
-      if (value instanceof Uint8Array) row[column] = decoder.decode(value);
-    }
-    const summary = scanSummary(row);
-    if (!summary) return { requiresPython: true };
-    scans.push(summary);
-  }
-  if (requiresPython) return { requiresPython: true };
+  const scans = Array.from(decodedRows(select, decoder, values), scanSummary);
   return page(scans, total, limit, offset);
 }
 
 function page(
-  scans: NonNullable<ReturnType<typeof scanSummary>>[],
+  scans: ReturnType<typeof scanSummary>[],
   total: number,
   limit?: number,
   offset = 0,
@@ -176,17 +168,14 @@ function page(
 
 export async function listScans(path: string, request: ScanList) {
   if (
-    (request.repository !== undefined &&
-      (process.platform !== "linux" ||
-        request.repository !== resolve(request.repository))) ||
+    (request.repository !== undefined && !isAbsolute(request.repository)) ||
     (request.sort &&
       !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
         request.sort,
       )) ||
-    (request.scanRoot &&
-      (process.platform === "win32" || !isAbsolute(request.scanRoot)))
+    (request.scanRoot && !isAbsolute(request.scanRoot))
   )
-    return { requiresPython: true };
+    throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
   if (
     !Number.isSafeInteger(offset) ||
@@ -199,7 +188,5 @@ export async function listScans(path: string, request: ScanList) {
   // Browsing a fresh profile must not initialize persistent history.
   if (!lstatSync(path, { throwIfNoEntry: false }))
     return page([], 0, limit, offset);
-  return readHistory(path, Boolean(request.repository), (database) =>
-    readPage(database, request, limit),
-  );
+  return readHistory(path, (database) => readPage(database, request, limit));
 }

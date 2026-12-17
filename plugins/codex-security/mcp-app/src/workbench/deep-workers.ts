@@ -1,8 +1,11 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { stripScanText } from "./scan-text";
+import { linkedParent } from "../helpers/inventory-paths";
+import { windowsUnsafePathComponent } from "../windows-path";
+import { requireScanDirectory } from "./scan-archive";
 
 const id = z.guid().refine((value) => value === value.toLowerCase());
 const path = z
@@ -59,6 +62,7 @@ export interface Worker {
 }
 
 export function canonicalRoot(root: string) {
+  if (process.platform === "win32") return requireScanDirectory(root);
   const invalid =
     "Scan directory must be an existing canonical non-symlink directory.";
   let metadata;
@@ -110,13 +114,23 @@ export function checkedPath(
     throw new Error(invalid);
   }
   canonicalRoot(root);
-  const prefix = Buffer.from(root.endsWith("/") ? root : root + "/");
+  const canonical =
+    process.platform === "win32" ? realpathSync.native(root) : root;
+  const prefix = Buffer.from(
+    canonical.endsWith(sep) ? canonical : canonical + sep,
+  );
   if (
-    !real.equals(Buffer.from(root)) &&
+    !real.equals(Buffer.from(canonical)) &&
     !real.subarray(0, prefix.length).equals(prefix)
   )
     throw new Error(invalid);
-  if (!real.equals(Buffer.from(path)))
+  if (
+    process.platform === "win32"
+      ? windowsUnsafePathComponent(path) ||
+        relative(path, real.toString()) !== "" ||
+        linkedParent(root, path)
+      : !real.equals(Buffer.from(path))
+  )
     throw new Error(`${label} must be a canonical non-symlink path.`);
   const metadata = lstatSync(path, { throwIfNoEntry: false });
   if (directory ? !metadata?.isDirectory() : !metadata?.isFile())
@@ -129,7 +143,7 @@ const checkpointMessage =
   "Deep Scan checkpoints are recorded with record-deep-scan-iteration.";
 const terminal = (status: string) =>
   ["succeeded", "failed", "canceled"].includes(status);
-// Match Python's fractional width when workers are ordered by creation time.
+// Keep the persisted fractional width when ordering workers by creation time.
 export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 
 export function upsertWorker(

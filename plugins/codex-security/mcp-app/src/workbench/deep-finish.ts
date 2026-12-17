@@ -1,13 +1,15 @@
+import { lstatSync } from "node:fs";
+import { checkManifest, discoveryArtifacts } from "./deep-manifest";
 import { join } from "node:path";
 import * as z from "zod/v4";
 import {
   cancelActiveWorkers,
-  DeepRequiresPython,
+  DeepStateUnavailable,
   requireGeneration,
 } from "./deep-coordinator";
 import { checkedPath, timestamp, upsert } from "./deep-workers";
 import type { DeepState } from "./deep-state";
-import { completionTime } from "./migrations";
+import { completionTime } from "./completion-time";
 import type { DatabaseSync } from "node:sqlite";
 
 export function requireDeepScanWorkersFinished(
@@ -71,18 +73,18 @@ export const finish = z.strictObject({
   coordinatorGeneration: upsert.shape.coordinatorGeneration,
   terminalReason: z.enum(["capped", "saturated"]),
   manifestPath: upsert.shape.promptPath,
+  stagedManifestPath: upsert.shape.promptPath.optional(),
   omittedWorkerId: z.array(upsert.shape.workerId).default([]),
 });
 
-function deadlineReached(state: DeepState) {
+export function deadlineReached(state: DeepState) {
   const start = completionTime(state.createdAt);
-  if (!start || start === "legacy") throw new DeepRequiresPython();
+  if (!start) throw new DeepStateUnavailable();
   const seconds =
     Date.now() / 1000 -
     start.second -
     Number("0." + start.fraction.slice(0, 6));
   const deadline = state.config.maxTimeHours * 3600;
-  if (Math.abs(seconds - deadline) < 0.001) throw new DeepRequiresPython();
   return seconds >= deadline;
 }
 
@@ -98,9 +100,13 @@ export function finishDeepScan(
   if (omitted.size !== args.omittedWorkerId.length)
     throw new Error("Omitted Deep Scan worker IDs must be unique.");
   requireGeneration(state.coordinatorGeneration, args.coordinatorGeneration);
-  if (manifestPath !== join(dir, "scan-manifest.json"))
-    throw new DeepRequiresPython();
-  checkedPath(dir, manifestPath, "Deep Scan coordinator manifest path");
+  const standard = manifestPath === join(dir, "scan-manifest.json");
+  checkManifest(
+    dir,
+    manifestPath,
+    args.stagedManifestPath,
+    "Deep Scan coordinator manifest path",
+  );
   const buffered = db
     .prepare(
       "SELECT id FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND merge_state='buffered'",
@@ -140,12 +146,17 @@ export function finishDeepScan(
       "Deep Scan cannot finish capped before reaching its configured maximum.",
     );
   }
-  checkedPath(
-    dir,
-    join(dir, "findings.json"),
-    "Canonical parent findings.json",
-  );
-  const zero = deadline && state.completionSequence === 0;
+  const artifacts = standard ? null : discoveryArtifacts(dir, true);
+  if (standard)
+    checkedPath(
+      dir,
+      join(dir, "findings.json"),
+      "Canonical parent findings.json",
+    );
+  const zero =
+    deadline &&
+    state.completionSequence === 0 &&
+    (!artifacts || lstatSync(artifacts.candidateLedgerPath).size === 0);
   if (
     !zero &&
     !db
@@ -173,16 +184,18 @@ export function finishDeepScan(
   if (
     deadline &&
     (zero ||
-      db
-        .prepare(
-          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' LIMIT 1",
-        )
-        .get(scanId))
+      (standard &&
+        db
+          .prepare(
+            "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' LIMIT 1",
+          )
+          .get(scanId)))
   )
     return {
       kind: "deadline" as const,
       now,
       preserveReduction: !zero,
+      allowEmpty: !standard,
       transition,
     };
   transition();

@@ -50,7 +50,7 @@ test("preflights with explicit storage paths when the account has no home direct
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(repository);
-  await writeFile(join(repository, "source.py"), "value = 1\n");
+  await writeFile(join(repository, "source.ts"), "const value = 1;\n");
   await using client = new TestClient(
     {},
     {
@@ -64,9 +64,9 @@ test("preflights with explicit storage paths when the account has no home direct
     throw new Error("No home directory for this account");
   });
   expect(
-    (await client.preflight(repository, { target: ["source.py"] })).target
+    (await client.preflight(repository, { target: ["source.ts"] })).target
       .paths,
-  ).toEqual(["source.py"]);
+  ).toEqual(["source.ts"]);
   expect(home).not.toHaveBeenCalled();
 });
 
@@ -343,7 +343,6 @@ test.each(["ready", "denied", "canceled"])(
       },
       {
         environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scan,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) =>
@@ -539,7 +538,6 @@ test.each(["directory", "zip"])(
             TEMP: temporary,
             TMP: temporary,
           },
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: (options) => {
             const environment = options.env!;

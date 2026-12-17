@@ -1,4 +1,3 @@
-import { accessSync, constants } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { withScanCompletionLock } from "./completion-lock";
@@ -6,7 +5,7 @@ import { completionScan } from "./completion-binding";
 import {
   requireGeneration,
   requireEmptyDrafts,
-  DeepRequiresPython,
+  DeepStateUnavailable,
 } from "./deep-coordinator";
 import { requireUuid, requireClaim, scanOwner } from "./scan-owner";
 import { prepareRetention, stoppedContext } from "./scan-retention";
@@ -18,7 +17,6 @@ const preserve = recover.extend({
   claimToken: z.string().optional(),
   coordinatorGeneration: z.int().positive().optional(),
 });
-const defer = { requiresPython: true };
 
 function authorize(
   db: DatabaseSync,
@@ -84,54 +82,61 @@ function authorize(
   return scan;
 }
 
+// The completion lock protects this scan's artifacts throughout inspection,
+// publication and replay. A missing draft is distinct from an unverifiable seal.
+export async function prepareStoppedResults(
+  db: DatabaseSync,
+  scanId: string,
+  canceled: boolean,
+  recover = false,
+) {
+  const scan = completionScan(db, scanId);
+  try {
+    requireEmptyDrafts(
+      db,
+      scanId,
+      String(scan.scan_dir),
+      savedWorkers(db, scanId),
+    );
+    return;
+  } catch (error) {
+    if (!(error instanceof DeepStateUnavailable)) throw error;
+  }
+  const publish = await prepareRetention(db, scanId, {
+    outcome: canceled ? "canceled" : "failed",
+    completedAt: String(scan.completed_at),
+    recover,
+  });
+  if (!publish)
+    throw new Error("Saved scan results could not be published or verified.");
+  return publish;
+}
+
 export async function recoverResults(
   db: DatabaseSync,
   state: string,
   command: "recover-scan-results" | "preserve-scan-results",
   payload: unknown,
 ) {
-  if (process.platform !== "linux") return defer;
-  try {
-    accessSync("/usr/bin/flock", constants.X_OK);
-  } catch {
-    return defer;
-  }
   const recovering = command === "recover-scan-results";
-  const parsed = (recovering ? recover : preserve).safeParse(payload);
-  if (!parsed.success) return defer;
-  const scanId = requireUuid(parsed.data.scanId, "scan-id");
+  const request = (recovering ? recover : preserve).parse(payload);
+  const scanId = requireUuid(request.scanId, "scan-id");
   return withScanCompletionLock(state, scanId, async () => {
-    const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-    const before = version();
-    const owner = authorize(db, scanId, parsed.data, recovering);
-    const scan = completionScan(db, scanId);
-    try {
-      requireEmptyDrafts(
-        db,
-        scanId,
-        String(scan.scan_dir),
-        savedWorkers(db, scanId),
+    const before = authorize(db, scanId, request, recovering);
+    const publish = await prepareStoppedResults(
+      db,
+      scanId,
+      Boolean(before.row.canceled),
+      recovering,
+    );
+    const owner = authorize(db, scanId, request, recovering);
+    if (publish) await publish();
+    else if (recovering)
+      throw new Error(
+        "No saved stopped-scan results were available to recover.",
       );
-      if (recovering)
-        throw new Error(
-          "No saved stopped-scan results were available to recover.",
-        );
-      if (owner.row.canceled)
-        throw new Error(
-          "Saved scan results could not be published or verified.",
-        );
-      return (await stoppedContext(db, scanId)) ?? defer;
-    } catch (error) {
-      if (!(error instanceof DeepRequiresPython)) throw error;
-    }
-    const publish = await prepareRetention(db, scanId, {
-      outcome: owner.row.canceled ? "canceled" : "failed",
-      completedAt: String(scan.completed_at),
-      recover: recovering,
-    }).catch(() => undefined);
-    if (!publish || version() !== before) return defer;
-    authorize(db, scanId, parsed.data, recovering);
-    await publish();
+    else if (owner.row.canceled)
+      throw new Error("Saved scan results could not be published or verified.");
     const context = await stoppedContext(db, scanId);
     if (!context) throw new Error("Could not read the stopped scan.");
     return context;

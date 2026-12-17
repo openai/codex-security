@@ -6,11 +6,8 @@ const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
   /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
-const nodeTest =
-  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python_native\.ts$/;
-const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
-const pythonContract =
-  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python\.ts$/;
+const nativeTest =
+  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_native\.ts$/;
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
@@ -30,13 +27,13 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
-const isPluginTest = (path) => pythonTest.test(path) || nodeTest.test(path);
 const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
-  if (modifiedOnly && paths.every(isPluginTest)) return "python-tests";
-  if (paths.some((path) => nodeTest.test(path))) return "full";
+  if (modifiedOnly && paths.every((path) => nativeTest.test(path)))
+    return "native-tests";
+  if (paths.some((path) => nativeTest.test(path))) return "full";
   if (paths.every((path) => isDocumentation(path) || path === "RELEASING.md")) {
     // The Action profile already builds the package and installs it on Node 24.
     // Select the separate Action job from its own inputs below.
@@ -75,8 +72,8 @@ export function selectLockfileAudits(paths, { event, baseChanged }) {
 export function selectChecks(paths, options) {
   const scope = scopeFor(paths, options);
   const full = scope === "full";
-  const pythonTestsOnly = scope === "python-tests";
-  const allUbuntuVersions = full || pythonTestsOnly;
+  const nativeTestsOnly = scope === "native-tests";
+  const allUbuntuVersions = full || nativeTestsOnly;
   const source = full || scope === "source";
   const sdkTestsOnly =
     scope === "source" && paths.every((path) => sdkTest.test(path));
@@ -91,33 +88,12 @@ export function selectChecks(paths, options) {
     .filter((version) => allUbuntuVersions || version !== "26")
     .map((version) => ({ os: "ubuntu-latest", node: version }));
   compatibility.push({ os: "macos-latest", node: "22.13.0" });
-  if (!pythonTestsOnly) {
+  if (!nativeTestsOnly) {
     compatibility.push({ os: "windows-latest", node: "22.13.0" });
     if (full) compatibility.push({ os: "windows-latest", node: "24" });
   }
-  const allPythonVersions =
-    allUbuntuVersions || paths.some((path) => pythonContract.test(path));
-  const pythonMatrix = [
-    ...["3.10", "3.12", "3.14"]
-      .filter((version) => allPythonVersions || version === "3.12")
-      .map((version) => ({
-        os: "ubuntu-latest",
-        python: version,
-        markers: "",
-      })),
-    {
-      os: "macos-latest",
-      python: "3.12",
-      markers: "cross_platform or native_macos",
-    },
-    {
-      os: "windows-latest",
-      python: "3.12",
-      markers: "cross_platform or native_windows",
-    },
-  ];
-  const build = source || pythonTestsOnly || scope === "action";
-  const plugin = sourceBeyondSdkTests || pythonTestsOnly;
+  const build = source || nativeTestsOnly || scope === "action";
+  const plugin = sourceBeyondSdkTests || nativeTestsOnly;
   return {
     required: {
       "static-checks": true,
@@ -129,7 +105,7 @@ export function selectChecks(paths, options) {
       mcp: plugin,
       "plugin-host": plugin,
       "plugin-source": plugin,
-      "workflow-quality": full || pythonTestsOnly,
+      "workflow-quality": full || nativeTestsOnly,
       "action-ci": action,
       "eval-contracts":
         sourceBeyondSdkTests ||
@@ -142,7 +118,6 @@ export function selectChecks(paths, options) {
           ? [{ os: "ubuntu-latest", node: "24" }]
           : compatibility,
     },
-    "python-matrix": { include: pythonMatrix },
   };
 }
 

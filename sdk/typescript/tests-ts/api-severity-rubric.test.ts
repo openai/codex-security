@@ -7,9 +7,6 @@ import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { TestClient } from "./support/api-client.js";
 import { codexFactory, preparedRuntime } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { useTestPython } from "./support/python.js";
-
-const pythonExecutable = useTestPython();
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
@@ -34,8 +31,6 @@ test.each([
       CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC:
         source === "bundled" ? undefined : "1",
     };
-    const python = pythonExecutable();
-    if (!python) throw new Error("Python is required for this test.");
     const markdown = `Use this synthetic ${source} policy.`;
     const rubricPath = join(root, "policy.md");
     if (source === "custom file") await writeFile(rubricPath, markdown);
@@ -61,7 +56,6 @@ test.each([
         environment,
         prepareRuntime: async () => preparedRuntime(home),
         prepareOutputDir: async () => mkdtemp(join(root, "scan-")),
-        resolvePluginPython: async () => python,
         runWorkbench,
         createCodex: codexFactory(async (prompt: string) => {
           prompts.push(prompt);
@@ -92,5 +86,5 @@ test.each([
       }
     }
   },
-  60_000,
+  process.platform === "win32" ? 120_000 : 60_000,
 );

@@ -1,4 +1,4 @@
-import { hash } from "node:crypto";
+import { hash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -10,25 +10,49 @@ import {
   rmdirSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { expandHome } from "../helpers/resolve-security-md";
+import {
+  basename,
+  dirname,
+  join,
+  relative,
+  resolve,
+  isAbsolute,
+  sep,
+} from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { scanParentProblem } from "../scan-read-root";
+import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import { recordedCheckoutRoots } from "./repository-scope";
+import {
+  registerResumeIdentity,
+  type ResumeRegistration,
+} from "./scan-resume-identity";
 import { transaction } from "./transaction";
 
 export function contains(parent: string, child: string) {
   const path = relative(parent, child);
-  return path !== ".." && !path.startsWith("../");
+  return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
 }
 
 export function requireScanDirectory(dir: string) {
+  if (process.platform === "win32") {
+    const root = openScanReadRoot(dir);
+    try {
+      root.verify();
+    } finally {
+      root.close();
+    }
+    return;
+  }
   const info = lstatSync(dir, { throwIfNoEntry: false });
   if (!info?.isDirectory() || resolvedPathText(dir) !== dir)
     throw new Error(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
-  const uid = process.geteuid!();
+  const uid = process.geteuid?.();
+  if (uid === undefined) return;
   if (info.uid !== uid)
     throw new Error("Scan directory must be owned by the current user.");
   for (const parent of ancestors(dirname(dir))) {
@@ -56,7 +80,7 @@ function shortPrefix(path: string) {
   return `.previous-${hash("sha256", basename(path))}-`;
 }
 
-function previousSibling(dir: string, sibling: string) {
+export function previousSibling(dir: string, sibling: string) {
   return (
     dirname(sibling) === dirname(dir) &&
     (sibling.startsWith(dir + ".previous-") ||
@@ -97,8 +121,11 @@ function relocate(
   db.function("archive_path", (input) => {
     if (typeof input !== "string" || input === "" || input.startsWith("//"))
       return input;
-    const path = input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
-    return path === dir || path.startsWith(dir + "/")
+    const path =
+      process.platform === "win32"
+        ? input.replaceAll("/", sep)
+        : input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
+    return path === dir || path.startsWith(dir + sep)
       ? archive + path.slice(dir.length)
       : input;
   });
@@ -158,11 +185,24 @@ function protectArchivePaths(
   );
   if (
     (sibling && owner(db, sibling)) ||
-    endpoints.some((base) => nested.get(base + "/"))
+    endpoints.some((base) => nested.get(base + sep))
   )
     throw new Error(
       "Cannot archive or restore output containing another registered scan.",
     );
+  // Inspection may proceed without Git, but an incomplete checkout history
+  // must never authorize moving an existing directory.
+  const checkouts = recordedCheckoutRoots(db);
+  if (!checkouts)
+    throw new Error(
+      "Cannot archive or restore output without verifying the saved checkout boundaries.",
+    );
+  for (const checkout of checkouts) {
+    if (endpoints.some((base) => contains(base, checkout)))
+      throw new Error(
+        "Cannot archive or restore output containing a saved checkout.",
+      );
+  }
 }
 
 function acknowledge() {
@@ -172,12 +212,19 @@ function acknowledge() {
     throw new Error("Scan registration canceled before changing the output.");
 }
 
-function reserve(dir: string) {
-  // Python reserves eight random bytes in the filename, Node uses six.
+function archiveDestination(dir: string) {
+  // Reserve eight suffix bytes to keep legacy archive names compatible.
   const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
-  return mkdtempSync(
-    short ? join(dirname(dir), shortPrefix(dir)) : dir + ".previous-",
-  );
+  const prefix = short
+    ? join(dirname(dir), shortPrefix(dir))
+    : dir + ".previous-";
+  if (process.platform !== "win32") return mkdtempSync(prefix);
+  // Windows mkdtemp fails beyond MAX_PATH and Windows directory renames
+  // require an absent destination. The rename itself rejects a racing directory.
+  const candidate = prefix + randomBytes(6).toString("base64url");
+  if (lstatSync(candidate, { throwIfNoEntry: false }))
+    throw new Error("The selected archive destination already exists.");
+  return candidate;
 }
 
 // Keep the writer lock through relocation and rollback. A supplied archive
@@ -187,9 +234,21 @@ export function archiveTransaction<T>(
   args: ArchiveOptions,
   now: string,
   register: (archive: () => string | undefined) => T,
+  resume?: ResumeRegistration,
 ): T {
   const { scanDir: dir, archiveExisting } = args;
   let moved: string | undefined;
+  let undoResume: (() => void) | undefined;
+  let confirmed = false;
+  function confirmChange() {
+    if (!args.confirmOutput || confirmed) return;
+    const before = lstatSync(dir, { bigint: true });
+    acknowledge();
+    const after = lstatSync(dir, { bigint: true });
+    if (before.dev !== after.dev || before.ino !== after.ino)
+      throw new Error("Scan output changed before it could be archived.");
+    confirmed = true;
+  }
   function archive() {
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
@@ -223,45 +282,52 @@ export function archiveTransaction<T>(
         throw new Error(
           "The archived scan directory is required to preserve existing scan artifacts.",
         );
-      if (args.confirmOutput) {
-        const before = lstatSync(dir, { bigint: true });
-        acknowledge();
-        const after = lstatSync(dir, { bigint: true });
-        if (before.dev !== after.dev || before.ino !== after.ino)
-          throw new Error("Scan output changed before it could be archived.");
-      }
+      confirmChange();
       requireScanDirectory(dir);
-      sibling = reserve(dir);
-      // POSIX rename replaces our empty reservation atomically.
+      sibling = archiveDestination(dir);
       try {
         renameSync(dir, sibling);
       } catch (error) {
-        rmdirSync(sibling);
+        // Only POSIX owns an empty reservation at this path.
+        if (process.platform !== "win32") rmdirSync(sibling);
         throw error;
       }
       moved = sibling;
       mkdirSync(dir, { mode: 0o700 });
-      chmodSync(dir, 0o700);
+      if (process.platform !== "win32") chmodSync(dir, 0o700);
     }
     if (previous) relocate(db, String(previous.id), dir, sibling, now);
     return sibling;
   }
   function restore() {
+    undoResume?.();
     if (moved) {
       if (lstatSync(dir, { throwIfNoEntry: false })) rmdirSync(dir);
       renameSync(moved, dir);
     }
   }
-  return transaction(db, "BEGIN IMMEDIATE", () => register(archive), restore);
+  function submit() {
+    const result = register(archive);
+    if (resume) {
+      confirmChange();
+      undoResume = registerResumeIdentity(db, dir, resume);
+    }
+    return result;
+  }
+  return transaction(db, "BEGIN IMMEDIATE", submit, restore);
 }
 
 export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
+  args = {
+    ...args,
+    scanDir: expandHome(args.scanDir, process.env.HOME),
+    archivedScanDir: expandHome(args.archivedScanDir, process.env.HOME),
+  };
   if (
-    process.platform !== "linux" ||
     resolve(args.scanDir) !== args.scanDir ||
     resolve(args.archivedScanDir) !== args.archivedScanDir
   )
-    return { requiresPython: true };
+    throw new Error(invalid);
   return transaction(db, "BEGIN IMMEDIATE", () => {
     const scanDir = resolvedPathText(args.scanDir, false);
     const archivedScanDir = resolvedPathText(args.archivedScanDir, false);
@@ -274,9 +340,11 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
     if (scanDir !== args.scanDir || !previousSibling(scanDir, archivedScanDir))
       throw new Error(invalid);
     protectArchivePaths(db, scanDir, archivedScanDir, args.configuredState);
-    if (lstatSync(scanDir, { throwIfNoEntry: false }))
+    if (lstatSync(scanDir, { throwIfNoEntry: false })) {
       requireScanDirectory(scanDir);
-    // POSIX rename leaves nonempty destinations untouched on failure.
+      // Both rmdir and a POSIX directory rename reject nonempty destinations.
+      if (process.platform === "win32") rmdirSync(scanDir);
+    }
     renameSync(archivedScanDir, scanDir);
     return { ...result, disposition: "restored" };
   });

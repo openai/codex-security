@@ -1,8 +1,10 @@
+import { openScanReadRoot } from "../scan-read-root";
 import { hash } from "node:crypto";
 import { posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import {
+  readScan,
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
@@ -12,8 +14,8 @@ import {
   requireRequest,
   type Attempt,
 } from "./remediation-requests";
-import { appliedDigest, validateNewPatch } from "./reviewed-patch";
-import { saveReviewedPatch } from "./save-reviewed-patch";
+import { appliedDigest, readPatch, validateNewPatch } from "./reviewed-patch";
+import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { stripScanText } from "./scan-text";
 
 export const workerUpdate = z.strictObject({
@@ -99,7 +101,6 @@ function metadata(
       )
         throw new Error("Patch path must identify a scan-local regular file.");
       path = posix.normalize(path);
-      if (request.state === "failed") return;
     }
     if (digest !== undefined) {
       digest = optional(digest, 71) ?? "";
@@ -161,6 +162,18 @@ export async function prepareWorker(
   if (bytes && bytes.toString("base64") !== request.patchBase64) return;
   const patch = metadata(current, request, bytes);
   if (!patch) return;
+  if (state === "failed" && request.patchPath !== undefined && patch.path) {
+    // A failure can retain an existing artifact even before it has a digest.
+    const root = openScanReadRoot(readScan(database, scanId).directory, true);
+    try {
+      const file = root.openFile(patch.path);
+      if (!file)
+        throw new Error("Patch path must identify a scan-local regular file.");
+      file.close();
+    } finally {
+      root.close();
+    }
+  }
   const base = optional(request.baseRevision, 512);
   if (
     action &&
@@ -191,11 +204,24 @@ export async function prepareWorker(
         scanId,
         current.base_revision,
         expected,
+        action === "verify" ? current.replay_paths_json : null,
       ))
     )
       return;
   }
-  if (bytes && !validateNewPatch(database, scanId, bytes)) return;
+  const replay =
+    action === "generate"
+      ? validateNewPatch(
+          database,
+          scanId,
+          bytes ??
+            (await readPatch(
+              readScan(database, scanId).directory,
+              patch.path!,
+              patch.digest!,
+            )),
+        )
+      : current.replay_paths_json;
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
@@ -212,7 +238,7 @@ export async function prepareWorker(
           `
         UPDATE finding_remediation_attempts
         SET state=:state, version=version+1, patch_path=:path, patch_digest=:digest,
-          applied_content_digest=:applied,
+          applied_content_digest=:applied, replay_paths_json=:replay,
           pending_action=CASE WHEN :state IN ('verifying','failed') THEN pending_action END,
           pending_action_claimed_at=CASE WHEN :state='verifying' THEN pending_action_claimed_at END,
           pending_action_claim_token=CASE WHEN :state='verifying' THEN pending_action_claim_token END,
@@ -227,6 +253,7 @@ export async function prepareWorker(
           state,
           ...patch,
           applied,
+          replay,
           summary,
           verification,
           time,
@@ -237,15 +264,14 @@ export async function prepareWorker(
         });
       if (result.changes !== 1) throw new Error(changed);
     },
-    publish: bytes
-      ? () =>
-          saveReviewedPatch(
-            database,
-            scanId,
-            patch.path!,
-            bytes,
-            current.patch_path !== null,
-          )
+    publication: bytes
+      ? await prepareReviewedPatch(
+          database,
+          scanId,
+          patch.path!,
+          bytes,
+          current.patch_path !== null,
+        )
       : undefined,
   };
 }

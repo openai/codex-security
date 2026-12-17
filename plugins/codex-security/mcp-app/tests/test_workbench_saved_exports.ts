@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { hash } from "node:crypto";
+import {
+  link,
+  mkdir,
+  readFile,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -94,6 +103,43 @@ test(
     await compare({ artifact: "threat-model" });
     await command("complete-scan", { scanId });
     const db = openDatabase();
+    const initial = await readFile(manifest);
+    const digest = "sha256:" + hash("sha256", initial);
+    const pin = () =>
+      db
+        .prepare("SELECT seal_manifest_digest FROM scans WHERE id=?")
+        .get(scanId)!.seal_manifest_digest;
+    assert.equal(pin(), digest);
+    db.prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?").run(
+      scanId,
+    );
+    for (const artifact of ["findings", "threat-model"]) {
+      assert.deepEqual(
+        await native({ artifact, validateOnly: true, includeDigest: true }),
+        { scan: { scanId, scanDir, manifestDigest: digest } },
+      );
+      assert.equal(pin(), null);
+      assert.deepEqual(await readFile(manifest), initial);
+    }
+    const changed = JSON.parse(initial.toString());
+    changed.scan.id = "unrelated-scan";
+    await writeFile(manifest, JSON.stringify(changed));
+    await assert.rejects(
+      native({ validateOnly: true }),
+      /registered workbench scan/,
+    );
+    assert.equal(pin(), null);
+    await writeFile(manifest, initial);
+    const projection = join(scanDir, "exports/results.sarif");
+    await writeFile(projection, "saved with explicit source root");
+    const pinned = await native({ format: "json" });
+    assert.equal(pin(), digest);
+    assert.equal(
+      await readFile(projection, "utf8"),
+      "saved with explicit source root",
+    );
+    assert.ok("export" in pinned && "deferredCount" in pinned.export);
+    assert.equal(pinned.export.deferredCount, 1);
     const id = db
       .prepare("SELECT id FROM finding_occurrences WHERE scan_id=?")
       .get(scanId)!.id as string;
@@ -110,6 +156,14 @@ test(
     assert.ok(!sarif.includes("=Example"));
     await compare({ artifact: "threat-model" });
     const output = join(scanDir, "exports/findings.csv");
+    const moved = join(scanRoot, "outside");
+    const exportsDir = join(scanDir, "exports");
+    await rename(exportsDir, moved);
+    await symlink(moved, exportsDir);
+    await assert.rejects(native({ format: "csv" }), /directory|symlink/);
+    assert.equal(await readFile(join(moved, "findings.csv"), "utf8"), csv);
+    await unlink(exportsDir);
+    await rename(moved, exportsDir);
     await unlink(output);
     await link(findings, output);
     await assert.rejects(native({ format: "csv" }), /sealed scan artifact/);
@@ -121,3 +175,81 @@ test(
     );
   },
 );
+
+test("published lead references survive export and search without rewriting the finding", async (t) => {
+  const {
+    targetPath: repository,
+    scanRoot: scanDir,
+    command,
+  } = await createWorkbenchFixture(t);
+  await mkdir(scanDir, { recursive: true, mode: 0o700 });
+  const { scanId, contract } = await command(
+    "register-cli-scan",
+    { repository, scanDir, registrationJsonStdin: true },
+    JSON.stringify({
+      recipe: {
+        repository,
+        config: {},
+        mode: "standard",
+        target: { kind: "repository", paths: [] },
+      },
+      surface: "sdk",
+    }),
+  );
+  await writeFile(
+    join(scanDir, "scan-manifest.json"),
+    JSON.stringify({
+      scan: {
+        target: { kind: contract.target.allowedKinds[0] },
+        scope: { includePaths: ["."], excludePaths: [] },
+        mode: "repository",
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      },
+    }),
+  );
+  const primary = {
+    report: "report.sarif",
+    run: 0,
+    result: 3,
+    ruleId: "CVE-2099-1234",
+  };
+  const supporting = { ...primary, result: 5, ruleId: "CVE-2099-5678" };
+  const issue = finding("issue", "fixture.py");
+  const summary = "The reviewer also mentioned CVE-2099-12345.";
+  const provenance = {
+    ...issue.provenance,
+    lead: primary,
+    corroboratingLeads: [{ ...supporting, severity: { level: "low" } }],
+  };
+  const path = join(scanDir, "findings.json");
+  await writeFile(
+    path,
+    JSON.stringify({ findings: [{ ...issue, summary, provenance }] }),
+  );
+  await command("complete-scan", { scanId });
+  const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+  assert.equal(saved.summary, summary);
+  assert.deepEqual(saved.provenance, provenance);
+  const report = await readFile(join(scanDir, "report.md"), "utf8");
+  const { export: csv } = await command("export-findings", {
+    scanId,
+    format: "csv",
+  });
+  const rows = await readFile(csv.path, "utf8");
+  const sarif = JSON.parse(
+    await readFile(join(scanDir, "exports/results.sarif"), "utf8"),
+  );
+  const [result] = sarif.runs[0].results;
+  assert.deepEqual(result.properties.leads, [primary, supporting]);
+  for (const { ruleId } of [primary, supporting]) {
+    for (const output of [report, rows, result.message.text])
+      assert.match(output, new RegExp(`\\b${ruleId}\\b`));
+    const scoped = await command("list-findings", {
+      scanId,
+      query: ruleId.toLowerCase(),
+    });
+    assert.equal(scoped.findingsPage.total, 1);
+    const global = await command("list-global-findings", { query: ruleId });
+    assert.equal(global.findings[0].scanId, scanId);
+  }
+});

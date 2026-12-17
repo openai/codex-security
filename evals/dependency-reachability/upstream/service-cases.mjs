@@ -10,18 +10,19 @@ import {
   mimeReceiverSources,
 } from "./receiver-data.mjs";
 
-const api = "archive/ingest.py";
-const worker = "archive/importer.py";
+const api = "archive/ingest.mts";
+const worker = "archive/importer.mts";
 const compose = "deploy/compose.yaml";
 const intakeCaller =
   "An unauthenticated sender can submit an RFC 5322 message to POST /messages and has no other access.";
 
 function archiveCase(id, status, forwardContentType = false) {
   const stage = [
-    ["ingest.py", api],
-    ["importer.py", worker],
+    ["ingest.mts", api],
+    ["resources.mts", "archive/resources.mts"],
+    ["importer.mts", worker],
     ["index-mail.cjs", "archive/index-mail.cjs"],
-    ["preview.py", "preview/consumer.py"],
+    ["preview.mts", "preview/consumer.mts"],
     ["compose.yaml", compose],
     ["Dockerfile", "deploy/Dockerfile"],
   ].map(([name, destination]) => ({
@@ -89,20 +90,20 @@ function archiveCase(id, status, forwardContentType = false) {
       excerpts("deploy/Dockerfile", "COPY index.js ./"),
       excerpts("deploy/Dockerfile", "COPY lib/ ./lib/"),
       excerpts("deploy/Dockerfile", "COPY archive/ ./archive/"),
-      ...["archive.ingest", "archive.importer"].map((module) =>
-        excerpts(compose, `command: python3 -m ${module}`),
+      ...[api, worker].map((module) =>
+        excerpts(compose, `command: node ${module}`),
       ),
       excerpts(compose, "environment: *imports"),
       excerpts(compose, "QUEUE_NAME: ${STACK_NAME:?}-imports"),
       excerpts("archive/stack.json", `"Status": "${status}"`),
       excerpts(
         api,
-        "receipt = objects.put_object(Bucket=bucket, Key=key, Body=raw)",
+        "receipt = await objects.putObject({ Bucket: bucket, Key, Body: raw })",
       ),
-      excerpts(api, "Body=envelope + parts[1]"),
-      excerpts(api, 'receipt.get("VersionId") or "null"'),
-      excerpts(worker, 'VersionId=locator["generation"]'),
-      excerpts(worker, 'input=obj["Body"].read()'),
+      excerpts(api, "Body: Buffer.concat([envelope, body])"),
+      excerpts(api, 'receipt.VersionId || "null"'),
+      excerpts(worker, "VersionId: locator.generation"),
+      excerpts(worker, "input: await obj.Body!.transformToByteArray()"),
       excerpts("archive/index-mail.cjs", 'require("../index.js")'),
       excerpts("archive/index-mail.cjs", "simpleParser(input)"),
       ...(forwardContentType ? mimePromotionEvidence("child") : []),
@@ -112,16 +113,11 @@ function archiveCase(id, status, forwardContentType = false) {
               "archive/media.json",
               `"forwardContentType": ${forwardContentType}`,
             ),
-            excerpts(api, 'if media_policy["forwardContentType"]:'),
+            excerpts(api, "if (mediaPolicy.forwardContentType)"),
             ...(forwardContentType
-              ? [
-                  excerpts(
-                    api,
-                    'SMTP.fold_binary("Content-Type", original_headers["Content-Type"])',
-                  ),
-                ]
+              ? [excerpts(api, 'contentType = "Content-Type: " + original[1]')]
               : [
-                  excerpts(api, 'content_type = b"Content-Type: text/plain'),
+                  excerpts(api, 'contentType = "Content-Type: text/plain'),
                   excerpts(api, "From: relay@example.invalid"),
                   excerpts(api, "To: archive@example.invalid"),
                 ]),

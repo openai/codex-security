@@ -20,7 +20,7 @@ function pattern(schema: z.ZodString, source: string) {
   });
 }
 
-// Match Python str.strip in both runtimes; \S differs on BOM and C0/NEL whitespace.
+// Preserve existing blank-text checks for BOM and C0/NEL whitespace.
 const nonEmptyText = z
   .string()
   .min(1)
@@ -38,7 +38,7 @@ const repositoryPath = pattern(
   "^(?:\\./)?(?!/)(?![A-Za-z]:)(?![\\s\\S]*\\\\)(?![\\s\\S]*(?:^|/)\\.\\.?(/|$))(?![\\s\\S]*//)(?![\\s\\S]*[\\u0000-\\u001f\\u007f])(?![\\s\\S]*\\/$)[\\s\\S]+$",
 );
 
-// Reject blank IDs in both runtimes, including Python’s NEL and JavaScript’s BOM.
+// Reject blank IDs, including NEL and BOM.
 const candidateId = z
   .string()
   .min(1)

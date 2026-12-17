@@ -10,30 +10,11 @@ import {
   workbenchArgs,
   type WorkbenchFields,
 } from "../src/workbench-arguments.ts";
-import { fixturePython } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const exec = promisify(execFile);
 export const pluginRoot = join(import.meta.dirname, "../..");
-const scripts = join(pluginRoot, "scripts");
-const workbenchPath = join(scripts, "workbench_db.py");
-const interruptPublication = `
-import os, runpy, sys
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
-import workbench_saved_results
-
-def interrupt_publication(*args, **kwargs):
-    raise OSError("Synthetic publication interruption.")
-
-workbench_saved_results._write_prepared_scan_finalization = interrupt_publication
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`;
-
-export function isolatedScript(...args: string[]) {
-  return exec(fixturePython, ["-I", "-X", "utf8", ...args], { cwd: scripts });
-}
-
 export function createWorkbenchRunner(
   root: string,
   interruptFinalization = false,
@@ -46,11 +27,16 @@ export function createWorkbenchRunner(
   ) => {
     const command = [workbenchPath, ...args];
     if (interruptFinalization && args[0] === "fail-scan")
-      command.unshift("-c", interruptPublication);
-    const execution = exec(fixturePython, command, {
+      command.unshift(
+        "--import",
+        new URL("./support/workbench-hooks.mjs", import.meta.url).href,
+      );
+    const execution = exec(process.execPath, command, {
+      maxBuffer: Infinity,
       signal,
       env: {
         ...process.env,
+        TEST_INTERRUPT_FINALIZATION: interruptFinalization ? "1" : undefined,
         CODEX_HOME: join(root, "codex-home"),
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       },
@@ -69,7 +55,10 @@ export async function createWorkbenchFixture(t: TestContext) {
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const targetPath = join(root, "target");
-  await writePrivateFile(join(targetPath, "fixture.py"), "print('fixture')\n");
+  await writePrivateFile(
+    join(targetPath, "fixture.py"),
+    "console.log('fixture');\n",
+  );
   const scanRoot = join(root, "scans");
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);
@@ -98,6 +87,16 @@ export async function createWorkbenchFixture(t: TestContext) {
       return { run, claim };
     },
   };
+}
+
+export async function createDeepScan(t: TestContext) {
+  const fixture = await createWorkbenchFixture(t);
+  const { deepScan } = await fixture.command(
+    "begin-deep-scan",
+    fixture.request,
+  );
+  const { scanId, scanDir }: { scanId: string; scanDir: string } = deepScan;
+  return { ...fixture, scanId, scanDir, db: fixture.openDatabase() };
 }
 
 export async function createWorkerFixture(

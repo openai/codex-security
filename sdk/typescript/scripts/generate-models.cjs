@@ -96,9 +96,9 @@ generate().then((models) => {
     "git-worktree",
     "contract-json",
     "finding-csv-rows",
-    "findings-sarif",
-    "lead-citations",
+    "artifact-format",
     "token-usage",
+    "sqlite",
     "windows-path",
   ].map((name) => [
     `src/${name}.ts`,

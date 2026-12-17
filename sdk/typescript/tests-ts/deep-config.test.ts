@@ -157,11 +157,31 @@ test("does not write a snapshot when source path resolution fails", async () => 
   await expect(readFile(destination)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+test("integral decimals in TOML preserve exact worker and stopping counts", async () => {
+  const { source } = await fixture(
+    "[deep_scan]\nworkers = 4.0\nsubagents = 2.0\nstop_after_no_new = 3.0\nstop_after_consecutive_errors = 5.0\nmax_discovery_runs = 8.0\n",
+  );
+  expect((await resolveDeepScanConfig({}, source)).settings).toMatchObject({
+    workers: 4,
+    subagents: 2,
+    stopAfterNoNew: 3,
+    stopAfterConsecutiveErrors: 5,
+    maxDiscoveryRuns: 8,
+  });
+});
+
 test.each([
   ["deep_scan = []\n", "TOML table"],
   ["deep_scan = 2026-01-01\n", "TOML table"],
   ["[deep_scan]\nworkers = true\n", "integer"],
-  ["[deep_scan]\nstop_after_consecutive_errors = 0\n", "integer"],
+  ...["0", "1.5", "true", "nan", '"4"'].map((value) => [
+    "[deep_scan]\nstop_after_consecutive_errors = " + value + "\n",
+    "integer",
+  ]),
+  ...["0", "96.5", "true", "nan", '"2"'].map((value) => [
+    "[deep_scan]\nmax_time_hours = " + value + "\n",
+    "no greater than 96",
+  ]),
   ["[deep_scan]\nmax_time_hours = 97\n", "no greater than 96"],
   ["[deep_scan]\nworkres = 2\n", "Unknown"],
   ["[deep_scan\n", "Cannot read"],

@@ -3,15 +3,13 @@ import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { helpersPath as helper } from "./support/commands.ts";
 import { parseJson } from "../src/helpers/json.ts";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
-
 test(
-  "feedback agrees with Python across linked checkouts and matched decisions",
+  "feedback follows matched decisions across linked checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
     const {
@@ -83,6 +81,7 @@ test(
     function feedback() {
       return parseJson(
         execFileSync(process.execPath, [helper, "get-scan-feedback"], {
+          stdio: "pipe",
           input: JSON.stringify({ stateDirectory: state, payload: { scanId } }),
           encoding: "utf8",
         }),
@@ -90,12 +89,12 @@ test(
     }
     async function compare(ids: string[]) {
       const result = feedback() as { falsePositives: { findingId: string }[] };
-      const python = await runWorkbench(
+      const cli = await runWorkbench(
         ["get-scan-feedback", "--scan-id", scanId],
         undefined,
         "text",
       );
-      assert.deepEqual(result, parseJson(python));
+      assert.deepEqual(result, parseJson(cli));
       assert.deepEqual(
         result.falsePositives.map((row) => row.findingId),
         ids,
@@ -113,22 +112,23 @@ test(
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
-    assert.deepEqual(feedback(), { requiresPython: true });
+    db.prepare("INSERT INTO scan_admissions VALUES (?)").run(first);
+    assert.throws(feedback, /scan admission history/);
     db.exec("DROP TABLE scan_admissions");
 
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       current,
     );
-    assert.deepEqual(feedback(), { requiresPython: true });
+    await compare([]);
     db.prepare(
       "UPDATE scans SET target_inode=target_inode-1,repository_generation=NULL WHERE id=?",
     ).run(current);
-    assert.deepEqual(feedback(), { requiresPython: true });
+    await compare([]);
   },
 );
 
 test(
-  "unrelated decisions do not require Python for an unversioned scan",
+  "unversioned scans exclude unrelated decisions",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { state, start, targetPath, command, openDatabase, scanRoot } =
@@ -177,7 +177,7 @@ test(
     assert.deepEqual(await read(), empty);
     dismiss(previous);
     assert.equal((await expected()).falsePositives[0].sourceScanId, previous);
-    assert.deepEqual(await read(), { requiresPython: true });
+    assert.deepEqual(await read(), await expected());
 
     const { registerCliScan } = await importSource(
       "src/workbench/scan-registration.ts",
@@ -200,15 +200,15 @@ test(
           },
         }),
       });
-    assert.deepEqual(await replace(), { requiresPython: true });
-    assert.equal(await readFile(marker, "utf8"), "original");
+    const { archivedScanDir, scanId: next } = await replace();
+    const feedback = await command("get-scan-feedback", { scanId: next });
+    assert.equal(feedback.falsePositives[0].sourceScanId, previous);
 
     db.prepare("UPDATE finding_triage SET note=' ' WHERE occurrence_id=?").run(
       previous,
     );
     assert.deepEqual(await expected(), empty);
     assert.deepEqual(await read(), empty);
-    const { archivedScanDir } = await replace();
     assert.equal(
       await readFile(join(archivedScanDir, "previous"), "utf8"),
       "original",

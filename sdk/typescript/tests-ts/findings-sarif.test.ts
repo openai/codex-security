@@ -1,8 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readSealedFindingsExport } from "../src/contract.js";
-import { findingsSarif } from "../src/findings-sarif.js";
+import { runArtifactExport } from "../src/artifact-export.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -11,14 +10,11 @@ import type {
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
-import { runNodePython } from "./support/python-probe.js";
-import { useTestPython } from "./support/python.js";
 import { reseal } from "./support/sealed-scan.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const fixtures = createApiTestFixtures();
 afterEach(fixtures.cleanup);
-const python = useTestPython();
 
 async function example(name: string) {
   const dir = await fixtures.temporaryDirectory();
@@ -29,26 +25,18 @@ async function example(name: string) {
   };
 }
 
-async function compareProjection(dir: string, manifest: ScanManifest) {
+async function project(dir: string, manifest: ScanManifest) {
   await reseal(dir, manifest);
-  const reference = runNodePython(python()!, [
-    join(PLUGIN_ROOT, "scripts", "finalize_scan_contract.py"),
-    "--scan-dir",
-    dir,
-    "--export-format",
-    "sarif",
-    "--saved-deferred-count",
-    "3",
-  ]);
-  expect(reference.status, reference.stderr).toBe(0);
-  expect(reference.stderr).toBe("");
-  const sealed = await readSealedFindingsExport(dir, undefined, "sarif");
-  const output = findingsSarif(sealed, 3).toString();
-  expect(output).toBe(reference.stdout);
-  return output;
+  const output = (await runArtifactExport({
+    scanDir: dir,
+    output: "-",
+    format: "sarif",
+    savedDeferredCount: 3,
+  }))!;
+  return JSON.parse(output).runs[0];
 }
 
-test("SARIF matches Python bytes for shared rules, historical evidence and exact numbers", async () => {
+test("SARIF exports the highest shared rule score and preserves historical evidence", async () => {
   const { dir, manifest } = await example("completed-scan");
   manifest.scan.mode = "commit";
   manifest.scan.target.kind = "git_diff";
@@ -66,18 +54,6 @@ test("SARIF matches Python bytes for shared rules, historical evidence and exact
   first.severity.score = 8;
   first.remediation = "Ｆ";
   first.extensions = { candidateId: "selected" };
-  const lead = {
-    report: "input.sarif",
-    run: 0,
-    result: 3,
-    ruleId: "CVE-2099-1234",
-  };
-  first.provenance["lead"] = {
-    ...lead,
-    chain: [{ ...lead, result: 4, ruleId: "CVE-2099-5678" }],
-    cveIds: [lead.ruleId, "CVE-2099-5678"],
-    chainDescription: "One leak enables a read.",
-  };
   first.taxonomy.cwe = ["CWE-00022", "CWE-0", "cwe-79"];
   first.locations.push({
     path: "src/a (😀)!.py",
@@ -124,12 +100,21 @@ test("SARIF matches Python bytes for shared rules, historical evidence and exact
       .replaceAll('"endLine":44', '"endLine":4.4e1')
       .replace('"startLine":123', '"startLine":123.0'),
   );
-  const output = await compareProjection(dir, manifest);
-  expect(output).toContain('"security-severity": "8.0"');
-  expect(output).toContain("src/canonical.py");
-  expect(output).not.toContain("ignored.py");
-  expect(output).toContain("Deferred review items: 3");
-  expect(output).not.toContain("only-in-csv");
+  const run = await project(dir, manifest);
+  expect(run.tool.driver.rules).toHaveLength(1);
+  expect(run.tool.driver.rules[0].properties["security-severity"]).toBe("8");
+  const selected = run.results.find(
+    (result: { properties: { candidateId?: string } }) =>
+      result.properties.candidateId === "selected",
+  );
+  const locations = JSON.stringify(selected.locations);
+  expect(locations).toContain("src/canonical.py");
+  expect(locations).toContain("src/old.py");
+  expect(locations).not.toMatch(/ignored\.py|duplicate\.py|outside/);
+  expect(JSON.stringify(run.results)).not.toContain("only-in-csv");
+  expect(run.invocations[0].toolExecutionNotifications[0].message.text).toBe(
+    "Deferred review items: 3",
+  );
 });
 
 test("SARIF preserves legacy deferred reasons and interrupted status without adding saved counts", async () => {
@@ -143,20 +128,20 @@ test("SARIF preserves legacy deferred reasons and interrupted status without add
     { id: "another", reason: "Pending review" },
   ];
   await writeJson(path, coverage);
-  const output = await compareProjection(dir, manifest);
-  expect(output).toContain('"executionSuccessful": false');
-  expect(output).not.toContain("Deferred review items:");
-  const sealed = await readSealedFindingsExport(dir, undefined, "sarif");
-  sealed.manifest.scan.scope.limitations = [
-    "Partial scan",
-    "Skipped directory",
-  ];
-  const sarif = findingsSarif(sealed).toString();
-  expect(sarif.match(/Partial scan/g)).toHaveLength(1);
-  expect(sarif).toContain("Skipped directory");
+  manifest.scan.scope.limitations = ["Partial scan", "Skipped directory"];
+  const [invocation] = (await project(dir, manifest)).invocations;
+  expect(invocation.executionSuccessful).toBe(false);
+  expect(invocation.toolExecutionNotifications).toEqual(
+    [
+      "Pending review",
+      "Pending review",
+      "Partial scan",
+      "Skipped directory",
+    ].map((text) => ({ level: "warning", message: { text } })),
+  );
 });
 
-test("SARIF orders results before scoring ties and omits zero severity", async () => {
+test("SARIF gives tied scores a consistent spelling and omits zero severity", async () => {
   const { dir, manifest } = await example("completed-scan");
   manifest.scan.review!.deferredCount = 0;
   const path = join(dir, "findings.json");
@@ -173,13 +158,13 @@ test("SARIF orders results before scoring ties and omits zero severity", async (
     return entry;
   });
   doc.findings.sort((a, b) => (a.occurrenceId < b.occurrenceId ? 1 : -1));
-  // The earlier occurrence has an implicit score of 8.0 and wins the tie.
+  // Tie the default high severity score with an explicit score.
   doc.findings.find((f) => f.ruleId === "tie")!.severity.score = 8;
   await writeJson(path, doc);
-  const run = JSON.parse(await compareProjection(dir, manifest)).runs[0];
+  const run = await project(dir, manifest);
   const [info, tie, tiny] = run.tool.driver.rules;
   expect(info.properties["security-severity"]).toBeUndefined();
-  expect(tie.properties["security-severity"]).toBe("8.0");
-  expect(tiny.properties["security-severity"]).toBe("1e-05");
+  expect(tie.properties["security-severity"]).toBe("8");
+  expect(tiny.properties["security-severity"]).toBe("0.00001");
   expect(run.invocations).toBeUndefined();
 });

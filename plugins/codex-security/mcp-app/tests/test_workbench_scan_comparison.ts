@@ -12,10 +12,10 @@ const { compareScans, saveScanComparison, listUnmatchedScanPairs } =
   await importSource("src/workbench/scan-comparison.ts");
 
 test(
-  "sealed scan comparisons, guarded saves and plans agree with Python across linked checkouts",
+  "sealed comparisons and guarded saves use linked checkout history",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, linked, command, openDatabase, state } =
+    const { start, targetPath, linked, command, openDatabase, state, git } =
       await createRepositoryHistory(t);
     const path = join(state, "workbench.sqlite3");
     const first = await start(targetPath, "2026-06-01T00:00:00Z");
@@ -42,7 +42,7 @@ test(
       });
       // Requested paths are literal. Published review exclusions are globs.
       manifest.scan.scope.excludePaths = ["fixture*.py"];
-      manifest.scan.review.excludedPaths = ["vendor/?.py"];
+      manifest.scan.review.excludedPaths = ["vendor/[包a-z].py"];
       manifest.scan.artifacts[0].sha256 = hash("sha256", findings);
       const bytes = JSON.stringify(manifest);
       const dir = String(row.scan_dir);
@@ -225,13 +225,17 @@ test(
       4,
     );
     assert.deepEqual(result, await command("save-scan-comparison", fields));
-    const historical = String(bytes());
-    assert.notEqual(historical, saved);
-    assert.equal(
-      (await compare({ ...reverse, includeMatchingInputs: "always" }))
-        .expectedReverseHash,
-      hash("sha256", historical),
+    assert.equal(bytes(), saved);
+    const overwrite = db.prepare(
+      "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
     );
+    const stale = {
+      ...matches,
+      matches: [{ ...matches.matches[0], beforeOccurrenceIds: ["d"] }],
+    };
+    overwrite.run(JSON.stringify(stale), first, second);
+    await rejectCompare(pair, /must identify distinct scan findings/);
+    overwrite.run(saved!, first, second);
     for (const [changed, error] of [
       [
         { ...matches, uncertain: matches.related },
@@ -278,18 +282,23 @@ test(
       /already saved/,
     );
     await rejectCompare({ ...reverse, requireMatches: true }, /wrong order/);
+    // Guards also cover comparisons written with different whitespace.
+    const historical = JSON.stringify(matches, null, 2);
+    db.prepare(
+      "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
+    ).run(historical, first, second);
     const { expectedReverseHash } = await compare({
       ...reverse,
       includeMatchingInputs: "always",
     });
-    assert.equal(expectedReverseHash, hash("sha256", String(saved)));
+    assert.equal(expectedReverseHash, hash("sha256", historical));
     const empty = { matches: [], uncertain: [] };
     const reversed = { ...reverse, matchesJson: JSON.stringify(empty) };
     await assert.rejects(
       save({ ...reversed, expectedReverseHash: "stale" }),
       /comparison changed/,
     );
-    assert.equal(bytes(), saved);
+    assert.equal(bytes(), historical);
     await save({ ...reversed, expectedReverseHash });
     assert.equal(bytes(), undefined);
     assert.equal(
@@ -352,14 +361,111 @@ test(
     await rejectCompare({ ...pair, afterScanId: third }, /Only sealed scans/);
     await plan({ force: true });
 
-    // Matching order changed in readers that preserve submicroseconds.
+    // Matching retains the original microsecond order for previous links.
     const [a, b] = [first, second].sort();
     const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
     setStart.run("2026-06-01T00:00:00.000000002Z", a);
     setStart.run("2026-06-01T00:00:00.000000001Z", b);
-    assert.deepEqual(
-      await listUnmatchedScanPairs(path, { repository: linked }, pluginRoot),
-      { requiresPython: true },
+    await plan();
+
+    // Clones with equivalent remotes can be compared explicitly. Automatic
+    // plans must continue to use the local checkout generation.
+    git(
+      "remote",
+      "add",
+      "origin",
+      "https://fixture:secret@example.invalid/owner/project.git",
+    );
+    const clone = targetPath + "-clone";
+    git("clone", "--quiet", targetPath, clone);
+    const fourth = await start(clone, "2026-06-04T00:00:00Z");
+    await seal(fourth, ["clone-finding"]);
+    db.prepare(
+      "UPDATE scans SET target_snapshot_digest='snapshot' WHERE id=?",
+    ).run(fourth);
+    const explicit = { beforeScanId: first, afterScanId: fourth };
+    const record = { ...explicit, matchesJson: JSON.stringify(empty) };
+    git(
+      "-C",
+      clone,
+      "remote",
+      "set-url",
+      "origin",
+      "git@example.invalid:owner/other",
+    );
+    await rejectCompare(explicit, /same repository target/);
+    await assert.rejects(save(record), /same repository target/);
+    git(
+      "-C",
+      clone,
+      "remote",
+      "set-url",
+      "origin",
+      "git@EXAMPLE.INVALID:owner/project",
+    );
+    const comparison = await compare({
+      ...explicit,
+      includeMatchingInputs: "always",
+    });
+    assert.equal(comparison.summary.new, 1);
+    assert.equal(comparison.matchingInputs.crossModeOccurrenceIds, undefined);
+    assert.deepEqual((await save(record)).summary, comparison.summary);
+    const automatic = await listUnmatchedScanPairs(
+      path,
+      { repository: clone },
+      pluginRoot,
+    );
+    assert.equal(automatic.scanCount, 1);
+    assert.deepEqual(automatic.batches, []);
+    db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
+      fourth,
+    );
+    await assert.rejects(
+      compareScans(path, explicit, pluginRoot),
+      /same repository target/,
     );
   },
 );
+
+test("review exclusions match character classes, path separators, and literal brackets", async () => {
+  const { glob } = await importSource("src/workbench/comparison-result.ts");
+  for (const [name, pattern, expected] of [
+    ["src/c/lib/main.ts", "src/[a-d]/*.ts", true],
+    ["src/c/lib/main.ts", "src/[!a-d]/*.ts", false],
+    ["a/🇺", "a[/][!a-z]", true],
+    ["prefix]/suffix", "*[]a]/suffix", true],
+    ["a[", "a[", true],
+    ["_", "[z-a]", false],
+    ["?", "[?]", true],
+    ["literal", "[[]*", false],
+    ["a/b", "a?b", true],
+  ])
+    assert.equal(glob(name, pattern), expected, String(pattern));
+});
+
+test("remote matching folds only host names and ignores credentials and default ports", async () => {
+  const { repositoryOrigin } = await importSource(
+    "src/workbench/comparison-history.ts",
+  );
+  const project = repositoryOrigin("git@example.invalid:Org/project");
+  assert.ok(project);
+  for (const remote of [
+    "https://user:secret@EXAMPLE.invalid:443/Org/project.git",
+    "ssh://git@example.invalid:22/Org/project/",
+  ])
+    assert.equal(repositoryOrigin(remote), project);
+  for (const remote of [
+    "https://example.invalid/org/project.git",
+    "ssh://example.invalid:2022/Org/project.git",
+  ])
+    assert.notEqual(repositoryOrigin(remote), project);
+  for (const remote of [
+    "local/path",
+    "https://example.invalid/",
+    "http://example.invalid/Org/project",
+    "https://example.invalid/Org/project?private",
+    "git@example.invalid:Org/project#head",
+    "ssh://example.invalid:65536/Org/project",
+  ])
+    assert.equal(repositoryOrigin(remote), undefined);
+});

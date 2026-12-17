@@ -26,7 +26,7 @@ import {
   basicUsage,
   legacyUsageRecord,
   appendRecord,
-  ownedPythonUsage,
+  ownedPluginUsage,
   ownedSdkUsage,
   writeSession,
 } from "./support/usage-rollout.js";
@@ -335,7 +335,7 @@ test.each([false, true])(
 test("a direct scan needs measured workers in addition to its control thread", async () => {
   let workerCount = 0;
   const workbench = async () => ({
-    ...ownedPythonUsage,
+    ...ownedPluginUsage,
     coverage: "complete",
     byRole: { workers: { threadCount: workerCount } },
   });

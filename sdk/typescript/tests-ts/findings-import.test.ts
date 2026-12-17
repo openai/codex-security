@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { renderFindingsCsv } from "../../../plugins/codex-security/mcp-app/src/findings-csv.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
@@ -8,7 +8,6 @@ import {
 } from "../src/findings-import.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
 
 async function sourceDocument(): Promise<FindingsDocument> {
   return JSON.parse(
@@ -23,22 +22,8 @@ function occurrenceId(index: number): string {
   return "occ_" + index.toString(16).padStart(24, "0");
 }
 
-function exportCsv(findings: Finding[], coverage = {}): string {
-  return execFileSync(
-    PYTHON,
-    [
-      "-c",
-      "import json, sys; sys.path.insert(0, sys.argv[1]); from finalize_scan_contract import build_csv_projection; sys.stdout.buffer.write(build_csv_projection(json.load(sys.stdin.buffer), json.loads(sys.argv[2])))",
-      join(PLUGIN_ROOT, "scripts"),
-      JSON.stringify(coverage),
-    ],
-    {
-      cwd: join(PLUGIN_ROOT, "scripts"),
-      input: JSON.stringify({ findings }),
-      encoding: "utf8",
-      maxBuffer: 2 * 1024 * 1024,
-    },
-  );
+function exportCsv(findings: Finding[], mode = "repository"): string {
+  return renderFindingsCsv(findings, mode).toString();
 }
 
 const parseCsv = (source: string) =>
@@ -64,7 +49,7 @@ test.each([false, true])(
       occurrenceId: occurrenceId(index),
       extensions: { candidateId: index ? "second" : "\uFEFF" },
     }));
-    const csv = exportCsv(rows, deep ? { mode: "deep_repository" } : {});
+    const csv = exportCsv(rows, deep ? "deep_repository" : "repository");
     for (const newline of deep ? ["\r\n"] : ["\r\n", "\r", "\n"]) {
       const imported = await parseCsv(
         (deep ? "\uFEFF" : "") + csv.replaceAll("\r\n", newline),
@@ -101,7 +86,7 @@ test("auto-detects CR records following a CRLF header and skipped empty record",
   ).rejects.toThrow("duplicate occurrence_id");
 });
 
-test("decodes the Python exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
+test("decodes the exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
   const [finding] = (await sourceDocument()).findings;
   const values = [
     "'--no-verify' skips hooks",

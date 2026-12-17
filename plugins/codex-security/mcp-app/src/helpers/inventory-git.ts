@@ -1,10 +1,10 @@
-import { worktreeConfig } from "../git-worktree";
+import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
   isMissingPathError,
   readChunks,
   resolvedPathText as canonical,
-} from "./helper-files";
+} from "./helper-files.ts";
 import {
   spawn,
   spawnSync,
@@ -37,8 +37,8 @@ import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
-import { decodeUtf8 } from "./utf8";
+} from "./posix-path.ts";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   ancestors,
   append,
@@ -53,8 +53,9 @@ import {
   sourceMetadata,
   walk,
   windows,
-} from "./inventory-paths";
-import { createSourceSampler, renderTextPreview } from "./source-preview";
+  gitPathResolver,
+} from "./inventory-paths.ts";
+import { createSourceSampler, renderTextPreview } from "./source-preview.ts";
 
 interface ToolResult {
   status: number | null;
@@ -974,7 +975,7 @@ function gitLine(data: Buffer): string {
 function paths(data: Buffer): string[] {
   return decodeGitPath(data).split("\0").filter(Boolean);
 }
-function requireSuccess(result: ToolResult): Buffer {
+export function requireSuccess(result: ToolResult): Buffer {
   if (result.status !== 0)
     throw new Error(
       result.stderr.trim() ||
@@ -1043,8 +1044,12 @@ export async function directoryPaths(
   );
   const found = new Set<string>(),
     matching = new Map<string, boolean>();
+  const resolvePath = gitPathResolver(
+    repository,
+    (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
+  );
   for (const name of listing) {
-    const parts = name.split("/");
+    const parts = resolvePath(name);
     if (parts.some((part) => sourceMetadata.has(part))) continue;
     if (parts.length <= depth) continue;
     if (depth) {

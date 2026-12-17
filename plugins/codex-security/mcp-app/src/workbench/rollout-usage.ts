@@ -1,10 +1,10 @@
+import { scanUuid } from "../workbench-arguments";
 import { isRecord } from "../record";
 import { LegacyCounters, usageCounts } from "./rollout-snapshots";
 import {
   addTokens,
   emptyTokens,
   tokenFields,
-  UsageRequiresPython,
   isoformat,
   timestamp,
   parseUsageJson,
@@ -30,15 +30,8 @@ export function sessionParentThreadId(payload: Payload): string | undefined {
 
 // UUIDv7 child turns must follow the thread in the shared monotonic sequence.
 function uuid7(value: string) {
-  const digits = value
-    .replaceAll("urn:", "")
-    .replaceAll("uuid:", "")
-    .replace(/^[{}]+|[{}]+$/gu, "")
-    .replaceAll("-", "")
-    .toLowerCase();
-  return /^[\da-f]{12}7[\da-f]{3}[89ab][\da-f]{15}$/u.test(digits)
-    ? digits
-    : undefined;
+  const id = scanUuid(value);
+  if (id && id[14] === "7" && /[89ab]/.test(id[19])) return id;
 }
 function ownsTurn(thread: string, turn: unknown) {
   if (typeof turn !== "string" || !turn) return false;
@@ -215,8 +208,7 @@ export async function readRolloutUsage(
     let event: unknown;
     try {
       event = parseUsageJson(line);
-    } catch (error) {
-      if (error instanceof UsageRequiresPython) throw error;
+    } catch {
       if (first) throw new Error("The rollout session metadata is unreadable.");
       if (boundary) warnings.add("rollout_record_invalid");
       continue;

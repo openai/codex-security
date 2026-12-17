@@ -10,7 +10,7 @@ const source =
   process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT ??
   resolve(import.meta.dirname, "../../../../sdk/typescript/_bundled_plugin");
 
-test("installed worker MCP saves threat models without Python", async (t) => {
+test("installed worker MCP saves threat models with an empty PATH", async (t) => {
   const root = await temporaryDirectory("threatmodel-installed-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
   const pluginRoot = join(root, "installed plugin");
@@ -36,8 +36,6 @@ test("installed worker MCP saves threat models without Python", async (t) => {
     env: {
       ...process.env,
       PATH: emptyPath,
-      PYTHON: join(emptyPath, "python"),
-      CODEX_SECURITY_PYTHON_COMMAND: join(emptyPath, "python"),
       XDG_CACHE_HOME: join(root, "cache"),
       CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
       CODEX_SECURITY_ARTIFACT_ROOT: artifactRoot,

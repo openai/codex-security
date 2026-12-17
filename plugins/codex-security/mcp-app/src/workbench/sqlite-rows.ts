@@ -14,3 +14,17 @@ export function iterateRows(
   statements.set(rows, statement);
   return rows;
 }
+
+// Queries cast text to blobs to preserve embedded NULs on Node 22.
+export function* decodedRows(
+  statement: StatementSync,
+  decoder: TextDecoder,
+  parameters?: SQLInputValue[],
+) {
+  for (const row of iterateRows(statement, parameters)) {
+    for (const [column, value] of Object.entries(row)) {
+      if (value instanceof Uint8Array) row[column] = decoder.decode(value);
+    }
+    yield row;
+  }
+}

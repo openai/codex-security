@@ -32,7 +32,7 @@ test.skipIf(process.platform !== "linux")(
     import { pathToFileURL } from "node:url";
     const [entry, directory] = process.argv.slice(1);
     const { prepareScanArtifactRestorer } = await import(pathToFileURL(entry));
-    const writer = await prepareScanArtifactRestorer({python:"/no/python"},directory);
+    const writer = await prepareScanArtifactRestorer({environment:{}, pluginRoot:"unused"},directory);
     const relative = "artifacts/payload";
     const path = directory + "/" + relative;
     const payload = Buffer.from([0,9,255]);

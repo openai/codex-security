@@ -5,7 +5,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import type { TextContent } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpClient } from "./support/mcp-client.ts";
-import { fixturePython } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 export const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
@@ -87,7 +87,7 @@ export async function artifactFixture(
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   await mkdir(path.join(repo, "src"), { recursive: true });
-  await writeFile(path.join(repo, "src", "fixture.py"), "value = 1\n");
+  await writeFile(path.join(repo, "src", "fixture.py"), "const value = 1;\n");
   await mkdir(scratch, { mode: 0o700 });
   const env = {
     ...process.env,
@@ -122,16 +122,12 @@ export async function artifactFixture(
   }
   function workbench(args: string[], input?: string | Buffer) {
     return JSON.parse(
-      execFileSync(
-        fixturePython,
-        [path.join(pluginRoot, "scripts/workbench_db.py"), ...args],
-        {
-          env,
-          encoding: "utf8",
-          input,
-          stdio: "pipe",
-        },
-      ),
+      execFileSync(process.execPath, [workbenchPath, ...args], {
+        env,
+        encoding: "utf8",
+        input,
+        stdio: "pipe",
+      }),
     );
   }
   return { root, repo, state, scratch, connect, workbench };

@@ -15,10 +15,12 @@ import type {
 import { asRecord, isRecord } from "../record";
 import {
   bindScanDraft,
+  checkpointReviewState,
   manifestIsSealed,
   publishScanModel,
 } from "../scan-finalization";
-import { openScanReadRoot } from "../scan-read-root";
+import { trackingReviewState } from "../sealed-contract";
+import { openArtifactRoot, openScanReadRoot } from "../scan-read-root";
 import reservedPaths from "../../../scripts/reserved_artifact_paths.json";
 import {
   completionScan,
@@ -30,6 +32,7 @@ import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
+import { reducerIteration } from "./reducer-selection";
 import {
   requireClaim,
   requireModelOwner,
@@ -55,7 +58,6 @@ const draftRequest = z.strictObject({
 });
 const manifestName = "scan-manifest.json";
 const documents = [manifestName, "findings.json", "coverage.json"];
-const defer = { requiresPython: true };
 const checkpointName = (bytes: Buffer) => hash("sha256", bytes) + ".json";
 const encode = (data: unknown) => Buffer.from(contractJson(data));
 
@@ -104,11 +106,7 @@ function latestResult(db: DatabaseSync, id: string) {
     )
     .all(id)) {
     const path: string = JSON.parse(String(row.path));
-    const output = dirname(path);
-    const label = basename(
-      basename(output) === "output" ? dirname(output) : output,
-    );
-    const iteration = BigInt(/^dedup-(\d+)$/u.exec(label)?.[1] ?? "0");
+    const iteration = reducerIteration(dirname(path));
     if (iteration > latest) {
       latest = iteration;
       selected = path;
@@ -175,6 +173,106 @@ async function checkpoint(root: Root, name: unknown, scanId: string) {
   if (input.scanId !== scanId)
     throw new Error("Checkpoint belongs to another scan.");
   return input;
+}
+
+function checkpointNames(root: Root, folder: string) {
+  try {
+    return root
+      .readDirectory(folder)
+      .map(({ name }) => name.toString())
+      .filter((name) => /^[a-f0-9]{64}\.json$/u.test(name));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return [];
+  }
+}
+
+// Append leads only to a published draft that still represents all saved work.
+async function matchingCheckpointCoverage(root: Root, scanId: string) {
+  async function saved(path: string) {
+    const file = root.openFile(path);
+    if (!file) throw new Error("Missing saved scan file: " + path);
+    try {
+      const modified = file.stat().mtimeNs;
+      return { value: document(await file.readAndClose()), modified };
+    } finally {
+      file.close();
+    }
+  }
+
+  const manifest = await saved(manifestName);
+  const scan = manifest.value.scan as ScanManifest["scan"];
+  if (scan.preservedSources && Object.keys(scan.preservedSources).length)
+    return;
+  const results = await saved("findings.json");
+  const { findings } = results.value;
+  if (!Array.isArray(findings))
+    throw new Error("Expected a saved findings array.");
+  const legacy =
+    "coverageRef" in scan || (!("reviewState" in scan) && !("review" in scan));
+  const separate = legacy ? await saved("coverage.json") : undefined;
+  const review =
+    separate?.value ??
+    trackingReviewState({
+      ...scan,
+      scope: scan.scope ?? { includePaths: [], excludePaths: [] },
+    });
+  let published = manifest.modified;
+  if (results.modified < published) published = results.modified;
+  if (separate && separate.modified < published) published = separate.modified;
+
+  // A writer can stop after persisting a checkpoint but before switching
+  // the head or replacing either canonical document.
+  const headBytes = await read(root, "checkpoint-head.json");
+  const head = headBytes && document(headBytes);
+  const names = new Set(checkpointNames(root, "checkpoints"));
+  function verifyHead(value: Document) {
+    if (
+      !names.has(value.checkpoint as string) ||
+      ("inputCheckpoint" in value &&
+        !names.has(value.inputCheckpoint as string))
+    )
+      throw new Error("Invalid saved checkpoint head.");
+  }
+  if (head) verifyHead(head);
+  for (const name of checkpointNames(root, "checkpoint-heads")) {
+    const { value } = await saved("checkpoint-heads/" + name);
+    verifyHead(value);
+    const observed = value.observedAtNs;
+    if (typeof observed !== "string" || !/^-?\d+$/u.test(observed))
+      throw new Error("Checkpoint head has no observation time.");
+    if (BigInt(observed) > published) return;
+  }
+
+  let selected: Document | undefined;
+  for (const name of names) {
+    const { value, modified } = await saved("checkpoints/" + name);
+    if (!("reviewState" in value)) {
+      value.reviewState = value.coverage;
+      delete value.coverage;
+    }
+    if (
+      value.scanId !== scanId ||
+      !Array.isArray(value.findings) ||
+      !isRecord(value.reviewState)
+    )
+      throw new Error("Invalid saved scan checkpoint.");
+    if (modified > published) return;
+    if (name === head?.checkpoint) selected = value;
+  }
+  if (!selected) return review;
+  // Inline reviews omit recovery metadata such as the inventory strategy.
+  // Compare the projected reviews but carry the full checkpoint into the append.
+  const original = selected.reviewState as CoverageDocument;
+  selected.reviewState = checkpointReviewState(original);
+  const current: Document = {
+    scanId,
+    findings,
+    reviewState: checkpointReviewState(review as CoverageDocument),
+  };
+  for (const key of ["scope", "complete", "threatModel"])
+    if (key in scan) current[key] = scan[key];
+  if (isDeepStrictEqual(selected, current)) return { ...review, ...original };
 }
 
 // Retrying the same input should not extend a Deep checkpoint chain. An
@@ -264,10 +362,14 @@ async function writeDraft(
   const staged = await read(root, name);
   if (!staged) throw new Error("Missing staged scan draft.");
   const draft = document(staged);
-  if (draft.requireMatchingCheckpoint) return defer;
   const manifest = draft.manifest as ScanManifest,
     findings = draft.findings as FindingsDocument;
-  const coverage = (draft.reviewState ?? draft.coverage) as CoverageDocument;
+  let coverage = (draft.reviewState ?? draft.coverage) as CoverageDocument;
+  if (draft.requireMatchingCheckpoint) {
+    const original = await matchingCheckpointCoverage(root, id);
+    if (!original) return { scanId: id, status: "checkpoint_conflict" };
+    coverage = { ...original, ...coverage };
+  }
   const projected = encode(
     bindScanDraft(
       manifest,
@@ -407,7 +509,13 @@ function saveFile(
         "Use the typed scan tools for canonical artifacts and checkpoints.",
       );
   }
-  root.publishFile(relative, Buffer.from(content, "base64"));
+  root.publishFile(
+    relative,
+    Buffer.from(content, "base64"),
+    false,
+    undefined,
+    "parent",
+  );
   return { ...(scanId ? { scanId } : {}), path: join(dir, relative) };
 }
 
@@ -417,22 +525,25 @@ export async function scanWriteCommand(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  if (process.platform !== "linux" || !existsSync("/proc/self/fd"))
-    return defer;
+  if (
+    process.platform !== "win32" &&
+    process.platform !== "darwin" &&
+    (process.platform !== "linux" || !existsSync("/proc/self/fd"))
+  )
+    throw new Error(
+      "Secure scan artifact writes are unavailable on this system.",
+    );
   if (command === "save-artifact") {
     const { artifactRoot, artifactPath, content } = z
       .strictObject({ ...save, artifactRoot: z.string() })
       .parse(payload);
-    if (!artifactRoot.isWellFormed() || resolve(artifactRoot) !== artifactRoot)
-      return defer;
-    const root = openScanReadRoot(artifactRoot, true);
+    const root = openArtifactRoot(artifactRoot);
     try {
       return saveFile(root, artifactRoot, artifactPath, content);
     } finally {
       root.close();
     }
   }
-  if (!existsSync("/usr/bin/flock")) return defer;
   const req =
     command === "write-scan-draft"
       ? draftRequest.parse(payload)
@@ -458,7 +569,8 @@ export async function scanWriteCommand(
             : "The scan stopped; its artifacts cannot be modified.",
         );
       const dir = String(scan.scan_dir);
-      if (!dir.isWellFormed() || resolve(dir) !== dir) return defer;
+      if (!dir.isWellFormed() || resolve(dir) !== dir)
+        throw new Error("Expected a canonical UTF-8 scan directory.");
       const root = openScanReadRoot(dir, true);
       try {
         if (!trustedRoot(dir, root))

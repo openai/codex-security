@@ -7,10 +7,10 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { sqliteFilename } from "../windows-path";
+import type { DatabaseSync } from "node:sqlite";
+import { openSqliteDatabase, sqliteBusy } from "../sqlite";
 import { setTimeout } from "node:timers/promises";
-import { applyMigrations, DeferredRepositoryRepair } from "./migrations";
+import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
@@ -27,11 +27,23 @@ export function databaseDecoder(database: DatabaseSync) {
   });
 }
 
-// Admission-based histories use a different order for finding decisions.
+// Admission records change the order of finding decisions. A leftover
+// empty preview table has no decisions to reorder.
 export function usesScanAdmissions(database: DatabaseSync) {
-  return !!database
-    .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
-    .get();
+  return !!(
+    database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE name='scan_admissions' COLLATE NOCASE",
+      )
+      .get() && database.prepare("SELECT 1 FROM scan_admissions LIMIT 1").get()
+  );
+}
+
+export function requireSupportedHistory(database: DatabaseSync) {
+  if (usesScanAdmissions(database))
+    throw new Error(
+      "This workbench cannot combine decisions from scan admission history. To recover individual findings and triage notes, run `codex-security scans list --json` and then `codex-security scans show <scan-id> --json --full-output` for each scan.",
+    );
 }
 
 export function requireSqliteText(
@@ -71,33 +83,21 @@ function createStateDirectory(path: string): void {
 
 export async function openWorkbenchDatabase(
   databasePath: string,
-  {
-    deferred = false,
-    requireRepository = false,
-  }: { deferred?: boolean; requireRepository?: boolean } = {},
+  { deferred = false }: { deferred?: boolean } = {},
 ): Promise<DatabaseSync> {
   try {
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = new DatabaseSync(sqliteFilename(databasePath));
+      const database = openSqliteDatabase(databasePath);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-        applyMigrations(
-          database,
-          undefined,
-          !deferred || attempt > 0,
-          requireRepository,
-        );
+        applyMigrations(database, undefined, !deferred || attempt > 0);
         database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
         return database;
       } catch (error) {
         database.close();
-        const busy =
-          error instanceof Error &&
-          "errcode" in error &&
-          [5, 6].includes(Number(error.errcode) & 0xff);
-        if (attempt === 4 || !busy) throw error;
+        if (attempt === 4 || !sqliteBusy(error, true)) throw error;
         await setTimeout(50 * 2 ** attempt);
       }
     }
@@ -125,7 +125,7 @@ export function withReadOnlyDatabase<T>(
   databasePath: string,
   read: (database: DatabaseSync) => T,
 ): T {
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
+  const database = openSqliteDatabase(databasePath, {
     readOnly: true,
   });
   try {
@@ -156,32 +156,17 @@ export async function databaseInfo(
 
 export async function readHistory<T>(
   path: string,
-  requireRepository: boolean,
   read: (database: DatabaseSync) => T,
-  prepare?: (database: DatabaseSync) => Promise<boolean>,
-) {
-  const database = await openWorkbenchDatabase(path, {
-    deferred: true,
-    requireRepository,
-  }).catch((error: unknown) => {
-    if (error instanceof DeferredRepositoryRepair) return undefined;
-    throw error;
-  });
-  if (!database) return { requiresPython: true };
+  prepare?: (database: DatabaseSync) => Promise<unknown>,
+): Promise<T> {
+  // Migration 16 repairs missing scan and workspace target IDs on every open,
+  // even for databases that already contain the migration receipt.
+  const database = await openWorkbenchDatabase(path, { deferred: true });
   try {
-    if (prepare && !(await prepare(database))) return { requiresPython: true };
-    return transaction(database, "BEGIN", () => {
-      // Unscanned checkouts can defer target backfill to Python. Filtering before
-      // that repair would silently hide older scans in the same history.
-      if (
-        database
-          .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-          .get()
-      )
-        return { requiresPython: true };
-
-      return read(database);
-    });
+    // Some legacy rows can recover extra fields from verified artifacts. Missing
+    // optional artifacts never prevent reading the original indexed records.
+    await prepare?.(database);
+    return transaction(database, "BEGIN", () => read(database));
   } finally {
     database.close();
   }

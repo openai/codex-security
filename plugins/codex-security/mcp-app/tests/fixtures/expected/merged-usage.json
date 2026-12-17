@@ -1,0 +1,393 @@
+[
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 0,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "partial",
+      "coverageScope": ["owner", "child"],
+      "observedAt": "2026-06-01T01:00:00.000000001+01:00",
+      "tokensUpdatedAt": "2026-06-01T01:00:00.000000001+01:00",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 0
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 0
+          },
+          "observedAt": "2026-06-01T01:00:00.000000001+01:00"
+        }
+      ],
+      "missingThreadCount": 1,
+      "warnings": ["cost_estimate_covers_earlier_usage", "rollout_unavailable"],
+      "completion": {
+        "finalized": false
+      }
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 10
+    },
+    "costObservedAt": "2026-06-01T01:00:00.000000001+01:00"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "tokensObservedAt": "2026-06-01T00:00:00.000000002Z"
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00.000002Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "tokensObservedAt": "2026-06-01T00:00:00.000000002Z"
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 0,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "partial",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T01:00:00.000000001+01:00",
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "tokensObservedAt": "2026-06-01T01:00:00.000000001+01:00",
+      "missingThreadCount": 0,
+      "warnings": [
+        "cost_estimate_covers_earlier_usage",
+        "usage_scope_incomplete"
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "partial",
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "missingThreadCount": 1,
+      "warnings": ["rollout_unavailable"],
+      "completion": {
+        "finalized": false
+      }
+    }
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "tokensObservedAt": "2026-06-01T00:00:00.000000002Z"
+    }
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    }
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["child", "owner"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ]
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    },
+    "costObservedAt": "2026-06-01T00:00:00Z"
+  },
+  {
+    "usage": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 0,
+      "outputTokens": 2,
+      "totalTokens": 12,
+      "coverage": "complete",
+      "coverageScope": ["owner", "child"],
+      "observedAt": "2026-06-01T00:00:00.000000002Z",
+      "tokensUpdatedAt": "2026-06-01T00:00:00.000000002Z",
+      "byRole": {
+        "parent": {
+          "cachedInputTokens": 3
+        }
+      },
+      "accountRateLimits": [
+        {
+          "limitId": "codex",
+          "primary": {
+            "usedPercent": 3
+          },
+          "observedAt": "2026-06-01T00:00:00.000000002Z"
+        }
+      ],
+      "cacheWriteInputTokensReported": false
+    },
+    "cost": {
+      "inputTokens": 10,
+      "cachedInputTokens": 3,
+      "cacheWriteInputTokens": 2,
+      "outputTokens": 2
+    }
+  }
+]

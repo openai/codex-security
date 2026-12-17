@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import type { TurnOptions } from "@openai/codex-sdk";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   OutputDirectoryError,
   ScanInterruptedError,
@@ -30,7 +30,6 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { PYTHON } from "./support/security-policy.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   completedMessage,
@@ -59,7 +58,6 @@ async function prepareArtifacts(root: string) {
   await writeFile(manifestPath, JSON.stringify(manifest));
   await writeThreatModel(scanDir, {
     pluginRoot: PLUGIN_ROOT,
-    pythonPath: PYTHON,
   });
 }
 
@@ -100,7 +98,6 @@ async function runPostScan(
   await using client: TestClient = new TestClient(config, {
     ...scanRuntimeDependencies(codexHome, scanDir),
     prepareRuntime: async () => prepared,
-    resolvePluginPython: async () => PYTHON,
     prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
     createCodex: codexFactory(async (_input: string, options: TurnOptions) => {
       programs.push(options.cyberAccessProgram);
@@ -145,7 +142,6 @@ describe("completed scan follow-up instructions", () => {
     async (change) => {
       const root = await temporaryDirectory();
       const artifact = join(root, "scan", "threatmodel.md");
-      using python = spyOn(runtime, "resolvePluginPython");
       const result = await runPostScan(
         root,
         async (scanDir) => {
@@ -164,13 +160,9 @@ describe("completed scan follow-up instructions", () => {
               "Updated component boundaries.",
             );
           }
-          python.mockClear();
         },
         { end: "success" },
       );
-      if (process.platform === "linux" || process.platform === "darwin")
-        expect(python).not.toHaveBeenCalled();
-      else expect(python).toHaveBeenCalled();
       expect(result.threatModelPath).toBe(
         change === "unchanged" ? artifact : null,
       );
@@ -245,27 +237,19 @@ describe("completed scan follow-up instructions", () => {
     const pluginRoot = join(root, "selected-plugin");
     await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
     await writeFile(
-      join(pluginRoot, "scripts", "finalize_scan_contract.py"),
-      "raise RuntimeError('selected plugin helper must not run')\n",
+      join(pluginRoot, "mcp", "helpers.mjs"),
+      "throw new Error('selected plugin helper must not run')\n",
     );
-    using python = spyOn(runtime, "resolvePluginPython");
     const report = join(root, "scan", "report.md");
     await runPostScan(
       root,
       async () => {
-        python.mockClear();
         await writeFile(report, "# Incomplete draft\n");
         if (process.platform !== "win32") await chmod(report, 0);
       },
       { pluginRoot },
     );
     expect(await readFile(report, "utf8")).toBe("# Scan report\n");
-    expect(python).toHaveBeenCalled();
-    for (const [options] of python.mock.calls)
-      expect(options).toMatchObject({
-        configuredPath: PYTHON,
-        protectedRoot: join(root, "repository"),
-      });
   });
 
   test("reports an unsafe artifact parent even when the follow-up is canceled", async () => {
@@ -302,24 +286,23 @@ describe("completed scan follow-up instructions", () => {
   });
 });
 
-test.skipIf(process.platform !== "linux")(
-  "after writer preflight, recovery skips Python when the saved bytes match",
-  async () => {
-    const root = await temporaryDirectory();
-    const python = join(root, "python");
-    await symlink(PYTHON, python);
-    const restorer = await runtime.prepareScanArtifactRestorer(
-      { python, pluginRoot: PLUGIN_ROOT, environment: {} },
-      root,
-    );
-    await rm(python);
-    const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
-    await writeFile(join(root, "notes.bin"), bytes);
-    await restorer.restore("notes.bin", bytes);
-
-    bytes[bytes.length - 1] = 0;
-    await expect(restorer.restore("notes.bin", bytes)).rejects.toBeInstanceOf(
-      OutputDirectoryError,
-    );
-  },
-);
+test("artifact restoration preserves matching files and replaces changed bytes", async () => {
+  const root = await temporaryDirectory();
+  const restorer = await runtime.prepareScanArtifactRestorer(
+    { pluginRoot: PLUGIN_ROOT, environment: {} },
+    root,
+  );
+  const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
+  await writeFile(join(root, "notes.bin"), bytes);
+  const path = join(root, "notes.bin");
+  const before = await stat(path);
+  await restorer.restore("notes.bin", bytes);
+  expect(await stat(path)).toMatchObject({
+    dev: before.dev,
+    ino: before.ino,
+    mtimeMs: before.mtimeMs,
+  });
+  bytes[bytes.length - 1] = 0;
+  await restorer.restore("notes.bin", bytes);
+  expect(await readFile(path)).toEqual(bytes);
+});

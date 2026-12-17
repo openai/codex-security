@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isRecord } from "../record";
 import { withScanCompletionLock } from "./completion-lock";
-import { databaseEncoding, workbenchDatabasePath } from "./database";
+import { databaseDecoder, workbenchDatabasePath } from "./database";
 import { getScan } from "./scan-context";
-import { scanUuid } from "./scan-thread";
+import { scanUuid } from "../workbench-arguments";
 import { collectScanUsage } from "./scan-usage";
 import { encodeScanCost, mergeScanUsageFields } from "./usage-merge";
-import { parseUsageJson, UsageRequiresPython } from "./usage-values";
+import { parseUsageJson, UsageError } from "./usage-values";
 
 export async function finalizeScanUsage(
   db: DatabaseSync,
@@ -31,7 +31,6 @@ export async function finalizeScanUsage(
     turnStatus !== "interrupted"
   )
     throw new Error("Invalid completion turn status.");
-  if (process.platform !== "linux") return { requiresPython: true };
   return withScanCompletionLock(state, scanId, async () => {
     const row = db
       .prepare(
@@ -41,14 +40,15 @@ export async function finalizeScanUsage(
     if (!row) throw new Error("Codex Security scan not found.");
     let stored: unknown;
     if (row.cost !== null) {
-      if (databaseEncoding(db) !== "UTF-8") throw new UsageRequiresPython();
-      const bytes = Buffer.from(row.cost as Uint8Array);
+      const bytes = Buffer.from(
+        databaseDecoder(db).decode(row.cost as Uint8Array),
+      );
       if (bytes.subarray(0, 3).equals(Buffer.from("\ufeff")))
-        throw new UsageRequiresPython();
+        throw new UsageError();
       try {
         stored = parseUsageJson(bytes, true);
       } catch {
-        throw new UsageRequiresPython();
+        throw new UsageError();
       }
     }
     if (
@@ -61,12 +61,9 @@ export async function finalizeScanUsage(
     const completion = stored.usage.completion;
     if (completion.threadId !== threadId || completion.turnId !== turnId)
       throw new Error("The scan usage belongs to a different completion turn.");
-    if (typeof completion.finalized !== "boolean")
-      throw new UsageRequiresPython();
+    if (typeof completion.finalized !== "boolean") throw new UsageError();
     const context = await getScan(workbenchDatabasePath(state), { scanId });
-    // Resolve the response before any mutation. Deferred histories can still
-    // run the complete operation in Python, with no earlier writes to replay.
-    if ("requiresPython" in context || completion.finalized) return context;
+    if (completion.finalized) return context;
 
     const measured = await collectScanUsage(
       db,
@@ -102,12 +99,10 @@ export async function finalizeScanUsage(
       WHERE id = ? AND status = 'complete' AND CAST(cost_json AS BLOB) = ?`,
       )
       .run(cost, scanId, row.cost);
-    if (!write.changes) throw new UsageRequiresPython();
+    if (!write.changes)
+      throw new Error("Scan usage changed while finalizing this turn.");
     Object.assign(context.scan, { usage: fields.usage });
     Object.assign(context.workspace.results, { usage: fields.usage });
     return context;
-  }).catch((error: unknown) => {
-    if (error instanceof UsageRequiresPython) return { requiresPython: true };
-    throw error;
   });
 }

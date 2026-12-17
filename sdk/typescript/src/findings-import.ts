@@ -11,7 +11,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 import Papa from "papaparse";
 import { CodexSecurityError, errorMessage } from "./errors.js";
-import { decodeExportedCsvCell } from "./findings-csv.js";
+import { decodeExportedCsvCell } from "./finding-csv-rows.js";
 import type { Finding, FindingsDocument } from "./models.js";
 
 export const CSV_TARGET_ID = "codex-security-csv-import";

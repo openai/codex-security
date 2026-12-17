@@ -10,7 +10,6 @@ import {
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { runWorkbenchPython } from "./support/python-migrations.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { patchPreview, artifactPaths, scanLocalRegularFile } =
@@ -22,7 +21,7 @@ after(() => temporary.cleanup());
 const linux = { skip: process.platform !== "linux" };
 
 test(
-  "patch previews match Python across digest, UTF-8 and line boundaries",
+  "patch previews preserve digest, UTF-8 and line boundaries",
   linux,
   async () => {
     const dir = await temporary.create("patch-preview-");
@@ -49,17 +48,30 @@ test(
       const digest = "sha256:" + hash("sha256", bytes);
       return { path, digest, preview: patchPreview(dir, path, digest) };
     });
-    runWorkbenchPython(
-      `
-import json, sys
-from pathlib import Path
-from workbench_db import patch_artifact_preview
-for row in json.load(sys.stdin):
-    patch, stats = patch_artifact_preview(Path(sys.argv[1]), row["path"], row["digest"])
-    assert row["preview"] == {"patch": patch, "patchStats": stats}, row["path"]
-`,
-      [dir],
-      JSON.stringify(cases),
+    const suffix = "\n... patch preview truncated ...";
+    const stats = (
+      additions = 0,
+      deletions = 0,
+      fileCount = 0,
+      previewTruncated = true,
+    ) => ({ additions, deletions, fileCount, previewTruncated });
+    assert.deepEqual(
+      cases.map((c) => c.preview),
+      [
+        {
+          patch: "--- a\n+++ b\n+added\r\n-deleted\n++extra",
+          patchStats: stats(2, 1, 1, false),
+        },
+        { patch: "x".repeat(16000) + suffix, patchStats: stats(1, 1, 1) },
+        {
+          patch:
+            "--- a\n+++ b\n@@ -1 +1 @@\n--- count;\n+++ count;\ndiff --git c d\nrename from c\nrename to d",
+          patchStats: stats(1, 1, 2, false),
+        },
+        { patch: "x".repeat(15997) + suffix, patchStats: stats() },
+        { patch: "x".repeat(15998) + suffix, patchStats: stats() },
+        { patch: "\ufeff\ufffd\0\ufffd", patchStats: stats(0, 0, 0, false) },
+      ],
     );
     symlinkSync(join(dir, "0.patch"), join(dir, "link"));
     symlinkSync(dir, join(dir, "alias"));
@@ -93,17 +105,7 @@ test(
     function compare() {
       const paths = artifactPaths(dir, details);
       assert.ok(paths);
-      runWorkbenchPython(
-        `
-import json, sys
-from pathlib import Path
-from workbench_db import finding_artifact_paths
-details, actual = json.load(sys.stdin)
-assert finding_artifact_paths(Path(sys.argv[1]), details) == actual
-`,
-        [dir],
-        JSON.stringify([details, paths]),
-      );
+
       return paths;
     }
     mkdirSync(poc, { recursive: true });
@@ -114,13 +116,22 @@ assert finding_artifact_paths(Path(sys.argv[1]), details) == actual
     symlinkSync(join(poc, "a"), join(dir, reportPath));
     symlinkSync(dir, join(poc, "outside"));
     symlinkSync(join(poc, "a"), join(poc, "link"));
-    assert.equal(compare().length, 3);
+    assert.deepEqual(
+      compare(),
+      ["a", "λ", "00/z"].map((p) => "findings/item/poc/" + p),
+    );
     unlinkSync(join(dir, reportPath));
     writeFileSync(join(dir, reportPath), "report");
     for (let i = 0; i < 42; i++) writeFileSync(join(poc, "file" + i), "");
     const paths = compare();
     assert.equal(paths.length, 40);
-    assert.equal(paths[0], reportPath);
+    assert.deepEqual(paths, [
+      reportPath,
+      "findings/item/poc/a",
+      ...Array.from({ length: 42 }, (_, i) => "findings/item/poc/file" + i)
+        .sort()
+        .slice(0, 38),
+    ]);
     assert.deepEqual(
       artifactPaths(dir, {
         writeup: { reportPath: "findings/item/../item.md" },

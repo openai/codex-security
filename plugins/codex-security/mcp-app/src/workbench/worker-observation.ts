@@ -1,6 +1,11 @@
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import {
+  normalizedScanRelativePath,
+  portableRelativePath,
+} from "../contract-values";
+import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import type { CompletionScan } from "./completion-binding";
@@ -23,26 +28,26 @@ export type WorkerDraft = {
   review: Fields;
 };
 
+export type SavedWorker = {
+  id: string;
+  kind: string;
+  status: string;
+  attempt: number;
+  artifactDir: string;
+  resultManifestPath: string | null;
+  completedAt: string | null;
+};
+
 export function savedWorkers(db: DatabaseSync, scanId: string) {
   // Keep opaque IDs and paths intact across SQLite bindings.
   return db
     .prepare(
       `SELECT json_object('id',id,'kind',kind,'status',status,'attempt',attempt,
-    'artifactDir',artifact_dir,'resultManifestPath',result_manifest_path) AS item
+    'artifactDir',artifact_dir,'resultManifestPath',result_manifest_path,'completedAt',completed_at) AS item
     FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id`,
     )
     .all(scanId)
-    .map(
-      (row) =>
-        JSON.parse(String(row.item)) as {
-          id: string;
-          kind: string;
-          status: string;
-          attempt: number;
-          artifactDir: string;
-          resultManifestPath: string | null;
-        },
-    );
+    .map((row) => JSON.parse(String(row.item)) as SavedWorker);
 }
 
 // Only independent discovery results can be joined without reconciling
@@ -51,9 +56,10 @@ export function observeWorkers(
   db: DatabaseSync,
   scan: CompletionScan,
   preserveReduction = false,
+  deadline = false,
 ) {
   const dir = String(scan.scan_dir);
-  if (scan.mode !== "deep" || basename(dir).includes(".previous-")) return;
+  if (scan.mode !== "deep") return;
   const rows = savedWorkers(db, String(scan.id));
   const workers = preserveReduction
     ? rows.filter(
@@ -62,6 +68,7 @@ export function observeWorkers(
     : rows;
   if (!workers.length && preserveReduction) return;
   const drafts: WorkerDraft[] = [];
+  const warnings: string[] = [];
   const observations: Observations = { sources: {}, heads: {} };
   const saved = new Map<string, Buffer>();
   const root = openScanReadRoot(dir, true);
@@ -69,13 +76,16 @@ export function observeWorkers(
     if (!trustedRoot(dir, root)) return;
     const roots: string[] = [];
     for (const row of workers) {
-      if (row.kind !== "discovery" && row.kind !== "setup") return;
+      // A setup worker may use the scan root itself. It contributes context,
+      // never discovery evidence, so don't open its output as a worker draft.
+      if (row.kind === "setup") continue;
+      if (row.kind !== "discovery") return;
+      row.artifactDir = archivedPath(dir, row.artifactDir);
+      row.resultManifestPath = archivedPath(dir, row.resultManifestPath);
       const outputs = getWorkerOutputs(dir, row, (path) =>
         root.readDirectory(path),
       );
       if (!outputs) return;
-      // Setup may contribute context but never publishes discovery evidence.
-      if (row.kind === "setup") continue;
       if (
         row.resultManifestPath !== null &&
         row.resultManifestPath !== join(row.artifactDir, "result.json")
@@ -102,6 +112,8 @@ export function observeWorkers(
           path,
           observations,
           saved,
+          warnings,
+          deadline,
         );
         if (!evidence) return;
         const { payload, hasResult, model } = evidence;
@@ -134,8 +146,59 @@ export function observeWorkers(
           path,
           outputs[0]!.path,
           review,
+          warnings,
         );
         if (!prepared) return;
+        // A local writeup must never be rebound to the parent's same-named file.
+        const findings = structuredClone(payload.findings).filter(
+          (item, index) => {
+            const { locations } = item;
+            const valid =
+              typeof item.title === "string" &&
+              Array.isArray(locations) &&
+              locations.every(
+                (entry) => isRecord(entry) && typeof entry.path === "string",
+              ) &&
+              (item.identity === undefined || isRecord(item.identity));
+            if (!valid)
+              warnings.push(
+                `Skipped malformed finding ${index + 1} in ${path}: invalid title, locations or identity.`,
+              );
+            if (
+              valid &&
+              !locations.some(
+                (location: Fields) =>
+                  normalizedScanRelativePath(location.path as string) !==
+                  undefined,
+              )
+            ) {
+              warnings.push(`Skipped out-of-scope finding from ${path}.`);
+              return false;
+            }
+            return valid;
+          },
+        );
+        for (const item of findings) {
+          if (!("writeup" in item)) continue;
+          const raw = isRecord(item.writeup)
+            ? item.writeup.reportPath
+            : undefined;
+          delete item.writeup;
+          try {
+            if (typeof raw !== "string")
+              throw new Error("expected a report path");
+            const name =
+              path + "/" + portableRelativePath(raw, "worker writeup");
+            const file = root.openFile(name);
+            if (!file) throw new Error("file not found");
+            file.close();
+            warnings.push(`Retained worker writeup at ${name}.`);
+          } catch (error) {
+            warnings.push(
+              `Skipped malformed writeup in ${path}: ${(error as Error).message}.`,
+            );
+          }
+        }
         if (!archived) currentHeadOnly = !hasResult;
         const previous = attempts[0];
         // Unfinished retries can preserve distinct reports, but never infer
@@ -159,12 +222,12 @@ export function observeWorkers(
           workerId: row.id,
           attempt,
           model,
-          findings: payload.findings,
+          findings,
           review: prepared,
           accepted:
             !archived &&
             !!hasResult &&
-            payload.complete !== false &&
+            (payload.complete === true || payload.complete === undefined) &&
             row.status === "succeeded" &&
             row.resultManifestPath !== null,
         });
@@ -176,7 +239,7 @@ export function observeWorkers(
       for (const attempt of attempts) drafts.push(attempt);
     }
     root.verify();
-    return { drafts, observations, saved };
+    return { drafts, observations, saved, warnings };
   } finally {
     root.close();
   }

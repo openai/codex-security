@@ -2,7 +2,7 @@ import {
   renderScanTimeBudgetPolicy,
   scanTimeBudget,
 } from "../scan-time-budget";
-import type { HandoffCommand } from "../workbench-operations";
+import type { HandoffCommand } from "./cli-options";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -255,15 +255,6 @@ async function transition(
     }
     if (args.returnContext) {
       const occurrenceId = args.occurrenceId;
-      // Python records delivery before checking an occurrence. Defer that
-      // error path without persisting a partial transition here.
-      if (
-        occurrenceId !== undefined &&
-        !database
-          .prepare("SELECT 1 FROM finding_occurrences WHERE scan_id=? AND id=?")
-          .get(id, occurrenceId)
-      )
-        return;
       const begin =
         thread &&
         occurrenceId === undefined &&
@@ -283,25 +274,43 @@ async function transition(
           )
           .run(now, id);
       }
-      const context = await scanContext(
-        database,
-        id,
-        occurrenceId,
-        pluginRoot,
-        false,
-      )?.();
-      return begin && context
-        ? { ...context, beganStandardReview: true }
-        : context;
+      // Delivery is durable even if the requested occurrence was removed.
+      // Recheck the claim before returning the selected context.
+      return async () => {
+        authorizeContext(database, id, {
+          occurrenceId,
+          modelThreadId: thread ?? "",
+          contextClaimToken: token,
+        });
+        const context = await scanContext(
+          database,
+          id,
+          occurrenceId,
+          pluginRoot,
+          false,
+        )?.();
+        return begin && context
+          ? { ...context, beganStandardReview: true }
+          : context;
+      };
     }
   }
-  if (scan.active !== id) return;
-  const saved = scanResult(database, id, undefined, undefined, pluginRoot);
-  const files = await saved?.loadFiles();
-  if (!saved || !files) return;
+  const workspace = workspaceState(database, String(row.workspace_id));
+  if (!scan.active) return workspace;
+  const saved = scanResult(
+    database,
+    scan.active,
+    undefined,
+    undefined,
+    pluginRoot,
+  );
+  if (!saved || saved.scan.workspace_id !== row.workspace_id)
+    throw new Error("Codex Security scan not found.");
+  const files = await saved.loadFiles();
+  if (!files) return;
   const { reviewerFeedbackPath, coverage, ...artifacts } = files;
   return {
-    ...workspaceState(database, String(row.workspace_id)),
+    ...workspace,
     userContext: saved.result.userContext,
     results: { ...saved.result, ...artifacts },
   };
@@ -313,17 +322,20 @@ export async function handoffCommand(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  if (process.platform !== "linux") return { requiresPython: true };
   const database = await openWorkbenchDatabase(path, { deferred: true });
   try {
     database.exec("BEGIN IMMEDIATE");
-    const result = await transition(database, command, payload, pluginRoot);
-    if (!result) return { requiresPython: true };
+    const action = await transition(database, command, payload, pluginRoot);
+    if (typeof action === "function") {
+      database.exec("COMMIT");
+      database.exec("BEGIN");
+    }
+    const result = typeof action === "function" ? await action() : action;
+    if (!result) throw new Error("The saved scan context could not be loaded.");
     requireFiniteNumbers(result);
     database.exec("COMMIT");
     return result;
   } finally {
-    // Closing an uncommitted transaction rolls it back before delegation.
     database.close();
   }
 }

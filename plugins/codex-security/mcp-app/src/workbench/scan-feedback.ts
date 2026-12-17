@@ -1,10 +1,14 @@
-import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
-import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
-import { repositoryScope } from "./repository-scope";
-import { findingGroups } from "./finding-groups";
+import { iterateRows } from "./sqlite-rows";
+import {
+  databaseDecoder,
+  readHistory,
+  requireSupportedHistory,
+} from "./database";
+import { repositoryScope, scanFilter } from "./repository-scope";
+import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
 const dismissal =
@@ -12,8 +16,8 @@ const dismissal =
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
-const sources = `
-  WITH ranked AS (
+const sources = (scope: ScanFilter) => `
+  ${indexedScans(scope)}, ranked AS (
     SELECT o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
@@ -23,16 +27,16 @@ const sources = `
           feedback_time(s.completed_at) DESC, s.id DESC, o.id DESC
       ) AS rank
     FROM finding_occurrences o
-    JOIN scans s ON s.id = o.scan_id
+    JOIN selected s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id
     JOIN finding_locations l ON l.id = (
       SELECT id FROM finding_locations WHERE occurrence_id = o.id
       ORDER BY CASE WHEN role = 'root_control' THEN 0 ELSE 1 END, sort_order
       LIMIT 1
     )
-    WHERE s.repository_generation = ? AND s.id != ? AND s.status = 'complete'
+    WHERE s.id != ? AND s.status = 'complete'
   )
-  SELECT json_object(
+  SELECT json_object('occurrenceId',r.id,
     'findingId', f.id, 'fingerprint', f.fingerprint, 'ruleId', f.rule_id,
     'anchor', f.identity_anchor, 'instance', f.identity_instance,
     'title', o.title, 'summary', o.summary, 'reason', t.note,
@@ -48,6 +52,7 @@ const sources = `
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
+  occurrenceId: string;
   findingId: string;
   fingerprint: string;
   ruleId: string;
@@ -64,15 +69,14 @@ type Preview = {
   role: string | null;
 };
 
-function reviewedFeedback(
+export function reviewedFeedback(
   database: DatabaseSync,
-  generation: string,
+  generation: string | null,
   scanId: string,
   targetId: string,
 ) {
-  const index = findingGroups(database, generation);
-  if (!index) return { requiresPython: true };
-  const { root, groups, times } = index;
+  const scope = scanFilter(generation, targetId);
+  const { root, groups, times } = findingGroups(database, scope);
   if (
     ![...groups.values()].some(
       (group) => group.decision?.reason === "false_positive",
@@ -85,12 +89,13 @@ function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   const falsePositives = [];
-  for (const row of iterateRows(database.prepare(sources), [
-    generation,
+  for (const row of iterateRows(database.prepare(sources(scope)), [
+    ...scope.values,
     scanId,
   ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
     const {
+      occurrenceId,
       anchor,
       instance,
       title,
@@ -101,7 +106,7 @@ function reviewedFeedback(
       endLine,
       ...source
     } = parseJson(String(row.preview)) as Preview;
-    const group = root(generation, source.findingId);
+    const group = root(occurrenceId);
     const decision = groups.get(group)?.decision;
     if (decision?.status !== "closed" || decision.reason !== "false_positive")
       continue;
@@ -124,37 +129,15 @@ function reviewedFeedback(
   return { scanId, targetId, falsePositives };
 }
 
-// With no repository generation, only completed scans of the same target
-// can contribute examples. Defer ranking if any dismissal could qualify.
-export function hasUnversionedFeedback(
-  database: DatabaseSync,
-  targetId: string,
-  excludeScanId: string,
-) {
-  return !!database
-    .prepare(
-      `
-    SELECT 1 FROM scans s
-    JOIN finding_occurrences o ON o.scan_id = s.id
-    JOIN finding_triage t ON t.occurrence_id = o.id
-    WHERE s.target_id = ? AND s.repository_generation IS NULL
-      AND s.id != ? AND s.status = 'complete' AND ${dismissal}
-    LIMIT 1
-  `,
-    )
-    .get(targetId, excludeScanId);
-}
-
 export function scanFeedback(path: string, requested: string) {
-  if (process.platform !== "linux") return { requiresPython: true };
-  return readHistory(path, true, (database) => {
-    if (usesScanAdmissions(database)) return { requiresPython: true };
+  return readHistory(path, (database) => {
+    requireSupportedHistory(database);
     const scanId = resolveScanId(database, requested);
     const row = database
       .prepare(
         `
       SELECT json_array(s.target_id, s.target_path, s.repository_generation) AS scan,
-        s.target_path = t.current_path AS current, s.target_revision = 'unversioned' AS unversioned
+        s.target_path = t.current_path AS current
       FROM scans s LEFT JOIN security_targets t ON t.id = s.target_id
       WHERE s.id = ?`,
       )
@@ -165,18 +148,24 @@ export function scanFeedback(path: string, requested: string) {
       string,
       string | null,
     ];
-    if (!row.current) return { requiresPython: true };
-    if (generation === null && row.unversioned) {
-      return hasUnversionedFeedback(database, targetId, scanId)
-        ? { requiresPython: true }
-        : { scanId, targetId, falsePositives: [] };
-    }
-    if (!database.prepare("SELECT 1 FROM finding_triage LIMIT 1").get())
-      return { scanId, targetId, falsePositives: [] };
-    if (!generation) return { requiresPython: true };
-    const decoder = databaseDecoder(database);
-    const scope = repositoryScope(database, targetPath, decoder);
-    if (scope?.generation !== generation) return { requiresPython: true };
+    const empty = { scanId, targetId, falsePositives: [] };
+    if (
+      !row.current ||
+      !database.prepare("SELECT 1 FROM finding_triage LIMIT 1").get()
+    )
+      return empty;
+    const scope = repositoryScope(
+      database,
+      targetPath,
+      databaseDecoder(database),
+    );
+    if (
+      !scope ||
+      (generation
+        ? scope.generation !== generation
+        : scope.targetId !== targetId)
+    )
+      return empty;
     return reviewedFeedback(database, generation, scanId, targetId);
   });
 }

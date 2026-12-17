@@ -1,4 +1,8 @@
-import { canonicalManifestBytes } from "./contract-json.js";
+import {
+  canonicalManifestBytes,
+  compareCodePoints,
+  isDecimalField,
+} from "./contract-json.js";
 import {
   hasRequiredFindingText,
   normalizedScanRelativePath,
@@ -15,12 +19,10 @@ import type {
 import { asRecord, isRecord } from "./record.js";
 import { findingSummary, sarifLeads } from "./lead-citations.js";
 
-type DecimalFields = ReadonlyMap<object, ReadonlySet<string>>;
 interface SealedFindingsExport {
   manifest: ScanManifest;
   findings: FindingsDocument;
   mode: string;
-  decimalFields: DecimalFields;
   deferredCount: number | undefined;
   deferredReasons: string[];
 }
@@ -50,33 +52,21 @@ function label(text: string) {
     .replace(/^./u, (first) => first.toUpperCase());
 }
 
-// Python sorts Unicode code points. Comparing UTF-8 preserves this order
-// even when non-BMP characters occur in category or remediation text.
 function sortedUnique(values: Iterable<string>) {
-  return [...new Set(values)].sort((left, right) =>
-    Buffer.compare(Buffer.from(left), Buffer.from(right)),
-  );
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
-function ruleScore(findings: Finding[], decimalFields: DecimalFields) {
-  // GitHub scores each shared rule. Python's max retains the first tied
-  // score, including its integer/float distinction (8 versus 8.0).
+function ruleScore(findings: Finding[]) {
+  // GitHub uses one numeric score string for all findings of a rule.
   let max = 0;
-  let decimal = false;
   for (const { severity } of findings) {
     const score = severity.score ?? severityDefaults[severity.level].score;
-    if (score <= max) continue;
-    max = score;
-    decimal =
-      severity.score === undefined ||
-      decimalFields.get(severity)?.has("score") === true;
+    max = Math.max(max, score);
   }
-  if (max === 0) return undefined;
-  if (max < 1e-4) return max.toExponential().replace(/e-(\d)$/u, "e-0$1");
-  return decimal && Number.isInteger(max) ? max.toFixed(1) : String(max);
+  return max > 0 ? String(max) : undefined;
 }
 
-function rule(id: string, findings: Finding[], decimalFields: DecimalFields) {
+function rule(id: string, findings: Finding[]) {
   const name = id.split(".").map(label).join(": ");
   const categories = sortedUnique(findings.map((f) => f.taxonomy.category));
   const cwes = sortedUnique(findings.flatMap((f) => f.taxonomy.cwe));
@@ -101,7 +91,7 @@ function rule(id: string, findings: Finding[], decimalFields: DecimalFields) {
     },
     properties: {
       tags: sortedUnique(tags),
-      "security-severity": ruleScore(findings, decimalFields),
+      "security-severity": ruleScore(findings),
     },
   };
 }
@@ -154,7 +144,7 @@ function* evidenceRows(finding: Finding) {
   }
 }
 
-function locations(finding: Finding, decimalFields: DecimalFields) {
+function locations(finding: Finding) {
   const seen = new Set<string>();
   const locations = [];
   function lineNumber(
@@ -164,7 +154,7 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
     const value = row[key];
     return typeof value === "number" &&
       Number.isInteger(value) &&
-      !decimalFields.get(row)?.has(key)
+      !isDecimalField(row, key)
       ? value
       : undefined;
   }
@@ -210,7 +200,7 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
   for (const evidence of evidenceRows(finding)) {
     const nested = asRecord(evidence["location"]) ?? evidence;
     // Historical rows with an empty nested path use the outer coordinates.
-    // Python treats empty arrays and objects as absent as well.
+    // Treat empty arrays and objects as absent.
     const path = nested["path"];
     const row =
       path && (typeof path !== "object" || Object.keys(path).length)
@@ -229,7 +219,6 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
 function result(
   finding: Finding,
   ruleIndex: number,
-  decimalFields: DecimalFields,
   primaryLocationLineHash?: string,
 ) {
   return {
@@ -237,7 +226,7 @@ function result(
     ruleIndex,
     level: severityDefaults[finding.severity.level].level,
     message: message(finding),
-    locations: locations(finding, decimalFields),
+    locations: locations(finding),
     partialFingerprints: {
       "codexSecurity/v1": finding.fingerprints.primary,
       primaryLocationLineHash,
@@ -260,7 +249,6 @@ export function findingsSarif(
     manifest,
     findings,
     mode,
-    decimalFields,
     deferredReasons,
     deferredCount,
   }: SealedFindingsExport,
@@ -303,16 +291,11 @@ export function findingsSarif(
       driver: {
         name: "Codex Security",
         version: scan.producer.version,
-        rules: ids.map((id) => rule(id, groups.get(id)!, decimalFields)),
+        rules: ids.map((id) => rule(id, groups.get(id)!)),
       },
     },
     results: ordered.map((f) =>
-      result(
-        f,
-        indexes.get(f.ruleId)!,
-        decimalFields,
-        lineHashes?.get(primaryLocation(f)),
-      ),
+      result(f, indexes.get(f.ruleId)!, lineHashes?.get(primaryLocation(f))),
     ),
     properties: {
       codexSecuritySchemaVersion: manifest.schemaVersion,

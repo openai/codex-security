@@ -12,7 +12,6 @@ import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { createCliTest } from "./support/cli-run.js";
 import { dependencies, mustNotInitializeCodex } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   seedAliasFindings,
@@ -22,22 +21,13 @@ import {
 import { git } from "./git-fixture.js";
 import { runCommand } from "./support/shell.js";
 
-const pythonExecutable = useTestPython();
-const ambientPython = useTestPython(false);
-
 function saveAliases(
   state: string,
   repository: string,
   alias: string,
   stale = false,
 ) {
-  const onWorkbench = seedAliasFindings(
-    pythonExecutable()!,
-    state,
-    repository,
-    alias,
-    stale,
-  );
+  const onWorkbench = seedAliasFindings(state, repository, alias, stale);
   return async (command: string[], requested: string, error?: string) => {
     const cli = createCliTest(main);
     const deps = dependencies({ onWorkbench, currentDirectory: requested });
@@ -153,7 +143,7 @@ test.skipIf(process.platform === "win32")(
     }
     git(repository, "worktree", "add", "--quiet", "--detach", linked);
     const state = join(temp.path, "state");
-    const workbench = workbenchCommand(ambientPython()!, state);
+    const workbench = workbenchCommand(state);
     const scanDir = join(temp.path, "scan");
     await mkdir(scanDir, { mode: 0o700 });
     const scan = await workbench(
