@@ -1,3 +1,4 @@
+import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
@@ -26,6 +27,38 @@ function allowedKinds(scan: Row) {
   return scan.target_snapshot_digest === cleanWorktreeDigest
     ? ["git_revision"]
     : ["git_worktree"];
+}
+
+// Legacy scans lack an inventory. Explicit null means registration could not freeze one.
+export function registeredDiffPaths(saved: SQLOutputValue) {
+  if (!saved) return;
+  const scopes = parseJson(String(saved));
+  if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
+  const paths = scopes.diffPaths;
+  return Array.isArray(paths) && paths.every((path) => typeof path === "string")
+    ? new Set(paths)
+    : null;
+}
+
+export function registeredPathSelection(paths: unknown, files: unknown) {
+  if (
+    !Array.isArray(files) ||
+    !files.every((file) => typeof file === "string") ||
+    !Array.isArray(paths) ||
+    !paths.every((path) => typeof path === "string")
+  )
+    throw new Error("Invalid registered scan paths.");
+  // Registration treats empty segments and "." as aliases, but preserves "..".
+  const normalize = (path: string) =>
+    path
+      .split("/")
+      .filter((name) => name && name !== ".")
+      .join("/");
+  const exact = new Set(files.map(normalize));
+  return {
+    includePaths: paths,
+    filePaths: paths.filter((path) => exact.has(normalize(path))),
+  };
 }
 
 export function scanRecipe(scan: Row) {

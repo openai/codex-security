@@ -16,7 +16,7 @@ import {
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
 import { FindingAliases } from "./finding-groups";
-import { completionKey, microsecondKey, scanStartKey } from "./scan-summary";
+import { completionKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -140,13 +140,11 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
         : compareCodePoints(a.id, b.id);
   }
   const key = (scan: Scan) => {
-    // Saved comparison membership follows the original microsecond
-    // timestamps. Completion repair retains every fractional digit.
     if (byCompletion) return completionKey(scan.completed, scan.started);
     const time = scanStartKey(scan.started);
     if (!time)
       throw new Error("Cannot order scans with an invalid start time.");
-    return microsecondKey(time);
+    return time;
   };
   return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
 }

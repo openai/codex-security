@@ -1,3 +1,4 @@
+import { findingPathMatcher } from "./finding-scope.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { AsyncLock } from "./async-lock.js";
 import type { JsonObject } from "./types.js";
@@ -521,29 +522,15 @@ export function findingsWithinScope<Finding extends JsonObject>(
   filePaths: readonly string[] = [],
   excludePaths: readonly string[] = [],
 ): Finding[] {
-  const normalize = (scope: string) =>
-    posix.normalize(scope).replace(/\/$/u, "");
-  // A frozen diff inventory contains only exact paths, including deleted files.
   const diff = "has" in includePaths;
-  const included = diff ? includePaths : new Set(includePaths.map(normalize));
-  const exclusions = excludePaths.map(normalize);
-  const all = !diff && included.has(".");
-  if (all && !exclusions.length) return findings;
-  const files = new Set(filePaths.map(normalize));
-  const directories = diff
-    ? []
-    : [...included].filter((path) => !files.has(path));
+  const matches = findingPathMatcher(includePaths, filePaths, excludePaths);
+  if (!matches) return findings;
   return findings.filter((finding) =>
     (finding.locations as JsonObject[]).some((location) => {
       const path = diff
         ? safeRelativePath(location.path as string, "finding location")
         : posix.normalize(location.path as string);
-      const within = (scope: string) =>
-        scope === "." || path === scope || path.startsWith(`${scope}/`);
-      return (
-        (all || included.has(path) || directories.some(within)) &&
-        !exclusions.some(within)
-      );
+      return matches(path);
     }),
   );
 }

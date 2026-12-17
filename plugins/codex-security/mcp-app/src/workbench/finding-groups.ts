@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { microsecondKey, scanStartKey } from "./scan-summary";
+import { scanStartKey } from "./scan-summary";
 
 // Only children have a parent, so matching an ID to itself never creates a group.
 export class FindingAliases {
@@ -133,10 +133,9 @@ type Group = {
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const times = new Map<string, string>();
-  const micros = new Map<string, string>();
   const compare = (a: string, b: string) => {
-    const left = micros.get(a)!;
-    const right = micros.get(b)!;
+    const left = times.get(a)!;
+    const right = times.get(b)!;
     return left === right ? 0 : left < right ? -1 : 1;
   };
   const groups = new Map<string, Group>();
@@ -179,7 +178,6 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
       const key = scanStartKey(time);
       if (!key) throw new Error("Could not order saved finding decisions.");
       times.set(time, key);
-      micros.set(time, microsecondKey(key));
     }
     // A legacy link cannot carry a decision between different checkouts.
     // A recorded generation can still link worktrees of that checkout.

@@ -14,7 +14,12 @@ import type {
 } from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
-import { scanContract, scanRecipe } from "./scan-contract";
+import {
+  registeredDiffPaths,
+  registeredPathSelection,
+  scanContract,
+  scanRecipe,
+} from "./scan-contract";
 import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
@@ -44,35 +49,19 @@ export function expectedCoverageMode(scan: CompletionScan) {
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);
   if (recipe?.mock === true) return { includePaths: ["mock"] };
-  if (scan.mode === "diff" && scan.source_scopes_json) {
-    const saved = parseJson(String(scan.source_scopes_json));
-    if (isRecord(saved) && "diffPaths" in saved) {
-      if (
-        !Array.isArray(saved.diffPaths) ||
-        !saved.diffPaths.every((p) => typeof p === "string")
-      )
-        throw new Error(
-          "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
-        );
-      return new Set(saved.diffPaths);
-    }
+  if (scan.mode === "diff") {
+    const paths = registeredDiffPaths(scan.source_scopes_json);
+    if (paths === null)
+      throw new Error(
+        "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
+      );
+    if (paths) return paths;
   }
   const { scope } = scanContract(scan, recipe);
-  const paths = scope.requiredIncludePaths ?? [String(scan.scope)];
-  const files = scope.filePaths;
-  if (!Array.isArray(files) || !Array.isArray(paths))
-    throw new Error("Invalid registered scan paths.");
-  // Registration treats empty segments and "." as aliases, but preserves "..".
-  const normalize = (path: string) =>
-    path
-      .split("/")
-      .filter((name) => name && name !== ".")
-      .join("/");
-  const exact = new Set(files.map(normalize));
-  return {
-    includePaths: paths,
-    filePaths: paths.filter((path) => exact.has(normalize(path))),
-  };
+  return registeredPathSelection(
+    scope.requiredIncludePaths ?? [String(scan.scope)],
+    scope.filePaths,
+  );
 }
 
 export function completionTarget(
