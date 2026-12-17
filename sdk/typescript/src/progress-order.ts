@@ -63,6 +63,19 @@ export interface InventoryEvidence extends OrderedProgress {
   afterLive?: StreamedProgressItem;
 }
 
+export function liveProgress(
+  live: StreamedProgressItem,
+  marker: ParentProgressMarker,
+) {
+  return {
+    progress: marker.progress,
+    order: marker.order,
+    markerIndex: marker.index,
+    position: live.position ?? undefined,
+    live,
+  };
+}
+
 export function savedProgress(source: SessionProgress) {
   return {
     progress: source.update,
@@ -71,6 +84,18 @@ export function savedProgress(source: SessionProgress) {
     order: source.order ?? 0,
     source,
   };
+}
+
+/** Prefer greater coverage, then the later source at equal coverage. */
+export function preferProgress(
+  candidate: OrderedProgress,
+  current: OrderedProgress | null | undefined,
+  completed = current?.progress.filesCompleted,
+): boolean {
+  if (!current || completed === undefined) return true;
+  return candidate.progress.filesCompleted === completed
+    ? compareProgressOrder(candidate, current) > 0
+    : candidate.progress.filesCompleted > completed;
 }
 
 // A live parent keeps authority over an unresolved saved prefix. Once an exact
@@ -104,16 +129,16 @@ export function compareSourceOrder(
   left: ProgressOrder,
   right: ProgressOrder,
 ): number | undefined {
-  const leftPosition = left.position ?? left.live?.position ?? undefined;
-  const rightPosition = right.position ?? right.live?.position ?? undefined;
-  if (leftPosition !== undefined && rightPosition !== undefined)
+  const leftPosition = left.position ?? left.live?.position;
+  const rightPosition = right.position ?? right.live?.position;
+  if (leftPosition != null && rightPosition != null)
     return (
       leftPosition - rightPosition ||
       (left.markerIndex ?? 0) - (right.markerIndex ?? 0)
     );
-  if (leftPosition !== undefined && right.live?.after !== undefined)
+  if (leftPosition != null && right.live?.after !== undefined)
     return leftPosition >= right.live.after ? 1 : undefined;
-  if (rightPosition !== undefined && left.live?.after !== undefined)
+  if (rightPosition != null && left.live?.after !== undefined)
     return rightPosition >= left.live.after ? -1 : undefined;
   return undefined;
 }

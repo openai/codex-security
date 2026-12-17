@@ -77,6 +77,17 @@ test("arm subtotals count measured tokens without filling gaps in paired results
   assert.equal(paired.meanDelta.total_tokens, null);
 });
 
+test("an unlabeled known subtotal does not imply complete usage", () => {
+  const { arms } = summarizeRuns([
+    {
+      ...completed(1, "baseline"),
+      usage: { knownUsage: { input_tokens: 17, output_tokens: 5 } },
+    },
+  ]);
+  assert.equal(arms.baseline.usage.known_tokens, 22);
+  assert.equal(arms.baseline.usage.total_tokens, null);
+});
+
 test("measured zero differs from absent usage", () => {
   const { arms } = summarizeRuns([
     {

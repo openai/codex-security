@@ -15,14 +15,18 @@ function mean(values: number[]) {
     : null;
 }
 
-function usageValue(
-  record: Pick<RunRecord, "usage">,
-  field: UsageField,
-  includePartial = false,
-) {
-  const { partial, counters } = readUsage(record.usage);
-  if (partial && !includePartial) return null;
-  const value = counters?.[field];
+function byUsageField(read: (field: UsageField) => number | null) {
+  return {
+    input_tokens: read("input_tokens"),
+    cached_input_tokens: read("cached_input_tokens"),
+    output_tokens: read("output_tokens"),
+  };
+}
+
+function usageValue(record: RunRecord, field: UsageField, known = false) {
+  const { partial, counters, subtotal } = readUsage(record.usage);
+  if (partial && !known) return null;
+  const value = (known ? subtotal : counters)?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
@@ -117,12 +121,9 @@ function summarizeArm(records: RunRecord[]) {
     unmatchedFindings: quality?.unmatchedFindings ?? null,
     evidenceErrors: quality?.evidenceErrors ?? null,
     usage: {
-      ...(Object.fromEntries(
-        usageFields.map((field) => [
-          field,
-          sumKnown(records.map((record) => usageValue(record, field))),
-        ]),
-      ) as Record<UsageField, number | null>),
+      ...byUsageField((field) =>
+        sumKnown(records.map((record) => usageValue(record, field))),
+      ),
       total_tokens: tokens,
       missingUsageRuns: records.filter((record) =>
         usageFields.some((field) => usageValue(record, field) === null),
@@ -187,12 +188,9 @@ export function summarizeRuns(records: RunRecord[]) {
         evidenceErrors: meanDelta(
           (record) => record.report.evidenceErrors.length,
         ),
-        ...(Object.fromEntries(
-          usageFields.map((field) => [
-            field,
-            meanDelta((record) => usageValue(record, field)),
-          ]),
-        ) as Record<UsageField, number | null>),
+        ...byUsageField((field) =>
+          meanDelta((record) => usageValue(record, field)),
+        ),
         total_tokens: meanDelta(totalTokens),
       },
     },

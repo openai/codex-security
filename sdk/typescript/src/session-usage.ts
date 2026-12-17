@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   addTokenUsage,
   subtractTokenUsage,
@@ -66,76 +66,79 @@ const rateLimitSnapshot = z.object({
   secondary: rateLimitWindow.nullish(),
 });
 
-type SessionReasoning = ReturnType<typeof createSessionReasoning>;
+class SessionReasoning {
+  raw = false;
+  activity: ScanActivity | null = null;
 
-function createSessionReasoning(id: string, text = "") {
-  return { id, text, raw: false, activity: null as ScanActivity | null };
+  readonly id: string;
+  text: string;
+  constructor(id: string, text = "") {
+    this.id = id;
+    this.text = text;
+  }
 }
 
 type SessionObservation<T> = { position: number; value: T };
-
-export type SessionUsage = ReturnType<typeof createSessionUsage> & {
-  events?: SessionObservation<Record<string, unknown>>[];
-};
-
-function sessionObservation<T>(
-  session: SessionUsage,
-  value: T,
-): SessionObservation<T> {
-  return { position: session.eventPosition, value };
-}
 
 export function createMessageProjections() {
   return {
     unpaired: new Map<string, number>(),
     progressIds: new Map<string, number>(),
-    progress: [] as number[],
+    progress: new Array<number>(),
     next: { native: 0, event: 0, response: 0 },
   };
 }
 
-export function createSessionUsage(observeUsage: boolean) {
-  return {
-    offset: 0,
-    decoder: new StringDecoder("utf8"),
-    pendingLine: [] as string[],
-    unreadable: false,
-    compressedRead: false,
-    threadId: null as string | null,
-    parentThreadId: null as string | null,
-    workingDirectory: null as string | null,
-    startedAt: null as number | null,
-    inheritedUsage: null as ScanTokenUsage | null,
-    replaying: false,
-    ownedTurnStarted: false,
-    interrupted: false,
-    firstReplayCounter: false,
-    usage: null as ScanTokenUsage | null,
-    nativeUsage: null as ScanTokenUsage | null,
-    tokensUpdatedAt: null as string | null,
-    accountRateLimits: observeUsage
-      ? new Map<string, ScanAccountRateLimit>()
-      : null,
-    responseUsage: null as ScanTokenUsage | null,
-    responseIds: new Set<string>(),
-    eventPosition: 0,
-    calls: new Map<string, ScanActivity>(),
-    activities: [] as SessionObservation<ScanActivity>[],
-    progress: [] as SessionProgress[],
-    position: 0,
-    completions: [] as SessionCompletion[],
-    latestWorkerProgress: null as OrderedProgress | null,
-    pendingWorkerProgress: new Map<
-      number,
-      { progress: ScanProgress; order: number }
-    >(),
-    messages: createMessageProjections(),
-    filesCompleted: 0,
-    filesTotal: null as number | null,
-    prose: new Set<string>(),
-    reasoning: null as SessionReasoning | null,
-    reasoningCount: 0,
-  };
+export class SessionUsage {
+  offset = 0;
+  decoder = new StringDecoder("utf8");
+  pendingLine: string[] = [];
+  unreadable = false;
+  compressedRead = false;
+  threadId: string | null = null;
+  parentThreadId: string | null = null;
+  workingDirectory: string | null = null;
+  startedAt: number | null = null;
+  inheritedUsage: ScanTokenUsage | null = null;
+  replaying = false;
+  ownedTurnStarted = false;
+  interrupted = false;
+  firstReplayCounter = false;
+  usage: ScanTokenUsage | null = null;
+  nativeUsage: ScanTokenUsage | null = null;
+  tokensUpdatedAt: string | null = null;
+  accountRateLimits: Map<string, ScanAccountRateLimit> | null;
+  responseUsage: ScanTokenUsage | null = null;
+  responseIds = new Set<string>();
+  eventPosition = 0;
+  events?: SessionObservation<Record<string, unknown>>[];
+  calls = new Map<string, ScanActivity>();
+  activities: SessionObservation<ScanActivity>[] = [];
+  progress: SessionProgress[] = [];
+  position = 0;
+  completions: SessionCompletion[] = [];
+  latestWorkerProgress: OrderedProgress | null = null;
+  pendingWorkerProgress = new Map<number, OrderedProgress>();
+  messages = createMessageProjections();
+  filesCompleted = 0;
+  filesTotal: number | null = null;
+  prose = new Set<string>();
+  reasoning: SessionReasoning | null = null;
+  reasoningCount = 0;
+
+  constructor(observeUsage: boolean, observeEvents = false) {
+    this.accountRateLimits = observeUsage ? new Map() : null;
+    if (observeEvents) this.events = [];
+  }
+
+  recordActivity(value: ScanActivity) {
+    if (value.kind === "message" || value.kind === "reasoning") {
+      const key = `${value.kind}:${value.description}`;
+      if (value.kind === "message" && this.prose.has(key)) return;
+      this.prose.add(key);
+    }
+    this.activities.push({ position: this.eventPosition, value });
+  }
 }
 
 export function readSessionEvent(
@@ -147,25 +150,21 @@ export function readSessionEvent(
   if (line.length === 0) return;
   const event = parseJson(() => line);
   if (!isRecord(event) || !isRecord(event["payload"])) return;
-  session.eventPosition += 1;
+  const eventPosition = ++session.eventPosition;
   const payload = event["payload"];
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
       session.firstReplayCounter = session.replaying;
-      if (!session.replaying)
-        session.events?.push(sessionObservation(session, event));
-      return;
+      if (session.replaying) return;
+    } else {
+      if (typeof payload["id"] === "string") session.threadId = payload["id"];
+      if (typeof payload["cwd"] === "string")
+        session.workingDirectory = payload["cwd"];
+      session.startedAt = sessionStartedAt(payload["timestamp"]);
+      session.parentThreadId = sessionParentThreadId(payload);
     }
-    if (typeof payload["id"] === "string") {
-      session.threadId = payload["id"];
-    }
-    if (typeof payload["cwd"] === "string") {
-      session.workingDirectory = payload["cwd"];
-    }
-    session.startedAt = sessionStartedAt(payload["timestamp"]);
-    session.parentThreadId = sessionParentThreadId(payload);
-    session.events?.push(sessionObservation(session, event));
+    session.events?.push({ position: eventPosition, value: event });
     return;
   }
   if (
@@ -176,24 +175,23 @@ export function readSessionEvent(
     session.ownedTurnStarted = true;
     session.replaying = false;
   }
+  const cumulative =
+    event["type"] === "event_msg" && payload["type"] === "token_count"
+      ? tokenUsage(asRecord(payload["info"])?.["total_token_usage"])
+      : null;
   if (session.replaying) {
-    if (event["type"] !== "event_msg") return;
-    if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      // Older cumulative snapshots can replay after a newer parent total.
-      // Compare only within one replay, since another fork can start lower.
-      if (
-        usage !== null &&
-        (session.firstReplayCounter ||
-          shouldReplaceUsage(session.inheritedUsage, usage))
-      ) {
-        session.inheritedUsage = usage;
-        session.firstReplayCounter = false;
-      }
+    // A replay can contain stale snapshots. A new fork can start lower.
+    if (
+      cumulative &&
+      (session.firstReplayCounter ||
+        shouldReplaceUsage(session.inheritedUsage, cumulative))
+    ) {
+      session.inheritedUsage = cumulative;
+      session.firstReplayCounter = false;
     }
     return;
   }
-  session.events?.push(sessionObservation(session, event));
+  session.events?.push({ position: eventPosition, value: event });
   const position = ++session.position;
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
@@ -244,7 +242,7 @@ export function readSessionEvent(
         ) {
           continue;
         }
-        session.reasoning = createSessionReasoning(
+        session.reasoning = new SessionReasoning(
           activity.id,
           activity.description,
         );
@@ -255,7 +253,7 @@ export function readSessionEvent(
     const activity = scanActivityFromSessionEvent(event, repository);
     if (activity !== null) {
       if (activity.kind === "reasoning") {
-        const reasoning = (session.reasoning ??= createSessionReasoning(
+        const reasoning = (session.reasoning ??= new SessionReasoning(
           activity.id,
           activity.description,
         ));
@@ -270,19 +268,9 @@ export function readSessionEvent(
         return;
       }
       session.reasoning = null;
-      if (
-        activity.kind === "message" &&
-        session.prose.has(`${activity.kind}:${activity.description}`)
-      ) {
-        return;
-      }
-      if (activity.kind === "message") {
-        session.prose.add(`${activity.kind}:${activity.description}`);
-      }
-      if (activity.status === "running") {
+      if (activity.status === "running")
         session.calls.set(activity.id, activity);
-      }
-      session.activities.push(sessionObservation(session, activity));
+      session.recordActivity(activity);
       return;
     }
     if (
@@ -292,12 +280,10 @@ export function readSessionEvent(
     ) {
       const call = session.calls.get(payload["call_id"]);
       if (call !== undefined) {
-        session.activities.push(
-          sessionObservation(session, {
-            ...call,
-            status: payload["status"] === "failed" ? "failed" : "completed",
-          }),
-        );
+        session.recordActivity({
+          ...call,
+          status: payload["status"] === "failed" ? "failed" : "completed",
+        });
         session.calls.delete(call.id);
       }
     }
@@ -377,26 +363,17 @@ export function readSessionEvent(
     if (repository === undefined) return;
     session.reasoning = null;
     const activity = scanActivityFromSessionEvent(event, repository);
-    if (
-      activity !== null &&
-      !session.prose.has(`${activity.kind}:${activity.description}`)
-    ) {
-      session.prose.add(`${activity.kind}:${activity.description}`);
-      session.activities.push(sessionObservation(session, activity));
-    }
+    if (activity) session.recordActivity(activity);
     return;
   }
   if (payload["type"] !== "token_count") {
     if (repository !== undefined) readSessionReasoning(session, payload);
     return;
   }
-  const usage = isRecord(payload["info"])
-    ? tokenUsage(payload["info"]["total_token_usage"])
-    : null;
   const ownUsage =
-    session.inheritedUsage === null || usage === null
-      ? usage
-      : subtractTokenUsage(usage, session.inheritedUsage);
+    session.inheritedUsage && cumulative
+      ? subtractTokenUsage(cumulative, session.inheritedUsage)
+      : cumulative;
   // A later legacy snapshot can correct earlier writes only if the native
   // record for those counters omitted them.
   const measured =
@@ -494,7 +471,7 @@ function readSessionReasoning(
   ) {
     session.reasoning = null;
   }
-  const reasoning = (session.reasoning ??= createSessionReasoning(
+  const reasoning = (session.reasoning ??= new SessionReasoning(
     `reasoning-${++session.reasoningCount}`,
   ));
   if (reasoning.raw && !raw) return;
@@ -525,8 +502,7 @@ function recordReasoningActivity(
     return;
   }
   reasoning.activity = activity;
-  session.prose.add(`${activity.kind}:${activity.description}`);
-  session.activities.push(sessionObservation(session, activity));
+  session.recordActivity(activity);
 }
 
 const PERSISTED_OUTPUT_GAP =
@@ -649,15 +625,7 @@ function nativeProgressItem(value: unknown) {
   let command: string[] | undefined;
   if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
     kind = "message";
-    text = value["content"]
-      .filter(
-        (part): part is { text: string } =>
-          isRecord(part) &&
-          part["type"] === "Text" &&
-          typeof part["text"] === "string",
-      )
-      .map((part) => part.text)
-      .join("");
+    text = sessionContentText(value["content"], ["Text"], "");
   } else if (
     value["type"] === "CommandExecution" &&
     typeof value["aggregated_output"] === "string" &&
@@ -708,8 +676,6 @@ export function progressItemKeys(item: ProgressItem): string[] {
   return keys;
 }
 
-// Min-heap keeps compatible live occurrences ordered without rescanning the
-// unmatched prefix or sorting every completion batch.
 function appendSessionProgress(
   session: SessionUsage,
   updates: readonly ScanProgress[],

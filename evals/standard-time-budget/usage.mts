@@ -5,5 +5,11 @@ export function readUsage(value: unknown) {
   const sample = asRecord(value);
   const partial =
     sample?.coverage === "partial" || sample?.coverage === "unavailable";
-  return { partial, counters: partial ? asRecord(sample.knownUsage) : sample };
+  const known = asRecord(sample?.knownUsage);
+  return {
+    partial,
+    counters: partial ? known : sample,
+    // Older summaries also accepted a knownUsage subtotal without a coverage label.
+    subtotal: partial || (sample && "knownUsage" in sample) ? known : sample,
+  };
 }
