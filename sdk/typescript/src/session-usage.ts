@@ -12,6 +12,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
+  isSessionToolCall,
   proseActivity,
   scanActivityFromSessionEvent,
   sessionContentText,
@@ -80,6 +81,18 @@ class SessionReasoning {
 
 type SessionObservation<T> = { position: number; value: T };
 
+type SessionActivity = SessionObservation<ScanActivity> & {
+  // A call and its completion share the decision made for the originating row.
+  source?: { event?: Record<string, unknown>; paths?: string[] };
+};
+
+export interface SessionObservers {
+  parent?: string;
+  progress: boolean;
+  repository?: string;
+  aliases?: string;
+}
+
 export function createMessageProjections() {
   return {
     unpaired: new Map<string, number>(),
@@ -112,8 +125,8 @@ export class SessionUsage {
   responseIds = new Set<string>();
   eventPosition = 0;
   events?: SessionObservation<Record<string, unknown>>[];
-  calls = new Map<string, ScanActivity>();
-  activities: SessionObservation<ScanActivity>[] = [];
+  calls = new Map<string, SessionActivity>();
+  activities: SessionActivity[] = [];
   progress: SessionProgress[] = [];
   position = 0;
   completions: SessionCompletion[] = [];
@@ -131,21 +144,22 @@ export class SessionUsage {
     if (observeEvents) this.events = [];
   }
 
-  recordActivity(value: ScanActivity) {
+  recordActivity(value: ScanActivity, source?: SessionActivity["source"]) {
     if (value.kind === "message" || value.kind === "reasoning") {
       const key = `${value.kind}:${value.description}`;
       if (value.kind === "message" && this.prose.has(key)) return;
       this.prose.add(key);
     }
-    this.activities.push({ position: this.eventPosition, value });
+    const observation = { position: this.eventPosition, value, source };
+    this.activities.push(observation);
+    return observation;
   }
 }
 
 export function readSessionEvent(
   line: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
+  observers?: SessionObservers,
 ): void {
   if (line.length === 0) return;
   const event = parseJson(() => line);
@@ -222,9 +236,17 @@ export function readSessionEvent(
     }
     return;
   }
+  // The SDK already streams primary activity. Session logs still own usage and progress.
+  const primary = session.threadId === observers?.parent;
+  const repository = primary ? undefined : observers?.repository;
   if (event["type"] === "response_item") {
     readResponseProgress(session, payload);
-    if (repository === undefined) return;
+    if (primary) return;
+    const aliases = observers?.aliases;
+    const activityRepository =
+      repository ??
+      (aliases && isSessionToolCall(payload["type"]) ? aliases : undefined);
+    if (activityRepository === undefined) return;
     if (
       payload["type"] === "reasoning" &&
       typeof payload["id"] === "string" &&
@@ -250,7 +272,19 @@ export function readSessionEvent(
       }
       return;
     }
-    const activity = scanActivityFromSessionEvent(event, repository);
+    // Delay host filesystem access until the tracker has established session ownership.
+    let ambiguous = false;
+    const activity = scanActivityFromSessionEvent(
+      event,
+      activityRepository,
+      aliases
+        ? () => {
+            ambiguous = true;
+            return false;
+          }
+        : undefined,
+    );
+    if (repository === undefined && !ambiguous) return;
     if (activity !== null) {
       if (activity.kind === "reasoning") {
         const reasoning = (session.reasoning ??= new SessionReasoning(
@@ -268,23 +302,32 @@ export function readSessionEvent(
         return;
       }
       session.reasoning = null;
-      if (activity.status === "running")
-        session.calls.set(activity.id, activity);
-      session.recordActivity(activity);
+      const observation = session.recordActivity(
+        activity,
+        ambiguous ? { event } : undefined,
+      );
+      if (
+        repository !== undefined &&
+        activity.status === "running" &&
+        observation
+      )
+        session.calls.set(activity.id, observation);
       return;
     }
     if (
-      (payload["type"] === "function_call_output" ||
-        payload["type"] === "custom_tool_call_output") &&
+      isToolOutput(payload["type"]) &&
       typeof payload["call_id"] === "string"
     ) {
       const call = session.calls.get(payload["call_id"]);
       if (call !== undefined) {
-        session.recordActivity({
-          ...call,
-          status: payload["status"] === "failed" ? "failed" : "completed",
-        });
-        session.calls.delete(call.id);
+        session.recordActivity(
+          {
+            ...call.value,
+            status: payload["status"] === "failed" ? "failed" : "completed",
+          },
+          call.source,
+        );
+        session.calls.delete(call.value.id);
       }
     }
     return;
@@ -296,10 +339,7 @@ export function readSessionEvent(
     (session.parentThreadId === null || session.ownedTurnStarted)
   )
     session.interrupted = true;
-  if (
-    session.threadId === progressThread &&
-    payload["type"] === "item_completed"
-  ) {
+  if (primary && observers?.progress && payload["type"] === "item_completed") {
     const item = nativeProgressItem(payload["item"]);
     const signature = item?.signature;
     const value = payload["item"];
@@ -351,7 +391,8 @@ export function readSessionEvent(
       // Legacy rollouts persist the finalized message instead of the native
       // item. It provides the same compact output signature for live matching.
       if (
-        session.threadId === progressThread &&
+        primary &&
+        observers?.progress &&
         !repeatedMessageCompletion(session, signature.outputDigest, "event")
       )
         session.completions.push({
@@ -689,6 +730,14 @@ function appendSessionProgress(
   }
 }
 
+function isToolOutput(type: unknown): boolean {
+  return (
+    type === "function_call_output" ||
+    type === "custom_tool_call_output" ||
+    type === "local_shell_call_output"
+  );
+}
+
 function readResponseProgress(
   session: SessionUsage,
   payload: Readonly<Record<string, unknown>>,
@@ -707,13 +756,7 @@ function readResponseProgress(
       appendSessionProgress(session, updates, "message");
     return;
   }
-  if (
-    payload["type"] !== "function_call_output" &&
-    payload["type"] !== "custom_tool_call_output" &&
-    payload["type"] !== "local_shell_call_output"
-  )
-    return;
-  if (payload["status"] === "failed") return;
+  if (!isToolOutput(payload["type"]) || payload["status"] === "failed") return;
   const value = payload["output"];
   const output =
     typeof value === "string"
