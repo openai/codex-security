@@ -86,15 +86,21 @@ export function targetBinding(
   if (targetMetadata.isGit && !live)
     throw new Error("Cannot establish the selected Git checkout identity.");
   function checkedOwner(tools: Inspected["tools"]) {
+    const saved = tools.target;
+    const alias = saved && saved.path !== path;
     const owner = repositoryOwner(
       database,
       id,
       path,
-      tools.target?.identity ?? null,
+      saved?.identity ?? null,
       live,
       "register",
     );
-    if (!owner || (owner.historical && !tools.target)) {
+    if (
+      !owner ||
+      (owner.historical && !saved) ||
+      (alias && (owner.historical || owner.generation !== saved.identity))
+    ) {
       throw new Error(
         "The repository checkout at " +
           path +
@@ -109,7 +115,12 @@ export function targetBinding(
     "The repository target changed while it was being registered.";
   function verify() {
     if (!current()) throw new Error(changed);
-    if (dataVersion(database) === version)
+    // Recheck draft eligibility under the writer lock even for changes
+    // made by this connection, which do not increment its data_version.
+    if (
+      dataVersion(database) === version &&
+      (!inspected.target || inspected.target.path === path)
+    )
       return { tools: inspected, owner: prepared };
     const tools = setupTools(path, database);
     if (
@@ -164,6 +175,21 @@ export function targetBinding(
             timestamp,
           });
         return;
+      }
+      if (saved.path !== path) {
+        // The binding was rechecked under the writer lock. Move only the
+        // equivalent spelling on the target and its unsubmitted drafts.
+        const changedTarget = database
+          .prepare(
+            "UPDATE security_targets SET current_path=? WHERE id=? AND current_path=?",
+          )
+          .run(path, id, saved.path);
+        if (!changedTarget.changes) throw new Error(changed);
+        database
+          .prepare(
+            "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
+          )
+          .run(path, id, saved.path);
       }
       // Do not infer a missing historical boundary from today's checkout.
       const wider =

@@ -12,7 +12,11 @@ import {
   gitGeneration,
   repositoryTools,
 } from "./git-generation";
-import { historyPredates } from "./repository-migrations";
+import {
+  historyPredates,
+  legacyTargetPath,
+  stableTargetId,
+} from "./repository-migrations";
 
 type Target = {
   id: string;
@@ -216,15 +220,56 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   return targets;
 }
 
+// A Python draft could retain the submitted path while hashing its pathlib
+// spelling. Only repair that mismatch before the first scan. Never infer a
+// binding from an ID alone or collapse a parent across a symlink.
+function unscannedDraft(
+  database: DatabaseSync,
+  targets: Target[],
+  requested: string,
+) {
+  const id = stableTargetId(requested);
+  const target = targets.find((entry) => entry.id === id);
+  if (!target?.identity || legacyTargetPath(target.path) !== requested) return;
+  const draft = database
+    .prepare(
+      `
+      SELECT 1 FROM workspaces WHERE target_id=$id AND target_path=$stored
+        AND NOT EXISTS (SELECT 1 FROM scans
+          WHERE target_id=$id OR target_path IN ($stored,$requested)
+            OR workspace_id IN (SELECT id FROM workspaces WHERE target_id=$id))
+        AND NOT EXISTS (SELECT 1 FROM workspaces
+          WHERE (target_id=$id OR target_path IN ($stored,$requested))
+            AND (target_id IS NOT $id OR target_path IS NOT $stored OR submitted
+              OR target_path_unvalidated OR active_scan_id IS NOT NULL))
+      LIMIT 1
+    `,
+    )
+    .get({ id, stored: target.path, requested });
+  return draft ? target : undefined;
+}
+
 // Standalone inspection has no database. Workspace operations must also
 // exclude checkout boundaries recorded by every earlier scan.
 export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
     ? recordedTargets(database, databaseDecoder(database))
     : [];
+  const exact = targets.find(({ path }) => path === requested);
+  const draft =
+    !exact && database
+      ? unscannedDraft(database, targets, requested)
+      : undefined;
   let tools;
   try {
-    tools = historyTools(database, targets, requested);
+    // Keep the original binding for the writer. Protect the equivalent
+    // canonical directory when selecting Git, even if its old root is null.
+    const protectedTargets = draft
+      ? targets.map((entry) =>
+          entry === draft ? { ...entry, path: requested } : entry,
+        )
+      : targets;
+    tools = historyTools(database, protectedTargets, requested);
   } catch (error) {
     if (!(error instanceof Error && "syscall" in error)) throw error;
   }
@@ -232,7 +277,7 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   return {
     git: tools?.git ?? "",
     stat: tools?.stat,
-    target: targets.find(({ path }) => path === requested),
+    target: exact ?? draft,
   };
 }
 

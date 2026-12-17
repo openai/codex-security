@@ -11,6 +11,7 @@ import {
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 const { startScan } = await importPluginSource("src/workbench/scan-start.ts");
 const linux = { skip: process.platform !== "linux" };
@@ -375,5 +376,58 @@ test(
     assert.equal(created.results.handoffStatus, "pending");
     count.run(9007199254740992n);
     assert.equal((await start()).results.scanId, created.results.scanId);
+  },
+);
+
+test(
+  "Deep Scan validates legacy settings before registration and allows project corrections",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createWorkbenchFixture(t);
+    const workspaceId = randomUUID();
+    const fields = { workspaceId, targetPath, scope: ".", mode: "deep" };
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", fields);
+    const db = openDatabase();
+    // Migrated v53 workspaces have no settings snapshot until setup is saved.
+    db.exec("UPDATE workspaces SET deep_scan_config_json=NULL");
+    const config = join(state, "config.toml");
+    t.after(
+      replaceEnvironment({ CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config }),
+    );
+    await writeFile(
+      config,
+      "[deep_scan]\nworkers = 2\nmax_discovery_runs = 9007199254740992\n",
+    );
+    const start = () =>
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        workspaceId,
+        scanRoot,
+      });
+    await assert.rejects(start(), /max_discovery_runs/);
+    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+      code: "ENOENT",
+    });
+
+    await command("save-workspace", {
+      ...fields,
+      deepScanProjectJson: JSON.stringify({
+        path: join(targetPath, "security.yaml"),
+        settings: { maxDiscoveryRuns: 5 },
+      }),
+    });
+    // A saved project snapshot stays authoritative on future launches.
+    await writeFile(config, "[deep_scan]\nworkers = -1\n");
+    const { results } = await start();
+    assert.equal(results.handoffStatus, "pending");
+    db.exec("UPDATE scans SET handoff_status='delivered'");
+    const { deepScan } = await command("begin-deep-scan", {
+      scanId: results.scanId,
+      threadId: "thread",
+    });
+    assert.equal(deepScan.config.maxDiscoveryRuns, 5);
+    assert.equal(deepScan.config.workers, 2);
   },
 );

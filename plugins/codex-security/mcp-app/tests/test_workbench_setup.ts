@@ -407,3 +407,100 @@ test(
     assert.ok(binding.get(second.id)?.target_id);
   },
 );
+
+test(
+  "registration repairs only unscanned legacy draft spellings",
+  linux,
+  async (t) => {
+    const { state, targetPath, openDatabase } =
+      await createRepositoryHistory(t);
+    const path = join(state, "workbench.sqlite3");
+    const workspaceId = randomUUID();
+    const setup = { workspaceId, targetPath, scope: ".", mode: "standard" };
+    await workspaceCommand(path, "create-workspace", {
+      ...setup,
+      scope: "missing",
+    });
+    const db = openDatabase();
+    const query = db.prepare(
+      `SELECT id,current_path,repository_identity FROM security_targets`,
+    );
+    const original = query.get()!;
+    assert.ok(original.repository_identity);
+    // Python kept the original spelling for an invalid scope, but its Path
+    // conversion dropped the slash when computing the stable target ID.
+    const stage = (spelling: string) => {
+      db.prepare(
+        "UPDATE security_targets SET current_path=?,git_checkout_root=NULL",
+      ).run(spelling);
+      db.prepare("UPDATE workspaces SET target_path=? WHERE id=?").run(
+        spelling,
+        workspaceId,
+      );
+    };
+    const save = () => workspaceCommand(path, "save-workspace", setup);
+    const moved = targetPath + "-moved";
+    await mkdir(moved);
+    const link = join(targetPath, "link");
+    await symlink(moved, link);
+    for (const [spelling, identity] of [
+      [moved, original.repository_identity],
+      [link + "/../", original.repository_identity],
+      [targetPath + "/", "foreign"],
+      [targetPath + "/", null],
+    ] as const) {
+      stage(spelling);
+      db.prepare("UPDATE security_targets SET repository_identity=?").run(
+        identity,
+      );
+      const before = query.get();
+      await assert.rejects(save());
+      assert.deepEqual(query.get(), before);
+    }
+    db.prepare("UPDATE security_targets SET repository_identity=?").run(
+      original.repository_identity,
+    );
+    stage(targetPath + "/./");
+    db.prepare(
+      `INSERT INTO scans (id,workspace_id,target_id,target_path,target_revision,scope,mode,
+       scan_dir,status,phase,started_at,created_at,updated_at)
+       VALUES ('legacy',?,?,?,'unversioned','.','standard','old','complete','reporting','t','t','t')`,
+    ).run(workspaceId, original.id, targetPath);
+    await assert.rejects(save(), /refusing to reuse/);
+    assert.equal(query.get()?.current_path, targetPath + "/./");
+    db.exec("DELETE FROM scans WHERE id='legacy'");
+
+    const { targetBinding } = await importSource(
+      "src/workbench/workspace-setup.ts",
+    );
+    const { target, tools } = inspectTarget(targetPath, db);
+    const pending = targetBinding(db, target, tools);
+    const other = new DatabaseSync(path);
+    try {
+      other.exec("UPDATE workspaces SET submitted=1");
+      assert.throws(
+        () => pending.register(new Date().toISOString()),
+        /target changed/,
+      );
+      assert.equal(query.get()?.current_path, targetPath + "/./");
+      other.exec("UPDATE workspaces SET submitted=0");
+    } finally {
+      other.close();
+    }
+
+    const restore = replaceEnvironment({ CODEX_SECURITY_GIT: undefined });
+    try {
+      const saved = await save();
+      assert.equal(saved.targetMetadata.isGit, true);
+      assert.deepEqual(query.all(), [original]);
+      assert.equal(
+        db
+          .prepare("SELECT target_id FROM workspaces WHERE id=?")
+          .get(workspaceId)?.target_id,
+        original.id,
+      );
+    } finally {
+      restore();
+    }
+  },
+);
