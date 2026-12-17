@@ -137,6 +137,7 @@ jobs:
     env: *release-environment
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      daybreak-artifact-id: ${{ steps.upload-daybreak.outputs.artifact-id }}
       mode: ${{ needs.eligibility.outputs.mode }}
       version: ${{ needs.eligibility.outputs.version }}
     steps:
@@ -254,6 +255,28 @@ jobs:
 
       - name: Check Action against the release candidate
         uses: ./.github/actions/check-action-candidate
+
+      # Only new releases can opt in. Historical recovery stays on its original package.
+      - name: Verify Daybreak and side-by-side installation
+        if: &pack-daybreak vars.PUBLISH_DAYBREAK == 'true' && needs.eligibility.outputs.mode == 'publish'
+        shell: bash
+        env:
+          CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
+        run: |
+          node sdk/typescript/scripts/pack-daybreak.mjs dist/*.tgz dist/daybreak
+          node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz plugins/codex-security/plugin-files.json
+          node sdk/typescript/scripts/smoke-daybreak.mjs --audit dist/*.tgz dist/daybreak/*.tgz
+
+      - name: Upload verified Daybreak package
+        if: *pack-daybreak
+        id: upload-daybreak
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daybreak-release-tarball
+          path: dist/daybreak/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
       - name: Upload verified package
         id: upload
@@ -409,6 +432,55 @@ jobs:
               "$release_version" \
               "$GITHUB_SHA" \
               "$GITHUB_REPOSITORY"
+
+      # Publish Daybreak first. If the second publish fails, the original tag
+      # remains eligible for publication and Daybreak can be verified on retry.
+      - name: Download verified Daybreak package
+        if: &with-daybreak needs.verify.outputs.daybreak-artifact-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.daybreak-artifact-id }}
+          path: dist/daybreak
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Check Daybreak publication history
+        id: daybreak
+        if: *with-daybreak
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          # A bootstrap prerelease may have no latest tag. Query all versions
+          # explicitly. npm returns a string when only one version matches.
+          if versions="$(npm view '@openai/daybreak@>=0.0.0-0' version --json --prefer-online --registry=https://registry.npmjs.org/)"; then
+            versions="$(jq -ce 'if type == "string" then [.] else . end' <<< "$versions")"
+          else
+            # Only an explicit package-not-found is a first release.
+            jq -e '.error.code == "E404"' <<< "$versions" >/dev/null
+            versions='[]'
+          fi
+          mode="$(node sdk/typescript/scripts/release-automation.mjs release-mode "$RELEASE_VERSION" <<< "$versions")"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Revalidate protected tag for Daybreak
+        if: &new-daybreak steps.daybreak.outputs.mode == 'publish'
+        uses: $/.github/actions/revalidate-release-tag
+
+      - name: Publish Daybreak using trusted publishing
+        if: *new-daybreak
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: npm publish "./dist/daybreak/openai-daybreak-$RELEASE_VERSION.tgz" --provenance --access public --tag latest
+
+      - name: Verify Daybreak publication and provenance
+        if: *with-daybreak
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_MODE: ${{ steps.daybreak.outputs.mode }}
+        run: bash .github/scripts/verify-daybreak-release.sh
 
       - name: Revalidate protected release tag
         if: needs.verify.outputs.mode == 'publish'

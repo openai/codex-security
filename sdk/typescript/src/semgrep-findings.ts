@@ -41,6 +41,7 @@ import {
   resolveSarifResult,
   text,
 } from "./scanner-import.js";
+import { SHORT_CLI_NAME } from "./version.js";
 
 export interface SemgrepImportOptions {
   /** Independent source references from the SDK reader. */
@@ -161,7 +162,7 @@ export function normalizeSemgrepFindings(
   }
   if (document["format"] === "semgrep-platform-findings/v1")
     throw new Error(
-      "This Semgrep Platform export uses the retired v1 format. Recollect the findings with cs import semgrep.",
+      `This Semgrep Platform export uses the retired v1 format. Recollect the findings with ${SHORT_CLI_NAME} import semgrep.`,
     );
   if (isSemgrepPlatformFormat(document["format"])) {
     return normalizeSemgrepPlatformFindings(

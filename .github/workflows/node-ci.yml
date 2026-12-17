@@ -263,6 +263,13 @@ jobs:
           PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.22.2' || strategy.job-total == 1 }}
         run: node scripts/check-package.mjs ../../dist/*.tgz
 
+      - name: Check Daybreak alone and alongside Codex Security
+        shell: bash
+        run: |
+          node sdk/typescript/scripts/pack-daybreak.mjs dist/*.tgz dist/daybreak
+          node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz plugins/codex-security/plugin-files.json
+          node sdk/typescript/scripts/smoke-daybreak.mjs dist/*.tgz dist/daybreak/*.tgz
+
       - name: Check Action against the release candidate
         if: &check-action-candidate matrix.os == 'ubuntu-latest' && matrix.node == '24'
         uses: ./.github/actions/check-action-candidate

@@ -12,30 +12,27 @@ import { createTemporaryDirectories } from "./support/temporary-directories.js";
 const directories = createTemporaryDirectories();
 afterEach(directories.cleanup);
 
-async function installedFixture(cliVersion: string, suffix = "&") {
+async function installedFixture(
+  cliVersion: string,
+  suffix = "&",
+  name = "codex-security",
+) {
   const consumer = await directories.create(
     `published smoke %SystemRoot% ${suffix} `,
   );
-  const installedRoot = join(
-    consumer,
-    "node_modules",
-    "@openai",
-    "codex-security",
-  );
+  const installedRoot = join(consumer, "node_modules", "@openai", name);
   const bin = join(consumer, "node_modules", ".bin");
   await mkdir(installedRoot, { recursive: true });
   await mkdir(bin);
   await writeFile(
     join(installedRoot, "package.json"),
     JSON.stringify({
-      name: "@openai/codex-security",
+      name: "@openai/" + name,
       version: "99.1.2",
+      bin: { [name]: "bin/codex-security.mjs" },
     }),
   );
-  const shim = join(
-    bin,
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
+  const shim = join(bin, process.platform === "win32" ? name + ".cmd" : name);
   await writeFile(
     shim,
     process.platform === "win32"
@@ -46,9 +43,13 @@ async function installedFixture(cliVersion: string, suffix = "&") {
   return { consumer, shim };
 }
 
-test.each([undefined, "99.1.2"])(
-  "reports the failed install and cleanup for version %s",
-  async (version) => {
+test.each([
+  { name: "@openai/codex-security", version: undefined },
+  { name: "@openai/codex-security", version: "99.1.2" },
+  { name: "@openai/daybreak", version: "99.1.2" },
+])(
+  "reports the failed install and cleanup for $name@$version",
+  async ({ name, version }) => {
     const directory = await directories.create("published smoke npm ");
     const npm = join(directory, "npm-cli.js");
     const preload = join(directory, "cleanup-failure.cjs");
@@ -68,6 +69,7 @@ test.each([undefined, "99.1.2"])(
       "../scripts/smoke-published-package.mjs",
     );
     const args = ["--require", preload, script];
+    if (name === "@openai/daybreak") args.push("--daybreak");
     if (version) args.push(version);
     const result = await runCommand("node", args, {
       env: {
@@ -78,11 +80,53 @@ test.each([undefined, "99.1.2"])(
       },
     });
     expect(JSON.parse(result.stdout)).toContain(
-      "@openai/codex-security@" + (version ?? "latest"),
+      name + "@" + (version ?? "latest"),
     );
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Command failed:");
     expect(result.stderr).toContain("Synthetic cleanup failure");
+  },
+);
+
+test("rejects a Daybreak shim that advertises the legacy command", async () => {
+  const { consumer } = await installedFixture("99.1.2", "&", "daybreak");
+  await expect(
+    verifyInstalledPackage(consumer, process.env, "99.1.2", true),
+  ).rejects.toThrow("Usage: daybreak");
+});
+
+test.skipIf(process.platform === "win32")(
+  "stops the Daybreak release smoke on a failed firewall audit before launching installed code",
+  async () => {
+    const directory = await directories.create("daybreak firewall ");
+    const sfw = join(directory, "sfw");
+    await writeFile(
+      sfw,
+      '#!/bin/sh\necho "$@"\nif [ "$2" = audit ]; then exit 7; fi\n',
+      { mode: 0o755 },
+    );
+    const result = await runCommand(
+      "node",
+      [
+        join(import.meta.dirname, "../scripts/smoke-daybreak.mjs"),
+        "--audit",
+        "example.tgz",
+      ],
+      {
+        env: {
+          ...process.env,
+          PATH: directory + ":" + process.env["PATH"],
+          npm_config_offline: "true",
+        },
+      },
+    );
+    expect(result.status).toBe(1);
+    const [install, audit] = result.stdout.trim().split("\n");
+    expect(install).toContain("npm install");
+    expect(install).toContain("--ignore-scripts");
+    expect(install).toContain("--package-lock=true");
+    expect(audit).toBe("npm audit --omit=dev --audit-level=high");
+    expect(result.stderr).toContain("Command failed: sfw npm audit");
   },
 );
 

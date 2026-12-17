@@ -71,7 +71,7 @@ import {
 } from "./provider-profile.js";
 
 import {
-  NO_CREDENTIALS_MESSAGE,
+  noCredentialsMessage,
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
@@ -288,6 +288,7 @@ import {
   type OperationTelemetryEvent,
 } from "./operation-telemetry.js";
 import {
+  CLI_NAME,
   CODEX_EXECUTABLE_VERSION,
   CODEX_SDK_VERSION,
   VERSION,
@@ -4521,7 +4522,7 @@ export class CodexSecurity {
               ? "Retry after resolving the lead inputs"
               : "Resume when connected";
           failure = new ScanInterruptedError(
-            `${errorMessage(failure)}\n${next}: codex-security scans resume ${activeScan.id}`,
+            `${errorMessage(failure)}\n${next}: ${CLI_NAME} scans resume ${activeScan.id}`,
             scanDir,
             { cause: failure },
           );
@@ -5501,7 +5502,7 @@ export class CodexSecurity {
         nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
         if (!status.authenticated)
-          throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
+          throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
       }
       if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(

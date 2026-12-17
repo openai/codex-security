@@ -10,7 +10,11 @@ export function parseSubject(subject: string) {
     : { kind: "package" as const, ...parseDependencyPackage(subject) };
 }
 
-export function investigationSubject(subject: string, description?: string) {
+export function investigationSubject(
+  subject: string,
+  description: string | undefined,
+  cliName: string,
+) {
   const parsed = parseSubject(subject);
   if (parsed.kind === "advisory" && description === undefined)
     return { cve: parsed.id };
@@ -19,7 +23,7 @@ export function investigationSubject(subject: string, description?: string) {
       hypothesis: { package: subject.trim(), description: description.trim() },
     };
   throw new CodexSecurityError(
-    'Supply a CVE ID or a package with a vulnerability description. For example, cs validate --package npm:example "Potential issue in decode".',
+    `Supply a CVE ID or a package with a vulnerability description. For example, ${cliName} validate --package npm:example "Potential issue in decode".`,
   );
 }
 

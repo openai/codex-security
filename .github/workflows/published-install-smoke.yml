@@ -61,3 +61,7 @@ jobs:
         env:
           PUBLISHED_VERSION: ${{ inputs.version || 'latest' }}
         run: node sdk/typescript/scripts/smoke-published-package.mjs "$PUBLISHED_VERSION"
+      - name: Check the latest Daybreak release
+        if: github.event_name == 'schedule' && vars.PUBLISH_DAYBREAK == 'true'
+        shell: bash
+        run: node sdk/typescript/scripts/smoke-published-package.mjs --daybreak latest

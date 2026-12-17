@@ -17,7 +17,16 @@ export const CODEX_SDK_VERSION = PACKAGE_VERSIONS.sdk;
 export const CODEX_EXECUTABLE_VERSION = PACKAGE_VERSIONS.executable;
 export const BUNDLED_PLUGIN_VERSION = "0.1.95" as const;
 
-const PACKAGE_NAME = "@openai/codex-security";
+// The two npm packages share a build. Always update the package that owns
+// this module, even when both commands are installed or invoked via npx.
+export const PACKAGE_NAME = PACKAGE_VERSIONS.daybreak
+  ? "@openai/daybreak"
+  : "@openai/codex-security";
+export const CLI_NAME = PACKAGE_VERSIONS.daybreak
+  ? "daybreak"
+  : "codex-security";
+export const SHORT_CLI_NAME = PACKAGE_VERSIONS.daybreak ? "daybreak" : "cs";
+const productName = PACKAGE_VERSIONS.daybreak ? "Daybreak" : "Codex Security";
 const LATEST_PACKAGE = `${PACKAGE_NAME}@latest`;
 const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
 
@@ -132,7 +141,7 @@ function resolveUpdate(
         // A custom npm prefix on Windows keeps command shims beside node_modules.
         (modules >= 0 &&
           manifest === undefined &&
-          existsSync(join(directory, "codex-security.cmd")))));
+          existsSync(join(directory, `${CLI_NAME}.cmd`)))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
@@ -359,7 +368,7 @@ export async function checkForUpdate({
 
 export function formatUpdateNotice(notice: UpdateNotice): string {
   const lines = [
-    `Codex Security update available: ${notice.currentVersion} → ${notice.latestVersion}`,
+    `${productName} update available: ${notice.currentVersion} → ${notice.latestVersion}`,
     `Run: ${notice.command}`,
   ];
   const width = Math.max(...lines.map((line) => line.length));
@@ -399,7 +408,12 @@ function packageVersions(url: URL) {
     if (!isNonEmptyString(sdk) || !isNonEmptyString(executable)) {
       throw new Error("Codex dependencies must have non-empty versions");
     }
-    return { package: manifest.version, sdk, executable };
+    return {
+      daybreak: "name" in manifest && manifest.name === "@openai/daybreak",
+      package: manifest.version,
+      sdk,
+      executable,
+    };
   } catch (error) {
     throw new Error("Unable to read Codex Security package versions.", {
       cause: error,

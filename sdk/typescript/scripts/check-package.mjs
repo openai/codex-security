@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { packageDistFiles } from "./package-dist-files.mjs";
 import {
@@ -32,6 +33,8 @@ const PACKAGE_SMOKE_PROCESS_TIMEOUT_MS =
 
 const args = process.argv.slice(2);
 if (args[0] === "--") args.shift();
+const daybreak = args[0] === "--daybreak";
+if (daybreak) args.shift();
 const [
   archive,
   contractPath = new URL(
@@ -41,7 +44,7 @@ const [
 ] = args;
 if (archive === undefined || args.length > 2) {
   throw new Error(
-    "Usage: node scripts/check-package.mjs <npm-tarball> [plugin-contract]",
+    "Usage: node scripts/check-package.mjs [--daybreak] <npm-tarball> [plugin-contract]",
   );
 }
 
@@ -63,7 +66,12 @@ if (!storedArchive.matchesNpm)
 const npmManifest = storedArchive.npmFiles.get("package/package.json");
 const packageJson = JSON.parse(npmManifest.toString("utf8"));
 if (
-  packageJson.name !== "@openai/codex-security" ||
+  packageJson.name !==
+    (daybreak ? "@openai/daybreak" : "@openai/codex-security") ||
+  (daybreak &&
+    !isDeepStrictEqual(packageJson.bin, {
+      daybreak: "./bin/codex-security.mjs",
+    })) ||
   packageJson.license !== "Apache-2.0"
 ) {
   throw new Error("npm package does not contain the expected public metadata.");
@@ -317,12 +325,10 @@ assertPublicText(
 );
 
 if (args.length === 1) {
+  const smokeScript = daybreak ? "./smoke-daybreak.mjs" : "./smoke-package.mjs";
   const smoke = spawnSync(
     process.execPath,
-    [
-      fileURLToPath(new URL("./smoke-package.mjs", import.meta.url)),
-      archivePath,
-    ],
+    [fileURLToPath(new URL(smokeScript, import.meta.url)), archivePath],
     {
       stdio: "inherit",
       timeout: PACKAGE_SMOKE_PROCESS_TIMEOUT_MS,

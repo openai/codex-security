@@ -9,6 +9,7 @@ import {
   type SecurityPolicyOptions,
   type SecurityPolicyStage,
 } from "./security-policy.js";
+import { CLI_NAME } from "./version.js";
 
 type SignalName = "SIGINT" | "SIGTERM";
 type Output = { write(value: string): unknown };
@@ -114,7 +115,7 @@ export async function runPolicyCommand(
       },
       onStage: (stage) => write(STAGES[stage]),
       onWarning: (warning) =>
-        write(`codex-security: ${display(errorMessage(warning))}`),
+        write(`${CLI_NAME}: ${display(errorMessage(warning))}`),
       ...(interactive
         ? {
             answerQuestions: async (
@@ -153,7 +154,7 @@ export async function runPolicyCommand(
         controller.signal.throwIfAborted();
         diff = "Preview unavailable. Review the saved draft.";
         write(
-          `codex-security: Could not preview the policy: ${display(errorMessage(error))}`,
+          `${CLI_NAME}: Could not preview the policy: ${display(errorMessage(error))}`,
         );
       }
       const preview = [
@@ -215,7 +216,7 @@ export async function runPolicyCommand(
         : signal === "SIGTERM"
           ? "Policy generation terminated by SIGTERM."
           : display(errorMessage(error));
-    write(`codex-security: ${message}`);
+    write(`${CLI_NAME}: ${message}`);
     if (outputDir !== undefined)
       write(`Saved artifacts: ${display(outputDir)}`);
     return {
@@ -228,7 +229,7 @@ export async function runPolicyCommand(
       await security?.close();
     } catch (error) {
       write(
-        `codex-security: Could not clean up the policy runtime: ${display(errorMessage(error))}`,
+        `${CLI_NAME}: Could not clean up the policy runtime: ${display(errorMessage(error))}`,
       );
     }
   }
