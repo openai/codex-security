@@ -7986,6 +7986,9 @@ export function scanCodexHome(environment: ProcessEnvironment): string {
 }
 
 /** @internal */
-export { scanAuthentication, selectedScanEnvironment, withoutCodexHome };
-/** @internal */
-export { scanHelperEnvironment } from "./scan-environment.js";
+export {
+  scanAuthentication,
+  scanHelperEnvironment,
+  selectedScanEnvironment,
+  withoutCodexHome,
+} from "./scan-environment.js";
