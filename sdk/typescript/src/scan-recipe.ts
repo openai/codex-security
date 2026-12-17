@@ -18,46 +18,74 @@ import { savedTargetSchema } from "./target-schema.js";
 import { DiffTarget, type ScanTarget } from "./targets.js";
 import { isNonEmptyString } from "./value.js";
 
-// Saved recipes use the historical failOnSeverity spelling, plus a nested Deep table.
-const settings = ScanSettingsSchema.shape;
-const savedSettings = z.object({
-  mode: settings.mode.unwrap(),
-  leadSources: settings.leadSources,
-  failOnSeverity: settings.failureSeverity,
-  maxCostUsd: settings.maxCostUsd,
-  maxTimeMinutes: settings.maxTimeMinutes,
-  excludePaths: settings.excludePaths,
-  deepScan: DeepScanSettingsSchema.optional(),
-  ownerSuggestions: settings.ownerSuggestions,
-  cyberAccessProgram: settings.cyberAccessProgram,
-  auth: settings.auth,
-  leadWorkers: settings.leadWorkers,
-  onLeadResolutionFailure: settings.onLeadResolutionFailure,
-});
-
-const invalidSettings: Readonly<Record<string, string>> = {
-  mode: "an invalid mode",
-  leadSources: "invalid scan inputs",
-  failOnSeverity: "an invalid severity policy",
-  maxCostUsd: "an invalid cost limit",
-  maxTimeMinutes: "an invalid investigation time limit",
-  excludePaths: "an invalid excluded paths",
-  deepScan: "invalid deep scan settings",
-  ownerSuggestions: "an invalid owner suggestions setting",
-  cyberAccessProgram: "an invalid Cyber access program",
-  auth: "an invalid authentication choice",
-  leadWorkers:
-    "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
-  onLeadResolutionFailure: "an invalid lead resolution failure policy",
-} satisfies Record<keyof typeof savedSettings.shape, string>;
-
 function invalidRecipe(detail: string): never {
   throw new CodexSecurityError(`The saved scan recipe ${detail}.`);
 }
 
+// Only replay settings explicitly saved for this purpose. In particular a
+// recipe cannot grant access to prompt files or external dependency sources.
+function field<T>(schema: z.ZodType<T>, error: string) {
+  return schema.catch(() => invalidRecipe(`contains ${error}`));
+}
+const settings = ScanSettingsSchema.shape;
+const savedSettings = z.object({
+  mode: field(settings.mode.unwrap(), "an invalid mode"),
+  leadSources: field(settings.leadSources, "invalid scan inputs"),
+  failOnSeverity: field(settings.failureSeverity, "an invalid severity policy"),
+  maxCostUsd: field(settings.maxCostUsd, "an invalid cost limit"),
+  maxTimeMinutes: field(
+    settings.maxTimeMinutes,
+    "an invalid investigation time limit",
+  ),
+  excludePaths: field(settings.excludePaths, "an invalid excluded paths"),
+  knowledgeBasePaths: field(
+    settings.knowledgeBasePaths.nullable(),
+    "invalid knowledge base paths",
+  ),
+  deepScan: field(
+    DeepScanSettingsSchema.optional(),
+    "invalid deep scan settings",
+  ),
+  ownerSuggestions: field(
+    settings.ownerSuggestions,
+    "an invalid owner suggestions setting",
+  ),
+  cyberAccessProgram: field(
+    settings.cyberAccessProgram,
+    "an invalid Cyber access program",
+  ),
+  auth: field(
+    settings.auth.default(DEFAULT_SCAN_AUTH),
+    "an invalid authentication choice",
+  ),
+  leadWorkers: field(
+    settings.leadWorkers,
+    "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
+  ),
+  onLeadResolutionFailure: field(
+    settings.onLeadResolutionFailure,
+    "an invalid lead resolution failure policy",
+  ),
+  safetyIdentifier: field(z.string().optional(), "invalid launch settings"),
+  postScanPrompt: field(settings.postScanPrompt, "invalid launch settings"),
+});
+
 function replayTarget(value: unknown): ScanTarget {
+  if (!isRecord(value)) invalidRecipe("contains no target");
   const parsed = savedTargetSchema.safeParse(value);
-  if (!parsed.success) invalidRecipe("contains an invalid target or paths");
+  if (!parsed.success) {
+    const key = parsed.error.issues[0]?.path[0];
+    if (key === "baseRef" || key === "base")
+      invalidRecipe("has an invalid Git base");
+    if (key === "headRef") invalidRecipe("has an invalid Git head");
+    if (
+      key === "paths" &&
+      (!Array.isArray(value["paths"]) ||
+        !value["paths"].every(isNonEmptyString))
+    )
+      invalidRecipe("contains invalid paths");
+    invalidRecipe("contains an invalid target");
+  }
   const target = parsed.data;
   switch (target.kind) {
     case "repository":
@@ -94,59 +122,34 @@ export async function prepareScanArgumentsFromRecipe(
     dependencySource?: string[];
   } = {},
 ) {
-  if (recipe === undefined || !isRecord(recipe)) {
+  if (!isRecord(recipe))
     throw new CodexSecurityError(
       "This scan does not have a saved launch recipe.",
     );
-  }
-  const requiresRerunPrompt =
-    operation === "rerun" && recipe["requiresScanPrompt"] === true;
-  if (requiresRerunPrompt && scanPromptFile === undefined) {
+  const rerun = operation === "rerun";
+  const requiresPrompt = rerun && recipe["requiresScanPrompt"] === true;
+  if (requiresPrompt && scanPromptFile === undefined)
     throw new CodexSecurityError(
       "This scan used additional instructions. Supply --scan-prompt-file to rerun it.",
     );
-  }
   if (
     recipe["validationMode"] === "custom" &&
     validationPromptFile === undefined
-  ) {
+  )
     throw new CodexSecurityError(
       "This scan used custom validation. Supply --validation-prompt-file to rerun it.",
     );
-  }
-  const repository = recipe["repository"];
-  if (!isNonEmptyString(repository)) {
+  const { repository, config, pluginVersion } = recipe;
+  if (!isNonEmptyString(repository))
     invalidRecipe("does not contain a repository");
-  }
   const target = replayTarget(recipe["target"]);
-  const knowledgeBasePaths = recipe["knowledgeBasePaths"] ?? [];
-  if (
-    !Array.isArray(knowledgeBasePaths) ||
-    !knowledgeBasePaths.every(isNonEmptyString)
-  ) {
-    invalidRecipe("contains invalid knowledge base paths");
-  }
-  const parsed = savedSettings.safeParse(recipe);
-  if (!parsed.success) {
-    const key = parsed.error.issues[0]?.path[0];
-    invalidRecipe(
-      `contains ${invalidSettings[String(key)] ?? "invalid settings"}`,
-    );
-  }
   const {
-    mode,
     leadSources,
     failOnSeverity: failureSeverity,
-    maxCostUsd,
-    maxTimeMinutes,
-    excludePaths,
-    ownerSuggestions,
-    cyberAccessProgram,
-    auth,
     deepScan,
-    leadWorkers,
-    onLeadResolutionFailure,
-  } = parsed.data;
+    knowledgeBasePaths,
+    ...options
+  } = savedSettings.parse(recipe);
   if (
     recipe["dependencySourcesSha256"] !== undefined &&
     !dependencySource?.length
@@ -154,90 +157,52 @@ export async function prepareScanArgumentsFromRecipe(
     throw new CodexSecurityError(
       `Supply --dependency-source again to ${operation} this scan with external dependencies.`,
     );
-  const config = recipe["config"];
-  if (config === undefined || !isRecord(config)) {
-    invalidRecipe("contains invalid configuration");
-  }
+  if (!isRecord(config)) invalidRecipe("contains invalid configuration");
   if (
     recipe["deepScanResolved"] === true &&
     DEEP_SCAN_SETTINGS.some(([name]) => deepScan?.[name] === undefined)
-  ) {
+  )
     invalidRecipe("is missing resolved deep scan settings");
-  }
-  if (
-    mode !== "deep" &&
-    deepScan !== undefined &&
-    Object.keys(deepScan).length > 0
-  ) {
+  if (options.mode !== "deep" && deepScan && Object.keys(deepScan).length)
     invalidRecipe("contains deep scan settings for a standard scan");
-  }
-  const safetyIdentifier = recipe["safetyIdentifier"];
-  const postScanPrompt = recipe["postScanPrompt"];
-  const severityRubric =
-    operation === "rerun"
-      ? severityRubricSchema.optional().parse(recipe["severityRubric"])
-      : undefined;
-  if (
-    (safetyIdentifier !== undefined && typeof safetyIdentifier !== "string") ||
-    (postScanPrompt !== undefined && typeof postScanPrompt !== "string")
-  ) {
-    invalidRecipe("contains invalid launch settings");
-  }
   const scanPrompt =
-    operation === "resume" && typeof userContext === "string"
-      ? userContext
-      : undefined;
+    !rerun && typeof userContext === "string" ? userContext : undefined;
   const prompts = await resolveScanPrompts(
-    { scanPrompt, scanPromptFile, validationPromptFile },
+    { ...options, scanPrompt, scanPromptFile, validationPromptFile },
     repository,
     directory,
   );
-  if (requiresRerunPrompt && !prompts.scanPrompt?.trim()) {
+  if (requiresPrompt && !prompts.scanPrompt?.trim())
     throw new CodexSecurityError(
       "This scan used additional instructions. The --scan-prompt-file must not be empty.",
     );
-  }
-  const replayConfig = await restoreProviderProfile(
+  const overrides = await restoreProviderProfile(
     config,
     recipe["providerProfile"],
     environment,
   );
+  const inputPath = (path: string) => resolveInputPath(path, directory);
   return {
-    repository,
-    auth: auth ?? DEFAULT_SCAN_AUTH,
-    cyberAccessProgram,
-    ownerSuggestions,
-    excludePaths,
-    ...(severityRubric === undefined ? {} : { severityRubric }),
-    target,
-    leadSources: leadSources && resolveLeadSources(leadSources, directory),
-    dependencySources: dependencySource?.map((path) =>
-      resolveInputPath(path, directory),
-    ),
-    leadWorkers,
-    onLeadResolutionFailure,
-    knowledgeBasePaths: knowledgeBasePaths.map((path) =>
-      resolveInputPath(path, directory),
-    ),
+    ...options,
     ...prompts,
-    safetyIdentifier,
-    postScanPrompt,
-    mode,
     ...deepScan,
-    archiveExisting: false,
-    codexOverrides: Object.hasOwn(replayConfig, "approval_policy")
-      ? replayConfig
-      : { ...replayConfig, approval_policy: "never" },
+    repository,
+    target,
     failureSeverity,
-    maxCostUsd,
-    maxTimeMinutes,
+    leadSources: leadSources && resolveLeadSources(leadSources, directory),
+    dependencySources: dependencySource?.map(inputPath),
+    knowledgeBasePaths: (knowledgeBasePaths ?? []).map(inputPath),
+    archiveExisting: false,
+    codexOverrides: { approval_policy: "never", ...overrides },
     dryRun: false,
-    ...(recipe["mock"] === true ? { mock: true } : {}),
+    ...(recipe["mock"] === true && { mock: true }),
     scanInputs: recipe["scanInputs"],
+    ...(rerun &&
+      recipe["severityRubric"] !== undefined && {
+        severityRubric: severityRubricSchema.parse(recipe["severityRubric"]),
+      }),
     // Resumes use the installed engine with the saved checkpoints.
     expectedPluginVersion:
-      operation === "rerun" && typeof recipe["pluginVersion"] === "string"
-        ? recipe["pluginVersion"]
-        : undefined,
+      rerun && typeof pluginVersion === "string" ? pluginVersion : undefined,
   };
 }

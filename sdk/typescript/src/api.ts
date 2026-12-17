@@ -53,7 +53,7 @@ import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
@@ -161,7 +161,6 @@ import {
   resolveDeepScanConfig,
   writeDeepScanConfig,
   type DeepScanSources,
-  type WorkerRuntime,
   type ResolvedDeepScanConfig,
 } from "./deep-config.js";
 import {
@@ -1856,24 +1855,23 @@ export class CodexSecurity {
         ? await planOutputArchive(inputs.outputDir)
         : null;
     this.#requireOpen();
+    const { mode, excludePaths, deepScanConfiguration: deep } = inputs;
+    const { knowledgeBasePaths, maxCostUsd } = options;
+    const maxTimeMinutes = deep
+      ? deep.settings.maxTimeHours * 60
+      : options.maxTimeMinutes;
     return {
       repository: inputs.repository,
       target: inputs.target,
-      ...(inputs.excludePaths?.length
-        ? { excludePaths: inputs.excludePaths }
-        : {}),
-      mode: inputs.mode,
+      ...(excludePaths?.length && { excludePaths }),
+      mode,
       ...inputs.leads?.preview,
-      ...inputs.deepScanConfiguration?.settings,
-      ...(inputs.deepScanConfiguration === undefined
-        ? {}
-        : { deepScanSources: inputs.deepScanConfiguration.sources }),
-      ...(options.knowledgeBasePaths?.length
-        ? { knowledgeBasePaths: options.knowledgeBasePaths }
-        : {}),
+      ...deep?.settings,
+      ...(deep && { deepScanSources: deep.sources }),
+      ...(knowledgeBasePaths?.length && { knowledgeBasePaths }),
       outputDir: inputs.outputDir,
       stateDirectory: inputs.stateDirectory,
-      ...(archiveDir === null ? {} : { archiveDir }),
+      ...(archiveDir !== null && { archiveDir }),
       authentication: scanAuthentication(
         this.#dependencies.environment,
         options.auth,
@@ -1881,21 +1879,10 @@ export class CodexSecurity {
         true,
       ),
       ...model,
-      ...(typeof modelProvider === "string" ? { modelProvider } : {}),
-      ...(localScan &&
-        inputs.mode === "standard" &&
-        standardThreadPreview(resolved)),
-      ...(options.maxCostUsd === undefined
-        ? {}
-        : { maxCostUsd: options.maxCostUsd }),
-      ...(inputs.deepScanConfiguration !== undefined
-        ? {
-            maxTimeMinutes:
-              inputs.deepScanConfiguration.settings.maxTimeHours * 60,
-          }
-        : options.maxTimeMinutes === undefined
-          ? {}
-          : { maxTimeMinutes: options.maxTimeMinutes }),
+      ...(typeof modelProvider === "string" && { modelProvider }),
+      ...(localScan && mode === "standard" && standardThreadPreview(resolved)),
+      ...(maxCostUsd !== undefined && { maxCostUsd }),
+      ...(maxTimeMinutes !== undefined && { maxTimeMinutes }),
     };
   }
 
@@ -2375,14 +2362,10 @@ export class CodexSecurity {
       completedScan: unknown,
       turnStatus: "completed" | "failed" | "interrupted",
     ): Promise<void> => {
-      const measuredUsage = isRecord(completedScan)
-        ? completedScan["usage"]
-        : undefined;
-      const usageCompletion = isRecord(measuredUsage)
-        ? measuredUsage["completion"]
-        : undefined;
+      const usage = asRecord(asRecord(completedScan)?.["usage"]);
+      const usageCompletion = asRecord(usage?.["completion"]);
       if (
-        isRecord(usageCompletion) &&
+        usageCompletion &&
         usageCompletion["finalized"] === false &&
         typeof usageCompletion["threadId"] === "string" &&
         typeof usageCompletion["turnId"] === "string"
@@ -2477,9 +2460,10 @@ export class CodexSecurity {
         authentication,
         approvalPolicy,
       } = session;
+      const gitEnvironment = scanGitEnvironment(session, options.auth);
       let git: InspectedExecutable = {
         executable: null,
-        environment: scanGitEnvironment(session, options.auth),
+        environment: gitEnvironment,
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
@@ -2556,29 +2540,17 @@ export class CodexSecurity {
       checkOpen();
 
       const workerProviderEnvironment = {
-        ...withoutProviderKeys(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            modelProvider,
-            session.providerEnvKey,
-          ),
-        ),
-        ...(session.apiKey === null
-          ? {}
-          : {
-              [session.providerEnvKey ?? "CODEX_API_KEY"]: session.apiKey,
-            }),
+        ...gitEnvironment,
+        ...(session.apiKey !== null && {
+          [session.providerEnvKey ?? "CODEX_API_KEY"]: session.apiKey,
+        }),
       };
-      const workerRuntime = selectedWorkerRuntimeConfig(
-        effectiveConfig,
-        modelProvider,
-        scanDir,
-        workerProviderEnvironment,
-        session.nativeProviderEnvironment,
-        runtime.providerProfile,
-      );
-      const workerRuntimeConfig = workerRuntime.config;
+      const { configuredEnvironment, config: workerRuntimeConfig } =
+        selectedWorkerRuntimeConfig(
+          session,
+          scanDir,
+          workerProviderEnvironment,
+        );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
         typeof sqliteHome === "string" ? { CODEX_SQLITE_HOME: sqliteHome } : {};
@@ -2594,11 +2566,25 @@ export class CodexSecurity {
       if (deepScanConfiguration !== undefined) {
         // Provider definitions stay in the private native profile.
         const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
+        const environment = {
+          ...(session.nativeProviderEnvironment ??
+            declaredProviderEnvironment(
+              model_providers,
+              workerProviderEnvironment,
+            )),
+          ...runtime.providerProfile?.environment,
+        };
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
           {
-            ...workerRuntime,
+            nativeProfile: runtime.providerProfile?.name,
+            environment: Object.keys(environment).length
+              ? environment
+              : z
+                  .record(z.string(), z.string())
+                  .optional()
+                  .parse(configuredEnvironment),
             config: workspacePolicyConfig(
               workerSnapshot,
               session.apiKey,
@@ -2983,11 +2969,12 @@ export class CodexSecurity {
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
       const recipe = {
-        ...scanRecipe(expectation, {
-          config: recipeConfig,
-          options,
-          knowledgeBasePaths: knowledgeBase?.sources,
-          deepScan: deepScanConfiguration?.settings,
+        ...scanRecipe(expectation, options),
+        config: recipeConfig,
+        knowledgeBasePaths: knowledgeBase?.sources,
+        ...(deepScanConfiguration && {
+          deepScan: deepScanConfiguration.settings,
+          deepScanResolved: true,
         }),
         providerProfile: savedProviderProfile && {
           name: savedProviderProfile.name,
@@ -3587,20 +3574,13 @@ export class CodexSecurity {
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
-        ...(knowledgeBase === null
-          ? {}
-          : { CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase.path }),
-        ...(runtime.configPath === undefined
-          ? {}
-          : { CODEX_SECURITY_CONFIG_PATH: runtime.configPath }),
-        ...(mode !== "deep" || runtime.deepScanConfigPath === undefined
-          ? {}
-          : {
-              [DEEP_SCAN_CONFIG_PATH_ENVIRONMENT]: runtime.deepScanConfigPath,
-            }),
-        ...(targetPathsFile === null
-          ? {}
-          : { CODEX_SECURITY_TARGET_PATHS_FILE: targetPathsFile }),
+        ...definedEnvironment({
+          CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase?.path,
+          CODEX_SECURITY_CONFIG_PATH: runtime.configPath,
+          [DEEP_SCAN_CONFIG_PATH_ENVIRONMENT]:
+            mode === "deep" ? runtime.deepScanConfigPath : undefined,
+          CODEX_SECURITY_TARGET_PATHS_FILE: targetPathsFile ?? undefined,
+        }),
       };
       const { codex, environment, codexOptions } =
         await this.#createSessionCodex(
@@ -4372,21 +4352,6 @@ export class CodexSecurity {
           const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
           const inferenceFeatures = inferenceRuntimeConfig["features"];
           if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
-          const inferenceOptions = {
-            environment,
-            nativeProfile: runtime.providerProfile,
-            config: {
-              codexOverrides: {
-                ...scanPreflightCodexConfig(
-                  resolveCodexProfile(session.sessionConfig),
-                ),
-                ...inferenceRuntimeConfig,
-              },
-            },
-            model,
-            cyberAccessProgram,
-            signal,
-          };
           await matchCompletedScan({
             scanId,
             repository: repo,
@@ -4406,7 +4371,19 @@ export class CodexSecurity {
                   nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
-            ...inferenceOptions,
+            environment,
+            nativeProfile: runtime.providerProfile,
+            config: {
+              codexOverrides: {
+                ...scanPreflightCodexConfig(
+                  resolveCodexProfile(session.sessionConfig),
+                ),
+                ...inferenceRuntimeConfig,
+              },
+            },
+            model,
+            cyberAccessProgram,
+            signal,
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
@@ -5281,32 +5258,21 @@ export class CodexSecurity {
       process.platform === "win32" && command === "scan"
         ? runtimePaths["CODEX_SECURITY_REPOSITORY"]
         : undefined;
-    const leadsReadRoot = runtimePaths["CODEX_SECURITY_LEAD_INDEX"];
+    const readRoots = [
+      sourceReadRoot,
+      ...(process.platform === "win32" ? (dependencySources ?? []) : []),
+      runtimePaths["CODEX_SECURITY_LEAD_INDEX"],
+      pluginReadRoot,
+    ].filter((root) => root !== undefined);
     // This snapshot outlives a Deep Scan when the client reuses its runtime.
-    if (
-      runtime.deepScanConfigPath !== undefined ||
-      leadsReadRoot !== undefined ||
-      pluginReadRoot !== undefined ||
-      sourceReadRoot !== undefined
-    ) {
+    if (runtime.deepScanConfigPath !== undefined || readRoots.length) {
       configOverrides = [
         `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
           ":root": "read",
           ":workspace_roots": "write",
-          ...(sourceReadRoot !== undefined
-            ? { [sourceReadRoot]: { ".": "read" } }
-            : {}),
-          ...(process.platform === "win32" && dependencySources?.length
-            ? Object.fromEntries(
-                dependencySources.map((root) => [root, { ".": "read" }]),
-              )
-            : {}),
-          ...(leadsReadRoot !== undefined
-            ? { [leadsReadRoot]: { ".": "read" } }
-            : {}),
-          ...(pluginReadRoot === undefined
-            ? {}
-            : { [pluginReadRoot]: { ".": "read" } }),
+          ...Object.fromEntries(
+            readRoots.map((root) => [root, { ".": "read" }]),
+          ),
           [runtimeHome]: { ".": "deny" },
           ...(runtime.deepScanConfigPath !== undefined &&
           runtime.deepScanConfigDirectory === undefined
@@ -5878,11 +5844,9 @@ export class CodexSecurity {
         JSON.stringify({
           scanId: requestedScanId,
           recipe: {
-            ...scanRecipe(expectation, {
-              config: { model },
-              options,
-              knowledgeBasePaths: options.knowledgeBasePaths,
-            }),
+            ...scanRecipe(expectation, options),
+            config: { model },
+            knowledgeBasePaths: options.knowledgeBasePaths,
             mock: true,
           },
           surface: this.#surface,
@@ -6878,27 +6842,21 @@ function scanRegistration(
   scanDir: string,
   stateDirectory: string,
 ) {
-  const registeredScanId = registration["scanId"];
-  const targetId = registration["targetId"];
-  const contract = registration["contract"];
-  const contractTarget = isRecord(contract) ? contract["target"] : undefined;
-  const allowedKinds = isRecord(contractTarget)
-    ? contractTarget["allowedKinds"]
-    : undefined;
+  const { scanId, targetId, targetRevision: registeredRevision } = registration;
+  const contract = asRecord(registration["contract"]);
+  const target = asRecord(contract?.["target"]);
+  const allowedKinds = target?.["allowedKinds"];
   const targetKind: unknown =
     Array.isArray(allowedKinds) && allowedKinds.length === 1
       ? allowedKinds[0]
       : undefined;
-  const diffTarget = isRecord(contract) ? contract["diffTarget"] : undefined;
+  const diff = asRecord(contract?.["diffTarget"]);
   const snapshotDigest =
-    targetKind === "git_diff" && isRecord(diffTarget)
-      ? diffTarget["contentDigest"]
-      : isRecord(contractTarget)
-        ? contractTarget["requiredSnapshotDigest"]
-        : undefined;
-  const registeredRevision = registration["targetRevision"];
+    targetKind === "git_diff" && diff
+      ? diff["contentDigest"]
+      : target?.["requiredSnapshotDigest"];
   if (
-    typeof registeredScanId !== "string" ||
+    typeof scanId !== "string" ||
     typeof targetId !== "string" ||
     registration["scanDir"] !== scanDir ||
     typeof targetKind !== "string" ||
@@ -6923,7 +6881,7 @@ function scanRegistration(
     snapshotDigest,
     registeredRevision,
     launch: {
-      scanId: registeredScanId,
+      scanId,
       outputDirectory: scanDir,
       stateDirectory,
     },
@@ -6932,36 +6890,17 @@ function scanRegistration(
 
 function scanRecipe(
   expectation: ScanExpectation & Pick<LocalScanInputs, "target">,
-  settings: {
-    config: JsonObject;
-    options: ScanSettings;
-    knowledgeBasePaths?: string[];
-    deepScan?: Required<DeepScanOptions>;
-  },
+  options: ScanSettings,
 ) {
-  const { repository, target, mode, repositoryRevision, pluginVersion } =
-    expectation;
-  const { config, options, knowledgeBasePaths, deepScan } = settings;
   return {
-    repository,
-    target,
-    mode,
-    repositoryRevision: repositoryRevision ?? undefined,
-    pluginVersion,
-    config,
-    excludePaths: options.excludePaths?.length
-      ? options.excludePaths
-      : undefined,
+    ...expectation,
+    repositoryRevision: expectation.repositoryRevision ?? undefined,
     ownerSuggestions: options.ownerSuggestions,
     auth: options.auth,
     cyberAccessProgram: options.cyberAccessProgram,
     failOnSeverity: options.failureSeverity,
-    knowledgeBasePaths,
     maxCostUsd: options.maxCostUsd,
     maxTimeMinutes: options.maxTimeMinutes,
-    ...(deepScan === undefined
-      ? {}
-      : { deepScan: { ...deepScan }, deepScanResolved: true }),
   };
 }
 
@@ -7617,75 +7556,88 @@ export function scanPreflightCodexConfig(
     !/[\u0000-\u001f\u007f]/u.test(value);
   const safeProfileName = (value: unknown): value is string =>
     safeString(value) && /^[A-Za-z0-9_-]+$/u.test(value);
-  const capabilityFeatures = (value: unknown): JsonObject => {
-    if (!isRecord(value)) return {};
-    const result: JsonObject = {};
-    for (const key of [
-      "goals",
-      "multi_agent",
-      "enable_fanout",
-      ...DAYBREAK_FEATURES,
-      "shell_tool",
-      "unified_exec",
-    ]) {
-      if (typeof value[key] === "boolean") result[key] = value[key];
-    }
-    const multiAgent = value["multi_agent_v2"];
-    if (typeof multiAgent === "boolean") {
-      result["multi_agent_v2"] = multiAgent;
-    } else if (isRecord(multiAgent)) {
-      const sanitized: JsonObject = {};
-      if (typeof multiAgent["enabled"] === "boolean") {
-        sanitized["enabled"] = multiAgent["enabled"];
-      }
-      const capacity = multiAgent["max_concurrent_threads_per_session"];
-      if (safeInteger(capacity)) {
-        sanitized["max_concurrent_threads_per_session"] = capacity;
-      }
-      if (Object.keys(sanitized).length > 0) {
-        result["multi_agent_v2"] = sanitized;
+  function select(
+    source: unknown,
+    keys: readonly string[],
+    valid: (value: unknown) => value is JsonObject[string],
+  ) {
+    const selected: JsonObject = {};
+    if (isRecord(source)) {
+      for (const key of keys) {
+        const value = source[key];
+        if (valid(value)) selected[key] = value;
       }
     }
-    const codeMode = value["code_mode"];
-    if (typeof codeMode === "boolean" || isRecord(codeMode)) {
-      result["code_mode"] = structuredClone(codeMode) as JsonObject[string];
-    }
-    return result;
-  };
-  const copyWorkerSettings = (result: JsonObject, source: JsonObject): void => {
-    for (const key of [
-      ...MODEL_FILE_SETTINGS,
-      "model_verbosity",
-      "web_search",
-    ]) {
-      const value = source[key];
-      if (typeof value === "string") result[key] = value;
-    }
-  };
-  const executionConfig = (source: JsonObject): JsonObject => {
-    const result: JsonObject = {};
+    return selected;
+  }
+  const isFlag = (value: unknown) => typeof value === "boolean";
+  // Workers inherit these settings from the effective profile, even if the
+  // profile name itself cannot be stored in a model-readable recipe.
+  function workerSettings(source: JsonObject) {
+    return {
+      ...select(
+        source,
+        [...MODEL_FILE_SETTINGS, "model_verbosity", "web_search"],
+        (value) => typeof value === "string",
+      ),
+      ...select(
+        source,
+        ["model_reasoning_summary", "service_tier"],
+        safeString,
+      ),
+      ...select(source, ["daybreak"], isFlag),
+    };
+  }
+  function workerFeatures(value: JsonObject[string] | undefined) {
+    const flags = select(
+      value,
+      [...DAYBREAK_FEATURES, "shell_tool", "unified_exec", "code_mode"],
+      isFlag,
+    );
+    const codeMode = isRecord(value) ? value["code_mode"] : undefined;
+    if (isRecord(codeMode)) flags["code_mode"] = structuredClone(codeMode);
+    return flags;
+  }
+  function executionConfig(
+    source: JsonObject,
+    effective?: JsonObject,
+  ): JsonObject {
+    const result: JsonObject = {
+      ...select(
+        source,
+        ["model", "model_reasoning_effort", "model_provider"],
+        safeString,
+      ),
+      ...workerSettings(source),
+      ...(effective && workerSettings(effective)),
+    };
     // OTel exporters can contain credentials. Native runtime settings retain
     // them; model-readable preflight files and saved recipes must not.
     for (const key of ["analytics", "responses_api_metadata"]) {
       if (Object.hasOwn(source, key))
         result[key] = structuredClone(source[key]!);
     }
-    if (typeof source["daybreak"] === "boolean") {
-      result["daybreak"] = source["daybreak"];
-    }
-    for (const key of [
-      "model",
-      "model_reasoning_effort",
-      "model_reasoning_summary",
-      "model_provider",
-      "service_tier",
-    ]) {
-      const value = source[key];
-      if (safeString(value)) result[key] = value;
-    }
-    copyWorkerSettings(result, source);
-    const features = capabilityFeatures(source["features"]);
-    if (Object.keys(features).length > 0) result["features"] = features;
+    const original = source["features"];
+    const features: JsonObject = {
+      ...select(
+        original,
+        ["goals", "multi_agent", "enable_fanout", "multi_agent_v2"],
+        isFlag,
+      ),
+      ...workerFeatures(original),
+      ...(effective && workerFeatures(effective["features"])),
+    };
+    const multiAgent = asRecord(original)?.["multi_agent_v2"];
+    const limits = {
+      ...select(multiAgent, ["enabled"], isFlag),
+      ...select(
+        multiAgent,
+        ["max_concurrent_threads_per_session"],
+        safeInteger,
+      ),
+    };
+    if (Object.keys(limits).length) features["multi_agent_v2"] = limits;
+    if (Object.keys(features).length) result["features"] = features;
     const skills = source["skills"];
     if (isRecord(skills) && Array.isArray(skills["config"])) {
       result["skills"] = {
@@ -7698,66 +7650,33 @@ export function scanPreflightCodexConfig(
         ),
       };
     }
-    const agents = source["agents"];
-    if (isRecord(agents)) {
-      const sanitized: JsonObject = {};
-      for (const key of ["max_threads", "max_depth"]) {
-        const value = agents[key];
-        if (safeInteger(value)) sanitized[key] = value;
-      }
-      if (Object.keys(sanitized).length > 0) result["agents"] = sanitized;
-    }
-    const multiagent = source["multiagent_config"];
-    if (isRecord(multiagent) && safeInteger(multiagent["max_concurrency"])) {
-      result["multiagent_config"] = {
-        max_concurrency: multiagent["max_concurrency"],
-      };
-    }
+    const agents = select(
+      source["agents"],
+      ["max_threads", "max_depth"],
+      safeInteger,
+    );
+    if (Object.keys(agents).length) result["agents"] = agents;
+    const concurrency = select(
+      source["multiagent_config"],
+      ["max_concurrency"],
+      safeInteger,
+    );
+    if (Object.keys(concurrency).length)
+      result["multiagent_config"] = concurrency;
     return result;
-  };
-  const result = executionConfig(
-    safeProfileName(config["profile"]) ? config : resolved,
-  );
-  // Keep effective execution settings even when preflight filters the profile name.
-  copyWorkerSettings(result, resolved);
-  for (const key of ["model_reasoning_summary", "service_tier"]) {
-    const value = resolved[key];
-    if (safeString(value)) result[key] = value;
   }
-  if (typeof resolved["daybreak"] === "boolean") {
-    result["daybreak"] = resolved["daybreak"];
-  }
-  const resolvedFeatures = capabilityFeatures(resolved["features"]);
-  for (const key of [
-    "code_mode",
-    ...DAYBREAK_FEATURES,
-    "shell_tool",
-    "unified_exec",
-  ]) {
-    if (resolvedFeatures[key] !== undefined) {
-      result["features"] = {
-        ...(isRecord(result["features"]) ? result["features"] : {}),
-        [key]: resolvedFeatures[key],
-      };
-    }
-  }
-  const profileName = config["profile"];
-  const profiles = config["profiles"];
-  const selectedProfile =
-    safeProfileName(profileName) &&
-    isRecord(profiles) &&
-    isRecord(profiles[profileName])
-      ? profileName
-      : undefined;
-  if (selectedProfile !== undefined) {
-    result["profile"] = selectedProfile;
-  }
+  const result = safeProfileName(config["profile"])
+    ? executionConfig(config, resolved)
+    : executionConfig(resolved);
+  const { profile: profileName, profiles } = config;
   if (isRecord(profiles)) {
+    if (safeProfileName(profileName) && isRecord(profiles[profileName]))
+      result["profile"] = profileName;
     const sanitized: JsonObject = {};
     for (const [name, profile] of Object.entries(profiles)) {
       if (!safeProfileName(name) || !isRecord(profile)) continue;
       const projected = executionConfig(profile as JsonObject);
-      if (Object.keys(projected).length === 0 && name !== selectedProfile)
+      if (Object.keys(projected).length === 0 && name !== result["profile"])
         continue;
       sanitized[name] = projected;
     }
@@ -7769,21 +7688,14 @@ export function scanPreflightCodexConfig(
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
   } else if (isBedrockProvider(modelProvider)) {
-    const providers = resolved["model_providers"];
-    const provider = isRecord(providers) ? providers[modelProvider] : undefined;
-    const aws = isRecord(provider) ? provider["aws"] : undefined;
-    if (isRecord(aws)) {
-      const sanitized: JsonObject = {};
-      for (const key of ["region", "profile"]) {
-        const value = aws[key];
-        if (safeString(value)) sanitized[key] = value;
-      }
-      if (Object.keys(sanitized).length > 0) {
-        result["model_providers"] = {
-          [modelProvider]: { aws: sanitized },
-        };
-      }
-    }
+    const provider = asRecord(resolved["model_providers"])?.[modelProvider];
+    const aws = select(
+      asRecord(provider)?.["aws"],
+      ["region", "profile"],
+      safeString,
+    );
+    if (Object.keys(aws).length)
+      result["model_providers"] = { [modelProvider]: { aws } };
   }
   const rootMarkers = config["project_root_markers"];
   if (Array.isArray(rootMarkers)) {
@@ -7822,48 +7734,24 @@ async function requireCurrentDeepScanPlugin(
 }
 
 function selectedWorkerRuntimeConfig(
-  config: JsonObject,
-  selectedProvider: unknown,
+  { effectiveConfig, modelProvider }: PreparedSession,
   workingDirectory: string,
   environment: ProcessEnvironment,
-  nativeProviderEnvironment?: Record<string, string>,
-  profile?: ProviderProfile,
-): WorkerRuntime {
-  const provider =
-    typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const { resolved, structured } = splitCodexConfig(config);
+) {
+  const { resolved, structured } = splitCodexConfig(effectiveConfig);
+  const { environment: configuredEnvironment, ...config } = structured;
   const providers = resolved["model_providers"];
-  resolveNestedConfigPaths(structured, workingDirectory);
-  const providerEnvironment = {
-    ...(nativeProviderEnvironment ??
-      declaredProviderEnvironment(providers, environment)),
-    ...profile?.environment,
-  };
+  if (isRecord(providers)) config["model_providers"] = providers;
+  if (typeof modelProvider === "string")
+    config["model_provider"] = modelProvider;
   // Workers use separate directories; preserve the parent scan's native paths.
+  resolveNestedConfigPaths(config, workingDirectory);
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
-    const file = structured[key];
-    if (typeof file === "string") {
-      structured[key] = resolve(
-        workingDirectory,
-        expandHome(file, environment),
-      );
-    }
+    const file = config[key];
+    if (typeof file === "string")
+      config[key] = resolve(workingDirectory, expandHome(file, environment));
   }
-  const { environment: configuredEnvironment, ...settings } = structured;
-  return {
-    config: {
-      ...settings,
-      ...(provider === undefined ? {} : { model_provider: provider }),
-      ...(isRecord(providers) ? { model_providers: providers } : {}),
-    },
-    environment: Object.keys(providerEnvironment).length
-      ? providerEnvironment
-      : z
-          .record(z.string(), z.string())
-          .optional()
-          .parse(configuredEnvironment),
-    nativeProfile: profile?.name,
-  };
+  return { config, configuredEnvironment };
 }
 
 /** Read the declaration selected by the installed Codex plugin manifest. */

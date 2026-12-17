@@ -959,7 +959,7 @@ test.each([
   },
 );
 
-test("standard scans do not require Deep Scan plugin capabilities", async () => {
+test("standard scans do not require Deep Scan capabilities or validate worker settings", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const plugin = await copyCredentialTestPlugin(root);
@@ -971,16 +971,23 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   delete manifest.codexSecurity;
   await writeFile(manifestPath, JSON.stringify(manifest));
   const runtime = preparedRuntime(home);
-  await using client = TestClient.withDependencies({
-    prepareRuntime: async () => ({
-      ...runtime,
-      deepScanConfigPath: undefined,
-      plugin: { ...runtime.plugin, pluginRoot: plugin, installedRoot: plugin },
-    }),
-    createCodex: codexFactory(async () => {
-      throw new Error("standard scan started");
-    }),
-  });
+  await using client = new TestClient(
+    { codexOverrides: { environment: { enabled: false } } },
+    {
+      prepareRuntime: async () => ({
+        ...runtime,
+        deepScanConfigPath: undefined,
+        plugin: {
+          ...runtime.plugin,
+          pluginRoot: plugin,
+          installedRoot: plugin,
+        },
+      }),
+      createCodex: codexFactory(async () => {
+        throw new Error("standard scan started");
+      }),
+    },
+  );
   await expect(
     client.run(repository, { outputDir: join(root, "scan") }),
   ).rejects.toThrow("standard scan started");

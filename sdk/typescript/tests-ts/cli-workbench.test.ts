@@ -705,22 +705,28 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
-  const inconsistentTargets: JsonObject[] = [
-    { kind: "paths", paths: [] },
-    { kind: "repository", paths: ["src"] },
-    { kind: "refs", paths: ["src"], base: "HEAD~" },
-    { kind: "working_tree", paths: ["src"] },
+  const inconsistentTargets: Array<[JsonObject, string]> = [
+    [{ kind: "paths", paths: [] }, "invalid target"],
+    [{ kind: "repository", paths: ["src"] }, "invalid target"],
+    [{ kind: "refs", paths: ["src"], base: "HEAD~" }, "invalid target"],
+    [{ kind: "working_tree", paths: ["src"] }, "invalid target"],
+    [{ kind: "paths", paths: [""] }, "invalid paths"],
+    [{ kind: "refs", paths: [], base: 17 }, "invalid Git base"],
+    [
+      { kind: "refs", paths: [], base: "main", headRef: false },
+      "invalid Git head",
+    ],
   ];
   test.each(inconsistentTargets)(
     "rejects inconsistent saved scopes before rerunning %j",
-    async (target) => {
+    async (target, message) => {
       const saved = savedRecipe({}, target);
       const onRun = mock();
       const error = await historyError(["scans", "rerun", saved.scanId], {
         onRun,
         onWorkbench: () => saved,
       });
-      expect(error).toContain("invalid target");
+      expect(error).toContain(message);
       expect(onRun).not.toHaveBeenCalled();
     },
   );

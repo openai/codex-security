@@ -15,7 +15,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { AuthenticationRequiredError, ConfigurationError } from "./errors.js";
-import { isRecord } from "./record.js";
+import { asRecord } from "./record.js";
 import type { ProcessEnvironment } from "./runtime.js";
 import {
   DEFAULT_SCAN_AUTH,
@@ -23,31 +23,25 @@ import {
   type ScanAuthMode,
 } from "./scan-settings.js";
 
-export type ScanAuthentication =
-  | { method: "host"; verified: false }
-  | { method: "command"; verified: false }
-  | {
-      method: "api_key";
-      source: string;
-      verified: false;
-    }
-  | {
-      method: "stored_credentials";
-      credentialType?: "api_key" | "chatgpt";
-      verified: false;
-    }
+const AWS_SOURCES = [
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_PROFILE",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+] as const;
+
+export type ScanAuthentication = { verified: false } & (
+  | { method: "host" }
+  | { method: "command" }
+  | { method: "api_key"; source: string }
+  | { method: "stored_credentials"; credentialType?: "api_key" | "chatgpt" }
   | {
       method: "aws_credentials";
-      source:
-        | "AWS_BEARER_TOKEN_BEDROCK"
-        | "AWS_ACCESS_KEY_ID"
-        | "AWS_PROFILE"
-        | "AWS_WEB_IDENTITY_TOKEN_FILE"
-        | "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
-        | "AWS_CONTAINER_CREDENTIALS_FULL_URI"
-        | "default_credential_chain";
-      verified: false;
-    };
+      source: (typeof AWS_SOURCES)[number] | "default_credential_chain";
+    }
+);
 
 /** @internal */
 export function scanAuthentication(
@@ -70,15 +64,9 @@ export function scanAuthentication(
   if (providerManaged && auth === "auto")
     return { method: "host", verified: false };
   if (isBedrockProvider(modelProvider)) {
-    const sources = [
-      "AWS_BEARER_TOKEN_BEDROCK",
-      "AWS_ACCESS_KEY_ID",
-      "AWS_PROFILE",
-      "AWS_WEB_IDENTITY_TOKEN_FILE",
-      "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-      "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    ] as const;
-    const source = sources.find((name) => environmentValue(environment, name));
+    const source = AWS_SOURCES.find((name) =>
+      environmentValue(environment, name),
+    );
     return {
       method: "aws_credentials",
       source: source ?? "default_credential_chain",
@@ -98,13 +86,8 @@ export function scanAuthentication(
   }
   const key = environmentApiKeyEntry(environment, modelProvider, selectedKey);
   if (key === null && selectedKey !== undefined) {
-    if (preflight && auth === "auto") {
-      return {
-        method: "api_key",
-        source: selectedKey,
-        verified: false,
-      };
-    }
+    if (preflight && auth === "auto")
+      return { method: "api_key", source: selectedKey, verified: false };
     throw new AuthenticationRequiredError(
       `Set ${selectedKey} to run a scan through ${provider?.name ?? modelProvider}.`,
     );
@@ -139,6 +122,11 @@ export function scanHelperEnvironment(
   );
 }
 
+const EXTERNAL_KEYS = new Set([
+  ...Object.values(EXTERNAL_CODEX_PROVIDERS).map(({ env_key }) => env_key),
+  "CHEAPER_INFERENCE_API_KEY",
+]);
+
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -150,33 +138,22 @@ export function selectedScanEnvironment(
   const standardProviderKey = isExternalModelProvider(modelProvider)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
-  const selectedProviderKey = providerEnvKey ?? standardProviderKey;
-  const bedrockProvider = isBedrockProvider(modelProvider);
-  if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
+  const selectedKey = (providerEnvKey ?? standardProviderKey)?.toUpperCase();
+  const bedrock = isBedrockProvider(modelProvider);
+  if (auth !== "chatgpt" && !bedrock && selectedKey === undefined)
     return environment;
-  }
+
   const selected = Object.fromEntries(
     Object.entries(environment).filter(([name]) => {
       const key = name.toUpperCase();
-      if (key === "OPENAI_API_KEY" || key === "CODEX_API_KEY") {
-        return (
-          selectedProviderKey !== null &&
-          key === selectedProviderKey.toUpperCase()
-        );
-      }
-      if (
-        key === "OPENROUTER_API_KEY" ||
-        key === "FIREWORKS_API_KEY" ||
-        key === "CHEAPER_INFERENCE_API_KEY"
-      ) {
-        return (
-          !bedrockProvider &&
-          (selectedProviderKey === null ||
-            key === standardProviderKey ||
-            key === selectedProviderKey.toUpperCase())
-        );
-      }
-      return true;
+      if (OPENAI_KEY_VARIABLES.includes(key)) return key === selectedKey;
+      if (!EXTERNAL_KEYS.has(key)) return true;
+      return (
+        !bedrock &&
+        (selectedKey === undefined ||
+          key === standardProviderKey ||
+          key === selectedKey)
+      );
     }),
   );
   if (
@@ -229,32 +206,23 @@ export function declaredProviderEnvironment(
   providers: unknown,
   environment: ProcessEnvironment,
 ): Record<string, string> {
-  const names = isRecord(providers)
-    ? Object.values(providers)
-        .flatMap((providerConfig) =>
-          isRecord(providerConfig)
-            ? [
-                providerConfig["env_key"],
-                ...(isRecord(providerConfig["env_http_headers"])
-                  ? Object.values(providerConfig["env_http_headers"])
-                  : []),
-              ]
-            : [],
-        )
-        .filter((name): name is string => typeof name === "string")
-    : [];
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const key =
-        process.platform === "win32"
-          ? Object.keys(environment)
-              .sort()
-              .find((key) => key.toUpperCase() === name.toUpperCase())
-          : name;
+  const keys =
+    process.platform === "win32" ? Object.keys(environment).sort() : undefined;
+  const entries: [string, string][] = [];
+  for (const value of Object.values(asRecord(providers) ?? {})) {
+    const provider = asRecord(value);
+    if (!provider) continue;
+    const headers = asRecord(provider["env_http_headers"]);
+    for (const name of [provider["env_key"], ...Object.values(headers ?? {})]) {
+      if (typeof name !== "string") continue;
+      const key = keys
+        ? keys.find((key) => key.toUpperCase() === name.toUpperCase())
+        : name;
       const value = key === undefined ? undefined : environment[key];
-      return value === undefined ? [] : [[name, value]];
-    }),
-  );
+      if (value !== undefined) entries.push([name, value]);
+    }
+  }
+  return Object.fromEntries(entries);
 }
 
 /** @internal */
