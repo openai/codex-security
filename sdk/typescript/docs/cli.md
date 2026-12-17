@@ -69,6 +69,10 @@ download the CLI archive from the newest `npm-vX.Y.Z` entry in
 [GitHub Releases](https://github.com/openai/codex-security/releases).
 The **Latest** badge points to the GitHub Action.
 
+On Windows, if `cs update` shows an npm prefix like `"C:\\Tools\\npm"` that
+differs from `npm prefix -g`, target that directory in PowerShell with
+`npm install -g --prefix 'C:\Tools\npm' @openai/codex-security@latest`.
+
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
 honors `npm_config_update_notifier=false` regardless of the variable name’s
