@@ -1484,8 +1484,10 @@ export class CodexSecurity {
         thread,
         events,
         onTurnUsage: (usage) => (finalUsage = usage),
-        onThreadStarted: (id) => tracker?.start(id),
-        onEvent: () => throwIfAborted(signal, outputDir),
+        onEvent: (event) => {
+          if (isThreadStarted(event)) tracker?.start(event.thread_id);
+          throwIfAborted(signal, outputDir);
+        },
       });
       throwIfAborted(signal, outputDir);
       if (status !== "completed") {
@@ -1692,8 +1694,7 @@ export class CodexSecurity {
         onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
           throwIfPatchAborted(signal, repository);
-          const id = startedThreadId(event);
-          if (id !== undefined) tracker?.start(id);
+          if (isThreadStarted(event)) tracker?.start(event.thread_id);
           reportActivities(options, event, repository);
         },
         onReconnect: reconnectObserver(options),
@@ -2138,7 +2139,9 @@ export class CodexSecurity {
             thread,
             events,
             onTurnUsage: (value) => (usage = value),
-            onThreadStarted: (id) => tracker.start(id),
+            onEvent: (event) => {
+              if (isThreadStarted(event)) tracker.start(event.thread_id);
+            },
             onReconnect: warn,
           });
           signal.throwIfAborted();
@@ -3690,12 +3693,13 @@ export class CodexSecurity {
               )
                 nativeTurnFailure = message;
             },
-            onThreadStarted: (id) => {
-              if (previous && previous !== id)
+            onEvent: (event) => {
+              if (!isThreadStarted(event)) return;
+              if (previous && previous !== event.thread_id)
                 throw new IncompleteScanError(
                   "Codex did not resume the lead review session.",
                 );
-              threadId = id;
+              threadId = event.thread_id;
               tracker.recordUsage(null, threadId);
               if (task.kind === "inventory") tracker.start();
             },
@@ -4062,10 +4066,11 @@ export class CodexSecurity {
                       validationThreadId ?? validationThread.id,
                       "validation",
                     ),
-                  onThreadStarted: (id) => {
-                    validationThreadId = id;
+                  onEvent: (event) => {
+                    if (!isThreadStarted(event)) return;
+                    validationThreadId = event.thread_id;
                     // Include validation even if its stream ends before turn.completed.
-                    tracker.recordUsage(null, id, "validation");
+                    tracker.recordUsage(null, validationThreadId, "validation");
                   },
                   onReconnect: reconnectObserver(options),
                 });
@@ -6302,8 +6307,8 @@ export async function runScanEvents(
           notifyObserver(options, "onWorkerStatus")(workerStatus);
         }
         if (event.type === "thread.started") {
-          const id = startedThreadId(event);
-          if (id !== undefined) await options.onThreadStarted?.(id);
+          const id = event["thread_id"];
+          if (typeof id === "string") await options.onThreadStarted?.(id);
           if (!scanStarted) {
             scanStarted = true;
             notifyObserver(options, "onScanStarted")();
@@ -6404,9 +6409,12 @@ function codexTurnError(error: unknown): CodexSecurityError {
     : new CodexSecurityError(errorMessage(error), { cause: error });
 }
 
-function startedThreadId(event: ScanEvent) {
-  const id = event.type === "thread.started" ? event["thread_id"] : undefined;
-  return typeof id === "string" ? id : undefined;
+function isThreadStarted(
+  event: ScanEvent,
+): event is ScanEvent & { thread_id: string } {
+  return (
+    event.type === "thread.started" && typeof event["thread_id"] === "string"
+  );
 }
 
 async function readCodexTurn(options: {
@@ -6414,8 +6422,7 @@ async function readCodexTurn(options: {
   events: AsyncGenerator<ScanEvent>;
   onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
-  onThreadStarted?: (id: string) => void;
-  onEvent?: (event: ScanEvent) => Promise<void> | void;
+  onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }): Promise<{
   threadId: string | null;
@@ -6463,11 +6470,7 @@ async function readCodexTurn(options: {
       const refused = message !== undefined && isPolicyRefusal(message);
       const terminalFailure = event.type === "turn.failed" || refused;
       if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
-      if (options.onThreadStarted) {
-        const id = startedThreadId(event);
-        if (id !== undefined) options.onThreadStarted(id);
-      }
-      await options.onEvent?.(event);
+      await options.onEvent(event);
       if (message === undefined) return;
       if (terminalFailure) throw codexTurnError(message);
       const classification = classifyConnectionFailure(message);
