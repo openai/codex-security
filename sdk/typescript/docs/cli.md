@@ -1648,6 +1648,9 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+`info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
+Use `--codex "approval_policy='never'"` to deny permission requests.
+
 To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:

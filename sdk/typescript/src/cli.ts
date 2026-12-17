@@ -8789,7 +8789,7 @@ export async function main(
           scanModelProvider(overrides),
           "info",
         );
-        const codex = await mergedCodexConfig(resolved.config, home);
+        const codex = await mergedCodexConfig(resolved.config, home, "scan");
         scanApprovalPolicy(codex, (warning) =>
           writeOptionalDiagnostic(
             errorOutput,
