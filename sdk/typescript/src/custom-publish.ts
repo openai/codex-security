@@ -89,62 +89,54 @@ async function publishScanToCustomAttempt(
       signal: options.signal,
       expectedScanId: options.expectedScanId,
     });
-  const { manifest, findings } = contract;
-  telemetry.counts.selected = findings.findings.length;
-  if (findings.findings.length === 0 && options.workflowId === undefined) {
+
+  const { scan } = contract.manifest;
+  const findings = contract.findings.findings;
+  const repositoryId = scan.target.targetId;
+  const findingCount = findings.length;
+  telemetry.counts.selected = findingCount;
+  if (!findingCount && options.workflowId === undefined)
     throw new CodexSecurityError(
       "The completed scan has no findings to publish.",
     );
-  }
-  const repositoryId = manifest.scan.target.targetId;
-  let invoked = false;
-  const publish = async (): Promise<
-    CustomPublicationResult & PublicationDelivery
-  > => {
-    invoked = true;
-    const client = options.dryRun
-      ? null
-      : new FindingsClient(
-          options.findingsUrl,
-          options.signal,
-          dependencies.fetch,
-        );
-    if (client !== null) {
-      options.signal?.throwIfAborted();
-      telemetry.attempted = true;
-      telemetry.counts.submitted = findings.findings.length;
-      // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
-      telemetry.counts.created = null;
-      telemetry.counts.reused = null;
-      telemetry.counts.acknowledged = null;
-      telemetry.counts.failed = null;
-      telemetry.outcome = "indeterminate";
-    }
-    const findingIds =
-      client === null
-        ? findings.findings.map((finding) => finding.findingId)
-        : await client.publish(findings.findings, repositoryId);
-    telemetry.outcome = options.dryRun ? "preview" : "completed";
-    telemetry.counts.acknowledged = options.dryRun ? 0 : findingIds.length;
+  const summary = { scanId: scan.id, repositoryId };
+  if (options.dryRun)
+    return {
+      ...summary,
+      findingIds: findings.map(({ findingId }) => findingId),
+      findingCount,
+      dryRun: true,
+      findings,
+      telemetry: telemetry.snapshot("preview"),
+    } satisfies CustomPublicationResult & PublicationDelivery;
+
+  const publish = async () => {
+    const client = new FindingsClient(
+      options.findingsUrl,
+      options.signal,
+      dependencies.fetch,
+    );
+    options.signal?.throwIfAborted();
+    telemetry.attempted = true;
+    telemetry.counts.submitted = findingCount;
+    // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
+    telemetry.counts.created = null;
+    telemetry.counts.reused = null;
+    telemetry.counts.acknowledged = null;
+    telemetry.counts.failed = null;
+    telemetry.outcome = "indeterminate";
+    const findingIds = await client.publish(findings, repositoryId);
+    telemetry.outcome = "completed";
+    telemetry.counts.acknowledged = findingIds.length;
     telemetry.counts.failed = 0;
-    const result = {
-      scanId: manifest.scan.id,
-      repositoryId,
+    return {
+      ...summary,
       findingIds,
-      findingCount: findingIds.length,
-    };
-    const summary = telemetry.snapshot();
-    return options.dryRun
-      ? {
-          ...result,
-          dryRun: true,
-          findings: findings.findings,
-          telemetry: summary,
-        }
-      : { ...result, telemetry: summary };
+      findingCount,
+      telemetry: telemetry.snapshot(),
+    } satisfies CustomPublicationResult & PublicationDelivery;
   };
-  if (options.workflowId === undefined || options.dryRun)
-    return await publish();
+  if (options.workflowId === undefined) return await publish();
   const workflow = new FindingWorkflow(
     options.workflowId,
     dependencies.environment,
@@ -153,14 +145,14 @@ async function publishScanToCustomAttempt(
   );
   await workflow.protectArtifacts(canonicalDirectory);
   await workflow.bind({
-    scanId: manifest.scan.id,
+    scanId: scan.id,
     scanDir: canonicalDirectory,
     artifactDigest: scanArtifactDigest(contract),
     destination: workflowDestination(options.findingsUrl),
   });
   await workflow.complete("scan", null);
   const result = await workflow.run("publish", publish);
-  if (invoked) return result;
+  if (telemetry.attempted) return result;
   telemetry.counts.reused = result.findingCount;
   return { ...result, telemetry: telemetry.snapshot("completed") };
 }

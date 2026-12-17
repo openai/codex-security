@@ -57,6 +57,10 @@ import {
   type DeduplicationDiagnosticObserver,
 } from "./diagnostics.js";
 
+function ownEntry<T>(values: Record<string, T> | undefined, id: string) {
+  return values && Object.hasOwn(values, id) ? values[id] : undefined;
+}
+
 export interface DeduplicateScanOptions {
   /** Resume the named findings workflow; remote mode includes custom publication. */
   workflowId?: string;
@@ -198,10 +202,11 @@ async function deduplicateResolvedScan(
     },
   );
   const scanId = contract.manifest.scan.id;
+  const repositoryId = contract.manifest.scan.target.targetId;
   const scope: FindingSearchScope =
     options.allRepositories === true
       ? { allRepositories: true }
-      : { repositoryId: contract.manifest.scan.target.targetId };
+      : { repositoryId };
   const injectedWorkbench = dependencies.runWorkbench;
   const workbench: typeof runWorkbench | undefined =
     injectedWorkbench &&
@@ -287,10 +292,7 @@ async function deduplicateResolvedScan(
         workflow ?? new FindingWorkflow(scanId, environment)
       ).protectArtifacts(scanDirectory);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.started" });
-      await local.prepare(
-        contract.findings.findings,
-        contract.manifest.scan.target.targetId,
-      );
+      await local.prepare(contract.findings.findings, repositoryId);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.completed" });
     }
     const saved = (await workflow?.get())?.stages.dedupe;
@@ -378,26 +380,17 @@ async function deduplicateResolvedScan(
             findingId,
             scope,
           );
-          for (const finding of [
-            neighborhood.finding,
-            ...neighborhood.potentialDuplicates,
-          ]) {
-            const { repositoryIds, sourceSnapshots } = neighborhood;
-            const id = finding.findingId;
-            const fallback =
-              scope.repositoryId ??
-              (selectedFindingIds.has(id)
-                ? contract.manifest.scan.target.targetId
-                : undefined);
-            sources.set(finding, {
+
+          const { finding, potentialDuplicates } = neighborhood;
+          for (const item of [finding, ...potentialDuplicates]) {
+            const id = item.findingId;
+            const inScope =
+              scope.repositoryId !== undefined || selectedFindingIds.has(id);
+            sources.set(item, {
               repositoryIds:
-                (repositoryIds && Object.hasOwn(repositoryIds, id)
-                  ? repositoryIds[id]
-                  : undefined) ?? (fallback === undefined ? [] : [fallback]),
-              sourceSnapshot:
-                sourceSnapshots && Object.hasOwn(sourceSnapshots, id)
-                  ? sourceSnapshots[id]
-                  : undefined,
+                ownEntry(neighborhood.repositoryIds, id) ??
+                (inScope ? [repositoryId] : []),
+              sourceSnapshot: ownEntry(neighborhood.sourceSnapshots, id),
             });
           }
           return neighborhood;
@@ -407,12 +400,7 @@ async function deduplicateResolvedScan(
         new CodexGroupingReviewer(
           checkpoints ?? runner,
           reviewConfiguration,
-          (findings) =>
-            savedSourceContext(
-              contract.manifest.scan.target.targetId,
-              findings,
-              sources,
-            ),
+          (findings) => savedSourceContext(repositoryId, findings, sources),
         ),
       options.signal,
       options.concurrency,
