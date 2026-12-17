@@ -46,21 +46,6 @@ test("distinguishes a secondary rate limit from an advisory permission error", a
   );
 });
 
-test("preserves commas in advisory pagination targets", async () => {
-  const cursors: (string | null)[] = [];
-  await collect((url) => {
-    const cursor = url.searchParams.get("after");
-    cursors.push(cursor);
-    if (cursor !== null) return Response.json([]);
-    return Response.json([defaultAdvisory.advisory], {
-      headers: {
-        link: '<https://api.github.com/example?before=x>; rel="prev", <https://api.github.com/example?after=a,b>; rel="next"',
-      },
-    });
-  });
-  expect(cursors).toEqual([null, "a,b"]);
-});
-
 test("carries only the next cursor onto the authenticated repository route", async () => {
   const second = {
     ...defaultAdvisory.advisory,
@@ -73,10 +58,10 @@ test("carries only the next cursor onto the authenticated repository route", asy
       if (!url.searchParams.has("after"))
         return Response.json([defaultAdvisory.advisory], {
           headers: {
-            link: '<https://elsewhere.test/other?after=cursor-2&state=draft>; rel="next"',
+            link: '<https://elsewhere.test/other?before=x>; rel="prev", <https://elsewhere.test/other?after=a,b&state=draft>; rel="next"',
           },
         });
-      expect(url.searchParams.get("after")).toBe("cursor-2");
+      expect(url.searchParams.get("after")).toBe("a,b");
       return last();
     });
   const rows = await pages(() => Response.json([second]));
