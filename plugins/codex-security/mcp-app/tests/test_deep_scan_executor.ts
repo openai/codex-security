@@ -1391,9 +1391,7 @@ async function configureScan(
     : undefined;
   const ambient = {
     ...git,
-    CODEX_CLI_PATH: explicit
-      ? executable
-      : path.basename(process.execPath),
+    CODEX_CLI_PATH: explicit ? executable : path.basename(process.execPath),
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
