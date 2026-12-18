@@ -4,7 +4,7 @@ import {
   reference,
   type ReviewClaim,
 } from "./support/dependency-review-fixture.js";
-import { byteBudget } from "../src/exploitability/schemas.js";
+import { byteBudget } from "../src/validation/schemas.js";
 import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
@@ -17,25 +17,25 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store";
+} from "../src/validation/attempt-store";
 import {
   createPremiseQueue,
   currentApproval,
   premiseKey,
   type PremiseRef,
-} from "../src/exploitability/analyzers/repository/review-queue";
+} from "../src/validation/analyzers/repository/review-queue";
 import {
   dependencyAgentPrompt,
   evidencePreviews,
-} from "../src/exploitability/investigation-session";
-import { renderDependencyReport } from "../src/exploitability/report/renderer";
-import { prepareDependencyReport } from "../src/exploitability/report/model";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
+} from "../src/validation/investigation-session";
+import { renderDependencyReport } from "../src/validation/report/renderer";
+import { prepareDependencyReport } from "../src/validation/report/model";
+import { renderDependencyReportMarkdown } from "../src/validation/report/text";
 import {
   runPreparedAnalyzers,
   type AnalyzerBatch,
   withDependencyCheckOutput,
-} from "../src/exploitability/check-output";
+} from "../src/validation/check-output";
 import {
   approveDependencyClaims,
   reportedDeployment,
@@ -43,18 +43,18 @@ import {
   validateDraftFinding,
   type Claim,
   type Proposal,
-} from "../src/exploitability/analyzers/repository/claims";
+} from "../src/validation/analyzers/repository/claims";
 import {
   DependencyInvestigationBlockedError,
   runReviewedDependencyCheck as runCheck,
   type ReviewedCheckOptions,
-} from "../src/exploitability/analyzers/repository/check";
+} from "../src/validation/analyzers/repository/check";
 import {
   commandEvidenceTool,
   createDependencyEvidenceCapture,
   investigationServer,
   type DependencyEvidenceRecord,
-} from "../src/exploitability/evidence-sources";
+} from "../src/validation/evidence-sources";
 
 function firstIssue(batch: AnalyzerBatch) {
   const issue = batch.vulnerabilities[0]!;
