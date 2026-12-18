@@ -87,6 +87,7 @@ export interface ScopeResult {
 }
 
 export interface TraceProvider {
+  close?(): void;
   run(scope: TraceScope, signal: AbortSignal): Promise<ScopeResult>;
   fingerprint?(
     scope: TraceScope,

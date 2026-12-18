@@ -26,10 +26,10 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
-import { portableRelativePath } from "./contract-values.js";
-import { fsPath } from "./helpers/helper-files.js";
-import { ancestors } from "./helpers/inventory-paths.js";
-import { windowsUnsafePathComponent } from "./windows-path.js";
+import { portableRelativePath } from "./contract-values.ts";
+import { fsPath } from "./helpers/helper-files.ts";
+import { ancestors } from "./helpers/inventory-paths.ts";
+import { windowsUnsafePathComponent } from "./windows-path.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";

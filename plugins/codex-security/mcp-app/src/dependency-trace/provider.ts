@@ -2,7 +2,8 @@ import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { once } from "node:events";
-import { constants } from "node:fs";
+import { constants, lstatSync, realpathSync } from "node:fs";
+import { openScanReadRoot } from "../scan-read-root.ts";
 import {
   lstat,
   mkdtemp,
@@ -123,7 +124,10 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
   let start = 0;
   while (start < bytes.length) {
     const end = bytes.indexOf(0, start);
-    if (end === -1) break;
+    if (end === -1) {
+      reason = "Incomplete filename list from dependency discovery.";
+      break;
+    }
     const entry = bytes.subarray(start, end);
     start = end + 1;
     const path = entry.toString();
@@ -362,20 +366,63 @@ async function checkoutRealpath(path: string) {
   return decodeUtf8(await realpath(path, { encoding: "buffer" }));
 }
 
-async function checkoutTarget(root: string, requested: string) {
-  const canonicalRoot = await checkoutRealpath(root);
+export function openTraceCheckout(checkout: string) {
+  if (!isAbsolute(checkout))
+    throw new Error("Dependency trace checkout must be an absolute directory.");
+  const requested = resolve(checkout);
+  const before = lstatSync(requested, { bigint: true });
+  const root = decodeUtf8(
+    realpathSync.native(requested, { encoding: "buffer" }),
+  );
+  if (!before.isDirectory())
+    throw new Error(
+      "Dependency trace checkout is not a safe regular directory.",
+    );
+  const readRoot = openScanReadRoot(root);
+  try {
+    const held = readRoot.verify();
+    if (before.dev !== held.dev || before.ino !== held.ino)
+      throw new Error("Dependency trace checkout changed while opening.");
+    return { root, readRoot };
+  } catch (error) {
+    readRoot.close();
+    throw error;
+  }
+}
+
+type TraceCheckout = ReturnType<typeof openTraceCheckout>;
+
+async function checkoutTarget(checkout: TraceCheckout, requested: string) {
+  const { root: canonicalRoot, readRoot } = checkout;
+  readRoot.verify();
   if (isAbsolute(requested))
     throw new Error("A checkout-relative scope is required.");
   const path = resolve(canonicalRoot, requested);
-  if (!isWithin(canonicalRoot, path) || (await checkoutRealpath(path)) !== path)
+  if (!isWithin(canonicalRoot, path))
     throw new Error("Scope must be a non-symlink path in the checkout.");
-  return { path, canonicalRoot };
+  const before = lstatSync(path, { bigint: true });
+  if ((await checkoutRealpath(path)) !== path)
+    throw new Error("Scope must be a non-symlink path in the checkout.");
+  // Native discovery still operates on paths. Reject a substituted scope
+  // before launch and before using its output, even if the root is unchanged.
+  function verify() {
+    readRoot.verify();
+    const current = lstatSync(path, { bigint: true });
+    if (
+      current.dev !== before.dev ||
+      current.ino !== before.ino ||
+      decodeUtf8(realpathSync.native(path, { encoding: "buffer" })) !== path
+    )
+      throw new Error("The dependency trace scope changed during discovery.");
+  }
+  verify();
+  return { path, canonicalRoot, verify };
 }
 
 // These are locations to inspect. A CI check and a service declaration can
 // both reference the same project without identifying the same application.
-export async function findProjectReferences(
-  root: string,
+async function findProjectReferences(
+  checkout: TraceCheckout,
   project: string,
   signal?: AbortSignal,
 ): Promise<{
@@ -388,7 +435,10 @@ export async function findProjectReferences(
   const references: { path: string; line: number }[] = [];
   try {
     budget.throwIfAborted();
-    const { canonicalRoot, path } = await checkoutTarget(root, project);
+    const { canonicalRoot, path, verify } = await checkoutTarget(
+      checkout,
+      project,
+    );
     if (path === canonicalRoot)
       throw new Error("Expected a project below the checkout root.");
     const needle = checkoutPath(canonicalRoot, path);
@@ -401,6 +451,7 @@ export async function findProjectReferences(
     );
     const rg = await resolveTrustedExecutable("rg", process.env, canonicalRoot);
     if (!rg) throw new Error("ripgrep is unavailable.");
+    verify();
     const { stdout, truncated } = await invoke(
       rg,
       [
@@ -422,6 +473,7 @@ export async function findProjectReferences(
       budget,
       "grep",
     );
+    verify();
     let reason = truncated
       ? "Project reference output exceeded the byte limit."
       : undefined;
@@ -456,24 +508,6 @@ export async function findProjectReferences(
   }
 }
 
-async function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
-  const handle = await open(path, READ_FLAGS);
-  try {
-    const metadata = await handle.stat();
-    if (!metadata.isFile() || metadata.size > maxBytes)
-      throw new Error(
-        "File exceeds the intrafile scope or is not a regular file.",
-      );
-    const contents = Buffer.alloc(metadata.size + 1);
-    const { bytesRead } = await handle.read(contents);
-    if (bytesRead !== metadata.size)
-      throw new Error("File changed while reading.");
-    return contents.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
-}
-
 const MISSING_RULES =
   "OpenGrep call and flow analysis requires model-authored rules in the trace request.";
 
@@ -491,9 +525,36 @@ function taintIntrafile(scope: TraceScope) {
 // Keep repository configuration, filenames and ignore rules out of the native
 // parser. The temporary input is exactly the bytes whose fingerprint we cache.
 export function localProvider(
-  root: string,
+  source: string | TraceCheckout,
   discoveryScope?: DiscoveryScope,
-): TraceProvider {
+): TraceProvider & {
+  close(): void;
+  findProjectReferences(
+    project: string,
+    signal?: AbortSignal,
+  ): ReturnType<typeof findProjectReferences>;
+} {
+  const checkout =
+    typeof source === "string" ? openTraceCheckout(source) : source;
+  const { root, readRoot } = checkout;
+  function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
+    const handle = readRoot.openFile(checkoutPath(root, path));
+    if (!handle) throw new Error("Scan file disappeared while opening.");
+    try {
+      const size = Number(handle.stat().size);
+      if (size > maxBytes)
+        throw new Error(
+          "File exceeds the intrafile scope or is not a regular file.",
+        );
+      const contents = Buffer.alloc(size + 1);
+      if (handle.read(contents).length !== size)
+        throw new Error("File changed while reading.");
+      return contents.subarray(0, size);
+    } finally {
+      handle.close();
+    }
+  }
+
   const tools = new Map<TraceTool, Promise<TrustedExecutable | null>>();
   let inheritedDescriptors = true;
   function tool(name: TraceTool) {
@@ -504,7 +565,8 @@ export function localProvider(
     return found;
   }
 
-  const target = (scope: TraceScope) => checkoutTarget(root, scope.path ?? ".");
+  const target = (scope: TraceScope) =>
+    checkoutTarget(checkout, scope.path ?? ".");
 
   async function grep(
     args: string[],
@@ -563,7 +625,9 @@ export function localProvider(
     if (git) {
       const names = paths.map(toRelative);
       const list = await listGitFiles(git, checkout, "--others", names, signal);
-      const { paths: visible } = decodePaths(list.stdout);
+      const { paths: visible, reason } = decodePaths(list.stdout);
+      if (list.truncated || reason)
+        throw new Error(reason ?? "Catalog listing did not finish.");
       return names.filter((file) => visible.has(file));
     }
     const list = await grep(
@@ -583,7 +647,9 @@ export function localProvider(
       signal,
       "files",
     );
-    const { paths: visible } = decodePaths(list.stdout);
+    const { paths: visible, reason } = decodePaths(list.stdout);
+    if (list.truncated || reason)
+      throw new Error(reason ?? "Catalog listing did not finish.");
     return paths.filter((file) => visible.has(file)).map(toRelative);
   }
 
@@ -684,7 +750,8 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            const { paths: found } = decodePaths(match.stdout);
+            const { paths: found, reason: gap } = decodePaths(match.stdout);
+            reason ??= gap;
             for (const [index, { path }] of inputs.entries())
               if (found.has(names[index])) files.add(path);
           } catch (error) {
@@ -775,7 +842,7 @@ export function localProvider(
   }
 
   async function sourceSnapshot(file: string) {
-    const { path } = await checkoutTarget(root, file);
+    const { path } = await checkoutTarget(checkout, file);
     return snapshot(path);
   }
 
@@ -986,6 +1053,9 @@ export function localProvider(
   }
 
   return {
+    close: readRoot.close,
+    findProjectReferences: (project, signal) =>
+      findProjectReferences(checkout, project, signal),
     async fingerprint(scope, signal) {
       if (scope.kind === "source_batch") {
         if (!scope.rules?.length) return undefined;
@@ -996,9 +1066,7 @@ export function localProvider(
       const { path } = await target(scope);
       const analyzer = fileAnalyzer(scope, path);
       if (!analyzer) return undefined;
-      return snapshotFingerprint(scope, signal, analyzer, [
-        await snapshot(path),
-      ]);
+      return snapshotFingerprint(scope, signal, analyzer, [snapshot(path)]);
     },
     async run(scope, signal): Promise<ScopeResult> {
       try {
@@ -1069,12 +1137,12 @@ export function localProvider(
             ...(!complete && { reason: [...reasons].join(" ") }),
           };
         }
-        const { path, canonicalRoot } = await target(scope);
+        const { path, canonicalRoot, verify } = await target(scope);
         const file = checkoutPath(canonicalRoot, path);
         if (scope.kind === "catalog") {
           if (!catalogNames.includes(basename(path)))
             return empty("Expected a catalog descriptor.");
-          const contents = await snapshot(path, maxCatalogBytes);
+          const contents = snapshot(path, maxCatalogBytes);
           signal.throwIfAborted();
           return complete(catalogEvidence(contents.toString(), file));
         }
@@ -1160,6 +1228,7 @@ export function localProvider(
                 "--type-not",
                 "parsed",
               );
+            verify();
             const { stdout, truncated } = ignoredRoot
               ? { stdout: Buffer.alloc(0), truncated: false }
               : await grep(
@@ -1179,6 +1248,7 @@ export function localProvider(
                   signal,
                   "files",
                 );
+            verify();
             const { paths: matched, reason: invalidPath } = decodePaths(stdout);
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
@@ -1209,6 +1279,7 @@ export function localProvider(
                 );
               });
             }
+            verify();
             return { files: matched, reason: reason ?? invalidPath };
           }
           const [scan, leads] = await Promise.all([
@@ -1268,8 +1339,11 @@ export function localProvider(
               signal,
             ).catch(() => {
               signal.throwIfAborted();
+              coverage.complete = false;
+              coverage.reason ??= "Catalog discovery did not finish.";
               return [];
             });
+            verify();
             for (const catalog of catalogs) {
               next.push({
                 kind: "catalog",
@@ -1293,7 +1367,7 @@ export function localProvider(
           return empty(
             "Call and flow matching requires a supported source file and sink symbol.",
           );
-        const contents = await snapshot(path);
+        const contents = snapshot(path);
         const result =
           analyzer === "manifest"
             ? complete(
@@ -1308,6 +1382,7 @@ export function localProvider(
         const fingerprint = await snapshotFingerprint(scope, signal, analyzer, [
           contents,
         ]);
+        readRoot.verify();
         return { ...result, fingerprint };
       } catch (error) {
         signal.throwIfAborted();
