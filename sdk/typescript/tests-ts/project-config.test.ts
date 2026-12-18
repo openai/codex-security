@@ -278,6 +278,11 @@ describe("project configuration input contract", () => {
 
   test.each([
     [
+      "duplicate.json",
+      String.raw`{"policy":{"fail_on_severity":"high"},"pol\u0069cy":{}}`,
+      /duplicate/i,
+    ],
+    [
       "latin1.yaml",
       Buffer.from("scan:\n  exclude_paths: [café]\n", "latin1"),
       /latin1\.yaml.*UTF-8/,

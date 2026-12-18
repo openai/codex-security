@@ -36,6 +36,7 @@ import {
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -11233,7 +11234,9 @@ async function parsePatchRiskReport(
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
   const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const json = fenced?.[1] ?? receipt;
+  const value = parseJson(() => json);
+  if (isJsonObject(value)) assertUniqueJsonKeys(json);
   const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
