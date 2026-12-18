@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { isServiceFinding } from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
@@ -14,6 +16,52 @@ import type {
   FindingSearchScope,
 } from "./finding-retrieval.js";
 
+// The service may reorder acknowledgements, but must return every occurrence.
+export function matchesPublishedFindings(
+  findings: readonly Finding[],
+  ids: unknown,
+): ids is string[] {
+  if (!Array.isArray(ids) || ids.length !== findings.length) return false;
+  const pending = Map.groupBy(findings, ({ findingId }) => findingId);
+  for (const id of ids)
+    if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
+  return true;
+}
+
+const serviceFinding = z.custom<Finding>(isServiceFinding);
+const neighborhoodSchema = z.object({
+  finding: serviceFinding,
+  potentialDuplicates: z.array(serviceFinding),
+  repositoryIds: z.record(z.string(), z.array(z.string())).optional(),
+  sourceSnapshots: z
+    .record(
+      z.string(),
+      z.looseObject({
+        repositoryId: z.string().nullable(),
+        revision: z.string(),
+        snapshotDigest: z.string().nullable(),
+      }),
+    )
+    .optional(),
+});
+
+// Check the response in place to preserve the source evidence and its serialized order.
+function requireNeighborhood(
+  body: unknown,
+  findingId: string,
+): asserts body is FindingNeighborhood {
+  const neighborhood = neighborhoodSchema.safeParse(body);
+  if (!neighborhood.success)
+    throw new CodexSecurityError(
+      `Potential-duplicates lookup for ${findingId} returned an invalid neighborhood.`,
+      { cause: neighborhood.error },
+    );
+  if (neighborhood.data.finding.findingId !== findingId)
+    throw new CodexSecurityError(
+      `Potential-duplicates lookup for ${findingId} returned a different finding.`,
+    );
+}
+
 export type FindingsRequest = (
   url: URL,
   init: RequestInit,
@@ -25,6 +73,7 @@ class FindingsHttpError extends CodexSecurityError {
     readonly status: number,
     readonly retryAfter: string | null,
     readonly code?: FindingsErrorCode,
+    readonly serverDate?: string | null,
   ) {
     super(message);
   }
@@ -53,6 +102,7 @@ class FindingsHttpError extends CodexSecurityError {
       response.status,
       response.headers.get("Retry-After"),
       error?.error,
+      response.headers.get("Date"),
     );
   }
 }
@@ -109,7 +159,10 @@ export class FindingsClient {
           this.signal,
         );
       }
-      return (await response.json()) as FindingNeighborhood;
+      const body: unknown = await response.json();
+      this.signal?.throwIfAborted();
+      requireNeighborhood(body, findingId);
+      return body;
     });
   }
 
@@ -117,22 +170,16 @@ export class FindingsClient {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<string[]> {
+    this.signal?.throwIfAborted();
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    const expected = new Set(findings.map((finding) => finding.findingId));
-    if (
-      !Array.isArray(receipt) ||
-      receipt.length !== findings.length ||
-      new Set(receipt).size !== expected.size ||
-      receipt.some((id) => !expected.has(id))
-    ) {
+    if (!matchesPublishedFindings(findings, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );
-    }
-    return receipt as string[];
+    return receipt;
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
@@ -151,7 +198,7 @@ export class FindingsClient {
         const delay = retryDelay(
           attempt,
           this.retries.random,
-          error instanceof FindingsHttpError ? error.retryAfter : null,
+          error instanceof FindingsHttpError ? error : undefined,
         );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
       }

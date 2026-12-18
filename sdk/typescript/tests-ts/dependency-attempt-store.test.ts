@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store.js";
+} from "../src/validation/attempt-store.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("an attempt reopens with its original evidence and only accepts the same repository and commit", async () => {
@@ -66,7 +66,7 @@ test("two processes replacing the same claim revision leave one winner and prese
       store.recordClaim("version", { version: "different" }),
     ).toThrow(/expected revision/);
     const module = new URL(
-      "../src/exploitability/attempt-store.ts",
+      "../src/validation/attempt-store.ts",
       import.meta.url,
     ).href;
     const contender = `

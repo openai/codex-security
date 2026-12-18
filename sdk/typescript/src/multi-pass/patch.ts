@@ -1,0 +1,353 @@
+import { lstat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { VERSION } from "../version.js";
+import { notify } from "../value.js";
+import { sha256Text } from "../contract-values.js";
+import { CodexSecurityError } from "../errors.js";
+import { workflowDigest } from "../finding-workflow.js";
+import { commandGitProtectionRoots } from "../local-git-metadata.js";
+import { runController, type MultiPassProgress } from "./controller.js";
+import type { MultiPassPatchResult } from "./contracts.js";
+import { createBackend } from "./workers.js";
+import {
+  fingerprintSubmodules,
+  withCheckout,
+  snapshotSubmodules,
+  type SubmoduleSnapshot,
+} from "./workspace.js";
+import { flow } from "./prompts.js";
+import type { RunPatchTurn } from "./turn.js";
+import {
+  acquireSqliteExecutionLock,
+  canonicalConfigPath,
+  cleanupSdkDirectory,
+  codexSecurityStateDirectory,
+  prepareOutputDir,
+  prepareScanRegistrationOutput,
+  requireOutputOutsideRepositories,
+  requirePrivateOutputDirectory,
+} from "../runtime.js";
+import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
+
+export interface MultiPassPatchInput {
+  repository: string;
+  snapshotObjects?: string;
+  commit: string;
+  submodules: SubmoduleSnapshot;
+  finding: string;
+  onProgress?: (event: MultiPassProgress) => void;
+  onCheckpoint?: (path: string) => void;
+  candidates?: number;
+  allowNoPatch?: boolean;
+  maxRounds?: number;
+  signal: AbortSignal;
+}
+
+type PatchGit = (args: string[], input?: string) => Promise<string>;
+
+async function pinTree(git: PatchGit, before: string, parent: string) {
+  let commit = parent;
+  if (!parent || (await git(["rev-parse", parent + "^{tree}"])) !== before) {
+    // Pin local edits without moving a ref. Stable metadata lets a retry use the same checkpoint.
+    const identity = "Codex Security <patch@example.invalid> 0 +0000";
+    commit = await git(
+      ["hash-object", "-w", "-t", "commit", "--stdin"],
+      [
+        "tree " + before,
+        ...(parent ? ["parent " + parent] : []),
+        "author " + identity,
+        "committer " + identity,
+        "",
+        "Multi-pass patch baseline\n",
+      ].join("\n"),
+    );
+  }
+  return commit;
+}
+
+// Check the actual parent directories, including Windows junctions. Git's
+// --numstat -z lists raw destination names even for binary or quoted paths.
+export async function checkPatchDirectories(
+  repository: string,
+  numstat: string,
+) {
+  const paths: string[] = [];
+  for (const row of numstat.split("\0")) {
+    if (!row) continue;
+    const [, , ...name] = row.split("\t");
+    const path = name.join("\t");
+    paths.push(path);
+    let directory = repository;
+    for (const part of path.split("/").slice(0, -1)) {
+      directory = join(directory, part);
+      const entry = await lstat(directory).catch(nullIfMissingFile);
+      if (entry?.isSymbolicLink())
+        throw new CodexSecurityError(
+          "Patch destination crosses a symbolic link.",
+        );
+      if (!entry?.isDirectory()) break;
+    }
+  }
+  return paths;
+}
+
+// The private index agrees with both trees outside the patch. Refresh only
+// touched paths from disk, including deletions and names that look like globs.
+async function matchesPatchPaths(
+  worktree: PatchGit,
+  paths: string[],
+  expected: string,
+) {
+  await worktree(
+    [
+      "--literal-pathspecs",
+      "add",
+      "--force",
+      "--pathspec-from-file=-",
+      "--pathspec-file-nul",
+    ],
+    paths.join("\0") + "\0",
+  );
+  return (await worktree(["write-tree"])) === expected;
+}
+
+/** Apply a terminal winner using the caller's temporary Git index. */
+export async function applyMultiPassWinner(
+  repository: string,
+  git: PatchGit,
+  worktree: PatchGit,
+  snapshot: (() => Promise<string>) | undefined,
+  run: (
+    commit: string,
+    submodules: SubmoduleSnapshot,
+  ) => Promise<MultiPassPatchResult>,
+  signal: AbortSignal,
+  onApplied: () => void,
+  expectedBefore?: string,
+) {
+  signal.throwIfAborted();
+  // A single local patch starts from one pinned commit. Snapshot-based
+  // workflows can also operate on an unborn HEAD.
+  const head = () =>
+    git(["rev-parse", snapshot ? "--revs-only" : "--verify", "HEAD"]);
+  const parent = await head();
+  const before = snapshot
+    ? await snapshot()
+    : await git(["rev-parse", parent + "^{tree}"]);
+  if (expectedBefore !== undefined && before !== expectedBefore)
+    throw new CodexSecurityError(
+      "The checkout changed between multi-pass findings. Local edits were kept for review.",
+    );
+  const commit = snapshot ? await pinTree(git, before, parent) : parent;
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git(["ls-tree", "-r", "-z", commit]),
+    signal,
+  );
+  const unchanged = async (tree: string, checkSignal?: AbortSignal) =>
+    (!snapshot || (await snapshot()) === tree) &&
+    (await head()) === parent &&
+    (await fingerprintSubmodules(repository, submodules.paths, {
+      signal: checkSignal,
+    })) === submodules.fingerprint;
+  const result = await run(commit, submodules);
+  signal.throwIfAborted();
+  if (result.status === "failed") return result;
+  // Without a winning patch, any tracked file may have informed the verdict.
+  // Check the working copy once before reporting an existing fix.
+  let current = before;
+  if (result.status === "already_fixed" && !snapshot) {
+    await worktree(["read-tree", before]);
+    await worktree(["add", "--update"]);
+    current = await worktree(["write-tree"]);
+  }
+  if (current !== before || !(await unchanged(before, signal)))
+    throw new CodexSecurityError(
+      "The checkout changed during multi-pass review. No patch was applied.",
+    );
+  if (result.status === "already_fixed") return result;
+
+  const { candidate_id, output } = result.candidate;
+  if (sha256Text(output.patch) !== candidate_id)
+    throw new CodexSecurityError(
+      "Accepted output differs from the reviewed candidate.",
+    );
+  await worktree(["read-tree", before]);
+  // Compute the reviewed tree separately. With --index, Git checks the index
+  // for symlink ancestors and can write through an ignored worktree symlink.
+  const apply = ["apply", "--binary", "--whitespace=nowarn"];
+  const numstat = await worktree(
+    [...apply, "--cached", "--numstat", "-z", "--apply", "-"],
+    output.patch,
+  );
+  const after = await worktree(["write-tree"]);
+  const paths = await checkPatchDirectories(repository, numstat);
+  if (!snapshot && !(await matchesPatchPaths(worktree, paths, before)))
+    throw new CodexSecurityError(
+      "The checkout changed on a reviewed path. No patch was applied.",
+    );
+  signal.throwIfAborted();
+  await worktree([...apply, "-"], output.patch);
+  onApplied();
+  if (
+    !(await unchanged(after)) ||
+    (!snapshot && !(await matchesPatchPaths(worktree, paths, after)))
+  )
+    throw new CodexSecurityError(
+      "The checkout differs from the applied candidate. Local edits were kept for review.",
+    );
+  return { ...result, before, after, submodules };
+}
+
+export async function patchHost(
+  repository: string,
+  environment: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+) {
+  const roots = [
+    repository,
+    ...(await commandGitProtectionRoots(repository, environment, signal)),
+  ];
+  const outside = (path: string) =>
+    requireOutputOutsideRepositories(roots, path);
+  const git = await trustedGitCommand(
+    repository,
+    false,
+    environment,
+    roots,
+    signal,
+  );
+  return {
+    outside,
+    git: git.executable,
+    environment: git.environment,
+    openRoot: () =>
+      prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
+        requireOutputOutsideRepositories(roots, path, "temporary"),
+      ),
+  };
+}
+
+/** Verify overlapping fixes against exactly the final tree, including a
+ * publication that excludes unrelated work from the original checkout. */
+export async function withFinalPatch<T>(
+  {
+    repository,
+    signal,
+    submodules,
+    snapshotObjects,
+  }: Pick<
+    MultiPassPatchInput,
+    "repository" | "signal" | "submodules" | "snapshotObjects"
+  >,
+  tree: string,
+  git: PatchGit,
+  environment: NodeJS.ProcessEnv,
+  run: (directory: string) => Promise<T>,
+) {
+  const host = await patchHost(repository, environment, signal);
+  const commit = await pinTree(
+    git,
+    tree,
+    await git(["rev-parse", "--revs-only", "HEAD"]),
+  );
+  const root = await host.openRoot();
+  try {
+    return await withCheckout(
+      {
+        repository,
+        commit,
+        submodules,
+        snapshotObjects,
+        signal,
+        git: host.git,
+        environment: host.environment,
+        root,
+      },
+      undefined,
+      run,
+      "reviewer",
+    );
+  } finally {
+    await cleanupSdkDirectory(root);
+  }
+}
+
+/** Run one pinned finding. Only terminal acceptance authorizes application. */
+export async function runMultiPassWorker(
+  input: MultiPassPatchInput,
+  runtimeDigest: string,
+  environment: NodeJS.ProcessEnv,
+  run: RunPatchTurn,
+): Promise<MultiPassPatchResult> {
+  const { signal, repository } = input;
+  signal.throwIfAborted();
+  const host = await patchHost(repository, environment, signal);
+  const { outside } = host;
+  const state = codexSecurityStateDirectory(environment);
+  outside(await canonicalConfigPath(state));
+  const {
+    commit,
+    finding,
+    candidates,
+    allowNoPatch = false,
+    maxRounds = flow.maxRounds,
+    snapshotObjects,
+    submodules,
+  } = input;
+  const fingerprint = workflowDigest({
+    version: VERSION,
+    repository,
+    commit,
+    submodules: submodules.fingerprint,
+    finding,
+    runtimeDigest,
+    candidates,
+    allowNoPatch,
+    maxRounds,
+    flow,
+  });
+  const checkpoint = await prepareScanRegistrationOutput(
+    join(state, "multi-pass-patch", fingerprint),
+    "patch",
+    tmpdir(),
+    outside,
+    true,
+  );
+  requirePrivateOutputDirectory(await lstat(checkpoint), checkpoint);
+  notify(() => input.onCheckpoint?.(checkpoint));
+  const release = await acquireSqliteExecutionLock(
+    join(checkpoint, "lock.sqlite3"),
+    "This patch is already running.",
+  );
+  let root: string | undefined;
+  try {
+    root = await host.openRoot();
+    const workspace = {
+      repository,
+      commit,
+      root,
+      snapshotObjects,
+      submodules,
+      git: host.git,
+      environment: host.environment,
+      signal,
+    };
+    return await runController(
+      {
+        checkpoint,
+        fingerprint,
+        candidates,
+        allowNoPatch,
+        maxRounds,
+        signal,
+        onProgress: input.onProgress,
+      },
+      createBackend(workspace, finding, run),
+    );
+  } finally {
+    release();
+    if (root) await cleanupSdkDirectory(root);
+  }
+}
