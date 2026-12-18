@@ -173,7 +173,7 @@ for (const restart of [false, true])
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
-      await server.checkDiscoveryContext(scanId, "failed");
+      await server.checkDiscoveryContext({ scanId }, "failed");
       assert.ok(
         state.workers.every(
           (w: PersistedDeepScanWorker) =>
@@ -455,7 +455,7 @@ lifecycle(
     );
     const stopped = await fixture.deep(scanId);
     assert.equal(stopped.status, "canceled");
-    await server.checkDiscoveryContext(scanId, "canceled");
+    await server.checkDiscoveryContext({ scanId }, "canceled");
     assert.equal(stopped.cancelRequested, true);
     assert.deepEqual(
       stopped.workers.map((w: PersistedDeepScanWorker) => [w.kind, w.status]),
@@ -520,7 +520,7 @@ lifecycle(
       toolError(response),
       /no successful discovery manifest was returned/,
     );
-    await server.checkDiscoveryContext(scanId, "failed");
+    await server.checkDiscoveryContext({ scanId }, "failed");
     await fixture.exited(worker.pid);
     await waitFor("failure cleanup", () =>
       server
@@ -571,7 +571,6 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
-    await first.success(contextTool, resume);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
@@ -598,7 +597,7 @@ lifecycle(
     assert.deepEqual(draft.findings, []);
 
     first.detach(pending.id);
-    const snapshot = await first.checkDiscoveryContext(scanId, "running");
+    const snapshot = await first.checkDiscoveryContext(resume, "running");
     assert.match(snapshot.content[0].text, /handoffClaimToken/);
     assert.ok(!JSON.stringify(snapshot).includes(handoffClaimToken));
     const rejoined = first.send(startTool, resume, { [turnMetadata]: before });
@@ -1181,8 +1180,11 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
-  async function checkDiscoveryContext(scanId: string, status: string) {
-    const reply = await call(contextTool, { scanId });
+  async function checkDiscoveryContext(
+    identity: { scanId: string; handoffClaimToken?: string },
+    status: string,
+  ) {
+    const reply = await call(contextTool, identity);
     assertNoError(reply);
     const { content, structuredContent } = reply.result;
     assert.equal(structuredContent.scan.progress.status, status);

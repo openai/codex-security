@@ -1485,8 +1485,10 @@ export function createCodexSecurityServer(): McpServer {
       const running = !occurrenceId && progress?.status === "running";
       if (running && progress.independentReviews)
         guidance = deepScanWaitGuidance;
-      if (running && scan?.includeDependencies === true)
+      if (running && scan?.includeDependencies === true) {
+        scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
+      }
       return scanActionResult(
         modelScanContext(scanContext, { omitHandoffClaim: true }),
         guidance,
