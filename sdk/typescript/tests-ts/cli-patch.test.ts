@@ -2639,3 +2639,33 @@ test.each([
     fixed ? "verified" : "failed",
   );
 });
+
+test("checks each changed leaf of a directory reported by an earlier patch before publication", async () => {
+  const fixtures = await publicationFixtures(initialPatchFiles, [
+    "high",
+    "high",
+  ]);
+  let turn = 0;
+  let checks = 0;
+  const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+    ...fixtures,
+    onRepositoryCommand: runGitRepositoryCommand,
+    onCodex: async (_args, output) => {
+      if (output?.command === "verify-fix") {
+        checks++;
+        return rechecked(output, "still_vulnerable");
+      }
+      const path = "src/finding-1.ts";
+      await writeFile(
+        join(fixtures.currentDirectory, path),
+        ++turn === 1 ? "fixed\n" : "unsafe replacement\n",
+      );
+      completePatch(output, { files: [turn === 1 ? "src" : path] });
+      return 0;
+    },
+  });
+  expect(outcome.exitCode, outcome.stderr).toBe(2);
+  expect(checks).toBe(1);
+  expect(JSON.parse(outcome.stdout).patches[0].status).toBe("failed");
+  expect(fixtures.git("branch", "--show-current")).toBe("main");
+});

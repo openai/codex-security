@@ -10789,7 +10789,13 @@ async function prepareSavedPatchPublication(
     get hasChanges() {
       return tree !== parentTree;
     },
-    async record(paths: string[], before: string, after: string) {
+    diff,
+    async record(
+      paths: string[],
+      before: string,
+      after: string,
+      verifiedPaths?: Set<string>,
+    ) {
       const changes = paths.length
         ? await diff(before, after, paths)
         : new Map<string, string>();
@@ -10824,6 +10830,9 @@ async function prepareSavedPatchPublication(
       )
         return "The selected changes also replace an unreported path. Local edits were kept for review.";
       tree = next;
+      // Preserve the exact Git paths, including deletions and every leaf of
+      // a reported directory, without conflating non-UTF-8 filenames.
+      if (verifiedPaths) for (const path of changed) verifiedPaths.add(path);
       return undefined;
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
@@ -11484,9 +11493,10 @@ async function runFindingPatches(
   );
   const { repository } = selected;
   const findings = await remediationFindings(selected, dependencies);
+  type PatchBase = Awaited<ReturnType<typeof snapshotPatchState>>;
   const bases = new Map<
     FindingPatch,
-    Awaited<ReturnType<typeof snapshotPatchState>>
+    { base: PatchBase; paths: Set<string> }
   >();
   const recheck = new Set<FindingPatch>();
   function invalidate(patch: FindingPatch, reason: string) {
@@ -11512,7 +11522,7 @@ async function runFindingPatches(
     const patchErrors = progress.errorStream();
     let status: number;
     let changes: Set<string> | { before: string; after: string };
-    let base: Awaited<ReturnType<typeof snapshotPatchState>>;
+    let base: PatchBase;
     try {
       base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
@@ -11593,6 +11603,7 @@ async function runFindingPatches(
       }
     }
 
+    const verified = new Set<string>();
     if (patch.status === "no_change" && changed) {
       patch = failed("The patch reported no change, but files changed.");
     } else if (patch.status === "verified") {
@@ -11603,19 +11614,19 @@ async function runFindingPatches(
           "The verified patch did not identify any changed files.",
         );
       } else if (changes instanceof Set) {
-        if (
-          patch.files.some((file) => !changes.has(resolve(repository, file)))
-        ) {
+        const paths = patch.files.map((file) => resolve(repository, file));
+        if (paths.some((file) => !changes.has(file))) {
           patch = failed(
             "The patch reported files that did not change for this finding.",
             patch.files,
           );
-        }
+        } else for (const path of paths) verified.add(path);
       } else if (publication) {
         const reason = await publication.record(
           verifiedPatchFiles(selected, [patch]),
           changes.before,
           changes.after,
+          verified,
         );
         if (reason) patch = failed(reason);
       }
@@ -11624,33 +11635,11 @@ async function runFindingPatches(
       const touched =
         changes instanceof Set
           ? changes
-          : new Set(
-              (
-                await patchTreePaths(
-                  repository,
-                  dependencies,
-                  changes.before,
-                  changes.after,
-                  ["--relative", "--no-renames"],
-                )
-              ).map((path) => resolve(repository, path)),
-            );
-      const verified =
-        patch.status === "verified"
-          ? patch.files.map((file) => resolve(repository, file))
-          : [];
-      // Git publication selects a whole subtree for a literal directory path,
-      // including deleted children when a file replaces that directory.
-      const covers = (path: string) =>
-        verified.some((file) =>
-          publication ? isWithin(file, path) : file === path,
-        );
-      for (const earlier of bases.keys()) {
-        const overlap = earlier.files
-          .map((file) => resolve(repository, file))
-          .filter((path) => touched.has(path));
+          : await publication!.diff(changes.before, changes.after);
+      for (const [earlier, { paths }] of bases) {
+        const overlap = [...paths].filter((path) => touched.has(path));
         if (!overlap.length) continue;
-        if (overlap.every(covers)) recheck.add(earlier);
+        if (overlap.every((path) => verified.has(path))) recheck.add(earlier);
         else {
           bases.delete(earlier);
           invalidate(
@@ -11660,7 +11649,8 @@ async function runFindingPatches(
         }
       }
     }
-    if (patch.status === "verified") bases.set(patch, base);
+    if (patch.status === "verified")
+      bases.set(patch, { base, paths: verified });
     const title = safePatchText(finding.title);
     stderr.write(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
@@ -11673,16 +11663,22 @@ async function runFindingPatches(
     const id = earlier.occurrenceId;
     const response = captureOutput();
     try {
-      const { files } = await capturePatchChanges(
-        repository,
-        bases.get(earlier)!,
-        dependencies,
-        ["--relative", "--no-renames"],
-      );
-      const remaining = new Set(files.map((path) => resolve(repository, path)));
-      if (
-        earlier.files.some((path) => !remaining.has(resolve(repository, path)))
-      )
+      const { base, paths } = bases.get(earlier)!;
+      const remaining =
+        publication && typeof base === "string"
+          ? await publication.diff(
+              base,
+              await snapshotPatchTree(repository, dependencies),
+            )
+          : new Set(
+              (
+                await capturePatchChanges(repository, base, dependencies, [
+                  "--relative",
+                  "--no-renames",
+                ])
+              ).files.map((path) => resolve(repository, path)),
+            );
+      if ([...paths].some((path) => !remaining.has(path)))
         throw new CodexSecurityError(
           "A verified file was restored to its pre-patch state.",
         );
