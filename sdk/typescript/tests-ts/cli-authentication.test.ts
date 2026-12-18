@@ -1257,7 +1257,7 @@ describe("skill authentication", () => {
       multiPass: true,
       storedCredentials: true,
       environment: {
-        PATH: process.env.PATH,
+        PATH: process.env["PATH"],
         SYNTHETIC_AUTH_ERRORS: JSON.stringify({ "account/read": null }),
       },
     });
