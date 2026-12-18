@@ -99,9 +99,9 @@ async function confirmSources(
   onReviewError: (error: unknown) => void,
   onConfirmed: (pair: Pair) => void,
 ) {
-  const rejected = new Set<number>();
   type Claim = ReturnType<typeof claim>;
-  const batch: { pair: Pair; A: Claim; B: Claim; last: boolean }[] = [];
+  type Review = { pair: Pair; remaining: number; rejected: boolean };
+  const batch: { review: Review; A: Claim; B: Claim }[] = [];
   async function gradeBatch() {
     const results = gradeInContext(
       batch,
@@ -113,8 +113,8 @@ async function confirmSources(
           sourceSchema,
           readSources,
         ),
-      ({ pair }, error) => {
-        rejected.add(pair.id);
+      ({ review }, error) => {
+        review.rejected = true;
         onReviewError(error);
       },
     );
@@ -130,11 +130,13 @@ async function confirmSources(
       );
     }
     for await (const [part, same] of results) {
-      // Split retries preserve order. Record a pair as soon as every source
-      // agrees, so a failure in a later request cannot discard that decision.
-      for (const [id, { pair, last }] of part.entries()) {
-        if (!same.has(id)) rejected.add(pair.id);
-        if (last && !rejected.has(pair.id)) onConfirmed(pair);
+      // A pair can span batches and split retries. Keep its match as soon
+      // as every source agrees, even if a later request fails.
+      for (const [id, { review }] of part.entries()) {
+        if (!same.has(id)) review.rejected = true;
+        review.remaining--;
+        if (!review.rejected && review.remaining === 0)
+          onConfirmed(review.pair);
       }
     }
     batch.length = 0;
@@ -143,13 +145,17 @@ async function confirmSources(
   nextPair: for (const pair of pairs) {
     const left = claimsFor(pair.left);
     const right = claimsFor(pair.right);
+    const review = {
+      pair,
+      remaining: left.length * right.length,
+      rejected: false,
+    };
     for (const A of right) {
       for (const B of left) {
-        const last = A === right.at(-1) && B === left.at(-1);
-        batch.push({ pair, A, B, last });
+        batch.push({ review, A, B });
         if (batch.length === 4) {
           await gradeBatch();
-          if (rejected.has(pair.id)) continue nextPair;
+          if (review.rejected) continue nextPair;
         }
       }
     }

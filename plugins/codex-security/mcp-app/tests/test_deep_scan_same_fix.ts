@@ -95,6 +95,43 @@ test("repeated observations are compared once without dropping distinct attack o
   assert.deepEqual(matches.get(1), new Set([0]));
 });
 
+for (const survivingPaths of [[], ["unfixed path"]]) {
+  const outcome = survivingPaths.length ? "stays separate" : "matches";
+  test(`a pair spanning batches ${outcome} after the final batch`, async () => {
+    const batches: number[] = [];
+    const matches = await checkSameFix(
+      groups,
+      [],
+      records,
+      new Map(),
+      new Map([
+        [0, [{ title: "A" }, { title: "B" }, { title: "C" }]],
+        [1, [{ title: "X" }, { title: "Y" }]],
+      ]),
+      fakeComparison(async (prompt, schema) => {
+        if ("reviews" in schema.properties)
+          return JSON.stringify({ reviews: [review] });
+        const claims: { id: number }[] = JSON.parse(prompt.split("\n").at(-1)!);
+        batches.push(claims.length);
+        return JSON.stringify({
+          sources: claims.map(({ id }) => ({
+            ...confirmation,
+            id,
+            survivingPaths:
+              batches.length === 2 && id === 0 ? survivingPaths : [],
+          })),
+        });
+      }),
+      assert.fail,
+    );
+    assert.deepEqual(batches, [4, 2]);
+    assert.deepEqual(
+      matches.get(1),
+      survivingPaths.length ? undefined : new Set([0]),
+    );
+  });
+}
+
 test("an interrupted source retry keeps only fully confirmed pairs", async () => {
   const unavailable = new Error("comparison unavailable");
   const errors: unknown[] = [];
