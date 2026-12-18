@@ -280,6 +280,29 @@ async function run(
   return JSON.parse(output).runs[0];
 }
 
+test("SARIF keeps JSON source rules on results without changing alert identity", async () => {
+  const fields = {
+    ruleId: "import.json",
+    provenance: { source: "json_import" },
+  };
+  const {
+    results: [before],
+  } = await run(fields);
+  const extensions = { import: { sourceRuleId: "scanner/example" } };
+  const after = await run({ ...fields, extensions });
+  assert.deepEqual(after.results[0], {
+    ...before,
+    properties: { ...before.properties, sourceRuleId: "scanner/example" },
+  });
+  assert.equal(after.tool.driver.rules[0].id, "import.json");
+  const csv = await run({
+    ruleId: "import.csv",
+    provenance: { source: "csv_import" },
+    extensions: { import: { sourceRuleId: "import.csv" } },
+  });
+  assert.equal(csv.results[0].properties.sourceRuleId, undefined);
+});
+
 test("SARIF normalizes CWE tags without coercing digits or changing the recorded spelling", async () => {
   const digits = "9".repeat(5000);
   const cwe = [
