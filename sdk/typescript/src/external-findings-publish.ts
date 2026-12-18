@@ -1,3 +1,4 @@
+import { tenableSourceRepository } from "./tenable-findings.js";
 import {
   checkNativeProvider,
   prepareCrowdStrikeCloudReport,
@@ -30,8 +31,6 @@ import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { tenableSourceRepository } from "./tenable-findings.js";
-import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -49,9 +48,9 @@ import {
   readExternalFindings,
   requireCloudReader,
   localOnlyReaders,
-  type CloudFindingsReader,
   semgrepSarifRepositories,
   snykFileRepositories,
+  type CloudFindingsReader,
 } from "./external-findings-read.js";
 import { asRecord, canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
@@ -121,12 +120,9 @@ import {
 } from "./external-findings.js";
 import {
   canonicalNumber,
-  addSourceFindingId,
   cloudRepositoryUrlKey,
   validateImportRequest,
-  SCANNER_IMPORT_MEDIA_TYPE,
-  scannerImportAccept,
-  negotiateScannerImportMedia,
+  scannerImportMediaType,
   checkScannerImportMedia,
   validateExternalEvidence,
   validateExternalReport,
@@ -149,7 +145,7 @@ export interface NormalizedExternalPublicationOptions {
   repository: string;
   provider: FindingImportRequest["source"]["provider"];
   sourceKey: string;
-  /** Verified source repository URL for CrowdStrike, Tenable or Tenzai evidence. */
+  /** Verified source repository URL for a CrowdStrike or Tenable report. */
   sourceRepositoryUrl?: string;
   /** Full Inspector project ARNs mapped to independently verified repository URLs. */
   inspectorProjectMap?: ReadonlyMap<string, string>;
@@ -774,9 +770,7 @@ export async function prepareNormalizedPublication(
     dependencies,
     snapshotSourceRepositories(dependencies.sourceRepositories),
     workbench,
-    settings.provider === "crowdstrike" ||
-      settings.provider === "tenable" ||
-      settings.provider === "tenzai"
+    settings.provider === "crowdstrike" || settings.provider === "tenable"
       ? settings.sourceRepositoryUrl
       : undefined,
   );
@@ -933,10 +927,7 @@ function publicationIdentity(
   return { findings: parsed.findings, report: reportForJson(parsed.report) };
 }
 
-function validatePublicationFindings(
-  parsed: ExternalFindings,
-  provider: Provider,
-) {
+function validatePublicationFindings(parsed: ExternalFindings) {
   validateExternalReport(parsed.report);
   const ids = new Set<string>();
   for (const finding of parsed.findings) {
@@ -945,7 +936,11 @@ function validatePublicationFindings(
       throw new CodexSecurityError(
         "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters.",
       );
-    addSourceFindingId(ids, provider, id);
+    if (ids.has(id))
+      throw new CodexSecurityError(
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
+      );
+    ids.add(id);
     finding.evidence = validateExternalEvidence(finding.evidence);
   }
 }
@@ -978,7 +973,7 @@ function normalizedPublicationInput(
     );
   if (markedSemgrep || "semgrepPlatformScope" in current)
     semgrepPlatformReportScope(current, provider);
-  validatePublicationFindings(current, provider);
+  validatePublicationFindings(current);
   validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
   return {
@@ -1188,20 +1183,17 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
-  if (crowdstrike)
-    validatePublicationFindings(crowdstrike.report, "crowdstrike");
-  let verifiedSource = crowdstrike?.source;
-  if (typeof supplied !== "function") {
-    const args = [
-      supplied.current,
-      declaredUrl,
-      readerSources,
-      "cloud",
-    ] as const;
-    if (provider === "tenable")
-      verifiedSource = tenableSourceRepository(...args);
-    if (provider === "tenzai") verifiedSource = tenzaiSourceRepository(...args);
-  }
+  if (crowdstrike) validatePublicationFindings(crowdstrike.report);
+  const tenable =
+    provider === "tenable" && typeof supplied !== "function"
+      ? tenableSourceRepository(
+          supplied.current,
+          declaredUrl,
+          readerSources,
+          "cloud",
+        )
+      : undefined;
+  const verifiedSource = crowdstrike?.source ?? tenable;
   progress("discovering");
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
@@ -1211,7 +1203,7 @@ async function preparePublicationInput(
     dependencies.credentials ??
     (() => readCloudCredentials(environment, dependencies.signal))
   )();
-  let mediaType = scannerImportAccept(provider);
+  const mediaType = scannerImportMediaType(provider);
   let importScope: "personal" | "workspace" | undefined;
   let canStartJob = false;
   let repositorySeverities: string[] | undefined;
@@ -1264,8 +1256,8 @@ async function preparePublicationInput(
       if (retryAfter) message += ` Retry-After: ${retryAfter}.`;
       throw new CloudImportError(response.status, message);
     }
+    checkScannerImportMedia(response, mediaType);
     if (repositoryCatalog) {
-      mediaType = negotiateScannerImportMedia(response, mediaType);
       if (mediaType !== "application/json") {
         const scope = response.headers.get("Codex-Security-Import-Scope");
         if (
@@ -1285,21 +1277,14 @@ async function preparePublicationInput(
       repositorySeverities = advertised(
         "Codex-Security-Repository-Import-Severities",
       );
-      const privateProviders = advertised(
-        "Codex-Security-Private-Import-Providers",
-      );
-      // A legacy workspace lists its private providers even when this one
-      // is disabled. Never fall through to a repository write in that case.
-      if (mediaType === "application/json" && privateProviders)
-        importScope = "workspace";
-      canStartJob = privateProviders?.includes(provider) ?? false;
+      canStartJob =
+        advertised("Codex-Security-Private-Import-Providers")?.includes(
+          provider,
+        ) ?? false;
       jobApiVersion =
-        mediaType === "application/json" &&
         response.headers.get(jobVersionHeader) === requestedJobVersion
           ? providerJobVersion
           : undefined;
-    } else {
-      checkScannerImportMedia(response, mediaType);
     }
     return response.json();
   }
@@ -1347,8 +1332,7 @@ async function preparePublicationInput(
   const report: ExternalFindings & Partial<SnykIssuesFindings> =
     crowdstrike?.report ?? resolved.current;
   const source = { provider, source_key: sourceKey };
-  const importPrefix =
-    mediaType === "application/json" && provider === "sonar" ? "/v2" : "";
+  const importPrefix = provider === "sonar" ? "/v2" : "";
   const sourceReportsPath = importPrefix + sourcePath(destination);
   const hosted = provider === "snyk" || provider === "semgrep";
   const parsed = hostedPublicationFindings(
@@ -1620,8 +1604,8 @@ async function preparePublicationInput(
     );
   if (
     readerSources.some(({ platform, url }) => {
-      // Stored Tenable and Tenzai URLs on custom hosts have no local SCM hint.
-      if (verifiedSource && !crowdstrike && platform === undefined)
+      // Stored Tenable URLs on custom hosts have no local SCM hint.
+      if (tenable && platform === undefined)
         return catalogKey(url) !== catalogKey(approvedUrl);
       const source = normalizeHostedGitRepositoryUrl(
         url,
@@ -2006,11 +1990,7 @@ async function preparePublicationInput(
                 sourceCheckpoint: checkpoint.sourceCheckpoint,
                 repository: binding.repository,
                 jobId: checkpoint.jobId,
-                mediaType,
-                jobApiVersion:
-                  mediaType === SCANNER_IMPORT_MEDIA_TYPE
-                    ? undefined
-                    : (checkpoint.jobApiVersion ?? jobApiVersion),
+                jobApiVersion: checkpoint.jobApiVersion,
               },
               async (id) => {
                 checkpoint.jobId = id;

@@ -24,7 +24,7 @@ CLI. The guides cover local and Cloud imports unless the table says otherwise.
 | Guide                                                       | `--provider`  | Supported input                                                                 |
 | ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------- |
 | [Amazon Inspector](inspector.md)                            | `inspector`   | Inspector2 `ListFindings` JSON for one Code Security repository                 |
-| [ArmorCode](armorcode.md)                                   | `armorcode`   | Findings API JSON for one repository                                            |
+| [ArmorCode](armorcode.md)                                   | `armorcode`   | Findings API JSON for one repository (local verified, Cloud unverified)         |
 | [AWS Continuum](continuum.md)                               | `continuum`   | Code issues with linked evidence, or saved findings and patches                 |
 | [Black Duck SCA](blackduck.md)                              | `blackduck`   | BOM-6 vulnerable components for one project version                             |
 | [Checkmarx SAST](checkmarx.md)                              | `checkmarx`   | Checkmarx One CLI JSON or self-managed CxSAST XML for one scan                  |
@@ -39,7 +39,7 @@ CLI. The guides cover local and Cloud imports unless the table says otherwise.
 | [Snyk](snyk.md)                                             | `snyk`        | CLI JSON, plugin exports, SARIF, or monitored Code and Open Source issues       |
 | [SonarQube Cloud](sonar.md)                                 | `sonar`       | Issues selected with the signed-in Sonar CLI, or saved issue-search pages       |
 | [Tenable One](tenable.md)                                   | `tenable`     | Selected Code Repository inventory findings                                     |
-| [Tenzai](tenzai.md)                                         | `tenzai`      | Per-Test CLI JSON with native finding identities and evidence                   |
+| [Tenzai](tenzai.md)                                         | `tenzai`      | Per-Test CLI JSON with native finding identities and evidence (local only)      |
 | [Trivy](trivy.md)                                           | `trivy`       | Native schema-v2 repository or filesystem JSON, optionally gzip-compressed      |
 | [Veracode Static Analysis](veracode.md)                     | `veracode`    | Findings API pages for one application's policy flaws                           |
 | [Wiz](wiz.md)                                               | `wiz`         | Native JSON, normalized JSONL, or detailed repository package vulnerability CSV |

@@ -71,6 +71,14 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
+export function localScannerRepository(
+  declared: unknown,
+  references: readonly ExternalSourceRepository[],
+  provider: string,
+) {
+  return scannerRepositoryBinding(declared, provider, "local", references);
+}
+
 /** Match local claims using the checkout’s SCM rules and Cloud claims using catalog keys. */
 export function scannerRepositoryBinding(
   declared: unknown,

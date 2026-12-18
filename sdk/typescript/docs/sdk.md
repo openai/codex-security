@@ -949,9 +949,9 @@ partial result with its exclusions and errors. If you lose an approved ID or the
 preview changes, show the new preview for review.
 
 `listLocalFindingPublications({ repository, id })` returns receipts for a
-stored version, including completed private inbox job IDs. ModelScan and custom providers support local imports only. Tenable and Tenzai
-require a verified source repository URL. Cloud eligibility depends on the
-provider contract and selected destination.
+stored version, including completed private inbox job IDs. Local imports support
+custom provider names. Tenable requires a verified source repository URL.
+Cloud eligibility depends on the provider contract and selected destination.
 
 To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the

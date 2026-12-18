@@ -2,10 +2,6 @@ import {
   tenableReportFormat,
   tenableSourceRepository,
 } from "./tenable-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
 import { relative, resolve, sep } from "node:path";
 import type { StoreCommand } from "./finding-store.js";
 import { isDeepStrictEqual } from "node:util";
@@ -48,7 +44,6 @@ import {
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import {
-  addSourceFindingId,
   cloudRepositoryUrlKey,
   requireSafeJsonInteger,
   repositoryUrlKey,
@@ -248,7 +243,14 @@ function validateLocalFindings(current: ExternalFindings, selected?: string) {
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    addSourceFindingId(identities, selected, finding.source_finding_id);
+    // Older Tenzai previews preserve the original UUID spelling.
+    const id = finding.source_finding_id;
+    const key = selected === "tenzai" ? id.toLowerCase() : id;
+    if (identities.has(key))
+      throw new CodexSecurityError(
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
+      );
+    identities.add(key);
     if (!isRecord(finding.evidence))
       throw new CodexSecurityError("Imported evidence must be an object.");
     if (
@@ -933,11 +935,6 @@ const checkoutReaders = {
     name: "Tenable",
     format: tenableReportFormat,
     checkout: tenableSourceRepository,
-  },
-  tenzai: {
-    name: "Tenzai",
-    format: tenzaiReportFormat,
-    checkout: tenzaiSourceRepository,
   },
   crowdstrike: {
     name: "CrowdStrike",

@@ -20,8 +20,7 @@ export type Provider =
   | "trivy"
   | "armorcode"
   | "crowdstrike"
-  | "tenable"
-  | "tenzai";
+  | "tenable";
 export type SourceKey = string;
 export type ClientId = string;
 export type SourceFindingId = string;

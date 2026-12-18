@@ -131,11 +131,9 @@ async function fixture(
           { error: { message: "Invalid Cloud account or token" } },
           401,
         );
-      const url = new URL(incoming.url!, "http://localhost");
       if (
         state.mediaType !== "application/json" &&
-        (url.pathname.includes("/external/v2/") ||
-          incoming.headers.accept?.split(",", 1)[0] !== state.mediaType ||
+        (incoming.headers.accept !== state.mediaType ||
           (incoming.method === "POST" &&
             incoming.headers["content-type"] !== state.mediaType))
       )
@@ -144,6 +142,7 @@ async function fixture(
           { error: { message: "Unsupported representation" } },
           406,
         );
+      const url = new URL(incoming.url!, "http://localhost");
       if (url.pathname.endsWith("/repositories")) {
         state.catalogReads++;
         for (const [name, value] of Object.entries(state.catalogHeaders))

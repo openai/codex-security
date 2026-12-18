@@ -393,8 +393,7 @@
             "trivy",
             "armorcode",
             "crowdstrike",
-            "tenable",
-            "tenzai"
+            "tenable"
           ],
           "title": "Provider",
           "type": "string"

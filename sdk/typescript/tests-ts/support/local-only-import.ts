@@ -15,8 +15,7 @@ import { writeJson } from "./json.js";
 import { scopedTemporaryDirectory } from "./temporary-directories.js";
 
 type Source = {
-  provider:
-    keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike" | "tenable" | "tenzai";
+  provider: keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike" | "tenable";
   sourceKey: string;
   sourceRepositoryUrl: string;
 };

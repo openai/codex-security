@@ -1,4 +1,4 @@
-# Import Tenzai Test findings
+# Import Tenzai Test findings locally
 
 Collect an existing Test with Codex Security or the Tenzai CLI. Both workflows
 are read-only. Use a private directory outside the checkout and set
@@ -37,15 +37,13 @@ tenzai --output json --no-ui-links finding list \
 
 ## Preview and save
 
-The reader accepts either JSON array, a complete single-page `items`
+The local reader accepts either JSON array, a complete single-page `items`
 response or one native `tenzai finding get` result with a Test ID. It rejects
 incomplete pages, application-level summaries, PDF and DOCX reports.
 
-Verify in Tenzai that every selected finding belongs to this source repository.
-A Test can cover multiple sources. Select only the findings for the checkout
-you intend to assess. Set `SOURCE_REPOSITORY_URL` to its verified HTTP(S) clone
-URL. For a local import, it must match a Git fetch remote of the checkout.
-The native export does not independently identify that repository.
+Cloud publication is unsupported. Verify every finding belongs to this checkout.
+One Test can cover multiple repositories. Set `SOURCE_REPOSITORY_URL` to
+an HTTP(S) clone URL matching a configured Git fetch remote.
 
 ```sh
 codex-security publish findings "$report_dir/tenzai-findings.json" \
@@ -59,22 +57,6 @@ with `--yes` to save. Read back the stored evidence with
 `codex-security findings imported . --format json`. No Tenzai credentials are
 needed to import a saved file. See the
 [synthetic export](../../examples/tenzai/findings.json) for an example.
-
-## Preview in Cloud
-
-Use the same source key and verified repository URL. The Cloud destination
-must refer to that repository. Review the native evidence, including runtime
-details and reproduction steps, before uploading it.
-
-```sh
-codex-security publish findings "$report_dir/tenzai-findings.json" \
-  --provider tenzai --to cloud --repository "$SOURCE_REPOSITORY_URL" \
-  --source-repository-url "$SOURCE_REPOSITORY_URL" \
-  --source-key "$TENZAI_APP_ID/$TENZAI_TEST_ID" --dry-run --format json
-```
-
-Check the destination, findings and exclusions. If the account supports this
-import, [confirm and verify the upload](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

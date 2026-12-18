@@ -9,7 +9,7 @@ import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readTenableFindings } from "../src/tenable-findings.js";
 import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
-import { fileReader, localPreview } from "./support/scanner-import.js";
+import { fileReader, localPreview } from "./support/local-only-import.js";
 
 const report = {
   ...selection,

@@ -5,7 +5,7 @@ import type {
 } from "./external-findings.js";
 import {
   declaredScannerRepositoryUrl,
-  scannerRepositoryBinding,
+  localScannerRepository,
 } from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
@@ -16,7 +16,11 @@ import {
 } from "./modelscan-findings.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
+import {
+  readTenzaiFindings,
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -62,7 +66,13 @@ export const LOCAL_ONLY_PROVIDERS = {
       _input: ExternalFindings,
       url: string | undefined,
       references: readonly ExternalSourceRepository[],
-    ) => scannerRepositoryBinding(url, "ModelScan", "local", references).source,
+    ) => localScannerRepository(url, references, "ModelScan").source,
+  },
+  tenzai: {
+    name: "Tenzai",
+    format: tenzaiReportFormat,
+    read: (path: string, url = "") => readTenzaiFindings(path, url),
+    checkout: tenzaiSourceRepository,
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
@@ -245,8 +255,6 @@ export async function readExternalFindings(
         target === "local" ? references : target,
       ),
     };
-  if (provider === "tenzai")
-    return { findings: await readTenzaiFindings(path, url, target) };
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
