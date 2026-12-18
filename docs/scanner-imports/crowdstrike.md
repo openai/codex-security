@@ -1,6 +1,10 @@
 # Import CrowdStrike findings
 
-Use a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud Security (FCS) CLI 4.x. The reader imports each detection in `rule_detections` as one misconfiguration or secret finding. It works offline and does not run the FCS CLI. Reports in the older `violations` format and image scan reports are not supported. For Cloud publication, use a destination that supports CrowdStrike and run from the scanned directory.
+Import a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud
+Security (FCS) CLI 4.x. Each detection in `rule_detections` becomes one
+misconfiguration or secret finding. The import works offline without running
+FCS. For Cloud publication, use a destination that supports CrowdStrike and run
+from the scanned directory. Older `violations` reports and image scans are unsupported.
 
 ## Create the report
 

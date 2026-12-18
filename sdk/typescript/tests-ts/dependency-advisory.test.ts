@@ -1,23 +1,25 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  affectedByOsvEntry,
+  groupOsvAliases,
   sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
-} from "../src/exploitability/advisory.js";
-import { issueScopes } from "../src/exploitability/analyzers/repository/scopes.js";
+} from "../src/validation/advisory.js";
+import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
   resolveSink,
-} from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
   parseDependencyPackage,
-} from "../src/exploitability/package.js";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
-import { versionTools } from "../src/exploitability/version-tools.js";
+} from "../src/validation/package.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
+import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
 const id = "SAMPLE-1";
@@ -45,6 +47,18 @@ const record = {
     },
   ],
 };
+
+test("late OSV bridges preserve group order and the latest record per ID", () => {
+  const first = { id: "Z", aliases: ["Y"] };
+  const other = { id: "M" };
+  const second = { id: "A", aliases: ["B"] };
+  const bridge = { id: "C", aliases: ["B", "Y", "B"] };
+  const revised = { id: "Z", summary: "Revision" };
+  expect(groupOsvAliases([first, other, second, bridge, revised])).toEqual([
+    { ids: ["A", "B", "C", "Y", "Z"], advisories: [second, bridge, revised] },
+    { ids: ["M"], advisories: [other] },
+  ]);
+});
 
 test("CVE aliases freeze the original advisory text and disjoint version events", async () => {
   const fetcher = async (url: string) =>
@@ -344,6 +358,36 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       advisories,
     ),
   ).toBeUndefined();
+});
+
+test("npm version lists and ranges agree with or without a leading v", () => {
+  const range = {
+    type: "SEMVER",
+    events: [{ introduced: "1.2.3" }, { last_affected: "1.2.3" }],
+  };
+  for (const version of ["1.2.3", "v1.2.3", "1.2.4"]) {
+    const match = version !== "1.2.4";
+    expect(affectedByOsvEntry("npm", version, { ranges: [range] })).toBe(match);
+    for (const listed of ["1.2.3", "v1.2.3"])
+      expect(affectedByOsvEntry("npm", version, { versions: [listed] })).toBe(
+        match,
+      );
+  }
+});
+
+test("compares numeric Maven releases and ordered prereleases conservatively", () => {
+  const affected = (version: string, fixed: string) =>
+    affectedByOsvEntry("Maven", version, {
+      ranges: [
+        { type: "ECOSYSTEM", events: [{ introduced: "1.0-beta2" }, { fixed }] },
+      ],
+    });
+  expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
+  expect(affected("1.0-M2", "1.0-M10")).toBe(true);
+  expect(affected("1.0-rc1", "1")).toBe(true);
+  expect(affected("1.10.0", "1.9.3")).toBe(false);
+  expect(affected("1.1", "1.1.0")).toBe(false);
+  expect(affected("1.0.1-VENDOR", "1.2.0")).toBeUndefined();
 });
 
 test("a frozen PyPI version list only excludes releases it can compare", () => {
