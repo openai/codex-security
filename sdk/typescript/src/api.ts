@@ -6173,10 +6173,16 @@ export async function* findingPages(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   args: readonly string[],
 ): AsyncGenerator<JsonObject[] | undefined> {
+  // The bundled workbench can read global findings in one snapshot.
+  // External workbenches still return offsets for subsequent requests.
+  const firstPage =
+    args[0] === "list-global-findings"
+      ? [args[0], "--all-pages", ...args.slice(1)]
+      : args;
   let offset = 0;
   while (true) {
     const response = await workbench(
-      offset ? [...args, "--offset", String(offset)] : args,
+      offset ? [...args, "--offset", String(offset)] : firstPage,
     );
     const value = response["findingsPage"] ?? response;
     const page: JsonObject = isRecord(value) ? value : {};
@@ -6213,7 +6219,8 @@ export async function listRepositoryFindings(
   if (status === "open") args.push("--status", "open");
   for await (const page of findingPages(workbench, args)) {
     if (!page) return undefined;
-    findings.push(...page);
+    // A complete snapshot can exceed the argument limit for push(...page).
+    for (const finding of page) findings.push(finding);
   }
   return findings;
 }
