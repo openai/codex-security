@@ -8,7 +8,7 @@ runs:
   using: composite
   steps:
     - name: Install Trivy
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
       with:
         tool: trivy@0.76.1
     - name: Check for high and critical vulnerabilities
