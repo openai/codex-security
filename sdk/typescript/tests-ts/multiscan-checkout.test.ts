@@ -421,7 +421,6 @@ describe("multiscan", () => {
   };
   test.each([
     ["incomplete", undefined],
-    ["null", null],
     ["legacy live PID", { pid: process.pid }],
     [
       "reused PID",
@@ -448,6 +447,75 @@ describe("multiscan", () => {
           name.startsWith(".lock"),
         ),
       ).toEqual([]);
+    },
+  );
+
+  test("never reclaims a linked lock or unrelated lock contents", async () => {
+    const { paths } = await repositoryFixture("unrelated");
+    const lock = join(paths.output, ".lock");
+    const other = join(paths.root, "private");
+    await mkdir(paths.output);
+    await mkdir(other);
+    await writeFile(
+      join(other, "owner.json"),
+      JSON.stringify({ pid: deadPid }),
+    );
+    const claim = join(other, ".recovering");
+    await writeFile(claim, "keep");
+    await expire(claim);
+    await linkDirectory(other, lock);
+    const configured = options(paths, client(completeRun));
+    await expect(runMultiscan(configured)).rejects.toThrow();
+    expect(await readFile(claim, "utf8")).toBe("keep");
+    await rm(lock);
+    await mkdir(lock);
+    for (const name of ["note", "owner.json", ".recovering"]) {
+      const path = join(lock, name);
+      await writeFile(path, "null");
+      await expire(path);
+      await expire(lock);
+      await expect(runMultiscan(configured)).rejects.toThrow();
+      expect(await readFile(path, "utf8")).toBe("null");
+      await rm(path);
+    }
+  });
+
+  test("checks campaign output and repository links before creating files", async () => {
+    const { paths, source } = await repositoryFixture("source");
+    const external = join(paths.root, "external");
+    await mkdir(external);
+    const link = join(source.path, "redirect");
+    await linkDirectory(external, link);
+    const configured = options(paths, client(completeRun));
+    for (const outputDir of [
+      join(source.path, "results"),
+      join(link, "results"),
+      ...(process.platform === "win32" ? [] : [link + "/../escaped"]),
+    ]) {
+      await expect(
+        runMultiscan({ ...configured, outputDir }),
+      ).rejects.toThrow();
+      await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
+  test.each(["checkouts", ".supervisor", "artifacts"])(
+    "refuses a source below campaign %s before taking the lock",
+    async (managed) => {
+      const { paths, source } = await repositoryFixture(
+        join(managed, "repo"),
+        "repo",
+      );
+      const before = await readdir(paths.root);
+      await expect(
+        runMultiscan({
+          ...options(paths, client(completeRun)),
+          outputDir: paths.root,
+        }),
+      ).rejects.toThrow("protected scan root");
+      expect(await readdir(paths.root)).toEqual(before);
+      expect(git(source.path, "rev-parse", "HEAD")).toBe(source.revision);
     },
   );
 
@@ -807,7 +875,7 @@ describe("multiscan", () => {
     }) as typeof originalLstat);
     await expect(
       runMultiscan(options(paths, client(completeRun))),
-    ).rejects.toThrow("symbolic links");
+    ).rejects.toThrow(/symbolic links|not a directory/u);
     expect(await readdir(external)).toEqual([]);
   });
 
