@@ -11,7 +11,9 @@ Read the [round settings](../../multi-pass/flows/latest.yaml) and [transitions](
 
 ## Run a round
 
-Start with one solver (`serial`) or the requested number of independent solvers (`parallel`). Keep that policy throughout. Retain every completed round in `shared_history`, including rejected candidates. Give it and the [history prompt](../../multi-pass/prompt/runtime/history.txt) only to solvers and the judge, even after a restart.
+Use the `parallel` route with three independent solvers in the first round, or use the candidate count the user requests. If the user explicitly asks for serial mode, start with one solver and use the `serial` route instead. Keep the chosen route throughout.
+
+Retain every completed round in `shared_history`, including rejected candidates. Give it and the [history prompt](../../multi-pass/prompt/runtime/history.txt) only to solvers and the judge, even after a restart.
 
 1. **Solve.** Give each solver a separate writable copy. For each proposed fix, capture the full diff against the pinned base (including new files), PR description, checks and limitations. If the diff is empty or cannot be exported, give that solver the reason and one chance to correct it in the same workspace. Stop if it still fails.
 2. **Review.** As soon as each solver finishes, freeze its patch under a unique four-digit hex ID and record its Git tree ID. Start reviews for that patch in parallel without waiting for other solvers. Use a fresh read-only agent per role to independently assess the same tree, diff and description.

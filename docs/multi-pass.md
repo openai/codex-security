@@ -42,7 +42,8 @@ and give Codex a local checkout and one finding.
 Codex reads the same role prompts, scoring rubric and round rules as the CLI
 directly from the plugin. The skill needs a host that can run independent
 agents in isolated workspaces. It requires no Codex Security CLI installation.
-Ask for multiple candidates to compare independent fixes in the first round.
+The skill starts with three independent candidates by default. You can ask for
+a different count. Later rounds use one solver.
 You get the reviewed diff, PR description and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
 
