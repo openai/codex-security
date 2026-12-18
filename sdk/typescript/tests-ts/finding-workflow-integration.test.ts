@@ -627,19 +627,30 @@ test.each([true, false])(
   },
 );
 
-test("replay never sends a saved group unrelated to the sealed scan", async () => {
+test("replay never sends unrelated, overlapping or malformed groups to the findings service", async () => {
   const f = await groupWrite();
   await f.run();
   const state = (await f.workflow.get())!;
-  const groups = [...f.result.duplicateGroups, ["outside", "unrelated"]];
-  state.stages.dedupe = {
-    status: "failed",
-    error: "Interrupted",
-    result: { ...f.result, duplicateGroups: groups },
-    pendingWrite: { groups },
-  };
-  restoreLegacyWorkflow(f.environment, state);
-  await expect(f.run()).rejects.toThrow("sealed scan");
+  const members = f.result.duplicateGroups.flat();
+  const overlap = [
+    ...f.result.uniqueFindingIds,
+    ...f.result.scanRepresentativeFindingIds,
+  ];
+  for (const groups of [
+    [members, ["outside", "unrelated"]],
+    [members, overlap],
+    [[...members, ...members]],
+    [[...members, ""]],
+  ]) {
+    state.stages.dedupe = {
+      status: "failed",
+      error: "Interrupted",
+      result: { ...f.result, duplicateGroups: groups },
+      pendingWrite: { groups },
+    };
+    restoreLegacyWorkflow(f.environment, state);
+    await expect(f.run()).rejects.toThrow("sealed scan");
+  }
   f.expectWrites(1);
 });
 
