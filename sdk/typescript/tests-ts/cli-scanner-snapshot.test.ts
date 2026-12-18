@@ -114,7 +114,11 @@ test("the selected filename controls format checks and the remembered key follow
   }
   const contents = JSON.stringify([importedAlert()]);
   await writeFile(file, contents);
-  const input = { checkout: local.repository, provider: "github" as const };
+  const input = {
+    checkout: local.repository,
+    provider: "github",
+    target: "local",
+  } as const;
   const key = async (file: string) =>
     (await resolveScannerDefaults({ ...input, file }, local)).sourceKey;
   await withScannerInput(alias, async (sourcePath) => {
