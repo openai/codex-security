@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync, renameSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
   chmod,
@@ -315,6 +316,87 @@ describe("CodexSecurity policy API", () => {
     expect(onOutputDirReady).not.toHaveBeenCalled();
     expect(f.threads).toHaveLength(0);
     expect(await readdir(f.outputDir)).toEqual([]);
+  });
+
+  test("the output guard also detects a replaced directory without procfs", async () => {
+    const files = await fixture();
+    const original = filesystem.realpath;
+    using _realpath = spyOn(filesystem, "realpath").mockImplementation((async (
+      ...args: Parameters<typeof original>
+    ) => {
+      if (String(args[0]).startsWith("/proc/self/fd/"))
+        throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
+      return original(...args);
+    }) as typeof original);
+    await using f = createPolicyClient(files);
+    await expect(
+      f.generate({
+        onStage(stage) {
+          if (stage !== "policy") return;
+          renameSync(files.outputDir, join(files.root, "archived"));
+          mkdirSync(files.outputDir, { mode: 0o700 });
+        },
+      }),
+    ).rejects.toThrow("Policy output directory changed");
+    expect(await readdir(files.outputDir)).toEqual([]);
+  });
+
+  test.each(["announcement", "stage callback", "policy turn"])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy" && when === "policy turn") substitute();
+          yield* policyEvents(stage, stageResult(stage));
+        },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
+        onStage: (stage) => {
+          if (when === "stage callback" && stage === "policy") substitute();
+        },
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
+    },
+  );
+
+  test("rechecks the output directory before publishing a staged checkpoint", async () => {
+    await using f = await setup();
+    const archived = join(f.root, "archived");
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        const file = await open(...args);
+        if (String(args[0]).includes(".policy-draft-")) {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            renameSync(f.outputDir, archived);
+            mkdirSync(f.outputDir, { mode: 0o700 });
+          };
+        }
+        return file;
+      },
+    );
+    await expect(f.generate()).rejects.toThrow(
+      "Policy output directory changed",
+    );
+    expect(await readdir(f.outputDir)).toEqual([]);
+    expect(await readdir(archived)).toContain("project-spec.md");
   });
 
   test("keeps prompt data on one encoded line", async () => {
