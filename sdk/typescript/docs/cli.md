@@ -3048,8 +3048,23 @@ in the workbench, without changing sealed report timestamps.
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list --scan SCAN_ID`                        | Browse occurrences from one scan, including closed ones.                         |
+| `findings show OCCURRENCE_ID`                         | Show an occurrence, its location, related findings and triage decision.          |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+
+By default, `findings list` returns all open findings for the repository.
+Use `--all-repositories` for all saved repositories or `--scan` with an ID
+or unique prefix for one run. Omit the repository argument with either option.
+Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
+Search matches every recorded source path on the displayed occurrence, even
+when the list shows a different path.
+Filtered lists and explicit scan or all-repository views return a page of 20
+by default. Use `--limit` for a smaller page and pass `nextOffset` to
+`--offset` to continue. Repository views return at most 20 groups per page.
+The per-scan view shows individual occurrences, including those outside the
+`scans show` preview. Read the saved decision directly with
+`findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
