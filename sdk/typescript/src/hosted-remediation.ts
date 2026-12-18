@@ -14,16 +14,17 @@ import {
   type FindingVerification,
 } from "./remediation.js";
 import {
+  hostedExecutionSchema,
   ScanExecutionResultSchema,
+  type HostedExecutionOptions,
   type ScanExecutionResult,
 } from "./scan-executor.js";
 import { VERSION } from "./version.js";
+import { notify } from "./value.js";
 
-export const HostedRemediationInputSchema = z.strictObject({
+export const HostedRemediationInputSchema = hostedExecutionSchema.extend({
   version: z.literal(1),
   operation: z.enum(["patch", "verify"]),
-  repository: z.string().min(1),
-  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   finding: z.strictObject({
     id: z.string().min(1),
     context: z.string().trim().min(1),
@@ -31,68 +32,76 @@ export const HostedRemediationInputSchema = z.strictObject({
   instructions: z.string().optional(),
   validationInstructions: z.string().optional(),
   verificationMode: VerificationModeSchema.optional(),
-  model: z.string().min(1),
-  reasoningEffort: z.string(),
-  identity: z.strictObject({
-    runId: z.string().min(1),
-    attemptId: z.string().min(1),
-    buildId: z.string().min(1),
-  }),
 });
 
 export type HostedRemediationInput = z.infer<
   typeof HostedRemediationInputSchema
 >;
 
-export interface RemediationExecutionRequest {
-  version: 1;
-  requestId: string;
-  operation: HostedRemediationInput["operation"];
-  repository: string;
-  revision: string;
-  identity: HostedRemediationInput["identity"];
+type RemediationTarget = Pick<
+  HostedRemediationInput,
+  "version" | "repository" | "revision" | "identity"
+> & {
   findingId: string;
+};
+
+export type RemediationExecutionRequest = RemediationTarget & {
+  requestId: string;
   prompt: string;
   model: string;
-  reasoningEffort: HostedRemediationInput["reasoningEffort"];
-  sandbox: "workspace-write" | "read-only";
+  reasoningEffort: string;
   runtime: { pluginRoot: string; pluginVersion: string };
-}
+} & (
+    | { operation: "patch"; sandbox: "workspace-write" }
+    | { operation: "verify"; sandbox: "read-only" }
+  );
 
 export type RemediationExecutionResult = ScanExecutionResult;
 export type RemediationExecutionEvent = Readonly<Record<string, unknown>>;
 
-export interface RemediationExecutor {
-  /** Submit once and settle cancellation with the host's recorded receipt. */
-  run(
-    request: RemediationExecutionRequest,
-    options: {
-      signal: AbortSignal;
-      onEvent?: (event: RemediationExecutionEvent) => void;
-    },
-  ): Promise<RemediationExecutionResult>;
-}
-
-export interface HostedRemediationOptions {
+type RemediationOptions<Receipt = RemediationExecutionResult> =
+  HostedExecutionOptions<
+    RemediationExecutionRequest,
+    RemediationExecutionEvent,
+    Receipt
+  >;
+type RemediationExecutorContract = RemediationOptions["executor"];
+export interface RemediationExecutor extends RemediationExecutorContract {}
+export interface HostedRemediationOptions extends RemediationOptions {
   executor: RemediationExecutor;
-  signal?: AbortSignal;
-  onEvent?: (event: RemediationExecutionEvent) => void;
 }
 
-export interface HostedRemediationResult {
-  version: 1;
-  operation: HostedRemediationInput["operation"];
-  repository: string;
-  revision: string;
-  identity: HostedRemediationInput["identity"];
-  findingId: string;
-  status: RemediationExecutionResult["status"];
+export type HostedRemediationResult = RemediationTarget & {
   provenance: { cliVersion: string; pluginVersion: string; buildId: string };
-  execution?: RemediationExecutionResult;
-  patch?: FindingPatch;
-  verification?: FindingVerification;
-  error?: { code: string; message: string; reason?: "revision_changed" };
-}
+} & (
+    | ({
+        status: "completed";
+        execution: Extract<RemediationExecutionResult, { status: "completed" }>;
+        error?: never;
+      } & (
+        | { operation: "patch"; patch: FindingPatch; verification?: never }
+        | {
+            operation: "verify";
+            verification: FindingVerification;
+            patch?: never;
+          }
+      ))
+    | {
+        operation: HostedRemediationInput["operation"];
+        status: Exclude<RemediationExecutionResult["status"], "completed">;
+        // A valid execution can still fail during finalization.
+        execution?: RemediationExecutionResult;
+        /** Only present when the host reply could not be parsed as a receipt. */
+        rawExecution?: unknown;
+        patch?: never;
+        verification?: never;
+        error?: {
+          code: "EXECUTION_FAILED" | "INVALID_RESULT";
+          message: string;
+          reason?: "revision_changed";
+        };
+      }
+  );
 
 export class HostedRemediationPreparationError extends Error {
   readonly reason = "revision_mismatch";
@@ -107,9 +116,17 @@ export class HostedRemediationPreparationError extends Error {
  * The host prepares the candidate checkout, enforces the requested sandbox,
  * and owns patch artifacts, durable attempts, usage, and reconciliation.
  */
-export async function runHostedRemediation(
+export function runHostedRemediation(
   value: HostedRemediationInput,
   options: HostedRemediationOptions,
+): Promise<HostedRemediationResult> {
+  return runHostedRemediationInternal(value, options);
+}
+
+/** @internal The JSON-RPC transport supplies an unparsed execution reply. */
+export async function runHostedRemediationInternal(
+  value: unknown,
+  options: RemediationOptions<unknown>,
 ): Promise<HostedRemediationResult> {
   const input = HostedRemediationInputSchema.parse(value);
   const signal = options.signal ?? new AbortController().signal;
@@ -137,13 +154,14 @@ export async function runHostedRemediation(
   if (input.operation === "patch") {
     prompt = [
       "Work in the supplied checkout and leave all patch edits uncommitted for the host to capture, even if repository or validation instructions ask you to commit or use a separate worktree.",
-      `Keep HEAD at the pinned revision ${input.revision}. Before returning, check git rev-parse HEAD and git status --short to confirm the revision and the files you report.`,
+      'Before editing, check each planned patch path from the repository root. Only an exact blob match in `git --literal-pathspecs ls-tree -z HEAD -- "$file"` counts as tracked. For new paths run `git check-ignore --no-index -- "./$file"` (0 ignored, 1 unignored, otherwise resolve the error).',
+      'Do not create or force-add new ignored files as part of the patch. If no eligible path works, undo only your own edits where safe, return blocked with "files": [], and explain the blocker and any remaining edits in "reason".',
+      `Keep HEAD at the pinned revision ${input.revision}. After validation, confirm git rev-parse HEAD and check each reported path against git status --short --untracked-files=all. Repeat git check-ignore --no-index for new patch files, even if staged.`,
       prompt,
     ].join("\n");
   }
   const target = {
-    version: 1 as const,
-    operation: input.operation,
+    version: input.version,
     repository,
     revision: input.revision,
     identity: input.identity,
@@ -155,11 +173,14 @@ export async function runHostedRemediation(
     prompt,
     model: input.model,
     reasoningEffort: input.reasoningEffort,
-    sandbox: input.operation === "verify" ? "read-only" : "workspace-write",
+    ...(input.operation === "verify"
+      ? { operation: "verify", sandbox: "read-only" }
+      : { operation: "patch", sandbox: "workspace-write" }),
     runtime: { pluginRoot, pluginVersion },
   };
   const base = {
     ...target,
+    operation: input.operation,
     provenance: {
       cliVersion: VERSION,
       pluginVersion,
@@ -167,17 +188,26 @@ export async function runHostedRemediation(
     },
   };
   let execution: RemediationExecutionResult | undefined;
-  const onEvent = (event: RemediationExecutionEvent) => {
-    void Promise.resolve()
-      .then(() => options.onEvent?.(event))
-      .catch(() => {});
-  };
+  const onEvent = (event: RemediationExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   try {
     if (request.sandbox === "workspace-write")
       await preloadIntegrationClients();
     signal.throwIfAborted();
-    execution = await options.executor.run(request, { signal, onEvent });
-    ScanExecutionResultSchema.parse(execution);
+    const rawExecution = await options.executor.run(structuredClone(request), {
+      signal,
+      onEvent,
+    });
+    const parsed = ScanExecutionResultSchema.safeParse(rawExecution);
+    if (!parsed.success) {
+      return {
+        ...base,
+        status: "failed",
+        rawExecution,
+        error: { code: "INVALID_RESULT", message: errorMessage(parsed.error) },
+      };
+    }
+    execution = parsed.data;
     if (execution.requestId !== request.requestId)
       throw new Error(
         "Execution receipt does not match the remediation request.",
@@ -201,13 +231,18 @@ export async function runHostedRemediation(
       };
     }
     const response = execution.finalResponse ?? "";
-    const outcome =
-      input.operation === "patch"
-        ? { patch: parseFindingPatch(response, input.finding.id) }
-        : {
-            verification: parseHostedVerification(response, input.finding.id),
-          };
-    return { ...base, status: "completed", execution, ...outcome };
+    const completed = { ...base, status: "completed" as const, execution };
+    return input.operation === "patch"
+      ? {
+          ...completed,
+          operation: "patch",
+          patch: parseFindingPatch(response, input.finding.id),
+        }
+      : {
+          ...completed,
+          operation: "verify",
+          verification: parseHostedVerification(response, input.finding.id),
+        };
   } catch (error) {
     return {
       ...base,

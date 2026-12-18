@@ -32,7 +32,7 @@ jobs:
       security-events: write
       actions: read
     env:
-      CODEX_SECURITY_VERSION: "0.13.0"
+      CODEX_SECURITY_VERSION: "0.14.1"
       BEDROCK_MODEL_ID: ${{ vars.BEDROCK_MODEL_ID }}
       # Report-only by default. Set to "high" to fail on high/critical findings.
       FAIL_ON_SEVERITY: ""
@@ -43,15 +43,11 @@ jobs:
         with:
           node-version: "24.21.0"
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.7"
-
       # The direct CLI needs working Bubblewrap before AWS authentication.
       # Runner setup: https://github.com/openai/codex-security/blob/main/docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner
       # Install outside the checkout, before any repository content is present.
       - name: Install Codex Security
+        id: install
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
@@ -60,6 +56,15 @@ jobs:
             --registry=https://registry.npmjs.org/ \
             "@openai/codex-security@$CODEX_SECURITY_VERSION"
           echo "$RUNNER_TEMP/codex-security-cli/node_modules/.bin" >> "$GITHUB_PATH"
+          if [[ -f "$RUNNER_TEMP/codex-security-cli/node_modules/@openai/codex-security/_bundled_plugin/scripts/workbench_db.py" ]]; then
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python for older CLI releases
+        if: steps.install.outputs.legacy == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.7"
 
       - name: Check out the commit to scan
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +130,7 @@ jobs:
 
       - name: Upload SARIF to GitHub Code Scanning
         if: ${{ !cancelled() && steps.sarif.outcome == 'success' }}
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: ${{ runner.temp }}/codex-security.sarif
           category: codex-security/${{ github.event_name == 'pull_request' && 'diff' || 'full' }}

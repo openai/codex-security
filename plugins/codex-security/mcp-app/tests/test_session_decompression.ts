@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
 import { finished } from "node:stream/promises";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-
-const { createZstdDecompress } = await importSource(
-  "src/session-decompression.ts",
-);
+import { createZstdDecompress } from "../src/session-decompression.ts";
 
 // One frame containing 128 KiB of "a", compressed with Zstandard level 3.
 const frame = Buffer.from("KLUv/aAAAAIAVQAAEGFhAQD7/znAAg==", "base64");
@@ -63,12 +59,12 @@ test("preserves an invalid window error even when the final block is missing", a
 });
 
 test("checking a truncated frame does not emit its buffered data", async () => {
-  // Two single-byte raw blocks, missing the checksum.
+  // Two short raw blocks, missing the checksum.
   const stream = createZstdDecompress();
   const result = finished(stream);
   const chunks: Buffer[] = [];
   stream.on("data", (chunk: Buffer) => chunks.push(chunk));
-  stream.end(Buffer.from("28b52ffd24020800006109000062", "hex"));
+  stream.end(Buffer.from("28b52ffd240410000061611100006161", "hex"));
   await assert.rejects(result, /unexpected EOF/);
   assert.deepEqual(chunks, []);
 });
@@ -133,6 +129,14 @@ test("carries an incomplete checksum stripe across decoded blocks", async () => 
     (await decode(input)).toString(),
     "0123456789abcdefghijklmnopqrstuvwxyz",
   );
+});
+
+test("a later frame cannot silently truncate or overstate its content size", async () => {
+  for (const delta of [-1, 1]) {
+    const changed = Buffer.from(frame);
+    changed.writeUInt32LE(decodedFrame.length + delta, 5);
+    await assert.rejects(decode(record, changed), /content size mismatch/);
+  }
 });
 
 test("rejects decodable changes in a later checksummed frame", async () => {
