@@ -1998,6 +1998,23 @@ test.each(["invalid", "truncated", "valid"])(
   },
 );
 
+test("an already interrupted host never starts a buffered run", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const run = mock(async () => ({ status: "completed" }));
+  send(input, { id: "run", method: "run", params: {} });
+  const code = await runHostProtocol(
+    input,
+    output,
+    { label: "Scan", requestMethod: "execution.run", run },
+    AbortSignal.abort(),
+  );
+  expect(code).toBe(2);
+  expect(run).not.toHaveBeenCalled();
+  input.destroy();
+  output.destroy();
+});
+
 test("a disconnected host releases a scan that never settles", async () => {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -2015,6 +2032,33 @@ test("a disconnected host releases a scan that never settles", async () => {
   input.end();
   expect(await finished).toBe(2);
   expect(signal.aborted).toBe(true);
+  output.destroy();
+});
+
+test("a disconnected host waits for local execution cleanup", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const started = Promise.withResolvers<void>();
+  let cleaned = false;
+  const finished = runHostProtocol(input, output, {
+    label: "Scan",
+    requestMethod: "execution.run",
+    async run(_params, execute) {
+      started.resolve();
+      try {
+        await execute("worker", {});
+        return { status: "completed" };
+      } finally {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        cleaned = true;
+      }
+    },
+  });
+  send(input, { id: "run", method: "run", params: {} });
+  await started.promise;
+  input.end();
+  expect(await finished).toBe(2);
+  expect(cleaned).toBe(true);
   output.destroy();
 });
 

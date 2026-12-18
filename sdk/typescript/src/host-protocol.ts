@@ -138,6 +138,7 @@ export async function runHostProtocol(
     },
     flush: (done) => done(null, decode()),
   });
+  let activeRun: Promise<void> | undefined;
   const lines = createInterface({
     input: decoded,
     crlfDelay: Infinity,
@@ -183,8 +184,9 @@ export async function runHostProtocol(
       return;
     }
     terminalCode = 2;
-    controller.abort(new Error(message));
-    pending?.reject(new Error(message));
+    const error = new Error(message);
+    controller.abort(error);
+    pending?.reject(error);
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
@@ -257,7 +259,7 @@ export async function runHostProtocol(
         return;
       }
       runId = run.data.id;
-      void operation
+      activeRun = operation
         .run(
           run.data.params,
           (id, params, onProgress, method = operation.requestMethod) => {
@@ -294,17 +296,13 @@ export async function runHostProtocol(
           },
         )
         .then(
-          async (result) => {
+          (result) => {
             if (terminalCode !== undefined) return;
             const code = result.status === "completed" ? 0 : 1;
             terminalCode = code;
-            try {
-              await send({ jsonrpc: "2.0", id: runId, result }, () =>
-                complete(code),
-              );
-            } catch {
-              complete(2);
-            }
+            void send({ jsonrpc: "2.0", id: runId, result }, () =>
+              complete(code),
+            ).catch(() => complete(2));
           },
           (error: unknown) =>
             fail(
@@ -353,11 +351,28 @@ export async function runHostProtocol(
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
   });
-  input.pipe(decoded);
   if (signal?.aborted) interrupted();
+  else input.pipe(decoded);
   if (input.readableEnded || input.destroyed) disconnected();
   try {
-    return await completion;
+    const code = await completion;
+    // A rejected execution can still be saving terminal status and usage.
+    // Give it the same grace period as CLI child termination, even if the
+    // operation ignores cancellation or the host has stopped reading.
+    if (code === 2 && activeRun) {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          activeRun,
+          new Promise<void>((resolve) => {
+            deadline = setTimeout(resolve, 1_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+    return code;
   } finally {
     lines.removeAllListeners("line");
     lines.removeListener("close", disconnected);
