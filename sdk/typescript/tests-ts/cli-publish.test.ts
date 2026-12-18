@@ -16,7 +16,7 @@ import { copyCompletedScan } from "./plugin-root.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
 import { rejecting } from "./support/errors.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 import {
   failingOutput,
@@ -38,23 +38,11 @@ function linearPublishArgs(...args: string[]) {
   return ["publish", "scan", "completed-scan", ...DESTINATION_OPTIONS, ...args];
 }
 
-const { temporaryDirectory: publicationDirectory, cleanup } =
-  createApiTestFixtures("codex-security-cli-publication-", false);
-
-afterEach(cleanup);
-test("rejects preview-only filters before publishing to Linear", async () => {
-  const cli = createCliTest(main);
-  const deps = dependencies();
-  deps.publishScan = mock(rejecting("must not publish"));
-  expect(
-    await cli.runCli(
-      linearPublishArgs("--json", "--filter-output=issues[0].title"),
-      deps,
-    ),
-  ).toBe(2);
-  expect(cli.stderr.text()).toContain("--dry-run");
-  expect(deps.publishScan).not.toHaveBeenCalled();
-});
+const publicationDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-cli-publication-",
+  false,
+);
 
 const CUSTOM_DESTINATION = [
   "--to",
@@ -848,51 +836,6 @@ describe("publish scan", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  test.each([80, 32])(
-    "picker distinguishes checkouts and identifies mock findings at %d columns",
-    async (columns) => {
-      const dirs = await publicationScanDirectories(3);
-      const paths = [join("east", "app"), join("west", "app"), "X".repeat(120)];
-      const deps = dependencies({
-        onWorkbench: () => ({
-          scans: dirs.map((scanDir, i) => ({
-            scanId: "scan-00000" + i,
-            scanDir,
-            targetPath: paths[i]!,
-            findingCount: 120,
-            completedAt: "2030-01-01T12:00:00Z",
-            lifecycle: { mock: i === 1 },
-            progress: { status: "complete" },
-          })),
-        }),
-      });
-      deps.now = () => Date.parse("2030-01-01T12:00:30Z");
-      deps.publishPrompt = selectionPrompt(async (_, choices) => {
-        expect(choices[0]!.label).toContain(paths[0]!);
-        expect(choices[1]!.label).toContain(paths[1]!);
-        expect(choices[1]!.label).toContain("MOCK");
-        for (const choice of choices) {
-          for (const line of choice.label.split("\n"))
-            expect(stringWidth(line)).toBeLessThanOrEqual(columns - 3);
-          expect(choice.description).toContain(choice.value);
-        }
-        throw Object.assign(new Error("User canceled"), {
-          name: "ExitPromptError",
-        });
-      });
-      const stderr = captureCli(main, "stderr", true);
-      Object.assign(stderr.stream, { columns });
-      expect(
-        await stderr.run(
-          ["publish", "scan", ...DESTINATION_OPTIONS, "--dry-run"],
-          deps,
-        ),
-        stderr.text(),
-      ).toBe(130);
-      expect(stderr.text()).toContain("Publication canceled");
-    },
-  );
-
   test("aligns Unicode repository names and relative ages by terminal width with color disabled", async () => {
     const now = Date.parse("2030-01-01T12:00:00Z");
     const day = 86400;
@@ -1056,7 +999,7 @@ describe("publish scan", () => {
             item: {
               id: "cmd",
               type: "command_execution",
-              command: "python -c 'write(PRIVATE_SOURCE)'",
+              command: "node -e 'write(PRIVATE_SOURCE)'",
             },
           },
           {

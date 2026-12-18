@@ -108,11 +108,7 @@ async function checkoutOrigin(
       options.cwd,
       ["remote", "get-url", "--", "origin"],
       options.signal,
-      undefined,
-      undefined,
-      "utf8",
-      protectedRoots,
-      options.environment,
+      { protectedRoots, sourceEnvironment: options.environment },
     );
     return sonarRepositoryForRemote(origin);
   } catch {

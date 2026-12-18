@@ -11,12 +11,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { unzipSync } from "fflate";
 import { SaxesParser } from "saxes";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
-import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { expandHome } from "./runtime.js";
 import {
   documentSourceRoot,
   gitMarkerRoot,
@@ -73,7 +73,7 @@ export async function readKnowledgeBaseSnapshot(
       signal?.throwIfAborted();
       if (!requested.trim())
         throw new Error("Knowledge base paths cannot be empty.");
-      const path = resolveInputPath(requested);
+      const path = resolve(expandHome(requested));
       const metadata = await lstat(path);
       if (metadata.isSymbolicLink()) {
         throw new Error(
@@ -86,7 +86,7 @@ export async function readKnowledgeBaseSnapshot(
         );
       }
 
-      const source = await realpath(await resolveParentTraversal(path));
+      const source = await realpath(path);
       if (path !== source) {
         if (typeof roots === "string")
           roots = [await documentSourceRoot(roots, signal)];
@@ -358,24 +358,47 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         new Set(["pctPosHOffset", "pctPosVOffset", "pctWidth", "pctHeight"]),
       ],
     ]);
-    const declarations = new Map<string, (Set<string> | undefined)[]>();
-    const layout: boolean[] = [];
+    const wordNamespaces = new Set([
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+      "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    ]);
+    // Saxes namespace mode walks all ancestor tags per name. Index declarations
+    // by prefix and decode once so deeply nested document XML stays linear.
+    const declarations = new Map<string, string[]>();
+    const namespace = (name: string) => {
+      const colon = name.indexOf(":");
+      const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
+      return declarations.get(key)?.at(-1) ?? "";
+    };
+    const elements: {
+      wordName?: string;
+      hidden?: boolean;
+      deletedBreak?: boolean;
+      ignored?: boolean;
+      layout: boolean;
+    }[] = [];
     let documentElement = false;
-    let ignoredDepth = 0;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
+    const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
     const wordAttribute = (
       attributes: Record<string, string>,
       localName: string,
-    ) =>
-      decodeXml(
-        Object.entries(attributes).find(
-          ([key]) => key.split(":").at(-1) === localName,
-        )?.[1] ?? "",
-      );
+      wordOnly = false,
+    ) => {
+      let fallback: string | undefined;
+      for (const [name, value] of Object.entries(attributes)) {
+        if (local(name) !== localName) continue;
+        if (name.includes(":") && wordNamespaces.has(namespace(name)))
+          return decodeXml(value);
+        if (!wordOnly) fallback ??= value;
+      }
+      return decodeXml(fallback ?? "");
+    };
+    const isEnabled = (value: string) =>
+      !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      if (ignoredDepth > 0) return;
       const field = fields.at(-1);
       if (field === undefined) text.push(value);
       else if (!field.instructions) field.result.push(value);
@@ -391,34 +414,54 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
       const bindings = declarations.get(name) ?? [];
-      bindings.push(drawingLayout.get(decodeXml(value)));
+      bindings.push(decodeXml(value));
       declarations.set(name, bindings);
     });
     parser.on("opentag", ({ name, attributes }) => {
-      const colon = name.indexOf(":");
-      const declaration = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
-      const localName = name.split(":").at(-1)!;
-      layout.push(
-        declarations.get(declaration)?.at(-1)?.has(localName) ?? false,
-      );
+      const localName = local(name);
+      const uri = namespace(name);
+      const wordName = wordNamespaces.has(uri) ? localName : undefined;
+      const parent = elements.at(-1);
+      const paragraph = elements.at(-3);
+      // A deletion in paragraph mark properties joins this paragraph to the next.
       if (
-        ignoredDepth > 0 ||
+        wordName === "del" &&
+        parent?.wordName === "rPr" &&
+        elements.at(-2)?.wordName === "pPr" &&
+        paragraph?.wordName === "p"
+      )
+        paragraph.deletedBreak = true;
+      const ignored =
+        parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
         localName === "tabs" ||
         localName === "del" ||
         localName === "delText" ||
         localName === "delInstrText" ||
         localName === "moveFrom" ||
-        (localName === "sdtContent" && placeholders.at(-1))
-      ) {
-        ignoredDepth++;
-        return;
-      }
+        (localName === "sdtContent" && placeholders.at(-1)) ||
+        // A hidden text box belongs to a separate field scope.
+        (parent?.hidden && localName === "txbxContent");
+      elements.push({
+        wordName,
+        ignored,
+        hidden: parent?.hidden,
+        layout: drawingLayout.get(uri)?.has(localName) ?? false,
+      });
+      // Hidden wrappers can contain field markers that delimit visible results.
+      if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = !["0", "false", "off"].includes(
+        placeholders[placeholders.length - 1] = isEnabled(
           wordAttribute(attributes, "val"),
         );
+      const run = elements.at(-3);
+      if (
+        wordName === "vanish" &&
+        parent?.wordName === "rPr" &&
+        run?.wordName === "r"
+      )
+        run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
@@ -438,18 +481,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       else if (localName === "noBreakHyphen") append("-");
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
-      layout.pop();
+      const element = elements.pop();
       for (const key of Object.keys(attributes)) {
         const bindings = declarations.get(key);
         if (!bindings) continue;
         bindings.pop();
         if (!bindings.length) declarations.delete(key);
       }
-      const localName = name.split(":").at(-1);
-      if (ignoredDepth > 0) {
-        ignoredDepth--;
-        return;
-      }
+      if (element?.ignored || element?.hidden) return;
+      const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
         while (fields.length > 0) finishField(false);
@@ -458,11 +498,23 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         append(content);
       }
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p") append("\n");
+      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+        append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
-      if (!layout.at(-1)) append(value);
+      const element = elements.at(-1);
+      if (!element || element.layout || element.ignored || element.hidden)
+        return;
+      // Pretty-printing between runs must not split words or add blank lines.
+      if (
+        element.wordName &&
+        element.wordName !== "t" &&
+        element.wordName !== "instrText" &&
+        /^[ \t\r\n]+$/.test(value)
+      )
+        return;
+      append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
     parser.on("cdata", (value) =>

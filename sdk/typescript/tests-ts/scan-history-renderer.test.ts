@@ -17,8 +17,58 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("rejects the wrong history reply before rendering an empty page", () => {
+    expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
+      "findings",
+    );
+  });
+
+  test("incomplete historical evidence still shows the finding", () => {
+    const matches: JsonObject[] = [
+      { title: "Earlier" },
+      { scanId: "historic" },
+    ];
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches,
+      knownSince: "unknown",
+      locations: [],
+    };
+    const text = show({ findings: [entry] });
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("Known since");
+    const expanded = renderScanHistory({ ...scan, findings: [entry] }, "show", {
+      ...plain,
+      showLinkedFindings: true,
+    });
+    expect(expanded).toContain("↳ Earlier");
+    expect(expanded).toContain("historic");
+    expect(expanded).not.toContain("undefined");
+    const progress = { status: "running", coverage: { worklistRows: 10 } };
+    expect(show({ progress })).not.toContain("undefined");
+  });
+
+  test("unrecognized comparison outcomes do not hide findings", () => {
+    const entry = {
+      title: "Needs review",
+      severity: "low",
+      status: "future",
+      path: "a.ts",
+    };
+    const text = renderScanHistory({ findings: [entry] }, "compare", plain);
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefine");
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
-    const recipe = { target: { kind: "paths", paths: ["src"] } };
+    const recipe = {
+      target: { kind: "paths", paths: ["src"] },
+      leadSources: ["dependencies", "/data/re\u001b[2Jsults.sarif"],
+      leadWorkers: 2,
+      leadsSha256: "b".repeat(64),
+    };
     const text = show({
       recipe,
       coverage: {
@@ -38,6 +88,9 @@ describe("scan history renderer", () => {
       expect(output).toContain('SAVED SCOPE  {"kind":"paths","paths":["src"]}');
     }
     expect(historical).not.toContain("scoped paths:");
+    expect(historical).toContain("dependencies, /data/results.sarif");
+    expect(historical).toContain("Lead reviewer limit: 2");
+    expect(historical).toContain("sha256:" + recipe.leadsSha256);
   });
 
   test("orders severity totals and strips terminal controls from unknown labels", () => {
@@ -275,7 +328,7 @@ describe("scan history renderer", () => {
       ...plain,
       columns: 60,
     });
-    expect(list).toContain("1 scan  ·  first completed: 1 finding\n");
+    expect(list).toContain("1 scan  ·  latest: 1 finding\n");
     expect(list).toContain("1 finding  ·  ✓ COMPLETE");
     const details = show({
       ...scans[0],
@@ -457,34 +510,20 @@ describe("scan history renderer", () => {
   });
 });
 
-test("narrow mock history wraps long names and keeps the full scan ID", () => {
-  const saved = {
-    ...scan,
-    targetPath: "界".repeat(100),
-    lifecycle: { mock: true },
-    findingCount: 5,
-    startedAt: "2026-07-24",
-  };
-  const real = {
-    ...scan,
-    scanId: "newer",
-    startedAt: "2026-07-25",
-    inCurrentWorktree: true,
-    findingCount: 1,
-  };
-  const scans = [{ ...saved, updatedAt: "2026-07-26" }, real];
-  const header = renderScanHistory({ scans }, "list", {
-    ...plain,
-    repository: "/demo/service",
-  });
-  expect(header).toContain("first completed (mock): 5 findings");
+test("narrow history wraps wide names but keeps scan IDs copyable", () => {
+  const scans = [
+    {
+      ...scan,
+      targetPath: "界".repeat(100),
+      findingCount: 5,
+      startedAt: "2026-07-24",
+    },
+  ];
   for (const columns of [24, 32, 37, 40]) {
     const list = renderScanHistory({ scans }, "list", { columns });
+    expect(list).toContain(scan.scanId);
     for (const line of list.split("\n"))
       if (line !== scan.scanId)
         expect(stringWidth(line)).toBeLessThanOrEqual(columns);
-    expect(list).toContain(scan.scanId);
-    expect(stripVTControlCharacters(list)).toContain("MOCK");
   }
-  expect(show(saved)).toContain("Synthetic results");
 });

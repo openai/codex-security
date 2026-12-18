@@ -7,7 +7,7 @@ import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import {
   prepareKnowledgeBase,
@@ -19,25 +19,19 @@ import {
   scanInputIdentity,
 } from "../src/scan-inputs.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { useTestPython } from "./support/python.js";
 
-const pythonExecutable = useTestPython(false);
-
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function register(repository: string, options: ScanOptions) {
   const home = await temporaryDirectory();
   const state = join(home, "state");
   const scanDir = join(home, "scan");
   await mkdir(scanDir, { mode: 0o700 });
-  const python = pythonExecutable()!;
-  const command = workbenchCommand(python, state);
+  const command = workbenchCommand(state);
   let scanId: string | undefined;
   await using client = TestClient.withDependencies({
     environment: { CODEX_SECURITY_STATE_DIR: state },
     prepareRuntime: async () => preparedRuntime(home),
-    resolvePluginPython: async () => python,
     prepareOutputDir: async () => scanDir,
     createCodex: rejecting("Stop after registration"),
     async runWorkbench(_options, args, input) {
@@ -75,12 +69,13 @@ test("rerun compares current instructions and knowledge with the SDK registratio
     const link = join(root, "context");
     await symlink(join(physical, "child"), link);
     context = `${link}/..`;
-    await writeFile(join(root, "architecture.md"), "Other architecture.");
+    await writeFile(`${context}/architecture.md`, "Outside architecture.");
     await writeFile(join(root, "instructions.md"), "Other instructions.");
   }
   const document = `${context}/architecture.md`;
   const prompt = `${context}/instructions.md`;
-  await writeFile(document, "Original architecture.");
+  const selectedDocument = join(root, "architecture.md");
+  await writeFile(selectedDocument, "Original architecture.");
   await writeFile(prompt, "Original instructions.");
   const { scanId, args, deps, onTurn } = await register(repository, {
     scanPrompt: "Original instructions.",
@@ -98,7 +93,7 @@ test("rerun compares current instructions and knowledge with the SDK registratio
   expect(same.text()).not.toContain("Changed inputs:");
   expect(onTurn).toHaveBeenCalledTimes(1);
 
-  await writeFile(document, "Current architecture.");
+  await writeFile(selectedDocument, "Current architecture.");
   await writeFile(prompt, "Current instructions.");
   const changed = captureCli(main, "stderr");
   expect(
@@ -189,12 +184,12 @@ test("saved knowledge cannot stage documents outside its input directory", async
   ).rejects.toThrow("plain filenames");
 });
 
-test("prompt files reject directories and links out of the source checkout", async () => {
+test("prompt files must be regular UTF-8 files and respect checkout boundaries", async () => {
   const repository = await temporaryDirectory();
   const external = await temporaryDirectory();
   const linked = join(repository, "linked");
   const file = join(external, "prompt.md");
-  await writeFile(file, "Synthetic private instructions.");
+  await writeFile(file, "Synthetic private instructions. \uFFFD");
   await symlink(
     external,
     linked,
@@ -220,6 +215,16 @@ test("prompt files reject directories and links out of the source checkout", asy
   expect(JSON.stringify(result)).not.toContain(
     "Synthetic private instructions.",
   );
+  await writeFile(file, Buffer.from("Café", "latin1"));
+  for (const option of [
+    "scanPromptFile",
+    "validationPromptFile",
+    "postScanPromptFile",
+  ] as const) {
+    await expect(
+      client.preflight(repository, { [option]: file }),
+    ).rejects.toThrow("UTF-8");
+  }
   const missing = join(external, "missing.md");
   await expect(
     client.preflight(repository, {

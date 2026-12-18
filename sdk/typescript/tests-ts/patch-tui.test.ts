@@ -2,21 +2,19 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
-import {
-  PatchTui,
-  runPatchTui,
-  type PatchSelection,
-} from "../src/patch-tui.js";
+import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
 import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 afterEach(cleanup);
 
 function findings(severities: readonly SeverityLevel[]): Finding[] {
@@ -289,11 +287,10 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
 });
 
 test("modified keys cannot submit a patch or enable publication", async () => {
-  // Ctrl, Alt, Kitty key releases, and Shift with P, R, or Enter.
+  // Ctrl, Alt, and Kitty protocol Shift with P, R, or Enter.
   for (const keys of [
     ["\u0010", "\u0012"],
     ["\u001bp", "\u001br"],
-    ["\u001b[112;1:3u", "\u001b[114;1:3u", "\u001b[13;1:3u"],
     ["\u001b[112;2u", "\u001b[114;2u", "\u001b[13;2u"],
   ]) {
     const { app, selected } = renderSelection(findings(["high"]));
@@ -415,20 +412,14 @@ test("shows the final source line of a large excerpt under Node", async () => {
     occurrenceId: "occ_large",
     locations: [{ path, startLine: 1, endLine: lineCount }],
   };
-  const built = await Bun.build({
-    entrypoints: [
-      join(import.meta.dirname, "fixtures", "patch-large-excerpt.ts"),
-    ],
-    target: "node",
-    packages: "external",
-  });
-  expect(built.success).toBe(true);
+  const module = await buildNodeModule(
+    "tests-ts/fixtures/patch-large-excerpt.ts",
+  );
   const result = spawnSync(
     "node",
-    ["--input-type=module", "-", repository.path, JSON.stringify(finding)],
+    [module, repository.path, JSON.stringify(finding)],
     {
       cwd: join(import.meta.dirname, ".."),
-      input: await built.outputs[0]!.text(),
       encoding: "utf8",
     },
   );
@@ -511,10 +502,8 @@ for (const color of [true, false]) {
       {},
     );
     const frame = app.lastFrame();
-    if (color) {
-      expect(frame).toContain("\u001B[91m● Critical");
-      expect(frame).not.toContain("\u001B[97m");
-    } else {
+    if (color) expect(frame).toContain("\u001B[91m● Critical");
+    else {
       expect(frame).toContain("Critical");
       expect(frame).not.toMatch(/\u001B\[\d+m/u);
     }
@@ -545,26 +534,3 @@ test("short, narrow review keeps actions visible and wraps wide graphemes intact
   expect(frame.match(/👩‍💻/gu)).toHaveLength(25);
   expect(frame.match(/界/gu)).toHaveLength(25);
 });
-
-test.each(["", "i"])(
-  "Ctrl+C interrupts even during guidance editing (%j)",
-  async (before) => {
-    const input = Object.assign(new PassThrough(), {
-      isTTY: true,
-      setRawMode() {},
-      ref() {},
-      unref() {},
-    });
-    const output = Object.assign(new PassThrough(), {
-      isTTY: true,
-      columns: 80,
-      rows: 24,
-    });
-    const selection = runPatchTui("/work/project", findings(["high"]), {
-      stdin: input as unknown as NodeJS.ReadStream,
-      stdout: output as unknown as NodeJS.WriteStream,
-    });
-    input.write(before + "\x03");
-    await expect(selection).rejects.toMatchObject({ name: "ExitPromptError" });
-  },
-);

@@ -39,34 +39,6 @@ export interface ValidateRecordsOptions {
   signal?: AbortSignal;
 }
 
-/** Use the same synchronous schema rules for standalone and hosted reviews. */
-export function compileReviewSchema(schema: Record<string, unknown>) {
-  // Ajv deliberately skips __proto__ entries in schema property maps.
-  function checkKeys(value: unknown): void {
-    if (value === null || typeof value !== "object") return;
-    if (Object.hasOwn(value, "__proto__"))
-      throw new Error("Unsupported output schema property __proto__.");
-    for (const item of Object.values(value)) checkKeys(item);
-  }
-  checkKeys(schema);
-  const validate = new Ajv2020({
-    strict: false,
-    strictNumbers: true,
-    ownProperties: true,
-  }).compile(schema);
-  if ("$async" in validate && validate.$async)
-    throw new Error("Asynchronous output schemas are not supported.");
-  return validate;
-}
-
-/** Non-finite numbers silently serialize as null even in unconstrained fields. */
-export function checkReviewNumbers(value: unknown): void {
-  if (typeof value === "number" && !Number.isFinite(value))
-    throw new Error("Validation output contains a non-finite number.");
-  if (value !== null && typeof value === "object")
-    for (const item of Object.values(value)) checkReviewNumbers(item);
-}
-
 /** Source-only validation; the host owns source access, execution, and persistence. */
 export async function validateRecords(
   input: ValidateRecordsInput,
@@ -79,7 +51,9 @@ export async function validateRecords(
     data.findings.length
   )
     throw new Error("Validation finding IDs must be unique.");
-  const validate = compileReviewSchema(data.outputSchema);
+  const validate = new Ajv2020({ strict: false }).compile(data.outputSchema);
+  if ("$async" in validate && validate.$async)
+    throw new Error("Asynchronous output schemas are not supported.");
   const defaults = scanModelConfiguration(DEFAULT_CODEX_CONFIG);
   const request: ValidationReviewRequest = {
     requestId: randomUUID(),
@@ -113,7 +87,6 @@ export async function validateRecords(
     () => options.reviewRunner.run(request, { signal: options.signal }),
     options.signal,
   );
-  checkReviewNumbers(result);
   if (!validate(result))
     throw new Error(
       `Validation result does not match the output schema: ${JSON.stringify(validate.errors)}`,

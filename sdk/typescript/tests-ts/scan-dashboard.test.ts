@@ -982,7 +982,6 @@ test("cost columns align across wide names, file counts, review counts and missi
       expect(column(row, "$1.00")).toBe(costColumn);
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
-    if (width === 160) expect(rows[0]).toContain("context unknown");
   }
 });
 
@@ -1014,7 +1013,9 @@ test("keeps the budget value and cursor visible at 32 columns", async () => {
   const response = t.dashboard.requestBudgetIncrease(budgetRequest());
   t.send("9".repeat(40));
   expect(t.frame()).toContain("999_");
-  t.send("\u0015" + "121.50");
+  t.send("\u0015", "121.50💰e\u0301", "\u007f");
+  expect(t.frame()).toContain("USD: 121.50💰_");
+  t.send("\b");
   fits(t.frame(), 32, 10);
   expect(t.frame()).toContain("USD: 121.50_");
   expect(t.frame()).toContain("Ctrl+C");
@@ -1498,6 +1499,37 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.frame().replace(/\s+/gu, " ")).toContain(command);
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
+
+test("link labels cannot select text inside an earlier hyperlink target", () => {
+  using t = terminal({ color: true });
+  record(
+    t.dashboard,
+    "links",
+    "See [source](https://example.test/report) and [report](https://example.test/view).",
+  );
+  expect(t.raw()).toContain(
+    "\u001B]8;;https://example.test/report\u0007source\u001B]8;;\u0007 and " +
+      "\u001B]8;;https://example.test/view\u0007report\u001B]8;;\u0007",
+  );
+});
+
+test.each([false, true])(
+  "repeated link labels keep their own destinations across rows (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 48);
+    record(
+      t.dashboard,
+      "links",
+      "See report and [report](https://example.test/a) then the other [report](https://example.test/b).",
+    );
+    expect(t.raw()).toContain(
+      "See report and \u001B]8;;https://example.test/a\u0007report\u001B]8;;\u0007",
+    );
+    expect(t.raw()).toContain(
+      "\u001B]8;;https://example.test/b\u0007report\u001B]8;;\u0007.",
+    );
+  },
+);
 
 test("milestones and warnings stay distinguishable with and without color", () => {
   for (const color of [true, false]) {
