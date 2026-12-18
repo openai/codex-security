@@ -462,11 +462,13 @@ describe("CodexSecurity orchestration", () => {
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
     ["nevre", "never", "never"],
-    ["nevre", undefined, "on-request"],
-    ["never", "nevre", "on-request"],
-    [Infinity, undefined, "on-request"],
+    ["untrusted", undefined, /Invalid approval_policy/],
+    ["on-failure", undefined, "on-request"],
+    ["nevre", undefined, /Invalid approval_policy/],
+    ["never", "nevre", /Invalid approval_policy=.*profile 'review'/],
+    [Infinity, undefined, /Invalid approval_policy/],
   ] as const)(
-    "preserves approvals from root %s and profile %s in the thread and recipe",
+    "resolves approvals from root %s and profile %s consistently",
     async (root, selected, expected) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
@@ -481,6 +483,13 @@ describe("CodexSecurity orchestration", () => {
       };
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
+      if (expected instanceof RegExp) {
+        for (const method of ["preflight", "run"] as const)
+          await expect(start.client[method](dirs.repository)).rejects.toThrow(
+            expected,
+          );
+        return;
+      }
       await start.client.preflight(dirs.repository, { onWarning });
       const preview = warnings.splice(0);
       const { thread, recipe, codex } = await start.run({ onWarning });

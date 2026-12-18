@@ -7,11 +7,8 @@ import {
   affectedSymbols,
   groupOsvAliases,
   osvLeadRecord,
-} from "./exploitability/advisory.js";
-import {
-  type DependencyPackage,
-  pythonName,
-} from "./exploitability/package.js";
+} from "./validation/advisory.js";
+import { type DependencyPackage, pythonName } from "./validation/package.js";
 
 export const packagePin = z.object({
   ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
@@ -83,6 +80,7 @@ type ResolvedPackage = InstalledPackage & { source: string };
 
 export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
   ruleId: string;
+  ids: string[];
   versions: string[];
   copies: T[];
   message: { text: string };
@@ -155,6 +153,8 @@ export async function matchDependencies(
 
   return {
     matches: [...matches],
+    // Native reviewers resolve source in the scan thread after matching.
+    advisories,
     inconclusive,
     inconclusiveExample,
     // SARIF export includes every match, even if the package isn't installed.
@@ -218,6 +218,7 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         advisories[0]!.id;
       alerts.push({
         ruleId,
+        ids,
         versions,
         copies,
         message: { text: advisories[0]!.summary || `${ruleId} affects ${key}` },

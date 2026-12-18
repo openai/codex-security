@@ -499,23 +499,48 @@ for (const kind of ["primary", "corroborating"]) {
     assert.match(result.message.text, /CVE-2099-1234 → CVE-2099-5678/);
     assert.ok(result.message.text.includes(chainDescription));
     const findings = [{ ...issue, provenance }];
-    if (kind === "corroborating")
-      findings.push({
-        ...issue,
-        provenance,
-        occurrenceId: "occ_2",
-        title: "Second issue",
-      });
     const text = scanReport({ scan }, { findings }, coverage).toString();
     assert.match(text, /CVE-2099-1234 \| high.*CVE-2099-5678 \| high/s);
     assert.match(text, /\| Linked CVEs \| CVE-2099-1234 → CVE-2099-5678/);
     assert.equal(text.split(chainDescription).length, 2);
     if (kind === "corroborating") {
-      assert.ok(text.includes("[#1](#finding-1), [#2](#finding-2)"));
       assert.match(text, /CVE-2099-5678 \| high \(initial review: medium\)/);
     }
   });
 }
+
+test("one shared assessment links findings regardless of review order", () => {
+  const upload = { report: "scan.sarif", run: 0, result: 0, ruleId: "upload" };
+  const render = { ...upload, result: 1, ruleId: "render" };
+  const exact = { ...upload, chain: [render], remediation: "Render as text." };
+  const shared = {
+    ...exact,
+    affectedControl: { ruleId: "render", identity: { anchor: "site-banner" } },
+  };
+  const finding = (anchor: string, reviews: object[]) => ({
+    ...issue,
+    identity: { anchor },
+    provenance: { corroboratingLeads: reviews },
+  });
+
+  for (const reviews of [
+    [exact, shared],
+    [shared, exact],
+  ]) {
+    const findings = [
+      finding("banner-upload", reviews),
+      finding("banner-render", [shared]),
+      finding("email-render", [exact]),
+    ];
+    const chains = scanReport({ scan }, { findings }, coverage)
+      .toString()
+      .split("### Attack chains")[1]
+      .split("### Lead evidence")[0];
+    assert.ok(chains.includes("([#1](#finding-1), [#2](#finding-2))"));
+    assert.ok(chains.includes("([#3](#finding-3))"));
+    assert.equal(chains.match(/Render as text/g)?.length, 2);
+  }
+});
 
 test("legacy chains distinguish the full lead order from linked CVEs", () => {
   const first = {

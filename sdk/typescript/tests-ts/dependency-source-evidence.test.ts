@@ -6,8 +6,8 @@ import type { JsonObject } from "../src/config.js";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store.js";
-import { createDependencySourceTools } from "../src/exploitability/analyzers/repository/source-evidence.js";
+} from "../src/validation/attempt-store.js";
+import { createDependencySourceTools } from "../src/validation/analyzers/repository/source-evidence.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
