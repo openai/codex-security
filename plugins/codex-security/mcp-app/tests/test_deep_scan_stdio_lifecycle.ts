@@ -571,6 +571,12 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
+    const context = await first.success(
+      "get_codex_security_scan_context",
+      resume,
+    );
+    assert.equal(context.scan.mode, "deep");
+    assert.equal(context.scan.scanId, scanId);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
