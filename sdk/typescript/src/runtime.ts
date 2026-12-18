@@ -4,7 +4,7 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "./executable-path.js";
-import { retryWindowsRename } from "./retry-windows-rename.js";
+import { retryWindowsRename as retryWindowsDirectoryOperation } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
 import {
   contractHelper,
@@ -1438,7 +1438,7 @@ export async function scanArtifactWriter(
          const [operation, entry, path, device, inode, name] = process.argv.slice(1);
          const {default: helper} = await import(pathToFileURL(entry).href);
          if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
-         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(device === undefined ? path : [path, device, inode]));
          else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
         "--",
         operation,
@@ -1456,8 +1456,16 @@ export async function scanArtifactWriter(
   return {
     scanRestorationIdentity: async (path: string) =>
       JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
-    projectSavedModel: (path: string, signal?: AbortSignal) =>
-      invoke("project", [path], undefined, signal),
+    projectSavedModel: (
+      path: string | readonly string[],
+      signal?: AbortSignal,
+    ) =>
+      invoke(
+        "project",
+        typeof path === "string" ? [path] : path,
+        undefined,
+        signal,
+      ),
     restoreScanArtifact: (
       identity: readonly string[],
       name: string,
@@ -2070,7 +2078,7 @@ async function extractValidatedPluginZip(
     const relativeRoot = relative(staging, pluginRoot);
     if (process.platform === "win32") {
       publishingOnWindows = true;
-      await retryWindowsRename(
+      await retryWindowsDirectoryOperation(
         async () => {
           throwIfAborted(signal);
           if (await lstat(destination).catch(nullIfMissingFile))
@@ -3129,7 +3137,11 @@ export function environmentWithGit(
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
-  await rm(path, { recursive: true, force: true });
+  // On Windows a child process can temporarily hold a directory handle
+  // after exiting. Bun does not implement the retry options on fs.rm.
+  await retryWindowsDirectoryOperation(() =>
+    rm(path, { recursive: true, force: true }),
+  );
 }
 
 /** @internal Write requests without changing how each client sends notifications and replies. */

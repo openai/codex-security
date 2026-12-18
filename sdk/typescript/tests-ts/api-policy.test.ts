@@ -318,6 +318,29 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
+  test("the output guard also detects a replaced directory without procfs", async () => {
+    const files = await fixture();
+    const original = filesystem.realpath;
+    using _realpath = spyOn(filesystem, "realpath").mockImplementation((async (
+      ...args: Parameters<typeof original>
+    ) => {
+      if (String(args[0]).startsWith("/proc/self/fd/"))
+        throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
+      return original(...args);
+    }) as typeof original);
+    await using f = createPolicyClient(files);
+    await expect(
+      f.generate({
+        onStage(stage) {
+          if (stage !== "policy") return;
+          renameSync(files.outputDir, join(files.root, "archived"));
+          mkdirSync(files.outputDir, { mode: 0o700 });
+        },
+      }),
+    ).rejects.toThrow("Policy output directory changed");
+    expect(await readdir(files.outputDir)).toEqual([]);
+  });
+
   test.each(["announcement", "stage callback", "policy turn"])(
     "rejects output directory substitution during %s",
     async (when) => {

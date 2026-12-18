@@ -728,7 +728,12 @@ export async function bindPolicyOutput(directory: string) {
         );
     };
     await verify();
-    return { path, verify, close: () => root?.close() };
+    const identity = [
+      directory,
+      String(BigInt.asUintN(64, original.dev)),
+      String(BigInt.asUintN(64, original.ino)),
+    ] as const;
+    return { path, identity, verify, close: () => root?.close() };
   } catch (error) {
     await root?.close();
     throw error;
@@ -918,7 +923,7 @@ export async function runSecurityPolicyStages(options: {
     await output.verify();
     let warning: string;
     try {
-      warning = await writeThreatModel(outputDir, signal);
+      warning = await writeThreatModel(output.identity, signal);
     } catch (error) {
       signal.throwIfAborted();
       warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;

@@ -7,20 +7,22 @@ import {
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
-} from "../src/exploitability/check-output.js";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
-import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+} from "../src/validation/check-output.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesis.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   partialSearch,
   repositoryReport,
   repositoryBatch,
+  reviewedBatch,
+  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -449,5 +451,124 @@ test("a deployed revision cannot stand in for the checkout in report headers", (
     expect(text).toContain(checkout.repository);
     expect(text).toContain(checkout.sha);
     expect(text).not.toContain(deployed);
+  }
+});
+
+test("the terminal clears a missed MCP source after a successful lookup", async () => {
+  const gap = "No evidence from the configured sources.";
+  const input = report([]);
+  const failed: (typeof input.searches)[number] = {
+    source: "builds",
+    tool: "MCP startup",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "not_run",
+    completeness: "unavailable",
+    details: ["Startup failed."],
+    evidenceReferences: [],
+  };
+  const lookup = { ...failed, tool: "lookup", details: [] };
+  input.searches.push(
+    { ...failed, details: ["Earlier startup failure."] },
+    failed,
+    {
+      ...failed,
+      source: "deployments",
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["No lookup."],
+    },
+    { ...lookup, result: "unknown", completeness: "error" },
+    {
+      ...failed,
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["Skipped after the startup failure."],
+    },
+  );
+  const batch = repositoryBatch({ ...input, limitations: [gap] });
+  const original = structuredClone(input.searches);
+  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  expect(first).toContain(gap);
+  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+  expect(first).not.toContain("Earlier startup failure.");
+  expect(first).toContain("Startup failed.");
+  expect(first).not.toContain("Skipped after the startup failure.");
+  expect(first).toContain("deployments · skipped · No lookup.");
+
+  for (const result of ["returned", "matches", "no_match"] as const) {
+    const later = repositoryBatch({
+      ...input,
+      claimEvidence: {
+        sources: {},
+        receipts: { reply: { server: lookup.source, tool: lookup.tool } },
+      },
+      searches: [
+        {
+          ...lookup,
+          finishedAt: "2099-02-01T01:00:00.000001Z",
+          result,
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        },
+      ],
+    });
+    const raw = await runPreparedAnalyzers(
+      [batch, later].map((value) => ({
+        name: "repository" as const,
+        run: async () => value,
+      })),
+      input.cve,
+      () => {},
+      signal,
+      {
+        async synthesize() {
+          throw new Error("Synthesis unavailable");
+        },
+      },
+    );
+    const blocked = terminalSummary(raw);
+    expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
+    expect(blocked).not.toContain("builds");
+    expect(blocked).toContain("deployments · skipped · No lookup.");
+    expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
+      original,
+    );
+    raw.vulnerabilities[0]!.analyses.reverse();
+    expect(terminalSummary(raw)).toEqual(blocked);
+  }
+});
+
+test("an unrelated or failed receipt cannot clear an unavailable evidence source", () => {
+  const source = "builds",
+    tool = "lookup";
+  const failure = partialSearch({
+    source,
+    tool: "MCP startup",
+    result: "not_run",
+    completeness: "unavailable",
+  });
+  const replies: Record<string, string>[] = [
+    { server: "catalog", tool },
+    { server: source, tool: "other" },
+    { server: source, tool, hostStatus: "failed" },
+  ];
+  for (const reply of replies) {
+    const raw = repositoryReport({
+      ...report([]),
+      claimEvidence: { sources: {}, receipts: { reply } },
+      searches: [
+        failure,
+        partialSearch({
+          source,
+          tool,
+          result: "returned",
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        }),
+      ],
+    });
+    expect(terminalSummary(raw)).toContain("builds · unavailable at startup");
   }
 });
