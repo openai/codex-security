@@ -727,6 +727,7 @@ codex-security scan . --path src --path tests
 codex-security scan . --exclude-path examples/
 codex-security scan . --diff origin/main --json
 codex-security scan . --working-tree
+codex-security scan . --no-chaining
 codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
@@ -735,6 +736,15 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+By default, scans check whether one finding lets an attacker exploit another.
+With `--no-chaining`, the CLI omits the review instructions and chaining guide
+from the plugin files it gives Standard scans, diff scans, and Deep Scan
+workers. Scans still validate individual findings and assess their attack paths.
+The separate [chain review for SARIF and dependency leads](lead-scans.md#check-for-chains)
+is unchanged.
+`bulk-scan` and `scan-components` apply the flag to every scan. `scans resume`
+and `scans rerun` keep the saved setting.
 
 Before the first discovery worker starts, Deep Scan checks the selected paths
 for files or links. Directory searches skip `.git`, `.svn`, excluded paths and

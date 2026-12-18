@@ -209,6 +209,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `dependencySources`                         | External directories to read for matching locked releases.                     |
 | `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
