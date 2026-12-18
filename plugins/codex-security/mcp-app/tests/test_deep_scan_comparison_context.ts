@@ -76,7 +76,10 @@ test("a missing comparison cannot bridge two confirmed pairs after splitting", a
     "/tmp",
     fakeComparison(async (prompt) => {
       const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      const pair = rows.map(({ title }) => title).sort().join("");
+      const pair = rows
+        .map(({ title }) => title)
+        .sort()
+        .join("");
       if (rows.length === 2) compared.push(pair);
       if (rows.length > 2 || pair === "AC")
         throw Object.assign(new Error("Input too large"), {
