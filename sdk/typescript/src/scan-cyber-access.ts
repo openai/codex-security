@@ -4,7 +4,7 @@ import type { CyberAccessProgram } from "@openai/codex-sdk";
 import {
   configuredCodexHome,
   environmentEntry,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import {
   daybreakAccountType,
@@ -21,7 +21,6 @@ import {
   DAYBREAK_FEATURES,
   CODEX_AUTH_CONFIG_KEYS,
   inlineToml,
-  structuredCodexConfig,
   writeCodexConfig,
   type JsonObject,
   type JsonValue,
@@ -301,7 +300,7 @@ export async function resolveScanCyberAccessProgram(
   const apiKey = environmentEntry(environment, "CODEX_API_KEY");
   const launch = await nativeCodexLaunch(
     resolveBundledCodexExecutable(),
-    withoutOpenAiApiKeys(environment),
+    withoutProviderKeys(environment),
   );
   const env = launch.environment!;
   if (!environmentEntry(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"))
@@ -342,11 +341,7 @@ export async function resolveScanCyberAccessProgram(
     );
     const policyOverrides = await preflightConfigOverrides(
       {
-        ...workspacePolicyConfig(
-          structuredCodexConfig(projected),
-          Boolean(apiKey),
-          "preflight",
-        ),
+        ...workspacePolicyConfig(projected, apiKey, "preflight"),
         ...pickSettings(resolved, ["analytics", "analytics.enabled"]),
         sqlite_home: sqliteHome,
         // A catalog read needs no background refresh of the user's plugins.

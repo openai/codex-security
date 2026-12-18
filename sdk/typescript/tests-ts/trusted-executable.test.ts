@@ -14,22 +14,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import {
   inspectTrustedExecutable,
-  inspectCodexTools,
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
 } from "../src/trusted-executable.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "trusted-executable-",
-);
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "trusted-executable-");
 
 const windows = process.platform === "win32";
 const posix = test.skipIf(windows);
@@ -251,20 +245,17 @@ posix(
     await mkdir(child);
     await symlink(child, join(root, "linked"));
     await binary(join(root, "python"));
-    // Keep the valid wrapper executable in the physical parent of the link.
-    await binary(intended, '#!/bin/sh\nexec "$TEST_INTERPRETER" "$@"\n');
+    await binary(intended);
     const runtime = join(root, "runtime.mjs");
     const built = spawnSync(
       process.execPath,
       [
         "build",
         fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
-        fileURLToPath(module),
         "--target=node",
         "--format=esm",
-        "--entry-naming=[name].mjs",
-        "--outdir",
-        root,
+        "--outfile",
+        runtime,
       ],
       { encoding: "utf8" },
     );
@@ -275,9 +266,9 @@ posix(
     import {relative} from "node:path";
     const {resolveTrustedExecutable} = await import(process.argv[1]);
     const {resolvePluginPython} = await import(process.argv[2]);
-    const [root,source,tools,python]=process.argv.slice(3);
+    const [root,source,tools]=process.argv.slice(3);
     const executable=tools+"/python", suffix="/linked/../python";
-    const env={HOME:root,PATH:"",TEST_INTERPRETER:python};
+    const env={HOME:root,PATH:""};
     const select=(parent,protectedRoot=source)=>resolveTrustedExecutable(parent+suffix,env,protectedRoot);
     assert.equal((await select(root)).executable,executable);
     assert.equal(await resolvePluginPython({environment:env,configuredPath:"~"+suffix,protectedRoot:source}),executable);
@@ -295,12 +286,11 @@ posix(
         "--input-type=module",
         "-e",
         script,
-        pathToFileURL(join(root, "trusted-executable.mjs")).href,
+        module,
         pathToFileURL(runtime).href,
         root,
         repository,
         trusted,
-        Bun.which(PYTHON) ?? PYTHON,
       ],
       { encoding: "utf8" },
     );
@@ -432,33 +422,3 @@ test("Windows campaign children exclude direct, relayed and linked-parent tool p
     "visible.ts",
   );
 });
-
-posix(
-  "native launch excludes outside Node and provider aliases from the inherited PATH",
-  async () => {
-    const { root, repository, trusted } = await fixture();
-    const aliases = await Promise.all(
-      ["node", "auth-helper", "git"].map(async (name) => {
-        const alias = join(root, name + "-bin");
-        await mkdir(alias);
-        await binary(join(repository, name));
-        await symlink(join(repository, name), join(alias, name));
-        await binary(join(trusted, name), "#!/bin/sh\nexit 0\n");
-        return alias;
-      }),
-    );
-    const result = await inspectCodexTools(
-      { PATH: [...aliases, trusted].join(delimiter) },
-      [repository],
-      {
-        model_provider: "gateway",
-        model_providers: { gateway: { auth: { command: "auth-helper" } } },
-      },
-    );
-    for (const name of ["node", "auth-helper", "git"])
-      expect(
-        spawnSync(name, [], { cwd: repository, env: result.environment })
-          .status,
-      ).toBe(0);
-  },
-);

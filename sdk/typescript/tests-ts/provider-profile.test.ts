@@ -34,12 +34,12 @@ import {
   resolveCodexCommand,
   runCodexCommand,
 } from "../src/runtime.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-provider-profile-",
 );
-afterEach(cleanup);
 
 const provider = {
   name: "Synthetic",
@@ -176,6 +176,9 @@ test.each([false, true])(
       if (process.platform !== "win32")
         expect((await stat(profile.path)).mode & 0o777).toBe(0o600);
     }
+    const data = replay ? '{"model":"café"}' : 'model = "café"';
+    await writeFile(profiles[0]!.path, data, "latin1");
+    await expect(restore(0)).rejects.toThrow("UTF-8");
     await profiles[0]!.cleanup();
     expect(await restore(1)).toEqual(restored[1]);
     await expect(
@@ -234,7 +237,6 @@ test("literal provider tables merge with sibling catalog overrides in either ord
       expect(overrides).toEqual(resolved);
       expect(splitCodexConfig(codexOverrides)).toEqual({
         resolved,
-        privateConfig: resolved,
         structured: {},
       });
     }
@@ -260,9 +262,7 @@ test("provider routes stay private and respect table and profile precedence", ()
     { ...leaves, model_providers: { gateway } },
     { ...leaves, profile: "review", profiles: { review: table } },
   ]) {
-    const split = splitCodexConfig(settings);
-    expect(split).toEqual({
-      privateConfig: split.resolved,
+    expect(splitCodexConfig(settings)).toEqual({
       structured: {},
       resolved: {
         model_providers: {
@@ -301,9 +301,7 @@ test("provider auth settings expand at each level in private profiles", () => {
     auth: { command: auth.command, env: { PRIVATE_TOKEN: "synthetic" } },
   };
   for (const settings of spellings) {
-    const split = splitCodexConfig(settings);
-    expect(split).toEqual({
-      privateConfig: split.resolved,
+    expect(splitCodexConfig(settings)).toEqual({
       structured: {},
       resolved: { model_providers: { gateway } },
     });
@@ -372,9 +370,7 @@ test("equivalent SDK header spellings use the same private provider table", () =
     { "model_providers.gateway.http_headers.X-Synthetic": "marker" },
   ];
   for (const settings of spellings) {
-    const split = splitCodexConfig(settings);
-    expect(split).toEqual({
-      privateConfig: split.resolved,
+    expect(splitCodexConfig(settings)).toEqual({
       structured: {},
       resolved: { model_providers: { gateway } },
     });
@@ -763,54 +759,3 @@ test.each([
     }
   },
 );
-
-test("provider, exporter, MCP and route credentials use the same private layer", async () => {
-  const settings = {
-    ...config,
-    "\u0085otel.exporter.otlp-http.headers.Authorization":
-      "synthetic-private-exporter",
-    "mcp_servers.gateway.http_headers.Authorization": "synthetic-private-mcp",
-    "shell_environment_policy.set.SYNTHETIC_KEY": "synthetic-private-key",
-    shell_environment_policy: {
-      set: { "literal.key": "synthetic-private-value" },
-    },
-    mcp_servers: {
-      "other.id": {
-        enabled: false,
-        command: "tool",
-        env: { "literal.key": "synthetic-private-env" },
-      },
-    },
-    openai_base_url:
-      "https://provider.example.test?token=synthetic-private-url",
-  };
-  expect(JSON.stringify(structuredCodexConfig(settings))).not.toContain(
-    "synthetic-private",
-  );
-  const profile = await createProviderProfile(
-    await temporaryDirectory(),
-    settings,
-  );
-  expect(parse(await readFile(profile.path, "utf8"))).toMatchObject({
-    model_providers: config.model_providers,
-    otel: {
-      exporter: {
-        "otlp-http": {
-          headers: { Authorization: "synthetic-private-exporter" },
-        },
-      },
-    },
-    mcp_servers: {
-      ...settings.mcp_servers,
-      gateway: { http_headers: { Authorization: "synthetic-private-mcp" } },
-    },
-    shell_environment_policy: {
-      set: {
-        ...settings.shell_environment_policy.set,
-        SYNTHETIC_KEY: "synthetic-private-key",
-      },
-    },
-    openai_base_url: settings.openai_base_url,
-  });
-  await profile.cleanup();
-});

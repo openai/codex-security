@@ -1,26 +1,6 @@
-import { constants, existsSync } from "node:fs";
+import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import {
-  delimiter,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
-
-/** A nested package can share executable search paths with its entire worktree. */
-export function enclosingToolRoot(
-  target: string,
-  exists: (path: string) => boolean = existsSync,
-) {
-  let root = target;
-  for (let directory = target; ; directory = dirname(directory)) {
-    if (exists(join(directory, ".git"))) root = directory;
-    if (dirname(directory) === directory) return root;
-  }
-}
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface TrustedExecutable {
   executable: string;
@@ -30,12 +10,12 @@ export interface TrustedExecutable {
 export type TraceTool = "git" | "opengrep" | "rg";
 
 export async function resolveTrustedExecutable(
-  name: string,
+  name: TraceTool,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
 ): Promise<TrustedExecutable | null> {
-  const root = enclosingToolRoot(
-    await realpath(protectedRoot).catch(() => resolve(protectedRoot)),
+  const root = await realpath(protectedRoot).catch(() =>
+    resolve(protectedRoot),
   );
   const windows = process.platform === "win32";
   const searchPath =
@@ -56,10 +36,7 @@ export async function resolveTrustedExecutable(
 
   // Inspect all entries, even after finding a runnable tool. Batch files and
   // later symlinks into the checkout can still make the inherited PATH unsafe.
-  const suffixes =
-    windows && !/\.(?:exe|com)$/iu.test(name)
-      ? [".exe", ".com", ".bat", ".cmd", ""]
-      : [""];
+  const suffixes = windows ? [".exe", ".com", ".bat", ".cmd", ""] : [""];
   const unsafeEntries = new Set<string>();
   let executable: string | null = null;
   for (const entry of entries) {
@@ -72,7 +49,7 @@ export async function resolveTrustedExecutable(
         continue;
       }
       if (windows) {
-        if (!/\.(?:exe|com)$/iu.test(path)) continue;
+        if (suffix !== ".exe" && suffix !== ".com") continue;
         if (/\.(?:bat|cmd)$/iu.test(canonical)) continue;
       }
       try {
@@ -89,20 +66,20 @@ export async function resolveTrustedExecutable(
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
   }
-  sanitizedEnvironment["PATH"] =
-    entries
-      .filter(
-        (entry) => !entry.includes(delimiter) && !unsafeEntries.has(entry),
-      )
-      .join(delimiter) || (windows ? "" : "/dev/null");
+  sanitizedEnvironment["PATH"] = entries
+    .filter((entry) => !unsafeEntries.has(entry))
+    .join(delimiter);
   return { executable, environment: sanitizedEnvironment };
+}
+
+/** @internal A different volume produces an absolute path. The root itself is "". */
+export function relativeWithin(root: string, candidate: string) {
+  const path = relative(root, candidate);
+  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+    return path;
 }
 
 /** @internal */
 export function isWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return (
-    path === "" ||
-    (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-  );
+  return relativeWithin(root, candidate) !== undefined;
 }

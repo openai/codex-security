@@ -1,6 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { parse } from "smol-toml";
-import { createProviderProfile } from "../src/provider-profile.js";
 import { resolveCodexProfile } from "../src/config.js";
 import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
@@ -637,8 +635,6 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -665,7 +661,6 @@ describe("custom validation", () => {
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
         {
-          python: python!,
           pluginRoot: PLUGIN_ROOT,
           environment: {
             PATH: process.env["PATH"],
@@ -684,9 +679,6 @@ describe("custom validation", () => {
               mcp_servers: {
                 "codex-security": {
                   disabled_tools: diff ? ["profile_disabled_tool"] : [],
-                  ...(diff
-                    ? { env: { SYNTHETIC_TOKEN: "synthetic-mcp-secret" } }
-                    : {}),
                 },
               },
             },
@@ -705,7 +697,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {
@@ -713,26 +704,13 @@ describe("custom validation", () => {
             return {
               id: discovery ? "thread-1" : validationThreadId,
               async runStreamed(prompt, optionsForTurn) {
-                const profile = parse(
-                  await readFile(
-                    join(
-                      options.env!["CODEX_HOME"]!,
-                      `${options.nativeProfile}.config.toml`,
-                    ),
-                    "utf8",
-                  ),
-                );
-                expect(options.config).not.toHaveProperty("mcp_servers");
-                expect(JSON.stringify(options.configOverrides)).not.toContain(
-                  "synthetic-mcp-secret",
-                );
                 turns.push({
                   prompt,
                   cwd: thread.workingDirectory,
                   source: thread.threadSource,
                   program: optionsForTurn.cyberAccessProgram,
                   schema: optionsForTurn.outputSchema,
-                  servers: profile["mcp_servers"],
+                  servers: structuredClone(options.config?.["mcp_servers"]),
                 });
                 if (discovery) {
                   const documents = await draft(
@@ -966,7 +944,6 @@ describe("custom validation", () => {
     for (const t of f.turns)
       expect(t.servers).toMatchObject({
         "codex-security": {
-          env: { SYNTHETIC_TOKEN: "synthetic-mcp-secret" },
           disabled_tools: expect.arrayContaining([
             "profile_disabled_tool",
             "complete_codex_security_scan",
@@ -1139,18 +1116,16 @@ describe("custom validation", () => {
         PLUGIN_ROOT,
       ),
     );
-    const profile = await createProviderProfile(home, config);
+    const server = (config["mcp_servers"] as Record<string, unknown>)[
+      "codex-security"
+    ] as Record<string, unknown>;
+    const overrides = Object.entries(server).flatMap(([key, value]) => [
+      "-c",
+      `mcp_servers.codex-security.${key}=${JSON.stringify(value)}`,
+    ]);
     const effective = JSON.parse(
-      run([
-        "--profile",
-        profile.name,
-        "mcp",
-        "get",
-        "codex-security",
-        "--json",
-      ]),
+      run([...overrides, "mcp", "get", "codex-security", "--json"]),
     );
-    await profile.cleanup();
     expect(effective.disabled_tools).toContain("complete_codex_security_scan");
     expect(effective.disabled_tools).toContain("user_disabled_tool");
     expect(config).not.toHaveProperty("profile");

@@ -56,42 +56,11 @@ test.each([
     const override = result.launch.args.findLast((arg: string) =>
       arg.startsWith("model_providers="),
     );
-    expect(override).toBeUndefined();
+    if (explicit)
+      expect(parseToml(override)["model_providers"]).toEqual(expected);
+    else expect(override).toBeUndefined();
     expect(result.requests.map((request) => request.method)).not.toContain(
       "account/login/start",
     );
-  },
-);
-
-test.each(["patch", "verify-fix"] as const)(
-  "%s sends private settings through the thread request",
-  async (command) => {
-    await using temp = await scopedTemporaryDirectory("private-provider-");
-    const model_providers = {
-      "gateway.example": {
-        ...provider,
-        env_key: envKey,
-        http_headers: { "X-Private": "synthetic-private-provider" },
-      },
-    };
-    const otel = {
-      exporter: {
-        "otlp-http": {
-          headers: { Authorization: "synthetic-private-exporter" },
-        },
-      },
-    };
-    const result = await runProviderSkill(temp.path, {
-      command,
-      auth: "auto",
-      environment: { GATEWAY_API_KEY: "synthetic-key" },
-      overrides: { model_provider: "gateway.example", model_providers, otel },
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.launch.args.join(" ")).not.toContain("synthetic-private");
-    expect(
-      result.requests.find((request) => request.method === "thread/start")
-        ?.params.config,
-    ).toMatchObject({ model_providers, otel });
   },
 );

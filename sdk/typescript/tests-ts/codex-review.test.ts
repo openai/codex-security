@@ -23,7 +23,7 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { storedReviews } from "./support/workflow-fixture.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -31,8 +31,7 @@ import { workflowFixture } from "./support/workflow-fixture.js";
 const fixture = fileURLToPath(
   new URL("fixtures/codex-review.mjs", import.meta.url),
 );
-const { temporaryDirectory, cleanup } = createApiTestFixtures("codex-review-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "codex-review-");
 const apiKey = "synthetic-review-key";
 const same = { decision: "SAME" };
 const distinct = { decision: "DISTINCT" };
@@ -749,7 +748,7 @@ test("resolves command auth against the relative home and ignores ambient keys",
   server.env["CODEX_HOME"] = relative(process.cwd(), server.home);
   const auth = {
     command: "./synthetic-auth",
-    args: ["synthetic-private-command"],
+    args: ["token"],
     refresh_interval_ms: 1234,
   };
   await server.configure({
@@ -761,10 +760,6 @@ test("resolves command auth against the relative home and ignores ambient keys",
         base_url: "https://provider.example/v1",
         auth,
       },
-      unused: {
-        name: "Synthetic unused provider",
-        experimental_bearer_token: "synthetic-private-provider",
-      },
     },
     features: { elevated_windows_sandbox: false },
   });
@@ -775,10 +770,9 @@ test("resolves command auth against the relative home and ignores ambient keys",
   expect(env["OPENAI_API_KEY"]).toBeUndefined();
   expect(login(messages())).toBeUndefined();
   expect(args).not.toContain('cli_auth_credentials_store="ephemeral"');
-  expect(configArg(args, "model_providers")).toEqual({
-    "synthetic.provider": { auth: { cwd: server.home } },
+  expect(configArg(args, "model_providers")).toMatchObject({
+    "synthetic.provider": { auth: { ...auth, cwd: server.home } },
   });
-  expect(args.join(" ")).not.toContain("synthetic-private");
   expect(configArg(args, "windows")).toEqual({
     sandbox: "unelevated",
   });

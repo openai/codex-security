@@ -10,6 +10,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isExternalModelProvider,
+  modelProviderConfigOverride,
   scanModelProvider,
   type JsonObject,
 } from "./config.js";
@@ -57,6 +58,7 @@ export function resolveSkillAuthentication(
       providerConfiguration?.["requires_openai_auth"] === true ||
       (explicitChatgpt && providerKeyConfigured));
   let authentication: ScanAuthentication;
+  let configOverrides: string[] = [];
   if (providerEnvKey !== undefined && !commandAuth && !explicitChatgpt) {
     const key = environmentEntry(processEnvironment, providerEnvKey)?.trim();
     if (!key && options.auth === "api-key") {
@@ -117,6 +119,7 @@ export function resolveSkillAuthentication(
       delete selectedConfig["experimental_bearer_token"];
       selectedConfig["requires_openai_auth"] = true;
     }
+    configOverrides = modelProviderConfigOverride(overrides);
   }
   return {
     overrides,
@@ -127,5 +130,6 @@ export function resolveSkillAuthentication(
     providerEnvKey,
     requiresOpenAiAuth,
     environment: selected,
+    configOverrides,
   };
 }

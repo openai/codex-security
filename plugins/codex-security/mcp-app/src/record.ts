@@ -23,3 +23,9 @@ export function canonicalJson(input: unknown): string {
       : value;
   });
 }
+
+export function stringValues(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (v): v is string => typeof v === "string",
+  );
+}

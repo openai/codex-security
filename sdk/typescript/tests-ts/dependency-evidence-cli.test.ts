@@ -1,9 +1,9 @@
 import { parse as parseToml } from "smol-toml";
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import {
   synthesisAnswer,
   checkReportSchema,
@@ -12,13 +12,13 @@ import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
   answer,
-  enabled,
   checkPackage,
   preparePackage,
   progressEvents,
   promptPacket,
 } from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -27,18 +27,25 @@ async function* commandOutput(...events: object[]) {
 }
 
 test.each([
+  "validate session finalize --json --full-output",
+  "--json --full-output validate session finalize",
+  "--json --full-output -- validate session finalize",
   "exploitability run finalize --json --full-output",
   "--json --full-output -- exploitability run finalize",
 ])("names the missing option in the nested command for %s", async (command) => {
   const { stdout, runCli } = createCliTest(main);
   const argv = command.split(" ");
-  expect(await runCli(argv, dependencies({ environment: enabled }))).toBe(2);
+  expect(await runCli(argv, dependencies())).toBe(2);
   expect(JSON.parse(stdout.text())).toMatchObject({
     error: {
       code: "VALIDATION_ERROR",
       message: "Missing required option --state.",
     },
-    meta: { command: "exploitability run finalize" },
+    meta: {
+      command: command.includes("exploitability")
+        ? "exploitability run finalize"
+        : "validate session finalize",
+    },
   });
 });
 
@@ -51,7 +58,6 @@ test("check rejects invalid analyzer options before launching an investigation",
   let launches = 0;
   const deps = dependencies({
     currentDirectory: repo.path,
-    environment: enabled,
     onCodex() {
       launches++;
       return 1;
@@ -64,7 +70,7 @@ test("check rejects invalid analyzer options before launching an investigation",
     [
       { analyzers: { repository: {} } },
       ["--analyzer-input", "stacks=unused"],
-      /unknown or disabled/,
+      /unknown or disabled in validation\.analyzers/,
     ],
     [undefined, ["--sources", "  "], /sources/],
     [undefined, ["--sinks="], /sinks/],
@@ -87,7 +93,7 @@ test("check rejects invalid analyzer options before launching an investigation",
   ] as const) {
     const { stdout, stderr, runCli } = createCliTest(main);
     if (project)
-      await writeFile(config, JSON.stringify({ exploitability: project }));
+      await writeFile(config, JSON.stringify({ validation: project }));
     const code = await runCli(
       [
         "exploitability",
@@ -157,7 +163,7 @@ test.each([
         async onCodex() {
           throw new Error("Unexpected investigator launch");
         },
-        environment: { CODEX_HOME: repo.path, ...enabled },
+        environment: { CODEX_HOME: repo.path },
       }),
     );
     expect(status, stderr.text()).toBe(2);
@@ -165,6 +171,55 @@ test.each([
       status: "blocked",
       reason: expect.stringContaining(reason),
     });
+  },
+);
+
+test.each(["stdio", "remote"])(
+  "both dependency commands reject checkout-owned %s MCP evidence before launch",
+  async (transport) => {
+    await using repo = await scopedTemporaryDirectory("checkout-evidence-");
+    await using home = await scopedTemporaryDirectory("operator-home-");
+    preparePackage(repo.path);
+    const config = join(repo.path, "project.json");
+    const server =
+      transport === "stdio"
+        ? { command: "fixture-server" }
+        : { url: "https://catalog.invalid/mcp" };
+    await writeJson(config, {
+      codex: { mcp_servers: { builds: server } },
+      validation: {
+        evidence_sources: [
+          { server: "builds", instructions: "Look up the deployed build." },
+        ],
+      },
+    });
+    const onCodex = mock(() => 1);
+    for (const args of [
+      ["validate", "--package", "npm:sample", "A parser issue"],
+      [
+        "exploitability",
+        "check",
+        "npm:sample",
+        "--vuln-description",
+        "A parser issue",
+      ],
+    ]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      const status = await runCli(
+        [...args, "-c", config, "--json"],
+        dependencies({
+          currentDirectory: repo.path,
+          environment: { CODEX_HOME: home.path },
+          onCodex,
+        }),
+      );
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(status, stderr.text()).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        status: "blocked",
+        reason: expect.stringContaining("outside Git worktrees"),
+      });
+    }
   },
 );
 
@@ -178,8 +233,8 @@ async function checkReviewed(source: "inline" | "native") {
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
   preparePackage(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
-  const config = join(repo.path, "investigation.json");
   await using home = await scopedTemporaryDirectory("investigator-home-");
+  const config = join(home.path, "investigation.json");
   if (source === "native") {
     await writeFile(
       join(home.path, "review.config.toml"),
@@ -200,7 +255,7 @@ async function checkReviewed(source: "inline" | "native") {
         },
         mcp_servers: { builds: server, unused: { command: "unselected" } },
       },
-      exploitability: {
+      validation: {
         evidence_sources: [
           { server: "builds", instructions: "Look up the deployed build." },
         ],
@@ -245,10 +300,7 @@ async function checkReviewed(source: "inline" | "native") {
     ],
     dependencies({
       currentDirectory: repo.path,
-      environment: {
-        CODEX_HOME: home.path,
-        ...enabled,
-      },
+      environment: { CODEX_HOME: home.path },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
         expect(args).toContain(
@@ -307,34 +359,6 @@ async function checkReviewed(source: "inline" | "native") {
             "model_reasoning_effort"
           ],
         ).toBe(payload.claims ? "low" : "high");
-        const bridge = output!.investigationServers![
-          "dependency_investigation"
-        ] as {
-          url: string;
-          bearer_token_env_var: string;
-        };
-        const secret = _environment![bridge.bearer_token_env_var]!;
-        expect(secret).toBeTruthy();
-        expect(args.join(" ")).not.toContain(secret);
-        for (const token of [undefined, "incorrect", secret]) {
-          const response = await fetch(bridge.url, {
-            method: "POST",
-            headers: {
-              Accept: "application/json, text/event-stream",
-              "Content-Type": "application/json",
-              ...(token && { Authorization: "Bearer " + token }),
-            },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/list",
-              params: {},
-            }),
-          });
-          expect(response.status).toBe(token === secret ? 200 : 401);
-          if (token === secret)
-            expect(await response.text()).toContain('"tools"');
-        }
         if (payload.claims) {
           reviewed = true;
           expect(Object.keys(output!.investigationServers!)).toEqual([
@@ -393,7 +417,9 @@ async function checkReviewed(source: "inline" | "native") {
             max_concurrent_threads_per_session: 49,
             default_subagent_reasoning_effort: "xhigh",
           });
-          expect(args.join(" ")).not.toContain("read_build");
+          expect(args.find((s) => s.startsWith("mcp_servers="))).toContain(
+            "read_build",
+          );
         }
         return answer(args, output, _environment, prompt);
       },

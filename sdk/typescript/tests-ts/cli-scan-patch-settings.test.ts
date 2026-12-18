@@ -489,20 +489,17 @@ test("concurrent scan profiles keep their merged providers and tiers separate", 
   ]);
   expect(inactive).toMatchObject({
     modelProvider: "gateway",
-    config: { service_tier: "fast" },
-    thread: { config: { model_providers: { gateway: provider } } },
+    config: { service_tier: "fast", model_providers: { gateway: provider } },
   });
   expect(active).toMatchObject({
     modelProvider: "gateway",
-    config: { service_tier: "standard" },
-    thread: {
-      config: {
-        model_providers: {
-          gateway: {
-            ...provider,
-            ...selected,
-            http_headers: { "X-Root": "retained", "X-Selected": "profile" },
-          },
+    config: {
+      service_tier: "standard",
+      model_providers: {
+        gateway: {
+          ...provider,
+          ...selected,
+          http_headers: { "X-Root": "retained", "X-Selected": "profile" },
         },
       },
     },
@@ -520,23 +517,31 @@ test("a profile-only external provider retains its defaults with partial overrid
   });
   expect(child).toMatchObject({
     modelProvider: "fireworks",
-    thread: {
-      config: {
-        model_providers: {
-          fireworks: {
-            base_url: "https://api.fireworks.ai/inference/v1",
-            env_key: "FIREWORKS_API_KEY",
-            wire_api: "responses",
-            http_headers: header,
-          },
+    config: {
+      model_providers: {
+        fireworks: {
+          base_url: "https://api.fireworks.ai/inference/v1",
+          env_key: "FIREWORKS_API_KEY",
+          wire_api: "responses",
+          http_headers: header,
         },
       },
     },
   });
 });
 
+test("inline patches keep preset command auth without adding an API key", async () => {
+  const child = await patchSettings(
+    { "model_providers.fireworks.auth.command": "synthetic-helper" },
+    { flags: ["--provider", "fireworks"] },
+  );
+  const provider = child.config.model_providers.fireworks;
+  expect(provider.auth.command).toBe("synthetic-helper");
+  expect(provider.env_key).toBeNull();
+});
+
 test.each([false, true])(
-  "routes the xAI patch child through its adapter (standalone %p)",
+  "routes the xAI patch child through its adapter (standalone %s)",
   async (standalone) => {
     const xai = {
       name: "xAI",
@@ -554,18 +559,14 @@ test.each([false, true])(
     expect(child).toMatchObject({
       modelProvider: "xai",
       providerKey: "SYNTHETIC_PROVIDER_VALUE",
-      thread: {
-        config: {
-          model_providers: {
-            xai: {
-              ...xai,
-              base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
-            },
+      config: {
+        model_providers: {
+          xai: {
+            ...xai,
+            base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
           },
         },
       },
     });
-    expect(child.config.model_providers.xai).toMatchObject({ name: xai.name });
-    expect(child.config.model_providers.xai.base_url).toBeFalsy();
   },
 );

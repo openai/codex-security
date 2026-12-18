@@ -1,3 +1,8 @@
+import {
+  WORKER_DRAFT_TOOL,
+  writerSettings,
+  unavailableWriterError,
+} from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -31,10 +36,6 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
-import {
-  protectedToolRoot,
-  protectedHostPathResolver,
-} from "../helpers/inventory-git.js";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings.js";
 import {
   configuredExecutableValue,
@@ -45,6 +46,7 @@ import { writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
 } from "./errors.js";
@@ -85,7 +87,6 @@ export interface CodexSdkWorkerArtifactContext {
   includePaths?: readonly string[];
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
-  pythonCommand?: string;
 }
 
 interface BoundCodexExecutable {
@@ -96,13 +97,13 @@ interface BoundCodexExecutable {
 
 interface CodexSdkWorkerRuntimeSettings {
   hasProviderEnvKey?: boolean;
-  authCommand?: string;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
+  profileWriterSettings?: ReturnType<typeof writerSettings>;
   completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
@@ -148,8 +149,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     }
     if (parentSandbox.pluginReadRoot !== undefined)
       childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
-    const target = this.modelSettings.artifactContext?.repoRoot;
-    if (target) filterWorkerPath(childEnv, target, runtimeSettings.authCommand);
     return { childEnv, runtimeSettings };
   }
 
@@ -181,9 +180,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { threadId, turnId, usage, diagnostics } =
-      await this.runTurn(request);
-    return { threadId, turnId, usage, ...(diagnostics && { diagnostics }) };
+    const { finalResponse: _, ...result } = await this.runTurn(request);
+    return result;
   }
 
   async compareFindings(
@@ -215,17 +213,14 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       if (!binding) {
         binding = {
           signal,
-          promise: bindCodexExecutable(
-            environment,
-            cwd,
-            signal,
-            this.modelSettings.artifactContext?.repoRoot,
-          ).catch((error) => {
-            // An unsuccessful snapshot has not pinned an executable yet.
-            if (this.codexExecutable === binding)
-              this.codexExecutable = undefined;
-            throw error;
-          }),
+          promise: bindCodexExecutable(environment, cwd, signal).catch(
+            (error) => {
+              // An unsuccessful snapshot has not pinned an executable yet.
+              if (this.codexExecutable === binding)
+                this.codexExecutable = undefined;
+              throw error;
+            },
+          ),
         };
         this.codexExecutable = binding;
       }
@@ -477,9 +472,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Explicit per-scan feature settings remain authoritative.
         configOverrides.push("features.api_key_cyber_access_programs=true");
       }
-      const { useOpenAiApiKey, mcpServerNames } =
+      const verifyExecutable = () =>
+        verifyBoundCodexExecutable(executable, request.signal);
+      const artifactServer =
+        discovery && this.compactArtifactServer(discovery, includePathsFile);
+      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
         await preflightDeepScanWorkerPermissionProfile({
           ...preflightOptions,
+          artifactWriter: artifactServer && {
+            registration: artifactServer.cs_artifacts,
+            profileSettings: runtimeSettings.profileWriterSettings,
+            model: this.modelSettings.model,
+            verifyExecutable,
+          },
           expectedProfile: workerProfile,
           allowOpenAiApiKeyFallback: Boolean(
             openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
@@ -496,12 +501,23 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             "codex-security": inheritedServers.has("codex-security")
               ? { enabled: false }
               : { command: "node", enabled: false },
-            ...this.compactArtifactServer(discovery, includePathsFile),
+            ...artifactServer,
           }
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
       configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
+      if (artifactServer && writerUnavailable) {
+        const error = await unavailableWriterError(
+          writerUnavailable,
+          artifactServer.cs_artifacts,
+          { ...preflightOptions, verifyExecutable },
+          runtimeSettings.nativeProfile,
+        );
+        discovery?.onNonRetryableError?.(error);
+        request.signal.throwIfAborted();
+        throw error;
+      }
       const prompt =
         request.kind === "compare"
           ? request.prompt
@@ -579,12 +595,25 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
+        let draftCall: CodexWorkerResult["draftCall"] = artifactServer
+          ? "unobserved"
+          : undefined;
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
+            if (
+              artifactServer &&
+              (event.type === "item.started" ||
+                event.type === "item.completed") &&
+              event.item.type === "mcp_tool_call" &&
+              event.item.server === "cs_artifacts" &&
+              event.item.tool === WORKER_DRAFT_TOOL
+            ) {
+              draftCall = event.item.status;
+            }
             if (
               (event.type === "turn.started" ||
                 event.type === "turn.completed") &&
@@ -647,11 +676,20 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
-          ...(turnId === undefined ? {} : { turnId }),
+          turnId,
           usage: readUsage(turn.usage),
-          ...(diagnostics.length > 0 ? { diagnostics } : {}),
+          ...(diagnostics.length > 0 && { diagnostics }),
         };
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          !thread.id &&
+          !request.signal.aborted
+        )
+          throw codexWorkerStartupError(error);
+        throw error;
       } finally {
         request.signal.removeEventListener("abort", forwardAbort);
       }
@@ -674,7 +712,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     includePathsFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
-    if (!scan) return {};
+    if (!scan) return;
 
     const assigned = request.artifactContext;
     if (!assigned) {
@@ -707,9 +745,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(includePathsFile === undefined
             ? {}
             : { CODEX_SECURITY_INCLUDE_PATHS_FILE: includePathsFile }),
-          ...(scan.pythonCommand !== undefined
-            ? { CODEX_SECURITY_PYTHON_COMMAND: scan.pythonCommand }
-            : {}),
         },
         required: true,
         startup_timeout_sec: 180,
@@ -913,46 +948,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function filterWorkerPath(
-  childEnv: NodeJS.ProcessEnv,
-  target: string,
-  authCommand?: string,
-) {
-  const trusted = protectedHostPathResolver(process.cwd(), [
-    protectedToolRoot(target),
-  ]);
-  const windows = process.platform === "win32";
-  const tools = ["codex", "git", "node"];
-  if (authCommand && isBareCommandName(authCommand)) tools.push(authCommand);
-  if (childEnv.CODEX_CLI_PATH && isBareCommandName(childEnv.CODEX_CLI_PATH))
-    tools.push(childEnv.CODEX_CLI_PATH);
-  const path = searchPathForPlatform(childEnv, process.platform);
-  const entries = (path?.split(delimiter) ?? []).flatMap((entry) => {
-    const directory =
-      entry && trusted(windows ? entry.replace(/^"(.*)"$/, "$1") : entry);
-    if (!directory || directory.includes(delimiter) || !existsSync(directory))
-      return [];
-    for (const tool of tools) {
-      for (const suffix of windows
-        ? ["", ".exe", ".com", ".cmd", ".bat"]
-        : [""]) {
-        const file = join(directory, tool + suffix);
-        if (existsSync(file) && !trusted(file)) return [];
-      }
-    }
-    return [directory];
-  });
-  if (windows)
-    for (const key of Object.keys(childEnv))
-      if (key.toUpperCase() === "PATH") delete childEnv[key];
-  childEnv.PATH = entries.join(delimiter) || (windows ? "" : "/dev/null");
-}
-
 async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
-  target?: string,
 ): Promise<BoundCodexExecutable> {
   signal?.throwIfAborted();
   const path = resolveCodexPath(
@@ -961,15 +960,6 @@ async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
-  const configured = env.CODEX_CLI_PATH?.trim();
-  if (
-    target &&
-    (!configured || isBareCommandName(configured)) &&
-    !protectedHostPathResolver(originalCwd, [protectedToolRoot(target)])(path)
-  )
-    throw new DeepScanNonRetryableError(
-      "Codex is not available on a trusted PATH.",
-    );
   const identity = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
@@ -1097,6 +1087,15 @@ function mergeConfigTables(
   ]);
 }
 
+function isStringEnvironment(value: unknown): value is Record<string, string> {
+  return (
+    isRecord(value) &&
+    !Array.isArray(value) &&
+    !(value instanceof Date) &&
+    Object.values(value).every((item) => typeof item === "string")
+  );
+}
+
 export async function workerRuntimeSettings(
   environment: Record<string, string>,
 ): Promise<CodexSdkWorkerRuntimeSettings> {
@@ -1141,8 +1140,12 @@ export async function workerRuntimeSettings(
     model_providers: legacyProviders,
     ...workerConfig
   } = isRecord(snapshot) ? snapshot : {};
-  if (isRecord(workerEnvironment)) {
-    settings.environment = workerEnvironment as Record<string, string>;
+  if (workerEnvironment !== undefined) {
+    if (!isStringEnvironment(workerEnvironment))
+      throw new DeepScanNonRetryableError(
+        "worker_runtime.environment must contain only string values.",
+      );
+    settings.environment = workerEnvironment;
   }
   let nativeProfileConfig: Record<string, unknown> = {};
   if (typeof nativeProfile === "string") {
@@ -1165,6 +1168,7 @@ export async function workerRuntimeSettings(
     settings.completeToolCatalog =
       isRecord(nativeProfileConfig.features) &&
       nativeProfileConfig.features.incremental_tools === false;
+    settings.profileWriterSettings = writerSettings(nativeProfileConfig);
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,
@@ -1176,12 +1180,6 @@ export async function workerRuntimeSettings(
         typeof providerId === "string"
           ? nativeProfileConfig.model_providers[providerId]
           : undefined;
-      if (
-        isRecord(provider) &&
-        isRecord(provider.auth) &&
-        typeof provider.auth.command === "string"
-      )
-        settings.authCommand = provider.auth.command;
       if (
         isRecord(provider) &&
         typeof provider.env_key === "string" &&
@@ -1351,90 +1349,70 @@ export function resolveCodexPath(
   originalCwd: string = process.cwd(),
 ): string {
   const searchPath = searchPathForPlatform(env, platform);
+  const windows = platform === "win32";
+  const absolute = (path: string) =>
+    absoluteCodexPath(path, platform, originalCwd);
+  const variable = (name: string) => environmentVariable(env, name, platform);
+
+  function search(name: string) {
+    const filename =
+      windows && !name.toLowerCase().endsWith(".exe") ? `${name}.exe` : name;
+    for (const directory of searchPath?.split(delimiter) ?? []) {
+      if (!windows) {
+        const candidate = `${absoluteCodexPath(directory, process.platform, originalCwd)}${sep}${filename}`;
+        if (isExecutableFile(candidate)) return candidate;
+        continue;
+      }
+      const root = resolve(originalCwd, directory);
+      const direct = join(root, filename);
+      if (!isWindowsAppsPath(direct) && existsSync(direct)) return direct;
+      // Only the default Codex names may fall back to a package in this PATH entry.
+      if (name === "codex" || name === "codex.exe") {
+        const binary = resolveWindowsPackageBinary(
+          join(root, "node_modules", "@openai", "codex"),
+          architecture,
+        );
+        if (binary && !isWindowsAppsPath(binary)) return binary;
+      }
+    }
+  }
+
   const configured = configuredExecutableValue(
-    environmentVariable(env, "CODEX_CLI_PATH", platform),
+    variable("CODEX_CLI_PATH"),
     platform,
-    (value) =>
-      isExecutableFile(absoluteCodexPath(value, platform, originalCwd)),
+    (value) => isExecutableFile(absolute(value)),
   );
-  if (configured && (platform !== "win32" || !isWindowsAppsPath(configured))) {
+  if (configured && (!windows || !isWindowsAppsPath(configured))) {
     if (isBareCommandName(configured)) {
-      const executableName =
-        platform === "win32" && !configured.toLowerCase().endsWith(".exe")
-          ? `${configured}.exe`
-          : configured;
-      const fromSearchPath =
-        platform === "win32"
-          ? configured === "codex" || configured === "codex.exe"
-            ? resolveWindowsCodexFromSearchPath(
-                searchPath,
-                architecture,
-                originalCwd,
-              )
-            : resolveWindowsDirectFromSearchPath(
-                searchPath,
-                executableName,
-                originalCwd,
-              )
-          : resolveFromSearchPath(searchPath, executableName, originalCwd);
-      if (fromSearchPath) return fromSearchPath;
+      const found = search(configured);
+      if (found) return found;
     }
-    const configuredPath = absoluteCodexPath(configured, platform, originalCwd);
-    if (platform === "win32") {
-      // Match Node's spawn lookup before binding the actual file's identity.
-      const suffixBase = configuredPath.endsWith(".")
-        ? configuredPath
-        : `${configuredPath}.`;
-      const hasExtension = /\.[^.]+$/u.test(win32.basename(configuredPath));
-      const candidates = [
-        ...(hasExtension ? [configuredPath] : []),
-        `${suffixBase}com`,
-        `${suffixBase}exe`,
-      ];
-      return candidates.find(isExecutableFile) ?? configuredPath;
-    }
-    return configuredPath;
+    const path = absolute(configured);
+    if (!windows) return path;
+    // Match Node's spawn lookup before binding the actual file's identity.
+    const base = path.endsWith(".") ? path : `${path}.`;
+    const candidates = [
+      ...(/\.[^.]+$/u.test(win32.basename(path)) ? [path] : []),
+      `${base}com`,
+      `${base}exe`,
+    ];
+    return candidates.find(isExecutableFile) ?? path;
   }
 
-  if (platform !== "win32") {
-    return (
-      resolveFromSearchPath(searchPath, "codex", originalCwd) ??
-      resolve(originalCwd, "codex")
-    );
+  if (!windows) return search("codex") ?? resolve(originalCwd, "codex");
+
+  const managed = variable("CODEX_MANAGED_PACKAGE_ROOT")?.trim();
+  if (managed) {
+    const binary = resolveWindowsPackageBinary(absolute(managed), architecture);
+    if (binary && !isWindowsAppsPath(binary)) return binary;
   }
 
-  const managedPackageRoot = environmentVariable(
-    env,
-    "CODEX_MANAGED_PACKAGE_ROOT",
-    platform,
-  )?.trim();
-  if (managedPackageRoot) {
-    const managedBinary = resolveWindowsPackageBinary(
-      absoluteCodexPath(managedPackageRoot, platform, originalCwd),
-      architecture,
-    );
-    if (managedBinary && !isWindowsAppsPath(managedBinary))
-      return managedBinary;
-  }
-
-  const pathBinary = resolveWindowsCodexFromSearchPath(
-    searchPath,
-    architecture,
-    originalCwd,
-  );
-  if (pathBinary) return pathBinary;
-
-  const localAppData = environmentVariable(
-    env,
-    "LOCALAPPDATA",
-    platform,
-  )?.trim();
+  const found = search("codex");
+  if (found) return found;
+  const local = variable("LOCALAPPDATA")?.trim();
   return (
-    resolveWindowsCachedBinary(
-      localAppData
-        ? absoluteCodexPath(localAppData, platform, originalCwd)
-        : undefined,
-    ) ?? resolve(originalCwd, "codex.exe")
+    resolveWindowsCachedBinary(local ? absolute(local) : undefined) ??
+    resolve(originalCwd, "codex.exe")
   );
 }
 
@@ -1462,54 +1440,6 @@ function isBareCommandName(value: string): boolean {
   return (
     !value.includes("/") && !value.includes("\\") && !/^[A-Za-z]:/.test(value)
   );
-}
-
-function resolveFromSearchPath(
-  searchPath: string | undefined,
-  executableName: string,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const candidate = `${absoluteCodexPath(directory, process.platform, originalCwd)}${sep}${executableName}`;
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-function resolveWindowsDirectFromSearchPath(
-  searchPath: string | undefined,
-  executableName: string,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const candidate = join(resolve(originalCwd, directory), executableName);
-    if (!isWindowsAppsPath(candidate) && existsSync(candidate))
-      return candidate;
-  }
-  return undefined;
-}
-
-function resolveWindowsCodexFromSearchPath(
-  searchPath: string | undefined,
-  architecture: NodeJS.Architecture,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const absoluteDirectory = resolve(originalCwd, directory);
-    const directBinary = join(absoluteDirectory, "codex.exe");
-    if (!isWindowsAppsPath(directBinary) && existsSync(directBinary))
-      return directBinary;
-
-    const packageRoot = join(
-      absoluteDirectory,
-      "node_modules",
-      "@openai",
-      "codex",
-    );
-    const nativeBinary = resolveWindowsPackageBinary(packageRoot, architecture);
-    if (nativeBinary && !isWindowsAppsPath(nativeBinary)) return nativeBinary;
-  }
-  return undefined;
 }
 
 function isWindowsAppsPath(candidate: string): boolean {

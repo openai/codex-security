@@ -18,10 +18,9 @@ import { AuthenticationRequiredError } from "../src/errors.js";
 import { setCodexSecurityCredentialLogout } from "../src/runtime.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const ambient = '{"auth_mode":"chatgpt"}\n';
 const stopped = "Credentials observed";
@@ -47,7 +46,6 @@ async function scanFixture() {
   const pluginPath = await copyCredentialTestPlugin(files.root);
   const dependencies = {
     environment: files.environment,
-    resolvePluginPython: async () => "/managed/python",
     repositoryRevision: async () => "deadbeef",
   };
   return { ...files, repository, pluginPath, dependencies };
@@ -304,11 +302,8 @@ describe("CodexSecurity credentials", () => {
       show_raw_agent_reasoning: true,
     };
     let path!: string;
-    let profilePath!: string;
-    let recipe!: JsonObject;
-    const environment = { CODEX_HOME: home };
     {
-      let captured!: CodexOptions & { nativeProfile?: string };
+      let captured!: CodexOptions;
       await using client = new TestClient(
         {
           pluginPath,
@@ -320,12 +315,7 @@ describe("CodexSecurity credentials", () => {
         },
         {
           ...dependencies,
-          environment,
-          runWorkbench: async (_options, args, input) => {
-            if (args[0] === "register-cli-scan")
-              recipe = JSON.parse(input!).recipe;
-            return mockWorkbench(args, input);
-          },
+          environment: { CODEX_HOME: home },
           createCodex: (options) => {
             captured = options;
             throw new Error(stopped);
@@ -337,27 +327,12 @@ describe("CodexSecurity credentials", () => {
       path = captured.env!["CODEX_SECURITY_CONFIG_PATH"]!;
       expect(relative(managed, path).startsWith("..")).toBe(true);
       expect(captured.config).toMatchObject({
+        ...privateSettings,
         ...reasoning,
         default_permissions: "codex_security_scan",
         allow_login_shell: false,
         windows: { sandbox: "elevated" },
       });
-      expect(captured.config).not.toHaveProperty("mcp_servers");
-      expect(
-        JSON.stringify([captured.config, captured.configOverrides]),
-      ).not.toMatch(/private-(shell|mcp)-secret/u);
-      profilePath = join(managed, `${captured.nativeProfile}.config.toml`);
-      expect(await toml(profilePath)).toMatchObject(privateSettings);
-      expect(JSON.stringify(recipe)).not.toContain("private-shell-secret");
-      expect(
-        await restoreProviderProfile(
-          {},
-          recipe["providerProfile"],
-          environment,
-        ),
-      ).toMatchObject(privateSettings);
-      if (process.platform !== "win32")
-        expect((await stat(profilePath)).mode & 0o777).toBe(0o600);
       expect(captured.config).not.toHaveProperty("projects");
       expect(captured.config).not.toHaveProperty("permissions");
       const persistent = await toml(join(managed, "config.toml"));
@@ -384,7 +359,6 @@ describe("CodexSecurity credentials", () => {
       );
     }
     expect(existsSync(path)).toBe(false);
-    expect(existsSync(profilePath)).toBe(false);
     expect(existsSync(managed)).toBe(true);
   });
 

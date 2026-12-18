@@ -88,26 +88,18 @@ test.each([
   },
 );
 
-test.each([
-  ["openai", "CODEX_HOME"],
-  [undefined, "CODEX_HOME"],
-  [undefined, "Codex_Home"],
-] as const)(
-  "app-server preserves explicit and native providers during ephemeral API-key login (%p, %s)",
-  async (modelProvider, homeKey) => {
+test.each(["openai", undefined])(
+  "app-server preserves explicit and native providers during ephemeral API-key login (%p)",
+  async (modelProvider) => {
     await using temp = await scopedTemporaryDirectory("key-login-");
     const repository = join(temp.path, "repository");
     await mkdir(repository);
-    const { CODEX_HOME, ...native } = nativeSkillEnvironment(temp.path);
     const environment = {
-      ...native,
-      HOME: temp.path,
-      USERPROFILE: temp.path,
-      [homeKey]: CODEX_HOME,
+      ...nativeSkillEnvironment(temp.path),
       OPENAI_API_KEY: "SYNTHETIC_SESSION_KEY",
       SYNTHETIC_INSPECT_METHOD: "account/read",
     };
-    await writeCodexConfig(join(CODEX_HOME, "config.toml"), {
+    await writeCodexConfig(join(environment.CODEX_HOME, "config.toml"), {
       model_provider: "synthetic",
       model_providers: {
         synthetic: {
@@ -118,7 +110,7 @@ test.each([
         },
       },
     });
-    const auth = join(CODEX_HOME, "auth.json");
+    const auth = join(environment.CODEX_HOME, "auth.json");
     const stored = JSON.stringify({
       auth_mode: "apikey",
       OPENAI_API_KEY: "SYNTHETIC_SAVED_KEY",

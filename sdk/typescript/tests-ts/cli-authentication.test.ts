@@ -13,7 +13,6 @@ import {
   chmod,
   link,
   mkdir,
-  realpath,
   readFile,
   rm,
   symlink,
@@ -42,7 +41,7 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
 import {
@@ -68,19 +67,17 @@ const GATEWAY_CONFIGURATION = [
   "requires_openai_auth=true",
 ].join("\n");
 
+const temporaryDirectory = useTestDirectory(afterEach);
+
 let stateDirectory: string;
 let skillDirectory: string;
 
 beforeEach(async () => {
-  stateDirectory = await realpath(
-    await temporaryDirectory("codex-security-cli-authentication-"),
+  stateDirectory = await temporaryDirectory(
+    "codex-security-cli-authentication-",
   );
   skillDirectory = join(stateDirectory, "selected-directory");
   await mkdir(skillDirectory, { mode: 0o700 });
-});
-
-afterEach(async () => {
-  await rm(stateDirectory, { recursive: true, force: true });
 });
 
 function authEnvironment() {
@@ -1190,33 +1187,6 @@ describe("CLI authentication", () => {
 });
 
 describe("skill authentication", () => {
-  test("validation loads the temporary xAI route privately and removes it after launch", async () => {
-    const result = await runProviderSkill(stateDirectory, {
-      command: "validate",
-      overrides: [
-        'model_provider="gateway"',
-        'model_providers.gateway.name="Synthetic"',
-        'model_providers.gateway.base_url="https://api.x.ai/v1"',
-        "model_providers.gateway.requires_openai_auth=true",
-      ],
-      auth: "auto",
-      storedCredentials: true,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    const { args, profile, config, home } = result.launch;
-    expect(parseToml(profile)).toMatchObject({
-      model_providers: {
-        gateway: {
-          base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
-        },
-      },
-    });
-    expect(JSON.stringify(args)).not.toContain("127.0.0.1");
-    expect(config).toContain("https://api.x.ai/v1");
-    const name = args[args.indexOf("--profile") + 1];
-    expect(existsSync(join(home, name + ".config.toml"))).toBe(false);
-  });
-
   test("verify-fix inherits ambient command authentication through a null override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "verify-fix",
@@ -1593,7 +1563,7 @@ describe("skill authentication", () => {
     const argumentsText = JSON.stringify(result.launch.args);
     expect(argumentsText).not.toContain("SYNTHETIC_SELECTED_CREDENTIAL");
     expect(argumentsText).not.toContain("SYNTHETIC_UNSELECTED_CREDENTIAL");
-    expect(argumentsText).not.toContain("SYNTHETIC_CLI_HEADER");
+    expect(argumentsText).toContain("SYNTHETIC_CLI_HEADER");
     expect(parseToml(result.launch.config)["model_providers"]).toEqual({
       gateway: {
         name: "Synthetic gateway",
@@ -1729,12 +1699,18 @@ describe("skill authentication", () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.launch.environment).toEqual({});
-      expect(result.launch.args.join(" ")).not.toContain(
-        "SYNTHETIC_BEARER_TOKEN",
-      );
-      expect(parseToml(result.launch.config)["model_providers"]).toEqual({
-        gateway: providerConfig,
-      });
+      if (source === "override") {
+        const override = result.launch.args.findLast((arg: string) =>
+          arg.startsWith("model_providers="),
+        );
+        expect(parseToml(override)["model_providers"]).toEqual({
+          gateway: providerConfig,
+        });
+      } else {
+        expect(parseToml(result.launch.config)["model_providers"]).toEqual({
+          gateway: providerConfig,
+        });
+      }
       expect(result.requests.map((request) => request.method)).not.toContain(
         "account/login/start",
       );
