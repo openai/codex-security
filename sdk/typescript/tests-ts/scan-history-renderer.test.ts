@@ -106,7 +106,7 @@ describe("scan history renderer", () => {
     expect(text).not.toContain("\u001b");
     expect(text).toContain("6 FUTURE");
     expect(text).toMatch(
-      /1 CRITICAL.*2 HIGH.*3 MEDIUM.*4 LOW.*5 INFORMATIONAL/,
+      /1 CRITICAL.*2 HIGH.*3 MEDIUM.*4 LOW.*5 INFORMATIONAL.*6 FUTURE/,
     );
   });
 
