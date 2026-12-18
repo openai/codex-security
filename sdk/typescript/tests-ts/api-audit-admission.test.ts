@@ -2,10 +2,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { completedEvents, runEvents } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const scanId = "811aef98-3709-4c2d-8b7a-742977521865";
 const scan = {

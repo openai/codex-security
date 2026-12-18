@@ -15,6 +15,7 @@ function worker(id: string, titles: string[]) {
   const source = draft.findings[0]!;
   return {
     id,
+    attempt: 1,
     resultPath: join("/tmp", id, "result.json"),
     result: {
       ...draft,

@@ -1,9 +1,21 @@
+// Stage the locked APKs for a network-isolated Melange build.
+import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import fs from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 
-type Part = { checksum: string; range: string };
-type LockedPackage = {
+const arch = "x86_64";
+export const wolfi = "https://packages.wolfi.dev/os";
+type Part = { range: string; checksum: string };
+export interface Apk {
   name: string;
   version: string;
   architecture: string;
@@ -11,65 +23,140 @@ type LockedPackage = {
   signature: Part;
   control: Part;
   data: Part;
-};
+}
 
-const repository = "https://packages.wolfi.dev/os";
-const arch = "x86_64";
-const validName = (s: string) =>
-  typeof s === "string" && /^[a-zA-Z0-9][a-zA-Z0-9.+_~-]*$/.test(s);
+export function apkFilename(
+  { name, version, url, architecture }: Apk,
+  repository = wolfi,
+) {
+  const filename = `${name}-${version}.apk`;
+  assert(
+    [name, version].every(
+      (value) =>
+        typeof value === "string" &&
+        /^[a-zA-Z0-9][a-zA-Z0-9.+_~-]*$/.test(value),
+    ),
+    "Invalid package name or version: " + filename,
+  );
+  assert(
+    architecture === arch && url === `${repository}/${arch}/${filename}`,
+    "Unexpected package source or architecture: " + filename,
+  );
+  return filename;
+}
 
-function stagePackage(pkg: LockedPackage, cache: string, output: string) {
-  const stem = `${pkg.name}-${pkg.version}`;
-  if (
-    !validName(pkg.name) ||
-    !validName(pkg.version) ||
-    pkg.architecture !== arch ||
-    pkg.url !== `${repository}/${arch}/${stem}.apk`
-  ) {
-    throw new Error(`Unexpected package source or architecture: ${stem}`);
-  }
-
-  const directory = join(cache, encodeURIComponent(repository), arch, stem);
-  const apk = join(output, `${stem}.apk`);
+async function downloadPackage(
+  url: string,
+  filename: string,
+  size: number,
+  download: typeof fetch,
+) {
+  // No redirects or bytes outside the authenticated ranges, even on a mirror.
+  const response = await download(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(60_000),
+  });
+  assert(response.status === 200 && response.body, "Download failed: " + url);
+  const bytes = Buffer.allocUnsafe(size);
   let offset = 0;
-  // apko 1.4.13 names both the signature and control by the control hash.
-  for (const [name, suffix, algorithm, key] of [
-    ["signature", "sig", "sha1", pkg.control.checksum],
-    ["control", "ctl", "sha1", pkg.control.checksum],
-    ["data", "dat", "sha256", pkg.data.checksum],
-  ] as const) {
-    const part = pkg[name];
-    if (name === "signature" && part.range === "" && part.checksum === "")
-      continue;
-    const digest = Buffer.from(key.slice(algorithm.length + 1), "base64");
-    const file = `${digest.toString("hex")}.${suffix}.tar.gz`;
-    const bytes = fs.readFileSync(join(directory, file));
-    const range = `bytes=${offset}-${offset + bytes.length - 1}`;
-    const checksum = `${algorithm}-${hash(algorithm, bytes, "base64")}`;
-    if (!bytes.length || part.range !== range || part.checksum !== checksum)
-      throw new Error(`${stem}: ${name} differs from builder lock`);
-    fs.writeFileSync(apk, bytes, { flag: offset === 0 ? "wx" : "a" });
-    offset += bytes.length;
+  for await (const chunk of response.body) {
+    assert(
+      offset + chunk.length <= size,
+      filename + ": bytes beyond locked ranges",
+    );
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  assert.equal(offset, size, filename + ": incomplete package");
+  return bytes;
+}
+
+async function stagePackage(
+  pkg: Apk,
+  directory: string,
+  source: string | typeof fetch,
+) {
+  const { url } = pkg;
+  const filename = apkFilename(pkg);
+  let size = 0;
+  const ranges = [];
+  for (const part of ["signature", "control", "data"] as const) {
+    const { range, checksum } = pkg[part];
+    if (part === "signature" && range === "" && checksum === "") continue;
+    const match = /^bytes=([0-9]+)-([0-9]+)$/.exec(range);
+    const end = Number(match?.[2]) + 1;
+    assert(
+      match &&
+        Number(match[1]) === size &&
+        Number.isSafeInteger(end) &&
+        end > size,
+      `${filename}: invalid ${part} range ${range}`,
+    );
+    ranges.push({ part, start: size, end, checksum });
+    size = end;
+  }
+  const input =
+    typeof source === "string"
+      ? join(
+          source,
+          encodeURIComponent(wolfi),
+          arch,
+          `${pkg.name}-${pkg.version}`,
+        )
+      : await downloadPackage(url, filename, size, source);
+  const apk = join(directory, filename);
+  for (const { part, start, end, checksum } of ranges) {
+    const algorithm = part === "data" ? "sha256" : "sha1";
+    let segment;
+    if (typeof input === "string") {
+      // apko 1.4.13 keys the signature and control files by the control digest.
+      const key = part === "data" ? pkg.data : pkg.control;
+      const digest = Buffer.from(
+        key.checksum.slice(algorithm.length + 1),
+        "base64",
+      ).toString("hex");
+      const suffix = { signature: "sig", control: "ctl", data: "dat" }[part];
+      segment = readFileSync(join(input, `${digest}.${suffix}.tar.gz`));
+    } else segment = input.subarray(start, end);
+    assert.equal(
+      segment.length,
+      end - start,
+      filename + ": invalid " + part + " length",
+    );
+    assert.equal(
+      algorithm + "-" + hash(algorithm, segment, "base64"),
+      checksum,
+      `${filename}: ${part} differs from builder lock`,
+    );
+    writeFileSync(apk, segment, { flag: start === 0 ? "wx" : "a" });
   }
 }
 
-const [lockFile, cache, destination] = process.argv.slice(2);
-if (!lockFile || !cache || !destination || process.argv.length !== 5) {
-  throw new Error("Usage: snapshot-builder.mts LOCK APKO_CACHE DESTINATION");
-}
-const lock = JSON.parse(fs.readFileSync(lockFile, "utf8"));
-const packages: LockedPackage[] = lock.contents.packages;
-if (lock.version !== "v1" || !Array.isArray(packages) || !packages.length) {
-  throw new Error("Expected a nonempty apko v1 builder lock");
+export async function snapshot(
+  lock: { version: string; contents: { packages: Apk[] } },
+  output: string,
+  source: string | typeof fetch = fetch,
+) {
+  assert(
+    lock.version === "v1" && lock.contents.packages.length,
+    "Expected a nonempty apko v1 builder lock",
+  );
+  mkdirSync(output, { recursive: true });
+  assert(
+    !lstatSync(output).isSymbolicLink() && !readdirSync(output).length,
+    "Builder repository must be a new or empty directory",
+  );
+  using staging = mkdtempDisposableSync(join(output, ".staging-"));
+  for (const pkg of lock.contents.packages)
+    await stagePackage(pkg, staging.path, source);
+  renameSync(staging.path, join(output, arch)); // Publish only after the entire lock verifies.
 }
 
-fs.mkdirSync(dirname(destination), { recursive: true });
-const staging = fs.mkdtempSync(join(dirname(destination), ".snapshot-"));
-try {
-  const directory = join(staging, arch);
-  fs.mkdirSync(directory);
-  for (const pkg of packages) stagePackage(pkg, cache, directory);
-  fs.renameSync(staging, destination);
-} finally {
-  fs.rmSync(staging, { recursive: true, force: true });
+if (import.meta.main) {
+  const [lock, output] = process.argv.slice(2);
+  assert(
+    lock && output && process.argv.length === 4,
+    "Usage: snapshot-builder.mts LOCK REPOSITORY",
+  );
+  await snapshot(JSON.parse(readFileSync(lock, "utf8")), output);
 }
