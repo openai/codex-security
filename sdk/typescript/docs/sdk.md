@@ -9,7 +9,7 @@ security plugin, and TypeScript declarations, and uses ES modules.
 - Validate findings, generate patches, and verify existing fixes.
 - Draft security policies and save threat models.
 - Review saved findings, identify duplicates, classify severity, and suggest owners.
-- Import GitHub code scanning alerts, export SARIF, JSON, or CSV, and publish
+- Import GitHub code scanning alerts, export SARIF, JSON, CSV, or HTML, and publish
   findings to Linear or a findings service.
 - Import saved scanner reports locally or publish them to Codex Security Cloud.
   See the [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) for supported vendors and formats.
@@ -526,6 +526,27 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
+Use `onFindingUpdate` to observe reviewed findings during a local Standard,
+Diff, or Deep scan.
+The same finding ID links the first assessment to later changes and the final
+disposition. For example:
+
+```ts
+await security.run(repository, {
+  onFindingUpdate(update) {
+    console.log(update.kind, update.findingId, update.severity, update.title);
+  },
+});
+```
+
+Standard and Diff publish accepted review checkpoints. Deep publishes the
+coordinator's merged findings after a batch of completed passes. Resuming a
+scan can replay earlier events. Use `(scanId, cursor)` to recognize a
+delivery your application has already processed. An SDK scan
+using the file-only handoff can first surface findings when the SDK seals its
+result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+to read from a saved cursor.
+
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
 totals. `onUsageObservation` reports the native token measurement time
@@ -534,6 +555,13 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+On a local Windows drive, `onActivity` can report a repository-relative path
+when the tool spells the checkout directory with different casing. The SDK
+compares the directories' filesystem identities on the scan host and preserves
+the spelling of the relative filename. A different checkout, an inaccessible
+directory, or a case difference in a UNC share or directory yields no path for
+that operand.
 
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
@@ -781,8 +809,8 @@ await exportArtifact({
 });
 ```
 
-On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
-or `format: "servicenow-avit"` with `avitTemplate`.
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "html"`,
+`format: "sarif"`, or `format: "servicenow-avit"` with `avitTemplate`.
 SARIF accepts `sourceRoot` on both systems. To export a saved model as
 Markdown, set `artifact: "threat-model"` and omit `format`. This also works
 for policy drafts and historical Markdown. To export by scan ID, the plugin
@@ -1070,15 +1098,24 @@ Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
 Local tools running under the same account are trusted.
 
+If the installed security plugin is inside the protected Codex credential home,
+scans disable its cached skills and load the workflows from a readable copy.
+Codex resolves skill path aliases and reports malformed skill settings.
+
 The scan profile allows reads across the local filesystem and writes to workspace
 roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
-If you select a Codex profile, its explicit `approval_policy` takes precedence
-over the root setting.
-Local scans default to `on-request`. If the effective policy is set to anything
-other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
-warn on stderr about the fallback. The SDK reports it through `onWarning`.
+A selected inline profile's `approval_policy` overrides the root setting.
+Root overrides replace the whole file profile policy, including granular flags.
+Local scans default to `on-request`. Preflight and launch check only the
+effective policy. Duplicate keys, the retired `untrusted` value, and unknown
+`granular` keys are errors.
+For `on-failure` or a valid granular table, scans use `on-request` and warn
+via `onWarning` or CLI stderr, even in a dry run.
+Resume and rerun keep the original scan's effective policy when reloading a
+file profile. If a saved scan contains conflicting policies, start a new scan
+with an explicit `approval_policy`.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize

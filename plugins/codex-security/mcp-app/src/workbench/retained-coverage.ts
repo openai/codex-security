@@ -1,3 +1,4 @@
+import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -35,6 +36,7 @@ import {
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import { truncatedWorkerResult } from "./worker-checkpoint";
 import type { CheckpointSelection } from "./frozen-parent";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
@@ -50,6 +52,7 @@ type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
   ignoreInvalidParent?: boolean;
+  modelSource?: string;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
@@ -321,7 +324,7 @@ export function frozenSelection(
       checkpoints,
     };
   }
-  return (owner: string) => {
+  function draftFor(owner: string) {
     const draft = read(owner);
     if (owner) {
       draft.archives = new Map();
@@ -334,17 +337,32 @@ export function frozenSelection(
       }
     }
     return draft;
+  }
+  return {
+    draftFor,
+    modelAt(source: string) {
+      const draft = files.get(source)?.value;
+      if (draft?.scanId !== scanId || !Array.isArray(draft.findings))
+        throw new Error("Frozen stopped-scan model source is unavailable.");
+      return draft.threatModel;
+    },
   };
 }
 
 export function observeDrafts(
   dir: string,
   scanId: string,
-  inputs: { path: string; reducer: boolean; proof?: string }[],
+  inputs: {
+    path: string;
+    reducer: boolean;
+    proof?: string;
+    unfinished?: boolean;
+  }[],
   previous?: CheckpointSelection,
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
+  const interrupted = new Set<string>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -359,7 +377,8 @@ export function observeDrafts(
       for (const archive of saved.archives)
         directories.set(archive.path, input);
     }
-    for (const [location, { path: owner, reducer, proof }] of directories) {
+    for (const [location, input] of directories) {
+      const { path: owner, reducer, proof, unfinished } = input;
       const prefix = location ? location + "/" : "";
       const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
@@ -393,13 +412,18 @@ export function observeDrafts(
             malformedEvidence(error)
           )
             continue;
-          if (
-            !reducer &&
-            name === "result.json" &&
-            names.length &&
-            error instanceof SyntaxError
-          )
-            continue;
+          if (!reducer && name === "result.json") {
+            if (
+              location === owner &&
+              unfinished &&
+              !previous?.frozenSourceDigests[path] &&
+              truncatedWorkerResult(file.data)
+            ) {
+              interrupted.add(owner);
+              continue;
+            }
+            if (names.length && error instanceof SyntaxError) continue;
+          }
           throw error;
         }
         if (
@@ -468,7 +492,13 @@ export function observeDrafts(
           "Saved worker checkpoint changed without a selected head.",
         );
     }
-    return { ...files, heads, canonicalFiles, identity: root.verify() };
+    return {
+      ...files,
+      heads,
+      interrupted,
+      canonicalFiles,
+      identity: root.verify(),
+    };
   } finally {
     root.close();
   }
@@ -626,6 +656,7 @@ export function savedInputs(
         root,
         attempt: worker.attempt,
         accepted: worker.status === "succeeded" && !!result,
+        unfinished: worker.status !== "succeeded" && !result,
       };
     });
   const reducer = selectReducer(
@@ -807,7 +838,8 @@ export async function captureSavedResults(
         pendingSnapshots,
       );
   }
-  const replay = readFrozen();
+  const frozen = readFrozen();
+  const replay = frozen?.draftFor;
   const before = observeDrafts(dir, scanId, replay ? [] : inputs);
   if (replay) {
     Object.assign(before.heads, checkpointHeads);
@@ -858,8 +890,29 @@ export async function captureSavedResults(
     scan.threatModel = model;
     modelSource = source;
   }
+  // An interrupted publication can pin a model from a different source
+  // than the latest findings. Use only the bytes verified during replay.
+  let pinnedOwner: string | undefined;
+  const pinnedSource = options.modelSource;
+  if (frozen && pinnedSource) {
+    const owner = inputs.find(({ path }) =>
+      path
+        ? pinnedSource.startsWith(path + "/") ||
+          pinnedSource.startsWith(workerAttemptsPath(path) + "/")
+        : pinnedSource.startsWith("checkpoints/"),
+    );
+    if (!owner)
+      throw new Error("Frozen stopped-scan model source is unavailable.");
+    // Older writers sometimes pinned a findings-only draft that inherited a
+    // model. Allow replay to recover it from that owner's frozen observations.
+    pinnedOwner = owner.path;
+    const pinned = frozen.modelAt(pinnedSource);
+    if (pinned !== undefined)
+      selectModel(pinned, pinnedSource, !!owner.id && !owner.reducer);
+  }
   const reduced = new Set<Fields>();
   for (const { id, path, root, attempt, accepted, reducer } of inputs) {
+    const canSelectModel = pinnedOwner === undefined || pinnedOwner === path;
     if (reducer) {
       if (terminalParent) continue;
       const source = path + "/result.json";
@@ -874,10 +927,10 @@ export async function captureSavedResults(
       )
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
-      selectModel(result.threatModel, source);
+      if (canSelectModel) selectModel(result.threatModel, source);
       for (const row of inScope(result.findings.filter(isRecord)))
         if (!parent.some((current) => sameObservation(current, row))) {
-          delete provenance(row).deepScanRepairGroups;
+          restorePublicationIdentity(row);
           reduced.add(row);
           parent.push(row);
         }
@@ -894,6 +947,8 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
+    if (before.interrupted.has(path))
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
     const recovered = await recoverSavedDraft(
       {
         root,
@@ -905,9 +960,11 @@ export async function captureSavedResults(
         scanRoot: dir,
         scanId,
         mode: scanMode,
+        status: typeof binding.status === "string" ? binding.status : undefined,
         recoverParentFindings:
           !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
+        skipWorkerResult: before.interrupted.has(path),
         includePaths,
         filePaths,
         excludePaths,
@@ -940,10 +997,10 @@ export async function captureSavedResults(
       if (input.complete !== undefined) scan.complete = input.complete;
       if (input.scope) scan.scope = { ...input.scope, ...scope };
     }
-    if (input.threatModel)
+    if (canSelectModel && input.threatModel)
       selectModel(
         input.threatModel,
-        recovered.source ?? parentContext?.canonical,
+        recovered.modelSource ?? parentContext?.canonical,
         !!id,
       );
     // Compare the published JSON representation, including -0 becoming 0.
@@ -1035,8 +1092,13 @@ export async function captureSavedResults(
         const row: Fields =
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
-          row.workerId = id;
+          // A resolved task carries its owner in the ID and accepts only id and reason.
+          if (key !== "resolvedDeferred") row.workerId = id;
           if (row.id) row.id = id + "/" + row.id;
+          if (key === "deferred" && Array.isArray(row.surfaceIds))
+            row.surfaceIds = row.surfaceIds.map(
+              (surfaceId) => id + "/" + surfaceId,
+            );
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];
@@ -1046,6 +1108,8 @@ export async function captureSavedResults(
       }
     }
   }
+  if (pinnedOwner !== undefined && !scan.threatModel)
+    throw new Error("Frozen stopped-scan model source is unavailable.");
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {

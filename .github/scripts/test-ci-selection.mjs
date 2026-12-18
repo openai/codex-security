@@ -190,8 +190,8 @@ test("Action inputs require integration against the built package", () => {
 
 test("each supported eval family selects deterministic contracts", () => {
   const paths = [
-    "evals/dependency-reachability/fixtures/mixed-services/notes/package-lock.json",
-    "evals/dependency-reachability/grade.mjs",
+    "evals/dependency-validation/fixtures/mixed-services/notes/package-lock.json",
+    "evals/dependency-validation/grade.mjs",
     "evals/package-application-mapping/run.mjs",
     "evals/standard-time-budget/fixtures.mts",
     "evals/standard-time-budget/experiment.json",

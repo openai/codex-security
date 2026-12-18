@@ -4,6 +4,7 @@ import {
   setCollidingInode,
 } from "./support/colliding-inodes.js";
 import { jsonLines, readJsonLines, writeJson } from "./support/json.js";
+import { paginated } from "./support/linear-pagination.js";
 import { completedMessage } from "./support/usage-rollout.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
@@ -72,17 +73,6 @@ function fixedFindingJson(evidence: string) {
   });
 }
 
-function linearPage<T>(nodes: T[]) {
-  return {
-    nodes: nodes.slice(0, 1),
-    pageInfo: { hasNextPage: nodes.length > 1 },
-    async fetchNext() {
-      this.nodes = nodes;
-      this.pageInfo.hasNextPage = false;
-      return this;
-    },
-  };
-}
 function linearIssue(identifier: string, comments: string[] = []) {
   const url = `https://linear.app/example/issue/${identifier}`;
   return {
@@ -91,7 +81,7 @@ function linearIssue(identifier: string, comments: string[] = []) {
     title: `Fix ${identifier}`,
     description: `Synthetic evidence for ${identifier}`,
     comments: async () =>
-      linearPage(
+      paginated(
         comments.map((body, index) => ({
           body,
           url: `${url}#comment-${index}`,
@@ -361,7 +351,7 @@ describe("CLI skill commands", () => {
           .version,
         ...(command === "validate"
           ? { codex_security_provider: "openai" }
-          : {}),
+          : { codex_security_patch_mode: "standard" }),
       });
       if (command === "validate") {
         expect(prompt).toContain(
@@ -439,6 +429,7 @@ describe("CLI skill commands", () => {
                 return {
                   ...linearIssue(id, [
                     `Additional evidence for ${id}`,
+                    "Reproduced on the latest build.",
                     laterComment,
                   ]),
                   description,
@@ -465,7 +456,7 @@ describe("CLI skill commands", () => {
     expect(inputs[1]).toContain("Additional evidence for SEC-124");
     expect(inputs[1]).toContain(laterComment);
     expect(inputs[0]).toContain(
-      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-1\n\n${laterComment}\n</comment>`,
+      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-2\n\n${laterComment}\n</comment>`,
     );
     expect(environment).toEqual({
       OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
@@ -522,7 +513,7 @@ describe("CLI skill commands", () => {
 
   test("imports every matching open project issue across Linear pages", async () => {
     const issues = mock(async () =>
-      linearPage([
+      paginated([
         linearIssue("SEC-123", ["First issue comment"]),
         linearIssue("SEC-124", ["Second issue comment"]),
       ]),

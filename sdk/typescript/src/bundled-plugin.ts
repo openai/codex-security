@@ -2,7 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ContractHelpers } from "./contract-helpers.js";
-import type { InvestigationHelpers } from "./exploitability/investigation-session.js";
+import type { InvestigationHelpers } from "./validation/investigation-session.js";
 import { PluginBootstrapError } from "./errors.js";
 
 export function bundledPluginCandidates(moduleUrl: string): string[] {

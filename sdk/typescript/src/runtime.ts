@@ -4,7 +4,7 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "./executable-path.js";
-import { retryWindowsRename } from "./retry-windows-rename.js";
+import { retryWindowsRename as retryWindowsDirectoryOperation } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
 import {
   contractHelper,
@@ -2070,7 +2070,7 @@ async function extractValidatedPluginZip(
     const relativeRoot = relative(staging, pluginRoot);
     if (process.platform === "win32") {
       publishingOnWindows = true;
-      await retryWindowsRename(
+      await retryWindowsDirectoryOperation(
         async () => {
           throwIfAborted(signal);
           if (await lstat(destination).catch(nullIfMissingFile))
@@ -3129,7 +3129,23 @@ export function environmentWithGit(
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
-  await rm(path, { recursive: true, force: true });
+  // On Windows a child process can temporarily hold a directory handle
+  // after exiting. Bun does not implement the retry options on fs.rm.
+  await retryWindowsDirectoryOperation(() =>
+    rm(path, { recursive: true, force: true }),
+  );
+}
+
+/** @internal Write requests without changing how each client sends notifications and replies. */
+export function appServerRequests<Params extends object>(
+  send: (message: {
+    id: string | number;
+    method: string;
+    params: Params;
+  }) => void,
+) {
+  return (id: string | number, method: string, params: Params) =>
+    send({ id, method, params });
 }
 
 /** @internal Own the pipes and shutdown of a private Codex app-server. */
@@ -3170,11 +3186,13 @@ export function openCodexStdio(
   };
   signal?.addEventListener("abort", shutdown, { once: true });
   child.once("exit", shutdown);
+  const send = (message: object) =>
+    child.stdin.write(`${JSON.stringify(message)}\n`);
   return {
     lines,
     errors,
-    send: (message: object) =>
-      child.stdin.write(`${JSON.stringify(message)}\n`),
+    send,
+    sendRequest: appServerRequests(send),
     async close() {
       closing = true;
       child.stdin.end();
