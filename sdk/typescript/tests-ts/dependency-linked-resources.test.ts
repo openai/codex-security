@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 import {
   createDependencyLinkedResourceCapture,
   type LinkedDependencyEvidence,
-} from "../src/exploitability/linked-resources.js";
+} from "../src/validation/linked-resources.js";
 
 const primary = "sample://capture/first";
 const next = "sample://capture/second";
