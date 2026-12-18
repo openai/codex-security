@@ -1,11 +1,9 @@
 import { Cli, Completions, Help, SyncSkills, z } from "incur";
-import { createRequire } from "node:module";
-import { realpath } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { checkProjectConfig, registerMcp } from "./cli-mcp.js";
+import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
@@ -25,12 +23,7 @@ export function cliOutputFormats(
 
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 
-export function supportsJsonOutput(
-  commandPath: string,
-  argv: readonly string[],
-) {
-  if (commandPath === "validate")
-    return argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="));
+export function supportsJsonOutput(commandPath: string) {
   return commandPath !== "logout" && commandPath !== "login";
 }
 
@@ -67,15 +60,12 @@ const depth = z
   .int()
   .nonnegative()
   .optional()
-  .describe("Grouping depth for generated skill files (default: 1).");
+  .describe("Command depth used to group generated skill files (default: 1).");
 const scope = z
   .enum(["project", "user"])
   .optional()
-  .describe("Installation scope (default: user).");
-const noGlobal = z
-  .boolean()
-  .optional()
-  .describe("Compatibility spelling for --scope project.");
+  .describe("Apply to the current user or project (default: user).");
+const noGlobal = z.boolean().optional().describe("Alias for --scope project.");
 function projectScope(options: {
   scope?: "project" | "user" | undefined;
   noGlobal?: boolean | undefined;
@@ -86,10 +76,13 @@ function projectScope(options: {
 }
 
 const descriptions = {
+  completions: "Generate a shell completion script.",
   skills:
-    "Manage generated CLI command guidance. The Codex Security plugin provides scan and remediation workflows.",
-  mcp: "Register the read-only info tool or check its server startup and catalog.",
+    "Install or list generated CLI guidance for agents. The Codex Security plugin provides security workflow skills.",
+  mcp: "Register the read-only info MCP server or check that it starts and lists tools.",
 };
+
+export const integrationDescriptions: Record<string, string> = descriptions;
 
 // Node's tokenizer rejects surplus positionals and missing values such as
 // --command --no-global before an installer can consume the scope switch.
@@ -218,10 +211,12 @@ export function selectCommand(
   }
   const optionFields =
     selected && "options" in selected ? selected.options?.shape : undefined;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
+  // Commands that publish a full investigation report can render HTML.
   const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
+    !!optionFields?.["reportFile"] &&
+    (command === "exploitability" ||
+      (command === "validate" &&
+        !argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="))));
   return {
     commandPath,
     selected,
@@ -230,24 +225,6 @@ export function selectCommand(
     optionFields,
     dependencyReport,
   };
-}
-
-async function checkSkillDestinations() {
-  // SyncSkills installs and prunes both canonical and detected client
-  // locations. Use the pinned installer's own list so the two cannot drift.
-  const require = createRequire(
-    createRequire(import.meta.url).resolve("incur"),
-  );
-  const { detect } = require("./internal/agents.js") as {
-    detect(): Array<{ projectSkillsDir: string }>;
-  };
-  const root = await realpath(process.cwd());
-  const paths = new Set([
-    ".agents/skills",
-    ...detect().map((agent) => agent.projectSkillsDir),
-  ]);
-  for (const dir of paths)
-    await checkProjectConfig(root, join(root, dir), true);
 }
 
 function integrationGroups(
@@ -281,12 +258,11 @@ function integrationGroups(
   })
     .command("add", {
       description:
-        "Install generated CLI command guidance in the user profile or current project.",
+        "Install generated CLI guidance for the current user or project.",
       options: z.object({ depth, scope, noGlobal }),
       async run({ options }) {
         const { depth } = options;
         const local = projectScope(options);
-        if (local) await checkSkillDestinations();
         if (plain)
           return builtin([
             "skills",
@@ -308,7 +284,7 @@ function integrationGroups(
     .command("list", {
       aliases: ["ls"],
       description:
-        "List generated CLI guidance for one grouping depth. Use the same depth as skills add to check an installation.",
+        "List generated CLI guidance at one depth. Use the depth selected for skills add to check what is installed.",
       options: z.object({ depth }),
       async run({ options: { depth } }) {
         const entries = await SyncSkills.list(cliName, commands, {
@@ -351,7 +327,8 @@ function integrationGroups(
   })
     .command("doctor", {
       description:
-        "Check the current CLI's MCP startup and tool catalog. Connect from your client to test its registered launcher.",
+        "Check whether this CLI starts its MCP server and lists tools. To test the registered launcher, connect from your client.",
+      options: z.object({}),
       run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
@@ -361,7 +338,7 @@ function integrationGroups(
         agent: z
           .array(z.string().min(1))
           .optional()
-          .describe("Target a specific agent. Repeat to select more agents."),
+          .describe("Select an agent. Repeat for additional agents."),
         all: z
           .boolean()
           .optional()
@@ -370,7 +347,7 @@ function integrationGroups(
           .string()
           .min(1)
           .optional()
-          .describe("Literal executable name or path."),
+          .describe("Executable name or path, passed literally."),
         package: z
           .string()
           .min(1)
@@ -380,7 +357,7 @@ function integrationGroups(
           .array(z.string())
           .optional()
           .describe(
-            "Literal argument to --exec or --package. Repeat in order. Use --arg=VALUE for flags.",
+            "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
           ),
         command: z
           .string()
@@ -401,7 +378,7 @@ function integrationGroups(
         );
         if (plain)
           return [
-            `✓ Registered ${cliName} as MCP server`,
+            `✓ Registered ${cliName} as an MCP server`,
             ...(result.agents.length
               ? [`  Agents: ${result.agents.join(", ")}`]
               : []),
@@ -485,11 +462,15 @@ export function completeCli(
       args,
       commandIndex,
     );
-    formats = cliOutputFormats(
-      dependencyReport,
-      commandPath,
-      supportsJsonOutput(commandPath, args),
-    );
+    // Schema and manifest output can use Markdown even for scan commands.
+    if (
+      !args.some((arg) => ["--schema", "--llms", "--llms-full"].includes(arg))
+    )
+      formats = cliOutputFormats(
+        dependencyReport,
+        commandPath,
+        supportsJsonOutput(commandPath),
+      );
   }
   const candidates = Completions.complete(
     commands,

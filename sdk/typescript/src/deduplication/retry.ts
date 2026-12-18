@@ -40,14 +40,17 @@ function httpDate(hint: string, now: number): number {
     : NaN;
 }
 
-export function retryAfterDateDelay(
-  hint: string,
-  date?: string | null,
-): number {
+export function retryAfterDelay(hint?: string | null, date?: string | null) {
+  if (!hint) return;
+  if (/^\d+$/u.test(hint)) {
+    const ms = Number(hint) * 1000;
+    return Number.isFinite(ms) ? ms : undefined;
+  }
   const now = Date.now();
   const serverDate = httpDate(date ?? "", now);
   const reference = Number.isNaN(serverDate) ? now : serverDate;
-  return Math.max(0, httpDate(hint, reference) - reference);
+  const delay = httpDate(hint, reference) - reference;
+  if (!Number.isNaN(delay)) return Math.max(0, delay);
 }
 
 export function retryDelay(
@@ -56,14 +59,10 @@ export function retryDelay(
   hint?: { retryAfter?: string | null; serverDate?: string | null },
 ): number {
   const delayMs = 1_000 * 2 ** (attempt - 1) * (1 + random());
-  if (!hint?.retryAfter) return delayMs;
-  const seconds = Number(hint.retryAfter);
-  const serverDelay = Number.isFinite(seconds)
-    ? seconds * 1000
-    : retryAfterDateDelay(hint.retryAfter, hint.serverDate);
-  return Number.isFinite(serverDelay)
-    ? Math.max(delayMs, serverDelay)
-    : delayMs;
+  return Math.max(
+    delayMs,
+    retryAfterDelay(hint?.retryAfter, hint?.serverDate) ?? 0,
+  );
 }
 
 export async function waitForRetry(

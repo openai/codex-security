@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-
-const { decodePosixBytes, encodePosixPath } = await importSource(
-  "src/helpers/posix-path.ts",
-);
+import {
+  decodePosixBytes,
+  encodePosixPath,
+} from "../src/helpers/posix-path.ts";
 
 test("a preview cut inside a UTF-8 character preserves every trailing byte", () => {
   const prefix = "文".repeat(21844);

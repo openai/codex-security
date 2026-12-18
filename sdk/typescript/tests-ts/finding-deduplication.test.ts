@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import type {
   FindingNeighborhood,
   FindingSourceSnapshot,
@@ -22,15 +22,12 @@ import {
   deduplicateScanDirectoryInternal,
   deduplicateScanInternal,
 } from "../src/deduplication/scan.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { readJson } from "./support/json.js";
+import { legacyFindings } from "./plugin-root.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await legacyFindings();
 function entry(index: number): Finding {
   return {
     ...structuredClone(document.findings[0]!),

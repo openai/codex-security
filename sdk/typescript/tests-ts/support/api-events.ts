@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   CodexOptions,
@@ -18,6 +19,16 @@ type PreparedRuntime = Awaited<
     >
   >
 >;
+
+export async function prepareScanDirectories(root: string) {
+  const repository = join(root, "repository");
+  const codexHome = join(root, "codex-home");
+  const scanDir = join(root, "scan");
+  await mkdir(repository);
+  await mkdir(codexHome);
+  await mkdir(scanDir, { mode: 0o700 });
+  return { repository, codexHome, scanDir };
+}
 
 export function preparedRuntime(
   codexHome: string,
@@ -42,7 +53,6 @@ export function preparedRuntime(
 export function scanRuntimeDependencies(codexHome: string, scanDir: string) {
   return {
     prepareRuntime: async () => preparedRuntime(codexHome),
-    resolvePluginPython: async () => "/managed/python",
     prepareOutputDir: async () => scanDir,
     repositoryRevision: async () => "deadbeef",
   };
@@ -96,7 +106,7 @@ export async function* completedEvents(
 export function runEvents(
   scanDir: string,
   events: AsyncGenerator<ThreadEvent>,
-  options: ScanEventOptions = {},
+  options: Partial<ScanEventOptions> = {},
   repositoryRevision = "deadbeef",
 ): ReturnType<typeof runScanEvents> {
   return runScanEvents({
@@ -104,6 +114,7 @@ export function runEvents(
     events,
     signal: (options.abortController ?? new AbortController()).signal,
     scanDir,
+    scanId: "scan_example_001",
     pluginRoot: PLUGIN_ROOT,
     model: "gpt-5.6-sol",
     ...options,
@@ -150,5 +161,3 @@ export function codexFactory<Run>(
 ) {
   return () => codexWithStream(runStreamed, threadId);
 }
-
-export const failedPostScanEvents = failedEvents;

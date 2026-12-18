@@ -6,23 +6,11 @@ import {
   stripComments,
   type ParseError,
 } from "jsonc-parser";
-import { isUtf8 } from "node:buffer";
-import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as toml } from "smol-toml";
 import { isConfigTable, parseCodexSettings } from "./config.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
 import { isRecord } from "./record.js";
-
-export async function readMcpConfig(path: string) {
-  const bytes = await readFile(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
-  if (!bytes) return;
-  if (!isUtf8(bytes))
-    throw new Error(`MCP configuration must be UTF-8: ${path}`);
-  return bytes.toString("utf8");
-}
 
 /** Leave unrelated TOML text (comments, dates, large integers) intact.
  * Check the entire edited document before accepting any text replacement. */
@@ -131,7 +119,7 @@ function editCodexServer(
   return editToml(text, "mcp_servers", name, { ...retained, ...launcher });
 }
 
-export function editJsonServer(text: string, path: string[], entry: unknown) {
+function editJsonServer(text: string, path: string[], entry: unknown) {
   const edits = modify(text, path, entry, {
     formattingOptions: {
       insertSpaces: true,

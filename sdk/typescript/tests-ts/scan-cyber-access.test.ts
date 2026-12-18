@@ -453,7 +453,6 @@ test.each(["standard", "daybreak_blue"] as const)(
         environment,
         createCodex: DEFAULT_DEPENDENCIES.createCodex,
         resolveScanCyberAccessProgram,
-        resolvePluginPython: async () => "/managed/python",
         repositoryRevision: async () => "deadbeef",
         runWorkbench: async (_, args, input) => {
           if (args[0] === "register-cli-scan") {

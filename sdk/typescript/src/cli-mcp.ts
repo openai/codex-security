@@ -1,3 +1,4 @@
+import { editMcpConfig } from "./cli-mcp-config.js";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
 import {
@@ -11,14 +12,10 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import {
-  editJsonServer,
-  editMcpConfig,
-  readMcpConfig,
-} from "./cli-mcp-config.js";
-import { assertUniqueJsonKeys } from "./json-keys.js";
 import { splitCommand } from "./command-words.js";
+import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -84,32 +81,27 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
+function readSettings(path: string) {
+  return readUtf8File(path).catch(nullIfMissingFile);
+}
+
 async function ampSettings(
   path: string,
   cliName: string,
   config: McpServerConfig,
 ) {
-  const text = (await readMcpConfig(path)) ?? "{}";
-  const settings: unknown = JSON.parse(text);
-  assertUniqueJsonKeys(text);
-  if (
-    !isRecord(settings) ||
-    (Object.hasOwn(settings, "amp.mcpServers") &&
-      !isRecord(settings["amp.mcpServers"]))
-  )
+  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
+  if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
     throw new Error(`Invalid Amp settings in ${path}.`);
-  return editJsonServer(
-    text,
-    ["amp.mcpServers", cliName],
-    config.url ? { url: config.url } : config,
-  );
+  const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
+  settings["amp.mcpServers"] = {
+    ...servers,
+    [cliName]: config.url ? { url: config.url } : config,
+  };
+  return JSON.stringify(settings, null, 2) + "\n";
 }
 
-export async function checkProjectConfig(
-  root: string,
-  file: string,
-  directory = false,
-) {
+async function checkProjectConfig(root: string, file: string) {
   if (!isWithin(root, file))
     throw new Error(`Project configuration must stay inside ${root}: ${file}`);
   for (let path = file; path !== root; path = dirname(path)) {
@@ -122,21 +114,9 @@ export async function checkProjectConfig(
         throw new Error(
           `Project configuration resolves outside ${root}: ${path}`,
         );
-      if (
-        directory &&
-        (path !== file || target !== join(root, ".agents", "skills"))
-      )
-        throw new Error(`Invalid project skill directory: ${path}`);
       if (path === file) entry = await stat(target);
     }
-    if (directory && path === file && entry && !entry.isDirectory())
-      throw new Error(`Invalid project skill directory: ${path}`);
-    if (
-      !directory &&
-      path === file &&
-      entry &&
-      (!entry.isFile() || entry.nlink !== 1)
-    )
+    if (path === file && entry && (!entry.isFile() || entry.nlink !== 1))
       throw new Error(
         `Project configuration must be a regular file with one link: ${path}`,
       );
@@ -212,10 +192,11 @@ export async function registerMcp(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
   }
+  // Prepare existing files before writing, including clients that share a file.
   const staged = new Map<string, string>();
   const edits = new Map<
     AgentType,
-    { path: string; text: string; original: string | undefined }
+    { path: string; text: string; original: string | null }
   >();
   for (const type of targets) {
     const agent = agents[type];
@@ -237,8 +218,8 @@ export async function registerMcp(
         return path;
       },
     );
-    const original = staged.get(resolved) ?? (await readMcpConfig(path));
-    if (type === "codex" || original !== undefined) {
+    const original = staged.get(resolved) ?? (await readSettings(path));
+    if (type === "codex" || original !== null) {
       const text = editMcpConfig(
         original ?? "",
         agent,
@@ -265,7 +246,7 @@ export async function registerMcp(
         await chmod(dirname(edit.path), 0o700);
         await chmod(edit.path, 0o600);
       }
-      if (edit.original === undefined)
+      if (edit.original === null)
         await mkdir(dirname(edit.path), { recursive: true });
       if (edit.text !== edit.original)
         await writeFile(edit.path, edit.text, { mode: 0o600 });
