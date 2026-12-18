@@ -1,47 +1,38 @@
 # Import GitHub code scanning findings
 
-Preview alerts from one repository and branch, or use a saved JSON report
-from `codex-security import github`. Each alert includes the location GitHub
-reported for that branch.
+`codex-security import github` exports a JSON array containing each alert and
+the instance GitHub returned for the selected ref.
 
-## Try it in Codex
+## Quick start
 
-> Preview GitHub code scanning alert #17 on the `main` branch of `acme/payments`.
-> Show me the file and line GitHub flagged. Stop before saving or publishing.
-
-Codex can use a GitHub connection. The CLI uses your separate `gh` login.
-
-<a id="quick-start"></a>
-
-## Preview in the terminal
-
-From the project root, replace `OWNER/REPO`. For GitHub Enterprise, export
-`GH_HOST` with your hostname first. Reuse the exact source key for later imports.
+In the matching checkout, set the repository and source key. For GitHub Enterprise, export
+`GH_HOST` with your hostname first. For a repeat import, use the exact source
+key from your previous preview, including case.
 
 ```sh
 repo=OWNER/REPO
 source_key="${GH_HOST:-github.com}/$repo/code-scanning"
 ```
 
-Already have the complete JSON array? Set `report=/private/path/alerts.json`
-and [preview it](#preview-the-report).
+**Saved report.** Set `report=/private/path/alerts.json` if you already have
+the collector's complete JSON array. Continue with [Preview the report](#preview-the-report).
 
 ### Export from GitHub
 
-Sign in with `gh auth login`. Use a token with **Code scanning alerts: read**
-or a classic token with `security_events` (`public_repo` suffices for public
-repositories). [GitHub permissions](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-alerts-for-a-repository)
+Sign in to the selected host with `gh auth login`.
+A fine-grained token needs **Code scanning alerts: read**. A classic token
+needs `security_events`, or `public_repo` for a public repository.
+[GitHub API permissions](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-alerts-for-a-repository)
 
-By default, the command exports open alerts on the default branch. For a
-different selection, add options before `--format json`.
+The command below selects open alerts on the default branch. For a different
+branch, add `--github-ref refs/heads/BRANCH` to the collector command. To
+include fixed and dismissed alerts, add `--github-state all`. For exact
+alerts across states, repeat `--github-alert NUMBER` and omit `--github-state`.
+The collector stops if alert details have a different number or a listed
+instance does not match the requested ref.
 
-- `--github-ref refs/heads/BRANCH` selects a different branch.
-- `--github-state all` includes fixed and dismissed alerts.
-- `--github-alert 17` selects an exact alert in any state. Repeat for more
-  alerts and omit `--github-state`.
-
-Keep the temporary folder outside the project. Omit output filters, token
-limits, and `--full-output` to keep the full JSON array.
+Save the complete array without output filters, token limits or `--full-output`.
+Use a private temporary directory outside the checkout.
 
 ```sh
 report=
@@ -59,29 +50,27 @@ codex-security publish findings "$report" --to local --repository . \
 
 ### Save and verify
 
-Check the repository, branch, and alert numbers. The repository must match a
-comparable Git remote when available or the selected Cloud repository.
-[Save locally or publish to Cloud](README.md#save-or-publish-and-verify).
+Check the repository, ref and alert numbers against your selection. The alert
+repository must match a comparable local Git remote when available, or the
+selected Cloud repository. If the preview matches,
+[save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 
-The host, repository, alert number, and Git ref identify a finding. The same
-alert on two refs keeps separate evidence. The collector stops if GitHub
-returns the wrong alert number or an instance on the wrong ref.
+A finding is identified by its host, repository, alert number, and ref. Evidence
+for the same alert on two refs remains separate. Its URL opens the GitHub alert;
+the selected instance supplies the file, line, and commit. Severity comes from
+the rule’s security rating. A SARIF level such as `error` leaves a missing
+security rating `unknown`.
 
-The alert URL opens GitHub. The selected instance supplies the file, line,
-and commit. Dismissing an alert applies across branches, even if an instance
-is open or fixed. A missing security rating stays `unknown` even when the
-SARIF level is `error`.
+A GitHub dismissal applies to the entire alert, even when a selected ref's
+instance is open or fixed. A GitHub connection in Codex can select records.
+The CLI collector authenticates separately with `gh`.
 
 ## Use the SDK
 
-Use your `gh` login or supply `githubHost` and a `githubToken` issued for
-that host with code scanning read access. The host defaults to `GH_HOST` or
-`github.com`.
-
-<details>
-<summary>Preview and publish alerts with TypeScript</summary>
+To collect with the SDK, use credentials from `gh` or supply `githubHost` and
+a `githubToken` issued for that host. This example previews a Cloud import.
 
 ```ts
 import {
@@ -104,24 +93,19 @@ const prepared = await prepareNormalizedExternalPublication(
 console.log(prepared.preview);
 ```
 
-After reviewing the preview, call `await prepared.publish()`. If `source_data`
-includes the original alert, the import checks its repository against the destination.
+After reviewing the Cloud preview, call `await prepared.publish()` to confirm.
+If you supply normalized evidence that keeps the collector record in
+`source_data`, imports check its original repository against the destination.
 
-For a local import, pass the saved file to `prepareLocalExternalImport()`.
-For alerts in memory, pass `normalizeGitHubCodeScanningAlerts(alerts, "local")`
-to `prepareNormalizedLocalImport()` with `repository: "/path/to/project"`.
-Local imports retain evidence that exceeds Cloud limits. Review the preview,
-call `import()`, then check `listLocalExternalFindings({ repository })`.
-
-</details>
+For local storage, call `normalizeGitHubCodeScanningAlerts(alerts, "local")` on
+the original alerts to retain evidence that exceeds Cloud limits. Pass the result
+to `prepareNormalizedLocalImport()` with `repository: "/path/to/project"`, inspect
+its preview, and call `import()`. Alternatively, pass the saved alert file directly
+to `prepareLocalExternalImport()`. Read records with `listLocalExternalFindings({ repository })`.
 
 ### Validate the selected alerts
 
-Validation sends the selected evidence to your configured model to check
-against the matching project.
-
-<details>
-<summary>Check two alerts with TypeScript</summary>
+To get a disposition per alert, validate the collected records against the matching checkout.
 
 ```ts
 import {
@@ -150,7 +134,8 @@ try {
 }
 ```
 
-The SDK also accepts `state` (default `"open"`), `ref`, and `signal`. Without
-a supplied token, it uses `gh`, including its token environment variables.
-
-</details>
+SDK options include `state` (default `"open"`), `ref`, and `signal`.
+Without `gh`, pass a `githubToken` issued for the selected `githubHost`.
+If you omit the token, the SDK asks the GitHub CLI for credentials, including
+its supported token environment variables. `githubHost` defaults to `GH_HOST` or `github.com`.
+The token needs code-scanning read access; access failures reject the import.

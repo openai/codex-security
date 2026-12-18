@@ -1,45 +1,16 @@
-<a id="import-tenable-one-code-repository-findings-locally"></a>
+# Import Tenable One code repository findings locally
 
-# Import Tenable One findings locally
+Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
 
-Use findings from one **Code Repository** asset in Tenable Exposure Management
-Inventory. Tenable supports local imports only.
-
-## Try it in Codex
-
-> Preview the Tenable selection in `../reports/selection.json` for
-> `https://github.com/example/project`. Check the Git remote and show me the
-> asset ID, finding IDs and skipped rows. Stop before saving.
-
-<a id="preview-save-and-read-back"></a>
-
-## Preview in the terminal
-
-From the project root, replace the [selection file](#export-the-selection),
-URL, tenant alias and asset UUID. Verify the HTTPS clone URL in your source
-control system. It must match a Git fetch remote of the project.
-
-```sh
-codex-security publish findings ../reports/selection.json --provider tenable \
-  --to local --repository . --source-repository-url https://github.com/example/project \
-  --source-key TENANT_ALIAS/ASSET_UUID --dry-run --format json
-```
-
-Check the finding IDs and any file locations against your selection, then
-[save locally and verify](README.md#save-or-publish-and-verify). Reuse the
-same source key for later imports.
+Tenable findings can only be imported into the local workbench; Cloud publication is not supported.
 
 ## Export the selection
 
-Copy the [asset UUID](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
-and finding UUIDs from Tenable. Run the [TypeScript helpers](../../examples/tenable-one/)
-from the Codex Security source repository's root with Node.js 22.18 or later.
-They use built-in modules and need no package installation.
+Run the [TypeScript download and capture helpers](../../examples/tenable-one/) from the source repository's root with Node.js 22.18 or later. They use built-in Node.js modules and require no package installation.
 
-Choose a directory outside both repositories that you own and only you can
-write to. On Linux the helpers keep that directory open through
-`/proc/self/fd` and create files with owner-only permissions. Use a new
-filename for each export.
+Use a directory outside both repositories that you own and only you can write to. The Node.js helpers use `/proc/self/fd` to keep the directory open and publish a new file with owner-only permissions. Choose a fresh output filename for each export.
+
+For API downloads, set `TENABLE_ACCESS_KEY` and `TENABLE_SECRET_KEY` in the environment for a tenant with Inventory Export API access on `cloud.tenable.com`. The helper does not follow redirects. You can also [use existing CSV exports](#from-existing-csv-exports) without API credentials.
 
 ```sh
 umask 077
@@ -47,34 +18,23 @@ reports=/private/path/tenable-export
 mkdir -p "$reports"
 asset_id=SELECTED_ASSET_UUID
 repository_url=https://github.com/example/project
-```
-
-Choose **one** method below. Use `$reports/selection.json` as the file in the
-[preview command](#preview-save-and-read-back).
-
-### From the Inventory Export API
-
-Set `TENABLE_ACCESS_KEY` and `TENABLE_SECRET_KEY` for a tenant with Inventory
-Export API access on `cloud.tenable.com`. The helper rejects redirects.
-Repeat `--finding-id` for more findings.
-
-```sh
+checkout=/path/to/project
 node examples/tenable-one/download.mts --asset-id "$asset_id" \
   --finding-id SELECTED_FINDING_UUID --repository-url "$repository_url" \
   --output "$reports/selection.json"
 ```
 
+Repeat `--finding-id` for additional findings. The helper requests separate asset and finding exports, polls for completion, downloads the CSV chunks, and checks each finding against the selected asset. [Export assets](https://developer.tenable.com/reference/inventory-export-assets) · [Export findings](https://developer.tenable.com/reference/inventory-export-findings) · [Export status](https://developer.tenable.com/reference/inventory-export-status) · [Download chunks](https://developer.tenable.com/reference/inventory-export-download)
+
 ### From existing CSV exports
 
-This method needs no API credentials. Place uncompressed `assets.csv` and
-`findings.csv` in `$reports` with machine headers (`use_readable_name=false`).
-Filter the findings first. The helper includes every row and rejects a
-selection that mixes assets.
+Set `reports`, `asset_id`, `repository_url`, and `checkout` as shown above, but
+skip `download.mts`. Put the existing CSV files in `reports` as `assets.csv` and
+`findings.csv`, or adjust the paths in the capture command.
+Select the findings in the CSV before running `capture.mts`. It includes every
+finding row you supply and rejects the export if a row belongs to another asset.
 
-- [Assets](https://developer.tenable.com/reference/inventory-asset-properties-list) need `asset_id,asset_class,asset_name`.
-- [Findings](https://developer.tenable.com/reference/inventory-finding-properties-list) need `asset_id,finding_id,finding_name,finding_severity,state`.
-  You can use `finding_detection_name` for the name. Include
-  `finding_description` and `finding_solution` when available.
+Use uncompressed CSVs with machine headers (`use_readable_name=false`). The asset export needs `asset_id,asset_class,asset_name`. The findings export needs `asset_id,finding_id,finding_name,finding_severity,state` for the selected repository. The default title header `finding_detection_name` is also accepted. Include `finding_description` and `finding_solution` when available. [Asset properties](https://developer.tenable.com/reference/inventory-asset-properties-list) · [Finding properties](https://developer.tenable.com/reference/inventory-finding-properties-list)
 
 ```sh
 node examples/tenable-one/capture.mts --assets "$reports/assets.csv" \
@@ -82,6 +42,25 @@ node examples/tenable-one/capture.mts --assets "$reports/assets.csv" \
   --repository-url "$repository_url" --output "$reports/selection.json"
 ```
 
-List additional chunks after `--findings`. To keep file locations, add
-`--path-column file_path --line-column code_line_number` with your column names.
-Use repository-relative paths. A zero line number leaves the line unspecified.
+Pass additional finding chunks after `--findings`. To retain file locations, add `--path-column file_path --line-column code_line_number`, substituting your tenant's column names. A path is repository-relative. A zero line number leaves the line unspecified.
+
+## Preview, save and read back
+
+Use the [installed CLI](../../README.md#quick-start) to preview the selection for the local checkout. Choose a stable tenant alias and keep it with the asset UUID in `--source-key` on repeat imports.
+
+```sh
+codex-security publish findings "$reports/selection.json" --provider tenable \
+  --to local --repository "$checkout" --source-repository-url "$repository_url" \
+  --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
+```
+
+Check the preview against your selection. The repository URL identifies the code
+repository mapped to the Tenable asset. For a reported code location, check
+`evidence.locations`. The vendor description is in `evidence.description`.
+The original state and optional solution are in `evidence.source_data.finding`.
+
+Remove `--dry-run` and confirm to save. Run
+`codex-security findings imported "$checkout" --format json` to read back
+the exact Tenable finding ID and its initial `not_assessed` Codex assessment.
+Reusing the source key updates changed evidence and preserves the version of
+an identical finding.

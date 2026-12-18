@@ -1,73 +1,64 @@
 # Import Checkmarx SAST findings
 
-Use a completed Checkmarx One scan (CLI JSON) or self-managed CxSAST scan
-(XML). Both formats support gzip.
+Use `--provider checkmarx` for a completed Checkmarx One scan (CLI JSON) or
+self-managed CxSAST scan (XML). Both formats support gzip. If you need the report,
+[collect an existing scan with Codex](#collect-an-existing-scan-with-codex) or
+[export one scan manually](#export-one-scan-manually).
 
-## Try it in Codex
+## Preview, import and verify
 
-> Preview `../reports/checkmarx-results.json` for
-> `https://github.com/example/project` on `main`. Show me the scan ID, SAST
-> findings and skipped results. Stop before saving or publishing.
-
-Need a report? [Collect the full scan in Codex](#collect-an-existing-scan-with-codex)
-or [export it yourself](#export-one-scan-manually).
-
-<a id="preview-import-and-verify"></a>
-
-## Preview in the terminal
-
-From the project root, replace the report path and verified repository URL.
-Reuse the same source key for this product, tenant, project and branch.
+From the matching checkout, preview the report with its verified Git URL.
+Choose a source key for the product, tenant or instance, project and ref.
+Reuse it for later exports from that stream.
 
 ```sh
-report=../reports/checkmarx-results.json
+report=/private/path/checkmarx-results.json
 codex-security publish findings "$report" --to local --repository . \
   --provider checkmarx --source-repository-url https://github.com/example/project \
   --source-key checkmarx-one/example-tenant/example-project/main/sast \
   --dry-run --format json
 ```
 
-For CxSAST, use the XML path and a key like `cxsast/instance/project/main/sast`.
-
-Check `report.scanId`, findings and exclusions. Use the same file to
-[save, publish or retry](README.md#save-or-publish-and-verify). If a local
-import accepts some findings and skips others, it saves the accepted ones
-and exits with status 1.
+For CxSAST, use the XML path and a key such as `cxsast/example-instance/example-project/main/sast`.
+Check `report.scanId`, the SAST findings and any exclusions. If the preview
+contains both findings and exclusions, a confirmed local import saves the
+accepted findings and exits with status 1. Use the same file for confirmation
+and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 
-In a trusted session with the Codex Security plugin enabled, ask
-`$publish-findings` to collect the full scan:
-
-> Preview the full Checkmarx One scan `SCAN_ID` from `example-tenant` for
-> `example-project` on `main` at `https://github.com/example/project`.
-> Stop before saving or publishing.
-
-Use a native Node.js 22.13+ runtime and vendor tools installed outside the
-project. On POSIX, set `CODEX_MCP_NODE_PATH` to the verified absolute path
-of the Node.js executable for the collector launcher.
+In a trusted Codex session with the Codex Security plugin enabled, ask
+`$publish-findings` to collect the full scan. The collector needs a native
+Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
+On POSIX the collector launcher requires the verified absolute Node.js path
+in `CODEX_MCP_NODE_PATH`.
 
 Automation can run `node "$plugin_dir/mcp/helpers.mjs" collect-checkmarx`
-with the same flags from the installed plugin. Both collectors fetch the
-**full scan**. For a subset, supply a filtered export. Keep reports in a
-private directory outside the checkout.
+with the same collector flags using the installed plugin's directory.
 
-- **Checkmarx One** requires `cx` 2.3.23+ and a signed-in profile or complete
-  environment login. Select a trusted profile with `CX_CONFIG_FILE_PATH`.
-  Mixed scans retrieve all engines and may generate an SCA package report.
-- **CxSAST** requires Java, CxFlow 1.6.37+ and a trusted SAST-only profile
-  with the `CxXml` writer. Before fetching, confirm the scan ID, project and
-  full team path on the selected server in [Projects & Scans → All Scans](https://docs.checkmarx.com/en/34965-46419-viewing-results-from-all-scans.html).
-  Confirm session credentials for that server. Issue-tracker filters leave
-  the XML export unchanged.
+> Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.
+> Its repository is `https://github.com/example/project`.
 
-[Sign-in and collection settings](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md)
+- **Checkmarx One** uses `cx` 2.3.23+ with your signed-in profile or a complete
+  environment login. Use `CX_CONFIG_FILE_PATH` for a specific trusted profile.
+  On mixed scans, `cx` retrieves all engines and may also generate an SCA package report.
+- **CxSAST** uses Java, CxFlow 1.6.37+ and your trusted SAST-only profile with
+  the `CxXml` writer. Verify the completed scan ID, project and owning team's full path
+  in the selected server’s **Projects & Scans → All Scans** view before collection.
+  CxFlow fetches by ID and exports the full XML even when issue-tracker filters are set.
+  Session credentials require confirmation for that server. [CxSAST All Scans](https://docs.checkmarx.com/en/34965-46419-viewing-results-from-all-scans.html)
+
+If you need a subset or your tools differ from the collector requirements
+above, supply a native export from your usual environment. Keep reports in
+a private directory outside the checkout.
+[Supported sign-in and collection settings](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md).
 
 ## Export one scan manually
 
-For **Checkmarx One**, run the [signed-in CLI](https://docs.checkmarx.com/en/34965-68640-results.html)
-outside the project. Set `cx_path` to the installed executable, `scan_id` to
-your scan and `report_root` to a private directory. Preview the printed file.
+For **Checkmarx One**, use the signed-in CLI from outside the checkout. Set
+`cx_path` to the installed executable, `scan_id` to the selected scan, and
+`report_root` to a private directory. Use the printed file after a successful export.
+[Checkmarx One results](https://docs.checkmarx.com/en/34965-68640-results.html)
 
 ```sh
 report_dir=$(mktemp -d "$report_root/checkmarx.XXXXXXXX") &&
@@ -76,26 +67,23 @@ report_dir=$(mktemp -d "$report_root/checkmarx.XXXXXXXX") &&
   printf '%s\n' "$report_dir/checkmarx-results.json"
 ```
 
-For **CxSAST**, open the scan, choose [Create Report → XML](https://docs.checkmarx.com/en/34965-46423-generating-scan-result-reports.html)
-and review the filters before generating the file.
+For **CxSAST**, open the selected scan and choose **Create Report → XML**.
+Review the result filters before generating the file. [Generate a CxSAST report](https://docs.checkmarx.com/en/34965-46423-generating-scan-result-reports.html).
 
 ## Identity and evidence
 
-Checkmarx One identifies results by [similarity ID](https://docs.checkmarx.com/en/34965-205026-similarity-id.html)
-and `data.resultHash`. CxSAST uses project, query, path similarity ID and
-ordered nodes, falling back to location if there are no nodes. Moving a node
-can create a new finding.
+Checkmarx One combines `similarityId` and `data.resultHash` to identify each occurrence.
+CxSAST uses the project, query, path similarity ID and ordered path nodes,
+or the reported result location for a path without nodes. Moving a node can
+create a new occurrence. [Checkmarx similarity IDs](https://docs.checkmarx.com/en/34965-205026-similarity-id.html)
 
-The query name becomes the title. Evidence includes the scan ID, severity,
-rule, triage state and any CWE. CxSAST uses Checkmarx One state names such
-as `TO_VERIFY` and preserves custom IDs.
-
-<details>
-<summary>Trace a result through the code</summary>
-
-Read `evidence.source_data.row.data.nodes` for Checkmarx One or
-`evidence.source_data.nodes` in order for CxSAST. Verify the server of any
-CxSAST `DeepLink` in `evidence.source_data.result` before opening it. For
-directory or archive scans, check how the scanner's paths map to the project.
-
-</details>
+The finding title is the Checkmarx query name. The scan ID, severity, rule,
+CWE (when supplied) and Checkmarx triage state appear in the imported evidence.
+CxSAST result state IDs use the Checkmarx One names, such as `TO_VERIFY`.
+Custom state IDs retain their original text.
+To trace a Checkmarx One result, read `evidence.source_data.row.data.nodes`.
+For CxSAST, read `evidence.source_data.nodes` in order. If you use the
+original `DeepLink` under `evidence.source_data.result`, check its server
+against the CxSAST instance where you exported the scan.
+The scan may cover a directory or archive. Its paths stay in the scanner
+evidence until you establish how they map to the checkout.

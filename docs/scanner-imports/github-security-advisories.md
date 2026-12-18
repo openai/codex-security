@@ -1,38 +1,40 @@
 # Import GitHub Security Advisories
 
-Import advisories from one repository or select entries in GitHub's
-global advisory database. Each lists affected packages and version ranges.
-For alerts about your project’s dependencies, see [Dependabot](github-dependabot.md).
+`codex-security import github-advisories` exports repository disclosures or
+selected GitHub global advisories as a JSON array. Each advisory lists the
+packages and version ranges it affects.
 
-## Try it in Codex
+## Quick start
 
-> Preview the security advisories published by `acme/payments`. Show me their
-> GHSA IDs and affected packages. Stop before saving or publishing.
-
-<a id="quick-start"></a>
-
-## Preview in the terminal
-
-From the project root, replace `OWNER/REPO`. For GitHub Enterprise, export
-`GH_HOST` with your hostname first. Reuse the exact source key for later imports.
+In the destination checkout, set the repository and source key. For GitHub Enterprise, export
+`GH_HOST` with your hostname first. For a repeat import, use the exact
+advisories key from your previous preview, including case.
 
 ```sh
 repo=OWNER/REPO
 source_key="${GH_HOST:-github.com}/$repo/security-advisories"
 ```
 
-Already have the full JSON array from `codex-security import github-advisories`?
-Set `report=/private/path/advisories.json` and [preview it](#preview-the-report).
+**Saved report.** Set `report=/private/path/advisories.json` if you already
+have the collector's complete JSON array. Continue with [Preview the report](#preview-the-report).
 
 ### Export from GitHub
 
-Sign in with `gh auth login` and choose one command below. Keep the temporary
-folder outside the project. Omit output filters, token limits, and
-`--full-output` to keep the full JSON array.
+Sign in to the selected host with `gh auth login`.
+Choose [repository disclosures](#repository-disclosures) for advisories issued
+by this repository or [global advisories](#global-advisories) to investigate
+specified GHSA IDs in the checkout. Use a private temporary directory outside
+the checkout. Omit output filters, token limits and `--full-output` to keep
+the collector's complete array. For exact selections, the collector stops
+if GitHub returns a different GHSA ID.
 
 #### Repository disclosures
 
-This exports published advisories from the selected repository.
+The collector lists published advisories by default. To list another
+state, add `--github-state draft`, `triage` or `closed`. To select specific
+IDs, repeat `--github-advisory GHSA-xxxx-xxxx-xxxx` and omit `--github-state`.
+Private advisories require repository advisory read permission and access to
+the disclosures.
 
 ```sh
 report=
@@ -41,15 +43,10 @@ out=$(mktemp -d) &&
   report="$out/advisories.json"
 ```
 
-- To list another state, add `--github-state draft`, `triage`, or `closed`.
-- To select specific advisories, repeat `--github-advisory GHSA-xxxx-xxxx-xxxx`
-  and omit `--github-state`. This can include drafts you can read.
-  [Private advisory permissions](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories)
-
 #### Global advisories
 
-Replace the example GHSA ID. Repeat `--github-advisory` for more IDs.
-Here, `$repo` is the project you want to check.
+Supply at least one GHSA ID. The repository argument
+names the repository where you'll investigate the advisory.
 
 ```sh
 report=
@@ -68,31 +65,33 @@ codex-security publish findings "$report" --to local --repository . \
 
 ### Save and verify
 
-Check each GHSA ID and its source. Repository disclosures must match a
-comparable Git remote when available or the selected Cloud repository.
-[Save locally or publish to Cloud](README.md#save-or-publish-and-verify).
+Check the GHSA IDs and whether each advisory came from the repository or the
+global database. Repository disclosures must match a comparable local Git
+remote when available, or the selected Cloud repository. If the preview
+matches, [save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 
-Compare each advisory’s affected ranges with the versions installed in
-your project to see if it applies.
+Repository and global advisories have distinct finding IDs, even when they
+share a GHSA ID and source key. The finding URL opens the selected disclosure.
+A repository advisory links to that repository’s advisory page. A global advisory
+links to the advisory database and has no source repository.
+Compare the affected package ranges with the versions installed in your
+checkout to decide whether the advisory applies.
 
-Repository and global advisories stay separate even when they share a GHSA ID
-and source key. Each links to its original disclosure. A global advisory has
-no source repository. If GitHub returns the wrong ID or collection fails,
-the command stops without returning a partial selection.
+If you can access a draft repository advisory, selecting its exact GHSA ID
+can return it. A collection failure produces no partial selection.
+[GitHub repository advisory permissions](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories).
 
 ## Use the SDK
 
-Call `importGitHubAdvisories()` with `repository: "OWNER/REPO"`. The default
-is `{ source: "repository", state: "published" }`. For global entries, use
-`{ source: "global", advisoryIds: ["GHSA-2345-6789-cfgh"] }`. Supply `githubHost`
-and `githubToken` to override the GitHub CLI login and host.
-
-- For local storage, pass `normalizeGitHubAdvisories(advisories, "local")` to
-  `prepareNormalizedLocalImport()`.
-- For Cloud, pass `normalizeGitHubAdvisories(advisories, "cloud")` to
-  `prepareNormalizedExternalPublication()`.
-
-If `source_data` includes the original disclosure, the import checks its
-repository against the destination.
+Collect the advisories with `importGitHubAdvisories()`. For Cloud,
+pass `normalizeGitHubAdvisories(advisories, "cloud")` to
+`prepareNormalizedExternalPublication()`. For local storage, pass
+`normalizeGitHubAdvisories(advisories, "local")` to `prepareNormalizedLocalImport()`.
+`importGitHubAdvisories()` defaults to `{ source: "repository", state: "published" }`; use
+`{ source: "global", advisoryIds: ["GHSA-2345-6789-cfgh"] }` for selected database
+records. Both forms require `repository: "OWNER/REPO"` as source or target context.
+When normalized evidence retains a collector record in `source_data`, imports
+check a repository disclosure's original repository against the destination.
+Supply `githubHost` and `githubToken` to override the GitHub CLI login and host.

@@ -1,131 +1,164 @@
-<a id="import-external-scanner-findings"></a>
+# Import external scanner findings
 
-# Import findings from another scanner
+Preview a report from another scanner and save its findings locally. For
+supported report formats, you can also publish to Codex Security Cloud. Use the
+CLI directly, or
+[ask Codex to collect and import findings](workbench.md) through an available
+CLI, API, or MCP connection. Cloud-eligible findings saved locally can be
+published later using their stored IDs and versions.
 
-Investigate alerts from tools like Trivy, Semgrep and GitHub Dependabot
-without running another scan.
+## Try a preview
 
-[Find your scanner](#choose-your-scanner) · [Use the terminal](#preview-a-report) · [Publish saved findings to Cloud](workbench.md#publish-in-a-later-session)
+If Trivy scanned the whole checkout, you can review its findings before
+saving anything. Keep the report in a private directory outside the checkout.
 
-<a id="choose-your-input"></a>
+**In Codex**, [enable the plugin](../agent-workflows.md#get-started) and ask
+in a new chat, replacing the path with your own.
 
-## Try it in Codex
+> Preview `../reports/trivy.json` for this checkout. Show the affected packages
+> and versions, which findings would be skipped and why. Stop before saving
+> or publishing.
 
-[Install the CLI](../../README.md#quick-start) where Codex runs. Open your
-project, [enable Codex Security](../agent-workflows.md#get-started) and start
-a new chat. Keep reports and previews in a private folder outside the project.
-
-**Have a report?** Replace the scanner and path.
-
-> Preview the Trivy report at `../reports/trivy.json` from a scan of this
-> whole project. Show me which findings you’d import or skip and why.
-> Stop before saving or publishing.
-
-**Connected to GitHub?** Replace the alert number and repository.
-
-> Preview Dependabot alert #17 from `acme/payments`. Show me the affected
-> package and the file GitHub flagged. Don’t save or publish anything.
-
-<a id="work-with-imported-findings"></a>
-
-**Ready to save?** Check the preview, then ask Codex to save the findings
-and [investigate one](../agent-workflows.md#choose-a-task).
-
-> Save the previewed findings locally. For the first one, check which version
-> we actually use and whether our code calls the affected feature.
-
-[More Codex examples](workbench.md) · [Import a Codex Security CSV or JSON export](../../sdk/typescript/docs/cli.md#import-findings-as-a-saved-scan)
-
-## Choose your scanner
-
-Each guide covers supported reports, setup and terminal commands.
-
-**Local and Cloud**
-
-[Amazon Inspector](inspector.md) ·
-[AWS Continuum](continuum.md) ·
-[Black Duck SCA](blackduck.md) ·
-[Checkmarx SAST](checkmarx.md) ·
-[Endor Labs](endor.md) ·
-[GitHub code scanning](github-code-scanning.md) ·
-[GitHub Dependabot](github-dependabot.md) ·
-[GitHub Security Advisories](github-security-advisories.md) ·
-[OpenGrep](opengrep.md) ·
-[Semgrep](semgrep.md) ·
-[Snyk](snyk.md) ·
-[SonarQube Cloud](sonar.md) ·
-[Trivy](trivy.md) ·
-[Veracode Static Analysis](veracode.md) ·
-[Wiz](wiz.md)
-
-**Local only**
-
-[CrowdStrike](crowdstrike.md) ·
-[ModelScan](modelscan.md) ·
-[Tenable One](tenable.md) ·
-[Tenzai](tenzai.md)
-
-[ArmorCode](armorcode.md) supports local imports. Cloud support is unverified.
-
-<a id="preview-a-report"></a>
-
-## Preview a report in the terminal
-
-[Install the CLI](../../README.md#quick-start) and run the preview command in
-your [scanner’s guide](#choose-your-scanner). A local preview of a saved file
-works offline without a Cloud login or model call. In CI, redirect output
-and errors to private files.
-
-<details>
-<summary>Example — preview a Trivy report</summary>
-
-If Trivy scanned the whole project, run this from the project root. Replace
-the report path and `acme/payments/main` with your own values.
+**In the terminal**, run this from the checkout root with the [CLI installed](../../README.md#quick-start).
+Replace the path and [source key](schema-guide.md#record-identity-and-source-keys)
+with your own values.
 
 ```sh
 codex-security publish findings ../reports/trivy.json --provider trivy \
-  --repository . --trivy-scan-root . --source-key acme/payments/main \
+  --repository . --trivy-scan-root . --source-key example/project/main \
   --to local --dry-run --format json
 ```
 
-</details>
+Check that the manifest paths and versions match your checkout. If the
+preview looks right, [save or publish the findings](#save-or-publish-and-verify).
+For other formats, [choose your scanner](#choose-your-scanner).
 
-Check the repository, findings and exclusions against your selection. For
-OpenGrep and ModelScan, check `report.errors` even if there are no findings.
-Reuse the same project path and [source key](schema-guide.md#record-identity-and-source-keys)
-to update matching findings on later imports.
+## Choose your input
 
-<a id="save-or-publish-and-verify"></a>
+| Starting point                 | Command                                                                                                                                                                |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Saved vendor report            | `codex-security publish findings FILE --provider PROVIDER --source-key KEY --repository . --to local --dry-run` previews the evidence. Remove `--dry-run` to save it.  |
+| Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
+| Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk, Sonar and Tenzai collectors. The Sonar collector can also replay its saved capture.         |
 
-## Save locally or publish to Cloud
+## Choose your scanner
 
-Use the **same file** you previewed. Repeat only the `publish findings`
-command. For `import sonar`, [use the saved capture](sonar.md#import-and-verify).
+The `--provider` value selects the reader for a saved report. Run
+`codex-security publish findings --help` to list the readers in your installed
+CLI. The guides cover local and Cloud imports unless the table says otherwise.
 
-- **Local** — Remove `--dry-run` and confirm. In scripts, use `--yes` after review.
-- **Cloud** — [Check that your scanner supports Cloud](#choose-your-scanner),
-  then [set up Cloud](../../sdk/typescript/docs/cli.md#preview-and-publish).
-  Keep the scanner options, change `--to local` to `--to cloud` and set
-  `--repository` to the connected repository URL or Cloud ID. Preview again
-  with `--dry-run --format json`. Check the account, destination and findings
-  before removing `--dry-run` and confirming.
+| Guide                                                       | `--provider`  | Supported input                                                                 |
+| ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------- |
+| [Amazon Inspector](inspector.md)                            | `inspector`   | Inspector2 `ListFindings` JSON for one Code Security repository                 |
+| [ArmorCode](armorcode.md)                                   | `armorcode`   | Findings API JSON for one repository (local verified, Cloud unverified)         |
+| [AWS Continuum](continuum.md)                               | `continuum`   | Code issues with linked evidence, or saved findings and patches                 |
+| [Black Duck SCA](blackduck.md)                              | `blackduck`   | BOM-6 vulnerable components for one project version                             |
+| [Checkmarx SAST](checkmarx.md)                              | `checkmarx`   | Checkmarx One CLI JSON or self-managed CxSAST XML for one scan                  |
+| [CrowdStrike](crowdstrike.md)                               | `crowdstrike` | FCS CLI 4.x IaC scan JSON (local only)                                          |
+| [Endor Labs](endor.md)                                      | `endor`       | Native Finding JSON, or self-contained `endorctl` SARIF with finding UUIDs      |
+| [GitHub code scanning](github-code-scanning.md)             | `github`      | Alerts selected for one repository and Git ref                                  |
+| [GitHub Dependabot](github-dependabot.md)                   | `github`      | Dependency alerts exported from one repository                                  |
+| [GitHub Security Advisories](github-security-advisories.md) | `github`      | Selected repository or global advisories                                        |
+| [ModelScan](modelscan.md)                                   | `modelscan`   | Saved model-file JSON report from a checkout-relative scan (local only)         |
+| [OpenGrep](opengrep.md)                                     | `opengrep`    | Native scan JSON, optionally gzip-compressed                                    |
+| [Semgrep](semgrep.md)                                       | `semgrep`     | CLI/CI JSON, SARIF, selected Guardian findings, or Platform Web API reports     |
+| [Snyk](snyk.md)                                             | `snyk`        | CLI JSON, plugin exports, SARIF, or monitored Code and Open Source issues       |
+| [SonarQube Cloud](sonar.md)                                 | `sonar`       | Issues selected with the signed-in Sonar CLI, or saved issue-search pages       |
+| [Tenable One](tenable.md)                                   | `tenable`     | Selected Code Repository inventory findings (local only)                        |
+| [Tenzai](tenzai.md)                                         | `tenzai`      | Per-Test CLI JSON with native finding identities and evidence (local only)      |
+| [Trivy](trivy.md)                                           | `trivy`       | Native schema-v2 repository or filesystem JSON, optionally gzip-compressed      |
+| [Veracode Static Analysis](veracode.md)                     | `veracode`    | Findings API pages for one application's policy flaws                           |
+| [Wiz](wiz.md)                                               | `wiz`         | Native JSON, normalized JSONL, or detailed repository package vulnerability CSV |
+
+## Preview a report
+
+[Install the CLI](../../README.md#quick-start) and open the repository the
+findings apply to. Keep reports and preview output in a private directory
+outside that checkout. To choose where `mktemp -d` creates the directory,
+set `TMPDIR` to an existing directory outside the checkout and pass it in the
+template, as in `mktemp -d "${TMPDIR:-/tmp}/report.XXXXXX"`. This works on
+both macOS and Linux. In CI, redirect stdout and stderr to private files.
+
+**In the terminal**, follow your scanner's guide. Run examples that use
+`--repository .` from the checkout root. For a saved report, `publish findings`
+with `--to local --dry-run` works offline without a Cloud login or model call.
+Add `--format json` to see every finding and exclusion.
+For repeat local file imports, reuse the preview's exact `repository` and
+`source.source_key` to update matching findings.
+
+**In Codex**, [enable the Codex Security plugin and start a new chat](../agent-workflows.md#get-started).
+Ask it to preview the report with your configured model.
+
+> Preview `../reports/endor-findings.json` for this checkout. Show me which
+> Endor findings the CLI would import and which it would skip. Stop there.
+
+If you selected specific findings, compare the preview with your selection.
+Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelScan, check
+`report.errors` as well as exclusions, even when the findings list is empty.
+
+## Save or publish and verify
+
+These steps cover `publish findings FILE`. For `import sonar`, [use the capture
+from the preview for your destination](sonar.md#import-and-verify).
+
+**Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
+after reviewing the preview.
+
+**Send to Cloud.** Check the [scanner table](#choose-your-scanner) for local-only
+readers. For a supported Cloud report, keep the file, provider, source key,
+and scanner options from the local preview. Set `--to cloud` and pass the
+connected repository URL or Cloud ID to `--repository`, then preview again with
+`--dry-run --format json`. See [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish).
+
+Check the account, endpoint, repository, selected findings, and exclusions.
+The preview shows where your workspace will store the evidence. A
+`privateImport` entry identifies your private inbox and the suggested
+repository for assessment. Entries in `requests` identify the repository
+environments that will receive the findings. Once you have reviewed the
+destination, remove `--dry-run` and confirm.
 
 ### Verify the import
 
-**Local** — Run `codex-security findings imported .` from the same project
-directory. An import can save some findings and exit with code 1. Check
-what was saved before retrying.
+For a local import, list the saved findings using the checkout path from the preview.
 
-**Cloud** — [Check the receipt](schema-guide.md#verify-local-and-cloud-imports)
-for your private inbox or repository. If the upload stopped,
-[resume from the checkpoint](schema-guide.md#retry-a-cloud-submission).
+```sh
+codex-security findings imported /path/to/project --format json
+```
 
-<a id="troubleshoot-semgrep-and-snyk-collection"></a>
+For a Cloud import, check the receipt for the destination shown in the preview.
 
-<details>
-<summary>Semgrep or Snyk returned HTTP 429</summary>
+| What the Cloud preview shows                      | How to verify the import                                                                                                                                 |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private inbox (`privateImport`)                   | Check that `privateJob.status` is `completed` and its counts account for the selected findings, with zero errors or unprocessed rows. Review exclusions. |
+| Repository publisher (environments in `requests`) | Check each receipt, the verified and unacknowledged counts, failures, and exclusions.                                                                    |
 
-Wait for the interval in the scanner’s `Retry-After` header. Collect the
-report again and preview the complete export before importing.
+To inspect published findings in Codex, [connect the Cloud app](../../sdk/typescript/docs/sdk.md#read-existing-cloud-findings)
+and ask for imported findings in the destination repository. If the scanner has no
+filter in the findings view, use the source and finding IDs from your receipt to
+identify the record. For a private import, ask for your private import history.
 
-</details>
+If the repository publisher requires a reported severity, the preview excludes
+findings whose severity the scanner left unknown. You can keep those findings
+in a local import or a private inbox when available.
+
+If `publish findings` stops and returns `savedSubmission`, [resume from that checkpoint](schema-guide.md#retry-a-cloud-submission).
+
+## Troubleshoot Semgrep and Snyk collection
+
+If `import semgrep` or `import snyk` stops with HTTP 429, check the vendor's
+`Retry-After` value. Wait for that interval, rerun collection, and preview
+the complete export before importing it.
+
+## Work with imported findings
+
+New local findings start as `not_assessed`. To check whether one affects your
+code, give its evidence and the matching checkout to the [triage workflow](../agent-workflows.md#choose-a-task).
+For a dependency alert, [check the installed version and trace the dependency](github-dependabot.md#identity-and-evidence).
+
+With the SDK, look up a local record by its `id` with
+`listLocalExternalFindings({ repository, id })`. Pass `record.evidence` and the
+matching checkout to [`security.validate()`](../../sdk/typescript/docs/sdk.md#validate-an-existing-finding).
+Your configured model provider returns a separate assessment.
+
+See [Imported finding identity and evidence](schema-guide.md) for what each
+reader stores and how repeat imports work.

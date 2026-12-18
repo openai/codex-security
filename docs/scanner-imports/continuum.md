@@ -1,78 +1,56 @@
 # Import AWS Continuum code issues and findings
 
-Use a Continuum **issue** to review linked findings, severity, exploitability and
-available patches together. To investigate one alert, import a **finding**.
-Each issue or finding has its own Amazon Resource Name (ARN).
+Import Continuum issues to create one Codex Security record per issue ARN. An
+issue includes exploitability and severity analysis, supporting details, and an
+initial patch when available.
 
-## Try it in Codex
+For follow-up validation of Codex Security scans, see [validation providers](../validation-providers.md).
 
-Open the scanned project with [Codex Security enabled](../agent-workflows.md#get-started)
-and replace the path with your saved export.
+## Quick start
 
-> Preview the AWS Continuum issues in `../reports/continuum.json` for this
-> repository. Show me the affected files, available patches and any issues
-> you’d skip. Stop before saving or publishing.
+Open the matching checkout. Set `ENVIRONMENT_ID` to the Continuum environment ID. Verify which
+repository supplied the scanned code, including the archive for an S3 source.
+For a finding from another scanner, you can also check its repository in that
+scanner. [AWS Continuum code sources](https://docs.aws.amazon.com/continuum/latest/userguide/cv-getting-started.html)
 
-<a id="quick-start"></a>
-
-## Preview in the terminal
-
-From the repository root, set `report` to your saved issue export, finding
-detail or capture, JSON array of details or captures, or full summary list.
-Keep the file in a private folder outside the project.
+**Saved report.** Set `report` to a saved issue export, a finding capture with
+validation evidence or patches, a native finding detail, an array of captures
+or details, or a complete finding list. Then [preview the report](#preview-and-import).
 
 ```sh
-report=../reports/continuum.json
+report=/private/path/continuum.json
 ```
-
-Need a report? [Export all issues](#export-issues-from-an-environment)
-or [collect one finding](#collect-a-finding-with-patches).
-
-### Preview and import
-
-Verify that every record belongs to this repository. Replace the short
-environment ID, Git URL and project name with yours. Use a URL without
-credentials. Reuse the key for this environment and repository.
-
-```sh
-ENVIRONMENT_ID=abc123
-repo=https://github.com/example/project
-key="continuum/$ENVIRONMENT_ID/example/project"
-
-codex-security publish findings "$report" --to local --repository . \
-  --provider continuum --source-key "$key" --source-repository-url "$repo" \
-  --dry-run --format json
-```
-
-Check the repository, ARNs, file paths and skipped records. The Git URL must
-match the issue export. You can omit `--source-repository-url` if the export
-already includes it. [Save locally or publish and verify](README.md#save-or-publish-and-verify).
-
-## Collect a report from AWS
-
-Install AWS CLI v2.38.5 or later outside the checkout. Sign in to the AWS
-account and Region for the environment. Verify the scanned repository,
-including the archive for any [S3 source](https://docs.aws.amazon.com/continuum/latest/userguide/cv-getting-started.html).
-Set `ENVIRONMENT_ID` to the short ID. Keep reports outside the checkout.
-
-Both commands use your AWS CLI defaults unless you pass
-`--aws-profile PROFILE` or `--aws-region REGION`. Keep profiles, aliases and
-custom models outside the checkout. Codex Security runs AWS from its
-installation directory with a filtered environment.
 
 <a id="export-findings-for-one-repository"></a>
 <a id="export-issues-for-one-repository"></a>
 
 ### Export issues from an environment
 
-**This reads every issue in the environment**, including linked findings
-and evidence. Only use it if you intend to collect the entire environment.
-For a narrower selection, [collect one finding](#collect-a-finding-with-patches).
+Install AWS CLI v2.38.5 or later outside the checkout. Sign in to the
+environment's AWS account and Region. The export needs permissions for
+`GetEnvironment`, `GetIntegration`, `ListCodeIssues`, `GetCodeIssue`,
+`GetCodeFinding`, `ListCodeIssueArtifacts`, and `GetCodeIssueArtifact`.
+[AWS Continuum permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_continuum.html)
 
-The environment must have exactly one configured Git repository. The export
-records its URL and includes patches if Git is the only source. With additional
-S3 sources, verify that every issue belongs to that repository. To include
-patches, collect individual findings with the exact AWS source name.
+Pass the short Continuum environment ID to `codex-security import continuum`.
+The command requires exactly one configured Git repository and records it as
+`sourceRepositoryUrl`. S3 sources are allowed alongside that repository. An
+environment with zero or multiple Git repositories fails before collection.
+The command collects all issue pages, issue details, linked findings, and
+`EVIDENCE` and `VALIDATION_EVIDENCE` attachments across the environment.
+Use it only when that environment-wide read is within the requested scope; the
+collector cannot restrict collection to a single checkout or issue selection.
+It also collects `PATCH` artifacts when Git is the only source. If the environment includes S3 sources,
+use the [selected-finding collector](#collect-a-finding-with-patches) and the
+exact AWS source name to capture patches for the Git repository. Before
+publishing, verify that the issues belong to the recorded repository.
+
+Use `--aws-profile PROFILE` to select AWS credentials, including a profile
+that assumes a role in the environment's account. Use `--aws-region REGION`
+to select the environment's Region. When omitted, the AWS CLI uses its usual
+credential and Region settings. Keep AWS profiles, aliases, and custom models
+outside the checkout. The CLI launches AWS from its installation directory
+and filters the environment passed to AWS and its credential helpers.
 
 ```sh
 report=
@@ -82,87 +60,115 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
   report="$out/continuum-issues.json"
 ```
 
-[Preview the exported file](#preview-and-import) using the `report` path above.
+### Preview and import
 
-<details>
-<summary>AWS permissions for issue exports</summary>
-
-Allow `GetEnvironment`, `GetIntegration`, `ListCodeIssues`, `GetCodeIssue`,
-`GetCodeFinding`, `ListCodeIssueArtifacts` and `GetCodeIssueArtifact`.
-[AWS Continuum permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_continuum.html)
-
-</details>
-
-<a id="collect-a-finding-with-patches"></a>
-
-### Collect one finding with validation evidence and patches
-
-Set `FINDING_ID` to the verified short ID. Run this from the matching
-checkout root. Set `AWS_SOURCE_NAME` to the exact source name in AWS,
-including for S3-only environments. The command keeps patches with that
-name and lists unnamed patches on stderr.
-
-If the environment has one Git repository and no S3 sources, omit
-`--repository-name "$AWS_SOURCE_NAME"` to include unnamed patches.
-The CLI verifies this with `GetEnvironment`.
+Preview the report with a source key for this environment and repository.
+The importer uses the repository URL saved in the issue export. For a saved
+report without a repository URL, add
+`--source-repository-url URL` with the verified Git URL.
 
 ```sh
-report=
-source_root=$(pwd -P)
-out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
-  codex-security import continuum "$ENVIRONMENT_ID" --finding-id "$FINDING_ID" \
-    --source-root "$source_root" --repository-name "$AWS_SOURCE_NAME" \
-    --format json > "$out/continuum.tmp" &&
-  mv "$out/continuum.tmp" "$out/continuum.json" &&
-  report="$out/continuum.json"
+codex-security publish findings "$report" --to local --repository . \
+  --provider continuum \
+  --source-key "continuum/$ENVIRONMENT_ID/example/project" \
+  --dry-run --format json
 ```
 
-If no artifacts match, the export contains the finding detail alone. Retry
-failed AWS reads before importing. [Preview the result](#preview-and-import)
-with the verified Git URL and the `report` path above.
+Check the repository, source ARNs, paths, and exclusions. To save locally,
+remove `--dry-run` and confirm.
 
-<details>
-<summary>How Codex Security matches evidence and patches</summary>
+<a id="publish-to-your-cloud-inbox"></a>
 
-The collector uses `GetCodeFinding`, `ListCodeIssueArtifacts` and
-`GetCodeIssueArtifact`. It may also need `GetCodeIssue` to verify that
-the selected finding is the issue’s only contributor.
-[AWS issue artifacts](https://docs.aws.amazon.com/continuum/latest/APIReference/API_ListCodeIssueArtifacts.html)
-· [Patch fields](https://docs.aws.amazon.com/continuum/latest/APIReference/API_PatchBody.html)
+### Publish to Cloud
 
-- **Merged issues.** The collector follows the destination issue. If AWS lists
-  multiple issue IDs, each patch must carry the destination `issueArn`.
-  A missing or mismatched ARN excludes the finding on import or publication
-  from local storage. A new normalized SDK publication rejects that selection.
-  Recollect the finding. Resuming an interrupted submission preserves the
-  approved bytes.
-- **Shared issues.** Only an explicit result for this finding can supply
-  validation evidence. In `perFindingResults`, the ID must match once with
-  verdict `EXPLOITABLE`, `NOT_EXPLOITABLE` or `UNCERTAIN`. The capture keeps
-  the matching flow or HTTP proof. For group evidence, [export the issue](#export-issues-from-an-environment).
-- **Single-contributor issues.** If AWS provides no breakdown, the capture
-  can retain the issue artifact. Review it before publishing because it may
-  include historical evidence from other findings. A missing ID in a supplied
-  breakdown skips the artifact. For repeated IDs or an unrecognized verdict,
-  the collector can keep a recognized overall verdict and artifact descriptor.
-  The capture records the verified issue ARN, ID and finding IDs in
-  `validationIssue`, stored as `evidence.source_data.validation_issue`.
+Preview the file and source key using your connected repository URL.
 
-</details>
+```sh
+repo=https://github.com/example/project
+codex-security publish findings "$report" --to cloud --repository "$repo" \
+  --provider continuum \
+  --source-key "continuum/$ENVIRONMENT_ID/example/project" \
+  --dry-run --format json
+```
+
+Check the account, repository and source ARNs. The preview identifies the inbox
+(`privateImport`) or repository environments (`requests`) that will receive them.
+Remove `--dry-run` and confirm. Match the resulting source IDs to the Continuum
+ARNs. [Verify the import](README.md#verify-the-import)
+
+To update an issue in your private inbox, collect a fresh report and preview
+it with the original source key. When the preview includes
+`privateImport.sourceCheckpoint`, confirmation authorizes replacing changed
+evidence for the selected ARNs as of that checkpoint. Compare the checkpoint
+at the prompt with the one you reviewed. For a new noninteractive upload,
+`--yes` requires a matching dry run. The CLI saves a digest of the latest
+preview for that file path in the local state directory. Use separate paths
+for independent reviews.
+
+If the source checkpoint changes before upload, review a new preview. Cloud
+can also report a conflict if another import updates the same ARN during the
+upload. Compare the current inbox evidence with the report before approving a
+new attempt. If a completed job had item errors and the checkpoint has
+advanced, the fresh preview identifies that job in `privateImport.retryOfJobId`.
+Confirmation retries the entire selection, including previously accepted items.
+
+After a lost response, resume the original upload with its saved checkpoint.
+On deployments that omit the checkpoint, changed evidence can return
+`source_order_unknown`.
+
+## Identity, evidence, and repeat imports
+
+Issue imports use the issue ARN. The primary location can show its linked
+finding's snippet and end line. When the issue summary is empty, the first
+linked mitigation in issue order supplies remediation instructions. Validation
+is stored alongside each contributing finding in `evidence.source_data.findings`.
+
+The export keeps the AWS artifact responses in `issues[].issue.artifacts`.
+The importer checks patch SHA-256 and byte count and stores matching patches
+in `evidence.source_data.patches`. Each entry in `evidence.source_data.evidence_artifacts`
+retains its artifact ID and type. `EVIDENCE` carries `body.prevalidationSignals`.
+`VALIDATION_EVIDENCE` carries `body.validationEvidence`, including source
+analysis, flow verdicts, or executed proof when supplied. If AWS returns the
+validation artifact as `body.raw`, the importer preserves it in that form. The
+observation's `details.scanner_verdict` uses the AWS exploitability verdict for
+signals whose subject is the issue. Conflicting issue-level verdicts appear as
+`MIXED`.
+
+In Cloud, up to 100 locations are navigable. If the full linked evidence exceeds
+the Cloud record size limit, publication tries to keep each linked finding's
+verdict with the snippet and remediation. A record whose issue evidence still
+exceeds the Cloud limit is reported as an exclusion. The original export retains
+the complete linked findings and evidence attachments. Use the same source key
+when repeating an issue import. Issue imports use `updatedAt` when available and
+fall back to `statusUpdatedAt`. Previous imports keyed by finding ARN remain
+separate records.
+
+Finding summaries and details use the finding ARN. In the local workbench,
+importing a detail response under the same source key updates the existing
+summary. In a private Cloud inbox, retrying identical evidence under the same
+source key preserves the finding.
+
+Finding imports use `statusUpdatedAt` for the source update time when available.
+Dependency findings expose affected package names and concrete versions.
+Cloud can show up to 100 structured packages per finding. The full list,
+including version ranges, remains in `evidence.source_data.finding` alongside
+the AWS status and validation results. [AWS detail fields](https://docs.aws.amazon.com/continuum/latest/APIReference/API_GetCodeFinding.html)
 
 ## Import individual findings or legacy summaries
 
-For native AWS JSON, choose one of these exports, then
-[preview it](#preview-and-import) with the verified Git URL. Prefer details
-for locations, mitigation and validation. **A local summary can replace
-richer evidence** for the same finding ARN and source key.
+Use these AWS CLI exports when you want finding records identified by their
+finding ARN. Pass the saved report to the same
+[preview and publish commands](#preview-and-import) with the verified
+`--source-repository-url URL`.
 
-<details>
-<summary>Export one or more finding details</summary>
+Use detail exports to keep locations, mitigation, and validation evidence.
+A local summary import replaces richer evidence saved for the same finding
+ARN and source key. In a multi-repository environment, the reader preserves
+any repository prefix on a customer-supplied path.
 
-In a multi-repository environment, verify each finding’s repository and
-[fetch it by ID](https://docs.aws.amazon.com/cli/latest/reference/continuum/get-code-finding.html).
-The importer preserves repository prefixes on supplied paths.
+**One finding.** Set `FINDING_ID` to the Continuum ID of the finding you
+verified. In an environment with several repositories, use this command to
+export one verified finding at a time. [AWS CLI get-code-finding](https://docs.aws.amazon.com/cli/latest/reference/continuum/get-code-finding.html)
 
 ```sh
 report=
@@ -173,7 +179,9 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
   report="$out/continuum.json"
 ```
 
-Combine saved details only if they share the same environment and repository.
+**Selected findings.** Fetch one detail response per finding ID. Verify each
+belongs to the same environment and Git repository. To publish them together,
+combine the saved objects into a JSON array with `jq`.
 
 ```sh
 report=
@@ -182,14 +190,9 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
   report="$out/selected.json"
 ```
 
-</details>
-
-<details>
-<summary>Export all finding summaries</summary>
-
-Use this only when all findings belong to this repository and you intend
-to read the entire environment. Let the AWS CLI
-[fetch every page](https://docs.aws.amazon.com/cli/latest/reference/continuum/list-code-findings.html).
+**All summaries.** Verify that the environment contains findings from just
+this repository. Start on the first page and let the AWS CLI fetch every
+page. [AWS CLI list-code-findings](https://docs.aws.amazon.com/cli/latest/reference/continuum/list-code-findings.html)
 
 ```sh
 report=
@@ -200,106 +203,136 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
   report="$out/continuum.json"
 ```
 
-</details>
+<a id="collect-a-finding-with-patches"></a>
 
-<a id="publish-to-your-cloud-inbox"></a>
+### Collect one finding with validation evidence and patches
 
-## Publish to Cloud
+Pass the verified short finding ID to `import continuum --finding-id`. The CLI
+uses your signed-in AWS CLI to read the finding, follow its created or duplicate
+issue ID, and retrieve matching `VALIDATION_EVIDENCE` and `PATCH` artifacts.
+This mode needs `continuum:GetCodeFinding`, `continuum:ListCodeIssueArtifacts`, and
+`continuum:GetCodeIssueArtifact`. When validation has no per-finding breakdown,
+the CLI uses `continuum:GetCodeIssue` to check which findings the issue covers.
+[AWS issue artifacts](https://docs.aws.amazon.com/continuum/latest/APIReference/API_ListCodeIssueArtifacts.html)
 
-Use the reviewed report, source key and connected repository URL from the
-[local preview](#preview-and-import).
+Pass the absolute path of the local checkout that owns the finding as
+`--source-root`, including when you run from another directory. The CLI applies
+the same AWS launch checks and accepts the same `--aws-profile` and
+`--aws-region` overrides as the bulk export.
+
+Omit `--repository-name` when the environment contains exactly one Git
+repository and no S3 sources. The CLI verifies this with
+`continuum:GetEnvironment` before collecting the finding and can then include
+patches that have no repository name.
+
+For other environments, including S3-only environments, pass
+`--repository-name "$AWS_SOURCE_NAME"` with the exact source name AWS assigns
+to the repository. The collector keeps
+patches with that exact name and prints the IDs of unnamed patches to stderr.
+[AWS patch fields](https://docs.aws.amazon.com/continuum/latest/APIReference/API_PatchBody.html)
 
 ```sh
-codex-security publish findings "$report" --to cloud --repository "$repo" \
-  --provider continuum --source-key "$key" --source-repository-url "$repo" \
-  --dry-run --format json
+report=
+source_root=/absolute/path/to/checkout
+out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
+  codex-security import continuum "$ENVIRONMENT_ID" --finding-id "$FINDING_ID" \
+    --source-root "$source_root" --repository-name "$AWS_SOURCE_NAME" \
+    --format json > "$out/continuum.tmp" &&
+  mv "$out/continuum.tmp" "$out/continuum.json" &&
+  report="$out/continuum.json"
 ```
 
-Check the account, repository, source ARNs and destination. Remove
-`--dry-run` and confirm. [Verify the receipt](README.md#verify-the-import)
-against the Continuum ARNs.
+The collector verifies the finding ARN and reads artifacts under the issue
+linked by that finding. If AWS merged the finding into another issue, both
+the collector and the saved import use the destination issue. When a finding
+lists different issue IDs, each collected patch records the destination
+`issueArn`. Import excludes the finding if a patch has a different ARN or
+lacks one in such a capture. Publishing a locally stored finding to Cloud
+applies the same check. For normalized SDK input, a fresh Cloud publication
+rejects the selection if a retained patch fails this check. Recollect the
+finding using the command above before publishing. An interrupted normalized
+submission keeps its previously approved bytes when resumed.
 
-<details>
-<summary>Update an issue in your private inbox or retry an upload</summary>
+When AWS supplies `perFindingResults`, the collector looks for
+exactly one entry matching the selected `findingId` with a verdict of `EXPLOITABLE`,
+`NOT_EXPLOITABLE` or `UNCERTAIN`. It retains that entry, including any flow
+or HTTP proof. If the breakdown omits the selected ID, the collector skips
+the artifact. If the ID occurs multiple times or its verdict is unrecognized,
+the collector can retain just the overall verdict and artifact descriptor
+when the verdict is recognized and the verified issue lists the selected
+finding as its sole contributor.
 
-Preview a fresh report with the original key. Confirming
-`privateImport.sourceCheckpoint` authorizes replacing changed evidence for
-the selected ARNs. Match the checkpoint to the one you reviewed. For a new
-upload with `--yes`, run a matching preview first. The CLI saves the latest
-preview digest per file path in the state directory. Use separate paths for
-independent reviews.
+For a multi-finding issue, the individual capture keeps only an explicit
+result for the selected finding from a validation artifact. This keeps
+sibling IDs and proof out of the individual import. To retain the overall
+verdict and evidence for the group, [export the issue](#export-issues-for-one-repository).
 
-If the checkpoint changes or another import updates an ARN, compare the
-inbox evidence with a new preview. After a completed job with item errors
-and a newer checkpoint, `privateImport.retryOfJobId` identifies that job.
-Confirming retries **every selected item**, including previously accepted ones.
+Without a per-finding breakdown, the collector can retain the issue artifact
+when the selected finding is the issue’s sole contributor. Its verdict describes
+the AWS issue. Historical issue evidence may include content from other findings
+that previously shared it. Review the evidence before publishing.
+The capture records the issue ARN, issue ID and `findingIds` in
+`validationIssue` so a saved import can verify the association. The imported
+record keeps this identity in `evidence.source_data.validation_issue`. If no
+artifacts match, the collector saves the native finding detail. If an AWS read
+fails, retry the export before import.
 
-For a lost response, [resume the original upload](schema-guide.md#retry-a-cloud-submission)
-with its saved checkpoint. Deployments without checkpoints can return
-`source_order_unknown` for changed evidence.
+Publish this report with `publish findings --provider continuum` and the verified
+`--source-repository-url`. The record is identified by the finding ARN.
 
-</details>
-
-## Identity, evidence, and repeat imports
-
-Reuse the source key to update matching records. Issue imports use
-`updatedAt` or fall back to `statusUpdatedAt`. Finding imports use
-`statusUpdatedAt` when available. Importing a detail locally updates its
-summary. Replaying unchanged evidence in a private inbox preserves the finding.
-
-<details>
-<summary>Evidence fields and Cloud limits</summary>
-
-- **Issues.** The main location can include the linked finding’s snippet and
-  end line. If the summary is empty, the first linked mitigation supplies
-  remediation. `evidence.source_data.findings` retains validation per finding.
-  AWS issue verdicts appear in `details.scanner_verdict`, with `MIXED`
-  for conflicting issue-level verdicts.
-- **Artifacts.** The export retains `issues[].issue.artifacts`. Under
-  `evidence.source_data`, `patches` contains patches checked by SHA-256 and
-  byte count. Entries in `evidence_artifacts` retain ID, type and available
-  `EVIDENCE` signals (`body.prevalidationSignals`) or `VALIDATION_EVIDENCE`
-  (`body.validationEvidence` or `body.raw`).
-- **Cloud limits.** Cloud shows up to 100 issue locations and up to 100
-  structured packages per finding. Full package ranges, AWS status and
-  validation stay in `evidence.source_data.finding`.
-  Cloud tries to keep linked verdicts, snippets and remediation before
-  excluding oversized issues. For individual findings, validation bodies take
-  precedence over patches. Omitted bodies show
-  `contentOmitted: "cloud_evidence_limit"`. If validation descriptors alone
-  exceed the limit, Cloud omits validation metadata and keeps the usual patch
-  data. Keep the export for full evidence.
-  [AWS detail fields](https://docs.aws.amazon.com/continuum/latest/APIReference/API_GetCodeFinding.html)
-
-</details>
+Attack-path scoring reads the imported validation artifacts from
+`evidence.source_data.evidence_artifacts`. Matching patches are in
+`evidence.source_data.patches`. Local imports keep the full validation and
+patch bodies. Cloud keeps the validation bodies that fit, then uses the
+remaining space for patches. Each omitted body's descriptor keeps the
+artifact ID and records `contentOmitted: "cloud_evidence_limit"`. If the
+validation descriptors themselves exceed the remaining space, Cloud publishes
+the finding with its usual patch projection and omits the validation metadata.
 
 ## Use imported evidence in the matching checkout
 
-Set `SOURCE_ARN` to the imported issue or finding ARN and `key` to the
-original source key. Use `jq` to select the saved evidence.
+Set `SOURCE_ARN` to the imported issue or finding ARN and `SOURCE_KEY` to the
+key used at import. Select that record's evidence for the next step.
 
 ```sh
 out=$(mktemp -d "${TMPDIR:-/tmp}/continuum.XXXXXX") &&
   codex-security findings imported . --format json > "$out/imported.json" &&
-  jq -e --arg arn "$SOURCE_ARN" --arg key "$key" \
+  jq -e --arg arn "$SOURCE_ARN" --arg key "$SOURCE_KEY" \
     '.findings[] | select(.provider == "continuum" and .sourceKey == $key and .sourceFindingId == $arn) | .evidence' \
     "$out/imported.json" > "$out/finding.json" &&
   finding="$out/finding.json"
+```
+
+```mermaid
+flowchart LR
+    A[Continuum finding with matching validation evidence and patches] --> C[Selected finding capture]
+    C --> F[One finding file]
+    C --> I[Import to local workbench]
+    E[Issue export with validation evidence and eligible patches] --> I
+    I -->|Select stored evidence| F
+    F --> S[Attack-path scoring]
+    F --> B0[validate on original checkout]
+    F --> P[patch in writable checkout]
+    P -->|Resulting diff| V[verify-fix on edited checkout]
+    F --> V
 ```
 
 <a id="score-an-imported-issue"></a>
 
 ### Score an imported issue or finding
 
-With the Codex Security plugin enabled, check whether the affected code
-is reachable using the AWS evidence.
+From the matching checkout with the Codex Security plugin enabled, pass the
+selected record to the standalone attack-path skill. It can use observations
+in the AWS artifacts to establish or rule out reachability for the affected
+flow.
 
 ```sh
 codex exec --ephemeral -s read-only \
   "Use \$codex-security:attack-path-analysis to score the imported finding at $finding"
 ```
 
-To rescore a corresponding finding in a saved scan, set the scan and finding IDs.
+To rescore a matching finding in an existing Codex Security scan, use the
+same evidence file as context for that finding.
 
 ```sh
 codex-security classify-severity --scan "$SCAN_ID" --finding-id "$CODEX_FINDING_ID" \
@@ -308,20 +341,20 @@ codex-security classify-severity --scan "$SCAN_ID" --finding-id "$CODEX_FINDING_
 
 ### Patch and verify one finding
 
-Use the evidence file or a single-finding capture. Validate the original
-code, then generate a patch using the AWS diff when available.
+Use the selected evidence file or set `finding` to a single-finding collector capture.
+`validate` assesses the original checkout. When an AWS patch is available,
+`patch` starts from that diff and adapts it to the current code as needed.
 
 ```sh
 codex-security validate "$finding"
 codex-security patch "$finding"
 ```
 
-Review the diff, run regression tests and check the edited checkout with
-the same evidence. The result is `fixed`, `still_vulnerable` or `inconclusive`.
+Review the resulting diff and run the relevant regression tests. Use the same
+finding file for an independent read-only check of the edited checkout.
+`verify-fix` reports `fixed`, `still_vulnerable`, or `inconclusive` with evidence.
 
 ```sh
 git diff
 codex-security verify-fix "$finding"
 ```
-
-For follow-up validation of Codex Security scans, see [validation providers](../validation-providers.md).

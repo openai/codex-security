@@ -1,31 +1,27 @@
 # Import Wiz findings
 
-Import package vulnerabilities, code (SAST) findings, repository secrets or
-infrastructure as code (IaC) findings from Wiz JSON or normalized JSONL.
-For GitHub repository packages, you can also use a detailed CSV. All three
-formats support gzip.
+Import Wiz package vulnerabilities, SAST findings, repository secrets or IaC
+findings from native JSON or normalized JSONL. For repository package
+vulnerabilities, you can also use a detailed CSV report. All three formats
+support gzip.
 
-## Try it in Codex
+## Quick start
 
-Open the scanned project with [Codex Security enabled](../agent-workflows.md#get-started)
-and replace the path with your report.
+This example imports package vulnerabilities from a repository branch.
 
-> Preview the Wiz package findings in `../reports/wiz-packages.json` for this
-> repository. Show me the affected packages, versions and any findings you’d
-> skip. Stop before saving or publishing.
+**Saved report.** Choose the file for your repository and branch or build.
+With a connected Wiz account, list findings for the repository and family,
+then retrieve the selected records by Wiz finding ID. If a pull request
+scan event omits occurrence IDs, request a native export of the selected findings. Raw Code & Build Scan events contain scan metadata. Summaries and Wiz Issues use different formats.
 
-<a id="quick-start"></a>
+**Export from Wiz.** In **Vulnerability Findings**, filter by repository,
+branch or build, and findings where available. Choose **Save as → Report**,
+then **Repository Branch**, **JSON** and **Detailed** columns. Download the
+completed report outside the checkout.
 
-## Preview in the terminal
-
-Already have a package report? Skip to the preview. Otherwise, open
-**Vulnerability Findings** in Wiz and filter by repository and branch or build.
-Choose **Save as → Report**, then **Repository Branch**, **JSON** and
-**Detailed** columns. Save the report privately outside the project.
-
-**Preview the report.** From the repository root, replace the path and
-`TENANT_ID` with your report path and Wiz tenant ID. Reuse the same
-source key for this tenant and finding type across exports and filters.
+**Preview the report.** From the checkout root, set the path and replace
+`TENANT_ID` with your Wiz tenant ID. Reuse the key for that tenant and
+finding family across exports and project filters.
 
 ```sh
 report=../reports/wiz-packages.json
@@ -34,92 +30,86 @@ codex-security publish findings "$report" \
   --source-key TENANT_ID/vulnerability-finding --dry-run --format json
 ```
 
-Check the assets, builds and skipped rows (`excluded`). If you selected specific
-findings, check that `findings[].source_finding_id` contains each requested ID
-once, with no extras or exclusions. Several findings can share a CVE.
-[Save locally or publish to Cloud and verify](README.md#save-or-publish-and-verify).
+Check the assets, builds and exclusions. For selected IDs, verify that
+`findings[].source_finding_id` lists each requested occurrence once and no
+others, and that `excluded` is empty. Compare the exact IDs. A package uses
+the bare Wiz finding ID. SAST, repository secrets and IaC use the prefixes in
+the [format table](#finding-formats-and-ids).
+
+A malformed finding link excludes that row. Packages use `portalUrl` in JSON
+and `WizURL` in CSV. Repository findings prefer `wizUrl` over `portalUrl`.
+A missing link is allowed.
+
+[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify)
 
 ## Finding formats and IDs
 
-With a Wiz connection, select records by finding ID. If a pull request scan
-event lacks IDs, request a detailed export. Raw scan events, summaries and
-Wiz Issues use different formats.
+| Native JSON finding family | Where to put the records                                 | Occurrence ID |
+| -------------------------- | -------------------------------------------------------- | ------------- |
+| Package vulnerabilities    | Individual records or `data.vulnerabilityFindings.nodes` | Wiz ID        |
+| SAST                       | `data.sastFindings.nodes`                                | `sast:<id>`   |
+| Repository secrets         | `data.secretInstances.nodes`                             | `secret:<id>` |
+| IaC                        | `data.iacFindings.nodes`                                 | `iac:<id>`    |
 
-| Finding type      | Native JSON                                              | ID in the preview |
-| ----------------- | -------------------------------------------------------- | ----------------- |
-| Package           | Individual records or `data.vulnerabilityFindings.nodes` | Wiz ID            |
-| SAST              | `data.sastFindings.nodes`                                | `sast:<id>`       |
-| Repository secret | `data.secretInstances.nodes`                             | `secret:<id>`     |
-| IaC               | `data.iacFindings.nodes`                                 | `iac:<id>`        |
-
-Wiz links are optional. An invalid link excludes that row. Package reports use
-`portalUrl` in JSON or `WizURL` in CSV. Repository findings use `wizUrl` first,
-then `portalUrl`.
-
-<details>
-<summary>Combining API or MCP results from multiple pages</summary>
-
-Resolve GraphQL `errors` on **every page**, even pages
-with results. Combine selected nodes under their original collection names
-in one JSON object. If you need inventory to identify the repository, include
-all its nodes under `data.versionControlResources.nodes`. Keep the final page
-info per collection.
-
-</details>
+**Paginated API or MCP results.** Check each finding and inventory page
+for GraphQL `errors`, even if it contains nodes. Resolve errors before
+combining pages. In one JSON object, put the selected nodes under their
+original collection name. If findings need inventory to identify their
+repository, include all inventory pages' nodes under
+`data.versionControlResources.nodes`. Keep the final page info for each
+collection.
 
 ## Package vulnerability inputs
 
-<details>
-<summary>JSON and JSONL fields</summary>
+JSON can contain a single finding, an array of selected findings, a detailed
+vulnerability report or a complete `data.vulnerabilityFindings.nodes`
+collection. JSONL can hold one package record per line. Preserve `id`, `name`,
+`detailedName`, `vulnerableAsset.id` and `vendorSeverity` or `severity`, plus
+available package, image and repository metadata. JSON uses `vendorSeverity`
+when present, then `severity`. A reported `NONE` becomes `unknown`. The Wiz
+finding ID identifies the occurrence. Many occurrences can share a CVE.
 
-Supply a detailed report, one finding, an array, a complete named collection
-or one package record per line. Keep `id`, `name`, `detailedName`,
-`vulnerableAsset.id` and available package, image and repository metadata.
-Severity comes from `vendorSeverity`, then `severity`. `NONE` becomes `unknown`.
+For GitHub Enterprise branch assets, keep `vulnerableAsset.cloudProviderURL`
+and either `nativeType: "github#repositoryBranch"` or both
+`type: "REPOSITORY_BRANCH"` and `cloudPlatform: "GitHub"`. The reader uses
+the repository in that URL to check the import destination.
 
-For GitHub Enterprise, preserve `vulnerableAsset.cloudProviderURL` and either
-`nativeType: "github#repositoryBranch"` or both `type: "REPOSITORY_BRANCH"`
-and `cloudPlatform: "GitHub"` so the importer can verify the repository.
+Detailed package CSV requires `ID`, `Name`, `DetailedName`, `AssetID`, `WizURL`,
+`CloudPlatform` and `CloudProviderURL`. The platform must be GitHub and the
+provider URL must identify a repository branch. That repository must match a
+comparable checkout remote, when present, or the selected Cloud repository.
+The same check applies when replaying parsed CSV rows as normalized JSONL.
 
-Only repository-branch paths become code locations. Container and workload
-paths stay in the original evidence. External network scans are unsupported.
+CSV rows use `ID` as their occurrence ID. Severity comes from `Severity`, then
+`VendorSeverity`, then `CVSSSeverity`. The reader preserves every cell under
+`source_data.row`, including extra columns and quoted multiline values. A Git tree URL does not establish the branch or revision. The last-detected time does not establish when the record was updated.
+Duplicate headers, malformed CSV, invalid UTF-8 and duplicate IDs among
+importable rows stop the import. Review any excluded rows.
 
-</details>
-
-<details>
-<summary>Detailed package CSV columns</summary>
-
-Include `ID`, `Name`, `DetailedName`, `AssetID`, `WizURL`, `CloudPlatform`
-and `CloudProviderURL`. Use GitHub and a repository-branch URL. The repository
-must match an available comparable Git remote or the selected Cloud repository,
-including when you replay parsed rows as normalized JSONL. A tree URL alone
-cannot establish the branch or revision.
-
-Each row uses `ID` and the first available severity from `Severity`,
-`VendorSeverity` and `CVSSSeverity`. All cells remain in `source_data.row`,
-including extra columns and multiline values. Duplicate headers, malformed
-CSV and duplicate IDs among accepted rows stop the import.
-
-</details>
+Raw package findings retain their reported severity and source data. Only
+repository-branch file paths become source locations. Container and workload
+paths stay in the vendor evidence. The reader does not import external network
+scans.
 
 ## SAST, repository secrets, and IaC inputs
 
-Use [named collections](#finding-formats-and-ids) to identify each finding
-type. You can combine collections in one export. For secrets, select only
-resources with `type: "REPOSITORY_BRANCH"`.
+Keep findings under the [named collections](#finding-formats-and-ids). Bare
+arrays of these families are ambiguous. An export can include several named
+collections. For secrets, the resource must have `type: "REPOSITORY_BRANCH"`.
 
-Include `repository.url` on each finding or supply matching inventory by
-`repository.id`. For secrets, look under `resource.typedProperties.repository`.
-The URLs must agree. For Cloud, they must match the connected repository.
+Each finding needs a verified repository URL. Keep its `repository.url` or
+include the matching inventory under `data.versionControlResources.nodes`.
+For secrets, the repository is under `resource.typedProperties.repository`.
+The reader joins on `repository.id` and takes `repository.url` from the
+matching inventory record. Inventory node IDs, `providerID`, names and Wiz
+UUIDs cannot serve as Cloud repository IDs. When the finding and inventory
+both supply a URL, they must agree. Cloud checks this source against the
+connected repository.
 
-<details>
-<summary>Example SAST finding with repository inventory</summary>
-
-Keep the inventory node’s `platform`. `GITHUB` enables case-insensitive
-repository matching on custom GitHub Enterprise hosts. Duplicate records for
-a repository ID must agree on platform and URL. Branch names stay literal.
-Use the verified URL for Cloud. Inventory IDs, `providerID`, names and Wiz
-UUIDs cannot identify a Cloud repository.
+Keep the inventory node's `platform` field. `GITHUB` allows case-insensitive
+repository matching on custom GitHub Enterprise hosts. Duplicate inventory
+entries for a repository ID must agree on platform and URL. Branch names are
+preserved literally.
 
 ```json
 {
@@ -140,7 +130,6 @@ UUIDs cannot identify a Cloud repository.
     "versionControlResources": {
       "nodes": [
         {
-          "platform": "GITHUB",
           "repository": {
             "id": "source-repository-1",
             "url": "https://github.com/example/project"
@@ -152,46 +141,50 @@ UUIDs cannot identify a Cloud repository.
 }
 ```
 
-</details>
-
 ## Preserved evidence
 
-Codex Security keeps the original Wiz node in `source_data`. For named code,
-secret and IaC findings, `evidence.details` includes the type, verified
-repository, upstream status and available fields for that type.
+Each finding retains its original node in `source_data`. The typed
+`evidence.details` fields expose the kind, verified repository, upstream
+status and the following fields when Wiz supplies them.
 
-- **SAST** includes CWEs, the first location’s end line and snippet, scanner
-  origin, verdict and remediation.
-- **Secrets** include the detector, type, confidence, validation status,
-  encryption and management flags, and the commit that introduced the secret.
-- **IaC** includes rule IDs and name, first location and match, platform,
-  expected and actual content, file link and remediation.
+| Family             | Evidence retained in typed fields                                                                                                              |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| SAST               | CWE IDs, first location's end line and snippet, scanner origin and verdict, remediation instructions                                           |
+| Repository secrets | Detector rule, type, confidence, vendor validation status, encryption/management flags, introduced commit when supplied                        |
+| IaC                | Rule IDs and name, first location's range and matched content, platform, expected/actual content, separate file link, remediation instructions |
 
-Assess the finding separately from the Wiz verdict. An introduced commit
-doesn’t identify the scanned revision, and an IaC resource alone doesn’t prove
-deployment. Only an explicit update time sets `source_updated_at` in seconds.
-Creation, last-detected and last-seen times stay in `source_data`.
+Assess the finding separately from Wiz's status or verdict. A secret's
+introduced commit describes when it appeared. Only an explicit scan revision
+identifies the scanned code. A logical IaC resource in the report does not
+establish a deployment. Original timestamps stay in `source_data`. Only an
+explicit update time maps to the whole-second `source_updated_at`. SAST
+creation time, package last-detected time and IaC last-seen time retain their
+original meanings.
 
 ## Convert CSV reports
 
-For SAST, repository secrets or IaC, convert CSV (including gzip) to normalized
-JSONL. Use the [prefixed ID](#finding-formats-and-ids), preserve the original
-row in `evidence.source_data` and set `evidence.details.kind` and the verified
-`evidence.details.repository.url`. Correct missing IDs and severities in Wiz.
+For SAST, repository-secret, or IaC CSV, including gzipped CSV, map the actual
+column headers to normalized JSONL. Preserve each original row in
+`evidence.source_data` and set `evidence.details.kind` and
+`evidence.details.repository.url` after verifying the repository. Use the same
+prefixed occurrence ID as the corresponding API finding. Normalized JSONL
+preserves the ID you supply. Correct missing finding IDs and severities in Wiz.
 
-- **Secrets.** Request `path` and `lineNumber` explicitly. Keep detector fields
-  under `rule` and the introduced commit in `vcsDetails.initialCommitHash`.
-  Exclude credential values.
-- **IaC.** Include repository and branch metadata, relative `filePath`,
-  `startLine`, `endLine`, `rule.id`, `rule.shortId`, `expectedContent`,
-  `foundContent` and `matchContent`. An end line requires a start line.
+- **Repository secrets.** Select `path` and `lineNumber` for navigation,
+  detector fields under `rule`, and `vcsDetails.initialCommitHash` for the
+  introduced commit. The standard secret metadata API omits path and line.
+  Keep credential values out of the metadata selection.
+- **IaC.** Select `filePath`, `startLine`, `endLine`, `rule.id`, `rule.shortId`,
+  `expectedContent`, `foundContent`, `matchContent` and repository/branch
+  metadata. Use repository-relative source locations. An end line requires a
+  start line.
 
-Use one JSON object per line. Here’s a package example.
+For example, one complete line of normalized package input looks like this.
 
 <!-- prettier-ignore -->
 ```jsonl
 {"source_finding_id":"vendor-finding-42","evidence":{"title":"Vulnerable example package","severity":"high","source_data":{"id":"vendor-finding-42"}}}
 ```
 
-Use valid UTF-8 throughout. Export integers outside JavaScript’s safe range
-as strings. Normalized JSONL preserves the ID you supply.
+Use valid UTF-8 for all inputs and export integers outside JavaScript's safe
+range as strings. Read `excluded` in the preview for record-level errors.

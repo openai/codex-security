@@ -1,26 +1,15 @@
-<a id="imported-finding-identity-and-evidence"></a>
+# Imported finding identity and evidence
 
-# What gets saved when you import findings
-
-An import saves the evidence a scanner reported. New local findings start
-as `not_assessed`. [Investigate a finding](../agent-workflows.md#choose-a-task)
-to check whether it affects your code.
-
-[Find your scanner](README.md#choose-your-scanner) · [Check an import](#verify-local-and-cloud-imports) · [Resume an upload](#retry-a-cloud-submission)
-
-<a id="choose-the-record-and-source-key"></a>
+A finding's identity determines which record a repeat import updates. Its
+evidence fields describe what the scanner observed. For accepted inputs,
+repository requirements, and export examples, see the [scanner import guides](README.md).
 
 ## Record identity and source keys
 
-A source key names a set of reports you plan to import again. For example,
-use `github.com/acme/payments/dependabot` for Dependabot alerts from that
-repository. Keep the same key when you download a new report. Adding the
-date to the key would create separate records for the same alerts.
-
-For a matching local finding, new evidence replaces the previous evidence.
-Identical evidence leaves the version unchanged. Findings missing from a
-later report stay saved. Check for duplicate IDs if rows were skipped or
-the import failed.
+Keep the same provider and source key for later exports of the same vendor
+project and finding family. For example, use
+`github.com/OWNER/REPO/dependabot` for Dependabot alerts. An updated local import
+under that key replaces evidence for its existing record. A source key that changes with each export creates another record for the same alert.
 
 | Destination                | What identifies the record                                                                                                                                                                             |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -28,13 +17,13 @@ the import failed.
 | Private Cloud inbox        | The importing owner, provider, source key and vendor occurrence ID. The suggested repository for assessment can change without creating another record. The receipt identifies the private import job. |
 | Cloud repository publisher | The destination repository, provider, source key and source finding ID.                                                                                                                                |
 
-<details>
-<summary>How each scanner identifies a finding</summary>
+Each reader derives the source finding ID from the export. The table shows
+which changes can give an occurrence a different ID.
 
 | Report                                                                                | What identifies one record                                                                                                                                                               |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [Amazon Inspector](inspector.md), [Endor Labs](endor.md), [SonarQube Cloud](sonar.md) | Inspector finding ARN, Endor Finding UUID or Sonar issue key. Endor native JSON and SARIF use the same UUID.                                                                             |
-| [ArmorCode](armorcode.md)                                                             | ArmorCode finding ID within the source key.                                                                                                                                              |
+| [ArmorCode](armorcode.md)                                                             | ArmorCode finding ID (`id`) within the source key.                                                                                                                                       |
 | [AWS Continuum](continuum.md)                                                         | Issue ARN for issue exports. For finding exports, a list summary and a detailed response share the finding ARN.                                                                          |
 | [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id` within the local checkout and a stable tenant/asset source key. Use the Code Repository asset UUID in the key.                                                |
 | [Tenzai](tenzai.md)                                                                   | Native finding `id` UUID within the local checkout and an application/Test source key. Display IDs are not occurrence IDs.                                                               |
@@ -52,17 +41,18 @@ the import failed.
 | [Semgrep Guardian selections](semgrep.md#import-selected-guardian-findings)           | Deployment, repository name, Guardian tool, full ref and exact string ID. Guardian records stay separate from Web API occurrences.                                                       |
 | [Semgrep Platform findings](semgrep.md#existing-platform-findings)                    | Deployment, project ID, product, full Git ref and native finding ID. Web API SAST selections and full SAST collections share IDs.                                                        |
 
-For example, importing Endor SARIF after native JSON for the same UUID
-can replace a more detailed record with a less detailed one.
-
-</details>
-
-<a id="read-the-right-field"></a>
+Repeat local imports replace changed evidence for the same identity. Identical
+evidence is unchanged, and records omitted from a later report remain stored.
+For example, importing Endor SARIF after native JSON for the same UUID can
+remove details from the stored snapshot. If one export contains colliding IDs,
+inspect the reader’s exclusions or input error before retrying.
 
 ## Evidence fields
 
-Start with the [standard fields](../../sdk/typescript/schemas/external-findings.schema.json)
-under `evidence`. Check `source_data` for scanner-specific details.
+Imported records start with `assessment.state` set to `not_assessed`. The
+[evidence schema](../../sdk/typescript/schemas/external-findings.schema.json)
+defines the fields under `evidence`. Read the normalized fields first. Use the
+saved vendor record to investigate a detail the scanner did not expose there.
 
 | Field                                                      | How to use it                                                                                                                                             |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -75,14 +65,6 @@ under `evidence`. Check `source_data` for scanner-specific details.
 | `details`                                                  | Optional context for `sast`, `secret`, `iac` or `advisory` findings. For GHSA, `details.advisory.source` distinguishes repository and global disclosures. |
 | `source_data`                                              | The vendor fields retained for this record. Keep the original export when you need scan-wide diagnostics or inventory.                                    |
 
-<details>
-<summary>Working with the TypeScript SDK</summary>
-
-Use `listLocalExternalFindings({ repository, id })` to look up a finding.
-Pass `record.evidence` and the matching project to
-[`security.validate()`](../../sdk/typescript/docs/sdk.md#validate-an-existing-finding).
-Your configured model provider returns a separate assessment.
-
 Use finite JSON numbers in evidence and report metadata. Supply integers outside
 JavaScript’s safe range as strings to preserve their value. In SDK inputs, use
 primitive numbers in plain data fields for predictable JSON exports. Supply
@@ -94,78 +76,52 @@ representation. For example, `new Number(7)` exports as `7`. If its `toJSON()`
 returns `9`, the new import uses `9`. The GitHub code-scanning and advisory
 readers also apply the Cloud size limit to the evidence they return.
 
-</details>
-
-<a id="operate-the-two-destinations"></a>
-
 ## Verify local and Cloud imports
 
-**Local workbench**
+**Local.** Run `codex-security findings imported PATH` with the repository path
+from the preview. In a terminal, the list shows the source key and finding ID,
+severity and title. It also shows reported packages, the first location,
+the primary reference, and a distinct file link when available. Trivy and
+normalized Grype findings are grouped by primary advisory when it can be
+identified. Installed, affected and fixed package versions appear when the
+scanner supplied them. If the reported scanner differs from the stored
+provider, both appear (for example, OpenGrep and `semgrep`). A rule-ID title
+can include a short scanner message. Pass `--format json` for
+all locations and the complete saved evidence. Each record includes
+`sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
 
-Use the repository path from your preview:
+**Private Cloud inbox.** Check the format, size and digest under
+`privateImport` in the preview, then inspect the job receipt for errors and
+unprocessed findings. Open a finding in the inbox to assess it and publish
+the assessment when you're ready to share it.
 
-```sh
-codex-security findings imported /path/to/project
-```
+Reimporting identical evidence for the same occurrence leaves the saved
+observation in place. If the job reports `source_order_unknown`, Cloud
+received different evidence for an existing finding and needs its current
+observation version before replacing it. Check the previous observation and
+the new evidence before retrying. A newer scanner timestamp alone cannot
+authorize that update.
 
-Check the source key, finding ID, severity and title. The terminal also shows
-the reported packages, the first location, the primary reference and a separate
-file link when available. For Trivy and normalized Grype reports, the CLI groups
-findings by primary advisory when it can identify one.
+**Cloud repository publisher.** Each item includes a `source_finding_id` and an `expected_version`.
+Check the per-item result for conflicts. The receipt's source-report,
+observation and canonical-finding IDs identify Cloud records. Read the source
+report for the imported evidence. If this destination requires a known
+severity, findings whose scanner reported no severity appear in the preview's
+exclusions. The private inbox also accepts unknown severity.
 
-If the scanner reported installed, affected or fixed versions, check those
-alongside the package names. The CLI shows both the scanner and the stored
-provider when they differ, such as OpenGrep and `semgrep`. A rule ID used as
-a title can include a short scanner message.
+The repository publisher allows up to 256 KiB and 20 levels of nesting per finding. The publisher
+batches up to 100 items and 5 MiB per request. Local file imports do not apply
+these Cloud limits.
 
-Add `--format json` for all locations and the full saved evidence. Each record
-includes `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
+Select only authorized scanner metadata when collecting a report. Exclude
+credential values before import. A reader can retain the entire selected record in
+`evidence.source_data`. Confirm the destination before publishing.
 
-**Both Cloud destinations**
-
-Cloud limits each finding’s evidence to 256 KiB and 20 levels of nesting.
-Check the preview for excluded findings, even if you saved them locally.
-
-**Private Cloud inbox** (`privateImport` in the preview)
-
-Check the upload format, size and digest. The repository is a suggested
-assessment target. Verify that `privateJob.status` is `completed`, the counts
-cover the selected findings and no errors or unprocessed rows remain.
-You can open an inbox finding to assess it and share the assessment later.
-
-If the job reports `source_order_unknown`, pause retries and compare the
-incoming evidence with the saved observation. A newer timestamp alone
-won’t resolve the conflict. If the preview includes
-`privateImport.sourceCheckpoint`, follow the
-[Continuum checkpoint instructions](continuum.md#publish-to-your-cloud-inbox).
-
-**Cloud repository** (`requests` in the preview)
-
-The repository publisher batches up to 100 items and 5 MiB per request.
-Check each destination and receipt. Review the verified and unacknowledged
-counts, failures and version conflicts. Use the source report to inspect
-the uploaded evidence. If the repository requires a severity, findings
-without one are excluded. You can keep those locally or in a private inbox
-when available.
-
-To check either Cloud destination in Codex, [connect the Cloud app](../../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
-Ask for your private import history or the repository’s imported findings.
-Use the source and finding IDs from your receipt if the scanner has no filter.
-
-<details>
-<summary>Keep reports and logs private</summary>
-
-Import only authorized records. Remove credentials before import.
-`evidence.source_data` can contain the entire selected record, including
-source snippets and private advisories. Keep reports, previews, results and
-saved requests outside the project. In CI, redirect both standard output
-and diagnostics to private files for every step.
-
-On macOS or Linux, set `TMPDIR` to a private directory outside the project
-before running examples that use `mktemp`. To create a report directory, run
-`mktemp -d "${TMPDIR:-/tmp}/report.XXXXXX"`.
-
-</details>
+Reports, output and saved requests can contain source snippets, private
+advisories and secret metadata. Keep the export, preview, import result and
+readback private. If a job captures terminal output, redirect standard output
+and diagnostics for all three commands to private files outside the checkout.
+Keep these files out of job logs and public issues.
 
 ### Retry a Cloud submission
 

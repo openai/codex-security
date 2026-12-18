@@ -1,87 +1,93 @@
 # Import Endor Labs findings
 
-Use Endor's native Finding JSON to keep the scanned commit, severity, packages,
-advisories, and primary SAST or AI SAST locations. Self-contained `endorctl`
-SARIF 2.1.0 with finding UUIDs also works, but [switching formats can replace
-saved details](#sarif-and-repeat-imports).
+Use Endor's native Finding JSON to retain the scanned commit, severity, package
+details, advisory details, and primary SAST or AI SAST locations. Self-contained
+`endorctl` SARIF 2.1.0 with finding UUIDs is also supported, but it can contain
+less evidence. Importing SARIF later with the same UUID, destination, and source
+key can replace stored commit, package, and advisory details and leave severity
+`unknown`.
 
-## Try it in Codex
+If the Cloud repository publisher requires a reported severity, the preview
+excludes unscored findings. Local imports and the private inbox can retain them.
 
-> Preview the Endor Labs findings in `../reports/endor-findings.json` for this
-> repository. Show me the finding UUIDs, affected packages or files, and any
-> exclusions. Stop before saving or publishing.
+## Quick start
 
-<a id="quick-start"></a>
-
-## Preview in the terminal
-
-Verify the repository and scan context in Endor. A project UUID alone can't
-confirm the repository. Use one Finding, an array of complete Findings, or an
-[export](#export-from-endor) with `list.objects`.
-
-From the repository root, replace the path, namespace, and project UUID.
-This example uses the default branch. Reuse the same key for later imports.
-
-```sh
-codex-security publish findings ../reports/endor-findings.json \
-  --to local --repository . --provider endor \
-  --source-key YOUR_NAMESPACE/PROJECT_UUID/main --dry-run --format json
-```
-
-Check the repository, source key, and exclusions. If you selected specific
-UUIDs, each should appear once in `findings[].source_finding_id`, with no
-extras or exclusions. Then [save locally or publish to Cloud](README.md#save-or-publish-and-verify).
-
-## Export from Endor
-
-Sign in with `endorctl` and use a private temporary directory outside the
-repository. Set your namespace and project UUID. For a different scan context,
-change the filter and the preview's source key. Keep `--list-all` and omit
-`--field-mask` to collect all pages and fields.
+In Endor, verify that the project and scan context match your checkout. A
+project UUID alone doesn't establish that link. From the checkout root, set the
+namespace and project UUID for this default-branch example.
 
 ```sh
 namespace=YOUR_NAMESPACE
 project=PROJECT_UUID
+source_key="$namespace/$project/main"
+```
+
+For repeat imports, reuse the previous preview's exact source key.
+
+**Saved report.** Set `report` to a private file outside the checkout. It can
+contain one Finding, an array of Findings, or a complete JSON response with
+`list.objects`. For selected UUIDs, save just those complete Findings in an array.
+
+```sh
+report=/private/path/endor-findings.json
+```
+
+**Export from Endor.** Sign in to your namespace with `endorctl`. Use a
+private temporary directory outside the checkout. For another scan context,
+change both the filter and the source key. The Endor Labs Agent Kit can find
+UUIDs for a selection.
+[Agent Kit](https://github.com/endorlabs/ai-plugins/tree/main/plugins/codex/endor-labs-agent-kit) · [Filter syntax](https://docs.endorlabs.com/developers-api/rest-api/using-the-rest-api/filters#values)
+
+```sh
 filter="context.type==CONTEXT_TYPE_MAIN and spec.project_uuid==\"$project\""
 # For selected UUIDs, uncomment and replace the example IDs.
 # filter="$filter"' and uuid in ["UUID_A","UUID_B"]'
+report=
 out=$(mktemp -d) &&
   endorctl api list --resource Finding --namespace "$namespace" \
     --filter "$filter" --list-all --output-type json > "$out/endor-findings.tmp" &&
   mv "$out/endor-findings.tmp" "$out/endor-findings.json" &&
-  printf '%s\n' "$out/endor-findings.json"
+  report="$out/endor-findings.json"
 ```
 
-Use the printed report path in the preview. The Agent Kit can find UUIDs.
-[CLI reference](https://docs.endorlabs.com/developers-api/cli/commands/api) · [Agent Kit](https://github.com/endorlabs/ai-plugins/tree/main/plugins/codex/endor-labs-agent-kit) · [Filter syntax](https://docs.endorlabs.com/developers-api/rest-api/using-the-rest-api/filters#values)
+Keep `--list-all` to fetch every page. Omit `--field-mask` to keep every field.
+[Endor CLI API](https://docs.endorlabs.com/developers-api/cli/commands/api)
+
+**Preview the report.**
+
+```sh
+codex-security publish findings "$report" --to local --repository . \
+  --provider endor --source-key "$source_key" --dry-run --format json
+```
+
+Check the repository, source key, findings and exclusions. For selected UUIDs,
+verify that `findings[].source_finding_id` lists each requested UUID once and
+no others, and that `excluded` is empty. If the preview matches,
+[save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+New findings start as `not_assessed`. Upgrade recommendations, reachability
+and dismissals come from Endor.
 
 ## SARIF and repeat imports
 
-Reuse the same source key to update matching findings. A SARIF import with
-the same UUID, destination, and key can replace commit, package, and advisory
-details and leave severity `unknown`. Use separate keys to keep both formats.
-Findings omitted from later reports stay in the [local workbench](schema-guide.md).
+Native JSON keeps vulnerability and malware advisory IDs and aliases. When
+Endor supplies only the fully qualified dependency name, the import preserves
+that name, including its ecosystem and version. A branch scan uses its REF
+context ID. The source version's ref can also identify a tag or commit. If
+optional package or advisory details exceed Cloud's field or finding size
+limits, private imports use `security.findings.v1` to upload the reviewed
+fields and original Endor record together. The service must support that
+format for these findings. Retrying a saved import reuses its original upload.
 
-<details>
-<summary>Compare the evidence and check Cloud requirements</summary>
+The local workbench keeps findings omitted from later exports. Use a separate
+source key if you want to retain both formats' evidence for a finding.
+[Imported finding identity and evidence](schema-guide.md)
 
-- **Native JSON** keeps vulnerability and malware advisory IDs and aliases.
-  If Endor supplies only a full dependency name, it keeps the ecosystem and
-  version in that name. Branch scans use the REF context ID. The
-  source version's ref may identify a tag or commit.
-- **SARIF** uses the finding UUID as `source_finding_id` and the supplied
-  `finding-url` as `evidence.url`. A missing link is fine. An invalid one
-  excludes the result. Check `locations` for direct paths and SAST or Secrets
-  lines. The original evidence holds diagnostic levels, CVSS, and
-  indexed or base-relative paths. Repository URLs must match a comparable local
-  remote when available or the selected repository for a new Cloud submission.
-- **Cloud** can exclude unscored findings if the repository requires severity.
-  Local imports and the private inbox can keep them. For oversized optional
-  package or advisory fields, the private inbox must support
-  `security.findings.v1` to receive the reviewed fields and original record
-  together. Retries reuse the original upload.
+An invalid primary link excludes that SARIF result. A missing link is allowed.
 
-Endor supplies upgrade recommendations, reachability, and dismissals. New
-findings start as `not_assessed`.
-
-</details>
+For SARIF, `source_finding_id` is the Endor finding UUID and `evidence.url`
+is the vendor's `finding-url` when supplied. Use the URL to open the finding in
+Endor. Use `locations` for direct repository paths and reported SAST or
+Secrets lines. Look in the original evidence for diagnostic levels, CVSS and
+indexed or base-relative artifact references. If the report includes repository
+URLs, they must match a comparable local Git remote when available, or the
+selected repository for a new Cloud submission.

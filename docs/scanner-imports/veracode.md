@@ -1,66 +1,78 @@
 # Import Veracode Static Analysis findings
 
-Use Findings API pages for one application's policy flaws with
-`scan_type=STATIC`. Check that the application maps to a single Git repository.
-[Pipeline scans](https://docs.veracode.com/r/veracode_static_scan) use different
-flaw IDs.
+Import existing policy flaws from Findings API pages for one Veracode
+application. Use the application context and `scan_type=STATIC`.
 
-## Try it in Codex
+## Quick start
 
-> Preview the Veracode policy findings in `../reports/policy-findings.json`
-> for `https://github.com/example/project`. Show me the application, flaw IDs,
-> affected files, and skipped flaws. Stop before saving or publishing.
+Verify that the application maps to a single Git repository and open its checkout.
 
-<a id="quick-start"></a>
-
-## Preview in the terminal
-
-From the repository root, preview one complete [export](#export-findings-api-pages)
-as a page or array of pages, including HAL links and pagination fields.
-Replace the path, Git URL, and source key. The URL must match a comparable
-local remote when available or the selected Cloud repository. Reuse the key
-for this region, application, and scan context.
+**Saved report.** Set `report` to the complete Findings API page or array of
+pages for your selection. Preserve each page's HAL links and pagination fields.
 
 ```sh
-codex-security publish findings ../reports/policy-findings.json \
-  --to local --repository . \
+report=/private/path/policy-findings.json
+```
+
+**Export from Veracode.** You need Bash, `jq`, HTTPie with the Veracode HMAC
+plugin, and Veracode credentials with read access to the application and
+Results API. Configure the [export script](#export-findings-api-pages), then
+capture the path it prints when the export succeeds.
+
+```sh
+report=$(bash "/private/path/export-veracode.sh")
+```
+
+**Preview the report.** Use the verified Git URL and a source key for your
+region, application and scan context. The URL must match a comparable local
+remote when available, or the selected Cloud repository.
+
+```sh
+codex-security publish findings "$report" --to local --repository . \
   --provider veracode --source-repository-url https://github.com/example/project \
   --source-key veracode/region/application-guid/static \
   --dry-run --format json
 ```
 
-Check `applicationUrl` and `row.issue_id` under `evidence.source_data`. Review
-excluded flaws, then [save locally or publish to Cloud](README.md#save-or-publish-and-verify).
+In each finding's `evidence.source_data`, check `applicationUrl` and the
+native `row.issue_id`. Review any excluded flaws. Reuse this key for exports
+from the same application and context.
+[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 
-- Find the flaw by `issue_id` in the application at `applicationUrl`. The ID is
-  specific to the API origin, application, and context. Build numbers and
-  source lines can change.
-- Check `row.finding_details` against your source files. Module, file, and
-  line refer to the analyzed artifact. Verify fixes separately, even for
-  resolved flaws. Later exports keep omitted flaws in the workbench.
-- Titles use the category name, then the CWE name or ID. The original row
-  keeps severity (0–5), CWE, mitigation, and resolution. The
-  [Findings API](https://api.swaggerhub.com/apis/Veracode/veracode-findings_api_specification/2.1)
-  can return numeric CWEs, category names, or expanded objects. Numeric
-  category filters require category IDs in the rows.
-- For SDK replay, use provider `veracode` and keep `source_finding_id` and
-  `evidence.source_data` to verify the application and repository.
+A policy flaw is identified by its API origin, application, context, and native
+`issue_id`; build number, source line, CWE, and Pipeline flaw ID remain separate
+fields. Titles use the category name, falling back to the CWE name or ID when
+needed. Description and status come from the flaw, while the original row retains
+Veracode severity (0–5), CWE, mitigation, and resolution. The reader accepts
+numeric CWEs, category names, and expanded CWE or category objects from HAL
+exports. See the [Findings API schema](https://api.swaggerhub.com/apis/Veracode/veracode-findings_api_specification/2.1).
+
+If you export with a numeric category filter, the rows must include category
+IDs so the reader can verify the selection. To locate a flaw, use its
+`issue_id` in the application identified by `applicationUrl`. The module,
+file path and line in `row.finding_details` refer to the analyzed artifact.
+Check that path against the checkout before citing a source location.
+
+A Veracode resolution records upstream status. Assess the fix separately.
+The workbench keeps flaws omitted from later exports.
+`veracode static scan <package>` runs a new Pipeline Scan with different
+flaw IDs. The reader does not import Sandbox, SCA, DAST, policy summaries,
+converted SARIF, or multi-repository backlogs.
+[Veracode static scan](https://docs.veracode.com/r/veracode_static_scan)
+
+For SDK replay, use the `veracode` provider and keep each finding's original
+`source_finding_id` and `evidence.source_data`. The SDK uses them to check the
+application and repository.
 
 ## Export Findings API pages
 
-Use the application context. Sandbox, SCA, DAST, policy summaries, converted
-SARIF, and multi-repository backlogs are unsupported.
-
-<details>
-<summary>Export all pages with Bash, HTTPie, and jq</summary>
-
-Install the Veracode HMAC plugin for HTTPie. Use credentials with read access
-to the application and Results API. Export `VERACODE_APPLICATION_GUID` in your
-shell. Save this script outside the checkout as `export-veracode.sh`, set
-`api` to the application's regional API origin, and keep any filters the same
-across pages.
+Save this Bash script outside the checkout as `export-veracode.sh`. Export
+`VERACODE_APPLICATION_GUID` in your shell and set `api` in the script to the
+API origin for the application's region. The script uses HTTPie with the
+Veracode HMAC plugin and `jq`. Apply any Findings API filters in the request
+and keep the same selection on every page.
 
 ```bash
 set -eu
@@ -88,15 +100,7 @@ jq -s '.' "$out/pages.stream" > "$out/report.tmp" &&
   printf '%s\n' "$out/policy-findings.json"
 ```
 
-Use the path the script prints in the preview command.
-
-```sh
-bash "/private/path/export-veracode.sh"
-```
-
-Keep every page intact. The importer checks page counts, application, and
-selection in the HAL links. If the backlog changes during export, retry.
-
+Keep every page intact. The importer checks page counts, the application and
+the selection in the HAL links. If the backlog changes during pagination,
+collect the pages again.
 [Veracode Findings API](https://docs.veracode.com/r/c_findings_v2_intro) · [Policy and Pipeline conversion examples](https://github.com/veracode/veracode-pipeline-scan-results-to-sarif)
-
-</details>
