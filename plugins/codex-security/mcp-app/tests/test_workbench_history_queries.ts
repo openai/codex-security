@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve, win32 } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
 import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { open, openRaw } from "./workbench-database-fixture.ts";
+import { open } from "./workbench-database-fixture.ts";
 
 const { listRepositories, listGlobalFindings } = await importSource(
   "src/workbench/finding-index.ts",
@@ -45,9 +46,9 @@ function match(db: DatabaseSync, before: number, after: number, scans = ids) {
 
 async function history(t: TestContext, shared: boolean | "all" = false) {
   const root = await temporaryDirectory("history-queries-", true);
-  t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, "workbench.sqlite3");
   const db = open(t, path);
+  t.after(() => rm(root, { recursive: true, force: true }));
   const targets = ["needle-first", "needle-second", "unrelated"].map((name) =>
     join(root, name),
   );
@@ -493,12 +494,7 @@ test("only explained prior false positives become feedback, with later decisions
 
 test("absolute home-relative repository paths resolve through missing components, while relative paths stay unavailable", async (t) => {
   const { root, db, repositories } = await history(t);
-  const home = process.env.HOME;
-  process.env.HOME = root;
-  t.after(() => {
-    if (home === undefined) delete process.env.HOME;
-    else process.env.HOME = home;
-  });
+  t.after(replaceEnvironment({ HOME: root, USERPROFILE: root }));
   for (const [id, path, available] of [
     ["home", "~/missing/../needle-first", true],
     ["relative", ".", false],
@@ -527,6 +523,14 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
   assert.equal(
     scanStartKey("20260101T010000+010000.5"),
     scanStartKey("2025-12-31T23:59:59.500Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T010000.123456700+0100"),
+    scanStartKey("2026-07-01T00:00:00.1234567Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T010000.1234567+010000.1234568"),
+    scanStartKey("2026-06-30T23:59:59.9999999Z"),
   );
   for (const digits of ["", "123456", "000000000", "0".repeat(4999)]) {
     const earlier = "1970-01-01T00:00:00." + digits + "1z";
@@ -839,15 +843,20 @@ test("opening history repairs indexes for both target ownership keys", async (t)
   const { db, repositories, path } = await history(t);
   db.exec("DROP INDEX scans_by_target_path");
   await repositories();
-  const plan = openRaw(t, path)
-    .prepare(
-      "EXPLAIN QUERY PLAN SELECT target_device,target_inode,started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
-    )
-    .all("target", "path")
-    .map((row) => row.detail)
-    .join(" ");
-  for (const key of ["target_id", "target_path"])
-    assert.ok(plan.includes(key + "=?"), plan);
+  const verifier = new DatabaseSync(path);
+  try {
+    const plan = verifier
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT target_device,target_inode,started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
+      )
+      .all("target", "path")
+      .map((row) => row.detail)
+      .join(" ");
+    for (const key of ["target_id", "target_path"])
+      assert.ok(plan.includes(key + "=?"), plan);
+  } finally {
+    verifier.close();
+  }
 });
 
 test("scan activity ignores invalid dates and preserves fractional seconds before pagination", async (t) => {
