@@ -150,6 +150,7 @@ describe("CLI help", () => {
       "Integrations:",
       "bulk-scan",
       "install-hook",
+      "optimize-container",
       "--llms",
       "--llms-full",
     ])

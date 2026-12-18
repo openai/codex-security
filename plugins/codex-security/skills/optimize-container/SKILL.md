@@ -1,6 +1,6 @@
 ---
 name: optimize-container
-description: Explicitly request an experimental Dockerfile migration or a local demo using the Codex Security CLI.
+description: Optimize a Dockerfile and test replacement images, or run a local demo with the Codex Security CLI.
 ---
 
 # Optimize Container Image

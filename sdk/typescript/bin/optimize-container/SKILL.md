@@ -7,7 +7,7 @@ description: Optimize an application Dockerfile with multi-stage builds and non-
 
 Produce a reviewable Dockerfile change, reusable functional probes and measured results. Use this workflow in a disposable Linux Docker environment with Node.js 22+. It runs on the selected executor. It does not launch a hosted scan, change a deployment, or publish images.
 
-Only proceed when the user explicitly requests this experimental workflow. For a demo, run `codex-security optimize-container --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and checks that a non-root service can read orders created by the original service. One rejected candidate tries to rewrite an existing order. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
+Run only on explicit request. For a demo, run `codex-security optimize-container --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and checks that a non-root service can read orders created by the original service. One rejected candidate tries to rewrite an existing order. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
 
 ## Establish the workload
 
