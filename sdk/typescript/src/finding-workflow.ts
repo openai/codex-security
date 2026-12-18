@@ -1,6 +1,14 @@
-import { createHash } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { sha256Text } from "./contract-values.js";
+import {
+  workflowReceipt,
+  type WorkflowStages,
+  type WorkflowReceipts,
+  type DedupePendingWrite,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
+import { isWithin } from "./trusted-executable.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
+import { resolve } from "node:path";
 import { resolveTargetPath } from "./targets.js";
 import type { ScanOptions } from "./api.js";
 import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
@@ -9,18 +17,19 @@ import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import type { FindingSearchScope } from "./finding-retrieval.js";
+import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
   expandHome,
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
-  resolvePluginPython,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-export type WorkflowStage = "scan" | "publish" | "dedupe";
+export type { DedupePendingWrite } from "./workflow-receipts.js";
+export type WorkflowStage = keyof WorkflowReceipts;
 export interface WorkflowBinding {
   repositoryPath?: string;
   scanRequestDigest?: string;
@@ -33,20 +42,7 @@ export interface WorkflowBinding {
 export interface WorkflowState extends WorkflowBinding {
   id: string;
   recordedCost?: ScanCost | null;
-  stages: Record<
-    WorkflowStage,
-    {
-      status: "pending" | "running" | "failed" | "completed";
-      result?: unknown;
-      error?: string;
-      pendingWrite?: DedupePendingWrite;
-    }
-  >;
-}
-
-export interface DedupePendingWrite {
-  groups: string[][];
-  local?: { inputDigest: string; source: JsonObject; gitDisabled?: boolean };
+  stages: WorkflowStages;
 }
 
 interface SourceSnapshotOptions {
@@ -57,14 +53,7 @@ interface SourceSnapshotOptions {
 }
 
 export function workflowDigest(value: unknown): string {
-  const json = JSON.stringify(value, (_key, item: unknown) =>
-    item !== null && typeof item === "object" && !Array.isArray(item)
-      ? Object.fromEntries(
-          Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        )
-      : item,
-  );
-  return createHash("sha256").update(json).digest("hex");
+  return sha256Text(canonicalJson(value));
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
@@ -99,10 +88,12 @@ export function scanRequestDigest(
   repository?: string,
   legacyTelemetryContext?: ScanOptions["telemetryContext"],
 ): string {
+  // The retired interpreter no longer selects a runtime or changes the scan.
+  const { pythonPath: _, ...current } = config;
   const prepared = workflowOptions(options);
   const documents = options.knowledgeBaseSnapshot?.documents;
   return workflowDigest({
-    config,
+    config: current,
     options: {
       ...prepared,
       telemetryContext: legacyTelemetryContext,
@@ -143,9 +134,8 @@ export class FindingWorkflow {
     readonly id: string,
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly workbench: typeof runWorkbench = runWorkbench,
-    private readonly pythonPath?: string,
     private readonly selection: {
-      protectedRoot?: string;
+      protectedRoot?: WorkbenchCommandOptions["protectedRoot"];
       workbenchOptions?: WorkbenchCommandOptions;
     } = {},
   ) {
@@ -156,15 +146,13 @@ export class FindingWorkflow {
   }
 
   async protectArtifacts(scanDir: string): Promise<void> {
-    const path = relative(
-      await canonicalizeModelSafePath(scanDir),
-      await canonicalizeModelSafePath(
-        codexSecurityStateDirectory(this.environment),
-      ),
-    );
     if (
-      path === "" ||
-      (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`))
+      isWithin(
+        await canonicalizeModelSafePath(scanDir),
+        await canonicalizeModelSafePath(
+          codexSecurityStateDirectory(this.environment),
+        ),
+      )
     ) {
       throw new CodexSecurityError(
         "Workflow state must be outside the sealed scan artifacts.",
@@ -173,11 +161,12 @@ export class FindingWorkflow {
   }
 
   async get(): Promise<WorkflowState | null> {
-    return (await this.command({ action: "get" })) as WorkflowState | null;
+    const { workflow } = await this.request("get");
+    return workflow === null ? null : this.decode(workflow);
   }
 
-  async bind(binding: WorkflowBinding): Promise<WorkflowState> {
-    return (await this.command({ action: "bind", binding }))!;
+  bind(binding: WorkflowBinding): Promise<WorkflowState> {
+    return this.command("bind", { binding });
   }
 
   async bindScan(
@@ -185,48 +174,65 @@ export class FindingWorkflow {
     config: CodexSecurityConfig,
     options: ScanOptions,
   ): Promise<WorkflowState> {
-    // Preserve a stored documents-only digest when this request reproduces it.
+    // Only reuse an older binding when this request reproduces its original digest.
+    const { pythonPath, ...current } = config;
+    const request = workflowOptions(options);
     const saved =
-      options.knowledgeBaseSnapshot && (await this.get())?.scanRequestDigest;
+      (pythonPath !== undefined || options.knowledgeBaseSnapshot) &&
+      (await this.get())?.scanRequestDigest;
     const digest =
       saved &&
-      saved ===
-        scanRequestDigest(config, options, undefined, options.telemetryContext)
+      (saved === workflowDigest({ config, options: request }) ||
+        (options.knowledgeBaseSnapshot &&
+          saved ===
+            scanRequestDigest(
+              config,
+              options,
+              undefined,
+              options.telemetryContext,
+            )))
         ? saved
-        : workflowDigest({ config, options: workflowOptions(options) });
+        : workflowDigest({ config: current, options: request });
     return this.bind({ repositoryPath, scanRequestDigest: digest });
   }
 
-  async begin(stage: WorkflowStage): Promise<WorkflowState> {
-    return (await this.command({ action: "begin", stage }))!;
+  begin(stage: WorkflowStage): Promise<WorkflowState> {
+    return this.command("begin", { stage });
   }
 
-  async complete(
-    stage: WorkflowStage,
-    result: unknown,
+  complete<S extends WorkflowStage>(
+    stage: S,
+    result: WorkflowReceipts[S],
   ): Promise<WorkflowState> {
-    return (await this.command({ action: "complete", stage, result }))!;
+    return this.command("complete", { stage, result });
   }
 
-  async fail(
-    stage: WorkflowStage,
+  async fail<S extends WorkflowStage>(
+    stage: S,
     error: unknown,
-    result?: unknown,
+    result?: WorkflowReceipts[S],
   ): Promise<void> {
-    await this.command({
-      action: "fail",
+    await this.command("fail", {
       stage,
       error: errorMessage(error),
-      ...(result === undefined ? {} : { result }),
+      result,
     }).catch(() => undefined);
   }
 
-  async run<T>(stage: WorkflowStage, operation: () => Promise<T>): Promise<T> {
+  async run<S extends "publish" | "dedupe">(
+    stage: S,
+    operation: (receipt: WorkflowStages[S]) => Promise<WorkflowReceipts[S]>,
+  ): Promise<WorkflowReceipts[S]> {
     const state = await this.begin(stage);
-    if (state.stages[stage].status === "completed")
-      return state.stages[stage].result as T;
+    const saved: {
+      [K in WorkflowStage]:
+        | { status: "completed"; result: WorkflowReceipts[K] }
+        | { status: "pending" | "running" | "failed" };
+    } = state.stages;
+    const receipt = saved[stage];
+    if (receipt.status === "completed") return receipt.result;
     try {
-      const result = await operation();
+      const result = await operation(state.stages[stage]);
       await this.complete(stage, result);
       return result;
     } catch (error) {
@@ -235,14 +241,13 @@ export class FindingWorkflow {
     }
   }
 
-  async completeScan(
+  completeScan(
     artifacts: ScanArtifacts,
     scanDir: string,
-    result: unknown,
+    result: ScanMetadata,
     mode: "replay" | "fresh",
   ): Promise<WorkflowState> {
-    return (await this.command({
-      action: "complete",
+    return this.command("complete", {
       stage: "scan",
       result,
       binding: {
@@ -251,12 +256,14 @@ export class FindingWorkflow {
         artifactDigest: scanArtifactDigest(artifacts),
       },
       replay: mode === "replay",
-    }))!;
+    });
   }
 
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
-    return { scan: scan as JsonObject, recipe };
+    if (!isRecord(scan))
+      throw new CodexSecurityError("Invalid registered workflow scan.");
+    return { scan, recipe };
   }
 
   async sourceSnapshot(
@@ -271,60 +278,53 @@ export class FindingWorkflow {
     repository: string,
     options: SourceSnapshotOptions = {},
   ): Promise<JsonObject | null> {
-    return (
-      await this.request({
-        action: "source",
-        repository,
-        ...(options.optional ? { optional: true } : {}),
-        ...(options.gitDisabled ? { gitDisabled: true } : {}),
-        ...(options.evidence ? { evidence: true } : {}),
-        ...(options.privateStatePaths?.length
-          ? { privateStatePaths: options.privateStatePaths }
-          : {}),
-      })
-    )["source"] as JsonObject | null;
+    const { source } = await this.request("source", { ...options, repository });
+    if (source === null && options.optional) return null;
+    if (!isRecord(source))
+      throw new CodexSecurityError("Invalid workflow source snapshot.");
+    return source;
   }
 
   async getReview(key: string): Promise<unknown> {
-    return (await this.request({ action: "get-review", key }))["review"];
+    return (await this.request("get-review", { key }))["review"];
   }
 
   async saveReview(
     key: string,
     binding: object,
     result: unknown,
-    options: { replace?: boolean } = {},
+    { replace }: { replace?: boolean } = {},
   ): Promise<void> {
-    await this.request({
-      action: "save-review",
-      key,
-      binding,
-      result,
-      ...(options.replace ? { replace: true } : {}),
-    });
+    await this.request("save-review", { key, binding, result, replace });
   }
 
   async prepareDedupe(
-    result: unknown,
+    result: WorkflowReceipts["dedupe"],
     pendingWrite: DedupePendingWrite,
   ): Promise<void> {
-    await this.command({
-      action: "prepare-dedupe",
+    await this.command("prepare-dedupe", {
       stage: "dedupe",
       result,
       pendingWrite,
     });
   }
 
-  private async command(payload: object): Promise<WorkflowState | null> {
-    const result = await this.request(payload);
-    return result["workflow"] as unknown as WorkflowState | null;
+  private async command(action: string, payload: object) {
+    const { workflow } = await this.request(action, payload);
+    return this.decode(workflow);
   }
 
-  private async request(payload: object): Promise<JsonObject> {
-    return await this.call(
+  private decode(value: unknown): WorkflowState {
+    const saved = workflowReceipt.safeParse(value);
+    if (!saved.success || saved.data.id !== this.id)
+      throw new CodexSecurityError("Invalid saved findings workflow receipt.");
+    return saved.data;
+  }
+
+  private request(action: string, payload?: object): Promise<JsonObject> {
+    return this.call(
       ["finding-workflow"],
-      JSON.stringify({ id: this.id, ...payload }),
+      JSON.stringify({ ...payload, action, id: this.id }),
     );
   }
 
@@ -334,11 +334,7 @@ export class FindingWorkflow {
   ): Promise<JsonObject> {
     this.options ??= (async () => ({
       pluginRoot: await bundledPluginRoot(),
-      python: await resolvePluginPython({
-        environment: this.environment,
-        configuredPath: this.pythonPath,
-        protectedRoot: this.selection.protectedRoot,
-      }),
+      protectedRoot: this.selection.protectedRoot,
       environment: workbenchEnvironment(this.environment),
       failureMessage: "Could not save or resume the findings workflow",
     }))();

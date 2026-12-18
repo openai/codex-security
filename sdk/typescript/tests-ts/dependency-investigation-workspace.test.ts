@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
-import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";

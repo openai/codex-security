@@ -1,0 +1,163 @@
+// Pin directories with chdir in a separate process. Only open changed files,
+// and feed Git the checked handles rather than asking it to reopen their paths.
+import { execFileSync } from "node:child_process";
+import fs, { type BigIntStats } from "node:fs";
+
+type Identity = Pick<BigIntStats, "dev" | "ino">;
+const [source, metadata, device, inode, executable, hashLength] =
+  process.argv.slice(2);
+if (!source || !metadata || !device || !inode || !executable || !hashLength)
+  throw new Error("Missing candidate export arguments.");
+
+const flags =
+  fs.constants.O_RDONLY |
+  (fs.constants.O_NOFOLLOW || 0) |
+  (fs.constants.O_NONBLOCK || 0);
+const stat = (name: string) =>
+  fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+const same = (a: Identity, b: Identity) =>
+  a.dev === b.dev && a.ino === b.ino && a.ino !== 0n;
+
+function changed(): never {
+  throw new Error("Candidate checkout changed while exporting its patch.");
+}
+
+function checkDirectory(expected: Identity) {
+  const current = stat(".");
+  if (!current?.isDirectory() || !same(current, expected)) changed();
+}
+
+function git(args: string[], input?: number | Buffer | string) {
+  const fd = typeof input === "number";
+  const bytes = execFileSync(
+    executable!,
+    [
+      "--no-replace-objects",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "--git-dir=" + metadata,
+      "--work-tree=" + source,
+      ...args,
+    ],
+    {
+      cwd: metadata,
+      windowsHide: true,
+      maxBuffer: Infinity,
+      stdio: [fd ? input : "pipe", "pipe", "pipe"],
+      input: fd ? undefined : input,
+    },
+  );
+  return new TextDecoder("utf8", { fatal: true }).decode(bytes);
+}
+
+function nested(): never {
+  throw new Error("The patch cannot export nested Git repositories.");
+}
+
+function blob(path: string, name: string, entry: BigIntStats) {
+  if (entry.isSymbolicLink()) {
+    const target = fs.readlinkSync(name, { encoding: "buffer" });
+    return "120000 " + git(["hash-object", "-w", "--stdin"], target).trim();
+  }
+  if (!entry.isFile()) throw new Error("Unsupported candidate file: " + path);
+  const input = fs.openSync(name, flags);
+  try {
+    const opened = fs.fstatSync(input, { bigint: true });
+    if (!opened.isFile() || opened.ino !== entry.ino) changed();
+    if (!same(opened, entry)) {
+      // Windows can number the device differently for a path and a handle.
+      const current = stat(name);
+      if (process.platform !== "win32" || !current || !same(current, entry))
+        changed();
+      const reference = fs.openSync(name, flags);
+      try {
+        if (!same(opened, fs.fstatSync(reference, { bigint: true }))) changed();
+      } finally {
+        fs.closeSync(reference);
+      }
+    }
+    const oid = git(
+      ["hash-object", "-w", "--stdin", "--path=" + path],
+      input,
+    ).trim();
+    const after = fs.fstatSync(input, { bigint: true });
+    if (
+      entry.size !== opened.size ||
+      entry.mtimeNs !== opened.mtimeNs ||
+      entry.ctimeNs !== opened.ctimeNs ||
+      after.size !== opened.size ||
+      after.mtimeNs !== opened.mtimeNs ||
+      after.ctimeNs !== opened.ctimeNs
+    )
+      changed();
+    return (opened.mode & 0o100n ? "100755 " : "100644 ") + oid;
+  } finally {
+    fs.closeSync(input);
+  }
+}
+
+function indexEntry(path: string, parts: string[], i = 0): string | undefined {
+  const name = parts[i]!;
+  const entry = stat(name);
+  if (!entry) return;
+  if (i === parts.length - 1) {
+    if (entry.isDirectory()) return;
+    const record = blob(path, name, entry);
+    const current = stat(name);
+    if (!current || !same(current, entry)) changed();
+    return record;
+  }
+  // A missing parent or a replacement file removes the old tracked children.
+  if (!entry.isDirectory()) return;
+  const parent = stat(".")!;
+  process.chdir(name);
+  checkDirectory(entry);
+  if (stat(".git")) nested();
+  const result = indexEntry(path, parts, i + 1);
+  process.chdir("..");
+  checkDirectory(parent);
+  return result;
+}
+
+const identity = { dev: BigInt(device), ino: BigInt(inode) };
+process.chdir(source);
+checkDirectory(identity);
+const paths = git([
+  "ls-files",
+  "--modified",
+  "--others",
+  "--exclude-standard",
+  "--deduplicate",
+  "-z",
+]);
+const removals: string[] = [];
+const updates: string[] = [];
+for (const path of paths.split("\0")) {
+  if (!path) continue;
+  // Git reports an untracked repository as a single directory ending in /.
+  if (path.endsWith("/")) nested();
+  const parts = path.split("/");
+  if (
+    parts.some(
+      (part) =>
+        !part ||
+        part === "." ||
+        part === ".." ||
+        part.toLowerCase() === ".git" ||
+        (process.platform === "win32" && /[\\:]/u.test(part)),
+    )
+  )
+    throw new Error("Unsafe candidate path: " + path);
+  const record = indexEntry(path, parts);
+  if (record) updates.push(record + "\t" + path + "\0");
+  else
+    removals.push("0 " + "0".repeat(Number(hashLength)) + "\t" + path + "\0");
+}
+checkDirectory(identity);
+if (removals.length || updates.length)
+  git(
+    ["update-index", "-z", "--index-info"],
+    removals.join("") + updates.join(""),
+  );

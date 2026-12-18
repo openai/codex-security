@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { gitText } from "./shell.js";
 import { readJson, readJsonLines, writeJson } from "./json.js";
 import { reseal as resealArtifacts } from "./sealed-scan.js";
@@ -25,8 +24,7 @@ import {
   type NormalizedTarget,
 } from "../../src/targets.js";
 import { scanRequestDigest } from "../../src/finding-workflow.js";
-import { resolvePluginPython, runWorkbench } from "../../src/runtime.js";
-import { PYTHON } from "./security-policy.js";
+import { runWorkbench } from "../../src/runtime.js";
 import { loadContract } from "../../src/contract.js";
 import { workbenchCommand } from "./workbench-command.js";
 import { fakeResult } from "../cli-fixtures.js";
@@ -127,8 +125,7 @@ export async function registeredCampaignResult(
   const excludePaths = normalizeExcludedPaths(scan.excludePaths);
   const includePaths = target.kind === "paths" ? [...target.paths] : ["."];
   await mkdir(scanDir, { recursive: true, mode: 0o700 });
-  const python = await resolvePluginPython({ environment });
-  const workbench = workbenchCommand(python, () => environment);
+  const workbench = workbenchCommand(environment);
   const registered = await workbench(
     [
       "register-cli-scan",
@@ -203,17 +200,12 @@ export async function registeredCampaignResult(
     ]);
     // The fake scanner supplied a finished Deep result. Persist that
     // coordinator fixture before asking the real workbench to seal it.
-    execFileSync(
-      python,
-      [
-        "-I",
-        "-c",
-        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE deep_scan_runs SET status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?, completed_at=updated_at WHERE scan_id=?\", (sys.argv[2],sys.argv[3])); c.commit()",
-        join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
-        manifestPath,
-        scanId,
-      ],
-      { env: environment },
+    using db = new Database(
+      join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
+    );
+    db.run(
+      "UPDATE deep_scan_runs SET status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?, completed_at=updated_at WHERE scan_id=?",
+      [manifestPath, scanId],
     );
   }
   await workbench(["complete-scan", "--scan-id", scanId]);
@@ -265,7 +257,6 @@ export function createMultiscanFixtures() {
       } else {
         await runWorkbench(
           {
-            python: PYTHON,
             pluginRoot: PLUGIN_ROOT,
             environment: {
               ...process.env,
@@ -445,8 +436,8 @@ export function createMultiscanFixtures() {
       if (prior && prior.id !== id) return;
       const timestamp = new Date().toISOString();
       database.run(
-        "INSERT OR IGNORE INTO workspaces (id, target_path, created_at, updated_at) VALUES (?, ?, ?, ?)",
-        [id, request.repository, timestamp, timestamp],
+        "INSERT OR IGNORE INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)",
+        [id, timestamp, timestamp],
       );
       database.run(
         `INSERT INTO scans (id, workspace_id, target_path, target_revision, target_id, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at, recipe_json, seal_manifest_digest)
