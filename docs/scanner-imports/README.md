@@ -1,12 +1,11 @@
 # Import external scanner findings
 
-Preview a scanner report with the CLI, then save the findings in the local
-workbench or send a supported report to Codex Security Cloud.
-
-In Codex, ask to import a saved report or fetch selected findings with an
-available CLI, API, or MCP connection. You can publish selected findings from
-the local workbench in a later session using their stored IDs and versions.
-[Walk through acquisition, local import, and publication in Codex](workbench.md)
+Preview a report from another scanner and save its findings locally. For
+supported report formats, you can also publish to Codex Security Cloud. Use the
+CLI directly, or
+[ask Codex to collect and import findings](workbench.md) through an available
+CLI, API, or MCP connection. Cloud-eligible findings saved locally can be
+published later using their stored IDs and versions.
 
 ## Choose your input
 
@@ -15,7 +14,7 @@ the local workbench in a later session using their stored IDs and versions.
 | Saved vendor report            | `codex-security findings import FILE --provider PROVIDER --source-key KEY --repository . --dry-run` previews the evidence. Remove `--dry-run` to save it.              |
 | Saved workbench import         | From the original checkout, run `cs findings imports`, then `cs findings upload --import-id ID --repository REPO --dry-run`.                                           |
 | Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
-| Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk and Sonar collectors. The Sonar collector can also replay its saved capture.                 |
+| Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk, Sonar and Tenzai collectors. The Sonar collector can also replay its saved capture.         |
 
 ## Choose your scanner
 
@@ -42,6 +41,7 @@ The guides cover local and Cloud imports unless a row limits its scope.
 | [GitHub code scanning](github-code-scanning.md)             | `github`      | Alerts selected for one repository and Git ref                                  |
 | [GitHub Dependabot](github-dependabot.md)                   | `github`      | Dependency alerts exported from one repository                                  |
 | [GitHub Security Advisories](github-security-advisories.md) | `github`      | Selected repository or global advisories                                        |
+| [ModelScan](modelscan.md)                                   | `modelscan`   | Saved model-file JSON report from a checkout-relative scan (local only)         |
 | [OpenGrep](opengrep.md)                                     | `opengrep`    | Native scan JSON, optionally gzip-compressed                                    |
 | [Semgrep](semgrep.md)                                       | `semgrep`     | CLI/CI JSON, SARIF, selected Guardian findings, or Platform Web API reports     |
 | [Snyk](snyk.md)                                             | `snyk`        | CLI JSON, plugin exports, SARIF, or monitored Code and Open Source issues       |
@@ -75,7 +75,7 @@ Ask it to preview the report with your configured model.
 > Endor findings the CLI would import and which it would skip. Stop there.
 
 If you selected specific findings, compare the preview with your selection.
-Check for missing, duplicate or unexpected occurrences. For OpenGrep, check
+Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelScan, check
 `report.errors` as well as exclusions, even when the findings list is empty.
 
 ## Save or publish and verify
@@ -86,9 +86,11 @@ from the preview for your destination](sonar.md#import-and-verify).
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
-**Send to Cloud.** Keep the file, provider,
-source key, and scanner options from your local preview. Run `cs findings upload` and pass the connected repository URL or Cloud ID to
-`--repository`. Preview again with `--dry-run --format json`. [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish)
+**Send to Cloud.** Check the [scanner table](#choose-your-scanner) for local-only
+readers. For a supported Cloud report, keep the file, provider, source key,
+and scanner options from the local preview. Run `cs findings upload` and pass the
+connected repository URL or Cloud ID to `--repository`, then preview again with
+`--dry-run --format json`. See [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish).
 
 Check the account, endpoint, repository, selected findings, and exclusions.
 The preview shows where your workspace will store the evidence. A

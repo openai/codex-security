@@ -1,14 +1,20 @@
 # Findings storage and deduplication
 
-Choose where the duplicate candidates and groups should live.
+Choose where Codex Security searches for duplicate candidates and stores reviewed
+groups:
 
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New
   embeddings and fresh reviews still need provider access.
-- **Independently operated endpoint.** To search a shared corpus, use a
-  [compatible findings endpoint](#compatible-endpoint-contract) that already
+- **Shared endpoint.** To search a shared corpus, use an independently
+  operated [compatible findings endpoint](#compatible-endpoint-contract) that already
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
+
+The local `serve` command and browser dashboard have been retired.
+Your existing databases and scan artifacts remain accessible. Run
+`cs scans list` from the repository to [find a saved scan](cli.md#scan-history-and-reruns),
+then use `cs scans show SCAN_ID` to inspect it.
 
 ## Deduplicate a scan
 
@@ -55,11 +61,10 @@ legacy Git target without a recorded checkout directory, set `CODEX_SECURITY_GIT
 to an absolute, trusted Git executable. If a saved checkout contains the
 available Git installation, select the scan by its explicit ID.
 
-For older history, use an absolute `PYTHON` path when selecting system Python.
 If Bun cannot locate a trusted Node.js helper, run local deduplication with
 Node.js.
 
-By default, candidates come from its manifest's `scan.target.targetId`. Use
+By default, candidates come from the scan manifest's `scan.target.targetId`. Use
 `--all-repositories` to search the whole selected database or service.
 
 ```typescript
@@ -169,12 +174,13 @@ By default, deduplication retrieves all candidate neighborhoods, screens them
 with `gpt-5.6-luna` at `xhigh`, then independently reviews nominated pairs with
 `gpt-5.6-sol` at `high`. The host's Codex `model` and `model_reasoning_effort`
 settings override these defaults for both stages. Provider selection uses the
-existing Codex configuration; embedding configuration is separate. Screening
-and pair-review permissions stay attached to their stages regardless of model name.
-Accepted pairs form groups only when no reviewed `DISTINCT` decision or refusal
-contradicts the group. Saved-scan pair reviews return a decision and rationale;
-they do not generate replacement findings. The host chooses representatives
-from the original records. Host-provided records reviews retain their full
+existing Codex configuration; configure embeddings separately. Screening and
+pair-review permissions stay attached to their stages regardless of model name.
+
+Accepted pairs form a group only when no reviewed `DISTINCT` decision or refusal
+contradicts it. For saved scans, pair reviews return a decision and rationale,
+not replacement findings; the host chooses representatives from the original
+records. Host-provided records reviews retain their full
 merged-finding contract.
 
 Local reviews receive the stored repository associations separately from the
@@ -195,13 +201,14 @@ For the built-in OpenAI provider, `OPENAI_API_KEY` or `CODEX_API_KEY` takes
 precedence over an existing sign-in. To keep using a sign-in, leave those keys
 unset and put the embedding credential in `CODEX_SECURITY_EMBEDDINGS_API_KEY`
 or a custom SDK embedding adapter. Review credentials are not sent to the
-findings service. Each review receives complete
-original findings and may inspect the approved local checkout. Reviews preserve
-severity and priority rather than reassessing them. The baseline filesystem is
+findings service.
+
+Each review receives complete original findings and may inspect the approved
+local checkout. It preserves severity and priority. The baseline filesystem is
 read-only and excludes credentials and Codex state. Screening denies approval
-requests; pair reviews use Codex's automatic approval reviewer. Web, plugins,
-and inherited MCP servers are disabled. Finding content and linked tickets do
-not authorize access to another target.
+requests. Pair reviews use Codex's automatic approval reviewer. Web, plugins,
+and inherited MCP servers are disabled. Findings and linked tickets do not
+authorize access to another target.
 
 Reviews are ephemeral and reuse Codex's configured SQLite storage. They do not
 rebuild a temporary copy of the caller's session history for every pair. Explicit
@@ -217,7 +224,10 @@ SDK callers can receive the same events through `onDiagnostic`. Observer
 failures do not interrupt reviews or discard completed results.
 
 Models must submit a validated decision. Invalid output and eligible transient
-failures are retried automatically; HTTP retries honor `Retry-After`.
+failures are retried automatically; HTTP retries honor `Retry-After` as a decimal
+integer in seconds or an HTTP date. Malformed values leave the normal backoff
+unchanged. For an absolute retry time, the SDK measures the delay from the
+response’s `Date` header when valid and falls back to the local clock otherwise.
 
 Cancellation, authentication/configuration errors, permanent HTTP errors, and
 required-source-access blockers are not retried. Refusals are not retried or
@@ -293,7 +303,7 @@ serial `review.run` requests on stdout. The SDK equivalent is
 `deduplicateRecords(input, { reviewRunner, signal })`. These entry points need
 no saved scan or findings service and perform no local model execution or
 persistence. The host supplies original observations and candidate links.
-See the [records protocol and Python example](dedupe-records.md).
+See the [records protocol and Node.js example](dedupe-records.md).
 
 ## Local embeddings and backups
 
@@ -457,7 +467,9 @@ moves to another origin, set `--findings-url` to its new base URL.
 | `POST` | `/v1/dedupe-groups`                     | A successful JSON acknowledgement, such as `{}`.                         |
 
 Publication sends `{findings, repositoryId}`. Candidate requests include either
-`repositoryId` or `allRepositories=true`. Group writes send
+`repositoryId` or `allRepositories=true`. The returned `finding.findingId` must
+match the requested ID. The SDK rejects mismatches and incomplete candidate
+records before starting reviews or saving groups. Group writes send
 `{groups: [[findingId, ...], ...]}`; repeated membership must be idempotent for
 workflow retries. Both POST endpoints must persist their writes before
 acknowledging them and return a JSON body. Supply your service’s base URL to use
@@ -519,8 +531,7 @@ console.log(result.duplicateGroups);
 
 ### Direct storage helpers
 
-Direct callers of the retired Python findings helpers can use the retained Node
-helpers from an installed plugin directory:
+To call the Node.js helpers directly, run commands in the installed plugin directory.
 
 ```bash
 scripts/launch_codex_security_mcp --helper list-stored-findings < request.json
@@ -548,14 +559,9 @@ these `payload` fields:
 | `list-dedupe-groups`        | `findingId`.                                                                                                                                                                                |
 | `local-dedupe`              | `action: "prepare"` with `findings`, `repositoryPath`, `anchorRepositoryId`, optional `repositoryId`, and `space`; or `action: "embed"` with `entries`, `space`, `model`, and `dimensions`. |
 
-Local embedding preparation and cache writes now use the bundled Node helper
-instead of `workbench_db.py local-dedupe`. Each embed entry contains `findingId`,
+The bundled Node.js `local-dedupe` helper prepares embeddings and writes the
+cache. Each embed entry contains `findingId`,
 the preparation response's `cacheKey`, and an `embedding` with `model` and
 `vector`. Preparation returns `cacheKeys` and `findingsToEmbed`; embedding returns
-an empty object. These operations use Node even when `PYTHON` is configured.
-Explicitly selected external plugins retain their Python workbench route.
-Saved-scan lookup and export still require Python, so the complete saved-scan
-deduplication workflow continues to need it.
-
-Retained scan commands such as `workbench_db.py list-findings` keep their existing
-interface.
+an empty object. From the installed plugin directory, use
+`node scripts/workbench_db.mjs list-findings --scan-id ID` to read a saved scan.

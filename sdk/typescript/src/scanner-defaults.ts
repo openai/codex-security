@@ -264,16 +264,10 @@ export async function resolveScannerDefaults(
     );
     const branch =
       root && !inferred
-        ? await gitOutput(
-            root,
-            ["branch", "--show-current"],
-            signal,
-            undefined,
-            undefined,
-            "utf8",
-            protectedRoot,
-            environment,
-          )
+        ? await gitOutput(root, ["branch", "--show-current"], signal, {
+            protectedRoots: protectedRoot,
+            sourceEnvironment: environment,
+          })
         : undefined;
     // Never store the report path, remote URLs, credentials or evidence in the mapping.
     const id = hash(

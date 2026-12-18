@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import modelscan from "../../../examples/modelscan/report.json";
 import tenzai from "../../../examples/tenzai/findings.json";
 import type { ExternalFindingsReader } from "../src/external-findings-read.js";
 import { detectScannerProvider } from "../src/scanner-detection.js";
@@ -48,6 +49,7 @@ const reports = {
   endor: [endorSarif(), { list: { objects: [endorFinding()] } }],
   github: [[importedAlert()], importedAdvisory(), [[githubDependabotAlert()]]],
   inspector: [{ findings: [inspectorPackageFinding()] }],
+  modelscan: [modelscan],
   semgrep: [semgrepSarif()],
   snyk: [snykJson(), snykPluginExport(), snykSarif()],
   sonar: [sonarCapture(repository), sonarCapture(repository).pages],

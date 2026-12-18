@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
+import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   type ExternalImportTarget,
@@ -17,6 +17,19 @@ import {
   text,
 } from "./scanner-import.js";
 
+const httpLink = /^(https?:\/\/)([^/?#]+)(\/[^?#]*)/i;
+const webAlert = /^\/([^/]+\/[^/]+)\/security\/dependabot\/(\d+)\/?$/i;
+const apiAlert =
+  /^\/(?:api\/v3\/)?repos\/([^/]+\/[^/]+)\/dependabot\/alerts\/(\d+)\/?$/i;
+
+function hasAlertPath(url: unknown) {
+  if (typeof url !== "string") return false;
+  const paths = [httpLink.exec(url)?.[3], URL.parse(url)?.pathname];
+  return paths.some(
+    (path) => path && (webAlert.test(path) || apiAlert.test(path)),
+  );
+}
+
 export function isGitHubDependabotAlert(
   value: unknown,
 ): value is Record<string, unknown> {
@@ -24,38 +37,52 @@ export function isGitHubDependabotAlert(
     isRecord(value) &&
     ("security_vulnerability" in value ||
       ("dependency" in value && "security_advisory" in value) ||
-      [value["url"], value["html_url"]].some(
-        (url) =>
-          typeof url === "string" &&
-          /^\/(?:[^/]+\/[^/]+\/security\/dependabot|(?:api\/v3\/)?repos\/[^/]+\/[^/]+\/dependabot\/alerts)\/\d+$/iu.test(
-            URL.parse(url)?.pathname ?? "",
-          ),
-      ))
+      hasAlertPath(value["url"]) ||
+      hasAlertPath(value["html_url"]))
   );
 }
 
-function webIdentity(url: string) {
-  const match =
-    /^(https?):\/\/([^/?#@\\\s]+)\/([^/?#]+\/[^/?#]+)\/security\/dependabot\/([1-9]\d*)$/iu.exec(
-      url,
-    );
-  if (!match || !githubRepositoryParts(match[3]!)) return null;
-  const parsed = URL.parse(url);
-  if (
-    !parsed ||
-    (parsed.protocol === "http:" && isGitHubCloudHost(parsed.hostname))
-  )
-    return null;
-  const host = match[2]!.toLowerCase();
-  const repository = match[3]!.toLowerCase();
-  const origin = `${parsed.protocol}//${host}`;
-  const number = match[4]!;
-  const apiBase = isGitHubCloudHost(parsed.hostname)
-    ? `https://api.${host}`
+// Saved links may include a query, fragment or trailing slash. Keep the original
+// authority and path because URL parsing drops default ports and dot segments.
+function alertUrlIdentity(url: unknown) {
+  if (typeof url !== "string") return;
+  const link = httpLink.exec(url);
+  const path = link?.[3] ?? "";
+  const api = apiAlert.exec(path);
+  const route = api ?? webAlert.exec(path);
+  if (!link || !route) {
+    if (hasAlertPath(url))
+      throw new CodexSecurityError("Ambiguous Dependabot alert URL.");
+    return;
+  }
+  let host = link[2]!.toLowerCase();
+  if (api && /^\/repos\//i.test(path)) host = host.replace(/^api\./u, "");
+  const origin = link[1]!.toLowerCase() + host;
+  const parsed = URL.parse(origin);
+  if (!parsed || /[@\\\s]/u.test(host))
+    throw new CodexSecurityError("Dependabot html_url must identify a host.");
+  const cloud = isGitHubCloudHost(parsed.hostname);
+  const apiBase = cloud
+    ? `${parsed.protocol}//api.${host}`
     : `${origin}/api/v3`;
+  if (api && !url.toLowerCase().startsWith(`${apiBase}/repos/`)) return;
+  if (cloud && parsed.protocol === "http:")
+    throw new CodexSecurityError("GitHub Cloud alert URLs require HTTPS.");
+
+  const number = route[2]!;
+  if (number.startsWith("0") || !Number.isSafeInteger(Number(number)))
+    throw new CodexSecurityError("Invalid Dependabot alert URL number.");
+  // Decode ASCII once. Escaped separators and non-ASCII bytes remain invalid.
+  const slug = route[1]!.replace(/%[0-7][a-f\d]/gi, decodeURI);
+  if (!githubRepositoryParts(slug))
+    throw new CodexSecurityError(
+      "Dependabot url and html_url must identify a valid OWNER/REPO.",
+    );
+  const repository = slug.toLowerCase();
   const repositoryUrl = `${origin}/${repository}`;
   const apiRepo = `${apiBase}/repos/${repository}`;
   return {
+    url,
     repository,
     repositoryUrl,
     apiRepo,
@@ -66,59 +93,42 @@ function webIdentity(url: string) {
   };
 }
 
-// Normalized SDK evidence may link to either REST or the web UI.
-function alertUrlIdentity(url: unknown) {
-  if (typeof url !== "string") return null;
-  const web = webIdentity(url);
-  if (web) return web;
-  const api =
-    /^(https?:\/\/)([^/?#@\\\s]+)\/(api\/v3\/)?repos\/([^/]+\/[^/]+)\/dependabot\/alerts\/([1-9]\d*)$/iu.exec(
-      url,
-    );
-  if (!api) return null;
-  const host = api[3] ? api[2] : api[2]!.replace(/^api\./iu, "");
-  const parsed = webIdentity(
-    `${api[1]}${host}/${api[4]}/security/dependabot/${api[5]}`,
-  );
-  return parsed?.apiUrl === url.toLowerCase() ? parsed : null;
-}
-
-function checkSourceFamily(alert: Record<string, unknown>) {
+function checkSourceFamily({ source }: Record<string, unknown>) {
   if (
-    alert["source"] === "github-code-scanning" ||
-    alert["source"] === "github-security-advisory"
+    source === "github-code-scanning" ||
+    source === "github-security-advisory"
   )
-    throw new Error(
-      "Dependabot alert conflicts with its GitHub source family.",
-    );
+    throw new Error("Dependabot alert conflicts with its source family.");
 }
 
 function checkNativeClaims(
   alert: Record<string, unknown>,
-  occurrence: NonNullable<ReturnType<typeof webIdentity>>,
+  occurrence: NonNullable<ReturnType<typeof alertUrlIdentity>>,
 ) {
   if ("number" in alert && alert["number"] !== Number(occurrence.number))
-    throw new Error(
-      "Dependabot alert number must match the repository alert URL.",
+    throw new CodexSecurityError(
+      "Dependabot alert number must match the alert URL.",
     );
+  // The server hostname may be internationalized. Repository paths are ASCII.
+  function claim(value: unknown) {
+    const raw = text(value);
+    if (raw && /^\p{ASCII}+$/u.test(raw.replace(/^https?:\/\/[^/]+/iu, "")))
+      return raw.toLowerCase();
+  }
   if (
-    ("url" in alert &&
-      text(alert["url"])?.toLowerCase() !== occurrence.apiUrl) ||
-    ("html_url" in alert &&
-      text(alert["html_url"])?.toLowerCase() !== occurrence.htmlUrl)
+    ("url" in alert && claim(alert["url"]) !== occurrence.apiUrl) ||
+    ("html_url" in alert && claim(alert["html_url"]) !== occurrence.htmlUrl)
   )
-    throw new Error(
-      "Dependabot API url and html_url must identify the same host, repository and alert number.",
+    throw new CodexSecurityError(
+      "Dependabot API url and html_url must identify the same repository and alert number as the alert URL.",
     );
   if ("repository" in alert) {
     const declared = record(alert["repository"], "Dependabot repository");
     if (
-      text(declared["full_name"])?.toLowerCase() !== occurrence.repository ||
+      claim(declared["full_name"]) !== occurrence.repository ||
       ("html_url" in declared &&
-        text(declared["html_url"])?.toLowerCase() !==
-          occurrence.repositoryUrl) ||
-      ("url" in declared &&
-        text(declared["url"])?.toLowerCase() !== occurrence.apiRepo)
+        claim(declared["html_url"]) !== occurrence.repositoryUrl) ||
+      ("url" in declared && claim(declared["url"]) !== occurrence.apiRepo)
     )
       throw new Error(
         "Dependabot repository metadata conflicts with its alert URLs.",
@@ -132,18 +142,12 @@ function identity(alert: Record<string, unknown>) {
   if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1)
     throw new Error("Dependabot alert number must be a positive safe integer.");
   const url = requiredText(alert["html_url"], "Dependabot html_url");
-  const parsed = webIdentity(url);
+  const parsed = alertUrlIdentity(url);
   if (!parsed || parsed.number !== String(number))
-    throw new Error(
-      "Dependabot html_url must identify the repository and alert number.",
-    );
+    throw new Error("Dependabot html_url must identify the repository alert.");
   requiredText(alert["url"], "Dependabot API url");
   checkNativeClaims(alert, parsed);
-  return {
-    repositoryUrl: parsed.repositoryUrl,
-    sourceId: parsed.sourceId,
-    url,
-  };
+  return parsed;
 }
 
 export function dependabotRepository({
@@ -151,15 +155,11 @@ export function dependabotRepository({
   evidence: { source_data: sourceData, url },
 }: ExternalFinding): string | undefined {
   const native = isGitHubDependabotAlert(sourceData) ? sourceData : null;
-  const raw =
-    native &&
-    (alertUrlIdentity(native["html_url"]) ?? alertUrlIdentity(native["url"]));
-  const projected = alertUrlIdentity(url);
-  const occurrence = raw ?? projected;
-  const structuredId =
-    /^[^/]+\/[^/]+\/[^/]+\/(?:dependabot|code-scanning|security-advisory)\//u.test(
-      id,
-    );
+  // Check native claims against the saved link when present.
+  const occurrence =
+    alertUrlIdentity(url) ??
+    alertUrlIdentity(native?.["html_url"]) ??
+    alertUrlIdentity(native?.["url"]);
   if (!occurrence) {
     if (/^[^/]+\/[^/]+\/[^/]+\/dependabot\/[1-9]\d*$/u.test(id))
       throw new CodexSecurityError(
@@ -170,13 +170,11 @@ export function dependabotRepository({
   if (isRecord(sourceData)) checkSourceFamily(sourceData);
   if (native) checkNativeClaims(native, occurrence);
   // A caller may have stored this occurrence under an opaque ID before native imports existed.
-  if ((structuredId || id === "") && id !== occurrence.sourceId)
+  const structuredId =
+    /^[^/]+\/[^/]+\/[^/]+\/(?:dependabot|code-scanning|security-advisory)\//u;
+  if ((structuredId.test(id) || id === "") && id !== occurrence.sourceId)
     throw new CodexSecurityError(
       "The normalized source finding ID does not match the original Dependabot alert.",
-    );
-  if (raw && projected && raw.htmlUrl !== projected.htmlUrl)
-    throw new CodexSecurityError(
-      "The normalized alert URL does not match the original Dependabot alert.",
     );
   return occurrence.repositoryUrl;
 }
@@ -256,7 +254,7 @@ function evidence(alert: Record<string, unknown>, url: string) {
       );
   }
   const ghsa = requiredText(advisory["ghsa_id"], "Dependabot GHSA ID");
-  if (!GHSA_ID.test(ghsa))
+  if (!isGhsaId(ghsa))
     throw new Error("Dependabot security_advisory must identify a GHSA.");
   const affected = advisory["vulnerabilities"];
   if (
@@ -295,7 +293,7 @@ function evidence(alert: Record<string, unknown>, url: string) {
       if (!value) continue;
       if (
         (item["type"] === "GHSA" || /^GHSA-/iu.test(value)) &&
-        value.toUpperCase() !== ghsa.toUpperCase()
+        !isGhsaId(value, ghsa)
       )
         throw new Error(
           "Dependabot advisory identifiers disagree on the GHSA.",
