@@ -14,7 +14,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { dependencyRecordHash } from "../../sdk/typescript/dist/validation/attempt-store.js";
 import { selectedReceiptValue } from "../../sdk/typescript/dist/validation/evidence.js";
 import { modelEvidence, configureCase, summary } from "./case.mjs";
-import { proposePatch } from "./propose.mjs";
+import { checkExecutable, proposePatch } from "./propose.mjs";
 
 const cli = fileURLToPath(
   new URL("../../sdk/typescript/bin/codex-security.mjs", import.meta.url),
@@ -118,6 +118,7 @@ async function main() {
 
   const cve = positionals[0];
   const repo = realpathSync(o.repo);
+  if (o.review) checkExecutable();
   const { dir, evidence, action, state } = await check(cve, o);
   const target = evidence.target;
   configureCase(dir, evidence);

@@ -67,6 +67,22 @@ test("same detector works on another workload and separates another affected bui
   assert.equal(result.matches.at(-1).affectedVersion, true);
 });
 
+test("an unassessed version on another build cannot erase a target hit", () => {
+  const { inventory, response } = inputs();
+  const other = inventory.deployments[1];
+  other.version = "4.17.11-vendor.1";
+  const result = correlate(inventory, response);
+  assert.equal(result.activity, "reached");
+  assert.equal(result.search.coverage, "complete");
+  const excluded = result.matches.at(-1);
+  assert.equal(excluded.status, "excluded");
+  assert.equal(excluded.affectedVersion, null);
+  assert.match(excluded.reason, /version separately/);
+
+  inventory.targetDigest = other.digest;
+  assert.throws(() => validateInventory(inventory), /Invalid lodash version/);
+});
+
 test("only identical records are deduplicated, ambiguous request or record IDs cannot prove access", () => {
   for (const mutation of [
     { ref: "app-copy" },

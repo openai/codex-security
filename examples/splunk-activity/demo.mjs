@@ -219,7 +219,7 @@ if (values.help) console.log(usage);
 else {
   // Keep inherited Git selectors from redirecting the fixture's commit.
   for (const key of Object.keys(process.env))
-    if (/^(GIT_|SPLUNK_)/.test(key)) delete process.env[key];
+    if (/^(GIT_|SPLUNK_)/i.test(key)) delete process.env[key];
   const rl = values.interactive
     ? createInterface({ input: process.stdin, output: process.stdout })
     : undefined;

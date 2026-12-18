@@ -66,7 +66,7 @@ export function validateScope(scope) {
 // Other advisories require an independent assessment of version and reachability.
 function affectedVersion(cve, component, version) {
   if (cve !== plan.case || component !== "lodash") return null;
-  check(version, lodashVersion, "lodash version");
+  if (!lodashVersion.test(version)) return null;
   const [major, minor, patch] = version.split(".").map(Number);
   return (
     major < 4 || (major === 4 && (minor < 17 || (minor === 17 && patch < 12)))
@@ -115,6 +115,8 @@ export function validateInventory({
   if (targets.length !== 1)
     throw new Error("Expected exactly one target deployment");
   const [target] = targets;
+  if (cve === plan.case && rule.package === "lodash")
+    check(target.version, lodashVersion, "lodash version");
   if (affectedVersion(cve, rule.package, target.version) === false)
     throw new Error("Target lodash version is outside the advisory range");
   if (utc(target.from) >= end || utc(target.until) <= start)
@@ -294,10 +296,13 @@ function classify(
       reason: "The handler event cannot be mapped to a unique deployment.",
     };
   const [build] = builds;
+  const affected = affectedVersion(cve, rule.package, build.version);
+  if (build !== target && affected === null)
+    match.reason = "Assess this build's dependency version separately.";
   return {
     ...match,
     build,
-    affectedVersion: affectedVersion(cve, rule.package, build.version),
+    affectedVersion: affected,
     status: build === target ? "reached" : "excluded",
   };
 }

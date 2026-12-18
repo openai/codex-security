@@ -13,6 +13,9 @@ const titles = new Map([
   ["unknown", "Target activity is unresolved"],
 ]);
 
+export const caseHeading =
+  "<b>Codex Security &nbsp;/&nbsp; Activity review</b>";
+
 function row(match, packageName) {
   const build = match.build;
   let status;
@@ -108,7 +111,7 @@ export function render({
 <style>${styles}</style>
 </head><body><main>
 <header>
-  <div class="bar"><b>Codex Security &nbsp;/&nbsp; Activity review</b>
+  <div class="bar">${caseHeading}
     <span>${sourceLabel}</span></div>
   <p><b>${html(evidence.cve)}</b> &nbsp;·&nbsp; ${html(target.service)} / ${html(target.environment)}</p>
   <h1>${title}</h1>

@@ -36,7 +36,8 @@ A handler hit can still justify faster remediation.
 
 ## Replay a scripted CLI investigation
 
-Use Node 24.2+, Git and a built checkout of this branch. See
+Use a [Node version supported by the SDK](../../sdk/typescript/package.json),
+such as 22.22.2 or 24.15+, Git and a built checkout of this branch. See
 [setup and tests](#setup-and-tests) for a fresh checkout.
 
 ```sh
@@ -107,7 +108,7 @@ or [search skill](https://github.com/splunk/splunk-agent-skills/blob/main/skills
 ## Setup and tests
 
 From the repository root, install the locked dependencies and build the SDK.
-The HTTPS tests use OpenSSL.
+The HTTPS tests use OpenSSL. The terminal approval test on Unix needs Python 3.
 
 ```sh
 pnpm --dir sdk/typescript install --frozen-lockfile

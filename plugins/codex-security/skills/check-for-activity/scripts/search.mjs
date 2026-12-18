@@ -146,7 +146,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
       if (
         !status ||
         !no(status.isFailed) ||
-        yes(status.isZombie) ||
+        (status.isZombie !== undefined && !no(status.isZombie)) ||
         !["DONE", "QUEUED", "PARSING", "RUNNING", "FINALIZING"].includes(
           status.dispatchState,
         )
@@ -162,7 +162,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
       !yes(status.isDone) ||
       !no(status.isFinalized) ||
       !no(status.eventIsTruncated) ||
-      yes(status.isPartial)
+      (status.isPartial !== undefined && !no(status.isPartial))
     )
       warnings.add("Splunk did not establish full completion.");
     if (
@@ -193,8 +193,16 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
         countOf(page.init_offset) !== offset ||
         !Array.isArray(page.results) ||
         page.results.length > count
-      )
+      ) {
+        // Even a rejected page can dispute a build named on an earlier page.
+        // If its records exceed the cap, we cannot isolate the conflict.
+        if (Array.isArray(page.results)) {
+          if (page.results.length > plan.max_count - offset)
+            rejectedRows.push(rejectedKeys(null));
+          else rejectedRows.push(...page.results.map(rejectedKeys));
+        }
         throw new Incomplete("Invalid Splunk result page.");
+      }
       for (const row of page.results) {
         const event = projectEvent(
           {

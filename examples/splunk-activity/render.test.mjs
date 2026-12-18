@@ -343,3 +343,29 @@ test("invalidating the session also revokes previous links", (t) => {
   assert.throws(attach, /evidence.json/);
   assert.doesNotMatch(page(), /proposal.diff|href="report.json"/);
 });
+
+test("attaching to the wrong directory preserves an unrelated page", (t) => {
+  const { write, page, attach } = previewCase(t);
+  write("index.html", "My own index");
+  assert.throws(attach, /Unrecognized index.html/);
+  assert.equal(page(), "My own index");
+});
+
+test("Git discovery errors cannot authorize writing a case", (t) => {
+  const { dir, write, attach } = previewCase(t);
+  write(".git", "invalid gitfile");
+  assert.throws(attach, /outside a worktree/);
+  assert.throws(() => readFileSync(join(dir, "index.html")), /ENOENT/);
+});
+
+test("Git status can hide modified caller source", (t) => {
+  for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+    const { repo, attach, page } = previewCase(t);
+    attach();
+    git(repo, "update-index", flag, "app.cjs");
+    writeFileSync(join(repo, "app.cjs"), "module.exports = {};");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    assert.throws(attach, /full checkout/);
+    assert.doesNotMatch(page(), /proposal.diff/);
+  }
+});

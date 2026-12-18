@@ -186,6 +186,8 @@ test("Splunk REST over verified loopback TLS", async (t) => {
     { dispatchState: "FAILED" },
     { dispatchState: "SKIPPED" },
     { isPartial: true },
+    { isPartial: "TRUE" },
+    { isZombie: "TRUE" },
     { isFinalized: true },
     { eventIsTruncated: "1" },
     { eventCount: 1 },
@@ -242,6 +244,38 @@ test("Splunk REST over verified loopback TLS", async (t) => {
           reached: 0,
           unresolved: 1,
         });
+      }
+    },
+  );
+
+  await t.test(
+    "a rejected page cannot hide a conflict with an earlier page",
+    async () => {
+      const { inventory } = fixtureInputs({
+        revision: "a".repeat(40),
+        scenario: "reached",
+      });
+      const first = page([
+        { ...handler, asset: "orders-a" },
+        ...batch.slice(1),
+      ]);
+      const conflict = { ...handler, asset: "orders-b" };
+      for (const last of [
+        page([conflict], 99),
+        page([conflict, handler], 100),
+        page([...Array(900).fill(row), conflict], 100),
+      ]) {
+        const live = await run(job, done(101), first, last);
+        assert.equal(live.complete, false);
+        assert.equal(live.results.length, 100);
+        assert.doesNotMatch(JSON.stringify(live), /DO_NOT_RETURN/);
+        const e = correlate(inventory, live);
+        assert.equal(e.search.coverage, "partial");
+        assert.equal(
+          e.matches.find((m) => m.request === "r1").status,
+          "unresolved",
+        );
+        assert.equal(e.activity, "unknown");
       }
     },
   );

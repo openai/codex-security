@@ -72,18 +72,29 @@ function fixture(t, child) {
 }
 
 test("proposal uses the pinned commit, excludes local secrets and includes new files", async (t) => {
-  const original = process.env.SPLUNK_TOKEN;
-  process.env.SPLUNK_TOKEN = "synthetic";
-  t.after(() => {
-    if (original === undefined) delete process.env.SPLUNK_TOKEN;
-    else process.env.SPLUNK_TOKEN = original;
-  });
+  const settings = {
+    SPLUNK_TOKEN: "synthetic",
+    CODEX_CLI_PATH: process.execPath,
+    OPENAI_BASE_URL: "https://provider.example.invalid/v1",
+    https_proxy: "http://proxy.example.invalid",
+  };
+  for (const [name, value] of Object.entries(settings)) {
+    const original = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
   const f = fixture(
     t,
     `
     import assert from 'node:assert/strict';
     import { existsSync, readFileSync, writeFileSync } from 'node:fs';
     assert.equal(process.env.SPLUNK_TOKEN, undefined);
+    assert.equal(process.env.CODEX_CLI_PATH, process.execPath);
+    assert.equal(process.env.OPENAI_BASE_URL, 'https://provider.example.invalid/v1');
+    assert.equal(process.env.https_proxy, 'http://proxy.example.invalid');
     assert.equal(existsSync('.env'), false);
     assert.equal(readFileSync(process.argv[3], 'utf8'), 'Review app');
     assert.deepEqual(process.argv.slice(4), ['--verification-mode','standard','--json']);
@@ -110,6 +121,19 @@ test("proposal uses the pinned commit, excludes local secrets and includes new f
   assert.equal(verification.evidence, "Synthetic regression check.");
   assert.match(diff, /-old/);
   assert.match(diff, /\+regression/);
+  f.check();
+});
+
+test("a relative Codex executable cannot be selected from the candidate", async (t) => {
+  const original = process.env.CODEX_CLI_PATH;
+  process.env.CODEX_CLI_PATH = "./tool";
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_CLI_PATH;
+    else process.env.CODEX_CLI_PATH = original;
+  });
+  const f = fixture(t, "");
+  await assert.rejects(f.run(), /absolute CODEX_CLI_PATH/);
+  assert.deepEqual(readdirSync(f.dir), []);
   f.check();
 });
 
@@ -145,12 +169,19 @@ for (const [name, change] of [
   ["another finding", "item.id = 'finding-2'"],
   ["another checkout", "report.repository = '../checkout'"],
   ["candidate edits", "writeFileSync('app', 'reverted')"],
+  [
+    "candidate edits hidden from git diff",
+    `execFileSync('git', ['update-index', '--assume-unchanged', 'app']);
+    writeFileSync('app', 'reverted');
+    execFileSync('git', ['diff', '--exit-code']);`,
+  ],
   ["modified finding", "writeFileSync(process.argv[3], 'Something else')"],
 ]) {
   test(`verification rejects ${name}`, async (t) => {
     const f = fixture(
       t,
       `
+      import { execFileSync } from 'node:child_process';
       import { writeFileSync } from 'node:fs';
       if (process.argv[2] === 'patch') {
         writeFileSync('app','new');
@@ -165,7 +196,7 @@ for (const [name, change] of [
     );
     await assert.rejects(
       f.run(),
-      /did not establish|Candidate or finding changed/,
+      /did not establish|Candidate or finding changed|assume-unchanged/,
     );
     assert.deepEqual(readdirSync(f.dir), []);
     f.check();

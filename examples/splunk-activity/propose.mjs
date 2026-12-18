@@ -9,8 +9,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { devNull } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  outsideGit,
+  requireVisibleIndex,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 
 const cli = fileURLToPath(
   new URL("../../sdk/typescript/bin/codex-security.mjs", import.meta.url),
@@ -24,6 +28,14 @@ function pickEnv(names) {
       .filter((name) => process.env[name] !== undefined)
       .map((name) => [name, process.env[name]]),
   );
+}
+
+// Validation, patching and verification all launch from different checkouts.
+// A relative executable can silently select a file supplied by the candidate.
+export function checkExecutable() {
+  const path = process.env.CODEX_CLI_PATH;
+  if (path && !isAbsolute(path) && !/^~[/\\]/.test(path))
+    throw new Error("Use an absolute CODEX_CLI_PATH for this investigation.");
 }
 
 // Provider diagnostics may contain secrets. Give actionable guidance without
@@ -87,12 +99,20 @@ function run(entrypoint, command, cwd, env, issue) {
         ...env,
         ...pickEnv([
           "CODEX_HOME",
+          "CODEX_CLI_PATH",
           "CODEX_SECURITY_STATE_DIR",
           "CODEX_API_KEY",
           "OPENAI_API_KEY",
+          "OPENAI_BASE_URL",
+          "NODE_USE_ENV_PROXY",
+          "ALL_PROXY",
           "HTTPS_PROXY",
           "HTTP_PROXY",
           "NO_PROXY",
+          "all_proxy",
+          "https_proxy",
+          "http_proxy",
+          "no_proxy",
           "NODE_EXTRA_CA_CERTS",
           "SSL_CERT_FILE",
         ]),
@@ -143,6 +163,7 @@ export async function proposePatch(
 ) {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) || !finding.trim())
     throw new Error("A full commit ID and a code finding are required.");
+  checkExecutable();
   dir = realpathSync(dir);
   repo = realpathSync(repo);
   const env = {
@@ -160,10 +181,7 @@ export async function proposePatch(
     GIT_CONFIG_GLOBAL: devNull,
     GIT_ALLOW_PROTOCOL: "file",
   };
-  if (
-    spawnSync("git", ["rev-parse", "--git-dir"], { cwd: dir, env }).status === 0
-  )
-    throw new Error("Choose a case directory outside Git repositories.");
+  outsideGit(dir);
 
   // Keep evidence outside the checkout and its parent directory. Fetch one
   // commit without other branches, history, ignored files or a configured remote.
@@ -207,6 +225,7 @@ export async function proposePatch(
     const verifyGit = checkout(candidate, repo, revision, env);
     verifyGit(["apply", "--index", "-"], diff);
     function requireSameCandidate() {
+      requireVisibleIndex(candidate);
       if (
         readFileSync(issue, "utf8") !== finding ||
         verifyGit(["rev-parse", "HEAD"]).toString().trim() !== revision ||

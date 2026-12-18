@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { render } from "./render.mjs";
+import { caseHeading, render } from "./render.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
@@ -87,6 +87,7 @@ const gitOptions = (cwd) => ({
   env: {
     PATH: process.env.PATH,
     SYSTEMROOT: process.env.SYSTEMROOT,
+    LC_ALL: "C",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: devNull,
     GIT_OPTIONAL_LOCKS: "0",
@@ -110,14 +111,34 @@ export function requirePinned(repo, revision) {
     )
   )
     throw new Error("Use a clean checkout at the exact deployment revision.");
+  requireVisibleIndex(repo);
 }
 
-function outsideGit(dir) {
-  if (
-    spawnSync("git", ["rev-parse", "--git-dir"], gitOptions(dir)).status === 0
-  )
+// Git status and diff skip tracked paths with these index flags.
+export function requireVisibleIndex(repo) {
+  const files = execFileSync("git", ["ls-files", "-v", "-z"], {
+    ...gitOptions(repo),
+    encoding: "utf8",
+    maxBuffer: Infinity,
+  });
+  if (/(?:^|\x00)[Shs] /.test(files))
+    throw new Error(
+      "Use a full checkout without skip-worktree or assume-unchanged entries.",
+    );
+}
+
+export function outsideGit(dir) {
+  const result = spawnSync("git", ["rev-parse", "--git-dir"], gitOptions(dir));
+  if (result.status === 0)
     throw new Error(
       "Keep the Splunk profile and case directory outside Git worktrees.",
+    );
+  if (
+    result.status !== 128 ||
+    !result.stderr.toString().startsWith("fatal: not a git repository (")
+  )
+    throw new Error(
+      "Git could not confirm the directory is outside a worktree.",
     );
 }
 
@@ -186,7 +207,7 @@ export async function check(cve, options) {
     throw new Error(usage);
   const token = process.env.SPLUNK_TOKEN;
   for (const name of Object.keys(process.env)) {
-    if (/^(SPLUNK_|GIT_)/.test(name)) delete process.env[name];
+    if (/^(SPLUNK_|GIT_)/i.test(name)) delete process.env[name];
   }
   const input = read(options.inventory);
   if (input.cve !== cve) throw new Error("CVE differs from inventory.");
@@ -356,12 +377,18 @@ function validateAttestation(record, e, v, hunts) {
 }
 
 export function attachSession(dir, repo) {
-  outsideGit(realpathSync(dir));
-  // Invalidate the previous decision even if a case file was removed or malformed.
-  publish(
-    dir,
-    "<!doctype html><title>Session unavailable</title>Session unavailable. Check the case files and reattach.",
-  );
+  dir = realpathSync(dir);
+  outsideGit(dir);
+  // Revoke stale links even if evidence was removed. A mistyped directory
+  // must not cause us to replace an unrelated page.
+  const unavailable =
+    "<!doctype html><title>Session unavailable</title>Session unavailable. Check the case files and reattach.";
+  if (lstatSync(join(dir, "index.html"), { throwIfNoEntry: false })) {
+    const page = caseBytes(dir, "index.html").toString();
+    if (page !== unavailable && !page.includes(caseHeading))
+      throw new Error("Select a case directory. Unrecognized index.html.");
+    publish(dir, unavailable);
+  }
   const evidence = caseBytes(dir, "evidence.json");
   const e = parseJson(evidence);
   const state = {

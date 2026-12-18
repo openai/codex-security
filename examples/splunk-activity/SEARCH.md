@@ -114,7 +114,10 @@ filters can silently exclude events even on a completed job.
 
 Reaching the cap, an early stop, diagnostics, inconsistent counts, missing
 pages or invalid records mark the search incomplete. Valid observations may
-survive an incomplete search. An empty incomplete search cannot support a
+survive an incomplete search. If a page has the wrong offset, is a preview
+or exceeds the requested size, its records can dispute earlier matches
+but cannot establish new ones. If they exceed the remaining record cap,
+all matches stay unresolved. An empty incomplete search cannot support a
 negative conclusion. Inspect warnings and the job in Splunk promptly because
 job IDs expire. For a busy route, rerun with narrower overlapping windows so
 that a request and its handler entry can occur together in at least one window.
