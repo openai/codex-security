@@ -1767,43 +1767,37 @@ describe("scan and patch workflow", () => {
     expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
   });
 
-  test.each(["replace", "append"] as const)(
-    "stops when a patch can %s a push destination",
-    async (change) => {
-      const f = await publicationFixtures(initialPatchFiles);
-      const other = join(dirname(f.remote), "other.git");
-      f.git("init", "--bare", "-q", other);
-      f.git("remote", "set-url", "--push", "origin", f.remote);
-      let contacted = false;
-      const result = await runWorkflow([...savedPatch, "--create-pr"], {
-        ...f,
-        onCodex: async (args, output, environment) => {
-          const status = await f.onCodex(args, output, environment);
-          f.git(
-            "remote",
-            "set-url",
-            "--push",
-            ...(change === "append" ? ["--add"] : []),
-            "origin",
-            other,
-          );
-          return status;
-        },
-        onRepositoryCommand: (cmd, args, cwd, options) => {
-          if (cmd !== "git" || args[0] === "push") {
-            contacted = true;
-            return "";
-          }
-          return runGitRepositoryCommand(cmd, args, cwd, options);
-        },
-      });
-      expect(result.exitCode, result.stderr).toBe(2);
-      expect(result.stderr).toContain("publication destination changed");
-      expect(contacted).toBe(false);
-      expect(f.git("branch", "--show-current")).toBe("main");
-      expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
-    },
-  );
+  test.each([
+    ["fetch URL", []],
+    ["push URL", ["--push"]],
+    ["list of push URLs", ["--push", "--add"]],
+  ] as const)("stops when a patch changes the origin %s", async (_, flags) => {
+    const f = await publicationFixtures(initialPatchFiles);
+    const other = join(dirname(f.remote), "other.git");
+    f.git("init", "--bare", "-q", other);
+    f.git("remote", "set-url", "--push", "origin", f.remote);
+    let contacted = false;
+    const result = await runWorkflow([...savedPatch, "--create-pr"], {
+      ...f,
+      onCodex: async (args, output, environment) => {
+        const status = await f.onCodex(args, output, environment);
+        f.git("remote", "set-url", ...flags, "origin", other);
+        return status;
+      },
+      onRepositoryCommand: (cmd, args, cwd, options) => {
+        if (cmd !== "git" || args[0] === "push") {
+          contacted = true;
+          return "";
+        }
+        return runGitRepositoryCommand(cmd, args, cwd, options);
+      },
+    });
+    expect(result.exitCode, result.stderr).toBe(2);
+    expect(result.stderr).toContain("publication destination changed");
+    expect(contacted).toBe(false);
+    expect(f.git("branch", "--show-current")).toBe("main");
+    expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
+  });
 
   test("rechecks the patch destination after provider lookup and on resume", async () => {
     const f = await publicationFixtures(initialPatchFiles);
