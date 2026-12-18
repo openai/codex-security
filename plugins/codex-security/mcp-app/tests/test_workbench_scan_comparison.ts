@@ -490,6 +490,44 @@ test("review exclusions match character classes, path separators, and literal br
     assert.equal(glob(name, pattern), expected, String(pattern));
 });
 
+test("SSH URLs decode repository paths once and SCP paths stay literal", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const project = repositoryOrigin("git@example.test:team/repo");
+  const literal = repositoryOrigin("git@example.test:team%2Frepo");
+  assert.ok(project && literal);
+  assert.notEqual(project, literal);
+  assert.equal(repositoryOrigin("ssh://example.test/team%2Frepo"), project);
+  assert.equal(repositoryOrigin("ssh://example.test/team%252Frepo"), literal);
+  assert.equal(repositoryOrigin("https://example.test/team/re%70o"), project);
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    project,
+  );
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    literal,
+  );
+  assert.equal(
+    repositoryOrigin("ssh://other.test%2F@example.test/team/repo"),
+    undefined,
+  );
+});
+
+test("HTTPS origin matching keeps escaped dot segments distinct", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const origin = (path: string) =>
+    repositoryOrigin("https://example.test/" + path);
+  for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
+    assert.notEqual(origin(`team/${segment}/repo`), origin("team/../repo"));
+    assert.notEqual(origin(`team/${segment}/repo`), origin("repo"));
+  }
+  assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
+  assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.notEqual(origin("team/%2e.git"), origin("team/."));
+  assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
+  assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
+});
+
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
   const { repositoryOrigin } = await importSource("src/repository-origin.ts");
   const project = repositoryOrigin("git@example.invalid:Org/project");
