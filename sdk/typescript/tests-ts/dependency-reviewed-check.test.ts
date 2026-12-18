@@ -4,7 +4,7 @@ import {
   reference,
   type ReviewClaim,
 } from "./support/dependency-review-fixture.js";
-import { byteBudget } from "../src/exploitability/schemas.js";
+import { byteBudget } from "../src/validation/schemas.js";
 import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
@@ -14,25 +14,25 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store";
+} from "../src/validation/attempt-store";
 import {
   createPremiseQueue,
   currentApproval,
   premiseKey,
   type PremiseRef,
-} from "../src/exploitability/analyzers/repository/review-queue";
+} from "../src/validation/analyzers/repository/review-queue";
 import {
   dependencyAgentPrompt,
   evidencePreviews,
-} from "../src/exploitability/investigation-session";
-import { renderDependencyReport } from "../src/exploitability/report/renderer";
-import { prepareDependencyReport } from "../src/exploitability/report/model";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
+} from "../src/validation/investigation-session";
+import { renderDependencyReport } from "../src/validation/report/renderer";
+import { prepareDependencyReport } from "../src/validation/report/model";
+import { renderDependencyReportMarkdown } from "../src/validation/report/text";
 import {
   runPreparedAnalyzers,
   type AnalyzerBatch,
   withDependencyCheckOutput,
-} from "../src/exploitability/check-output";
+} from "../src/validation/check-output";
 import {
   approveDependencyClaims,
   reportedDeployment,
@@ -40,18 +40,18 @@ import {
   validateDraftFinding,
   type Claim,
   type Proposal,
-} from "../src/exploitability/analyzers/repository/claims";
+} from "../src/validation/analyzers/repository/claims";
 import {
   DependencyInvestigationBlockedError,
   runReviewedDependencyCheck as runCheck,
   type ReviewedCheckOptions,
-} from "../src/exploitability/analyzers/repository/check";
+} from "../src/validation/analyzers/repository/check";
 import {
   commandEvidenceTool,
   createDependencyEvidenceCapture,
   investigationServer,
   type DependencyEvidenceRecord,
-} from "../src/exploitability/evidence-sources";
+} from "../src/validation/evidence-sources";
 
 function firstIssue(batch: AnalyzerBatch) {
   const issue = batch.vulnerabilities[0]!;
@@ -231,7 +231,7 @@ test("a rejected correction cannot hide the approved caller from a later disposi
         await expect(dismiss("secondary.js")).rejects.toThrow(
           "same scope and caller",
         );
-        await dismiss("app.js");
+        await dismiss("./app.js");
         return proposalJson();
       },
     },
@@ -372,11 +372,15 @@ test("reviewed trace and service citations keep their revision through publicati
       affectedVersion: true,
     }),
   ).rejects.toThrow(/trace/u);
-  site.path = "app.js";
+  site.path = "../app.js";
+  await expect(
+    validateDraftFinding({ ...context(f.path, scope), use: f.use }),
+  ).rejects.toThrow(/safe scan-relative/i);
+  site.path = "./app.js";
   f.use.proof.sink!.callSite.path = "./app.js";
   f.use.proof.conditions[0]!.citations[0]!.path = "./app.js";
   const evidence = [
-    { kind: "source" as const, path: "app.js", startLine: 2, endLine: 2 },
+    { kind: "source" as const, path: "./app.js", startLine: 2, endLine: 2 },
   ];
   const use = {
     ...f.use,
@@ -401,7 +405,7 @@ test("reviewed trace and service citations keep their revision through publicati
   );
   const saved = firstIssue(result).findings[0]!;
   expect(saved.trace?.[0]).toMatchObject({
-    site: { commit: f.revision },
+    site: { path: "app.js", commit: f.revision },
     argument: "request.body",
   });
   expect(saved.proof?.sink?.callSite).toMatchObject({
@@ -409,7 +413,7 @@ test("reviewed trace and service citations keep their revision through publicati
     commit: f.revision,
   });
   expect(saved.proof?.conditions[0]?.citations[0]?.path).toBe("app.js");
-  const expected = { ...evidence[0]!, commit: f.revision };
+  const expected = { ...evidence[0]!, path: "app.js", commit: f.revision };
   expect(saved.services?.[0]?.evidence[0]).toEqual(expected);
   for (const render of [
     renderDependencyReport,
@@ -776,11 +780,17 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     throw new Error("Unexpected lookup or model call");
   };
   await expect(
-    f.check({ sinks: [] }, { lookupPackage: unexpected, runAgent: unexpected }),
+    f.check(
+      { endpointScope: { sinks: [] } },
+      { lookupPackage: unexpected, runAgent: unexpected },
+    ),
   ).rejects.toThrow("at least one sink endpoint");
   await expect(
     f.check(
-      { vulnDescription: "Incorrect length validation.", sources: [] },
+      {
+        vulnDescription: "Incorrect length validation.",
+        endpointScope: { sources: [] },
+      },
       { runAgent: async () => proposalJson(f.use) },
     ),
   ).resolves.toMatchObject({
@@ -815,7 +825,10 @@ test("review gets the requested endpoints, resolved alias and opposing verdicts 
   const reason =
     "Reconcile the handler verdicts and exclude the unrelated inspect call.";
   const result = await f.check(
-    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      vulnDescription: "Incorrect length validation.",
+      endpointScope: { sources: ["handler"], sinks: ["decode"] },
+    },
     {
       runAgent: async ({ prompt }) => {
         const { claims, feedback, ...input } = agentInput(prompt);

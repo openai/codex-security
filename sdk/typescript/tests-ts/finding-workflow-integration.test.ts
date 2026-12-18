@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -165,9 +166,18 @@ function restoreLegacyWorkflow(
 test("a terminated workflow resumes the unfinished stage and reuses the completed stage", async () => {
   const { environment } = await fixture();
   const path = new URL("../src/finding-workflow.ts", import.meta.url).href;
+  const publish = {
+    status: "completed",
+    result: {
+      scanId: "scan",
+      repositoryId: "repo",
+      findingCount: 1,
+      findingIds: ["first"],
+    },
+  };
   const source = `import { FindingWorkflow } from ${JSON.stringify(path)};
 const workflow = new FindingWorkflow("interrupted");
-await workflow.run("publish", async () => ({ findingIds: ["first"] }));
+await workflow.run("publish", async () => (${JSON.stringify(publish.result)}));
 await workflow.run("dedupe", async () => {
   setInterval(() => {}, 1000);
   process.stdout.write("ready");
@@ -187,15 +197,19 @@ await workflow.run("dedupe", async () => {
     await child.exited;
   }
   const workflow = new FindingWorkflow("interrupted", environment);
-  const publish = { status: "completed", result: { findingIds: ["first"] } };
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
     dedupe: { status: "running" },
   });
-  expect(
-    (await workflow.run("publish", rejecting("Already published"))) as unknown,
-  ).toEqual(publish.result);
-  const result = { uniqueFindingIds: ["first"] };
+  expect(await workflow.run("publish", rejecting("Already published"))).toEqual(
+    publish.result,
+  );
+  const result = {
+    scanId: "scan",
+    uniqueFindingIds: ["first"],
+    duplicateGroups: [],
+    deduplicationStatus: "completed" as const,
+  };
   expect(await workflow.run("dedupe", async () => result)).toEqual(result);
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
@@ -267,6 +281,18 @@ test("a preview preserves a failed publication and a successful retry is reused"
     },
   });
   expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
+  using db = openWorkflowStore(environment);
+  for (const change of [
+    { findingIds: ids.map(() => "another-finding") },
+    { repositoryId: "another-repository" },
+  ]) {
+    db.query(
+      "UPDATE finding_workflows SET results_json = json_set(results_json, '$.publish', json(?)) WHERE id = ?",
+    ).run(JSON.stringify({ ...receipt, ...change }), options.workflowId);
+    await expect(
+      publishScanToCustomInternal(scanDir, options, dependencies),
+    ).rejects.toThrow("does not match the sealed scan");
+  }
   expect(posts).toBe(2);
 });
 
@@ -601,6 +627,22 @@ test.each([true, false])(
   },
 );
 
+test("replay never sends a saved group unrelated to the sealed scan", async () => {
+  const f = await groupWrite();
+  await f.run();
+  const state = (await f.workflow.get())!;
+  const groups = [...f.result.duplicateGroups, ["outside", "unrelated"]];
+  state.stages.dedupe = {
+    status: "failed",
+    error: "Interrupted",
+    result: { ...f.result, duplicateGroups: groups },
+    pendingWrite: { groups },
+  };
+  restoreLegacyWorkflow(f.environment, state);
+  await expect(f.run()).rejects.toThrow("sealed scan");
+  f.expectWrites(1);
+});
+
 test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();
@@ -614,8 +656,7 @@ test("an interrupted request replays a legacy pending write and prepares only th
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
-  delete (state.stages.dedupe.result as Partial<typeof f.result>)
-    .scanRepresentativeFindingIds;
+  delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
   restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();
@@ -695,15 +736,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     input,
   ) => {
     const payload = input ? JSON.parse(input) : {};
-    const review =
-      payload.action === "get-review" || payload.action === "save-review";
-    const result = await runWorkbench(
-      review
-        ? { ...options, python: join(repository, "unavailable-python") }
-        : options,
-      review ? ["finding-workflow-review"] : args,
-      input,
-    );
+    const result = await runWorkbench(options, args, input);
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };
@@ -827,3 +860,46 @@ test("source snapshots include revisions and ignored content without following d
     expect(await workflow.sourceSnapshot(repository)).toEqual(before);
   }
 });
+
+test("plain source snapshots ignore nested Git metadata and still track nested files", async () => {
+  const { environment, repository } = await fixture();
+  const nested = join(repository, "nested");
+  initGitFixture(nested, { "README.md": "initial\n" });
+  const workflow = new FindingWorkflow("nested-source", environment);
+  const snapshot = () =>
+    workflow.sourceSnapshot(repository, { gitDisabled: true });
+  const before = await snapshot();
+  expect(before["revision"]).toBe("unversioned");
+  expect(before["refsDigest"]).toBe(hash("sha256", ""));
+  await writeFile(join(nested, ".git", "runtime-cache"), "bookkeeping");
+  expect(await snapshot()).toEqual(before);
+  await writeFile(join(nested, "README.md"), "changed\n");
+  expect((await snapshot())["content"]).not.toBe(before["content"]);
+});
+
+test.skipIf(process.platform === "win32")(
+  "source snapshots bind non-UTF-8 packed refs unless Git is disabled",
+  async () => {
+    const { environment, repository } = await fixture();
+    initGitFixture(repository, { "README.md": "initial\n" });
+    const workflow = new FindingWorkflow("packed-refs", environment);
+    const initial = await workflow.sourceSnapshot(repository);
+    expect(initial["revision"]).toBe(git(repository, "rev-parse", "HEAD"));
+    const disabled = await workflow.sourceSnapshot(repository, {
+      gitDisabled: true,
+    });
+    await writeFile(
+      join(repository, ".git", "packed-refs"),
+      Buffer.from(
+        String(initial["revision"]) + " refs/heads/caf\xe9\n",
+        "latin1",
+      ),
+    );
+    const changed = await workflow.sourceSnapshot(repository);
+    expect(changed["revision"]).toBe(initial["revision"]);
+    expect(changed["refsDigest"]).not.toBe(initial["refsDigest"]);
+    expect(
+      await workflow.sourceSnapshot(repository, { gitDisabled: true }),
+    ).toEqual(disabled);
+  },
+);

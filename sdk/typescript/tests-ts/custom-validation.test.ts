@@ -635,8 +635,6 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -663,7 +661,6 @@ describe("custom validation", () => {
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
         {
-          python: python!,
           pluginRoot: PLUGIN_ROOT,
           environment: {
             PATH: process.env["PATH"],
@@ -700,7 +697,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {

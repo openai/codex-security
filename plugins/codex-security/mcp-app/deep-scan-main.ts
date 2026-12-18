@@ -1,31 +1,20 @@
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  savedScanCommand,
   PLUGIN_ROOT,
-  runWorkbench as runWorkbenchCommand,
+  runWorkbench,
 } from "./src/workbench-client.js";
-import { resolvePythonCommand } from "./src/python_command.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import { resolveDeepWorkerParentSandbox } from "./src/deep-scan/parent-sandbox.js";
 import { DeepScanCoordinatorRegistry } from "./src/deep-scan/registry.js";
 import { WorkbenchDeepScanStore } from "./src/deep-scan/store.js";
-import { deepRoleDigests } from "./src/deep-scan/templates.js";
 
 /** Private SDK entry point. The child process isolates each scan's environment. */
 export async function runCliDeepScan(): Promise<void> {
-  const runWorkbench = (
-    args: string[],
-    input?: string | Buffer,
-    options?: { workerInstructionDigest?: string; signal?: AbortSignal },
-  ) => runWorkbenchCommand(args, input, { isolatedPython: true, ...options });
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const registry = new DeepScanCoordinatorRegistry();
   const controller = new AbortController();
-  const store = new WorkbenchDeepScanStore(runWorkbench, {
-    pluginRoot: PLUGIN_ROOT,
-    roleDigests: deepRoleDigests,
-    signal: controller.signal,
-  });
   let scanId: string | undefined;
   const stop = () => {
     controller.abort();
@@ -49,6 +38,7 @@ export async function runCliDeepScan(): Promise<void> {
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);
+    const store = new WorkbenchDeepScanStore(runWorkbench, savedScanCommand);
     const parentSandbox = resolveDeepWorkerParentSandbox({
       _meta: {
         "codex/sandbox-state-meta": {
@@ -75,7 +65,6 @@ export async function runCliDeepScan(): Promise<void> {
         registry,
         runWorkbench,
         pluginRoot,
-        pythonCommand: await resolvePythonCommand(),
         ...(input.diagnosticsVersion === 1 &&
           process.send && {
             log: (event) => {
@@ -101,7 +90,6 @@ export async function runCliDeepScan(): Promise<void> {
       }) + "\n",
     );
   } finally {
-    controller.abort();
     const coordinator = scanId === undefined ? undefined : registry.get(scanId);
     registry.shutdown("cli_engine_closed");
     process.removeListener("SIGINT", stop);
