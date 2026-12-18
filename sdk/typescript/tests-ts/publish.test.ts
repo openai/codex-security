@@ -714,7 +714,7 @@ describe("direct Linear API publication", () => {
             issueId: id,
             get issue() {
               // Simulate an abrupt restart before the readback request.
-              process.exit(0);
+              return process.exit(0);
             },
           }),
         }) as unknown as LinearClient;
