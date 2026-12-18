@@ -663,8 +663,8 @@ export class ScanDashboard {
     if (previous) entry.recordedAt = previous.recordedAt;
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
-      const rows = (entries: TimedScanActivity[]) =>
-        this.#summaryLines(width, entries).length;
+      const rows = (entries: TimedScanActivity[], limit?: number) =>
+        this.#summaryLines(width, entries, limit).length;
       const newRows = rows([entry]);
       if (!previous) {
         // Count the append before evicting the oldest entry.
@@ -672,9 +672,19 @@ export class ScanDashboard {
       } else {
         const change = newRows - rows([previous]);
         if (change) {
-          const rowsAfter = rows(this.#activities.slice(existing + 1));
-          const topFromEnd = this.#scrollOffset + this.#activityRows();
-          if (rowsAfter < topFromEnd) {
+          const following = this.#activities.slice(existing + 1);
+          const viewportTop = () => this.#scrollOffset + this.#activityRows();
+          const limit = viewportTop();
+          let rowsAfter = rows(following, limit);
+          // A callback can scroll farther back while measuring the later entries.
+          if (rowsAfter === limit && viewportTop() > limit)
+            rowsAfter = rows(following);
+          const topFromEnd = viewportTop();
+          if (
+            this.#view === "activity" &&
+            this.#scrollOffset !== 0 &&
+            rowsAfter < topFromEnd
+          ) {
             // Changes above the viewport move its index but not its distance from the end.
             this.#scrollOffset = Math.max(
               0,
