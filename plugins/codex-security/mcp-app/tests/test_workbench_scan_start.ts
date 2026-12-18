@@ -170,6 +170,44 @@ test(
   },
 );
 
+test("a saved scan keeps its dependency review choice on retry", async (t) => {
+  const { command, targetPath, scanRoot } = await createWorkbenchFixture(t);
+  for (const selected of [true, false]) {
+    const workspaceId = randomUUID();
+    const fields = { workspaceId, targetPath, scope: ".", mode: "standard" };
+    await command("create-workspace", fields);
+    await command("save-workspace", fields);
+    const launch = (includeDependencies: boolean) =>
+      command("start-scan", { workspaceId, scanRoot, includeDependencies });
+    const { results } = await launch(selected);
+    assert.equal(results.includeDependencies, selected || undefined);
+    assert.equal((await launch(selected)).results.scanId, results.scanId);
+    await assert.rejects(launch(!selected), /different dependency review/);
+  }
+});
+
+test("native dependency review requires full Standard scope", async (t) => {
+  const { command, targetPath, scanRoot } = await createWorkbenchFixture(t);
+  await writePrivateFile(join(targetPath, "src", "fixture.ts"), "export {}");
+  for (const [mode, scope] of [
+    ["deep", "."],
+    ["standard", "src"],
+  ]) {
+    const workspaceId = randomUUID();
+    const fields = { workspaceId, targetPath, scope, mode };
+    await command("create-workspace", fields);
+    await command("save-workspace", fields);
+    await assert.rejects(
+      command("start-scan", {
+        workspaceId,
+        scanRoot,
+        includeDependencies: true,
+      }),
+      /full-repository Standard/,
+    );
+  }
+});
+
 test(
   "concurrent Deep admission binds consent to saved setup and live coordinator activity",
   linux,

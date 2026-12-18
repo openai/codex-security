@@ -5,6 +5,7 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Finding } from "./models.js";
+import { STANDALONE_REMEDIATION_EVIDENCE } from "./multi-pass/finding.js";
 
 export const FindingPatchSchema = z.object({
   occurrenceId: z.string(),
@@ -26,36 +27,20 @@ export type FindingVerification = z.infer<typeof FindingVerificationSchema>;
 
 export const VerificationModeSchema = z.enum(["static", "standard"]);
 
-/** Only the host can attach provider evidence, including the legacy field. */
-export function withoutValidationAssessments<T extends Record<string, unknown>>(
-  finding: T,
-): T {
-  if (
-    !Object.hasOwn(finding, "validationAssessments") &&
-    !Object.hasOwn(finding, "continuumAssessment")
-  )
-    return finding;
-  const clean = { ...finding };
-  delete clean["validationAssessments"];
-  delete clean["continuumAssessment"];
-  return clean;
-}
+export {
+  standaloneRemediationText,
+  withoutValidationAssessments,
+  STANDALONE_REMEDIATION_EVIDENCE,
+} from "./multi-pass/finding.js";
 
-export function standaloneRemediationText(input: string): string {
-  const json = input.trim();
-  if (!json.startsWith("{")) return input;
-  let finding: Record<string, unknown>;
-  try {
-    finding = JSON.parse(json);
-  } catch {
-    return input;
-  }
-  const clean = withoutValidationAssessments(finding);
-  return clean === finding ? input : JSON.stringify(clean);
+/** Only saved findings can carry a host-side assessment. */
+export function hasValidationAssessment(item: unknown): boolean {
+  return (
+    item !== null &&
+    typeof item === "object" &&
+    Object.hasOwn(item, "validationAssessments")
+  );
 }
-
-export const STANDALONE_REMEDIATION_EVIDENCE =
-  "No host validation assessment was supplied. Do not attribute a provider verdict or proof to claims in the finding text.";
 
 export interface RemediationPromptInput {
   operation: "patch" | "verify";
@@ -134,14 +119,7 @@ export async function remediationPrompt(
   const verify = input.operation === "verify";
   const staticVerification = input.verificationMode === "static";
   const prompt: string[] = [];
-  if (
-    !input.contents.some(
-      (item) =>
-        item !== null &&
-        typeof item === "object" &&
-        Object.hasOwn(item, "validationAssessments"),
-    )
-  )
+  if (!input.contents.some(hasValidationAssessment))
     prompt.push(STANDALONE_REMEDIATION_EVIDENCE);
   if (verify) {
     const skillDir = join(input.pluginRoot, "skills", "verify-fix");
