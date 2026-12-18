@@ -7,24 +7,10 @@ import {
   formatScanCostTokens,
   formatTokenUsage,
   formatUsd,
-  publicModelLabel,
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
 import { propertyOptions } from "./support/property.js";
-
-test("model reporting preserves public routes and unpriced aliases without exposing deployment names", () => {
-  for (const model of [
-    "openai.gpt-6-cyber",
-    "openai.gpt-daybreak-blue-6-sol",
-    "gpt-daybreak-red-latest",
-    "global.openai.gpt-6.1-sol",
-    "openai/gpt-oss-20b-maas",
-  ])
-    expect(publicModelLabel(model)).toBe(model);
-  expect(publicModelLabel("team.openai.gpt-6.1-sol")).toBe("custom");
-  expect(publicModelLabel("constructor")).toBe("custom");
-});
 
 const mixedUsage = {
   input_tokens: 1_000_000,
@@ -212,6 +198,19 @@ test("rejects incomplete or inconsistent token accounting", () => {
     expect(formatTokenUsage(invalid)).toBeNull();
   }
   expect(estimateScanCost("gpt-5.6-sol", {})).toBeNull();
+});
+
+test("rejects token totals that would lose integer precision", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  expect(tokenUsage({ input_tokens: max - 2, output_tokens: 2 })).toMatchObject(
+    { total_tokens: max },
+  );
+  for (const [input_tokens, output_tokens] of [
+    [max, 2],
+    [max, 1],
+    [1, max],
+  ])
+    expect(tokenUsage({ input_tokens, output_tokens })).toBeNull();
 });
 
 test("does not infer a price from an alias or inherited property", () => {

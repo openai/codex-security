@@ -7,6 +7,8 @@ description: Use when Codex is already in the finding-discovery phase of a secur
 
 Identify technically plausible security vulnerabilities in the authorized source, using the threat model and applicable security policy. Discovery preserves evidence for later validation; it does not decide final severity.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 Read `../../references/artifact-storage.md` before saving output and `../../references/security-guidance.md` before source review. Resolve applicable policy for each reviewed path, including delegated assignments. Honor explicit input and output paths; ask for an explicitly required input only when its absence prevents the requested analysis.
 
 ## Review the assigned source

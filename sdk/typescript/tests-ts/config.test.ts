@@ -1,14 +1,13 @@
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { InternalSecurity } from "./support/internal-security.js";
-import { policyGit, policyPlugin, PYTHON } from "./support/security-policy.js";
+import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
 import { scanRuntimeCodexConfig } from "../src/api.js";
-import { estimateScanCost } from "../src/cost-model.js";
 import {
   type JsonObject,
   inlineToml,
@@ -550,6 +549,13 @@ ca-certificate = "~/certificates/ca.pem"
     const path = join(home, "review.config.toml");
     const load = () =>
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, 'model = "café"', "latin1");
+    await expect(load()).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    await writeFile(path, '\uFEFFmodel = "café"');
+    expect((await load())["model"]).toBe("café");
     await writeFile(path, "[invalid");
     await expect(load()).rejects.toThrow("Could not read Codex profile review");
     await writeFile(path, 'profile = "another"');
@@ -671,7 +677,7 @@ ca-certificate = "~/certificates/ca.pem"
     });
     expect(
       scanPricingContext({ model_provider: "openai" }, environment),
-    ).toEqual({ provider: "openai" });
+    ).toBeUndefined();
   });
 
   test.each([
@@ -680,6 +686,7 @@ ca-certificate = "~/certificates/ca.pem"
       "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
       "us-gov-west-1",
     ],
+    ["https://gateway.example.test", null],
   ])(
     "uses the billing region from a Bedrock endpoint override %s",
     (baseUrl, region) => {
@@ -695,43 +702,6 @@ ca-certificate = "~/certificates/ca.pem"
       });
     },
   );
-
-  test("uses published prices only on matching configured routes", () => {
-    const usage = { input_tokens: 10, output_tokens: 2 };
-    const estimate = (config: JsonObject, model = "gpt-6-sol") =>
-      estimateScanCost(model, usage, scanPricingContext(config, {}));
-    for (const url of [
-      "https://api.openai.com/v1",
-      "https://us.api.openai.com/v1/",
-    ])
-      expect(estimate({ openai_base_url: url })).not.toBeNull();
-    for (const url of [
-      "https://relay.test/v1",
-      "http://api.openai.com/v1",
-      "https://api.openai.com.attacker.test/v1",
-      "https://api.openai.com:8000/v1",
-    ]) {
-      expect(estimate({ openai_base_url: url })).toBeNull();
-      expect(
-        estimate({
-          model_provider: "relay",
-          model_providers: { relay: { base_url: url } },
-        }),
-      ).toBeNull();
-      expect(
-        estimate(
-          {
-            model_provider: "amazon-bedrock",
-            model_providers: { "amazon-bedrock": { base_url: url } },
-          },
-          "openai.gpt-5.6-luna",
-        ),
-      ).toBeNull();
-    }
-    expect(estimate({ model_provider: "ollama" })).toBeNull();
-    expect(estimate({}, "openai.gpt-5.6-luna")).toBeNull();
-    expect(estimateScanCost("openai.gpt-5.6-luna", usage)).not.toBeNull();
-  });
 
   test("distinguishes managed Vertex APIs from dedicated endpoints and other gateways", () => {
     const base =
@@ -754,15 +724,13 @@ ca-certificate = "~/certificates/ca.pem"
         "https://aiplatform.mtls.googleapis.com./v1/projects/example/locations/global/endpoints/openapi",
       ),
     ).toEqual({ provider: "gcp", managedEndpoint: true });
-    expect(fromUrl("https://gateway.example.test")).toEqual({
-      provider: "unknown",
-    });
+    expect(fromUrl("https://gateway.example.test")).toBeUndefined();
     expect(
       scanPricingContext(
         { model_providers: { openai: { base_url: base } } },
         { OPENAI_BASE_URL: base },
       ),
-    ).toEqual({ provider: "openai" });
+    ).toBeUndefined();
     const config = {
       profile: "review",
       profiles: {
@@ -1024,7 +992,6 @@ ca-certificate = "~/certificates/ca.pem"
               installedRoot: plugin,
             },
           }),
-          resolvePluginPython: async () => PYTHON,
           repositoryRevision: async () => "fixture",
           createCodex: (settings: CodexOptions) => ({
             startThread(options: ThreadOptions) {

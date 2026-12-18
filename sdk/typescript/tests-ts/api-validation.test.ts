@@ -6,7 +6,6 @@ import {
   readFile,
   readdir,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -24,7 +23,6 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
-import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { VERSION } from "../src/version.js";
 import { nodeCommand } from "./support/shell.js";
 import { fail, throwing } from "./support/errors.js";
@@ -65,99 +63,23 @@ describe("CodexSecurity finding validation", () => {
     },
   );
 
-  test.each([
-    "plain",
-    "knowledge",
-    "protected",
-    "snapshot",
-    "workflow",
-  ] as const)(
-    "journals external validation without writing into its inputs (%s)",
-    async (scenario) => {
-      const { root, repository } = await repositoryDirectories();
-      const knowledge = join(root, "knowledge");
-      await mkdir(knowledge);
-      await writeFile(
-        join(knowledge, "policy.md"),
-        "Synthetic project guidance.",
-      );
-      const protectedState =
-        scenario === "protected" || scenario === "snapshot";
-      const state = join(protectedState ? knowledge : root, "state");
-      await using client = TestClient.withDependencies({
-        environment: { CODEX_SECURITY_STATE_DIR: state },
-        createOperationTelemetry: undefined,
-      });
-      const observed: string[] = [];
-      let observedDuringValidation = 0;
-      const result = await client.validate({
-        repositoryPath: repository,
-        finding: "Synthetic finding",
-        knowledgeBasePaths: scenario === "plain" ? undefined : [knowledge],
-        knowledgeBaseSnapshot:
-          scenario === "snapshot"
-            ? await readKnowledgeBaseSnapshot([knowledge])
-            : undefined,
-        workflowId: scenario === "workflow" ? "synthetic-workflow" : undefined,
-        validationProvider: {
-          name: "synthetic",
-          version: "1",
-          async validate() {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-            observedDuringValidation = observed.length;
-            throw new Error("provider unavailable");
-          },
-        },
-        onTelemetry: (event) => observed.push(event.eventId),
-      });
-      expect(result).toMatchObject({
-        disposition: "deferred",
-        unavailable: "provider unavailable",
-        provenance: { provider: "synthetic", providerVersion: "1" },
-      });
-      if (scenario === "workflow") expect(observedDuringValidation).toBe(1);
-      expect(observed).toHaveLength(2);
-      const { events } = await readOperationTelemetry(state);
-      if (protectedState || scenario === "workflow") {
-        expect(existsSync(state)).toBe(false);
-        expect(events).toEqual([]);
-      } else {
-        expect(events.map((event) => event.eventId)).toEqual(observed);
-        expect(events[1]).toMatchObject({
-          outcome: "completed",
-          validationDisposition: "deferred",
-        });
-      }
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "external validation protects the physical repository across a parent traversal",
-    async () => {
-      const { root, repository } = await repositoryDirectories();
-      const state = join(repository, "state");
-      const alias = join(root, "other", "link");
-      await mkdir(join(root, "other"));
-      await mkdir(join(repository, "src"));
-      await symlink(join(repository, "src"), alias);
-      await using client = TestClient.withDependencies({
-        environment: { CODEX_SECURITY_STATE_DIR: state },
-        createOperationTelemetry: undefined,
-      });
-      const result = await client.validate({
-        repositoryPath: `${alias}/..`,
-        finding: "Synthetic finding",
-        knowledgeBasePaths: [join(root, "other")],
-        validationProvider: {
-          name: "synthetic",
-          version: "1",
-          validate: throwing("provider unavailable"),
-        },
-      });
-      expect(result.disposition).toBe("deferred");
-      expect(existsSync(state)).toBe(false);
-    },
-  );
+  test("defers a finding when its validation provider throws synchronously", async () => {
+    await using client = TestClient.withDependencies({});
+    const result = await client.validate({
+      repositoryPath: await temporaryDirectory(),
+      finding: "Synthetic finding",
+      validationProvider: {
+        name: "synthetic",
+        version: "1",
+        validate: throwing("provider unavailable"),
+      },
+    });
+    expect(result).toMatchObject({
+      disposition: "deferred",
+      unavailable: "provider unavailable",
+      provenance: { provider: "synthetic", providerVersion: "1" },
+    });
+  });
 
   test.each([false, true])(
     "validates oversized evidence through a temporary file (failure=%p)",
@@ -216,7 +138,6 @@ describe("CodexSecurity finding validation", () => {
           },
           createOperationTelemetry: undefined,
           prepareRuntime,
-          resolvePluginPython: async () => "/managed/python",
           createCodex,
         },
       );
@@ -240,6 +161,43 @@ describe("CodexSecurity finding validation", () => {
       );
     },
   );
+
+  test("prices each validation with its selected model and restores defaults", async () => {
+    const fixture = await validationClient();
+    await using client = fixture.client;
+    client.config.codexOverrides!["model"] = "gpt-5.6-sol";
+    fixture.enableTelemetry();
+    for (const model of ["gpt-6-astra", "unpriced", undefined]) {
+      const onTelemetry = mock();
+      await client.validate({
+        ...fixture.options,
+        outputDir: undefined,
+        model,
+        reasoningEffort: model ? "low" : undefined,
+        onTelemetry,
+      });
+      const selected = model ?? "gpt-5.6-sol";
+      expect(fixture.captured.codex?.config).toMatchObject({
+        model: selected,
+        model_reasoning_effort: model ? "low" : "high",
+      });
+      expect(onTelemetry.mock.calls.at(-1)?.[0].measurement).toMatchObject({
+        coverage: "complete",
+        cost: model === "unpriced" ? null : { model: selected },
+      });
+    }
+  });
+
+  test("rejects blank validation overrides before launching Codex", async () => {
+    const { client: security, options, captured } = await validationClient();
+    await using client = security;
+    for (const override of [{ model: "" }, { reasoningEffort: " " }]) {
+      await expect(
+        client.validate({ ...options, ...override }),
+      ).rejects.toThrow("must be a nonempty string");
+    }
+    expect(captured.thread).toBeUndefined();
+  });
 
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {
@@ -401,7 +359,6 @@ describe("CodexSecurity finding validation", () => {
     expect(workbench).toHaveBeenCalledTimes(2);
     for (const [runtime, args] of workbench.mock.calls) {
       expect(runtime).toMatchObject({
-        python: "/managed/python",
         pluginRoot,
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
       });
@@ -470,8 +427,11 @@ describe("CodexSecurity finding validation", () => {
           profile: "review",
           profiles: {
             review: {
+              model: "profile-model",
+              model_reasoning_effort: "high",
               web_search: "cached",
-              approval_policy: "on-request",
+              // Validation always denies requests, regardless of the scan policy.
+              approval_policy: "nevre",
               analytics: { enabled: false },
               otel: { exporter: "none" },
               responses_api_metadata: {
@@ -485,7 +445,6 @@ describe("CodexSecurity finding validation", () => {
       {
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
-        resolvePluginPython: async () => "/managed/python",
         createCodex: (options) =>
           new Codex({
             ...options,
@@ -497,10 +456,16 @@ describe("CodexSecurity finding validation", () => {
           }),
       },
     );
-    const result = await client.validate({
+    const request = {
       repositoryPath: repository,
       finding: "Candidate",
-    });
+      model: "override",
+      reasoningEffort: "low",
+    };
+    const pending = client.validate(request);
+    request.model = "too-late";
+    request.reasoningEffort = "medium";
+    const result = await pending;
     const args = JSON.parse(result.report) as string[];
     const overrides = args.flatMap((arg, index) =>
       arg === "--config" ? [args[index + 1]!] : [],
@@ -510,6 +475,8 @@ describe("CodexSecurity finding validation", () => {
       ...overrides.map((override) => parseToml(override)),
     );
     expect(config).toMatchObject({
+      model: "override",
+      model_reasoning_effort: "low",
       web_search: "disabled",
       approval_policy: "never",
       analytics: { enabled: false },

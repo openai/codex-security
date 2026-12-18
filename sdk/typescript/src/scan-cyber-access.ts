@@ -1,11 +1,10 @@
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import type { ScanProgramSelection } from "./scan-configuration-telemetry.js";
 import {
   configuredCodexHome,
   environmentEntry,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import {
   daybreakAccountType,
@@ -43,7 +42,6 @@ import {
 import { notify } from "./value.js";
 
 interface ScanCyberAccessOptions {
-  onSelection?: (selection: ScanProgramSelection) => void;
   command: CodexCommand;
   cwd: string;
   environment: Record<string, string>;
@@ -152,51 +150,39 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
   });
 }
 
+// An omitted program can default to Red. Make a conservative fallback visible
+// because it also overrides server-side Blue defaults on some models.
+function fallbackProgram(
+  model: string,
+  warn: ScanCyberAccessOptions["onWarning"],
+): CyberAccessProgram {
+  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
+  notify(() => warn?.(message));
+  return "standard";
+}
+
 async function catalogProgram(
   model: string,
-  options: ScanCyberAccessOptions,
-  request?: AppServerRequest,
+  request: AppServerRequest,
+  warn: ScanCyberAccessOptions["onWarning"],
 ): Promise<CyberAccessProgram> {
-  const programs = request && (await modelCyberAccessPrograms(model, request));
-  const advertised: CyberAccessProgram[] = [];
-  if (programs?.includes("standard")) advertised.push("standard");
-  if (programs?.includes("daybreakBlue")) advertised.push("daybreak_blue");
-  if (programs?.includes("daybreakRed")) advertised.push("daybreak_red");
-
-  const program = advertised.includes("daybreak_blue")
-    ? "daybreak_blue"
-    : advertised[0];
-  notify(() =>
-    options.onSelection?.({
-      source: !program
-        ? "fallback"
-        : program === "daybreak_red"
-          ? "rejected"
-          : "discovery",
-      // Distinguish an empty catalog from unavailable or unrecognized metadata.
-      advertisedCyberAccessPrograms:
-        program || programs?.length === 0 ? advertised : undefined,
-    }),
-  );
-  if (program === "daybreak_red")
+  const programs = await modelCyberAccessPrograms(model, request);
+  if (programs?.includes("daybreakBlue")) return "daybreak_blue";
+  if (programs?.includes("standard")) return "standard";
+  if (programs?.includes("daybreakRed"))
     throw new ConfigurationError(
       `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
     );
-  if (program) return program;
-  // Omission can default to Red. Explicit Standard can also override server-side Blue.
-  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
-  notify(() => options.onWarning?.(message));
-  return "standard";
+  return fallbackProgram(model, warn);
 }
 
 // Finish selection here when possible. Otherwise return only the settings needed
 // to reopen the catalog after the workspace policy client has closed.
 async function readWorkspaceCatalog(
   request: AppServerRequest,
-  options: ScanCyberAccessOptions,
+  { cwd, model, onWarning, environment, config }: ScanCyberAccessOptions,
   route: { apiKey?: string; url?: string; masked: boolean },
 ) {
-  const { cwd, environment, config } = options;
   const { apiKey, masked } = route;
   const response = await request("config/read", { cwd, includeLayers: masked });
   const settings = response["config"];
@@ -229,14 +215,11 @@ async function readWorkspaceCatalog(
       );
   } else if (accountType !== "chatgpt") return { program: undefined };
 
-  if (settings["daybreak"] === false || enabled("cli_daybreak") === false) {
-    notify(() => options.onSelection?.({ source: "disabled" }));
+  if (settings["daybreak"] === false || enabled("cli_daybreak") === false)
     return { program: "standard" as const };
-  }
-  const model =
-    typeof settings["model"] === "string" ? settings["model"] : options.model;
+  if (typeof settings["model"] === "string") model = settings["model"];
   if (!apiKey && !masked)
-    return { program: await catalogProgram(model, options, request) };
+    return { program: await catalogProgram(model, request, onWarning) };
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
     ({ config, disabledReason }) => !disabledReason && isRecord(config),
@@ -262,7 +245,7 @@ async function readWorkspaceCatalog(
   if (!apiKey) {
     // A private provider URL cannot be passed through app-server argv.
     if (!catalogFile && catalogUrl !== nativeUrl)
-      return { program: await catalogProgram(model, options) };
+      return { program: fallbackProgram(model, onWarning) };
     return { model, catalogFile };
   }
   const store = policy["cliAuthCredentialsStore"];
@@ -272,7 +255,7 @@ async function readWorkspaceCatalog(
       (enabled("api_key_model_discovery") === false ||
         hasManagedRoute(policy, layers)))
   )
-    return { program: await catalogProgram(model, options) };
+    return { program: fallbackProgram(model, onWarning) };
 
   const projectConfig: JsonObject = {
     ...pickSettings(settings, [
@@ -317,7 +300,7 @@ export async function resolveScanCyberAccessProgram(
   const apiKey = environmentEntry(environment, "CODEX_API_KEY");
   const launch = await nativeCodexLaunch(
     resolveBundledCodexExecutable(),
-    withoutOpenAiApiKeys(environment),
+    withoutProviderKeys(environment),
   );
   const env = launch.environment!;
   if (!environmentEntry(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"))
@@ -399,7 +382,7 @@ export async function resolveScanCyberAccessProgram(
     );
     if ("program" in workspace) return workspace.program;
     const readProgram = (request: AppServerRequest) =>
-      catalogProgram(workspace.model, options, request);
+      catalogProgram(workspace.model, request, options.onWarning);
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)
         policyOverrides.push(

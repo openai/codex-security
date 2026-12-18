@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { renderDependencyCode } from "../src/exploitability/report/audit.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { renderDependencyCode } from "../src/validation/report/audit.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/validation/report/text.js";
 import {
   repositoryReport,
   report,
@@ -56,6 +61,60 @@ function panel(html: string, id: string) {
   if (!article) throw new Error("Missing finding: " + id);
   return article;
 }
+
+test("first-party results keep the supplied identity, verdict and cited evidence across formats", () => {
+  const input = {
+    schemaVersion: 4,
+    subject: { kind: "findings" },
+    target: { repository: "demo", sha: "a".repeat(40) },
+    status: "complete",
+    vulnerabilities: [
+      {
+        kind: "finding",
+        id: 'F-7"><img>',
+        title: "Profile update",
+        status: "complete",
+        result: {
+          verdict: "potentially_exploitable",
+          reason: "No ownership check",
+          questions: ["Is the route public?"],
+          findingRefs: [],
+          review: { status: "not_reviewed" },
+        },
+        coverage: ["Checked both handlers"],
+        evidence: [
+          {
+            path: "src/profile.ts",
+            startLine: 4,
+            endLine: 6,
+            reason: "Uses request ID",
+          },
+        ],
+      },
+    ],
+  };
+  const html = renderDependencyReport(input);
+  expect(elements(html, "img")).toHaveLength(0);
+  expect(attributes(html, "[data-entry]", "data-verdict")).toEqual([
+    "potentially_exploitable",
+  ]);
+  for (const output of [
+    text(html),
+    renderDependencyReportMarkdown(input),
+    summarizeDependencyReport(prepareDependencyReport(input)),
+  ]) {
+    expect(output).toContain("F-7");
+    expect(output).toContain("Profile update");
+    expect(output).toContain("No ownership check");
+    expect(output).toContain("Is the route public?");
+    expect(output).toContain("Not independently reviewed");
+    expect(output).toContain("Checked both handlers");
+    expect(output).toContain("src/profile.ts:4–6");
+    expect(output).toContain("Uses request ID");
+    expect(output).not.toContain("No dependency use");
+  }
+});
+
 test("renders untrusted source as escaped, numbered lines", () => {
   const source =
     'const item = "<img src=x onerror=alert(1)> & data";\r\n\nreturn item;\n';
@@ -346,6 +405,9 @@ describe("call site report", () => {
       "call_site",
     ]);
     expect(elements(html, "details.frame[open] [data-follow]")).toHaveLength(1);
+    expect(
+      attributes(html, "details.frame [data-related]", "data-line"),
+    ).toEqual(["2", "1"]);
     const gapped = {
       ...item,
       trace: [

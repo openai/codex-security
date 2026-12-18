@@ -23,9 +23,6 @@ async function generate(parser, source, ...outputs) {
   }
 }
 
-const deepDefaults = JSON.parse(
-  await readFile(new URL("scripts/deep_scan_defaults.json", plugin), "utf8"),
-);
 const deepSettings = await readFile(
   new URL("mcp-app/src/deep-scan-settings.ts", plugin),
   "utf8",
@@ -36,7 +33,7 @@ const rubric = await readFile(new URL(rubricPath, plugin), "utf8");
 for (const [filename, source] of [
   [
     "deep-scan-defaults.ts",
-    `// Generated from the plugin Deep Scan defaults and settings. Run pnpm build.\nexport const DEFAULT_DEEP_SCAN_SETTINGS = ${JSON.stringify(deepDefaults)} as const;\n\n${deepSettings}`,
+    `// Generated from the plugin Deep Scan defaults and settings. Run pnpm build.\n${deepSettings}`,
   ],
   [
     "default-severity-rubric.ts",
@@ -48,23 +45,14 @@ for (const [filename, source] of [
 
 // The project schema uses the generated Deep Scan defaults.
 const bundled = await build({
-  stdin: {
-    contents: `export {projectConfigJsonSchema} from "./project-config-schema.ts";
-      export {runtimeLabels} from "./runtime-labels.ts";`,
-    resolveDir: fileURLToPath(new URL("src/", sdk)),
-  },
+  entryPoints: [fileURLToPath(new URL("src/project-config-schema.ts", sdk))],
   bundle: true,
   platform: "node",
   format: "esm",
   write: false,
 });
-const { projectConfigJsonSchema, runtimeLabels } = await import(
+const { projectConfigJsonSchema } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
-);
-await generate(
-  "json",
-  JSON.stringify(runtimeLabels),
-  new URL("shared/workbench-runtime-labels.json", plugin),
 );
 await generate(
   "json",

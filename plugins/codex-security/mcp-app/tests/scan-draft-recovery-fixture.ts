@@ -34,6 +34,17 @@ function checkpointName(contents: string) {
   return createHash("sha256").update(contents).digest("hex") + ".json";
 }
 
+async function publication(root: string) {
+  const head = await readJson(root, "checkpoint-head.json").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  return {
+    previousCheckpoint: head?.checkpoint ?? null,
+    previousInputCheckpoint: head?.inputCheckpoint ?? null,
+  };
+}
+
 // Unit publication boundary; real lock/binding behavior is covered by the workbench integration suite.
 export async function recordCodexSecurityScanDraft(
   context: ArtifactContext,
@@ -59,16 +70,7 @@ export async function recordCodexSecurityScanDraft(
         reviewState: draft.reviewState,
       };
       if (context.mode === "deep") {
-        const head = await readJson(context.root, "checkpoint-head.json").catch(
-          (error) => {
-            if (error.code !== "ENOENT") throw error;
-            return undefined;
-          },
-        );
-        checkpoint.publication = {
-          previousCheckpoint: head?.checkpoint ?? null,
-          previousInputCheckpoint: head?.inputCheckpoint ?? null,
-        };
+        checkpoint.publication = await publication(context.root);
         rawContents = JSON.stringify(checkpoint);
       }
       const destination = (...parts: string[]) =>
@@ -175,6 +177,10 @@ export function draftFixture(root: string, layout: Layout) {
     context,
     draft,
     findingsDraft,
+    headPath: path.join(root, "checkpoint-head.json"),
+    checkpoints: path.join(root, "checkpoints"),
+    finishReview: (review?: Parameters<typeof draft>[0]) =>
+      write(draft(review, true)),
     findingsPath: path.join(
       root,
       layout === "worker" ? "result.json" : "findings.json",
@@ -190,8 +196,14 @@ export function draftFixture(root: string, layout: Layout) {
       findings: DraftFixture["findings"],
       options?: Pick<DraftFixture, "complete">,
     ) => write(findingsDraft(findings, options)),
-    checkpoint: (input: unknown) =>
-      draftApi.saveScanDraftCheckpoint(context, input, false),
+    checkpoint: async (input: Record<string, unknown>) =>
+      draftApi.saveScanDraftCheckpoint(
+        context,
+        layout === "deep" && input.complete !== false
+          ? { ...input, publication: await publication(root) }
+          : input,
+        false,
+      ),
     read: async () =>
       layout === "worker"
         ? (await readJson(root, "result.json")).reviewState
