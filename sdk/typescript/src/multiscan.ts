@@ -125,6 +125,11 @@ const WINDOWS_DEVICE_PATH_NAME =
 
 class AttemptNumberExhaustedError extends Error {}
 class AttemptDeferred extends Error {}
+class LinkedOutputDirectoryError extends Error {
+  constructor(readonly path: string) {
+    super("Multiscan output directories must not be symbolic links.");
+  }
+}
 
 type MultiscanTask = ReturnType<typeof parseInventory>[number];
 
@@ -446,6 +451,7 @@ async function runCampaign(
     );
   }
   const checkoutRoot = await ensureOutputDirectory(join(output, "checkouts"));
+  const recoveryRoot = join(output, "recovery-checkouts");
   await ensureOutputDirectory(join(output, "artifacts"));
   const knowledgeByMode: MultiscanKnowledge = {};
   const readKnowledge = (paths?: readonly string[]) =>
@@ -482,12 +488,7 @@ async function runCampaign(
     scanDir,
     receipt,
     checkout: join(checkoutRoot, task.id),
-    recoveryCheckout: join(
-      output,
-      "recovery-checkouts",
-      task.id,
-      basename(scanDir),
-    ),
+    recoveryCheckout: join(recoveryRoot, task.id, basename(scanDir)),
     knowledgeBaseSnapshot: knowledgeByMode[task.mode]?.snapshot,
   });
   const pending: MultiscanTask[] = [];
@@ -515,10 +516,7 @@ async function runCampaign(
     attempt: number,
     create: boolean,
   ) {
-    const root = await ensureOutputDirectory(
-      join(output, "recovery-checkouts"),
-      create,
-    );
+    const root = await ensureOutputDirectory(recoveryRoot, create);
     const directory = await ensureOutputDirectory(join(root, id), create);
     return join(directory, `attempt-${attempt}`);
   }
@@ -959,7 +957,15 @@ async function runCampaign(
           if (task.scope !== undefined || Array.isArray(scanSettings?.target))
             details.resolvedPaths = result.manifest.scan.scope.includePaths;
         } catch (error) {
-          if (error instanceof AttemptNumberExhaustedError) throw error;
+          // A linked recovery parent invalidates every retry. Preserve the existing receipt.
+          if (
+            error instanceof AttemptNumberExhaustedError ||
+            (options.recoverScan !== undefined &&
+              error instanceof LinkedOutputDirectoryError &&
+              (relative(error.path, recoveryRoot) === "" ||
+                relative(error.path, join(recoveryRoot, task.id)) === ""))
+          )
+            throw error;
           if (error instanceof AttemptDeferred) {
             // A denied retry still leaves a real failure from the prior attempt.
             if (retry === 0) deferred += 1;
@@ -1158,8 +1164,6 @@ async function ensureOutputDirectory(
   path: string,
   create: boolean | "git-metadata" = true,
 ): Promise<string> {
-  const linkedOutput =
-    "Multiscan output directories must not be symbolic links.";
   let metadata = await lstat(path, { bigint: true }).catch(
     create ? nullIfMissingFile : undefined,
   );
@@ -1168,7 +1172,7 @@ async function ensureOutputDirectory(
     metadata = await lstat(path, { bigint: true });
   }
   if (metadata.isSymbolicLink()) {
-    throw new Error(linkedOutput);
+    throw new LinkedOutputDirectoryError(path);
   }
   if (!metadata.isDirectory()) {
     throw new Error("Multiscan output paths must be directories.");
