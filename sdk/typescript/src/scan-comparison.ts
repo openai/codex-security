@@ -456,83 +456,79 @@ export async function matchScanFindingsInternal(
           "Scan comparison cannot request evidence and finish at the same time.",
         );
       }
-      if (request != null) {
-        if (singleTurn) {
-          throw new CodexSecurityError(limitMessage);
+      if (request == null) {
+        const { comparison } = reconcile(result);
+        progress("complete");
+        return comparison;
+      }
+      if (singleTurn) {
+        throw new CodexSecurityError(limitMessage);
+      }
+      if (request.kind === "catalogue") {
+        if (pages[request.page] === undefined) {
+          throw new CodexSecurityError(
+            "Scan comparison requested an unknown catalogue page.",
+          );
         }
-        if (request.kind === "catalogue") {
-          if (pages[request.page] === undefined) {
-            throw new CodexSecurityError(
-              "Scan comparison requested an unknown catalogue page.",
-            );
-          }
-          if (!remainingPages.delete(request.page)) {
-            throw new CodexSecurityError(
-              "Scan comparison repeated a request without making progress.",
-            );
-          }
-          prompt = pagePrompt(request.page);
-          progress("catalogue", request.page + 1);
-        } else {
-          const ids = {
-            beforeOccurrenceIds: [
-              ...new Set(request.beforeOccurrenceIds),
-            ].sort(),
-            afterOccurrenceIds: [...new Set(request.afterOccurrenceIds)].sort(),
-          };
-          if (
-            !hasEvidenceIds(ids) ||
-            ids.beforeOccurrenceIds.some((id) => !catalogue.has(id)) ||
-            ids.afterOccurrenceIds.some((id) => !after.has(id))
-          ) {
-            throw new CodexSecurityError(
-              "Scan comparison requested evidence outside its findings.",
-            );
-          }
-          const key = JSON.stringify(ids);
-          let cursor = cursorBySelection.get(key);
-          const expectedOffset = cursor === undefined ? 0 : cursor.next?.offset;
-          if (request.offset !== expectedOffset) {
-            throw new CodexSecurityError(
-              "Scan comparison requested an invalid evidence offset; start at 0 and follow nextOffset.",
-            );
-          }
-          if (cursor === undefined) {
-            const unseen = (id: string) => !cursorByOccurrence.has(id);
-            const fresh = {
-              beforeOccurrenceIds: ids.beforeOccurrenceIds.filter(unseen),
-              afterOccurrenceIds: ids.afterOccurrenceIds.filter(unseen),
-            };
-            if (!hasEvidenceIds(fresh)) {
-              throw new CodexSecurityError(
-                "Scan comparison repeated evidence without making progress. Continue an unfinished selection with its returned IDs and nextOffset.",
-              );
-            }
-            cursor = {
-              next: { kind: "evidence", ...fresh, offset: 0 },
-              text: JSON.stringify({
-                before: fresh.beforeOccurrenceIds.flatMap((id) =>
-                  catalogue.get(id)!,
-                ),
-                after: fresh.afterOccurrenceIds.map((id) => after.get(id)!),
-              }),
-            };
-            // Either the original selection or the returned fresh IDs can resume it.
-            cursorBySelection.set(key, cursor);
-            cursorBySelection.set(JSON.stringify(fresh), cursor);
-            for (const field of OCCURRENCE_ID_FIELDS) {
-              for (const id of fresh[field]) cursorByOccurrence.set(id, cursor);
-            }
-          }
-          prompt = evidencePage(cursor);
-          progress("evidence");
+        if (!remainingPages.delete(request.page)) {
+          throw new CodexSecurityError(
+            "Scan comparison repeated a request without making progress.",
+          );
         }
+        prompt = pagePrompt(request.page);
+        progress("catalogue", request.page + 1);
         continue;
       }
-
-      const { comparison } = reconcile(result);
-      progress("complete");
-      return comparison;
+      const ids = {
+        beforeOccurrenceIds: [...new Set(request.beforeOccurrenceIds)].sort(),
+        afterOccurrenceIds: [...new Set(request.afterOccurrenceIds)].sort(),
+      };
+      if (
+        !hasEvidenceIds(ids) ||
+        ids.beforeOccurrenceIds.some((id) => !catalogue.has(id)) ||
+        ids.afterOccurrenceIds.some((id) => !after.has(id))
+      ) {
+        throw new CodexSecurityError(
+          "Scan comparison requested evidence outside its findings.",
+        );
+      }
+      const key = JSON.stringify(ids);
+      let cursor = cursorBySelection.get(key);
+      const expectedOffset = cursor === undefined ? 0 : cursor.next?.offset;
+      if (request.offset !== expectedOffset) {
+        throw new CodexSecurityError(
+          "Scan comparison requested an invalid evidence offset; start at 0 and follow nextOffset.",
+        );
+      }
+      if (cursor === undefined) {
+        const unseen = (id: string) => !cursorByOccurrence.has(id);
+        const fresh = {
+          beforeOccurrenceIds: ids.beforeOccurrenceIds.filter(unseen),
+          afterOccurrenceIds: ids.afterOccurrenceIds.filter(unseen),
+        };
+        if (!hasEvidenceIds(fresh)) {
+          throw new CodexSecurityError(
+            "Scan comparison repeated evidence without making progress. Continue an unfinished selection with its returned IDs and nextOffset.",
+          );
+        }
+        cursor = {
+          next: { kind: "evidence", ...fresh, offset: 0 },
+          text: JSON.stringify({
+            before: fresh.beforeOccurrenceIds.flatMap((id) =>
+              catalogue.get(id)!,
+            ),
+            after: fresh.afterOccurrenceIds.map((id) => after.get(id)!),
+          }),
+        };
+        // Either the original selection or the returned fresh IDs can resume it.
+        cursorBySelection.set(key, cursor);
+        cursorBySelection.set(JSON.stringify(fresh), cursor);
+        for (const field of OCCURRENCE_ID_FIELDS) {
+          for (const id of fresh[field]) cursorByOccurrence.set(id, cursor);
+        }
+      }
+      prompt = evidencePage(cursor);
+      progress("evidence");
     }
   };
   if (compareCatalogue) {
@@ -981,16 +977,14 @@ function reconcileComparison(
   input: NonNullable<ReturnType<typeof indexComparisonInput>>,
   response: ScanComparisonResult,
   allowHistoricalUncertainty: boolean,
-): {
-  comparison: ScanComparisonResult;
-  complete: boolean;
-} {
+) {
+  const { matches: selected } = response;
   const roots = findingGroupRoots(
-    response.matches.map((match) =>
-      [...match.beforeOccurrenceIds, ...match.afterOccurrenceIds].map(
-        input.issueKey,
+    selected
+      .values()
+      .map(({ beforeOccurrenceIds, afterOccurrenceIds }) =>
+        [...beforeOccurrenceIds, ...afterOccurrenceIds].map(input.issueKey),
       ),
-    ),
   );
   const key = (id: string) => {
     const stable = input.issueKey(id);
@@ -1000,36 +994,36 @@ function reconcileComparison(
     input.catalogue.get(id)!.map((finding) => finding.occurrenceId);
   // Model-selected occurrences lead each side, followed by implicit links in input order.
   function groupSide(side: "before" | "after") {
-    const preferred = response.matches.flatMap((match) =>
-      side === "before"
-        ? match.beforeOccurrenceIds.flatMap(expandBefore)
-        : match.afterOccurrenceIds,
-    );
-    return Map.groupBy(new Set([...preferred, ...input[side].keys()]), key);
+    const occurrences = input[side];
+    if (!selected.length) return Map.groupBy(occurrences.keys(), key);
+    const preferred = selected
+      .values()
+      .flatMap((match) =>
+        side === "before"
+          ? match.beforeOccurrenceIds.flatMap(expandBefore)
+          : match.afterOccurrenceIds,
+      );
+    return Map.groupBy(new Set(preferred).union(occurrences), key);
   }
   const before = groupSide("before");
   const after = groupSide("after");
-  const matchesByGroup = Map.groupBy(response.matches, (match) =>
+  const matchesByGroup = Map.groupBy(selected, (match) =>
     key(match.beforeOccurrenceIds[0]!),
   );
-  const matches = [...before].flatMap(([id, beforeOccurrenceIds]) => {
+  const matches: ScanComparisonResult["matches"] = [];
+  for (const [id, beforeOccurrenceIds] of before) {
     const afterOccurrenceIds = after.get(id);
-    if (!afterOccurrenceIds) return [];
-    const reasons = [
-      ...new Set(matchesByGroup.get(id)?.map((match) => match.reason)),
-    ];
-    return [
-      {
-        beforeOccurrenceIds,
-        afterOccurrenceIds,
-        confidence: "high" as const,
-        reason:
-          reasons.length > 0
-            ? reasons.join(" ")
-            : "The findings share a stable identity or a previously confirmed link.",
-      },
-    ];
-  });
+    if (!afterOccurrenceIds) continue;
+    const group = matchesByGroup.get(id);
+    matches.push({
+      beforeOccurrenceIds,
+      afterOccurrenceIds,
+      confidence: "high",
+      reason: group
+        ? [...new Set(group.map(({ reason }) => reason))].join(" ")
+        : "The findings share a stable identity or a previously confirmed link.",
+    });
+  }
   const expandPairs = (pairs: ScanComparisonPair[]) =>
     pairs.flatMap((pair) => {
       if (key(pair.beforeOccurrenceId) === key(pair.afterOccurrenceId))
@@ -1038,7 +1032,7 @@ function reconcileComparison(
         (beforeOccurrenceId) => ({ ...pair, beforeOccurrenceId }),
       );
     });
-  const comparison = {
+  const comparison: ScanComparisonResult = {
     matches,
     uncertain: expandPairs(response.uncertain),
     ...(response.related === undefined
