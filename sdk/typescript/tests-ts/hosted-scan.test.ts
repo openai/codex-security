@@ -1008,14 +1008,14 @@ test("hosted scans preserve a worktree prepared before execution", async () => {
   });
 });
 
-test.each(["clean", "prepared", "diff"])(
-  "a tracked edit at unchanged HEAD fails hosted execution (%s)",
+test.each(["repository", "prepared path", "diff"])(
+  "a tracked edit at unchanged HEAD blocks only a committed diff (%s)",
   async (checkout) => {
     const input = await fixture();
-    if (checkout === "prepared")
+    if (checkout === "prepared path")
       await appendFile(join(input.repository, "service-a/index.ts"), "setup");
+    else delete input.scope;
     if (checkout === "diff") {
-      delete input.scope;
       input.baseRevision = input.revision;
       git(input.repository, "commit", "--allow-empty", "-qm", "next");
       input.revision = git(input.repository, "rev-parse", "HEAD");
@@ -1025,8 +1025,13 @@ test.each(["clean", "prepared", "diff"])(
         appendFile(join(input.repository, "service-a/index.ts"), "changed"),
       ),
     });
-    expect(result.status).toBe("failed");
-    expect(result.artifacts).toEqual([]);
+    if (checkout === "diff") {
+      expect(result.status).toBe("failed");
+      expect(result.artifacts).toEqual([]);
+    } else {
+      expect(result.status, JSON.stringify(result)).toBe("completed");
+      expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
+    }
   },
 );
 

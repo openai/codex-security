@@ -43,9 +43,9 @@ export function truncateUtf8(text: string, budget: number): string {
 export function renderTextPreview(data: Buffer, budget: number): string {
   if (budget <= 0) return "";
   const text = decodeSource(data);
-  if (!text.trim()) return "";
   const raw = text.includes("\r") ? text.split(/\r\n?|\n/u) : text.split("\n");
   const first = raw.findIndex((line) => line.trim());
+  if (first < 0) return "";
   const last = raw.findLastIndex((line) => line.trim());
   if (first === last) {
     // Copy a trimmed substring so it doesn't retain the whole sample.
@@ -78,12 +78,12 @@ export function renderTextPreview(data: Buffer, budget: number): string {
     if (size <= budget) low = width + 1;
     else high = width - 1;
   }
+  if (high < 0) return truncateUtf8(sampled, budget);
   const best = selected
     .map((line) => (line === "..." ? line : truncateUtf8(line, high)))
     .join("\n");
-  return high >= 0 && best.trim() && best.trim() !== "..."
-    ? best
-    : truncateUtf8(sampled, budget);
+  const content = best.trim();
+  return content && content !== "..." ? best : truncateUtf8(sampled, budget);
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */
