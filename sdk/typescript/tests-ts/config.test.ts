@@ -1,7 +1,7 @@
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { InternalSecurity } from "./support/internal-security.js";
-import { policyGit, policyPlugin, PYTHON } from "./support/security-policy.js";
+import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -549,6 +549,13 @@ ca-certificate = "~/certificates/ca.pem"
     const path = join(home, "review.config.toml");
     const load = () =>
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, 'model = "café"', "latin1");
+    await expect(load()).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    await writeFile(path, '\uFEFFmodel = "café"');
+    expect((await load())["model"]).toBe("café");
     await writeFile(path, "[invalid");
     await expect(load()).rejects.toThrow("Could not read Codex profile review");
     await writeFile(path, 'profile = "another"');
@@ -985,7 +992,6 @@ ca-certificate = "~/certificates/ca.pem"
               installedRoot: plugin,
             },
           }),
-          resolvePluginPython: async () => PYTHON,
           repositoryRevision: async () => "fixture",
           createCodex: (settings: CodexOptions) => ({
             startThread(options: ThreadOptions) {

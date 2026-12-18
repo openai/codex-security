@@ -15,6 +15,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 // after npm verifies the signature, using a small local tarball stand-in.
 import release from "./fixtures/npm-release-0.1.2.json" with { type: "json" };
 import { git, initGitFixture } from "./git-fixture.js";
+import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import {
   gitText,
@@ -158,10 +159,11 @@ function createHistory() {
 let commits: ReturnType<typeof createHistory>;
 type Publication = {
   request?: string[];
-  writes: { action: string; latest: string; path?: string; notes?: string }[];
+  writes: { action: string; latest?: string; path?: string; notes?: string }[];
 };
 async function runPublisher(options: {
   source?: Exclude<keyof typeof commits, "checkout">;
+  hasAction?: boolean;
   existingStatus?: number | "malformed" | "network";
   latestStatus?: number;
   latestTag?: string;
@@ -192,6 +194,7 @@ async function runPublisher(options: {
         github: { token: "fixture-token", sha: commits.invalid },
         steps: {
           release: { outputs: { sha, tag: releaseTag, version: "0.1.2" } },
+          action: { outputs: { present: options.hasAction ? "true" : "" } },
           artifact: { outputs: { archive: path } },
         },
       }),
@@ -688,9 +691,11 @@ describe("published GitHub and npm release history", () => {
           "npm-v0.1.8",
           "npm-v0.1.14",
           "npm-v0.1.15-beta.1",
+          "action-v0.1.12",
+          "action-v0.1.15-beta.1",
           "container-v99.0.0",
         ],
-        // 11 was published on a different branch. 12 was tagged but never published.
+        // 11 was published on another branch. Only the Action was published for 12.
         reachableTags: [
           "npm-v0.1.8",
           "npm-v0.1.9",
@@ -705,6 +710,7 @@ describe("published GitHub and npm release history", () => {
   test.each([
     { registryVersions: ["0.1.1", "0.1.3"], githubReleaseTags: [] },
     { registryVersions: ["0.1.1"], githubReleaseTags: ["npm-v0.1.3"] },
+    { registryVersions: ["0.1.1"], githubReleaseTags: ["action-v0.1.3"] },
   ] satisfies { registryVersions: string[]; githubReleaseTags: string[] }[])(
     "keeps a backfill off Latest if either registry has a newer release %j",
     (published) => {
@@ -1070,7 +1076,7 @@ describe("GitHub release workflow safeguards", () => {
 
   test("uses the supported minimum Node runtime for verification and the release runtime for cutting", () => {
     for (const [job, expected] of [
-      [protectedReleaseWorkflow.jobs["verify"], "22.13.0"],
+      [protectedReleaseWorkflow.jobs["verify"], "22.22.2"],
       [releaseCutWorkflow.jobs["cut"], "24.15.0"],
     ] as const) {
       const setup = job!.steps!.find((step) =>
@@ -2068,6 +2074,92 @@ ${verify}`,
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.writes).toEqual([{ action: "edit", latest }]);
+    },
+  );
+
+  test("leaves Latest for the Action when publishing or repairing CLI notes", async () => {
+    const options = {
+      hasAction: true,
+      registryVersions: ["0.1.2"],
+      latestTag: "action-v0.1.2",
+    };
+    const created = await runPublisher({
+      ...options,
+      latestTag: "action-v0.1.1",
+      existingStatus: 404,
+    });
+    expect(created.status, created.stderr).toBe(0);
+    expect(created.writes).toEqual([
+      { action: "create", latest: "--latest=false", notes: "Generated" },
+    ]);
+    const repaired = await runPublisher({ ...options, existingNotes: "Stale" });
+    expect(repaired.status, repaired.stderr).toBe(0);
+    expect(repaired.writes).toEqual([{ action: "edit", notes: "Generated" }]);
+    const retry = await runPublisher({ ...options, latestTag: "npm-v0.1.2" });
+    expect(retry.status, retry.stderr).toBe(0);
+    expect(retry.writes).toEqual([]);
+  });
+
+  test("a CLI backfill respects a newer Latest missing from the release list", async () => {
+    const result = await runPublisher({
+      registryVersions: ["0.1.2"],
+      latestTag: "action-v0.1.10",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.writes).toEqual([]);
+  });
+
+  test.each([
+    ["action-v0.1.1", ["0.1.2"], "promote"],
+    ["action-v0.1.1", ["0.1.1"], "missing"],
+    ["npm-v0.1.2", ["0.1.2"], "promote"],
+    ["action-v0.1.2", ["0.1.2"], "skip"],
+    ["action-v0.1.10", ["0.1.2"], "skip"],
+    ["npm-v0.1.10", ["0.1.2"], "skip"],
+    ["action-v0.1.1", ["0.1.2", "0.1.10"], "skip"],
+  ] as const)(
+    "promotes the verified Action only when needed (Latest %s, published %j)",
+    (latestTag, registryVersions, outcome) => {
+      const root = directories.create("action promotion ");
+      releaseWorkspace(join(root, "automation"));
+      const receipt = join(root, "requests.json");
+      const run = releaseRunner(
+        root,
+        {
+          github: { token: "fixture-token" },
+          needs: { release: { outputs: { version: "0.1.2" } } },
+        },
+        {
+          GITHUB_REPOSITORY: releaseRepository,
+          NODE_OPTIONS: "--import=" + preload.href,
+          PUBLISH_INPUT: JSON.stringify({
+            receipt,
+            latestTag,
+            registryVersions,
+          }),
+        },
+      );
+      const result = run(
+        githubReleaseWorkflow,
+        "action",
+        "Promote the latest Action release",
+      );
+      if (outcome === "missing") {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          "until npm lists @openai/codex-security@0.1.2",
+        );
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+      }
+      const writes = existsSync(receipt)
+        ? JSON.parse(readFileSync(receipt, "utf8")).writes
+        : [];
+      expect(writes).toEqual(
+        outcome === "promote"
+          ? [{ action: "edit", latest: "--latest=true" }]
+          : [],
+      );
     },
   );
 

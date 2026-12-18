@@ -1,20 +1,17 @@
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  savedScanCommand,
   PLUGIN_ROOT,
-  runWorkbench as runWorkbenchCommand,
+  runWorkbench,
 } from "./src/workbench-client.js";
-import { resolvePythonCommand } from "./src/python_command.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
-import { DeepScanModelInputRecoveryError } from "./src/deep-scan/model-file-inputs.js";
 import { resolveDeepWorkerParentSandbox } from "./src/deep-scan/parent-sandbox.js";
 import { DeepScanCoordinatorRegistry } from "./src/deep-scan/registry.js";
 import { WorkbenchDeepScanStore } from "./src/deep-scan/store.js";
 
 /** Private SDK entry point. The child process isolates each scan's environment. */
 export async function runCliDeepScan(): Promise<void> {
-  const runWorkbench = (args: string[], input?: string | Buffer) =>
-    runWorkbenchCommand(args, input, { isolatedPython: true });
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const registry = new DeepScanCoordinatorRegistry();
   const controller = new AbortController();
@@ -41,7 +38,7 @@ export async function runCliDeepScan(): Promise<void> {
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);
-    const store = new WorkbenchDeepScanStore(runWorkbench);
+    const store = new WorkbenchDeepScanStore(runWorkbench, savedScanCommand);
     const parentSandbox = resolveDeepWorkerParentSandbox({
       _meta: {
         "codex/sandbox-state-meta": {
@@ -68,7 +65,6 @@ export async function runCliDeepScan(): Promise<void> {
         registry,
         runWorkbench,
         pluginRoot,
-        pythonCommand: await resolvePythonCommand(),
         ...(input.diagnosticsVersion === 1 &&
           process.send && {
             log: (event) => {
@@ -93,17 +89,6 @@ export async function runCliDeepScan(): Promise<void> {
         manifestPath: terminal.manifestPath,
       }) + "\n",
     );
-  } catch (error) {
-    if (scanId && error instanceof DeepScanModelInputRecoveryError) {
-      process.stdout.write(
-        JSON.stringify({
-          scanId,
-          error: "model_input_recovery",
-          message: error.message,
-        }) + "\n",
-      );
-    }
-    throw error;
   } finally {
     const coordinator = scanId === undefined ? undefined : registry.get(scanId);
     registry.shutdown("cli_engine_closed");

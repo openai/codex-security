@@ -1,10 +1,13 @@
-import { executableSourceRoots, scanConfigSourcePaths } from "./deep-config.js";
+import { repositoryOrigin } from "./repository-origin.js";
+import { openSqliteDatabase } from "./sqlite.js";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
-import type { JsonObject, JsonValue } from "./config.js";
+import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   gitHistoryIdentity,
   gitMarkerRoot,
@@ -13,28 +16,19 @@ import {
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { SavedScanDependencies } from "./saved-scan.js";
 import {
-  canonicalConfigPath,
   codexSecurityStateDirectory,
-  resolvePluginPython,
   runWorkbench,
   sameFile,
   workbenchEnvironment,
-  type PluginPythonOptions,
   type ProcessEnvironment,
-  sqliteDatabaseOpener,
-  type RuntimeDatabase,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
+type TargetRelation = "same-target" | "clone";
 
 interface ScanTarget {
   id: string;
   target_path: string;
-  executableSourcePaths?: string[];
-  sourceRoots?: string[];
-  pythonDiscoveryRoots?: string[];
-  excludeCheckoutPython?: PluginPythonOptions["excludeCheckoutPython"];
   repository_generation?: string | null;
   /** Only caller-relative latest lookups classify targets. */
   relation?: TargetRelation;
@@ -46,16 +40,9 @@ interface SavedCheckout {
 }
 
 interface SavedBoundaries {
-  byTarget: Map<string, string | null>;
+  targets: string[];
   roots: string[];
-  pythonDiscoveryRoots: string[];
   complete: boolean;
-  excludeCheckoutPython: PluginPythonOptions["excludeCheckoutPython"];
-}
-
-export interface SavedToolDiscovery {
-  protectedRoots: readonly string[];
-  allowPathLookup: boolean;
 }
 
 /** Read saved checkout boundaries before starting tools. The workbench validates the scan. */
@@ -64,8 +51,6 @@ export async function savedScanWorkbench(
   options: {
     environment: ProcessEnvironment;
     pluginRoot: string;
-    configuredPython?: string;
-    executableSourcePaths?: readonly string[];
     currentDirectory: string;
     signal?: AbortSignal;
   },
@@ -73,7 +58,6 @@ export async function savedScanWorkbench(
   SavedScanDependencies["runWorkbench"] & {
     environment: ProcessEnvironment;
     readonly protectedRoots: readonly string[];
-    readonly nodeDiscovery: SavedToolDiscovery;
   }
 > {
   options.signal?.throwIfAborted();
@@ -95,10 +79,15 @@ export async function savedScanWorkbench(
           ? "No completed saved scan was found for this repository."
           : "Codex Security scan not found.",
     );
+  if (!latest && targets.length > 1)
+    throw new CodexSecurityError(
+      `Scan ID prefix "${requestedId}" matches multiple scans; use a longer prefix.`,
+    );
   if (
     targets.some(
       (target) =>
         typeof target.target_path !== "string" ||
+        target.target_path.includes("\0") ||
         !isAbsolute(target.target_path),
     )
   )
@@ -106,109 +95,61 @@ export async function savedScanWorkbench(
       "Saved scan history has no absolute repository target.",
     );
 
-  const callerRoots = await gitProtectionRoots(
-    options.currentDirectory,
-    options.signal,
-  );
-  const livePaths = targets.flatMap((row) =>
-    row.relation === "unrelated" ? [] : [row.target_path],
-  );
-  const inputRoots = await savedInputRoots(
-    targets,
-    options.executableSourcePaths ?? [],
-    options.signal,
-  );
-  const protectedRoots = [
-    ...inputRoots,
-    ...callerRoots,
-    ...new Set(livePaths.flatMap((path) => checkouts.byTarget.get(path) || [])),
-    ...(await savedDiscoveryRoots(undefined, livePaths, options.signal)),
-  ];
-  const discoveryProtectedRoots = await savedDiscoveryRoots(
+  const protectedRoots = await savedDiscoveryRoots(
     checkouts,
-    [
-      options.currentDirectory,
-      ...inputRoots,
-      ...targets.map((row) => row.target_path),
-    ],
+    [options.currentDirectory, ...targets.map((row) => row.target_path)],
     options.signal,
   );
-  let python: string | undefined;
   const workbench: SavedScanDependencies["runWorkbench"] = async (
     args,
     input,
     signal = options.signal,
   ) => {
     signal?.throwIfAborted();
-    const selectingLatest =
-      requestedId === "latest" && args[0] === "list-scans";
-    const target =
-      args[0] === "get-scan"
-        ? latest
-          ? targets.find((row) => row.id === args[2])
-          : targets[0]
-        : undefined;
-    if (args[0] === "get-scan" && !target)
-      throw new CodexSecurityError(
-        "Saved scan history changed during lookup. Retry the command.",
-      );
-    // Pin one interpreter; ambient discovery also excludes historical candidate paths.
-    python ??= await resolvePluginPython({
-      configuredPath: options.configuredPython,
-      environment,
-      protectedRoot: protectedRoots,
-      discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
-      excludeCheckoutPython: checkouts.excludeCheckoutPython,
-      currentDirectory: options.currentDirectory,
-      signal,
-    });
-    environment["PYTHON"] = python;
-    const execute = (command: readonly string[]) =>
+    const execute = (command: readonly string[], payload = input) =>
       runWorkbench(
         {
           environment,
           pluginRoot: options.pluginRoot,
-          python,
           signal,
           protectedRoot: protectedRoots,
-          currentDirectory: options.currentDirectory,
+          allowPathLookup: checkouts.complete,
           failureMessage: "Could not read Codex Security scan history",
         },
         command,
-        input,
+        payload,
       );
-    if (selectingLatest) {
-      // Let the workbench enforce the caller's persisted generation and component scope,
-      // including history whose original linked worktree has since been removed.
-      const scoped = new Map<string, JsonValue[]>();
-      const scansAt = async (repository: string): Promise<JsonValue[]> => {
-        let scans = scoped.get(repository);
-        if (scans === undefined) {
-          const result = await execute([
-            "list-scans",
-            "--repository",
+    if (requestedId === "latest" && args[0] === "list-scans") {
+      // The workbench scopes history to the caller's generation and component,
+      // even after a worktree moves. Index each scope once, keeping the first match.
+      const scoped = new Map<string, Map<string, JsonValue>>();
+      const scansAt = async (repository: string) => {
+        const cached = scoped.get(repository);
+        if (cached) return cached;
+        const { scans: rows } = await execute(
+          ["list-scans"],
+          JSON.stringify({
             repository,
-            "--status",
-            "complete",
-          ]);
-          scans = Array.isArray(result["scans"]) ? result["scans"] : [];
-          scoped.set(repository, scans);
+            status: "complete",
+            skipUnverifiedRepository: true,
+          }),
+        );
+        const scans = new Map<string, JsonValue>();
+        if (Array.isArray(rows)) {
+          for (const scan of rows) {
+            const id = isRecord(scan) && scan["scanId"];
+            if (typeof id === "string" && !scans.has(id)) scans.set(id, scan);
+          }
         }
+        scoped.set(repository, scans);
         return scans;
       };
       const callerScans = await scansAt(options.currentDirectory);
-      for (const candidate of targets) {
-        let selected = callerScans.find(
-          (scan) => isRecord(scan) && scan["scanId"] === candidate.id,
-        );
-        // Dedupe also accepts the same component of an independent same-origin clone.
-        // Validate that clone's current ownership before using its saved history.
-        if (selected === undefined && candidate.relation === "clone") {
-          selected = (await scansAt(candidate.target_path)).find(
-            (scan) => isRecord(scan) && scan["scanId"] === candidate.id,
-          );
-        }
+      for (const { id, relation, target_path } of targets) {
+        let selected = callerScans.get(id);
+        // Validate a same-origin clone's ownership before using its history.
+        if (selected === undefined && relation === "clone")
+          selected = (await scansAt(target_path)).get(id);
         if (selected !== undefined) return { scans: [selected] };
       }
       if (environment["CODEX_SECURITY_GIT"] === "") {
@@ -218,17 +159,14 @@ export async function savedScanWorkbench(
       }
       return { scans: [] };
     }
-    const result = await execute(
-      target ? ["get-scan", "--scan-id", target.id] : args,
-    );
-    if (typeof requestedId !== "string" && args[0] === "finding-workflow") {
-      const workflow = result["workflow"];
-      if (!isRecord(workflow) || workflow["scanId"] !== targets[0]!.id)
-        throw new CodexSecurityError(
-          "Saved workflow changed during lookup. Retry the command.",
-        );
-    }
-    if (target) {
+    if (args[0] === "get-scan") {
+      const target = latest
+        ? targets.find((row) => row.id === args[2])
+        : targets[0];
+      const changed =
+        "Saved scan history changed during lookup. Retry the command.";
+      if (!target) throw new CodexSecurityError(changed);
+      const result = await execute(["get-scan", "--scan-id", target.id]);
       const scan = result["scan"];
       if (
         !isRecord(scan) ||
@@ -236,20 +174,20 @@ export async function savedScanWorkbench(
         typeof scan["targetPath"] !== "string" ||
         resolve(scan["targetPath"]) !== resolve(target.target_path)
       )
+        throw new CodexSecurityError(changed);
+      return result;
+    }
+    const result = await execute(args);
+    if (typeof requestedId !== "string" && args[0] === "finding-workflow") {
+      const workflow = result["workflow"];
+      if (!isRecord(workflow) || workflow["scanId"] !== targets[0]!.id)
         throw new CodexSecurityError(
-          "Saved scan history changed during lookup. Retry the command.",
+          "Saved workflow changed during lookup. Retry the command.",
         );
     }
     return result;
   };
-  return Object.assign(workbench, {
-    environment,
-    protectedRoots: [options.currentDirectory, ...protectedRoots],
-    nodeDiscovery: {
-      protectedRoots: discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
-    },
-  });
+  return Object.assign(workbench, { environment, protectedRoots });
 }
 
 async function readTargets(
@@ -266,11 +204,7 @@ async function readTargets(
         const targets = latest
           ? completedScans(database)
           : exactTargets(database, requestedId);
-        const checkouts = savedCheckouts(
-          database,
-          targets.length === 1 ? targets : [],
-          environment,
-        );
+        const checkouts = savedCheckouts(database);
         return { targets, checkouts };
       },
     );
@@ -282,105 +216,22 @@ async function readTargets(
         snapshot.checkouts,
         signal,
       );
+    else if (environmentEntry(environment, "CODEX_SECURITY_GIT"))
+      await selectSavedGit(
+        currentDirectory,
+        environment,
+        snapshot.checkouts,
+        signal,
+      );
     return snapshot;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof CodexSecurityError) throw error;
     throw new CodexSecurityError(
-      `Could not read saved scan targets before Python discovery: ${errorMessage(error)}`,
+      `Could not read saved scan targets before tool discovery: ${errorMessage(error)}`,
       { cause: error },
     );
   }
-}
-
-function loadRecipeSources(
-  database: RuntimeDatabase,
-  target: ScanTarget,
-  environment: ProcessEnvironment,
-): void {
-  const columns = tableColumns(database, "scans");
-  if (!columns.has("recipe_json")) return;
-  const scanDir = columns.has("scan_dir") ? "scan_dir" : "NULL AS scan_dir";
-  const [row] = readRows<{
-    recipe_json: string | null;
-    scan_dir: string | null;
-  }>(
-    database,
-    `SELECT recipe_json, ${scanDir} FROM scans WHERE id = ?`,
-    target.id,
-  );
-  if (!row?.recipe_json) return;
-  const recipe: unknown = JSON.parse(row.recipe_json);
-  const invalidPaths = "Invalid executable source paths in saved scan history.";
-  if (!isRecord(recipe)) throw new CodexSecurityError(invalidPaths);
-  const paths = (key: string): string[] => {
-    const value = recipe[key];
-    if (value === undefined) return [];
-    if (
-      Array.isArray(value) &&
-      value.every(
-        (path): path is string => typeof path === "string" && isAbsolute(path),
-      )
-    )
-      return value;
-    throw new CodexSecurityError(invalidPaths);
-  };
-  target.executableSourcePaths = paths("executableSourcePaths");
-  target.sourceRoots = paths("executableSourceRoots");
-  const recorded = target.sourceRoots.length > 0;
-  const knowledge = paths("knowledgeBasePaths");
-  const knowledgeRoots = paths("knowledgeBaseProtectedRoots");
-  // Older Deep Scan recipes kept document contents without their source paths.
-  // Skip PATH even if the original checkout no longer has a Git marker.
-  if (recipe["mode"] === "deep" && recipe["pythonDiscoveryRoots"] === undefined)
-    target.excludeCheckoutPython = "discovery";
-  // Older recipes recorded some file inputs only in the selected configuration.
-  let missingProfile = false;
-  const config = recipe["config"];
-  if (isRecord(config)) {
-    const configPaths = scanConfigSourcePaths(
-      config as JsonObject,
-      row.scan_dir ?? undefined,
-      environment,
-    );
-    target.executableSourcePaths.push(...configPaths.model);
-    target.sourceRoots.push(...configPaths.nested);
-    const profile = config["profile"];
-    const profiles = config["profiles"];
-    missingProfile =
-      recipe["executableSourceRoots"] === undefined &&
-      typeof profile === "string" &&
-      !(isRecord(profiles) && isRecord(profiles[profile]));
-  }
-  // File paths cannot recover a checkout whose Git marker has disappeared.
-  // A native profile could also have inherited sources absent from the receipt.
-  const missingRoots =
-    !recorded &&
-    (target.executableSourcePaths.length > 0 ||
-      target.sourceRoots.length > 0 ||
-      (knowledge.length > 0 && !knowledgeRoots.length));
-  if (recipe["mode"] === "deep" && (missingProfile || missingRoots))
-    target.excludeCheckoutPython = true;
-  target.sourceRoots.push(...knowledge, ...knowledgeRoots);
-  target.pythonDiscoveryRoots = paths("pythonDiscoveryRoots");
-}
-
-async function savedInputRoots(
-  targets: ScanTarget[],
-  additionalPaths: readonly string[],
-  signal?: AbortSignal,
-): Promise<string[]> {
-  const configPaths = new Set([
-    ...additionalPaths,
-    ...targets.flatMap((target) => target.executableSourcePaths ?? []),
-  ]);
-  const configRoots = await Promise.all(
-    Array.from(configPaths, (path) => executableSourceRoots(path, signal)),
-  );
-  return [
-    ...configRoots.flat(),
-    ...targets.flatMap((target) => target.sourceRoots ?? []),
-  ];
 }
 
 function workbenchDatabasePath(environment: ProcessEnvironment): string {
@@ -390,9 +241,7 @@ function workbenchDatabasePath(environment: ProcessEnvironment): string {
 /** @internal Read executable exclusions before launching an ordinary history command. */
 export async function savedCheckoutBoundaries(
   environment: ProcessEnvironment,
-  scan?: string | { scanDir: string },
-  signal?: AbortSignal,
-): Promise<(SavedBoundaries & { inputRoots: string[] }) | undefined> {
+): Promise<SavedBoundaries | undefined> {
   const path = workbenchDatabasePath(environment);
   try {
     await access(path);
@@ -400,25 +249,7 @@ export async function savedCheckoutBoundaries(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  const selected =
-    typeof scan === "object"
-      ? { scanDir: await canonicalConfigPath(scan.scanDir) }
-      : scan;
-  const { checkouts, targets } = readSnapshot(path, (database) => {
-    const targets =
-      selected !== undefined &&
-      tableColumns(database, "scans").has("recipe_json")
-        ? exactTargets(database, selected)
-        : [];
-    return {
-      checkouts: savedCheckouts(database, targets, environment),
-      targets,
-    };
-  });
-  return {
-    ...checkouts,
-    inputRoots: await savedInputRoots(targets, [], signal),
-  };
+  return readSnapshot(path, savedCheckouts);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
@@ -427,13 +258,7 @@ export async function savedDiscoveryRoots(
   paths: readonly string[],
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const targets = [
-    ...new Set([
-      ...paths,
-      ...(checkouts?.roots ?? []),
-      ...(checkouts?.pythonDiscoveryRoots ?? []),
-    ]),
-  ];
+  const targets = [...new Set([...paths, ...(checkouts?.roots ?? [])])];
   const currentRoots = await Promise.all(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
@@ -475,12 +300,31 @@ export function readSavedScanLifecycle(
   );
 }
 
+type SnapshotDatabase = Pick<DatabaseSync, "exec" | "close"> & {
+  prepare(sql: string): Pick<StatementSync, "all"> & { finalize?(): void };
+};
+
+function openHistory(path: string): SnapshotDatabase {
+  if (process.platform !== "darwin" || !process.versions["bun"])
+    return openSqliteDatabase(path, { readOnly: true });
+
+  // Apple's SQLite needs writable access to initialize missing WAL sidecars.
+  // Bun can open an existing database for this without creating a missing one.
+  const { Database } = process.getBuiltinModule("bun:sqlite") as {
+    Database: new (
+      path: string,
+      options: { readwrite: true; create: false },
+    ) => SnapshotDatabase;
+  };
+  return new Database(path, { readwrite: true, create: false });
+}
+
 function readSnapshot<T>(
   path: string,
-  select: (database: RuntimeDatabase) => T,
+  select: (database: SnapshotDatabase) => T,
   timeout: 0 | 5000 = 5000,
 ): T {
-  const database = sqliteDatabaseOpener("read-existing")(path);
+  const database = openHistory(path);
   try {
     database.exec(`PRAGMA busy_timeout = ${timeout}`);
     database.exec("PRAGMA query_only = ON");
@@ -492,72 +336,45 @@ function readSnapshot<T>(
   }
 }
 
+// Node 22 truncates raw SQLite text at NUL. Both selectors need the full
+// identity before authorizing tool discovery for a checkout.
+const scanIdentity = "'id', scans.id, 'target_path', scans.target_path";
+
 function exactTargets(
-  database: RuntimeDatabase,
-  requestedId: string | { workflowId: string } | { scanDir: string },
+  database: SnapshotDatabase,
+  requestedId: string | { workflowId: string },
 ): ScanTarget[] {
+  function select(where: string, ...parameters: (string | number)[]) {
+    return readRows<{ target: string }>(
+      database,
+      `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
+      ...parameters,
+    ).map(({ target }) => JSON.parse(target) as ScanTarget);
+  }
   if (typeof requestedId !== "string") {
-    if ("scanDir" in requestedId) {
-      // Bulk recovery selects the scan registered at this exact output directory.
-      if (!tableColumns(database, "scans").has("scan_dir")) return [];
-      const targets = readRows<ScanTarget>(
-        database,
-        "SELECT id, target_path FROM scans WHERE scan_dir = ?",
-        requestedId.scanDir,
-      );
-      if (targets.length || process.platform !== "win32") return targets;
-      // Match the workbench's Windows path key even when Bun's path.relative
-      // only folds ASCII case. A receipt can predate a case-only rename.
-      const scanDir = requestedId.scanDir.toLowerCase();
-      return readRows<ScanTarget & { scan_dir: string }>(
-        database,
-        "SELECT id, target_path, scan_dir FROM scans",
-      ).filter((row) => relative(row.scan_dir.toLowerCase(), scanDir) === "");
-    }
     const scanId = tableColumns(database, "finding_workflows").has("scan_id")
       ? "workflow.scan_id"
       : "json_extract(workflow.state_json, '$.scanId')";
-    return readRows<ScanTarget>(
-      database,
-      `SELECT scans.id, scans.target_path FROM scans
-        JOIN finding_workflows AS workflow ON scans.id = ${scanId} WHERE workflow.id = ?`,
+    return select(
+      `JOIN finding_workflows AS workflow ON scans.id = ${scanId} WHERE workflow.id = ?`,
       requestedId.workflowId,
     );
   }
-  // Match uuid.UUID's accepted full-ID spellings before considering a prefix.
-  const compact = trimBoundary(
-    requestedId.replaceAll("urn:", "").replaceAll("uuid:", ""),
-    "{",
-    "}",
-  ).replaceAll("-", "");
-  if (/^[0-9a-f]{32}$/i.test(compact)) {
-    const id = compact
-      .toLowerCase()
-      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-    return readRows<ScanTarget>(
-      database,
-      "SELECT id, target_path FROM scans WHERE id = ?",
-      id,
-    );
-  }
-  if (requestedId.length < 8)
+  const id = scanUuid(requestedId, "lookup");
+  if (id) return select("WHERE scans.id = ?", id);
+  const length = Array.from(requestedId).length;
+  if (length < 8)
     throw new CodexSecurityError(
       "Scan ID prefixes must be at least eight characters.",
     );
-  const matches = readRows<ScanTarget>(
-    database,
-    "SELECT id, target_path FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
-    requestedId.length,
+  return select(
+    "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
+    length,
     requestedId.toLowerCase(),
   );
-  if (matches.length > 1)
-    throw new CodexSecurityError(
-      `Scan ID prefix "${requestedId}" matches multiple scans; use a longer prefix.`,
-    );
-  return matches;
 }
 
-function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
+function tableColumns(database: SnapshotDatabase, table: string): Set<string> {
   return new Set(
     readRows<{ name: string }>(database, `PRAGMA table_info(${table})`).map(
       (row) => row.name,
@@ -566,13 +383,7 @@ function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
 }
 
 /** Read registered boundaries without assuming an unversioned scan was outside Git. */
-function savedCheckouts(
-  database: RuntimeDatabase,
-  targets: ScanTarget[],
-  environment: ProcessEnvironment,
-): SavedBoundaries {
-  for (const target of targets)
-    loadRecipeSources(database, target, environment);
+function savedCheckouts(database: SnapshotDatabase): SavedBoundaries {
   const scan = tableColumns(database, "scans");
   const registry = tableColumns(database, "security_targets");
   const workspace = tableColumns(database, "workspaces");
@@ -611,22 +422,15 @@ function savedCheckouts(
       ).map((row) => row.root)
     : [];
   const roots = [...rows.map((row) => row.checkout_root), ...rejected];
-  const exclusions = targets.map((target) => target.excludeCheckoutPython);
   return {
-    byTarget: new Map(rows.map((row) => [row.target_path, row.checkout_root])),
+    targets: rows.map((row) => row.target_path),
     roots: roots.filter((root): root is string => root !== null),
-    pythonDiscoveryRoots: targets.flatMap(
-      (target) => target.pythonDiscoveryRoots ?? [],
-    ),
     complete: !roots.includes(null),
-    excludeCheckoutPython: exclusions.includes(true)
-      ? true
-      : exclusions.find((exclusion) => exclusion === "discovery"),
   };
 }
 
 function readRows<T>(
-  database: RuntimeDatabase,
+  database: SnapshotDatabase,
   sql: string,
   ...parameters: (string | number)[]
 ): T[] {
@@ -634,36 +438,33 @@ function readRows<T>(
   try {
     return statement.all(...parameters) as T[];
   } finally {
-    // Bun's manually prepared statements otherwise retain Windows file locks after close.
-    // Node finalizes its statements when DatabaseSync.close() runs.
+    // Bun keeps the read lock until manually prepared statements are finalized.
     statement.finalize?.();
   }
 }
 
-function completedScans(database: RuntimeDatabase): ScanTarget[] {
+function completedScans(database: SnapshotDatabase): ScanTarget[] {
   const columns = tableColumns(database, "scans");
-  return readRows<
-    ScanTarget & {
-      updated_at: string;
-      progress_updated_at: string;
-      started_at: string;
-    }
-  >(
+  return readRows<{ target: string }>(
     database,
-    `SELECT scans.id, scans.target_path, scans.updated_at, scans.started_at,
-        progress.updated_at AS progress_updated_at,
-        ${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"} AS repository_generation
+    `SELECT json_object(${scanIdentity},
+        'repository_generation',${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"},
+        'updated', CAST(scans.updated_at AS TEXT),
+        'started', CAST(scans.started_at AS TEXT),
+        'progress', CAST(progress.updated_at AS TEXT)) AS target
       FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id
-      WHERE scans.status = 'complete' ${columns.has("canceled_at") ? "AND scans.canceled_at IS NULL" : ""}
-        ${columns.has("parent_scan_role") ? "AND scans.parent_scan_role IS NOT 'deep_pass'" : ""}`,
+      WHERE scans.status = 'complete' ${columns.has("canceled_at") ? "AND scans.canceled_at IS NULL" : ""}`,
   )
-    .map((scan) => {
-      const updated = timestampOrderKey(scan.updated_at);
-      const progress = timestampOrderKey(scan.progress_updated_at);
+    .map(({ target }) => {
+      const { updated, started, progress, ...scan } = JSON.parse(
+        target,
+      ) as ScanTarget & Record<"updated" | "started" | "progress", string>;
+      const updateKey = timestampOrderKey(updated);
+      const progressKey = timestampOrderKey(progress);
       return {
         ...scan,
-        updatedKey: updated > progress ? updated : progress,
-        startedKey: timestampOrderKey(scan.started_at),
+        updatedKey: updateKey > progressKey ? updateKey : progressKey,
+        startedKey: timestampOrderKey(started),
       };
     })
     .sort(
@@ -672,6 +473,37 @@ function completedScans(database: RuntimeDatabase): ScanTarget[] {
         compareOrderKeys(right.startedKey, left.startedKey) ||
         compareOrderKeys(left.id, right.id),
     );
+}
+
+// Pin a trusted host Git or disable it for this workflow, including retries
+// after a local deduplication commit whose acknowledgement was lost.
+async function selectSavedGit(
+  directory: string,
+  environment: ProcessEnvironment,
+  checkouts: SavedBoundaries,
+  signal?: AbortSignal,
+) {
+  // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
+  const protectedRoots = await savedDiscoveryRoots(
+    checkouts,
+    [directory, ...checkouts.targets],
+    signal,
+  );
+  const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");
+  const inspected =
+    configured === "" || (!checkouts.complete && !isAbsolute(configured ?? ""))
+      ? { executable: null, environment }
+      : await inspectTrustedExecutable(
+          configured ?? "git",
+          environment,
+          protectedRoots,
+        );
+  for (const key of Object.keys(environment))
+    if (key.toUpperCase() === "CODEX_SECURITY_GIT") delete environment[key];
+  environment["CODEX_SECURITY_GIT"] = inspected.executable ?? "";
+  const { executable } = inspected;
+  if (executable !== null)
+    return { executable, environment: inspected.environment };
 }
 
 async function latestTargets(
@@ -685,81 +517,50 @@ async function latestTargets(
   const related = new Map<string, TargetRelation>();
   for (const path of paths)
     if (await sameFile(path, directory)) related.set(path, "same-target");
-  let gitMatchingUnavailable = false;
   const caller = await gitMarkerRoot(directory, signal, "outermost");
-  if (caller !== null) {
-    // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
-    const protectedRoots = await savedDiscoveryRoots(
-      checkouts,
-      [directory, ...checkouts.byTarget.keys()],
+  const git =
+    caller === null
+      ? undefined
+      : await selectSavedGit(directory, environment, checkouts, signal);
+  if (git) {
+    const { commonDirectory, relativePath, origin } = await gitHistoryIdentity(
+      directory,
+      git,
       signal,
     );
-    const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");
-    const inspected =
-      configured === "" ||
-      (!checkouts.complete && !isAbsolute(configured ?? ""))
-        ? { executable: null, environment }
-        : await inspectTrustedExecutable(
-            configured ?? "git",
-            environment,
-            protectedRoots,
-          );
-    for (const key of Object.keys(environment))
-      if (key.toUpperCase() === "CODEX_SECURITY_GIT") delete environment[key];
-    environment["CODEX_SECURITY_GIT"] = inspected.executable ?? "";
-    gitMatchingUnavailable = inspected.executable === null;
-    if (inspected.executable !== null) {
-      const git = {
-        executable: inspected.executable,
-        environment: inspected.environment,
-      };
-      const identity = await gitHistoryIdentity(directory, git, signal);
-      const origin = repositoryOrigin(identity.origin);
-      for (const path of paths) {
-        signal?.throwIfAborted();
-        if (identity.commonDirectory === null) break;
-        if (related.has(path)) continue;
-        const candidate = await gitHistoryIdentity(path, git, signal);
-        if (candidate.commonDirectory === null) {
-          const enclosing = await gitMarkerRoot(path, signal, "outermost");
-          if (enclosing === null) continue;
-          const ancestor = await gitHistoryIdentity(enclosing, git, signal);
-          if (
-            ancestor.commonDirectory !== null &&
-            (await sameFile(identity.commonDirectory, ancestor.commonDirectory))
-          )
-            related.set(path, "shared-ancestor");
-          continue;
-        }
-        if (
-          identity.relativePath === null ||
-          candidate.relativePath !== identity.relativePath
-        )
-          continue;
-        if (await sameFile(identity.commonDirectory, candidate.commonDirectory))
-          related.set(path, "same-target");
-        else if (
-          origin !== null &&
-          repositoryOrigin(candidate.origin) === origin
-        )
-          related.set(path, "clone");
-      }
+    const remote = repositoryOrigin(origin);
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      if (commonDirectory === null || relativePath === null) break;
+      if (related.has(path)) continue;
+      const candidate = await gitHistoryIdentity(path, git, signal);
+      if (
+        candidate.commonDirectory === null ||
+        candidate.relativePath !== relativePath
+      )
+        continue;
+      if (await sameFile(commonDirectory, candidate.commonDirectory))
+        related.set(path, "same-target");
+      else if (
+        remote !== undefined &&
+        repositoryOrigin(candidate.origin) === remote
+      )
+        related.set(path, "clone");
     }
   }
   const selected: ScanTarget[] = [];
   for (const scan of scans) {
     signal?.throwIfAborted();
-    const relation = related.get(scan.target_path) ?? "unrelated";
+    const relation = related.get(scan.target_path);
     // The caller-scoped workbench can recognize a saved generation after its
-    // checkout moves. Related paths also constrain the explicitly selected Python.
+    // checkout moves. Related paths also constrain tool discovery.
     if (
-      relation === "same-target" ||
-      relation === "clone" ||
+      relation !== undefined ||
       (caller !== null && scan.repository_generation != null)
     )
       selected.push({ ...scan, relation });
   }
-  if (related.size === 0 && gitMatchingUnavailable)
+  if (related.size === 0 && caller !== null && !git)
     throw new CodexSecurityError(
       "No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
     );
@@ -790,51 +591,4 @@ function timestampOrderKey(value: string): string {
 
 function compareOrderKeys(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
-}
-
-// Match the workbench history's host/path identity across HTTPS and SSH origins.
-function repositoryOrigin(remote: string | null): string | null {
-  if (!remote) return null;
-  let host: string;
-  let path: string;
-  if (remote.includes("://")) {
-    let parsed: URL;
-    try {
-      parsed = new URL(remote);
-    } catch {
-      return null;
-    }
-    if (
-      !["https:", "ssh:"].includes(parsed.protocol) ||
-      parsed.search ||
-      parsed.hash
-    )
-      return null;
-    host = parsed.hostname.replace(/^\[|\]$/g, "");
-    if (
-      parsed.port &&
-      parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
-    )
-      host += `:${parsed.port}`;
-    path = remote.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/)?.[1] ?? "";
-  } else {
-    const colon = remote.indexOf(":");
-    if (colon < 0 || /[?#]/.test(remote)) return null;
-    host = remote.slice(0, colon).split("@").at(-1)!;
-    path = remote.slice(colon + 1);
-  }
-  path = trimBoundary(path, "/", "/").replace(/\.git$/, "");
-  return host && path ? JSON.stringify([host.toLowerCase(), path]) : null;
-}
-
-function trimBoundary(
-  value: string,
-  leading: string,
-  trailing: string,
-): string {
-  let start = 0;
-  let end = value.length;
-  while (value[start] === leading) start++;
-  while (end > start && value[end - 1] === trailing) end--;
-  return value.slice(start, end);
 }

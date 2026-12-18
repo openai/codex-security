@@ -1,27 +1,9 @@
-import { isRecord } from "./record.js";
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { lstat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
-import {
-  MODEL_FILE_SETTINGS,
-  nestedConfigPathEntries,
-  resolveCodexProfile,
-  writeCodexConfig,
-  type JsonObject,
-} from "./config.js";
-import { gitProtectionRoots } from "./targets.js";
-import {
-  includeScriptLauncherRoots,
-  isWithin,
-  trustedHostPathResolver,
-} from "./trusted-executable.js";
-import {
-  canonicalConfigPath,
-  expandHome,
-  resolveInputPath,
-  resolveParentTraversal,
-  type ProcessEnvironment,
-} from "./runtime.js";
+import { isConfigTable, writeCodexConfig, type JsonObject } from "./config.js";
+import { readUtf8File } from "./utf8.js";
+import { canonicalConfigPath } from "./runtime.js";
 import {
   DEEP_SCAN_SETTINGS,
   DEFAULT_DEEP_SCAN_SETTINGS,
@@ -44,68 +26,7 @@ export interface ResolvedDeepScanConfig {
   settings: Required<DeepScanOptions>;
   sources: DeepScanSources;
   source: string;
-  sourcePaths?: readonly string[];
   document: TomlTable;
-}
-
-/** File inputs that identify source checkouts during saved interpreter discovery. */
-export function scanConfigSourcePaths(
-  config: JsonObject,
-  scanDir: string | undefined,
-  environment: ProcessEnvironment,
-): { model: string[]; nested: string[] } {
-  const selected = resolveCodexProfile(config);
-  function resolvePath(path: unknown) {
-    if (typeof path !== "string" || !path) return [];
-    if (!scanDir && !isAbsolute(expandHome(path, environment))) return [];
-    return [resolveInputPath(path, scanDir, environment)];
-  }
-  return {
-    model: MODEL_FILE_SETTINGS.flatMap((key) => resolvePath(selected[key])),
-    nested: [...nestedConfigPathEntries(selected)].flatMap(([object, key]) =>
-      resolvePath(object[key]),
-    ),
-  };
-}
-
-export async function canonicalExecutableSource(path: string): Promise<string> {
-  return canonicalConfigPath(
-    await resolveParentTraversal(path, { allowMissing: true }),
-  );
-}
-
-export async function executableSourceRoots(
-  path: string,
-  signal?: AbortSignal,
-): Promise<string[]> {
-  return [
-    path,
-    await canonicalExecutableSource(path),
-    ...(await gitProtectionRoots(path, signal)),
-  ];
-}
-
-export async function requireDeepScanExecutable(
-  command: string,
-  paths: readonly string[],
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!paths.length) return;
-  const sources = await Promise.all(
-    paths.map((path) => executableSourceRoots(path, signal)),
-  );
-  const roots = sources.flat();
-  includeScriptLauncherRoots(command, roots);
-  const resolveHostPath = await trustedHostPathResolver(process.cwd(), roots);
-  signal?.throwIfAborted();
-  if (
-    roots.some((root) => isWithin(root, command)) ||
-    resolveHostPath(command) === null
-  ) {
-    throw new CodexSecurityError(
-      "The selected Codex executable is inside a protected configuration checkout.",
-    );
-  }
 }
 
 export function deepScanOptions(
@@ -126,7 +47,7 @@ export function deepScanOptions(
     if ((options.mode ?? DEFAULT_SCAN_MODE) !== "deep") {
       throw new CodexSecurityError("Deep scan settings require deep mode.");
     }
-    selected[name] = requireDeepScanValue(name, value, name);
+    selected[name] = requireDeepScanValue(name, value);
   }
   if (minutes.data !== undefined && options.mode === "deep") {
     if (minutes.data > 5760) {
@@ -134,7 +55,7 @@ export function deepScanOptions(
         "Deep scan maxTimeMinutes / --max-time must be no greater than 5760 minutes.",
       );
     }
-    const hours = minutes.data / 60;
+    const hours = requireDeepScanValue("maxTimeHours", minutes.data / 60);
     if (hoursConflict(hours, selected.maxTimeHours)) {
       throw new CodexSecurityError(
         "Conflicting maxTimeMinutes / --max-time and maxTimeHours / --max-time-hours settings.",
@@ -156,7 +77,7 @@ export function deepScanOptions(
 function requireDeepScanValue(
   name: keyof DeepScanOptions,
   value: unknown,
-  label: string,
+  label: string = name,
 ): number {
   const parsed = DeepScanSettingsSchema.shape[name].unwrap().safeParse(value);
   if (!parsed.success) {
@@ -174,31 +95,16 @@ export async function resolveDeepScanConfig(
 ): Promise<ResolvedDeepScanConfig> {
   const explicit = deepScanOptions({ ...options, mode: "deep" });
   let document: TomlTable = {};
-  let sourcePaths: string[] | undefined;
   // Complete saved settings do not depend on today's ambient configuration.
   if (!DEEP_SCAN_SETTINGS.every(([name]) => explicit[name] !== undefined)) {
-    let destination: string | undefined;
-    try {
-      destination = await realpath(source);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (destination !== undefined) {
-      sourcePaths = source === destination ? [source] : [source, destination];
-      document = await readDeepScanDocument(destination, signal);
-    }
+    document = await readDeepScanDocument(source, signal);
   }
-  const existing = document["deep_scan"];
-  if (
-    existing !== undefined &&
-    (!isRecord(existing) ||
-      ![Object.prototype, null].includes(Object.getPrototypeOf(existing)))
-  ) {
+  const configured = document["deep_scan"] ?? {};
+  if (!isConfigTable(configured)) {
     throw new CodexSecurityError(
       `Codex Security configuration [deep_scan] at ${source} must be a TOML table.`,
     );
   }
-  const configured = (existing ?? {}) as TomlTable;
   const keys = new Set<string>(DEEP_SCAN_SETTINGS.map(([, key]) => key));
   const unknown = Object.keys(configured).filter((key) => !keys.has(key));
   if (unknown.length > 0) {
@@ -209,36 +115,39 @@ export async function resolveDeepScanConfig(
   const settings: Required<DeepScanOptions> = { ...DEFAULT_DEEP_SCAN_SETTINGS };
   const sources = {} as DeepScanSources;
   for (const [name, key] of DEEP_SCAN_SETTINGS) {
-    const legacy = Object.hasOwn(configured, key) ? configured[key] : undefined;
     const override = explicit[name];
-    sources[name] =
-      override !== undefined
-        ? "override"
-        : legacy !== undefined
-          ? "legacy"
-          : "default";
-    const value = override ?? legacy ?? settings[name];
-    settings[name] = requireDeepScanValue(
-      name,
-      name === "workers" && value === "auto"
-        ? DEFAULT_DEEP_SCAN_SETTINGS.workers
-        : value,
-      sources[name] === "legacy" ? `${key} in ${source}` : name,
-    );
+    const legacy = Object.hasOwn(configured, key) ? configured[key] : undefined;
+    if (override !== undefined) {
+      settings[name] = override;
+      sources[name] = "override";
+    } else if (legacy !== undefined) {
+      sources[name] = "legacy";
+      if (name !== "workers" || legacy !== "auto")
+        settings[name] = requireDeepScanValue(
+          name,
+          legacy,
+          `${key} in ${source}`,
+        );
+    } else sources[name] = "default";
   }
   return {
     settings,
     sources,
     source,
-    ...(sourcePaths ? { sourcePaths } : {}),
     document,
   };
+}
+
+interface WorkerRuntime {
+  config: JsonObject;
+  environment?: Record<string, string>;
+  nativeProfile?: string;
 }
 
 export async function writeDeepScanConfig(
   destination: string,
   resolved: ResolvedDeepScanConfig,
-  workerRuntime?: JsonObject,
+  workerRuntime?: WorkerRuntime,
 ): Promise<void> {
   const [source, target] = await Promise.all([
     canonicalConfigPath(resolved.source),
@@ -255,7 +164,17 @@ export async function writeDeepScanConfig(
   // A complete snapshot replaces the Deep table. Partial ambient writes preserve other keys.
   await writeCodexConfig(destination, {
     ...document,
-    ...(workerRuntime === undefined ? {} : { worker_runtime: workerRuntime }),
+    ...(workerRuntime && {
+      worker_runtime: {
+        ...workerRuntime.config,
+        ...(workerRuntime.environment && {
+          environment: workerRuntime.environment,
+        }),
+        ...(workerRuntime.nativeProfile && {
+          native_profile: workerRuntime.nativeProfile,
+        }),
+      },
+    }),
     deep_scan: {
       ...(fields.length < DEEP_SCAN_SETTINGS.length
         ? (document["deep_scan"] as TomlTable | undefined)
@@ -287,14 +206,13 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    return parseToml(await readFile(source, { encoding: "utf8", signal }));
+    return parseToml(await readUtf8File(source, signal));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new CodexSecurityError(
-        `Cannot read Codex Security configuration at ${source}.`,
-        { cause: error },
-      );
-    }
-    return {};
+    if (error instanceof CodexSecurityError) throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new CodexSecurityError(
+      `Cannot read Codex Security configuration at ${source}.`,
+      { cause: error },
+    );
   }
 }

@@ -1,4 +1,5 @@
-import { workflowBashCommand } from "./support/shell.js";
+import { workflowBashCommand, writeSource } from "./support/shell.js";
+import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,6 +26,32 @@ const sourceSha = "a".repeat(40);
 const temporaryDirectories = createTemporaryDirectoriesSync();
 
 afterEach(temporaryDirectories.cleanup);
+
+test("Invoice Desk uses the trusted SDK release version for the package cache and scan", () => {
+  const directory = temporaryDirectories.create("invoice pin ");
+  const env = join(directory, "env").replaceAll("\\", "/");
+  const run = releaseRunner(directory, {}, { GITHUB_ENV: env });
+  function pin(version: string) {
+    writeSource(
+      directory,
+      "sdk/typescript/package.json",
+      JSON.stringify({ version }),
+    );
+    return run(workflow, "target", "pin");
+  }
+  const result = pin("1.2.3");
+  expect(result.status, result.stderr).toBe(0);
+  expect(readFileSync(env, "utf8").trim()).toBe("CODEX_SECURITY_VERSION=1.2.3");
+  const version = expression(workflow.jobs["target"]!.outputs!["version"]!, {
+    steps: { pin: result },
+  });
+  expect(
+    expression(String(job.env!["CODEX_SECURITY_VERSION"]), {
+      needs: { target: { outputs: { version } } },
+    }),
+  ).toBe("1.2.3");
+  expect(pin("latest").status).not.toBe(0);
+});
 
 test("Invoice Desk cancels only duplicate scans of an eligible target revision", () => {
   expect(workflow.concurrency).toBeUndefined();
@@ -96,6 +123,7 @@ function runStep(
         SOURCE_SHA: sourceSha,
         PR_NUMBER: "7",
         ...workflow.env,
+        CODEX_SECURITY_VERSION: "0.13.0",
         OPENAI_API_KEY: "synthetic-workflow-key",
         MOCK_EXIT_CODE: "0",
         MOCK_RESULT: '{"mock":true}',
@@ -226,7 +254,10 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     writeFileSync(join(dir, name), JSON.stringify(value));
   const tokenUsage = { input_tokens: 23, output_tokens: 5 };
   const estimatedUsdRange = { min: 0.01, max: 0.02 };
-  const scope = { includePaths: ["app/"], excludePaths: ["app/generated/"] };
+  const scope = {
+    includePaths: ["app/résumé/"],
+    excludePaths: ["app/generated/"],
+  };
   json("invoice-desk-result.json", {
     turn: { usage: tokenUsage },
     cost: { estimatedUsdRange },
@@ -234,10 +265,11 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   json("invoice-desk-scan/findings.json", {
     findings: ["high", "high", "low"].map((level) => ({ severity: { level } })),
   });
-  json("invoice-desk-scan/coverage.json", scope);
+  json("invoice-desk-scan/scan-manifest.json", { scan: { scope } });
   expect(measure(dir, "0").status).toBe(0);
   expect(saved(dir)).toMatchObject({
     schemaVersion: 2,
+    cliVersion: "0.13.0",
     sourceSha,
     workflowSha: "b".repeat(40),
     pullRequest: 7,
@@ -259,6 +291,11 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   expect(saved(dir)).not.toHaveProperty("coverage");
   expect(summary(dir)).toContain(sourceSha);
   expect(summary(dir)).toContain('"app/generated/"');
+  expect(summary(dir)).toContain('"app/résumé/"');
+  expect(summary(dir)).toContain(
+    "Package cache reused from an earlier run: **false**.",
+  );
+  expect(read(dir, "invoice-desk-metrics.json")).toContain('"app/résumé/"');
 });
 
 test("missing artifacts prevent success metrics and produce explicit unknowns on failure", () => {

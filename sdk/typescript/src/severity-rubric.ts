@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import { z } from "zod";
-import { readRegularInputFile } from "./prompt-files.js";
+import { readUtf8InputFile } from "./prompt-files.js";
 import { defaultSeverityRubric } from "./default-severity-rubric.js";
 
 const configName = "codex_security_default_severity_rubric";
@@ -47,10 +47,9 @@ function rubricSnapshot({
 export async function readSeverityRubricFile(
   path: string,
   repository: string,
-  sourcePaths?: Set<string>,
 ): Promise<SeverityRubricSnapshot> {
   const markdown = rubricFields.shape.markdown.parse(
-    await readRegularInputFile(path, repository, undefined, sourcePaths),
+    await readUtf8InputFile(path, repository),
   );
   return rubricSnapshot({ markdown, revision: 1 });
 }

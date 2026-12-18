@@ -1,5 +1,3 @@
-import { createPythonVenv } from "./support/python-probe.js";
-import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import {
   basicUsage,
   legacyUsageRecord,
@@ -7,23 +5,14 @@ import {
 } from "./support/usage-rollout.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import {
-  copyRegisteredDraft,
-  runWorkbenchFixtureCommands,
-} from "./support/workbench-fixtures.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { git } from "./git-fixture.js";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
-import {
-  jsonLines,
-  readJson,
-  readJsonLines,
-  writeJson,
-} from "./support/json.js";
+import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { hash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import {
-  appendFile,
   chmod,
   cp,
   mkdir,
@@ -35,18 +24,16 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, relative, delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
+import { estimateScanCost } from "../src/cost.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
-import {
-  probeCodexSandbox,
-  resolvePluginSource,
-  runWorkbench,
-} from "../src/runtime.js";
+import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { saveScanKnowledge, scanInputIdentity } from "../src/scan-inputs.js";
 import { workflowDigest } from "../src/finding-workflow.js";
@@ -55,30 +42,24 @@ import {
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { TestClient } from "./support/api-client.js";
+import { measuredScanUsage, TestClient } from "./support/api-client.js";
 import {
   completedEvents,
   failedEvents,
   preparedRuntime,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-const pythonOnPath =
-  process.platform === "win32"
-    ? useTestPython(false)
-    : () => Bun.which("python3") ?? Bun.which("python");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
+  overrun?: boolean;
   settings?: Pick<
     ScanOptions,
-    | "excludePaths"
     | "safetyIdentifier"
     | "maxCostUsd"
     | "maxTimeMinutes"
@@ -91,19 +72,6 @@ type ResumeOptions = {
   > & {
     config?: JsonObject;
     providerProfile?: JsonObject;
-    recipeRepositoryAlias?: boolean;
-    registrationFiles?: Pick<
-      ScanOptions,
-      "scanPromptFile" | "postScanPromptFile" | "rubricPath"
-    > & { codexOverrides?: JsonObject };
-    sqliteHome?: string;
-    executableSourcePaths?: string[];
-    executableSourceRoots?: string[];
-    pythonDiscoveryRoots?: string[];
-    target?: { kind: "paths"; paths: string[] };
-    sealedPricing?: JsonObject;
-    knowledgeBaseProtectedRoots?: string[];
-    scanInputs?: JsonObject;
     requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   };
   resolvedDeep?: boolean;
@@ -122,11 +90,9 @@ async function workspace(bulk = false) {
   const codexHome = join(root, "state", "codex-home");
   await mkdir(repository, { recursive: true });
   await mkdir(scanDir, { recursive: true, mode: 0o700 });
-  await mkdir(join(codexHome, "sessions"), { recursive: true, mode: 0o700 });
+  await mkdir(join(codexHome, "sessions"), { recursive: true });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
-  const python = pythonOnPath();
-  if (python === null) throw new Error("Python is required for this test.");
   const environment: NodeJS.ProcessEnv & {
     CODEX_SECURITY_STATE_DIR: string;
     CODEX_HOME: string;
@@ -138,7 +104,7 @@ async function workspace(bulk = false) {
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const command = workbenchCommand(python, () => environment);
+  const command = workbenchCommand(environment);
   const threadId = randomUUID();
   const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
 
@@ -149,7 +115,6 @@ async function workspace(bulk = false) {
     scanDir,
     codexHome,
     environment,
-    python,
     command,
     threadId,
     sessionPath,
@@ -160,28 +125,15 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
-  settings: {
-    recipeRepositoryAlias,
-    registrationFiles,
-    sqliteHome,
-    ...settings
-  } = {},
+  overrun = false,
+  settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
   beforeCheckpoint = false,
 }: ResumeOptions = {}) {
   const base = await workspace(bulk);
-  const {
-    root,
-    input,
-    repository,
-    scanDir,
-    environment,
-    python,
-    command,
-    threadId,
-    sessionPath,
-  } = base;
+  const { root, input, repository, scanDir, command, threadId, sessionPath } =
+    base;
   const knowledge =
     !legacyKnowledge && settings.knowledgeBasePaths?.length
       ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
@@ -199,14 +151,18 @@ async function interruptedScan({
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
+    const tasks = overrun ? [{ ...task, id: "overrun" }, task] : [task];
     await writeFile(
       input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+      [
+        "id,repository,revision,mode",
+        ...tasks.map(({ id }) => `${id},${source},${task.revision},${mode}`),
+      ].join("\n"),
     );
 
     await writeJson(join(root, "manifest.json"), {
       version: 2,
-      tasks: [task],
+      tasks,
       knowledgeBaseDigests: knowledge
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
@@ -220,16 +176,8 @@ async function interruptedScan({
     });
   }
   const knowledgeSnapshot = bulk ? undefined : knowledge;
-  if (sqliteHome) environment["CODEX_SQLITE_HOME"] = sqliteHome;
-  const codexHome = base.codexHome;
-  const savedRepository = recipeRepositoryAlias
-    ? join(root, "saved-repository-alias")
-    : repository;
-  if (recipeRepositoryAlias)
-    await symlink(repository, savedRepository, "junction");
   const recipe = {
-    repository: savedRepository,
-
+    repository,
     target: { kind: "repository", paths: [] },
     mode,
     config: {
@@ -238,16 +186,7 @@ async function interruptedScan({
     },
     pluginVersion: "0.1.0",
     requiresScanPrompt: true,
-    pythonDiscoveryRoots: [],
     ...settings,
-    ...(sqliteHome
-      ? {
-          sealedUsagePaths: {
-            CODEX_HOME: codexHome,
-            CODEX_SQLITE_HOME: sqliteHome,
-          },
-        }
-      : {}),
     ...(knowledgeSnapshot === undefined
       ? {}
       : {
@@ -271,37 +210,7 @@ async function interruptedScan({
         }
       : {}),
   };
-  let registration: JsonObject | undefined;
-  if (registrationFiles) {
-    const stop = "Captured SDK registration";
-    let register: (() => Promise<JsonObject>) | undefined;
-    const { codexOverrides, ...files } = registrationFiles;
-    await using client = new TestClient(
-      { pythonPath: python, ...(codexOverrides && { codexOverrides }) },
-      {
-        environment,
-        prepareRuntime: async () => preparedRuntime(codexHome),
-        runWorkbench: async (options, args, input) => {
-          if (args[0] === "register-cli-scan") {
-            register = () => command(args, input);
-            throw new Error(stop);
-          }
-          return runWorkbench(options, args, input);
-        },
-      },
-    );
-    await expect(
-      client.run(repository, {
-        mode,
-        outputDir: scanDir,
-        ...files,
-      }),
-    ).rejects.toThrow(stop);
-    // Save the actual SDK request after cleanup so the fixture models a crash
-    // with a running scan. A rejected registration is recovered and failed.
-    registration = await register!();
-  }
-  registration ??= await command(
+  const registration = await command(
     [
       "register-cli-scan",
       "--repository",
@@ -357,7 +266,7 @@ async function interruptedScan({
       ]);
     }
   }
-  await runWorkbenchFixtureCommands(python, environment, setupCommands);
+  for (const args of setupCommands) await command(args);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -371,7 +280,6 @@ async function interruptedScan({
     ...base,
     recipe,
     registration,
-    resumeOptions: { mode, outputDir: scanDir, resumeScanId: scanId },
     scanId,
     args,
     resume,
@@ -400,7 +308,7 @@ function resumingCodex(
 
 function resumeDependencies(
   f: Awaited<ReturnType<typeof workspace>>,
-  createCodex: CreateCodex = () => fail("Unexpected Codex launch"),
+  createCodex: CreateCodex,
   runtimeOverrides: Partial<ReturnType<typeof preparedRuntime>> = {},
   overrides: ConstructorParameters<typeof TestClient>[1] = {},
 ) {
@@ -429,7 +337,6 @@ function resumeDependencies(
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
         ...overrides,
@@ -437,7 +344,7 @@ function resumeDependencies(
   };
 }
 
-async function finishDiscovery(f: Scan) {
+async function finishDiscovery(f: Scan, keepFinding = false) {
   // Expire the persisted coordinator so the time cap admits partial results.
   using db = new Database(
     join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
@@ -452,14 +359,15 @@ async function finishDiscovery(f: Scan) {
     kind: target.allowedKinds[0]!,
   });
   const findings = join(f.scanDir, "findings.json");
-  await writeJson(findings, {
-    ...(await readJson<JsonObject>(findings)),
-    findings: [],
-  });
+  if (!keepFinding)
+    await writeJson(findings, {
+      ...(await readJson<JsonObject>(findings)),
+      findings: [],
+    });
   const coverage = join(f.scanDir, "coverage.json");
   await writeJson(coverage, {
     ...(await readJson<JsonObject>(coverage)),
-    mode: f.recipe.target.kind === "paths" ? "scoped_path" : "deep_repository",
+    mode: "deep_repository",
     completeness: "partial",
     surfaces: [],
     deferred: [{ id: "time_cap", reason: "Synthetic time cap" }],
@@ -477,7 +385,8 @@ const disconnected = "Connection failed: error sending request";
 const completed = (f: Scan) => ({ events: completedEvents(f.threadId) });
 const resumeTurn = (f: Scan, run: TestThread["runStreamed"]) =>
   resumeDependencies(f, () => resumingCodex(f.threadId, run));
-const noLaunch = (f: Scan) => resumeDependencies(f);
+const noLaunch = (f: Scan) =>
+  resumeDependencies(f, () => fail("Unexpected Codex launch"));
 
 test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   "CLI resumes the original Windows %s session before its first output checkpoint",
@@ -908,6 +817,83 @@ test("Standard resume preserves checkpoints through another disconnect and compl
   await expect(f.scanCommand("get-cli-scan-resume")).rejects.toThrow(
     "running scan",
   );
+});
+
+async function scanWithNoncanonicalSeal() {
+  const f = await interruptedScan({ mode: "standard" });
+  const draft = join(f.scanDir, "drafts", `${f.scanId}.json`);
+  await mkdir(dirname(draft), { recursive: true });
+  await writeJson(draft, {
+    manifest: { scan: { complete: true } },
+    findings: { findings: [] },
+    reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+  });
+  const saveDraft = () =>
+    f.scanCommand("write-scan-draft", "--draft-path", draft);
+  await saveDraft();
+  const path = join(f.scanDir, "scan-manifest.json");
+  const manifest = await readJson<{ scan: JsonObject }>(path);
+  manifest.scan["artifacts"] = [
+    {
+      path: "findings.json",
+      sha256: hash("sha256", await readFile(join(f.scanDir, "findings.json"))),
+      mediaType: "application/json",
+    },
+  ];
+  const agentBytes = JSON.stringify(manifest, null, 2);
+  await writeFile(path, agentBytes);
+  return { f, path, agentBytes, saveDraft };
+}
+
+test("Standard scan can resume after an agent writes a noncanonical seal", async () => {
+  const { f, path, agentBytes, saveDraft } = await scanWithNoncanonicalSeal();
+  const rejected = await f.resume(resumeTurn(f, async () => completed(f)));
+  expect(rejected.code, rejected.error).toBe(2);
+  expect(rejected.error).toContain("canonical manifest");
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "running" },
+    sealManifestDigest: null,
+  });
+  expect(rejected.error).toContain(`codex-security scans resume ${f.scanId}`);
+  expect(await readFile(path, "utf8")).toBe(agentBytes);
+  expect(await Bun.file(join(f.scanDir, "report.md")).exists()).toBe(false);
+
+  const retried = await f.resume(
+    resumeTurn(f, async () => {
+      await saveDraft();
+      return completed(f);
+    }),
+  );
+  expect(retried.code, retried.error).toBe(0);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    scanId: f.scanId,
+    continuationThreadId: f.threadId,
+    progress: { status: "complete" },
+  });
+});
+
+test("a noncanonical seal does not make a changed artifact resumable", async () => {
+  const { f, saveDraft } = await scanWithNoncanonicalSeal();
+  await writeFile(join(f.scanDir, "findings.json"), "\n", { flag: "a" });
+  await expect(saveDraft()).rejects.toThrow("sealed artifact changed");
+  const rejected = await f.resume(resumeTurn(f, async () => completed(f)));
+  expect(rejected.code, rejected.error).toBe(2);
+  expect(rejected.error).toContain("sealed artifact changed");
+  expect(rejected.error).not.toContain(
+    `codex-security scans resume ${f.scanId}`,
+  );
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+  });
+});
+
+test("a resumable Standard session cannot overwrite a prepared canonical seal", async () => {
+  const { f, path, saveDraft } = await scanWithNoncanonicalSeal();
+  await saveDraft();
+  await f.scanCommand("prepare-scan-completion");
+  const bytes = await readFile(path);
+  await expect(saveDraft()).rejects.toThrow("scan is sealed");
+  expect(await readFile(path)).toEqual(bytes);
 });
 
 test("a new default Standard scan remains resumable after a network failure", async () => {
@@ -1341,6 +1327,170 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
 });
 
+test("a cost stop exits 2 even when an older plugin seals a completed report", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const deps = resumeDependencies(
+    f,
+    () => resumingCodex(f.threadId, () => fail("Unexpected scan turn")),
+    {},
+    {
+      runWorkbench: async (options, args, input) => {
+        if (args[0] === "read-scan-usage")
+          return measuredScanUsage(10000, 0, 2000);
+        if (args[0] === "complete-budget-exhausted-scan")
+          return f.scanCommand("complete-scan");
+        return runWorkbench(options, args, input);
+      },
+    },
+  );
+  const { code, output, error } = await f.resume(deps, "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: expect.stringContaining("exceeded"),
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "completed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findingCount: 1,
+  });
+});
+
+test("a failure recording a cost stop leaves the incomplete Deep draft untouched", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const manifest = join(f.scanDir, "scan-manifest.json");
+  const draft = await readJson<{ scan: JsonObject }>(manifest);
+  draft.scan["complete"] = false;
+  await writeJson(manifest, draft);
+  const paths = [
+    manifest,
+    join(f.scanDir, "coverage.json"),
+    join(f.scanDir, "findings.json"),
+  ];
+  const snapshot = () => Promise.all(paths.map((path) => readFile(path)));
+  const originals = await snapshot();
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_stop BEFORE UPDATE OF finalized_review_json ON scans
+    WHEN NEW.finalized_review_json IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'synthetic stop write failure'); END`);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const stop = () =>
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+    );
+  await expect(stop()).rejects.toThrow("synthetic stop write failure");
+  db.exec("DROP TRIGGER reject_stop");
+  expect(await snapshot()).toEqual(originals);
+  await expect(f.scanCommand("complete-scan")).rejects.toThrow(
+    "draft is incomplete",
+  );
+  expect((await stop())["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    findingCount: 1,
+    cost,
+  });
+  const sarif = await readJson<{ runs: { results: unknown[] }[] }>(
+    join(f.scanDir, "exports/results.sarif"),
+  );
+  expect(sarif.runs[0]!.results).toHaveLength(1);
+});
+
+test("Deep resume finishes a recorded cost stop without another turn even when usage is lower", async () => {
+  const maxCostUsd = 0.01;
+  const f = await interruptedScan({ settings: { maxCostUsd } });
+  await finishDiscovery(f);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const failure = new ScanCostLimitExceededError(maxCostUsd, cost, f.scanDir);
+  // Interrupt publication after the workbench has recorded the stop.
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+    WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END`);
+  await expect(
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+      "--message",
+      failure.message,
+    ),
+  ).rejects.toThrow("synthetic terminal write failure");
+  db.exec("DROP TRIGGER reject_terminal_write");
+  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10, 2)));
+  const { code, error, output } = await f.resume(noLaunch(f), "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: new ScanCostLimitExceededError(
+        maxCostUsd,
+        cost,
+        f.scanDir,
+        false,
+      ).message,
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "failed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    failureMessage: failure.message,
+    cost,
+  });
+});
+
+test("bulk recovery registers a completed scan after exhausting the budget", async () => {
+  const f = await interruptedScan({ bulk: true, overrun: true });
+  await mkdir(join(f.root, "artifacts", "overrun", "attempt-1"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const launches: string[] = [];
+  const deps = dependencies({
+    environment: f.environment,
+    onWorkbench: f.command,
+    onTurn: (_repo, { outputDir, maxCostUsd }) => {
+      launches.push(outputDir!);
+      throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
+    },
+  });
+  const recover = async () => {
+    const { output } = await f.resume(
+      deps,
+      "--workers=1",
+      `--max-total-cost=${cost.estimatedUsd}`,
+    );
+    return JSON.parse(output);
+  };
+  expect(await recover()).toMatchObject({ failed: 1, deferred: 1 });
+  await finishDiscovery(f);
+  await f.scanCommand("complete-scan");
+  expect(await recover()).toMatchObject({ failed: 1, completed: 1 });
+  expect(launches.map((dir) => dirname(dir))).toEqual(
+    Array(2).fill(join(f.root, "artifacts", "overrun")),
+  );
+  expect(
+    (await readJsonLines(join(f.root, "results.jsonl"))).at(-1),
+  ).toMatchObject({
+    id: "repo",
+    attempt: 1,
+    outputDir: f.scanDir,
+    status: "completed",
+  });
+});
+
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {
   const f = await interruptedScan({ bulk: true });
   await clearContext(f);
@@ -1391,7 +1541,22 @@ test("bulk resume restores a lost completion receipt for the original attempt an
 
 test("an upgraded plugin validates historical sealed artifacts before either resume path launches", async () => {
   const f = await interruptedScan({ bulk: true });
-  await sealWithOriginalPlugin(f);
+  await finishDiscovery(f);
+  const oldPlugin = join(f.root, "old-plugin");
+  for (const path of ["mcp", "scripts", "schemas", ".codex-plugin"]) {
+    await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
+      recursive: true,
+    });
+  }
+  const pluginManifest = join(oldPlugin, ".codex-plugin", "plugin.json");
+  const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
+  plugin.version = f.recipe.pluginVersion;
+  await writeFile(pluginManifest, JSON.stringify(plugin));
+  await runWorkbench({ pluginRoot: oldPlugin, environment: f.environment }, [
+    "prepare-scan-completion",
+    "--scan-id",
+    f.scanId,
+  ]);
   const manifestPath = join(f.scanDir, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);
@@ -1818,752 +1983,3 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
   expect(sealed.scan.producer.version).toBe(plugin.version);
   expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
 });
-
-test("bulk recovery passes saved executable source paths to SDK startup", async () => {
-  const projectPath = join(await temporaryDirectory(), "codex-security.yaml");
-  await writeFile(projectPath, "version: 1\n");
-  const f = await interruptedScan({
-    bulk: true,
-    settings: {
-      executableSourcePaths: [projectPath],
-    },
-  });
-  await rm(join(f.root, "results.jsonl"));
-  const deps = resumeDependencies(f);
-  const { runCli, stderr, stdout } = createCliTest(main);
-  const startupPaths: Array<readonly string[] | undefined> = [];
-  await runCli(
-    ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-    {
-      ...deps,
-      createSecurity(config) {
-        const security = deps.createSecurity(config);
-        security.run = async () => {
-          startupPaths.push(config.executableSourcePaths);
-          throw new Error("Stopped before model launch");
-        };
-        return security;
-      },
-    },
-  );
-  expect(startupPaths, stderr.text() + stdout.text()).toEqual([[projectPath]]);
-});
-
-test.skipIf(process.platform === "win32")(
-  "Deep Scan sandbox preflight excludes interpreters from current and saved config checkouts",
-  async () => {
-    const { checkout, source } = await modelInputCheckout();
-    const f = await interruptedScan({
-      settings: {
-        registrationFiles: {
-          codexOverrides: { model_instructions_file: source },
-        },
-      },
-    });
-    await rm(join(checkout, ".git"), { recursive: true });
-    const state = await f.scanCommand(
-      "get-deep-scan",
-      "--thread-id",
-      f.threadId,
-    );
-    expect((state["deepScan"] as JsonObject)["configSourcePaths"]).toContain(
-      checkout,
-    );
-    const command = join(f.root, "codex.cjs");
-    const mode = { mode: 0o700 };
-    const current = await modelInputCheckout();
-    for (const dir of [checkout, current.checkout])
-      await writeFile(
-        join(dir, "node"),
-        "#!/bin/sh\necho 'unexpected checkout interpreter' >&2\nexit 23\n",
-        mode,
-      );
-    await writeFile(
-      command,
-      "#!/usr/bin/env node\nconsole.error('external launcher', process.argv[2]); process.exit(24);\n",
-      mode,
-    );
-    const environment = {
-      ...f.environment,
-      codex_cli_path: command,
-      PATH: [current.checkout, f.environment["PATH"]].join(delimiter),
-    };
-    await using client = new TestClient(
-      { executableSourcePaths: [current.source] },
-      { environment, probeCodexSandbox },
-    );
-    await expect(client.run(f.repository, { mode: "deep" })).rejects.toThrow(
-      "external launcher sandbox",
-    );
-    environment.PATH = [checkout, environment.PATH].join(delimiter);
-    await expect(client.run(f.repository, f.resumeOptions)).rejects.toThrow(
-      "external launcher sandbox",
-    );
-  },
-);
-
-async function sealWithOriginalPlugin(
-  f: Awaited<ReturnType<typeof interruptedScan>>,
-) {
-  await finishDiscovery(f);
-  const oldPlugin = join(f.root, "old-plugin");
-  for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
-    await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
-      recursive: true,
-    });
-  }
-  const pluginManifest = join(oldPlugin, ".codex-plugin", "plugin.json");
-  const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
-  plugin.version = f.recipe.pluginVersion;
-  await writeFile(pluginManifest, JSON.stringify(plugin));
-  await runWorkbench(
-    { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
-    ["prepare-scan-completion", "--scan-id", f.scanId],
-  );
-}
-
-test.each([false, true])(
-  "CLI external-provider recovery skips model authentication only for sealed results (sealed: %p)",
-  async (sealed) => {
-    const f = await interruptedScan({
-      settings: {
-        auth: "api-key",
-        config: { model_provider: "openrouter" },
-      },
-    });
-    if (sealed) await sealWithOriginalPlugin(f);
-    const { stderr, runCli } = createCliTest(main);
-    const deps = resumeDependencies(f);
-    deps.environment = {
-      ...deps.environment,
-      OPENROUTER_API_KEY: sealed ? "synthetic-provider-key" : undefined,
-      OPENAI_API_KEY: undefined,
-      CODEX_API_KEY: undefined,
-    };
-    const code = await runCli(["scans", "resume", f.scanId, "--json"], deps);
-    expect(code, stderr.text()).toBe(sealed ? 0 : 2);
-    if (!sealed) expect(stderr.text()).toContain("Set OPENROUTER_API_KEY");
-    const saved = await f.command(["get-scan", "--scan-id", f.scanId]);
-    expect((saved["scan"] as JsonObject)["progress"]).toMatchObject({
-      status: sealed ? "complete" : "running",
-    });
-  },
-);
-
-test.each(["complete", "configured SQLite", "partial", "unpriced"] as const)(
-  "sealed SDK resume reconciles %s usage and cost before the completion receipt",
-  async (scenario) => {
-    const model =
-      scenario === "unpriced" ? "synthetic-unpriced-model" : "gpt-5.6-sol";
-    const sqliteHome =
-      scenario === "configured SQLite" ? await temporaryDirectory() : undefined;
-    const f = await interruptedScan({
-      settings:
-        scenario === "complete"
-          ? {
-              config: { profile: "review" },
-              sealedPricing: { model },
-              executableSourceRoots: [],
-              scanInputs: {
-                ...scanInputIdentity("Keep the original scan instructions."),
-                modelFileInputs: { model_instructions_file: null },
-              },
-            }
-          : { config: { model }, sqliteHome },
-    });
-    const worker = randomUUID();
-    const timestamp = new Date().toISOString();
-    const counters = {
-      input_tokens: 1000,
-      cached_input_tokens: 0,
-      cache_write_input_tokens: 0,
-      output_tokens: 0,
-      reasoning_output_tokens: 0,
-      total_tokens: 1000,
-    };
-    const event = (payload: JsonObject) => ({
-      timestamp,
-      type: "event_msg",
-      payload,
-    });
-    const counter = event({
-      type: "token_count",
-      info: { total_token_usage: counters },
-    });
-    const workerPath = join(f.codexHome, "sessions", `rollout-${worker}.jsonl`);
-    await writeFile(
-      workerPath,
-      jsonLines([
-        {
-          type: "session_meta",
-          payload: {
-            id: worker,
-            source: {
-              subagent: { thread_spawn: { parent_thread_id: f.threadId } },
-            },
-          },
-        },
-        event({ type: "task_started", turn_id: "worker-turn" }),
-        counter,
-        event({ type: "task_complete" }),
-      ]) + "\n",
-    );
-    if (scenario !== "partial")
-      await appendFile(f.sessionPath, JSON.stringify(counter) + "\n");
-    const database = new Database(
-      join(sqliteHome ?? f.codexHome, "state_5.sqlite"),
-    );
-    try {
-      database.exec(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, created_at INTEGER)",
-      );
-      database.exec(
-        "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)",
-      );
-      const insert = database.query(
-        "INSERT INTO threads (id, rollout_path) VALUES (?, ?)",
-      );
-      insert.run(f.threadId, f.sessionPath);
-      insert.run(worker, workerPath);
-      database
-        .query("INSERT INTO thread_spawn_edges VALUES (?, ?)")
-        .run(f.threadId, worker);
-    } finally {
-      database.close();
-    }
-    await sealWithOriginalPlugin(f);
-    const ambient = join(f.root, "ambient-home");
-    const environment = {
-      ...f.environment,
-      CODEX_HOME: ambient,
-      ...(sqliteHome
-        ? {
-            CODEX_SQLITE_HOME: ambient,
-            CODEX_STATE_DB: join(ambient, "state_5.sqlite"),
-          }
-        : {}),
-    };
-    const deps = resumeDependencies({ ...f, environment });
-    await using client = deps.createSecurity({});
-    const options = f.resumeOptions;
-    const total = scenario === "partial" ? 1000 : 2000;
-    const coverage = scenario === "partial" ? "partial" : "complete";
-    expect(
-      await f.command([
-        "read-scan-usage",
-        "--scan-id",
-        f.scanId,
-        "--thread-id",
-        f.threadId,
-      ]),
-    ).toMatchObject({ coverage, totalTokens: total });
-    if (scenario === "partial")
-      await expect(
-        client.run(f.repository, { ...options, maxCostUsd: 1 }),
-      ).rejects.toThrow("usage is incomplete");
-    if (scenario === "complete" || scenario === "configured SQLite")
-      await expect(
-        client.run(f.repository, { ...options, maxCostUsd: 0.001 }),
-      ).rejects.toMatchObject({ name: "ScanCostLimitExceededError" });
-    const result = await client.run(f.repository, options);
-    expect(result.turnResult.usage).toMatchObject({ total_tokens: total });
-    const saved = (await f.command(["get-scan", "--scan-id", f.scanId]))[
-      "scan"
-    ] as JsonObject;
-    expect(saved["usage"]).toMatchObject({ coverage, totalTokens: total });
-    if (scenario === "unpriced") {
-      expect(result.cost).toBeNull();
-      expect(saved["cost"]).toBeUndefined();
-    } else {
-      expect(result.cost).toMatchObject({
-        model,
-        inputTokens: total,
-        estimatedUsd: total * 0.000005,
-      });
-      expect(saved["cost"]).toEqual(result.cost);
-    }
-  },
-);
-
-async function expectUnprobed(executable: string) {
-  await expect(readFile(executable + ".ran", "utf8")).rejects.toMatchObject({
-    code: "ENOENT",
-  });
-}
-
-async function modelInputCheckout(filename = "instructions.md") {
-  const checkout = await temporaryDirectory();
-  git(checkout, "init", "-q");
-  const source = join(checkout, "settings", filename);
-  const bin = join(checkout, "tools");
-  await mkdir(dirname(source));
-  await mkdir(bin);
-  await writeFile(source, "# synthetic model settings\n");
-  const python = join(bin, "python3");
-  await writeFile(python, '#!/bin/sh\nprintf probed > "$0.ran"\nexit 23\n', {
-    mode: 0o700,
-  });
-  return { checkout, source, bin, python };
-}
-
-test
-  .skipIf(process.platform === "win32")
-  .each([
-    "config",
-    "resupplied",
-    "knowledge",
-    "legacy-knowledge",
-    "legacy-model-instructions",
-    "legacy-agent",
-    "legacy-telemetry",
-    "legacy-skill",
-    "legacy-profile-skill",
-    "legacy-home-skill",
-    "skill-without-marker",
-  ] as const)(
-  "sealed SDK recovery excludes the %s checkout before Python discovery",
-  async (sourceKind) => {
-    const { checkout, source, bin, python } = await modelInputCheckout(
-      sourceKind.includes("skill") ? "SKILL.md" : undefined,
-    );
-    const configuredSources = {
-      executableSourcePaths: [source],
-      executableSourceRoots: [checkout],
-    };
-    const skills = { config: [{ path: source, enabled: true }] };
-    const recipes = {
-      config: configuredSources,
-      resupplied: configuredSources,
-      knowledge: {
-        knowledgeBasePaths: [source],
-        knowledgeBaseProtectedRoots: [checkout],
-      },
-      "legacy-knowledge": { knowledgeBasePaths: [source] },
-      "legacy-skill": { config: { skills } },
-      "legacy-agent": {
-        config: { agents: { reviewer: { config_file: source } } },
-      },
-      "legacy-telemetry": { config: telemetryOverrides(source) },
-      "legacy-home-skill": {
-        config: {
-          skills: {
-            config: [
-              {
-                path: join("~", basename(checkout), "settings", "SKILL.md"),
-                enabled: true,
-              },
-            ],
-          },
-        },
-      },
-      "legacy-profile-skill": {
-        config: { profile: "selected", profiles: { selected: { skills } } },
-      },
-      "skill-without-marker": {
-        executableSourcePaths: [source],
-        executableSourceRoots: [checkout],
-      },
-      "legacy-model-instructions": {
-        config: { model_instructions_file: source },
-      },
-    };
-    const f = await interruptedScan({ settings: recipes[sourceKind] });
-    await sealWithOriginalPlugin(f);
-    await rm(f.repository, { recursive: true });
-    const legacy = sourceKind.startsWith("legacy-");
-    if (
-      legacy ||
-      sourceKind === "skill-without-marker" ||
-      sourceKind === "knowledge"
-    )
-      await rm(join(checkout, ".git"), { recursive: true });
-    const environment = {
-      ...f.environment,
-      HOME: dirname(checkout),
-      PATH: bin,
-    };
-    const deps = resumeDependencies({ ...f, environment });
-    await using client = deps.createSecurity({
-      pythonPath: "python3",
-      ...(sourceKind === "resupplied"
-        ? { executableSourcePaths: [source] }
-        : {}),
-    });
-    await expect(
-      client.run(f.repository, {
-        ...f.resumeOptions,
-        requireSealedResume: true,
-      }),
-    ).rejects.toThrow(
-      legacy
-        ? "absolute trusted interpreter"
-        : "interpreter is unavailable or unusable",
-    );
-    await expectUnprobed(python);
-  },
-);
-
-function telemetryOverrides(certificate: string): JsonObject {
-  return {
-    otel: {
-      trace_exporter: {
-        "otlp-grpc": {
-          endpoint: "https://example.test",
-          tls: { "ca-certificate": certificate },
-        },
-      },
-    },
-  };
-}
-
-test.skipIf(process.platform === "win32").each([
-  ["scanPromptFile", "before sealing"],
-  ["scanPromptFile", "after sealing"],
-  ["rubricPath", "after sealing"],
-  ["telemetry certificate", "after sealing"],
-  ["postScanPromptFile", "with post-scan work"],
-] as const)(
-  "SDK recovery excludes the original %s checkout %s",
-  async (file, stage) => {
-    const { checkout, source, bin, python } = await modelInputCheckout();
-    const f = await interruptedScan({
-      settings: {
-        registrationFiles:
-          file === "telemetry certificate"
-            ? { codexOverrides: telemetryOverrides(source) }
-            : { [file]: source },
-      },
-    });
-    if (stage !== "before sealing") await sealWithOriginalPlugin(f);
-    if (stage === "after sealing") await rm(f.repository, { recursive: true });
-    await rm(join(checkout, ".git"), { recursive: true });
-    const launcher = join(bin, "example-scan-python");
-    await rename(python, launcher);
-    await using client = new TestClient(
-      { pythonPath: basename(launcher) },
-      {
-        environment: {
-          ...f.environment,
-          PATH: [bin, f.environment["PATH"]].join(delimiter),
-        },
-        prepareRuntime: async () => preparedRuntime(f.codexHome),
-        runWorkbench,
-      },
-    );
-    await expect(
-      client.run(f.repository, {
-        ...f.resumeOptions,
-        requireSealedResume: stage === "after sealing",
-        ...(stage === "with post-scan work"
-          ? { postScanPrompt: await readFile(source, "utf8") }
-          : {}),
-      }),
-    ).rejects.toThrow("interpreter is unavailable or unusable");
-    await expectUnprobed(launcher);
-  },
-);
-
-async function trustedRecoveryPython(python: string): Promise<string> {
-  // The host interpreter may itself be installed in a checkout (e.g. Homebrew).
-  return createPythonVenv(python, await temporaryDirectory());
-}
-
-test.skipIf(process.platform === "win32")(
-  "sealed SDK recovery skips the original campaign checkout and finds Python beside standalone model instructions, a prompt and a certificate",
-  async () => {
-    const { checkout, bin, python } = await modelInputCheckout();
-    const trusted = await trustedRecoveryPython(pythonOnPath()!);
-    const scanPromptFile = join(dirname(dirname(trusted)), "instructions.md");
-    const certificate = join(dirname(scanPromptFile), "ca.pem");
-    await writeFile(scanPromptFile, "Review input handling.");
-    await writeFile(certificate, "synthetic fixture");
-    const f = await withProtectedExecutableRoots([checkout], () =>
-      interruptedScan({
-        settings: {
-          registrationFiles: {
-            scanPromptFile,
-            codexOverrides: {
-              ...telemetryOverrides(certificate),
-              model_instructions_file: scanPromptFile,
-            },
-          },
-        },
-      }),
-    );
-    await sealWithOriginalPlugin(f);
-    await rm(join(checkout, ".git"), { recursive: true });
-    f.environment["PATH"] = [bin, dirname(trusted)].join(delimiter);
-    await using client = resumeDependencies(f).createSecurity({
-      pythonPath: "python3",
-    });
-    const result = await client.run(f.repository, {
-      ...f.resumeOptions,
-      requireSealedResume: true,
-    });
-    expect(result.manifest.scan.id).toBe(f.scanId);
-    await expectUnprobed(python);
-  },
-);
-
-function legacyNativeProfileRecipe(): {
-  config: JsonObject;
-  scanInputs: JsonObject;
-  executableSourceRoots?: string[];
-} {
-  return {
-    config: { profile: "review", approval_policy: "never" },
-    scanInputs: {
-      ...scanInputIdentity("Keep the original scan instructions."),
-      modelFileInputs: { model_instructions_file: null },
-    },
-  };
-}
-
-test
-  .skipIf(process.platform === "win32")
-  .each(["legacy native", "recorded native", "selected inline"] as const)(
-  "sealed SDK recovery chooses Python for a %s profile",
-  async (kind) => {
-    const { bin, python } = await modelInputCheckout();
-    const recipe = legacyNativeProfileRecipe();
-    if (kind === "recorded native") recipe.executableSourceRoots = [];
-    if (kind === "selected inline")
-      recipe.config["profiles"] = { review: { model: "gpt-5.6-sol" } };
-    const f = await interruptedScan({ settings: recipe });
-    await sealWithOriginalPlugin(f);
-    await rm(f.repository, { recursive: true });
-    const clients = resumeDependencies(f);
-    const options = {
-      ...f.resumeOptions,
-      requireSealedResume: true,
-    };
-    if (kind === "legacy native") {
-      // A model-only receipt omits skills inherited from the missing profile.
-      f.environment["PATH"] = [bin, f.environment["PATH"]].join(delimiter);
-      await using named = clients.createSecurity({ pythonPath: "python3" });
-      await expect(named.run(f.repository, options)).rejects.toThrow(
-        /absolute trusted interpreter/i,
-      );
-      await expectUnprobed(python);
-    }
-    await using client = clients.createSecurity({
-      pythonPath:
-        kind === "legacy native"
-          ? await trustedRecoveryPython(f.python)
-          : "python3",
-    });
-    const result = await client.run(f.repository, options);
-    expect(result.manifest.scan.id).toBe(f.scanId);
-  },
-);
-
-test.skipIf(process.platform === "win32").each([
-  ["single", "config", "named"],
-  ["single", "skill", "named"],
-  ["bulk", "config", "named"],
-  ["bulk", "config", "absolute"],
-  ["single", "legacy prompt", "named"],
-  ["bulk", "legacy prompt", "ambient"],
-  ["single", "legacy prompt", "trusted absolute"],
-  ["single", "legacy native profile", "named"],
-  ["single", "legacy native profile", "trusted absolute"],
-  ["bulk", "legacy native profile", "ambient"],
-  ["bulk", "legacy native profile", "checkout symlink"],
-] as const)(
-  "CLI %s sealed recovery with %s and %s Python excludes the instruction checkout",
-  async (command, source, selection) => {
-    const {
-      source: instructions,
-      checkout,
-      bin,
-      python,
-    } = await modelInputCheckout(source === "skill" ? "SKILL.md" : undefined);
-    const bulk = command === "bulk";
-    const legacy = source.startsWith("legacy ");
-    const recipes = {
-      "legacy prompt": { pythonDiscoveryRoots: undefined },
-      "legacy native profile": legacyNativeProfileRecipe(),
-      config: {
-        executableSourceRoots: [checkout],
-        config: { model_instructions_file: instructions },
-      },
-      skill: {
-        executableSourceRoots: [checkout],
-        config: { skills: { config: [{ path: instructions, enabled: true }] } },
-      },
-    };
-    const f = await interruptedScan({ bulk, settings: recipes[source] });
-    await sealWithOriginalPlugin(f);
-    if (source === "legacy prompt")
-      await rm(join(checkout, ".git"), { recursive: true });
-    if (bulk) await rm(join(f.root, "results.jsonl"));
-    else await rm(f.repository, { recursive: true });
-    const args = bulk
-      ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover"]
-      : ["scans", "resume", f.scanId];
-    const alias = join(f.root, "linked-tools");
-    if (selection === "checkout symlink") await symlink(bin, alias, "dir");
-    const configuredPython =
-      selection === "trusted absolute"
-        ? await trustedRecoveryPython(f.python)
-        : {
-            named: "python3",
-            absolute: python,
-            ambient: undefined,
-            "checkout symlink": join(alias, "python3"),
-          }[selection];
-    const cli = join(import.meta.dirname, "../src/cli.ts");
-    const result = Bun.spawnSync([process.execPath, cli, ...args, "--json"], {
-      cwd: f.root,
-      env: {
-        ...f.environment,
-        HOME: f.root,
-        TMPDIR: f.root,
-        XDG_CACHE_HOME: join(f.root, "cache"),
-        PATH: [bin, f.environment["PATH"]].join(delimiter),
-        PYTHON: configuredPython,
-        CODEX_CLI_PATH: join(f.root, "absent-codex"),
-      },
-    });
-    await expectUnprobed(python);
-    const refused =
-      selection === "absolute" || (legacy && selection !== "trusted absolute");
-    expect(result.exitCode, result.stderr.toString()).toBe(refused ? 2 : 0);
-    expect(
-      (await f.command(["get-scan", "--scan-id", f.scanId]))["scan"],
-    ).toMatchObject({
-      progress: { status: refused ? "running" : "complete" },
-    });
-  },
-);
-
-test("sealed SDK resumes the registered path scope after the checkout is removed", async () => {
-  const f = await interruptedScan({
-    settings: {
-      target: { kind: "paths", paths: ["source.py"] },
-      excludePaths: ["generated"],
-      requestedCyberAccessProgram: "daybreak_blue",
-    },
-  });
-  await sealWithOriginalPlugin(f);
-  await rm(f.repository, { recursive: true });
-  const other = await temporaryDirectory();
-  Object.assign(f.environment, { HOME: other });
-  await using client = resumeDependencies(f).createSecurity({});
-  const options = f.resumeOptions;
-  await expect(
-    client.run(f.repository, { ...options, target: ["other"] }),
-  ).rejects.toThrow("requested target differs");
-  await expect(
-    client.run(f.repository, { ...options, excludePaths: [] }),
-  ).rejects.toThrow("requested exclusions differ");
-  if (process.platform !== "win32") {
-    const name = basename(f.scanDir);
-    const foreignOutput = join(other, name);
-    await mkdir(foreignOutput, { mode: 0o700 });
-    const foreignManifest = join(foreignOutput, "scan-manifest.json");
-    await cp(join(f.scanDir, "scan-manifest.json"), foreignManifest);
-    const foreignLink = join(f.root, "foreign-output");
-    await symlink(foreignOutput, foreignLink);
-    const foreign = `${relative(process.cwd(), foreignLink)}/../${name}`;
-    await expect(
-      client.run(f.repository, { ...options, outputDir: foreign }),
-    ).rejects.toThrow("mismatched scan resume context");
-    await rm(foreignLink);
-    await expect(
-      client.run(f.repository, { ...options, outputDir: foreign }),
-    ).rejects.toThrow();
-
-    const savedLink = join(other, "saved-output");
-    await symlink(f.scanDir, savedLink);
-    await expect(
-      client.run(f.repository, { ...options, outputDir: savedLink }),
-    ).rejects.toThrow("non-symlink directory");
-    options.outputDir = `~/saved-output/../${name}`;
-  }
-  const result = await client.run(f.repository, {
-    ...options,
-    target: ["./source.py"],
-  });
-  expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
-  expect(result.manifest.scan.id).toBe(f.scanId);
-  expect(result.manifest.scan).not.toHaveProperty("sealedAt");
-  expect(result.manifest.scan.scope.excludePaths).toEqual(["generated"]);
-});
-
-test("sealed SDK resume accepts the canonical target of a saved repository alias", async () => {
-  const f = await interruptedScan({
-    settings: {
-      recipeRepositoryAlias: true,
-    },
-  });
-  await sealWithOriginalPlugin(f);
-  await using client = resumeDependencies(f).createSecurity({});
-  const upperOutput = join(f.root, basename(f.scanDir).toUpperCase());
-  const caseInsensitive = existsSync(upperOutput);
-  let outputDir = caseInsensitive ? upperOutput : f.scanDir;
-  if (process.platform !== "win32") {
-    const parentAlias = join(
-      await temporaryDirectory(),
-      "original-output-parent",
-    );
-    await symlink(f.root, parentAlias);
-    outputDir = join(parentAlias, basename(outputDir));
-  }
-  const options = { ...f.resumeOptions, outputDir };
-  const unrelatedOutput = caseInsensitive
-    ? join(f.root, "unrelated-output")
-    : upperOutput;
-  await mkdir(unrelatedOutput, { mode: 0o700 });
-  await cp(
-    join(f.scanDir, "scan-manifest.json"),
-    join(unrelatedOutput, "scan-manifest.json"),
-  );
-  await expect(
-    client.run(f.repository, { ...options, outputDir: unrelatedOutput }),
-  ).rejects.toThrow("mismatched scan resume context");
-  await expect(client.run(f.root, options)).rejects.toThrow(
-    "mismatched scan resume context",
-  );
-  let repository = f.repository;
-  if (process.platform !== "win32") {
-    const other = await temporaryDirectory();
-    const otherRepository = join(other, basename(f.repository));
-    await mkdir(otherRepository);
-    const foreignLink = join(f.root, "foreign-link");
-    await symlink(otherRepository, foreignLink);
-    const foreign = `${foreignLink}/../${basename(f.repository)}`;
-    await expect(client.run(foreign, options)).rejects.toThrow(
-      "mismatched scan resume context",
-    );
-    await rm(foreignLink);
-    await expect(client.run(foreign, options)).rejects.toThrow(
-      "mismatched scan resume context",
-    );
-
-    const savedLink = join(other, "saved-link");
-    await symlink(f.scanDir, savedLink);
-    repository = `${savedLink}/../${basename(f.repository)}`;
-  }
-  const result = await client.run(repository, options);
-  expect(result.manifest.scan.id).toBe(f.scanId);
-  expect(result.threadId).toBe(f.threadId);
-});
-
-test.skipIf(process.platform === "win32").each(["replacement", "loop"])(
-  "sealed CLI resume survives a checkout symlink %s",
-  async (change) => {
-    const f = await interruptedScan();
-    await sealWithOriginalPlugin(f);
-    const manifest = join(f.scanDir, "scan-manifest.json");
-    const bytes = await readFile(manifest);
-    await rm(f.repository, { recursive: true });
-    await symlink(
-      change === "loop" ? f.repository : await temporaryDirectory(),
-      f.repository,
-    );
-    const { code, error } = await f.resume(noLaunch(f));
-    expect(code, error).toBe(0);
-    expect(await readFile(manifest)).toEqual(bytes);
-  },
-);

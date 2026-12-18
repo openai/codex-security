@@ -1,6 +1,6 @@
+import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { access, realpath, stat } from "node:fs/promises";
 import {
   basename,
@@ -14,6 +14,9 @@ import {
   sep,
 } from "node:path";
 
+import { isHostCredential } from "./multi-pass/environment.ts";
+export { isHostCredential };
+
 export interface TrustedExecutable {
   executable: string;
   environment: Record<string, string | undefined>;
@@ -24,41 +27,21 @@ export interface InspectedExecutable {
   environment: Record<string, string | undefined>;
 }
 
-interface ToolPathView {
-  path: string;
-  cleanup(): void;
-  allows: (path: string) => boolean;
-}
+type ToolPathView = ReturnType<ContractHelpers["inventoryToolPath"]>;
 
-interface ToolScope {
-  command?: string;
-  parent?: ToolScope;
+const campaignScope = new AsyncLocalStorage<{
   roots: readonly string[];
   views: Map<string, ToolPathView>;
-  project: (
-    path: string,
-    cwd: string,
-    roots: readonly string[],
-    mode: "campaign",
-  ) => ToolPathView;
-}
-
-const campaignScope = new AsyncLocalStorage<ToolScope>();
-
-function scopeFor(candidate?: string) {
-  let scope = campaignScope.getStore();
-  while (scope?.command && scope.command !== candidate) scope = scope.parent;
-  return scope;
-}
+  project: ContractHelpers["inventoryToolPath"];
+}>();
 
 function canonicalRoot(root: string): Promise<string> {
   return realpath(root).catch(() => resolve(root));
 }
 
 async function bundledToolHelpers() {
-  const { bundledPluginRoot } = await import("./bundled-plugin.js");
-  const path = join(await bundledPluginRoot(), "mcp/helpers.mjs");
-  return (await import(pathToFileURL(path).href)).default;
+  const { contractHelper } = await import("./bundled-plugin.js");
+  return contractHelper();
 }
 
 export async function trustedHostPathResolver(
@@ -71,29 +54,6 @@ export async function trustedHostPathResolver(
   return protectedHostPathResolver(cwd, roots);
 }
 
-/** Limit interpreter search to trusted paths for this launcher during a scan. */
-export async function withProtectedScriptLauncher<T>(
-  command: string | undefined,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (!command || process.platform === "win32") return run();
-  const { needsScriptPath } = await bundledToolHelpers();
-  if (!needsScriptPath(command)) return run();
-  return withProtectedExecutableRoots([], run, command);
-}
-
-export function usesScriptLauncher(): boolean {
-  return campaignScope.getStore()?.command !== undefined;
-}
-
-export function includeScriptLauncherRoots(
-  command: string,
-  roots: readonly string[],
-) {
-  const scope = scopeFor(command);
-  if (scope?.command) scope.roots = [...new Set([...scope.roots, ...roots])];
-}
-
 async function campaignPathHelper() {
   const { inventoryToolPath: project } = await bundledToolHelpers();
   if (typeof project !== "function")
@@ -101,22 +61,16 @@ async function campaignPathHelper() {
   return project;
 }
 
-/** @internal The additional checkout boundaries used by the current campaign. */
-export function campaignProtectedRoots(): readonly string[] {
-  return scopeFor()?.roots ?? [];
-}
-
 /** Include every selected source when a campaign launches tools from a new checkout. */
 export async function withProtectedExecutableRoots<T>(
   roots: readonly string[],
   run: () => Promise<T>,
-  command?: string,
 ): Promise<T> {
   const canonical = await Promise.all(roots.map(canonicalRoot));
   const scope = {
-    command,
-    parent: campaignScope.getStore(),
-    roots: [...new Set([...(scopeFor(command)?.roots ?? []), ...canonical])],
+    roots: [
+      ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
+    ],
     views: new Map<string, ToolPathView>(),
     project: await campaignPathHelper(),
   };
@@ -133,7 +87,7 @@ export function campaignExecutable(
   environment:
     Readonly<NodeJS.ProcessEnv> | (() => Readonly<NodeJS.ProcessEnv>),
 ): Promise<TrustedExecutable> | undefined {
-  if (!scopeFor(candidate)) return;
+  if (!campaignScope.getStore()) return;
   const env = typeof environment === "function" ? environment() : environment;
   return resolveTrustedExecutable(candidate, env, []).then(async (command) => {
     if (!command)
@@ -147,16 +101,6 @@ export function campaignExecutable(
       ).environment;
     return command;
   });
-}
-
-/** Host launchers and the workbench inherit the same Git search path as checkout. */
-export function campaignCommandEnvironment(
-  environment: Record<string, string | undefined>,
-): Promise<Record<string, string | undefined>> | undefined {
-  if (!scopeFor()) return undefined;
-  return inspectTrustedExecutable("git", environment, []).then(
-    (command) => command.environment,
-  );
 }
 
 function searchPath(
@@ -195,7 +139,7 @@ export async function inspectTrustedExecutable(
       canonicalRoot,
     ),
   );
-  const campaign = scopeFor(candidate);
+  const campaign = campaignScope.getStore();
   const extra = campaign
     ? selectedRoots.filter(
         (root) => !campaign.roots.some((base) => isWithin(base, root)),
@@ -244,7 +188,7 @@ export async function inspectTrustedExecutable(
     // every row, including its pending child processes, has settled.
     const path = entries.join(delimiter);
     const cwd = process.cwd();
-    const key = JSON.stringify([cwd, extra, path, campaign.roots.length]);
+    const key = JSON.stringify([cwd, extra, path]);
     view = campaign.views.get(key);
     if (!view) {
       view = campaign.project(path || "/dev/null", cwd, roots, "campaign");
@@ -327,7 +271,8 @@ export async function inspectTrustedExecutable(
 
   const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
-    if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
+    if (name.toUpperCase() === "PATH" || isHostCredential(name))
+      delete sanitizedEnvironment[name];
   }
   const filteredPath =
     (windows ? undefined : view?.path) ??
@@ -340,11 +285,14 @@ export async function inspectTrustedExecutable(
   return { executable, environment: sanitizedEnvironment };
 }
 
+/** @internal A different volume produces an absolute path. The root itself is "". */
+export function relativeWithin(root: string, candidate: string) {
+  const path = relative(root, candidate);
+  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+    return path;
+}
+
 /** @internal */
 export function isWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return (
-    path === "" ||
-    (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-  );
+  return relativeWithin(root, candidate) !== undefined;
 }

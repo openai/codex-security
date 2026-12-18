@@ -20,7 +20,7 @@ try {
 async function trace(event) {
   await appendFile(
     process.env.PACKAGE_DEEP_TRACE,
-    `${JSON.stringify({ ...event, python: process.env.PYTHON })}\n`,
+    `${JSON.stringify({ ...event, node: process.versions.node })}\n`,
   );
 }
 
@@ -37,6 +37,15 @@ async function appServer(overrides) {
   const replies = {
     initialize: { userAgent: "package-fixture" },
     "config/read": { config, origins: {}, layers: null },
+    "mcpServerStatus/list": {
+      data: [
+        {
+          name: "cs_artifacts",
+          tools: { record_codex_security_scan_draft: {} },
+          toolsError: null,
+        },
+      ],
+    },
     "permissionProfile/list": {
       data: [
         {
@@ -146,7 +155,7 @@ async function run() {
     await writeFile(hold, "held");
     await new Promise(() => setInterval(() => {}, 1_000));
   }
-  const file = worker === "discovery-0001" ? "account.py" : "tenant.py";
+  const file = worker === "discovery-0001" ? "account.ts" : "tenant.ts";
   const server = await startRpc(artifacts.command, artifacts.args, {
     cwd: root,
     env: { ...process.env, ...env },
@@ -175,13 +184,6 @@ async function run() {
         ...draft,
         complete: true,
       });
-    }
-    if (
-      complete &&
-      process.env.PACKAGE_DEEP_CHANGE_INPUT &&
-      basename(join(root, "..")) === "discovery-0001"
-    ) {
-      await writeFile(process.env.PACKAGE_DEEP_CHANGE_INPUT, "Changed input.");
     }
     await trace({
       phase: "worker",

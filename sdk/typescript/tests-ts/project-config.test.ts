@@ -1,4 +1,3 @@
-import { TestClient } from "./support/api-client.js";
 import assert from "node:assert/strict";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -6,21 +5,24 @@ import { afterEach, describe, expect, test } from "bun:test";
 import Ajv from "ajv";
 import packagedSchema from "../schemas/project-config.schema.json" with { type: "json" };
 import {
-  readProjectConfig,
   loadProjectConfig,
+  readProjectConfig,
+  resolveProjectConfig,
   resolveScanSettings,
 } from "../src/project-config.js";
 import {
   ProjectConfigInputSchema,
   type ProjectConfigInput,
 } from "../src/project-config-schema.js";
-import { mergedCodexConfig, type JsonValue } from "../src/config.js";
+import {
+  mergedCodexConfig,
+  resolveCodexProfile,
+  type JsonValue,
+} from "../src/config.js";
 import { ConfigurationError } from "../src/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("project-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "project-config-");
 
 test("the explicit time unit overrides both file units", () => {
   const directory = process.cwd();
@@ -76,6 +78,51 @@ test("the explicit time unit overrides both file units", () => {
 describe("project configuration input contract", () => {
   const validate = new Ajv({ strict: true }).compile(packagedSchema);
 
+  const settings = {
+    scope: { instructions: "Check workers.", exclude_paths: ["examples"] },
+    analyzers: { repository: {}, stacks: { input: "capture.json" } },
+    evidence_sources: [
+      { server: "inventory", instructions: "Check versions." },
+    ],
+  };
+
+  test.each(["validation", "exploitability"] as const)(
+    "loads %s as validation alongside the scan provider",
+    async (key) => {
+      const path = join(await temporaryDirectory(), "project.yaml");
+      const provider = { continuum: { environment_id: "env-1" } };
+      const input = { [key]: settings, scan: { validation: provider } };
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(ProjectConfigInputSchema.parse(input)).toEqual(input);
+      await writeFile(
+        path,
+        `${key}: ${JSON.stringify(settings)}\nscan:\n  validation: ${JSON.stringify(provider)}\n`,
+      );
+      for (const result of [
+        await loadProjectConfig(path),
+        resolveProjectConfig(input),
+      ]) {
+        expect(result.validation).toEqual(settings);
+        expect(result.validation?.scope).not.toBe(settings.scope);
+        expect(result.options.validationProvider).toEqual(provider);
+        if (key === "exploitability")
+          expect(result.exploitability).toEqual(settings);
+        else expect(result).not.toHaveProperty("exploitability");
+      }
+    },
+  );
+
+  test("rejects conflicting investigation keys before resolving either block", async () => {
+    const input = { validation: {}, exploitability: settings };
+    expect(validate(input)).toBe(false);
+    expect(ProjectConfigInputSchema.safeParse(input).success).toBe(false);
+    const conflict = /Combine validation and exploitability/;
+    expect(() => resolveProjectConfig(input)).toThrow(conflict);
+    const path = join(await temporaryDirectory(), "project.json");
+    await writeFile(path, JSON.stringify(input));
+    await expect(loadProjectConfig(path)).rejects.toThrow(conflict);
+  });
+
   test("the editor and SDK accept literal values and defer active-mode combinations until resolution", () => {
     for (const input of [
       {},
@@ -89,6 +136,13 @@ describe("project configuration input contract", () => {
           scope: { diff: { base: "HEAD" } },
           knowledge_base: [],
           validation_file: "validation.md",
+          validation: {
+            continuum: { environment_id: "env-1" },
+            tenzai: {
+              application_id: "00000000-0000-4000-8000-000000000001",
+              target_url: "https://staging.example.test/",
+            },
+          },
           deep: { workers: 4, subagents_per_worker: 0, max_time_hours: 96 },
         },
         codex: {
@@ -119,6 +173,12 @@ describe("project configuration input contract", () => {
       { limits: { maxCostUsdPerScan: 5 } },
       { limits: { max_cost_usd_per_scan: 0 } },
       { codex: { model: 42 } },
+      { validation: { sources: [{ function: "handle" }] } },
+      { validation: { sinks: [{ function: "decode" }] } },
+      { validation: { provider: "continuum" } },
+      { validation: { analyzers: {} } },
+      { validation: { evidence_sources: [{ server: "inventory" }] } },
+      { validation: { scope: { exclude_paths: "examples" } } },
       { exploitability: { sources: [{ function: "handle" }] } },
       { exploitability: { sinks: [{ function: "decode" }] } },
       { scan: { knowledgeBase: [] } },
@@ -151,12 +211,15 @@ describe("project configuration input contract", () => {
     const yaml = join(root, "scan.yaml");
     const json = join(root, "scan.json");
     const input = {
-      scan: { deep: { subagents_per_worker: 0 } },
+      scan: {
+        deep: { subagents_per_worker: 0 },
+        exclude_paths: ["café", "caf\uFFFD"],
+      },
       codex: { synthetic_setting: "${LITERAL_VALUE}" },
     } satisfies ProjectConfigInput;
     await writeFile(
       yaml,
-      "scan:\n  deep:\n    subagents_per_worker: 0\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
+      "scan:\n  deep:\n    subagents_per_worker: 0\n  exclude_paths: [café, caf\uFFFD]\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
     );
     await writeFile(json, JSON.stringify(input));
     expect((await readProjectConfig(yaml)).input).toEqual(input);
@@ -214,11 +277,21 @@ describe("project configuration input contract", () => {
   });
 
   test.each([
+    [
+      "latin1.yaml",
+      Buffer.from("scan:\n  exclude_paths: [café]\n", "latin1"),
+      /latin1\.yaml.*UTF-8/,
+    ],
+    [
+      "latin1.json",
+      Buffer.from('{"scan":{"exclude_paths":["café"]}}', "latin1"),
+      /latin1\.json.*UTF-8/,
+    ],
     ["duplicate.yaml", "scan: {}\nscan: {}\n", "Map keys must be unique"],
     ["stream.yaml", "scan: {}\n---\nscan: {}\n", "multiple documents"],
     ["invalid.ts", "{}", "must be a .yaml, .yml, or .json"],
     ["unknown.yaml", "scan:\n  workres: 2\n", "Unknown key workres"],
-  ])(
+  ] as const)(
     "rejects an invalid selected file: %s",
     async (name, contents, message) => {
       const root = await temporaryDirectory();
@@ -404,7 +477,6 @@ describe("project configuration resolution", () => {
       workers: 8,
     });
     expect(config).toEqual({
-      executableSourcePaths: [project.path],
       codexOverrides: {
         model: "gpt-5.6-sol",
         profile: "reviewCase",
@@ -561,115 +633,54 @@ describe("project configuration resolution", () => {
   );
 });
 
-test.skipIf(process.platform === "win32")(
-  "project config resolves relative settings from its symlink-traversed parent",
-  async () => {
-    const root = await temporaryDirectory();
-    const selected = join(root, "selected");
-    const documents = join(root, "documents");
-    await mkdir(documents);
-    const physical = join(root, "physical");
-    await mkdir(selected);
-    await mkdir(join(physical, "nested"), { recursive: true });
-    await symlink(join(physical, "nested"), join(selected, "link"));
-    const file = "scan.json";
-    await writeFile(
-      join(selected, file),
-      JSON.stringify({ scan: { instructions_file: "unrelated.md" } }),
-    );
-    await writeFile(
-      join(documents, file),
-      JSON.stringify({
-        scan: {
-          instructions_file: "instructions.md",
-          knowledge_base: ["context.md"],
-        },
-      }),
-    );
-    await symlink(join(documents, file), join(physical, file));
-    const loaded = await loadProjectConfig(`link/../${file}`, selected);
-    expect<string | undefined>(loaded.options.scanPromptFile).toBe(
-      join(physical, "instructions.md"),
-    );
-    expect<readonly string[] | undefined>(
-      loaded.options.knowledgeBasePaths,
-    ).toEqual([join(physical, "context.md")]);
-    expect(loaded.config.executableSourcePaths).toEqual([
-      join(selected, file),
-      join(physical, file),
-      join(documents, file),
-    ]);
-  },
-);
-
-test("Deep preflight excludes executables from each checkout supplying its config", async () => {
-  const root = await temporaryDirectory();
-  const repo = join(root, "target");
-  await mkdir(repo);
-  await writeFile(join(repo, "example.txt"), "fixture");
-  const selected = join(root, "selected");
-  const canonical =
-    process.platform === "win32" ? selected : join(root, "canonical");
-  const sources = [...new Set([selected, canonical])];
-  for (const path of sources) {
-    await mkdir(join(path, ".git"), { recursive: true });
-    await mkdir(join(path, "settings"));
-    await mkdir(join(path, "bin"));
-  }
-  const file = join(selected, "settings", "project.json");
-  await writeFile(
-    join(canonical, "settings", "project.json"),
-    JSON.stringify({ scan: { mode: "deep" } }),
-  );
-  if (selected !== canonical)
-    await symlink(join(canonical, "settings", "project.json"), file);
-  const { config, options } = await loadProjectConfig(file);
-  const commands = sources.map((path) => join(path, "bin", "codex.exe"));
-  for (const command of commands)
-    await writeFile(command, "inert fixture", { mode: 0o700 });
-  async function expectProtected(source: typeof config, command: string) {
-    await using client = new TestClient(source, {
-      environment: {
-        CODEX_HOME: join(root, "codex-home"),
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+test("provider settings and their sources use the same precedence", () => {
+  const directory = process.cwd();
+  const defaults = { name: "Sample", request_max_retries: 3 };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { "model_providers.sample": defaults } } },
+    {
+      codexOverrides: {
+        model_providers: { sample: { request_max_retries: 1 } },
       },
-      resolveCodexCommand: () => ({ command }),
-    });
-    const operation =
-      source === config
-        ? client.preflight(repo, options)
-        : client.run(repo, options);
-    await expect(operation).rejects.toThrow("protected configuration checkout");
-  }
-  if (process.platform !== "win32") {
-    const alias = join(root, "config-link");
-    await symlink(join(canonical, "settings"), alias);
-    commands.push(`${alias}/../bin/codex.exe`);
+    },
+    directory,
+  );
+  expect(result.config.codexOverrides).toEqual({
+    model_providers: { sample: { name: "Sample", request_max_retries: 1 } },
+  });
+  expect(result.sources).toMatchObject({
+    "codex.model_providers.sample.name": "project",
+    "codex.model_providers.sample.request_max_retries": "cli",
+  });
+  expect(defaults.request_max_retries).toBe(3);
+});
 
-    const instructions = join(root, "standalone-instructions");
-    await writeFile(instructions, "inert fixture", { mode: 0o700 });
-    await symlink(instructions, join(canonical, "model.txt"));
-    const model = {
-      codexOverrides: { model_instructions_file: `${alias}/../model.txt` },
-    };
-    await expectProtected(model, instructions);
-    await expectProtected(model, join(canonical, "bin", "codex.exe"));
-    await expectProtected(
-      { codexOverrides: { skills: { config: [{ path: instructions }] } } },
-      instructions,
-    );
+test("a CLI profile table can replace a project scalar before validation", () => {
+  const directory = process.cwd();
+  const profile = { model: "sample-model" };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { profiles: { review: "old" } } } },
+    { codexOverrides: { profiles: { review: profile } } },
+    directory,
+  );
+  expect(result.config.codexOverrides["profiles"]).toEqual({ review: profile });
+});
 
-    const relay = join(canonical, "bin", "relay");
-    const launcher = join(root, "launcher");
-    await symlink(instructions, relay);
-    await symlink(relay, launcher);
-    commands.push(launcher);
-  }
-  const skill = {
-    codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },
+test("ambient sign-in settings cannot select an inactive project credential helper", async () => {
+  const directory = await temporaryDirectory();
+  await writeFile(join(directory, "config.toml"), 'profile = "helper"\n');
+  const codex = {
+    profiles: {
+      helper: { "model_providers.openrouter.auth.command": "sample-helper" },
+    },
   };
-  for (const command of commands) {
-    await expectProtected(config, command);
-    await expectProtected(skill, command);
-  }
+  const { config } = resolveScanSettings(
+    { directory, input: { codex } },
+    { codexOverrides: { model_provider: "openrouter" } },
+    directory,
+  );
+  const settings = resolveCodexProfile(
+    await mergedCodexConfig(config, directory),
+  );
+  expect(settings).not.toHaveProperty("model_providers.openrouter.auth");
 });
