@@ -1,15 +1,9 @@
+import type { Prices } from "./token-prices.js";
+
 // Standard MaaS prices in nanodollars per token. Google lists one price
 // across each model's 131,072-token context window. Only 20B discounts
 // implicit cache hits. Keep its rates for scans made before its retirement.
-const rates = new Map<
-  string,
-  readonly [
-    input: number,
-    cacheRead: number,
-    cacheWrite: number,
-    output: number,
-  ]
->([
+const rates = new Map<string, Prices>([
   ["gpt-oss-20b-maas", [70, 7, 70, 250]],
   ["gpt-oss-120b-maas", [90, 90, 90, 360]],
 ]);

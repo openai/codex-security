@@ -32,8 +32,23 @@ const notice = {
 const info = ["info", "--json"];
 
 test("interactive update checks read the latest tag from the selected registry and keep JSON clean", async () => {
-  for (const registry of [undefined, "https://registry.example.test/npm"]) {
-    const environment = { npm_command: "exec", npm_config_registry: registry };
+  const environment: NodeJS.ProcessEnv = {
+    npm_command: "exec",
+    NPM_CONFIG_UPDATE_NOTIFIER: "true",
+  };
+  // Add competing settings in increasing order of precedence.
+  for (const key of [
+    undefined,
+    "Npm_Config_Registry",
+    "NPM_Config_Registry",
+    "NPM_CONFIG_REGISTRY",
+    "npm_config_registry",
+    "CODEX_SECURITY_NPM_REGISTRY",
+  ]) {
+    const registry = key
+      ? `https://registry.example.test/${key}`
+      : "https://registry.npmjs.org";
+    if (key) environment[key] = registry;
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
@@ -45,8 +60,7 @@ test("interactive update checks read the latest tag from the selected registry a
     });
     expect(await cli.runCli(info, deps)).toBe(0);
     expect(fetch.mock.lastCall?.[0]?.toString()).toBe(
-      (registry ?? "https://registry.npmjs.org") +
-        "/%40openai%2Fcodex-security/latest",
+      registry + "/%40openai%2Fcodex-security/latest",
     );
     expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
     expect(cli.stderr.text()).toContain("0.1.0 → 0.2.0");
@@ -110,7 +124,9 @@ test("update instructions follow the installation layout ahead of the invoking p
       "D:/release/.install/node_modules/pkg",
       "D:/release/.install/node.exe",
     ),
-  ).toContain("download and extract");
+  ).toContain(
+    "download and extract the latest Codex Security CLI archive (npm-v",
+  );
 });
 
 test("project updates preserve dependency type, manager and pnpm workspace scope", async () => {
@@ -120,7 +136,7 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   const manifest = join(project, "package.json");
   const marker = join(project, "manager-ran");
   const env = {
-    npm_config_user_agent: "yarn/1.22",
+    NPM_CONFIG_USER_AGENT: "yarn/1.22",
     PATH: project,
     UPDATE_MARKER: marker,
   };
@@ -132,8 +148,16 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     { mode: 0o755 },
   );
 
+  expect(updateCommand({ Npm_Config_User_Agent: "bun/1.3" }, entrypoint)).toBe(
+    "bun add " + latest,
+  );
+  expect(
+    updateCommand({ ...env, npm_config_user_agent: "pnpm/11" }, entrypoint),
+  ).toBe("pnpm add " + latest);
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
+  expect(updateCommand(env, entrypoint)).toBe("npm install " + latest);
   writeFileSync(join(project, "pnpm-lock.yaml"), "");
   for (const [manager, category, command] of [
     [
@@ -164,6 +188,16 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     installUpdate({ ...env, npm_command: "exec" }, entrypoint),
   ).rejects.toThrow("To use the latest version, npx " + latest);
   expect(existsSync(marker)).toBe(false);
+});
+
+test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
+  const manifest = join(dir.path, "package.json");
+  writeFileSync(manifest, '\uFEFF{"packageManager":"yarn@4.0.0"}');
+  expect(updateCommand({}, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(manifest, "\uFEFF{");
+  expect(() => updateCommand({}, entrypoint)).toThrow(SyntaxError);
 });
 
 test("global npm updates support nvm checkouts and isolate npm from the invoking project", async () => {
@@ -242,7 +276,7 @@ test("metadata takes precedence over an explicit update", async () => {
   }
 });
 
-test("recognizes Windows globals through a linked Node directory", async () => {
+test("recognizes Windows globals in a linked Node directory or custom npm prefix", async () => {
   await using dir = await scopedTemporaryDirectory("linked-node-");
   const root = dir.path;
   const nodeDirectory = join(root, "Node Versions", "v22.20.0");
@@ -261,6 +295,16 @@ test("recognizes Windows globals through a linked Node directory", async () => {
     expect(updateCommand({}, join(nodeDirectory, "node_modules", "pkg"))).toBe(
       "npm install -g @openai/codex-security@latest",
     );
+
+    const entrypoint = join(root, "node_modules", name, "dist/version.js");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
+    writeFileSync(join(root, "codex-security.cmd"), "");
+    expect(updateCommand({}, entrypoint)).toBe("npm install -g " + latest);
+    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+      `Use the installation at ${JSON.stringify(root)} to run npm install -g ${latest}.`,
+    );
+    writeFileSync(join(root, "package.json"), "{}");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
   } finally {
     Object.defineProperties(process, { platform, execPath });
   }
@@ -327,6 +371,9 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
     { CODEX_SECURITY_NO_UPDATE_NOTICE: "1" },
     { NO_UPDATE_NOTIFIER: "1" },
     { npm_config_update_notifier: "false" },
+    { NPM_CONFIG_UPDATE_NOTIFIER: "false" },
+    { Npm_Config_Update_Notifier: "false" },
+    { npm_config_update_notifier: "true", NPM_CONFIG_UPDATE_NOTIFIER: "false" },
     { CI: "true" },
   ]) {
     await cli.runCli(info, dependencies({ onUpdateCheck: check, environment }));

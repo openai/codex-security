@@ -7,6 +7,7 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
+import { MAX_GRAPH_RESPONSE_BYTES } from "../src/dependency-trace/graph.ts";
 import type { TraceEvidence } from "../src/dependency-trace/types.ts";
 import { importSource } from "./import-module.ts";
 import {
@@ -139,8 +140,8 @@ test(
       { path: "examples/helper.py", excludedBy: "examples" },
     ]);
     assert.equal(
-      boundTraceResponse(second).coverage.discovery_omissions,
-      undefined,
+      "discovery_omissions" in boundTraceResponse(second).coverage,
+      false,
     );
   },
 );
@@ -574,4 +575,22 @@ test("reply grouping merges repeated citations while preserving scoped callers a
       ["app.js", "alias", [3]],
     ],
   );
+});
+
+test("oversized native text keeps its attribution in the bounded response", () => {
+  const result = trace();
+  const text = "x".repeat(MAX_GRAPH_RESPONSE_BYTES);
+  const hit = {
+    source: "app.js",
+    nativeRuleId: "lead",
+    ruleExecutionId: "rule-1",
+  };
+  result.scopes[0].textMatches = [{ ...hit, line: 9, text }];
+  const full = traceResponse(result);
+  const view = boundTraceResponse(full);
+  assert.deepEqual(view.textMatches, [
+    { ...hit, lines: [9], omitted_fields: ["text"] },
+  ]);
+  assert.equal(view.truncated, true);
+  assert.equal(full.textMatches[0].text, text);
 });
