@@ -1097,8 +1097,11 @@ async function releaseUnusedAttempt(
 ) {
   try {
     await rmdir(scanDir);
-    const warning = checkout && (await removeCheckout(checkout, scanDir));
-    if (warning) warn(warning);
+    if (!checkout) return;
+    const warning = await removeCheckout(checkout, scanDir);
+    if (warning) return warn(warning);
+    // Leave the attempt number available for retry, preserving any other contents.
+    await rmdir(dirname(checkout));
   } catch (error) {
     warn(errorMessage(error));
   }

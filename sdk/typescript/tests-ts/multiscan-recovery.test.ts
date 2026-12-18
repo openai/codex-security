@@ -1416,8 +1416,20 @@ describe("multiscan", () => {
         "attempt-1",
       ]);
       if (phase === "lookup") expect(onProgress).not.toHaveBeenCalled();
-      if (phase === "recovery-checkouts")
+      if (phase === "recovery-checkouts") {
         expect(await readdir(join(paths.output, phase, "repo"))).toEqual([]);
+        _mkdir.mockRestore();
+        const retry = await runMultiscan(
+          options(paths, client(completeRun), {
+            maxAttempts: 1,
+            recoverScan: async () => undefined,
+          }),
+        );
+        expect((await results(retry.resultsPath)).at(-1)).toMatchObject({
+          attempt: 2,
+          status: "completed",
+        });
+      }
     },
   );
 
