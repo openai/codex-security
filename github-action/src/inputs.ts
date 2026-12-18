@@ -1,13 +1,17 @@
+import type { Target } from './targets.ts';
+
 export type Inputs = ReturnType<typeof parseInputs>;
 
 export function parseInputs(read: (name: string) => string, workspace: string) {
   const str = (name: string, fallback = '') => read(name).trim() || fallback;
-  const choice = <T extends string>(name: string, values: readonly T[], fallback: T): T => {
-    const value = str(name, fallback);
-    if (!values.includes(value as T)) throw new Error(`${name} must be one of: ${values.join(', ')}.`);
-    return value as T;
+  const choice = <T extends string, D extends T | undefined>(name: string, values: readonly T[], fallback: D): T | D => {
+    const value = str(name);
+    if (!value) return fallback;
+    const match = values.find(option => option === value);
+    if (match === undefined) throw new Error(`${name} must be one of: ${values.join(', ')}.`);
+    return match;
   };
-  const bool = (name: string, fallback: boolean) => choice(name, ['true', 'false'], String(fallback) as 'true' | 'false') === 'true';
+  const bool = (name: string, fallback: boolean) => choice(name, ['true', 'false'], fallback ? 'true' : 'false') === 'true';
   const num = (name: string, integer: boolean, min = 0, max = Infinity) => {
     const value = str(name);
     if (!value) return undefined;
@@ -43,20 +47,18 @@ export function parseInputs(read: (name: string) => string, workspace: string) {
     throw new Error('dry-run requires fail-on-severity: none. Configuration validation cannot satisfy a required security review.');
   const provider = choice('provider', ['openai', 'openrouter', 'fireworks', 'amazon-bedrock'], 'openai');
   const model = str('model', provider === 'openai' ? 'gpt-5.6-sol' : '');
-  const cyberAccessProgram = str('cyber-access-program')
-    ? choice('cyber-access-program', ['standard', 'daybreak_blue', 'daybreak_red'], 'standard')
-    : undefined;
+  const cyberAccessProgram = choice('cyber-access-program', ['standard', 'daybreak_blue', 'daybreak_red'], undefined);
   return {
     repository: str('repository', workspace), scope, paths, diffBase, mode, cyberAccessProgram,
     provider, model, effort: str('effort', 'xhigh'),
     maxCost: num('max-cost', false, Number.MIN_VALUE), maxTimeHours, failOnSeverity,
-    verbose: bool('verbose', true), dryRun,
+    verbose: bool('verbose', true), dryRun, useRunnerNpmConfig: bool('use-runner-npm-config', false),
     summary: bool('summary', true), annotations: bool('annotations', true),
     uploadArtifacts: bool('upload-artifacts', false), artifactName: str('artifact-name', 'codex-security'), retentionDays: num('retention-days', true, 1, 90) ?? 7,
   };
 }
 
-export function scanArguments(inputs: Inputs, target: {repository: string; diffBase?: string; diffHead?: string}, resultsDirectory: string): string[] {
+export function scanArguments(inputs: Inputs, target: Pick<Target, 'repository' | 'diffBase' | 'scannedSha'>, resultsDirectory: string): string[] {
   // The pinned CLI checks API-key presence even during local preflight. Its
   // dry-run branch never starts a model session; auto allows keyless preflight
   // with our empty private credential home. Bedrock selects native AWS auth.
@@ -72,12 +74,10 @@ export function scanArguments(inputs: Inputs, target: {repository: string; diffB
   // Bind the option value and keep it explicitly relative so the CLI treats
   // leading '-' and '~' as literal repository filenames.
   for (const path of inputs.paths) args.push(`--path=./${path}`);
-  const options: Array<[string, string | number | undefined]> = [
-    ['--cyber-access-program', inputs.cyberAccessProgram],
-    ['--diff', target.diffBase], ['--head', target.diffHead], ['--max-cost', inputs.maxCost],
-    ['--max-time', inputs.maxTimeHours === undefined ? undefined : inputs.maxTimeHours * 60],
-  ];
-  for (const [name, value] of options) if (value !== undefined) args.push(name, String(value));
+  if (inputs.cyberAccessProgram) args.push('--cyber-access-program', inputs.cyberAccessProgram);
+  if (target.diffBase !== undefined) args.push('--diff', target.diffBase, '--head', target.scannedSha);
+  if (inputs.maxCost !== undefined) args.push('--max-cost', String(inputs.maxCost));
+  if (inputs.maxTimeHours !== undefined) args.push('--max-time', String(inputs.maxTimeHours * 60));
   if (inputs.failOnSeverity !== 'none') args.push('--fail-on-severity', inputs.failOnSeverity);
   if (inputs.verbose) args.push('--verbose');
   if (inputs.dryRun) args.push('--dry-run');

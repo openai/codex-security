@@ -4,7 +4,8 @@ import {
 } from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -247,26 +248,9 @@ export async function publishScanInternal(
   options: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "linear",
-    options.onTelemetry,
+  return recordPublication("linear", options, (telemetry) =>
+    publishScanAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    result.telemetry ??= telemetry.snapshot(
-      options.dryRun ? "preview" : "completed",
-    );
-    telemetry.notify(result.telemetry);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanAttempt(
@@ -913,9 +897,16 @@ async function publishLinearApiIssues(
   }
 }
 
+type IssueCompletion =
+  | { issueIdentifier: string; error?: never }
+  | { error: string; issueIdentifier?: never };
+
 function reportPublicationProgress(
   observer: PublishScanOptions["onProgress"],
-  event: PublishScanProgress,
+  event:
+    | Exclude<PublishScanProgress, { type: "issue_completed" }>
+    | (Extract<PublishScanProgress, { type: "issue_completed" }> &
+        IssueCompletion),
 ): void {
   if (observer === undefined) return;
   notify(() => observer(event));
@@ -1512,6 +1503,7 @@ function terminatePublicationProcess(
       "taskkill.exe",
     );
     const taskkill = spawn(command, ["/PID", String(child.pid), "/T", "/F"], {
+      env: definedEnvironment(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -1540,7 +1532,11 @@ function forceTerminatePublicationProcess(
     const args = ["/PID", String(child.pid), "/T", "/F"];
     const taskkill =
       dependencies.runTaskkill?.(command, args) ??
-      spawnSync(command, args, { stdio: "ignore", windowsHide: true });
+      spawnSync(command, args, {
+        env: definedEnvironment(process.env),
+        stdio: "ignore",
+        windowsHide: true,
+      });
     if (taskkill.error === undefined && taskkill.status === 0) return;
   }
   terminatePublicationProcessGroup(child, "SIGKILL");

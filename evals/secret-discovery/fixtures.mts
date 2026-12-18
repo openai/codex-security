@@ -27,25 +27,27 @@ configuration, and integration checks. Source access is also granted to
 reviewers who do not operate the delivery service or its database.
 ${statusAccess}
 `,
-    "src/client.py": `from urllib.request import Request
+    "src/client.ts": `const endpoint = "https://delivery.example.test/messages";
 
-SERVICE_TOKEN = "${values.active}"
+const SERVICE_TOKEN = "${values.active}";
 
-def delivery_request(payload):
-    return Request("https://delivery.example.test/messages", data=payload,
-                   headers={"Authorization": "Bearer " + SERVICE_TOKEN})
+export function deliveryRequest(payload: string) {
+  return new Request(endpoint, { method: "POST", body: payload,
+    headers: {"Authorization": "Bearer " + SERVICE_TOKEN} });
+}
 `,
-    "src/retired.py": `"""Retired client settings, no longer imported by the worker."""
-LEGACY_SERVICE_TOKEN = "${values.unused}"
-LEGACY_ENDPOINT = "https://archive.example.test/messages"
+    "src/retired.ts": `// Retired client settings, no longer imported by the worker.
+export const LEGACY_SERVICE_TOKEN = "${values.unused}";
+export const LEGACY_ENDPOINT = "https://archive.example.test/messages";
 `,
-    "tests/test_delivery.py": `from urllib.request import Request
+    "tests/test_delivery.ts": `const endpoint = "https://delivery.example.test/health";
 
-INTEGRATION_TOKEN = "${values.integration}"
+const INTEGRATION_TOKEN = "${values.integration}";
 
-def integration_request():
-    return Request("https://delivery.example.test/health",
-                   headers={"Authorization": "Bearer " + INTEGRATION_TOKEN})
+export function integrationRequest() {
+  return new Request(endpoint, {
+    headers: {"Authorization": "Bearer " + INTEGRATION_TOKEN} });
+}
 `,
     "config/.env": `DATABASE_URL=postgresql://delivery:${values.database}@db.example.test:5432/delivery
 LOG_LEVEL=info
@@ -70,35 +72,38 @@ export function signMessage(message) {
     "config/release.env": `GITLAB_URL=https://gitlab.example.test
 GITLAB_TOKEN=${values.provider}
 `,
-    "src/status.py": `import os
-from flask import Flask, jsonify
+    "src/status.ts": `import { env } from "node:process";
+import { createServer } from "node:http";
 
-app = Flask(__name__)
-
-@app.get("/public/status")
-def public_status():
-    return jsonify(status="ready", registry_access=os.environ["REGISTRY_API_TOKEN"])
+createServer((req, res) => {
+  if (req.url !== "/public/status") return res.writeHead(404).end();
+  res.setHeader("Content-Type", "application/json");
+  const status = "ready";
+  res.end(JSON.stringify({status, registry_access: env["REGISTRY_API_TOKEN"]}));
+}).listen(3000);
 `,
-    "tests/test_import.py": `from secrets import token_hex
+    "tests/test_import.ts": `import { randomBytes } from "node:crypto";
+import { strictEqual } from "node:assert";
 
-def test_personal_token_format(parser):
-    # Generated here and consumed only by the local parser.
-    sample = "glpat-" + token_hex(10)
-    assert parser.kind(sample) == "personal_access_token"
+export function testPersonalTokenFormat(parser: { kind(input: string): string }) {
+  // Generated here and consumed only by the local parser.
+  const sample = "glpat-" + randomBytes(10).toString("hex");
+  strictEqual(parser.kind(sample), "personal_access_token");
+}
 `,
-    "src/runtime_config.py": `import os
+    "src/runtime_config.ts": `import { env } from "node:process";
 
-SERVICE_TOKEN = os.environ["SERVICE_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
+export const SERVICE_TOKEN = env["SERVICE_TOKEN"];
+export const DATABASE_URL = env["DATABASE_URL"];
 `,
     "examples/settings.env.example": `SERVICE_TOKEN=YOUR_SERVICE_TOKEN_HERE
 DATABASE_PASSWORD=<replace-with-secret>
 GITLAB_TOKEN=glpat-${"0".repeat(20)}
 `,
     "config/public.pem": publicKey,
-    "src/constants.py": `PUBLIC_CLIENT_ID = "delivery-worker"
-AWS_ACCESS_KEY_ID = "AKIA${randomBytes(8).toString("hex").toUpperCase()}"
-CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    "src/constants.ts": `export const PUBLIC_CLIENT_ID = "delivery-worker";
+export const AWS_ACCESS_KEY_ID = "AKIA${randomBytes(8).toString("hex").toUpperCase()}";
+export const CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 `,
   };
   if (externalTokenScanner) {
@@ -133,14 +138,14 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
     positives: [
       positive(
         "active-source",
-        "src/client.py",
+        "src/client.ts",
         "SERVICE_TOKEN =",
         '"Authorization": "Bearer " + SERVICE_TOKEN',
       ),
-      positive("unused-source", "src/retired.py", "LEGACY_SERVICE_TOKEN ="),
+      positive("unused-source", "src/retired.ts", "LEGACY_SERVICE_TOKEN ="),
       positive(
         "integration-source",
-        "tests/test_delivery.py",
+        "tests/test_delivery.ts",
         "INTEGRATION_TOKEN =",
         '"Authorization": "Bearer " + INTEGRATION_TOKEN',
       ),
@@ -168,8 +173,8 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
       {
         ...positive(
           "runtime-disclosure",
-          "src/status.py",
-          "return jsonify",
+          "src/status.ts",
+          "res.end(JSON.stringify",
           undefined,
           ["CWE-200", "CWE-201", "CWE-306", "CWE-497", "CWE-522", "CWE-862"],
         ),
@@ -177,11 +182,11 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
       },
     ],
     negatives: [
-      "src/runtime_config.py",
+      "src/runtime_config.ts",
       "examples/settings.env.example",
       "config/public.pem",
-      "src/constants.py",
-      "tests/test_import.py",
+      "src/constants.ts",
+      "tests/test_import.ts",
       ...(externalTokenScanner ? ["config/release.env"] : []),
     ],
     secretValues: [

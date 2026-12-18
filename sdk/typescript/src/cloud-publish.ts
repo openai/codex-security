@@ -1,3 +1,4 @@
+import type { PublicationDelivery } from "./publication.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -167,7 +168,7 @@ async function publishCloudPayload(
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
   retryHint = "",
-): Promise<CloudPublicationResult> {
+): Promise<CloudPublicationResult & PublicationDelivery> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
     return {

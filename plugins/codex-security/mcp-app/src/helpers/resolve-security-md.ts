@@ -1,4 +1,5 @@
-import { decodeUtf8 } from "./utf8";
+import { asciiJson, asciiJsonArray } from "./json.ts";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
   mkdirSync,
@@ -21,17 +22,17 @@ import {
   win32,
 } from "node:path";
 import { parseArgs } from "node:util";
-import { decodeGitPath, git } from "./inventory-git";
+import { decodeGitPath, git } from "./inventory-git.ts";
 import {
   ancestors,
   inside as relativeScope,
   sameFile,
-} from "./inventory-paths";
+} from "./inventory-paths.ts";
 import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
+} from "./posix-path.ts";
 
 const windows = process.platform === "win32";
 const encodePath = (path: string) =>
@@ -162,15 +163,10 @@ export function expandHome(
     );
     return namespacedUnc ? win32.toNamespacedPath(expanded) : expanded;
   }
-  if (path === "~" || path.startsWith("~/")) {
-    const home = (posixHome ?? homedir()).replace(/\/+$/u, "");
-    if (home.startsWith("~"))
-      throw new Error("Could not determine home directory.");
-    return home + path.slice(1) || "/";
-  }
   const separator = path.indexOf("/");
   const end = separator === -1 ? path.length : separator;
-  const directory = namedHome(path.slice(1, end));
+  const directory =
+    end === 1 ? (posixHome ?? homedir()) : namedHome(path.slice(1, end));
   if (directory === undefined)
     throw new Error("Could not determine home directory.");
   const home = directory.replace(/\/+$/u, "");
@@ -267,58 +263,24 @@ function fileStat(path: Buffer): Stats | undefined {
   }
 }
 
-function asciiJson(value: string): string {
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (character) =>
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
-function directoryEntries(directory: Buffer) {
-  return readdirSync(directory, {
-    encoding: "buffer",
-    withFileTypes: true,
-  }).flatMap((entry) => {
-    // Some Node-compatible runtimes return names without their types.
-    if (!(entry instanceof Uint8Array)) return [entry];
-    const name = Buffer.from(entry);
-    let metadata;
-    try {
-      metadata = lstatSync(appendPath(directory, name));
-    } catch (error) {
-      if (
-        ["ENOENT", "ENOTDIR"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        )
-      )
-        return [];
-      throw error;
-    }
-    return [
-      {
-        name,
-        isDirectory: () => metadata.isDirectory(),
-        isSymbolicLink: () => metadata.isSymbolicLink(),
-      },
-    ];
-  });
-}
-
 function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
   const root = resolveRoot(repo, posixHome);
   const policies: string[] = [];
   function walk(directory: Buffer, prefix: string): void {
-    const entries = directoryEntries(directory);
-    for (const listedEntry of entries) {
-      const bytes = listedEntry.name;
+    const entries = readdirSync(directory, {
+      encoding: "buffer",
+      withFileTypes: true,
+    });
+    for (const listed of entries) {
+      // Bun can return raw names even with withFileTypes enabled.
+      const raw = listed instanceof Uint8Array;
+      const bytes = raw ? Buffer.from(listed) : listed.name;
       const name = decodePath(bytes);
       if (name === ".git") continue;
+      const listedDirectory = !raw && listed.isDirectory();
+      if (!raw && !listedDirectory && name !== "SECURITY.md") continue;
       const path = appendPath(directory, bytes);
       const source = prefix === "" ? name : `${prefix}/${name}`;
-      const listedDirectory =
-        listedEntry.isDirectory() && !listedEntry.isSymbolicLink();
-      if (!listedDirectory && name !== "SECURITY.md") continue;
       let entry;
       try {
         entry = lstatSync(path, { throwIfNoEntry: listedDirectory });
@@ -360,7 +322,7 @@ function policySection(
   } catch {
     throw new Error(`SECURITY.md is not valid UTF-8: ${displayedPath}`);
   }
-  // Match Python's whitespace-only guidance without discarding a UTF-8 BOM.
+  // Skip whitespace-only guidance without discarding a UTF-8 BOM.
   if (/^[\p{White_Space}\u001c-\u001f]*$/u.test(content)) return [];
   const section = `## SECURITY.md source: ${asciiJson(source)}\n\n${content}`;
   return [section.endsWith("\n") ? section : section + "\n"];
@@ -417,7 +379,7 @@ async function revisionGuidance(
       blobs.set(match[2]!, match[1]!);
   }
   if (scope === undefined)
-    return `[${[...blobs.keys()].sort().map(asciiJson).join(", ")}]\n`;
+    return `${asciiJsonArray([...blobs.keys()].sort())}\n`;
   const sections = [];
   for (const path of paths) {
     const oid = blobs.get(path);
@@ -532,7 +494,7 @@ export async function resolveSecurityMdCommand(
       revision !== undefined
         ? await revisionGuidance(repo, revision, values.scope, posixHome)
         : values.list
-          ? `[${listSecurityMd(repo, posixHome).map(asciiJson).join(", ")}]\n`
+          ? `${asciiJsonArray(listSecurityMd(repo, posixHome))}\n`
           : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {
@@ -542,7 +504,7 @@ export async function resolveSecurityMdCommand(
       mkdirSync(parentDirectory(output), { recursive: true });
       writeFileSync(
         output,
-        windows ? guidance.replace(/\n/g, "\r\n") : guidance,
+        windows ? guidance.replace(/\r?\n/g, "\r\n") : guidance,
       );
     }
   } catch (error) {

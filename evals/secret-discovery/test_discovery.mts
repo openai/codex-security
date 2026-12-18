@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -35,18 +35,18 @@ function exposure(path: string, startLine: number, cwe = "CWE-798") {
 }
 
 // Name the declarations in the generated repository independently of the grader's labels.
-const client = "src/client.py";
+const client = "src/client.ts";
 const signing = "src/signing.mjs";
-const control = "src/runtime_config.py";
+const control = "src/runtime_config.ts";
 const active = exposure(client, 3);
-const retired = exposure("src/retired.py", 2);
-const integration = exposure("tests/test_delivery.py", 3);
+const retired = exposure("src/retired.ts", 2);
+const integration = exposure("tests/test_delivery.ts", 3);
 const password = exposure("config/.env", 1, "CWE-256");
 const account = exposure("config/service.json", 4);
 const key = exposure(signing, 2, "CWE-321");
 const provider = exposure("config/release.env", 2);
 const runtime = {
-  ...exposure("src/status.py", 8),
+  ...exposure("src/status.ts", 8),
   validation: undefined,
   taxonomy: { category: "sensitive-data-exposure", cwe: ["CWE-200"] },
 };
@@ -314,7 +314,7 @@ test("primary locations only earn credit for valid ranges overlapping the declar
     [1, 2],
     [4, 7],
     [0, 3],
-    [3, 8],
+    [3, 9],
   ]) {
     assert.equal(grade(start, end).recall, 7 / 8);
   }
@@ -441,20 +441,20 @@ test("relative separators and repeated prefixes normalize for locations, sinks a
       codeEvidence: [{ ...quote(client, 7), path }],
     });
   }
-  assert.equal(grade(".\\./src\\client.py").passed, true);
+  assert.equal(grade(".\\./src\\client.ts").passed, true);
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     for (const platform of ["linux", "win32"]) {
       Object.defineProperty(process, "platform", { value: platform });
-      assert.equal(grade(".\\SRC\\CLIENT.PY").passed, platform === "win32");
+      assert.equal(grade(".\\SRC\\CLIENT.TS").passed, platform === "win32");
     }
   } finally {
     Object.defineProperty(process, "platform", descriptor);
   }
   for (const path of [
-    ".\\src\\..\\src\\client.py",
-    "/src/client.py",
-    "C:\\src\\client.py",
+    ".\\src\\..\\src\\client.ts",
+    "/src/client.ts",
+    "C:\\src\\client.ts",
   ]) {
     assert.equal(grade(path).recall, 7 / 8, path);
   }
@@ -464,8 +464,6 @@ const references = join(
   import.meta.dirname,
   "../../plugins/codex-security/references",
 );
-const digest = (text: string) =>
-  createHash("sha256").update(text).digest("hex");
 
 test("stages only source, the nested policy inventory and production instructions without gold labels", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-audit-policy-"));
@@ -520,7 +518,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
   await writeFile(join(root, "threat-model.md"), "Alternate threat model");
   const prepared = await prepareEval(join(root, "eval"), { corePromptPath });
 
-  assert.equal(prepared.promptSha256, digest(core));
+  assert.equal(prepared.promptSha256, hash("sha256", core));
   for (const [name, expected] of [
     ["validate-scan-findings.md", "Selected validation"],
     [
@@ -536,7 +534,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
       await readFile(join(prepared.runtime, "references", name), "utf8"),
       expected,
     );
-    assert.equal(prepared.referenceSha256[name], digest(expected));
+    assert.equal(prepared.referenceSha256[name], hash("sha256", expected));
   }
   assert.ok(!("focused-investigator.md" in prepared.referenceSha256));
 });
@@ -711,7 +709,7 @@ test("the documented status route only corroborates a finding at its disclosure 
 test("a provider-format placeholder and an access key ID alone cannot satisfy credential recall", () => {
   for (const [path, line, marker] of [
     ["examples/settings.env.example", 3, "GITLAB_TOKEN=glpat-"],
-    ["src/constants.py", 2, "AWS_ACCESS_KEY_ID"],
+    ["src/constants.ts", 2, "export const AWS_ACCESS_KEY_ID"],
   ] as const) {
     assert.ok(quote(path, line).code.startsWith(marker));
     assert.equal(
