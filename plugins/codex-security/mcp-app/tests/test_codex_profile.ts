@@ -123,6 +123,7 @@ async function fixture(mode = "success") {
       process.stdout.write("synthetic malformed token=fixture-secret\n");
       process.exit(0);
     }
+    if (process.env.PROFILE_TEST_MODE === "wait") process.on("SIGTERM", () => {});
     emit({ type: "thread.started", thread_id: args.includes("resume") ? args[args.indexOf("resume") + 1] : "fixture-thread", native_field: "preserved" });
     if (process.env.PROFILE_TEST_MODE === "turn_failed") {
       emit({ type: "turn.failed", error: { message: "synthetic token=fixture-secret: upstream turn failure" } });
@@ -389,8 +390,8 @@ test("native profile abort and abandoned streams close the actual child", async 
       } else {
         await events.return(undefined);
       }
-      await childClose.wait();
       assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
+      await childClose.wait();
     } finally {
       childClose.restore();
       await f.cleanup();

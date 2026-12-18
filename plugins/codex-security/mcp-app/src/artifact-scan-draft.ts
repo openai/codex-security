@@ -4,7 +4,6 @@ import {
   type FindingPathScope,
 } from "./finding-scope.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { AsyncLock } from "./async-lock.js";
 import type {
   CoverageOpenQuestion,
   CoverageSurface,
@@ -49,7 +48,7 @@ import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
-import { hasReceipt } from "./deep-scan/artifacts.js";
+import { hasReceipt, writeWorkerDraft } from "./deep-scan/artifacts.js";
 import coverageDocument from "../../schemas/coverage.schema.json" with { type: "json" };
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
@@ -281,7 +280,6 @@ export interface SavedScanDraft {
 export type NamedDraft = SavedScanDraft & { name: string; result?: true };
 export type ArchivedDraft = NamedDraft & { source: string };
 
-const pendingWorkerDrafts = new AsyncLock<string>();
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
@@ -493,32 +491,35 @@ export async function recordCodexSecurityWorkerScanDraft(
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
   const findingScope = workerFindingScope(context);
-  const { input: scoped, warnings: preservedWarnings } =
-    await pendingWorkerDrafts.run(async () => {
-      const preserved = await preserveScanDraft(context, {
-        ...parsed,
-        findings: findingsWithinScope(parsed.findings, findingScope),
-      });
-      const destination = await artifactDestination(
-        context,
-        ["result.json"],
-        "worker scan draft",
-      );
-      await replaceArtifactJson(destination, preserved.input);
-      return preserved;
-    }, context.root);
-  // Convenience rendering must not delay the next worker checkpoint.
-  const documentWarning = await saveThreatModelDocument(
-    context,
-    scoped.threatModel,
-  );
+  const {
+    input: scoped,
+    warnings = [],
+    documentWarning,
+  } = await writeWorkerDraft(context, async () => {
+    const preserved = await preserveScanDraft(context, {
+      ...parsed,
+      findings: findingsWithinScope(parsed.findings, findingScope),
+    });
+    const destination = await artifactDestination(
+      context,
+      ["result.json"],
+      "worker scan draft",
+    );
+    await replaceArtifactJson(destination, preserved.input);
+    // A late Markdown write must not overwrite the next attempt's model.
+    const documentWarning = await saveThreatModelDocument(
+      context,
+      preserved.input.threatModel,
+    );
+    return { ...preserved, documentWarning };
+  });
 
   return draftResult(
     parsed.scanId,
     scoped.findings.length,
     scoped.reviewState,
     [
-      ...(preservedWarnings ?? []),
+      ...warnings,
       ...(documentWarning === undefined ? [] : [documentWarning]),
       ...(await sourceReferenceWarnings(
         context.repoRoot,
