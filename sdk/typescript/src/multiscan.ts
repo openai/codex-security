@@ -54,6 +54,7 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
+import { localFetchProtectionRoots } from "./local-git-metadata.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import { readUtf8File } from "./utf8.js";
 import {
@@ -67,7 +68,6 @@ import {
 import {
   DiffTarget,
   gitOutput,
-  gitProtectionRoots,
   normalizeExcludedPaths,
   nullIfMissingFile,
   nullIfMissingPath,
@@ -266,12 +266,13 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
-  const worktrees = await Promise.all(
-    localSources.map((source) => gitProtectionRoots(source, options.signal)),
+  const sourceRoots = await Promise.all(
+    localSources.map((source) =>
+      localFetchProtectionRoots(source, options.signal),
+    ),
   );
   const executableRoots = (output: string) => [
-    ...localSources,
-    ...worktrees.flat(),
+    ...sourceRoots.flat(),
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
