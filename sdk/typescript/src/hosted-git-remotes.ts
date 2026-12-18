@@ -147,16 +147,12 @@ export async function readHostedGitRemotes(
           overrides[name] = undefined;
     return abortable(async () => {
       try {
-        const output = await gitOutput(
-          repository,
-          args,
-          signal,
+        const output = await gitOutput(repository, args, signal, {
           overrides,
-          undefined,
-          "buffer",
+          encoding: "buffer",
           protectedRoots,
-          environment,
-        );
+          sourceEnvironment: environment,
+        });
         // Keep a byte per character until Git's record boundaries and config keys have been matched.
         return output.toString("latin1").replace(/\n$/u, "");
       } catch (error) {

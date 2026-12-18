@@ -1,10 +1,10 @@
-import { decodePosixBytes } from "./posix-path";
-import { readChunks } from "./helper-files";
+import { decodePosixBytes } from "./posix-path.ts";
+import { readChunks } from "./helper-files.ts";
 
 export const PREVIEW_BYTES = 1024;
 export const PREVIEW_READ_BYTES = 64 * 1024;
 
-const bomEncoding = (data: Buffer) =>
+export const bomEncoding = (data: Buffer) =>
   data[0] === 0xff && data[1] === 0xfe
     ? "utf-16le"
     : data[0] === 0xfe && data[1] === 0xff
@@ -13,12 +13,13 @@ const bomEncoding = (data: Buffer) =>
 
 function decodeSource(data: Buffer): string {
   // Preview decoding historically ignores malformed or incomplete source units.
-  if (bomEncoding(data) === "utf-8")
+  const encoding = bomEncoding(data);
+  if (encoding === "utf-8")
     return decodePosixBytes(data)
       .replace(/^[\ufeff]/u, "")
       .replace(/[\udc80-\udcff]/gu, "");
   const units = Buffer.from(data.subarray(2, data.length - (data.length % 2)));
-  if (bomEncoding(data) === "utf-16be") units.swap16();
+  if (encoding === "utf-16be") units.swap16();
   return units.toString("utf16le").replace(/[\ud800-\udfff]/gu, "");
 }
 
@@ -33,11 +34,10 @@ function hasUtf16Null(data: Buffer, start = 0): boolean {
 
 export function truncateUtf8(text: string, budget: number): string {
   if (budget <= 0) return "";
-  const bytes = Buffer.from(text);
-  if (bytes.length <= budget) return text;
-  let end = Math.min(budget, bytes.length);
-  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
-  return bytes.subarray(0, end).toString("utf8");
+  if (text.length <= budget && Buffer.byteLength(text) <= budget) return text;
+  const bytes = Buffer.allocUnsafe(budget);
+  const written = bytes.write(text);
+  return bytes.toString("utf8", 0, written);
 }
 
 export function renderTextPreview(data: Buffer, budget: number): string {
