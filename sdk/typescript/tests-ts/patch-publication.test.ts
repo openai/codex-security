@@ -127,19 +127,8 @@ test.each([
   },
 );
 
-test("rejects a conflicting GH_REPO before review lookup", () => {
-  const run = mock(async () => "");
-  expect(() =>
-    resolvePatchReviewPublisher(
-      "git@github.com:team/project.git",
-      { GH_REPO: "other/project" },
-      run,
-    ),
-  ).toThrow("GH_REPO");
-  expect(run).not.toHaveBeenCalled();
-});
 test.each([{}, { GITLAB_HOST: "other.example.test" }])(
-  "binds gh commands to the origin push host and repository with %j",
+  "keeps native gh repository resolution for an unrecognized remote host with %j",
   async (environment) => {
     const url = "https://forge.example.test/team/project/pull/42";
     const calls: Array<readonly string[]> = [];
@@ -163,23 +152,15 @@ test.each([{}, { GITLAB_HOST: "other.example.test" }])(
       ["pr", "list"],
       ["pr", "create"],
     ]);
-    for (const args of calls)
-      expect(args[args.indexOf("--repo") + 1]).toBe(
-        "gitlab.example.test/team/project",
-      );
+    for (const args of calls) expect(args).not.toContain("--repo");
     const create = calls[1]!;
     expect(create[create.indexOf("--body") + 1]).toBe(request.body);
   },
 );
 
-test.each([
-  ["github", "CLOSED", false],
-  ["github", "OPEN", true],
-  ["gitlab", "closed", false],
-  ["gitlab", "opened", true],
-] as const)(
-  "does not reuse a %s %s review of another commit or a fork",
-  async (provider, state, open) => {
+test.each(["github", "gitlab"] as const)(
+  "does not reuse a %s review of another commit or a fork",
+  async (provider) => {
     const pushBranch = mock(async (_branch: string) => {});
     const url = "https://forge.example.test/new-review";
     const publisher = resolvePatchReviewPublisher(
@@ -187,22 +168,16 @@ test.each([
       {},
       async (_command, args) => {
         if (args[1] === "create") return url;
-        if (provider === "github")
-          expect(args[args.indexOf("--json") + 1]!.split(",")).toContain(
-            "state",
-          );
         return JSON.stringify(
           provider === "github"
             ? [
                 {
                   url: "stale",
-                  state,
                   headRefOid: "b".repeat(40),
                   isCrossRepository: false,
                 },
                 {
                   url: "fork",
-                  state: "OPEN",
                   headRefOid: request.commit,
                   isCrossRepository: true,
                 },
@@ -210,14 +185,12 @@ test.each([
             : [
                 {
                   web_url: "stale",
-                  state,
                   sha: "b".repeat(40),
                   source_project_id: 1,
                   target_project_id: 1,
                 },
                 {
                   web_url: "fork",
-                  state: "opened",
                   sha: request.commit,
                   source_project_id: 2,
                   target_project_id: 1,
@@ -226,17 +199,9 @@ test.each([
         );
       },
     );
-    const publication = publishPatchReview({
-      ...request,
-      publisher,
-      pushBranch,
-    });
-    if (open) {
-      await expect(publication).rejects.toThrow("different commit");
-      expect(pushBranch).not.toHaveBeenCalled();
-    } else {
-      expect(await publication).toBe(url);
-      expect(pushBranch).toHaveBeenCalledWith(request.branch);
-    }
+    expect(
+      await publishPatchReview({ ...request, publisher, pushBranch }),
+    ).toBe(url);
+    expect(pushBranch).toHaveBeenCalledWith(request.branch);
   },
 );

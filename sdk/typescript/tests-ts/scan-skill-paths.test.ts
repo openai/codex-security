@@ -1,13 +1,11 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join, relative, toNamespacedPath } from "node:path";
+import { dirname, join, relative, toNamespacedPath } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { scanSkillConfig } from "../src/scan-skill-paths.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("scan-skill-paths-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "scan-skill-paths-");
 
 function selection(config: JsonObject) {
   return (resolveCodexProfile(config)["skills"] as JsonObject)[
@@ -146,20 +144,53 @@ test("leaves malformed user rules available for native validation", async () => 
   }
 });
 
-test("inherits root skill rules when the selected profile's rules are null", async () => {
+test("replaces only plain cached path rules when a selected profile is applied again", async () => {
   const { home, plugin, blocked } = await fixture();
-  const rule = { name: "user-skill", enabled: false };
-  const actual = await scanSkillConfig(
-    {
-      profile: "active",
-      profiles: { active: { skills: { config: null } } },
-      skills: { config: [rule] },
-    },
-    plugin,
-    home,
-  );
-  expectRules(actual, [rule], blocked);
+  const { path } = blocked[0]!;
+  const retained: JsonObject[] = [
+    { path: { toString: 1 }, enabled: true },
+    { path: [path], enabled: false },
+    { path, enabled: "invalid" },
+    { path },
+    { path, name: "ambiguous", enabled: true },
+    { path, enabled: true, extra: 1 },
+  ];
+  const skills = {
+    config: [{ path, enabled: true }, ...retained, { path, enabled: false }],
+  };
+  const config = {
+    skills: { config: [{ name: "overridden", enabled: true }] },
+    profile: "active",
+    profiles: { active: { skills } },
+  };
+  const first = await scanSkillConfig(config, plugin, home);
+  expectRules(first, retained, blocked);
+  expect(await scanSkillConfig(first, plugin, home)).toEqual(first);
 });
+
+test.each([null, { config: null }])(
+  "inherits root rules and aliases when profile skills are %j",
+  async (skills) => {
+    const { home, plugin, blocked } = await fixture();
+    const path = blocked[0]!.path;
+    const retained: JsonObject[] = [
+      { name: "user-skill", enabled: false },
+      { path: `${dirname(path)}/./SKILL.md`, enabled: true },
+      { path, enabled: "invalid" },
+    ];
+    const actual = await scanSkillConfig(
+      {
+        profile: "active",
+        profiles: { active: { skills } },
+        skills: { config: [...retained, { path, enabled: true }] },
+      },
+      plugin,
+      home,
+    );
+    expectRules(actual, retained, blocked);
+    expectRules(await scanSkillConfig({ skills }, plugin, home), [], blocked);
+  },
+);
 
 test("ignores inherited profile names when writing skill rules", async () => {
   const { home, plugin } = await fixture();

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  link,
   mkdir,
   readFile,
   readdir,
@@ -51,16 +52,18 @@ function review(surfaces: JsonObject[], extra: JsonObject = {}) {
     reviewState: { surfaces, explicitExclusions: [], deferred: [], ...extra },
   });
 }
-async function worker(t: TestContext) {
+async function worker(t: TestContext, outputPrefix = prefix) {
   const scanDir = await temporaryDirectory("discovery-validation-", true);
   t.after(() => rm(scanDir, { recursive: true, force: true }));
-  const output = path.join(scanDir, prefix);
-  const workersRoot = path.resolve(output, "../..");
+  const output = path.join(scanDir, outputPrefix);
+  const workersRoot = path.join(scanDir, "artifacts/deep_discovery/workers");
   const resultPath = path.join(output, "result.json");
   const context = { root: output, repoRoot: scanDir, layout: "worker", scanId };
   await mkdir(output, { recursive: true });
   const validate = () =>
-    validateDiscoveryArtifacts({ workersRoot }, resultPath, scanId);
+    validateDiscoveryArtifacts({ workersRoot, scanDir }, resultPath, scanId);
+  const projectResult = (result: JsonObject) =>
+    scanCoverage({ id: "first", attempt: 1, resultPath, result }, scanDir);
   return {
     output,
     resultPath,
@@ -75,10 +78,8 @@ async function worker(t: TestContext) {
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, contents);
     },
-    async project() {
-      const result = await validate();
-      return scanCoverage({ id: "first", resultPath, result }, scanDir);
-    },
+    projectResult,
+    project: async () => projectResult(await validate()),
     async archive(attempt: number) {
       const destination = path.resolve(
         output,
@@ -91,6 +92,40 @@ async function worker(t: TestContext) {
     },
   };
 }
+
+test("legacy worker receipts use the same owner at admission and projection", async (t) => {
+  const legacy = path.posix.dirname(prefix);
+  const w = await worker(t, legacy);
+  const sibling = "artifacts/deep_discovery/workers/attempts/review.md";
+  await w.put(receipt, "review");
+  await w.put(sibling, "local");
+  const refs = [legacy + "/" + receipt, sibling];
+  await w.write(review([apiSurface("no_issue_found", refs)]));
+  assert.deepEqual((await w.project()).surfaces[0].receiptRefs, [
+    refs[0],
+    legacy + "/" + sibling,
+  ]);
+});
+
+test("only a list can bind recorded receipts to the shared scan root", async (t) => {
+  const w = await worker(t);
+  await w.put(receipt, "local");
+  await writeFile(path.join(w.scanDir, receipt), "shared");
+  const result = review([
+    {
+      ...apiSurface("no_issue_found", [receipt]),
+      provenance: { scanReceiptRefs: receipt + "/other" },
+    },
+  ]);
+  await w.write(result);
+  // Unrecorded results cannot supply host ownership.
+  assert.deepEqual((await w.project()).surfaces[0].receiptRefs, [
+    `${prefix}/${receipt}`,
+  ]);
+  await saveScanDraftCheckpoint(w.context, result);
+  await assert.rejects(w.validate(), /scanReceiptRefs/);
+  assert.throws(() => w.projectResult(result), /scanReceiptRefs/);
+});
 
 test("a legacy completed worker can publish findings alongside unfinished optional reviews", async (t) => {
   const w = await worker(t);
@@ -303,7 +338,7 @@ test("projection normalizes receipt aliases and qualifies linked surfaces while 
     [refs, refs],
   );
   assert.deepEqual(coverage.deferred[0].surfaceIds, [
-    "first-attempt-unknown-surface-1",
+    "first-attempt-1-surface-1",
   ]);
   assert.deepEqual(coverage.deferred[0].receiptRefs, opaque);
   assert.deepEqual(coverage.explicitExclusions[0].receiptRefs, ["missing.md"]);
@@ -325,9 +360,9 @@ test("legacy tasks sharing an authored ID all reach the parent", async (t) => {
   assert.deepEqual(
     parent.reviewState.deferred.map((r: JsonObject) => [r.id, r.reason]),
     [
-      ["first-attempt-unknown-deferred-1", "Authentication"],
-      ["first-attempt-unknown-deferred-2", "Authorization"],
-      ["first-attempt-unknown-deferred-3", "Routing"],
+      ["first-attempt-1-deferred-1", "Authentication"],
+      ["first-attempt-1-deferred-2", "Authorization"],
+      ["first-attempt-1-deferred-3", "Routing"],
     ],
   );
 });
@@ -412,6 +447,25 @@ test("unpublishable exclusions are rejected before replacing a valid checkpoint"
   assert.deepEqual(accepted.reviewState.explicitExclusions, [
     { ...exclusion, metrics: { samples: 1 } },
   ]);
+});
+
+test("retaining archived evidence replaces the destination without changing other links", async (t) => {
+  const w = await worker(t);
+  await w.put(receipt, "Original review");
+  await w.write(review([apiSurface("no_issue_found", [receipt])]));
+  await w.archive(1);
+  const copy = path.join(
+    w.output,
+    "artifacts/archived-receipts/attempt-01",
+    receipt,
+  );
+  const other = path.join(w.scanDir, "unrelated");
+  await mkdir(path.dirname(copy), { recursive: true });
+  await writeFile(other, "Unrelated evidence");
+  await link(other, copy);
+  await w.record(draft([]));
+  assert.equal(await readFile(copy, "utf8"), "Original review");
+  assert.equal(await readFile(other, "utf8"), "Unrelated evidence");
 });
 
 for (const validCheckpoint of [false, true]) {
@@ -657,12 +711,12 @@ test("anonymous current reviews own their selected case on replay after closing 
 test("archived case collisions preserve the independent receipt while a linked task closes or a candidate becomes a report", async (t) => {
   const w = await worker(t);
   const retained = [
-    "artifacts/Reader.md",
+    "artifacts/Unavailable.md",
     "artifacts/writer.md",
     "artifacts/shared.md",
   ];
   const pending = [
-    "artifacts/reader.md",
+    "artifacts/unavailable.md",
     "artifacts/Writer.md",
     "artifacts/Shared.md",
   ];
@@ -686,13 +740,17 @@ test("archived case collisions preserve the independent receipt while a linked t
   const archive = await w.archive(1);
   const original = await snapshotFiles(archive);
   await w.put(replacement, "Replacement");
-  await w.record({
+  const { warnings } = await w.record({
     ...review(
       [reviewSurface("old-0", "Reader", "no_issue_found", [replacement])],
       { resolvedDeferred: [close("old-0")] },
     ),
     findings: [candidate("old-1"), candidate("old-2")],
   });
+  assert.match(
+    warnings.join("\n"),
+    /Replaced invalid archived coverage receipt/,
+  );
   const accepted = await w.validate();
   assert.deepEqual(
     accepted.findings.map((row: JsonObject) => row.title).sort(),

@@ -1,9 +1,5 @@
 import { isRecord } from "./record.js";
-import {
-  isGitHubSshOverHttps,
-  isGitSsh,
-  parseGitRemote,
-} from "./git-remote.js";
+import { parseGitRemote } from "./git-remote.js";
 
 export interface PatchReviewRequest {
   branch: string;
@@ -40,7 +36,7 @@ export async function publishPatchReview({
   return publisher.createDraft(request);
 }
 
-/** Resolve both provider operations from the same push destination. */
+/** Preserve the CLI's default routing, including native gh repository selection. */
 export function resolvePatchReviewPublisher(
   remote: string,
   environment: NodeJS.ProcessEnv,
@@ -59,29 +55,9 @@ export function resolvePatchReviewPublisher(
         remoteHost(
           gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
         ));
-  if (gitlab) return createGitLabPatchPublisher({ project: remote, run });
-  const parsed = parseGitRemote(remote);
-  const project = parsed?.path.replace(/\/?$/u, "").replace(/\.git$/iu, "");
-  if (
-    !parsed ||
-    !host ||
-    !project ||
-    !/^[\w-]+\/[\w.-]+$/u.test(project) ||
-    parsed.url.search ||
-    parsed.url.hash ||
-    !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
-  )
-    throw new Error("Expected a single GitHub or GitLab push URL for origin.");
-  const githubHost = isGitHubSshOverHttps(parsed.url) ? "github.com" : host;
-  const repository = githubHost + "/" + project;
-  const override = environment["GH_REPO"]?.toLowerCase();
-  if (
-    override &&
-    override !== repository.toLowerCase() &&
-    override !== project.toLowerCase()
-  )
-    throw new Error("GH_REPO conflicts with the origin push destination.");
-  return createGitHubPatchPublisher(run, repository);
+  return gitlab
+    ? createGitLabPatchPublisher({ project: remote, run })
+    : createGitHubPatchPublisher(run);
 }
 
 // A branch name can outlive a review. Recover a lost create response only
@@ -91,7 +67,6 @@ function existingReview(raw: string, commit: string, gitlab: boolean): string {
   const reviews: unknown = JSON.parse(raw);
   if (!Array.isArray(reviews))
     throw new Error("Expected a list of reviews with commit metadata.");
-  let branchInUse = false;
   for (const review of reviews) {
     if (!isRecord(review)) continue;
     const sameProject = gitlab
@@ -101,20 +76,12 @@ function existingReview(raw: string, commit: string, gitlab: boolean): string {
     const head = review[gitlab ? "sha" : "headRefOid"];
     const url = review[gitlab ? "web_url" : "url"];
     if (sameProject && head === commit && typeof url === "string") return url;
-    // A push would update an open review even if creating a new draft fails.
-    if (sameProject && review["state"] === (gitlab ? "opened" : "OPEN"))
-      branchInUse = true;
   }
-  if (branchInUse)
-    throw new Error(
-      "An open review uses this branch with a different commit. Review it before publishing.",
-    );
   return "";
 }
 
-function createGitHubPatchPublisher(
+export function createGitHubPatchPublisher(
   run: RunPatchReviewCommand,
-  repository: string,
 ): PatchReviewPublisher {
   return {
     label: "Pull request",
@@ -128,9 +95,7 @@ function createGitHubPatchPublisher(
           "--state",
           "all",
           "--json",
-          "url,headRefOid,isCrossRepository,state",
-          "--repo",
-          repository,
+          "url,headRefOid,isCrossRepository",
         ]),
         commit,
         false,
@@ -146,8 +111,6 @@ function createGitHubPatchPublisher(
         title,
         "--body",
         body,
-        "--repo",
-        repository,
       ]),
   };
 }

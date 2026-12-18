@@ -55,7 +55,9 @@ interface ContinuumCollectionOptions {
   cwd: string;
   sourceRoot?: string;
   environment: NodeJS.ProcessEnv;
+  utf8Input?: boolean;
   signal?: AbortSignal;
+  resolveHostPaths?: Parameters<typeof prepareContinuumAws>[4];
 }
 
 type AwsCommand = (args: string[]) => Promise<Record<string, unknown>>;
@@ -126,34 +128,35 @@ export async function singleRepositorySource(
   };
 }
 
-async function awsCommand({
-  cwd,
-  environment,
-  signal,
-  sourceRoot,
-}: ContinuumCollectionOptions): Promise<AwsCommand> {
-  const aws = await prepareContinuumAws(cwd, environment, signal, sourceRoot);
-  return async (args) => {
-    const command = execFile(aws.executable, args, {
-      cwd: aws.cwd,
-      env: aws.environment,
-      signal,
-      maxBuffer: Infinity,
-      windowsHide: true,
-    });
-    command.child.stdin?.end();
-    const { stdout } = await command;
-    return record(JSON.parse(stdout), `AWS Continuum ${args[1]} response`);
-  };
-}
-
-async function continuumClient(
+/** Collection and validation use the same trusted executable and AWS CLI options. */
+export async function continuumCommand(
   options: ContinuumCollectionOptions,
   runAws?: AwsCommand,
 ) {
-  const { environmentId, profile, region, signal } = options;
+  const { cwd, environment, signal, sourceRoot, profile, region } = options;
   signal?.throwIfAborted();
-  const run = runAws ?? (await awsCommand(options));
+  if (!runAws) {
+    const aws = await prepareContinuumAws(
+      cwd,
+      environment,
+      signal,
+      sourceRoot,
+      options.resolveHostPaths,
+    );
+    if (options.utf8Input) aws.environment["AWS_CLI_FILE_ENCODING"] = "UTF-8";
+    runAws = async (args) => {
+      const command = execFile(aws.executable, args, {
+        cwd: aws.cwd,
+        env: aws.environment,
+        signal,
+        maxBuffer: Infinity,
+        windowsHide: true,
+      });
+      command.child.stdin?.end();
+      const { stdout } = await command;
+      return record(JSON.parse(stdout), `AWS Continuum ${args[1]} response`);
+    };
+  }
   const awsArgs = [
     "--output",
     "json",
@@ -161,13 +164,18 @@ async function continuumClient(
     ...(profile === undefined ? [] : ["--profile", profile]),
     ...(region === undefined ? [] : ["--region", region]),
   ];
-  function send(operation: string, scope: string[], ...args: string[]) {
+  return (operation: string, args: readonly string[]) => {
     signal?.throwIfAborted();
-    return run(["continuum", operation, ...scope, ...awsArgs, ...args]);
-  }
-  const environmentArgs = ["--environment-id", environmentId];
+    return runAws(["continuum", operation, ...args, ...awsArgs]);
+  };
+}
+
+export type ContinuumRequest = Awaited<ReturnType<typeof continuumCommand>>;
+export type ContinuumClient = ReturnType<typeof continuumClient>;
+
+export function continuumClient(environmentId: string, send: ContinuumRequest) {
   const request = (operation: string, ...args: string[]) =>
-    send(operation, environmentArgs, ...args);
+    send(operation, ["--environment-id", environmentId, ...args]);
   const getIssue = (id: string) => request("get-code-issue", "--issue-id", id);
   return {
     getEnvironment: () => request("get-environment"),
@@ -176,8 +184,13 @@ async function continuumClient(
     listIssues: () => request("list-code-issues"),
     getIssue,
     getFinding: (id: string) => request("get-code-finding", "--finding-id", id),
-    listArtifacts: (id: string) =>
-      request("list-code-issue-artifacts", "--issue-id", id),
+    async listArtifacts(id: string, kind?: string) {
+      const filter = kind ? ["--artifact-type", kind] : [];
+      return completeList(
+        await request("list-code-issue-artifacts", "--issue-id", id, ...filter),
+        "issue artifact",
+      );
+    },
     async getValidationIssue(
       issueId: string,
       finding: ReturnType<typeof findingIdentity>,
@@ -199,7 +212,7 @@ async function continuumClient(
       );
       if (artifact["artifactId"] !== id || artifact["artifactType"] !== type)
         throw new CodexSecurityError(
-          `Unexpected Continuum artifact ${id} for issue ${issueId}.`,
+          `Continuum returned a different artifact than ${id} for issue ${issueId}.`,
         );
       return artifact;
     },
@@ -239,7 +252,10 @@ export async function collectContinuumFinding(
   runAws?: AwsCommand,
 ): Promise<Record<string, unknown>> {
   const { environmentId, findingId, repositoryName, warn, signal } = options;
-  const client = await continuumClient(options, runAws);
+  const client = continuumClient(
+    environmentId,
+    await continuumCommand(options, runAws),
+  );
   if (repositoryName === undefined) {
     const { repositories, s3Sources } = configuredSources(
       await client.getEnvironment(),
@@ -261,10 +277,7 @@ export async function collectContinuumFinding(
   if (!linkedIssue) return finding;
   const issueId = continuumId.parse(linkedIssue);
   const artifactTypes = ["PATCH", "VALIDATION_EVIDENCE"];
-  const artifacts = completeList(
-    await client.listArtifacts(issueId),
-    "issue artifact",
-  )
+  const artifacts = (await client.listArtifacts(issueId))
     .flatMap((item) => selectArtifact(item, artifactTypes) ?? [])
     .sort((left, right) =>
       left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
@@ -328,7 +341,10 @@ export async function collectContinuumIssues(
   runAws?: AwsCommand,
 ): Promise<z.infer<typeof continuumIssueExport>> {
   const { environmentId, signal } = options;
-  const client = await continuumClient(options, runAws);
+  const client = continuumClient(
+    environmentId,
+    await continuumCommand(options, runAws),
+  );
   const { url: sourceRepositoryUrl, gitOnly: includePatches } =
     await singleRepositorySource(
       await client.getEnvironment(),
@@ -373,10 +389,7 @@ export async function collectContinuumIssues(
     }
     const issueArtifacts: Record<string, unknown>[] = [];
     if (issue["evidenceAvailability"] !== "NONE") {
-      for (const item of completeList(
-        await client.listArtifacts(selected.id),
-        "issue artifact",
-      )) {
+      for (const item of await client.listArtifacts(selected.id)) {
         const ref = selectArtifact(item, artifactTypes);
         if (ref)
           issueArtifacts.push(await client.getArtifact(selected.id, ref));
