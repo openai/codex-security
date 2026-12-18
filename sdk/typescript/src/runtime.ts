@@ -3508,8 +3508,12 @@ export async function omitFindingChains(
   pluginRoot: string,
   signal?: AbortSignal,
 ): Promise<void> {
+  const references = [
+    "references",
+    "skills/security-references/assets/references",
+  ];
   for (const file of [
-    "references/core-scan.md",
+    ...references.map((dir) => join(dir, "core-scan.md")),
     "skills/finding-discovery/SKILL.md",
     "skills/security-diff-scan/references/compact-phases.md",
   ]) {
@@ -3524,7 +3528,8 @@ export async function omitFindingChains(
     );
     if (workflow !== source) await writeFile(path, workflow, { signal });
   }
-  await rm(join(pluginRoot, "references/chain-findings.md"), { force: true });
+  for (const dir of references)
+    await rm(join(pluginRoot, dir, "chain-findings.md"), { force: true });
 }
 
 async function readExactly(

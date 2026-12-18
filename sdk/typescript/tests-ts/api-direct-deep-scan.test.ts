@@ -280,9 +280,15 @@ test.each([undefined, false])(
           });
         } else expect(shell).toBe(PLUGIN_ROOT);
         expect(options.prompt).not.toMatch(/chaining|chain-findings/iu);
-        expect(existsSync(join(shell, "references/chain-findings.md"))).toBe(
-          chaining !== false,
-        );
+        const mirror = "skills/security-references/assets";
+        for (const root of [shell, join(shell, mirror)]) {
+          expect(existsSync(join(root, "references/chain-findings.md"))).toBe(
+            chaining !== false,
+          );
+        }
+        expect(
+          await readFile(join(shell, mirror, "references/core-scan.md")),
+        ).toEqual(await readFile(join(shell, "references/core-scan.md")));
         for (const [file, retained] of [
           ["references/core-scan.md", "validate-scan-findings.md"],
           ["skills/finding-discovery/SKILL.md", "root_control"],
