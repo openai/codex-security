@@ -1,0 +1,519 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  rmSync,
+  cpSync,
+  statSync,
+} from "node:fs";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { open, openRaw } from "./workbench-database-fixture.ts";
+import { importSource } from "./import-module.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { gitPath } from "./workbench-repository-fixture.ts";
+
+const { diffPaths } = await importSource(
+  "src/workbench/registration-target.ts",
+);
+const { directoryContentDigest, worktreeContentDigest } = await importSource(
+  "src/workbench/checkout-digest.ts",
+);
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
+const { inspectTarget } = await importSource(
+  "src/workbench/setup-inspection.ts",
+);
+const { targetBinding } = await importSource(
+  "src/workbench/workspace-setup.ts",
+);
+const { repositoryScope } = await importSource(
+  "src/workbench/repository-scope.ts",
+);
+const linux = { skip: process.platform !== "linux" };
+const working = {
+  kind: "working_tree",
+  baseRevision: "HEAD",
+  headRevision: "HEAD",
+};
+
+async function checkout(t: TestContext) {
+  const dir = await temporaryDirectory("checkout-selection-", true);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  function init(name: string) {
+    const root = join(dir, name);
+    mkdirSync(root, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync(
+        gitPath,
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=test@example.invalid",
+          ...args,
+        ],
+        { cwd: root, encoding: "utf8" },
+      );
+    git("init", "-q");
+    writeFileSync(join(root, "README.md"), "original\n");
+    git("add", "README.md");
+    git("commit", "--no-gpg-sign", "-qm", "initialize");
+    return { root, git };
+  }
+  return { dir, init, ...init("repo") };
+}
+
+test("local diffs keep a file replacing a staged directory", async (t) => {
+  const { root, git } = await checkout(t);
+  const dir = join(root, "new");
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  writeFileSync(join(dir, "direct.ts"), "staged");
+  writeFileSync(join(dir, "sub", "nested.ts"), "staged");
+  git("add", "new");
+  rmSync(dir, { recursive: true });
+  writeFileSync(dir, "replacement");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+});
+
+test("an untracked replacement cannot hide a tracked deletion", async (t) => {
+  const { root, git, init } = await checkout(t);
+  const path = join(root, "README.md");
+  git("rm", "README.md");
+  symlinkSync("missing", path);
+  symlinkSync("missing", join(root, "unrelated"));
+  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  unlinkSync(path);
+  writeFileSync(path, "replacement");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  unlinkSync(path);
+  init("repo/README.md");
+  assert.deepEqual(diffPaths(gitPath, root, working), [
+    "README.md",
+    "README.md/README.md",
+  ]);
+});
+
+test(
+  "untracked repositories contribute tracked and unignored files to local diffs and snapshots",
+  linux,
+  async (t) => {
+    const { root, init } = await checkout(t);
+    const nested = init("repo/nested").root;
+    writeFileSync(join(nested, ".git/info/exclude"), "*.md\n");
+    writeFileSync(join(nested, "ignored.md"), "ignored");
+    writeFileSync(join(nested, "new.ts"), "export {};\n");
+    assert.deepEqual(diffPaths(gitPath, root, working), [
+      "nested/README.md",
+      "nested/new.ts",
+    ]);
+    const snapshot = () => worktreeContentDigest(gitPath, root, ".");
+    const start = await snapshot();
+    assert.ok(start);
+    writeFileSync(join(nested, "ignored.md"), "still ignored");
+    assert.equal(await snapshot(), start);
+    writeFileSync(join(nested, "README.md"), "tracked");
+    assert.notEqual(await snapshot(), start);
+  },
+);
+
+for (const [destination, missing] of [
+  ["new.ts", false],
+  ["new.ts", true],
+  [".svn/new.ts", false],
+] as const)
+  test(
+    "local diffs keep deletions for renamed files going to " +
+      destination +
+      (missing ? " (missing)" : ""),
+    linux,
+    async (t) => {
+      const { root, git } = await checkout(t);
+      mkdirSync(join(root, ".svn"));
+      git("config", "diff.renames", "true");
+      git("mv", "README.md", destination);
+      if (missing) {
+        git("update-index", "--skip-worktree", destination);
+        unlinkSync(join(root, destination));
+      }
+      const selected = diffPaths(gitPath, root, working);
+      assert.deepEqual(
+        selected,
+        !missing && destination === "new.ts"
+          ? ["README.md", "new.ts"]
+          : ["README.md"],
+      );
+    },
+  );
+
+test("unborn snapshots follow case-only changes to indexed paths", async (t) => {
+  const { root, git } = await checkout(t);
+  git("checkout", "--quiet", "--orphan", "fresh");
+  git("config", "core.ignorecase", "true");
+  mkdirSync(join(root, "Src"));
+  writeFileSync(join(root, "Src", "File"), "original");
+  git("add", "Src/File");
+  renameSync(join(root, "Src"), join(root, "temp"));
+  renameSync(join(root, "temp"), join(root, "src"));
+  const file = join(root, "src", "file");
+  renameSync(join(root, "src", "File"), file);
+  writeFileSync(join(root, ".git", "info", "exclude"), "src/\n");
+  const snapshot = () => directoryContentDigest(root, [], "checkout", gitPath);
+  const before = await snapshot();
+  assert.ok(before);
+  writeFileSync(join(root, "src", "ignored"), "cache");
+  assert.equal(await snapshot(), before);
+  const { directoryPaths } = await importSource("src/helpers/inventory-git.ts");
+  assert.deepEqual(await directoryPaths(join(root, "src")), [file]);
+  writeFileSync(file, "changed");
+  assert.notEqual(await snapshot(), before);
+  if (process.platform === "linux") {
+    writeFileSync(join(root, "src", "FILE"), "ambiguous");
+    await assert.rejects(snapshot(), /Ambiguous Git working tree path/);
+    git("config", "core.ignorecase", "false");
+    const deleted = await snapshot();
+    writeFileSync(file, "ignored");
+    assert.equal(await snapshot(), deleted);
+  }
+});
+
+test(
+  "checkout snapshots skip tracked and untracked .svn metadata and absent indexed files",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const svn = join(root, "src/.svn");
+    mkdirSync(svn, { recursive: true });
+    const tracked = join(svn, "tracked");
+    writeFileSync(tracked, "before");
+    writeFileSync(join(root, "src/source.ts"), "export {};");
+    git("add", "src");
+    git("commit", "--no-gpg-sign", "-qm", "add files");
+    git("update-index", "--skip-worktree", "README.md");
+    unlinkSync(join(root, "README.md"));
+    const snapshot = () =>
+      Promise.all([
+        directoryContentDigest(root, [], "checkout", gitPath),
+        directoryContentDigest(root, [], "source"),
+        worktreeContentDigest(gitPath, root, "."),
+        worktreeContentDigest(gitPath, root, "src"),
+      ]);
+    const original = await snapshot();
+    original.forEach((digest) => assert.ok(digest));
+    writeFileSync(tracked, "after");
+    writeFileSync(join(svn, "new"), "new");
+    assert.deepEqual(await snapshot(), original);
+    writeFileSync(join(root, "src/source.ts"), "export const changed=true;");
+    (await snapshot()).forEach((digest, i) =>
+      assert.notEqual(digest, original[i]),
+    );
+  },
+);
+
+test(
+  "diff display preferences and configured binary drivers do not alter working content",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    writeFileSync(join(root, ".git/info/attributes"), "*.md diff=sample\n");
+    const source = join(root, "README.md");
+    writeFileSync(source, "new\nline\n");
+    writeFileSync(join(root, "second.md"), "another change\n");
+    git("add", "second.md");
+    const snapshot = () => worktreeContentDigest(gitPath, root, ".");
+    const original = await snapshot();
+    assert.ok(original);
+    const order = join(root, ".git/info/order");
+    writeFileSync(order, "second.md\n");
+    git("config", "diff.orderFile", order);
+    assert.equal(git("diff", "--name-only", "HEAD"), "second.md\nREADME.md\n");
+    assert.equal(await snapshot(), original);
+    git("config", "diff.sample.binary", "true");
+    git("config", "diff.noprefix", "true");
+    git("config", "diff.algorithm", "patience");
+    git("config", "diff.context", "0");
+    git("config", "color.diff", "always");
+    assert.equal(await snapshot(), original);
+    writeFileSync(source, "new\nline\nmore\n");
+    assert.notEqual(await snapshot(), original);
+  },
+);
+
+test(
+  "repository ownership follows the Git store and scope through linked and replaced checkouts",
+  linux,
+  async (t) => {
+    const { root, git, dir } = await checkout(t);
+    const generation = (path: string) => {
+      const result = gitGeneration(path, gitPath, "/usr/bin/stat");
+      assert.ok(result, path);
+      return result;
+    };
+    const main = generation(root);
+    const alias = join(dir, "alias");
+    symlinkSync(root, alias);
+    assert.equal(generation(alias).generation, main.generation);
+    const linked = join(dir, "linked ");
+    mkdirSync(linked.trimEnd());
+    git("worktree", "add", "--quiet", "--detach", linked);
+    assert.equal(generation(linked).generation, main.generation);
+    for (const path of [root, linked]) mkdirSync(join(path, "src"));
+    const scoped = generation(join(root, "src"));
+    assert.notEqual(scoped.generation, main.generation);
+    assert.equal(scoped.generation, generation(join(linked, "src")).generation);
+    rmSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "src"));
+    assert.equal(generation(join(root, "src")).generation, scoped.generation);
+    git("worktree", "remove", "--force", linked);
+    assert.equal(gitGeneration(linked, gitPath, "/usr/bin/stat"), undefined);
+    git("worktree", "add", "--quiet", "--detach", linked);
+    assert.equal(generation(linked).generation, main.generation);
+    const description = join(root, ".git/description");
+    writeFileSync(
+      description,
+      Buffer.concat([readFileSync(description), Buffer.from("new\n")]),
+    );
+    assert.equal(generation(root).generation, main.generation);
+    const objects = join(root, ".git/objects");
+    const birth = statSync(objects, { bigint: true }).birthtimeNs;
+    assert.equal(main.predates(birth - 1n), false);
+    assert.equal(main.predates(birth), true);
+    const path = join(dir, "history.sqlite3");
+    const db = open(t, path);
+    const { target, tools } = inspectTarget(root, db);
+    const pending = targetBinding(db, target, tools);
+    renameSync(objects, objects + ".old");
+    cpSync(objects + ".old", objects, { recursive: true });
+    assert.notEqual(generation(root).generation, main.generation);
+    const register = () => pending.register(new Date().toISOString());
+    assert.throws(register, /target changed/);
+    rmSync(objects, { recursive: true });
+    renameSync(objects + ".old", objects);
+    assert.equal(generation(root).generation, main.generation);
+    register();
+    const existing = targetBinding(db, target, inspectTarget(root, db).tools);
+    openRaw(t, path).exec(
+      "UPDATE security_targets SET repository_identity='different'",
+    );
+    assert.throws(
+      () => existing.register(new Date().toISOString()),
+      /target changed/,
+    );
+  },
+);
+
+function registration(t: TestContext) {
+  const db = open(t);
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: gitPath }));
+  const now = "2099-01-01T00:00:00Z";
+  const scope = (path: string) =>
+    repositoryScope(db, path, new TextDecoder("utf-8", { fatal: true }));
+  function bind(path: string) {
+    const { target, tools } = inspectTarget(path, db);
+    return targetBinding(db, target, tools);
+  }
+  function record(path: string, scan: string) {
+    const binding = bind(path);
+    binding.register(now);
+    db.prepare(
+      "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
+    ).run(scan, binding.id, now, now);
+    db.prepare(
+      `INSERT INTO scans(id,workspace_id,target_id,target_path,target_device,target_inode,target_revision,scope,mode,scan_dir,status,phase,started_at,created_at,updated_at,repository_generation)
+      VALUES(?,?,?,?,?,?,?,'.','standard',?,'complete','reporting',?,?,?,?)`,
+    ).run(
+      scan,
+      scan,
+      binding.id,
+      path,
+      binding.original.dev,
+      binding.original.ino,
+      binding.generation ? "rev" : "unversioned",
+      join(path, scan),
+      now,
+      now,
+      now,
+      binding.generation,
+    );
+    return binding;
+  }
+  function list(path: string) {
+    const selected = scope(path);
+    if (!selected) return [];
+    return db
+      .prepare("SELECT id FROM scans WHERE " + selected.clause + " ORDER BY id")
+      .all(...selected.values)
+      .map((row) => row.id);
+  }
+  return { db, scope, bind, record, list, now };
+}
+
+test(
+  "a recreated Git component rejoins the same generation, while broken ownership cannot borrow sibling history",
+  linux,
+  async (t) => {
+    const { dir, root, git } = await checkout(t);
+    const { list, bind, record, db } = registration(t);
+    const linked = join(dir, "linked");
+    git("worktree", "add", "--quiet", "--detach", linked);
+    const component = join(root, "src"),
+      peer = join(linked, "src");
+    mkdirSync(component);
+    mkdirSync(peer);
+    record(peer, "peer");
+    git("worktree", "remove", "--force", linked);
+    assert.deepEqual(list(component), ["peer"]);
+    const first = record(component, "first");
+    renameSync(component, component + "-retired");
+    mkdirSync(component);
+    assert.deepEqual(list(component), ["first", "peer"]);
+    const second = record(component, "second");
+    assert.equal(second.id, first.id);
+    assert.equal(second.generation, first.generation);
+    assert.notEqual(first.original.ino, second.original.ino);
+    db.exec("UPDATE scans SET target_inode=NULL WHERE id='first'");
+    assert.deepEqual(list(component), []);
+    db.exec(
+      "UPDATE scans SET target_device=NULL,target_inode=NULL WHERE id IN ('first','second')",
+    );
+    assert.throws(() => bind(component), /no longer matches/);
+    assert.deepEqual(list(component), []);
+  },
+);
+
+test(
+  "only local legacy history crosses a transition from a plain checkout to Git",
+  linux,
+  async (t) => {
+    const { dir, init } = await checkout(t);
+    const { db, record, list, bind } = registration(t);
+    const path = join(dir, "plain");
+    mkdirSync(path);
+    const first = record(path, "first");
+    assert.equal(first.generation, null);
+    const { git } = init("plain");
+    assert.deepEqual(list(path), ["first"]);
+    const linked = join(dir, "peer");
+    git("worktree", "add", "--quiet", "--detach", linked);
+    assert.deepEqual(list(linked), []);
+    for (const stamp of ["invalid", "2000-01-01T00:00:00Z"]) {
+      db.prepare("UPDATE scans SET target_revision='rev',started_at=?").run(
+        stamp,
+      );
+      assert.throws(() => bind(path), /no longer matches/);
+      assert.deepEqual(list(path), []);
+    }
+    db.exec(
+      "UPDATE scans SET target_revision='unversioned',started_at=created_at",
+    );
+    const second = record(path, "second");
+    assert.equal(second.id, first.id);
+    assert.ok(second.generation);
+    assert.deepEqual(list(path), ["first", "second"]);
+    assert.deepEqual(list(linked), ["second"]);
+    assert.equal(
+      db
+        .prepare("SELECT repository_identity FROM security_targets WHERE id=?")
+        .get(first.id)?.repository_identity,
+      null,
+    );
+    assert.equal(
+      db
+        .prepare("SELECT repository_generation FROM scans WHERE id='first'")
+        .get()?.repository_generation,
+      null,
+    );
+  },
+);
+
+test(
+  "a concurrent binding cannot be overwritten by a target inspected before it gained history",
+  linux,
+  async (t) => {
+    const { dir, init } = await checkout(t);
+    const { db, bind, now } = registration(t);
+    const path = join(dir, "older");
+    mkdirSync(path);
+    bind(path).register(now);
+    init("older");
+    const prepared = bind(path);
+    db.exec("UPDATE security_targets SET repository_identity='replacement'");
+    assert.throws(
+      () => prepared.register(now),
+      /changed while it was being registered/,
+    );
+    assert.equal(
+      db.prepare("SELECT repository_identity FROM security_targets").get()
+        ?.repository_identity,
+      "replacement",
+    );
+  },
+);
+
+test(
+  "configured Git cannot be borrowed from another recorded checkout",
+  linux,
+  async (t) => {
+    const { root, init } = await checkout(t);
+    const { record, scope } = registration(t);
+    const peer = init("sibling").root;
+    record(root, "first");
+    record(peer, "second");
+    const candidate = join(peer, "git");
+    symlinkSync(gitPath, candidate);
+    process.env.CODEX_SECURITY_GIT = candidate;
+    assert.throws(() => scope(root), /outside the protected repository/);
+  },
+);
+
+test(
+  "a legacy unversioned directory can be read through an alias without authorizing Git",
+  linux,
+  async (t) => {
+    const { dir, init } = await checkout(t);
+    const { db, record, list, scope } = registration(t);
+    const path = join(dir, "plain");
+    mkdirSync(path);
+    record(path, "plain-scan");
+    db.exec("UPDATE security_targets SET git_checkout_root=NULL");
+    init("plain");
+    const alias = join(dir, "alias");
+    symlinkSync(path, alias);
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.deepEqual(list(alias), ["plain-scan"]);
+    assert.equal(scope(alias)?.checkout, undefined);
+    db.exec("UPDATE scans SET target_revision='rev'");
+    assert.equal(scope(alias), undefined);
+    db.exec(
+      "UPDATE scans SET target_revision='unversioned',target_device=NULL",
+    );
+    assert.equal(scope(alias), undefined);
+    db.exec("UPDATE scans SET target_inode=NULL");
+    assert.equal(scope(alias), undefined);
+  },
+);
+
+test(
+  "explicit Git cannot be borrowed from a rejected checkout after it loses its Git metadata",
+  linux,
+  async (t) => {
+    const { dir, root } = await checkout(t);
+    const { db, record, scope } = registration(t);
+    record(root, "first");
+    const rejected = join(dir, "rejected");
+    mkdirSync(rejected);
+    db.prepare("UPDATE workspaces SET rejected_checkout_roots_json=?").run(
+      JSON.stringify([rejected]),
+    );
+    const candidate = join(rejected, "git");
+    cpSync(gitPath, candidate);
+    process.env.CODEX_SECURITY_GIT = candidate;
+    assert.throws(() => scope(root), /outside the protected repository/);
+  },
+);

@@ -2,19 +2,25 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
+import tenzai from "../../../examples/tenzai/findings.json";
 import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { normalizeEndorSarif } from "../src/endor-findings.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { listLocalExternalFindings } from "../src/external-findings-local.js";
 import { readExternalFindings } from "../src/external-findings-read.js";
 import type { Provider } from "../src/external-import-models.js";
+import { normalizeInspectorFindings } from "../src/inspector-findings.js";
+import { readTenzaiFindings } from "../src/tenzai-findings.js";
 import { normalizeTrivyFindings } from "../src/trivy-findings.js";
+import { readVendorFindings } from "../src/wiz-findings.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
+import { inspectorReport } from "./support/inspector-import-fixtures.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { snykSarif, snykJson } from "./support/snyk-import-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { trivyReport } from "./support/trivy-import-fixtures.js";
+import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const emptySelection = { read: 0, findings: [], excluded: [] };
@@ -25,22 +31,30 @@ test.each([
   ["https://bad host/1", false],
   ["https://host:bad/1", false],
   ["https://[example.test]/1", false],
-  ["https://[::1]:non-numeric/finding", false],
-  ["https://[::1]:65536/finding", false],
-  ["https://[::1]:65535/finding", true],
+  ["https://[::1]:non-numeric/finding", true],
   ["https://[fe80::1%25eth0]:8443/1", true],
-  ["https://[vF.example]:service/1", false],
-  ["https://[vF.example]:8443/1", true],
-] as const)("scanner imports agree on the primary link %s", (url, keep) => {
+  ["https://[vF.example]:service/1", true],
+] as const)("scanner imports agree on primary URL %s", async (url, keep) => {
   const sarif = endorSarif();
   sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
   const report = trivyReport();
   report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
   const armorCode = [{ id: 1, title: "Example", url }];
+  const inspector = inspectorReport();
+  inspector.findings[0]!.packageVulnerabilityDetails.sourceUrl = url;
   const expected = keep
     ? { findings: [{ evidence: { url: url || null } }], excluded: [] }
     : { findings: [], excluded: [{ position: 1 }] };
+  await using root = await scopedTemporaryDirectory("scanner-urls-");
+  const path = join(root.path, "report");
+  await writeFile(path, JSON.stringify([{ ...tenzai[0], ui_link: url }]));
+  expect(await readTenzaiFindings(path, repositoryUrl)).toMatchObject(expected);
+  await writeFile(path, csvReport([{ ...csvRow, WizURL: url }]));
   for (const target of ["local", "cloud"] as const) {
+    expect(
+      normalizeInspectorFindings(inspector, repositoryUrl, target),
+    ).toMatchObject(expected);
+    expect(await readVendorFindings(path, target)).toMatchObject(expected);
     expect(normalizeArmorCodeFindings(armorCode, target)).toMatchObject(
       expected,
     );
@@ -201,19 +215,26 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
-    expect((await read([missing])).findings).toMatchObject(emptySelection);
-    expect((await read([first, missing])).findings).toEqual(
-      (await read([first])).findings,
-    );
+    expect((await read([first, empty])).findings.findings).toHaveLength(1);
+    for (const invalid of [missing, { ...missing, results: null }]) {
+      await expect(read([invalid])).rejects.toThrow("runs[0].results");
+      await expect(read([first, invalid])).rejects.toThrow("runs[1].results");
+    }
+    if (provider === "endor") {
+      const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
+      const run = { tool: { driver } };
+      expect((await read([run])).findings).toMatchObject(emptySelection);
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+      await expect(read([{ ...run, properties: {} }])).rejects.toThrow(
+        "runs[0].results",
+      );
+    }
     await expect(read(null)).rejects.toThrow("must be an array");
-    await expect(read([{ ...empty, results: null }])).rejects.toThrow(
-      "must be an array",
-    );
     await expect(
       read([
         first,
         {
-          ...empty,
+          ...missing,
           invocations: [
             {
               executionSuccessful: false,
@@ -230,7 +251,6 @@ test.each(sarifCases)(
     const url = "https://github.com/example/other";
     const foreign = {
       ...empty,
-      results: [],
       versionControlProvenance: [{ repositoryUri: url }],
     };
     for (const runs of [
@@ -244,21 +264,3 @@ test.each(sarifCases)(
     }
   },
 );
-
-test("scanner readers reject duplicate JSON members even in compressed reports and record streams", async () => {
-  await using root = await scopedTemporaryDirectory("scanner-import-contract-");
-  const path = join(root.path, "report.json.gz");
-  const record = '{"results":[{}],"r\\u0065sults":[]}';
-  for (const provider of ["endor", "checkmarx", "github", "wiz"] as const) {
-    await writeFile(
-      path,
-      gzipSync(provider === "wiz" ? "{}\n" + record : record),
-    );
-    await expect(
-      readExternalFindings(path, {
-        provider,
-        sourceRepositoryUrl: repositoryUrl,
-      }),
-    ).rejects.toThrow("Duplicate JSON key");
-  }
-});

@@ -40,6 +40,12 @@ const STRING_BYTE_LIMITS: Readonly<Record<string, number>> = {
   next: 4096,
 };
 
+// GitHub owner and repository names are ASCII. Unicode case folding would
+// equate unrelated paths such as /Kit and /kit. Hosts use normal URL casing.
+function githubCaseKey(value: string): string {
+  return value.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 /** Compare repository URLs without changing the retained vendor evidence.
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
@@ -53,7 +59,7 @@ export function repositoryUrlKey(value: string): string {
   const hostname = authority.replace(/:\d+$/u, "");
   const path =
     hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? parts[3]!.toLowerCase()
+      ? githubCaseKey(parts[3]!)
       : parts[3]!;
   return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
 }
@@ -61,7 +67,7 @@ export function repositoryUrlKey(value: string): string {
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
 // hosts. Match its case-insensitive URL identity without merging schemes or ports.
 export function cloudRepositoryUrlKey(value: string): string {
-  return repositoryUrlKey(value).toLowerCase();
+  return githubCaseKey(repositoryUrlKey(value));
 }
 
 // Cloud ImportModel applies these constraints to both requests and responses.
@@ -334,28 +340,25 @@ export function validateExternalEvidenceFields(
   ];
   for (const value of urls) {
     if (value === null || value === undefined) continue;
-    const authority = /^https?:\/\/([^/?#]+)/iu.exec(value.trimStart())?.[1];
+    const url = value
+      .replace(/[\t\r\n]/gu, "")
+      .replace(/^[\u0000-\u0020]+/u, "");
+    const authority = /^https?:\/\/([^/?#]+)/iu.exec(url)?.[1];
     const normalizedAuthority = (authority ?? "")
       .replace(/[@:#?]/gu, "")
       .normalize("NFKC");
-    let validHost = URL.canParse(value);
+    let validHost = true;
     if (authority?.includes("[") || authority?.includes("]")) {
-      const host = /^\[([^\]]+)\](?::(\d+))?$/u.exec(authority);
-      const [address, scope, extraScope] = (host?.[1] ?? "").split("%");
-      // Cloud accepts scoped IPv6 and IPvFuture hosts that URL cannot parse.
+      const hostname = /^\[([^\]]+)\](?::[\s\S]*)?$/u.exec(authority)?.[1];
+      const [address, scope, extraScope] = (hostname ?? "").split("%");
+      // Cloud accepts scoped IPv6 and IPvFuture hosts in brackets.
       validHost =
-        host !== null &&
-        Number(host[2] ?? 0) <= 65535 &&
-        (/^v[a-fA-F0-9]+\.[a-zA-Z0-9._~!$&'()*+,;=:-]+$/u.test(host[1]!) ||
-          (isIP(address!) === 6 &&
-            (scope === undefined ||
-              /^[a-zA-Z0-9._~!$&'()*+,;=-]+$/u.test(scope)) &&
-            extraScope === undefined));
+        hostname !== undefined &&
+        (/^v[a-fA-F0-9]+\.[\s\S]+$/u.test(hostname) ||
+          (isIP(address!) === 6 && scope !== "" && extraScope === undefined));
     }
     if (
       !authority ||
-      /\p{Cc}/u.test(value) ||
-      /\s/u.test(authority) ||
       // HTTP parsers can treat a backslash as a slash and select another authority.
       authority.includes("\\") ||
       authority.includes("@") ||

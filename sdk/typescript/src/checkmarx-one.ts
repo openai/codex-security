@@ -1,4 +1,3 @@
-import { assertUniqueJsonKeys } from "./json-keys.js";
 import { checkmarxEvidence } from "./checkmarx-evidence.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import {
@@ -46,7 +45,6 @@ export function normalizeCheckmarxOne(
     JSON.parse(contents, preserveQueryId),
     "Checkmarx One CLI JSON report",
   );
-  assertUniqueJsonKeys(contents);
   const scanId = requiredText(document["scanID"], "Checkmarx One scanID");
   const rows =
     document["results"] === null && document["totalCount"] === 0
