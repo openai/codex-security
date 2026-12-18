@@ -1,6 +1,6 @@
 import { groupedChains, leadCitations, ticketChains } from "./lead-citations";
 import type { Finding, ScanManifest } from "./models";
-import { asRecord } from "./record";
+import { asRecord, isRecord, stringValues } from "./record";
 import {
   appendValidation,
   assessmentLines,
@@ -10,7 +10,29 @@ import {
 import { blockText, cell } from "./report-format";
 
 export function* leadReviewRows(scan: ScanManifest["scan"]) {
-  const review = asRecord(asRecord(scan.extensions)?.leadReview);
+  const extensions = asRecord(scan.extensions);
+  const chain = asRecord(extensions?.dependencyChainReview);
+  if (scan.status === "completed" && typeof chain?.disposition === "string") {
+    const reason = chain.reason ? " — " + cell(chain.reason) : "";
+    yield `| Dependency chain review | ${cell(chain.disposition.replaceAll("_", " "))}${reason} |`;
+    const reviewed = asRecord(chain.reviewed);
+    if (reviewed)
+      yield `| Reviewed chains | ${cell(reviewed.disposition)} — ${cell(reviewed.reason)} |`;
+    if (Array.isArray(chain.deferred)) {
+      for (const task of chain.deferred.filter(isRecord)) {
+        const details = [
+          cell(task.unverifiedStep),
+          cell(task.reason),
+          "Evidence needed — " + cell(task.evidenceNeeded),
+        ];
+        if (task.candidateId)
+          details.push("Candidate " + cell(task.candidateId));
+        details.push(...stringValues(task.paths).map(cell));
+        yield `| Deferred chain ${cell(task.id)} | ${details.join("<br>")} |`;
+      }
+    }
+  }
+  const review = asRecord(extensions?.leadReview);
   if (!review) return;
   yield `| Lead review | ${cell(review.status)} |`;
   if (review.reason) yield `| Review details | ${cell(review.reason)} |`;

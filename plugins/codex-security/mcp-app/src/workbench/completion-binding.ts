@@ -234,7 +234,7 @@ export function publishedManifestDigest(
 }
 
 const fields = selectRow(`
-  id workspace_id status started_at completed_at canceled_at mode launch_kind scope
+  id workspace_id status started_at completed_at canceled_at mode launch_kind scope include_dependencies
   diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
   target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
   repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
