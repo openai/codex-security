@@ -26,7 +26,8 @@ export function npmPackages(text: string) {
       const name = legacy
         ? path
         : /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
-      if (name && registryTarball(pkg["resolved"])) {
+      const bundled = pkg[legacy ? "bundled" : "inBundle"] === true;
+      if (name && !bundled && registryTarball(pkg["resolved"])) {
         const version = pkg["version"];
         const alias =
           typeof version === "string"

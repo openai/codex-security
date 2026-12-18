@@ -48,6 +48,33 @@ test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", (
   ]);
 });
 
+test("npm lockfiles do not infer registry releases from bundled dependencies", () => {
+  const modern = {
+    lockfileVersion: 3,
+    packages: {
+      "node_modules/parent": { version: "2.0.0" },
+      "node_modules/parent/node_modules/packaged": {
+        version: "1.0.0",
+        inBundle: true,
+      },
+    },
+  };
+  const legacy = {
+    lockfileVersion: 1,
+    dependencies: {
+      parent: {
+        version: "2.0.0",
+        dependencies: { packaged: { version: "1.0.0", bundled: true } },
+      },
+    },
+  };
+  for (const lock of [modern, legacy]) {
+    expect(lockfileParser("package-lock.json")!(JSON.stringify(lock))).toEqual([
+      { ecosystem: "npm", name: "parent", version: "2.0.0" },
+    ]);
+  }
+});
+
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
 /codec@2.0.0(peer@3): {}
