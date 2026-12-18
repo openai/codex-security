@@ -11,6 +11,7 @@ import {
   resolveCodexProfile,
   deepMerge,
   modelProviderConfigOverride,
+  removeReplayApprovalPolicy,
   inlineToml,
   writeCodexConfig,
   writePrivateConfig,
@@ -246,12 +247,13 @@ export async function restoreProviderProfile(
       "The saved provider profile contains no provider configuration.",
     );
   }
-  const { model_providers: providers, ...overrides } = saved;
+  const { model_providers: providers, ...overrides } = saved as JsonObject;
+  removeReplayApprovalPolicy(overrides, config);
   return {
-    ...deepMerge({ ...config }, overrides as JsonObject),
+    ...deepMerge({ ...config }, overrides),
     ...(providers === null ||
     (isRecord(providers) && Object.keys(providers).length > 0)
-      ? { model_providers: providers as JsonObject | null }
+      ? { model_providers: providers }
       : {}),
   };
 }

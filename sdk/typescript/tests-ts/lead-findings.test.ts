@@ -6,10 +6,15 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
-import { appendLeadFindings } from "../src/lead-findings.js";
+import {
+  appendLeadFindings,
+  summarizePriorFindings,
+} from "../src/lead-findings.js";
+import { citeChain, indexLeadReports } from "../src/lead-reports.js";
 import type { FindingsDocument } from "../src/models.js";
+import { prepareScanLeads } from "../src/scan-leads.js";
 import { atOrAboveSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -38,7 +43,7 @@ function match(before = "standard-0") {
 
 async function standardDraft(
   path: string,
-  { customValidation = false, scope = "" } = {},
+  { customValidation = false, scope = "", ruleId = "" } = {},
 ) {
   const repo = join(path, "repo");
   const scanDir = join(path, "scan");
@@ -55,6 +60,7 @@ async function standardDraft(
   );
   const { findingId, occurrenceId, fingerprints, ...finding } =
     example.findings[0]!;
+  if (ruleId) finding.ruleId = ruleId;
   const standard = {
     ...finding,
     ...(customValidation && {
@@ -186,7 +192,7 @@ test("alert review appends distinct findings to Standard and seals both together
       ],
       compare,
     ),
-  ).toBe(true);
+  ).toBeTruthy();
   expect(compare).toHaveBeenCalledTimes(1);
   expect(await readReviewState(scanDir)).toEqual(review.reviewState);
   const sealed = await review.seal();
@@ -268,21 +274,65 @@ test("a concurrent checkpoint wins over an in-flight comparison", async () => {
 test("exact and reworded alerts retain their evidence and application ratings on one issue", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-citations-");
   const review = await standardDraft(tmp.path);
-  const { scanDir, finding, standard, repeated } = review;
+  const { scanDir, finding, standard } = review;
   const first = { report: "report.sarif", run: 0, result: 3, ruleId: null };
   const second = { ...first, result: 7, ruleId: "EXAMPLE|[link]" };
+  const lead = {
+    ...first,
+    chain: [second],
+    chainDescription: "An extracted file replaces a startup script.",
+  };
+  const evidence = {
+    remediation: "Move startup scripts outside the writable tree.",
+    attackPath: { impact: "The script runs as the service." },
+    validation: { summary: "The service loads the script at startup." },
+  };
   const exact = {
     ...finding,
-    provenance: { source: "local_plugin", lead: first },
+    ...evidence,
+    provenance: { source: "local_plugin", lead },
   };
-  repeated.provenance = { source: "local_plugin", lead: second };
+  const paraphrase = "An overwritten startup script gives code execution.";
+  const startup = {
+    id: "startup",
+    path: "startup.py",
+    startLine: 2,
+    label: "Service startup",
+    code: 'run_path("uploads/install.py")',
+    explanation: "The service runs the overwritten script.",
+  };
+  await writeFile(
+    join(tmp.path, "repo", startup.path),
+    "from runpy import run_path\n" + startup.code,
+  );
+  const repeated = {
+    ...review.repeated,
+    codeEvidence: [startup],
+    attackPath: {
+      impact: {
+        level: "critical",
+        why: "The service account can deploy to every tenant.",
+        rationale: "The replacement inherits the deployment credentials.",
+      },
+    },
+    validation: {
+      method: "Restarted the service with an archive fixture.",
+      evidenceRefs: [startup.id],
+      assertions: ["The replacement script ran with deployment credentials."],
+    },
+  };
+  repeated.provenance = {
+    ...exact.provenance,
+    lead: { ...lead, chainDescription: paraphrase },
+  };
   repeated.severity = {
     level: "critical",
     rationale: "Additional application impact",
   };
+  await appendLeadFindings(review, [exact]);
   expect(
-    await appendLeadFindings(review, [exact, repeated], async () => match()),
-  ).toBe(true);
+    await appendLeadFindings(review, [repeated], async () => match()),
+  ).toHaveLength(1);
   expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
   expect(sealed.findings.findings).toMatchObject([
@@ -292,9 +342,14 @@ test("exact and reworded alerts retain their evidence and application ratings on
       provenance: {
         originalSeverity: standard.severity,
         corroboratingLeads: [
-          { ...first, severity: exact.severity, locations: exact.locations },
           {
-            ...second,
+            ...lead,
+            ...evidence,
+            severity: exact.severity,
+            locations: exact.locations,
+          },
+          {
+            ...first,
             severity: repeated.severity,
             locations: repeated.locations,
           },
@@ -306,6 +361,27 @@ test("exact and reworded alerts retain their evidence and application ratings on
   expect(report).toContain(`#1 ${standard.title}`);
   expect(report).toContain("runs[0].results[3]");
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
+  expect(report).toContain(lead.chainDescription);
+  expect(report).not.toContain(paraphrase);
+  const chains = report
+    .split("### Attack chains")[1]
+    ?.split("### Lead evidence")[0];
+  expect(chains).toContain(evidence.remediation);
+  expect(chains).toContain(evidence.attackPath.impact);
+  expect(chains).toContain(evidence.validation.summary);
+  expect(chains).toContain(repeated.attackPath.impact.why);
+  expect(chains).toContain(repeated.attackPath.impact.rationale);
+  expect(chains).toContain(repeated.validation.method);
+  expect(chains).toContain(repeated.validation.assertions[0]);
+  expect(chains).toContain("startup.py:2");
+  expect(chains).not.toContain(startup.code);
+  expect(await summarizePriorFindings(sealed.findings.findings)).toMatchObject([
+    {
+      chains: [
+        { citations: [first, second], description: lead.chainDescription },
+      ],
+    },
+  ]);
 });
 
 test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {
@@ -378,6 +454,22 @@ test("a scoped caller survives when the original draft only cited an excluded li
     ],
   };
   await appendLeadFindings(review, [caller]);
+  const workbench = mock(review.workbench);
+  const status = {
+    ...review,
+    workbench,
+    leadReview: { status: "completed" as const },
+  };
+  const snapshot = await appendLeadFindings(
+    { ...status, forChainReview: true },
+    [],
+  );
+  expect(snapshot).toMatchObject([{ locations: caller.locations }]);
+  await appendLeadFindings(status, []);
+  expect(
+    workbench.mock.calls.filter(([args]) => args[0] === "check-finding-scope"),
+  ).toHaveLength(1);
+
   // Custom validation runs before final scope filtering. Both provisional
   // surfaces must still have a candidate, even with the same semantic anchor.
   const { findings } = await readJson<FindingsDocument>(
@@ -414,4 +506,104 @@ test("an unsupported match keeps the candidate for custom validation on its own 
   expect(findings[1]!.extensions?.["customValidationSurfaceIds"]).toEqual([
     surfaces[1]!.id,
   ]);
+});
+
+test("re-exported chains link only cited advisories and retain OSV aliases", async () => {
+  await using tmp = await scopedTemporaryDirectory("sarif-reimport-");
+  const cve = "CVE-2099-1234";
+  const ghsa = "GHSA-2345-6789-2345";
+  const pysec = "PYSEC-2099-1";
+  const original = { ruleId: cve, report: "alerts.sarif", run: 0, result: 0 };
+  const path = join(tmp.path, original.report);
+  function advisory(id: string, alias: string) {
+    return {
+      ruleId: id,
+      message: { text: "Affected release" },
+      properties: { advisories: [{ id, aliases: [alias] }] },
+    };
+  }
+  async function supply(results: unknown[]) {
+    await writeJson(path, {
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "OSV" } }, results }],
+    });
+    return readReport(path);
+  }
+  async function readReport(file: string) {
+    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = scan!.supplied.values();
+    return [basename(file), report!] as const;
+  }
+  const alerts = await supply([advisory(cve, pysec), advisory(pysec, ghsa)]);
+  const next = { ...original, ruleId: "CVE-2099-5678" };
+  const bare = await supply(
+    [next.ruleId, pysec].map((ruleId) => ({
+      ruleId,
+      message: { text: ruleId },
+    })),
+  );
+
+  const ref = {
+    ...original,
+    report: "results.sarif",
+    ruleId: "cve-2099-99999",
+  };
+  async function save(name: string, lead?: object) {
+    const root = join(tmp.path, name);
+    await mkdir(root);
+    const review = await standardDraft(root, { ruleId: ref.ruleId });
+    if (lead)
+      await appendLeadFindings(review, [
+        { ...review.finding, provenance: { source: "local_plugin", lead } },
+      ]);
+    await review.seal();
+    const exported = await readReport(
+      join(review.scanDir, "exports/results.sarif"),
+    );
+    const result = JSON.parse(exported[1].content.toString()).runs[0]
+      .results[0];
+    return {
+      resolve: indexLeadReports(new Map([bare, exported])).resolveChain,
+      markdown: await readFile(join(review.scanDir, "report.md"), "utf8"),
+      result,
+    };
+  }
+
+  const alias = { ...original, result: 1, ruleId: pysec };
+  const { resolveChain } = indexLeadReports(new Map([alerts]));
+  const both = [cve, next.ruleId],
+    known = [...both, ghsa, pysec];
+  for (const [name, lead, cveIds, advisoryIds] of [
+    ["application", undefined, [next.ruleId], [next.ruleId]],
+    ["dependency", citeChain(resolveChain([original])), both, known],
+    ["alias", citeChain(resolveChain([alias])), [next.ruleId], known],
+  ] as const) {
+    const prior = await save(name, lead);
+    const chain = citeChain(
+      prior.resolve([ref, next]),
+      "The extracted file reaches the next handler.",
+    );
+    const current = await save(name + "-reexport", chain);
+    const views: string[] = [current.markdown, current.result.message.text];
+    for (const view of views) {
+      const row = view.split("\n").find((line) => /linked CVEs/iu.test(line));
+      const ids = row?.match(/CVE-\d+-\d+/giu) ?? [];
+      expect(Array.from(ids)).toEqual([...cveIds]);
+    }
+    expect(current.result.properties.leads).toMatchObject([
+      { ...ref, cveIds },
+      next,
+    ]);
+    expect(current.resolve([ref])[0]!.citation).toMatchObject({
+      cveIds: name === "dependency" ? [] : [next.ruleId],
+      advisoryIds,
+    });
+
+    // Neither reader has the OSV feed that established the aliases.
+    for (const { resolve } of [prior, current]) {
+      const check = () => resolve([alias, ref]);
+      if (lead) expect(check).toThrow("same advisory");
+      else expect(check).not.toThrow();
+    }
+  }
 });
