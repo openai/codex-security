@@ -211,6 +211,7 @@ export type CheckoutReplay = {
 
 type DirectoryOptions = {
   replay?: CheckoutReplay;
+  reviewedFiles?: Map<string, string>;
   retained?: readonly string[];
   expected?: string | null;
   order?: "component" | "path";
@@ -235,7 +236,7 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  { replay, expected, order, retained }: DirectoryOptions = {},
+  { replay, expected, order, retained, reviewedFiles }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   function inventory(path: string, child?: string) {
@@ -261,6 +262,8 @@ export async function directoryContentDigest(
       );
     }
   }
+  if (reviewedFiles)
+    for (const path of reviewedFiles.keys()) reviewedFiles.set(path, "");
   const scope = inventory(target);
   if (order === "path" && !scope) return;
   const directory = createHash("sha256");
@@ -282,6 +285,7 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
+      reviewedFiles,
       order: "path",
     }),
   );
@@ -353,6 +357,8 @@ export async function directoryContentDigest(
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
+          if (reviewedFiles?.has(relative))
+            reviewedFiles.set(relative, digest.toString("hex"));
         } else throw new Error("Unsupported local file type: " + relative);
         if (Array.isArray(hash)) records.push([relative, Buffer.concat(hash)]);
       }

@@ -28,7 +28,10 @@ export interface Migration {
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
-    version <= 72 || (version >= 81 && version <= 87) || version === 91,
+    version <= 72 ||
+    version === 78 ||
+    (version >= 81 && version <= 87) ||
+    version === 91,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;

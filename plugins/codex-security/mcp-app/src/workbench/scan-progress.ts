@@ -5,6 +5,7 @@ import {
   requireUuid,
 } from "./scan-owner";
 import { sqliteBusy } from "../sqlite";
+import { reviewedFileCount } from "./scan-summary";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
@@ -51,9 +52,12 @@ const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS 
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
-               'coverage', json_object('closedRows', p.review_items_completed,
-                                       'filesTotal', p.scope_file_count,
-                                       'worklistRows', p.review_items_total),
+               'coverage', json_patch(
+                   json_object('closedRows', p.review_items_completed,
+                               'filesTotal', p.scope_file_count,
+                               'worklistRows', p.review_items_total),
+                   json_object('filesReviewed', nullif(${reviewedFileCount}, 0))
+               ),
                'phase', scans.phase,
                'phaseProgress', json_object('completed', p.phase_items_completed,
                                             'total', p.phase_items_total, 'unit', p.phase_progress_unit),
@@ -85,7 +89,19 @@ LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.i
 WHERE scans.id = ?`;
 
 export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  const select = database.prepare(progressSnapshot);
+  let select;
+  try {
+    select = database.prepare(progressSnapshot);
+  } catch (error) {
+    // Direct progress polling is read-only, including while an older host
+    // is running a scan that predates the optional file receipts table.
+    if (
+      !(error instanceof Error) ||
+      error.message !== "no such table: standard_reviewed_files"
+    )
+      throw error;
+    select = database.prepare(progressSnapshot.replace(reviewedFileCount, "0"));
+  }
   select.setReadBigInts(true);
   const row = select.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
@@ -94,7 +110,10 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
     progress: parseJson(String(row.progress_json)) as {
       updatedAt: string;
       status: string;
-      coverage: { filesTotal: number | bigint | null };
+      coverage: {
+        filesTotal: number | bigint | null;
+        filesReviewed?: number | bigint;
+      };
     },
   };
 }

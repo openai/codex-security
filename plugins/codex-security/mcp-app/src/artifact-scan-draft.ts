@@ -3764,10 +3764,13 @@ function buildCoverage(
   scope: ReturnType<typeof buildScope>,
   target: JsonObject,
 ) {
-  const { openQuestions } = semanticCoverage;
+  // Only the current submission can declare file receipts. Reconciled
+  // review state can contain earlier work and must not replay its declarations.
+  const { reviewedFiles: _reviewedFiles, ...coverage } = semanticCoverage;
+  const { openQuestions } = coverage;
 
   return {
-    ...semanticCoverage,
+    ...coverage,
     mode,
     inventoryStrategy: inventoryStrategy(context, scope, target),
     includePaths: scope.includePaths,
