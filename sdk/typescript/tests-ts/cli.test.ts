@@ -866,6 +866,13 @@ describe("CLI", () => {
     const tracked = join(root, "tracked.ts");
     await writeFile(tracked, "original\n");
     git(root, "add", "tracked.ts");
+    if (process.platform === "linux") {
+      await writeFile(
+        Buffer.concat([Buffer.from(join(root, "old-")), Buffer.from([255])]),
+        "legacy",
+      );
+      git(root, "add", "--", "old-*");
+    }
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -873,11 +880,12 @@ describe("CLI", () => {
       `
 import { CodexSecurity } from ${JSON.stringify(new URL("../src/api.ts", import.meta.url).href)};
 import { fakeResult } from ${JSON.stringify(new URL("./cli-fixtures.ts", import.meta.url).href)};
-import { validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
+import { normalizeTarget, validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 CodexSecurity.prototype.run = async (repository, options) => {
   validatedGitEnvironment();
+  await normalizeTarget(repository, options.target);
   writeFileSync("../scan.json", JSON.stringify({
     launcher: process.argv.slice(0, 2),
     repository: resolve(repository),
@@ -919,11 +927,12 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-qm",
           "test",
         ],
-        { cwd: root, env: { ...env, HOOK_FINDING: severity } },
+        { cwd: root, env: { ...env, HOOK_FINDING: severity }, timeout: 60_000 },
       );
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
+    for (const [severity, exit, target] of [
+      ["medium", 1, ["."]],
+      ["low", 0, ["."]],
+      ["medium", 1, DiffTarget.workingTree()],
     ] as const) {
       const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
@@ -937,7 +946,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           ),
         ],
         repository: root,
-        target: DiffTarget.workingTree(),
+        target,
       });
       await rm(record);
     }
@@ -970,6 +979,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
     git(root, "add", "tracked.ts");
     await writeFile(tracked, "all edits\n");
+    const partial = await tryCommit("low", "--only", "new file.ts");
+    expect(partial.status, partial.stderr).toBe(0);
     const all = await tryCommit("low", "-a");
     expect(all.status, all.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
@@ -978,6 +989,21 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternate = join(gitDir, "alternate index");
     await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
     env.GIT_INDEX_FILE = alternate;
+    await writeFile(join(gitDir, "info", "exclude"), "ignored.ts\n");
+    await writeFile(join(root, "ignored.ts"), "excluded\n");
+    expect(
+      (await runCommand("git", ["add", "-f", "ignored.ts"], { cwd: root, env }))
+        .status,
+    ).toBe(0);
+    await blockedBeforeScan();
+    expect(
+      (
+        await runCommand("git", ["rm", "--cached", "ignored.ts"], {
+          cwd: root,
+          env,
+        })
+      ).status,
+    ).toBe(0);
     await writeFile(tracked, "ready\n");
     expect(
       (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
@@ -986,6 +1012,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternateCommit = await tryCommit("low");
     expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
+
+    await rm(record);
+    for (const flag of ["skip-worktree", "assume-unchanged"]) {
+      await writeFile(tracked, "hidden\n");
+      git(root, "add", "tracked.ts");
+      git(root, "update-index", "--" + flag, "tracked.ts");
+      // Retain the hidden entry only in the index selected for this commit.
+      env.GIT_INDEX_FILE = "../alternate index";
+      await writeFile(
+        join(dir.path, "alternate index"),
+        await readFile(join(gitDir, "index")),
+      );
+      git(root, "update-index", "--no-" + flag, "tracked.ts");
+      git(root, "restore", "--staged", "tracked.ts");
+      await writeFile(tracked, "ready\n");
+      await blockedBeforeScan();
+    }
+    await writeFile(tracked, "hidden\n");
+    const consistent = await tryCommit("low");
+    expect(consistent.status, consistent.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("hidden");
   });
 
   testInTemporaryHome(

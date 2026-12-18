@@ -895,31 +895,13 @@ async function verifyAssumedUnchangedFiles(
   repository: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const index = await gitOutput(
-    repository,
-    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    signal,
-  );
-  // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
-  const directory = await mkdtemp(
-    join(await realpath(tmpdir()), "codex-security-git-index-"),
-  );
-  const copy = join(directory, "index");
   try {
-    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
-    await copyFile(index, copy);
-    await gitOutput(
+    await withPrivateGitIndex(
       repository,
-      [
-        "-c",
-        `core.hooksPath=${directory}`,
-        "-c",
-        "core.splitIndex=false",
-        "update-index",
-        "--really-refresh",
-      ],
+      async (git) => {
+        await git(["update-index", "--really-refresh"]);
+      },
       signal,
-      { overrides: { GIT_INDEX_FILE: copy } },
     );
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
@@ -929,6 +911,45 @@ async function verifyAssumedUnchangedFiles(
       );
     }
     throw error;
+  }
+}
+
+export async function withPrivateGitIndex(
+  repository: string,
+  operation: (git: (args: string[]) => Promise<string>) => Promise<void>,
+  signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const index = await gitOutput(
+    repository,
+    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    signal,
+    { overrides: environment ?? {} },
+  );
+  // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
+  const directory = await mkdtemp(
+    join(await realpath(tmpdir()), "codex-security-git-index-"),
+  );
+  const copy = join(directory, "index");
+  try {
+    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
+    await copyFile(index, copy);
+    await operation((args) =>
+      gitOutput(
+        repository,
+        [
+          "-c",
+          `core.hooksPath=${directory}`,
+          "-c",
+          "core.splitIndex=false",
+          "-c",
+          "core.ignoreStat=false",
+          ...args,
+        ],
+        signal,
+        { overrides: { GIT_INDEX_FILE: copy } },
+      ),
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
