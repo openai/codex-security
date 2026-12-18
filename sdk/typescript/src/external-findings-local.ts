@@ -64,7 +64,7 @@ import {
   fileSourceDeclaration,
   localFindingRepositories,
   semgrepSarifRepositories,
-  localOnlyReaders,
+  LOCAL_ONLY_PROVIDERS,
   type LocalFindingProvider,
 } from "./external-findings-read.js";
 import {
@@ -927,30 +927,36 @@ export function distinctSourceRepositories(
   });
 }
 
-const crowdstrike = {
-  provider: "crowdstrike",
-  name: "CrowdStrike",
-  format: crowdstrikeReportFormat,
-  checkout: crowdstrikeCheckout,
-} as const;
-const checkoutReaders = [
-  ...localOnlyReaders,
-  {
-    provider: "tenable",
+const checkoutReaders = {
+  ...LOCAL_ONLY_PROVIDERS,
+  tenable: {
     name: "Tenable",
     format: tenableReportFormat,
     checkout: tenableSourceRepository,
   },
-  {
-    provider: "tenzai",
+  tenzai: {
     name: "Tenzai",
     format: tenzaiReportFormat,
     checkout: tenzaiSourceRepository,
   },
-  crowdstrike,
-] as const;
-const readersByFormat = new Map<unknown, (typeof checkoutReaders)[number]>(
-  checkoutReaders.map((reader) => [reader.format, reader]),
+  crowdstrike: {
+    name: "CrowdStrike",
+    format: crowdstrikeReportFormat,
+    checkout: crowdstrikeCheckout,
+  },
+} as const;
+
+function needsCheckout(
+  provider: LocalFindingProvider,
+): provider is keyof typeof checkoutReaders {
+  return Object.hasOwn(checkoutReaders, provider);
+}
+
+const readersByFormat = new Map<unknown, { provider: string; name: string }>(
+  Object.entries(checkoutReaders).map(([provider, { format, name }]) => [
+    format,
+    { provider, name },
+  ]),
 );
 
 export function checkNativeProvider(format: unknown, selected?: string) {
@@ -1015,7 +1021,7 @@ export async function prepareCrowdStrikeCloudReport(
     throw new CodexSecurityError(
       "CrowdStrike Cloud imports require a verified source repository URL.",
     );
-  await bindScannerCheckout(source, crowdstrike.name, context);
+  await bindScannerCheckout(source, checkoutReaders.crowdstrike.name, context);
   const findings = input.findings.map((finding) => {
     const projected = projectCrowdStrikeFinding(finding, prefix);
     if (projected.source_finding_id !== finding.source_finding_id)
@@ -1084,17 +1090,20 @@ export async function prepareLocalImport(
     "import",
   );
   const references = [...readerSources, ...parsedSources];
-  const local = checkoutReaders.find((reader) => reader.provider === provider);
-  if (local) {
+  if (needsCheckout(provider)) {
     const args = [current, options.sourceRepositoryUrl, references] as const;
     const source =
-      local.provider === "crowdstrike"
-        ? await local.checkout(...args, context.repository, dependencies.signal)
-        : local.checkout(...args);
+      provider === "crowdstrike"
+        ? await crowdstrikeCheckout(
+            ...args,
+            context.repository,
+            dependencies.signal,
+          )
+        : checkoutReaders[provider].checkout(...args);
     const bound = source
       ? await bindScannerCheckout(
           source,
-          local.name,
+          checkoutReaders[provider].name,
           context,
           provider === "crowdstrike",
         )
