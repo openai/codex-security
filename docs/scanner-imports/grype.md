@@ -29,11 +29,16 @@ The importer counts only entries in `matches`. Suppressed findings in
 positions start at 1 in the original `matches` array.
 
 Each finding groups matches by advisory, ecosystem, package, architecture and
-location, including archive member. Upgrades update the same finding. The
-highest severity supplies the summary. See `source_data.match` and
+location, including archive member. A version in the package's own file
+name, such as `lib/jackson-databind-2.9.7.jar`, or in its `.dist-info` or
+`.egg-info` directory is left out when the name and version match the
+package. Upgrades update the same finding, and side by side versions of one
+installation share it. Other paths stay as reported. The highest severity
+supplies the summary. See `source_data.match` and
 `source_data.additional_matches` for the original records.
 
 Directory locations point to files under the scan root, including outer
-archives. A single recognized manifest or lockfile supplies `manifest_path`.
-Ambiguous paths and image paths stay in native evidence. Image metadata is
-stored once in `report.source`.
+archives. A shared finding lists the locations of every version. A single
+recognized manifest or lockfile supplies `manifest_path`. Ambiguous paths and
+image paths stay in native evidence. Image metadata is stored once in
+`report.source`.

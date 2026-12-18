@@ -122,6 +122,8 @@ function artifactPaths(
     break;
   }
   const java = artifact["type"] === "java-archive" || !!virtual;
+  const name = text(artifact["name"]);
+  const version = text(artifact["version"]);
   const directory = source?.["type"] === "directory";
   const relative = (path: string) =>
     path.includes("\\") ? null : repositoryFilePath(path);
@@ -155,9 +157,35 @@ function artifactPaths(
     const entry = suffix.startsWith(":")
       ? suffix.replaceAll(":", "!/")
       : suffix;
-    if (outer) members.add(entry ? outer + "\0" + entry : outer);
+    if (!outer) continue;
+    const id = entry ? outer + "\0" + entry : outer;
+    members.add(name && version ? unversioned(id, name, version) : id);
   }
   return { maven, paths: [...paths].sort(), members: [...members].sort() };
+}
+
+// Upgrades rename the package's own file or metadata directory. Drop the
+// version only when the name and installed version both match it.
+function unversioned(path: string, name: string, version: string) {
+  const key = (value: string) => value.toLowerCase().replace(/[-_.]+/gu, "-");
+  const parts = path.split("/");
+  for (const [index, tail] of [
+    [parts.length - 1, /^(?:-|\.\D)/u],
+    [parts.length - 2, /^(?:-py\d[\d.]*)?\.\D/u],
+  ] as const) {
+    const part = parts[index] ?? "";
+    if (part.includes("\0")) continue;
+    for (let at = part.indexOf("-"); at > 0; at = part.indexOf("-", at + 1)) {
+      const rest = part.slice(at + 1);
+      const end = rest.slice(version.length);
+      if (key(part.slice(0, at)) !== key(name) || !rest.startsWith(version))
+        continue;
+      if (!tail.test(end)) continue;
+      parts[index] = key(name) + end;
+      return parts.slice(0, index + 1).join("/");
+    }
+  }
+  return path;
 }
 
 type Evidence = ReturnType<typeof parseMatch>["evidence"];
@@ -177,8 +205,10 @@ function combine(matches: Evidence[]) {
   const packages = rows.flatMap((row) => row.packages);
   const unique = new Map(packages.map((pkg) => [JSON.stringify(pkg), pkg]));
   const first = rows[0]!;
+  const paths = rows.flatMap((row) => row.locations.map(({ path }) => path));
   return {
     ...first,
+    locations: [...new Set(paths)].sort().map((path) => ({ path, line: null })),
     advisory_ids: [...new Set(rows.flatMap((row) => row.advisory_ids))],
     packages: [...unique.values()],
     source_data: {

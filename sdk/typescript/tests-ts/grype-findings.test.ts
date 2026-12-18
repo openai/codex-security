@@ -270,3 +270,227 @@ test("nested Java members keep their identity across Syft path formats and point
   ])
     expect(other.source_finding_id).not.toBe(modern.source_finding_id);
 });
+
+const installs = {
+  jar: (version: string, root = "") => {
+    const path = `${root}/lib/jackson-databind-${version}.jar`;
+    const pom = "com.fasterxml.jackson.core";
+    return {
+      name: "jackson-databind",
+      version,
+      type: "java-archive",
+      purl: `pkg:maven/${pom}/jackson-databind@${version}`,
+      locations: [{ path, accessPath: path }],
+      metadata: {
+        virtualPath: path,
+        pomArtifactID: "jackson-databind",
+        pomGroupID: pom,
+      },
+    };
+  },
+  member: (version: string, root = "") => {
+    const accessPath = `${root}/app.war:WEB-INF/lib/netty-codec-http-${version}.jar`;
+    return {
+      name: "netty-codec-http",
+      version,
+      type: "java-archive",
+      purl: `pkg:maven/io.netty/netty-codec-http@${version}`,
+      locations: [{ path: root + "/app.war", accessPath }],
+      metadata: { virtualPath: accessPath },
+    };
+  },
+  wheel: (version: string, root = "") => ({
+    name: "flask-cors",
+    version,
+    type: "python",
+    purl: "pkg:pypi/flask-cors@" + version,
+    locations: ["METADATA", "RECORD", "top_level.txt"].map((file) => {
+      const path = `${root}/site-packages/Flask_Cors-${version}.dist-info/${file}`;
+      return { path, accessPath: path };
+    }),
+  }),
+  gem: (version: string, root = "") => {
+    const path = `${root}/specifications/nokogiri-${version}-aarch64-linux.gemspec`;
+    return {
+      name: "nokogiri",
+      version,
+      type: "gem",
+      purl: "pkg:gem/nokogiri@" + version,
+      locations: [{ path, accessPath: path }],
+    };
+  },
+};
+const upgrades = {
+  jar: ["2.9.7", "2.9.10"],
+  member: ["4.1.42.Final", "4.1.86.Final"],
+  wheel: ["3.0.8", "3.0.9"],
+  gem: ["1.13.6", "1.13.9"],
+} as const;
+const match = (artifact: object) => ({ ...first, artifact });
+
+test.each(Object.keys(installs) as (keyof typeof installs)[])(
+  "a %s upgrade updates the finding that a replay leaves unchanged",
+  async (kind) => {
+    await using fixture = await localReportFixture("grype.json", source);
+    const [before, after] = upgrades[kind];
+    const counts = [];
+    for (const version of [before, before, after]) {
+      await fixture.writeJson(report(match(installs[kind](version))));
+      counts.push((await (await fixture.prepare()).import()).counts);
+    }
+    expect(
+      counts.map(({ created, updated, unchanged }) => [
+        created,
+        updated,
+        unchanged,
+      ]),
+    ).toEqual([
+      [1, 0, 0],
+      [0, 0, 1],
+      [0, 1, 0],
+    ]);
+    const [row] = await fixture.read();
+    expect(row!.evidence.packages![0]!.installed_version).toBe(after);
+    const { locations } = normalizeGrypeFindings(
+      report(match(installs[kind](after))),
+    ).findings[0]!.evidence;
+    expect(row!.evidence.locations).toEqual(locations);
+  },
+);
+
+test("side-by-side versions of one installation share a finding with every location", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  for (const [kind, [before, after]] of Object.entries(upgrades)) {
+    const install = installs[kind as keyof typeof installs];
+    const pair = [match(install(before)), match(install(after))];
+    const [merged, ...rest] = normalizeGrypeFindings(report(...pair)).findings;
+    expect(rest).toEqual([]);
+    const swapped = normalizeGrypeFindings(report(...pair.reverse()));
+    expect(swapped.findings).toEqual([merged!]);
+    const { evidence } = merged!;
+    const versions = evidence.packages!.map((pkg) => pkg.installed_version);
+    expect(versions.sort()).toEqual([before, after].sort());
+    const singles = [before, after].flatMap((version) =>
+      normalizeGrypeFindings(
+        report(match(install(version))),
+      ).findings[0]!.evidence.locations!.map(({ path }) => path),
+    );
+    expect(evidence.locations!.map(({ path }) => path)).toEqual(
+      [...new Set(singles)].sort(),
+    );
+    const parents = [match(install(before, "/a")), match(install(after, "/b"))];
+    expect(normalizeGrypeFindings(report(...parents)).findings).toHaveLength(2);
+    const preview = normalizeGrypeFindings(report(...pair));
+    await fixture.prepareNormalized(preview);
+    preview.findings[0]!.evidence.source_data!["additional_matches"] = [
+      parents[1],
+    ];
+    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+      "same finding",
+    );
+  }
+});
+
+test("versions outside the package's own file or metadata directory keep the full path", () => {
+  const id = (fields: object) => project(fields).source_finding_id;
+  const jar = (path: string, version: string, name = "jackson-databind") =>
+    id({ name, version, type: "java-archive", locations: [{ path }] });
+  for (const [a, b] of [
+    [
+      jar("lib/jackson-databind-2.9.7.jar", "2.9.10"),
+      jar("lib/jackson-databind-2.9.10.jar", "2.9.10"),
+    ],
+    [jar("lib/x-1.0.jar", "2.0", "x"), jar("lib/x-2.0.jar", "2.0", "x")],
+    [jar("lib/x-1.2.3.jar", "1.2", "x"), jar("lib/x-1.3.3.jar", "1.3", "x")],
+    [
+      jar("lib/jackson-databind-2.9.7.jar", "2.9.7", "jackson-core"),
+      jar("lib/jackson-databind-2.9.10.jar", "2.9.10", "jackson-core"),
+    ],
+    [
+      jar("opt/jython-2.7.2/jython.jar", "2.7.2", "jython"),
+      jar("opt/jython-2.7.3/jython.jar", "2.7.3", "jython"),
+    ],
+    [
+      jar("app-1.0/lib/x.jar", "1.0", "app"),
+      jar("app-2.0/lib/x.jar", "2.0", "app"),
+    ],
+    [
+      id({
+        name: "golang.org/x/sys",
+        version: "v0.0.1",
+        type: "go-module",
+        locations: [
+          { path: "pkg/mod/github.com/mattn/go-isatty@v0.0.12/go.mod" },
+        ],
+      }),
+      id({
+        name: "golang.org/x/sys",
+        version: "v0.0.1",
+        type: "go-module",
+        locations: [
+          { path: "pkg/mod/github.com/mattn/go-isatty@v0.0.14/go.mod" },
+        ],
+      }),
+    ],
+  ])
+    expect(a).not.toBe(b);
+  const jars = normalizeGrypeFindings(
+    report(match(installs.jar("2.9.10")), match(installs.jar("2.9.7"))),
+  ).findings[0]!.evidence.locations!.map(({ path }) => path);
+  expect(jars).toEqual([
+    "lib/jackson-databind-2.9.10.jar",
+    "lib/jackson-databind-2.9.7.jar",
+  ]);
+  const python = (
+    name: string,
+    version: string,
+    dir: string,
+    files = ["METADATA"],
+  ) =>
+    project({
+      name,
+      version,
+      type: "python",
+      locations: files.map((file) => ({
+        path: `site-packages/${dir}/${file}`,
+      })),
+    });
+  const jinja = [
+    python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info", [
+      "METADATA",
+      "RECORD",
+      "top_level.txt",
+    ]),
+    python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", ["METADATA", "RECORD"]),
+  ];
+  expect(jinja[0]!.source_finding_id).toBe(jinja[1]!.source_finding_id);
+  const both = normalizeGrypeFindings(
+    report(...jinja.map(({ evidence }) => evidence.source_data!["match"])),
+  ).findings;
+  expect(both).toHaveLength(1);
+  expect(both[0]!.evidence.locations).toHaveLength(5);
+  expect(
+    python("flask-cors", "3.0.8", "Flask_Cors-3.0.8-py3.8.egg-info")
+      .source_finding_id,
+  ).toBe(
+    python("flask-cors", "3.0.9", "Flask_Cors-3.0.9-py3.8.egg-info")
+      .source_finding_id,
+  );
+  expect(python("x", "1.2", "x-1.2.3.dist-info").source_finding_id).not.toBe(
+    python("x", "1.3", "x-1.3.3.dist-info").source_finding_id,
+  );
+  const member = (root: string, version: string) =>
+    id(installs.member(version, root));
+  expect(member("/a", "4.1.42.Final")).not.toBe(member("/b", "4.1.86.Final"));
+  expect(member("/a", "4.1.42.Final")).toBe(member("/a", "4.1.86.Final"));
+  const root = (entry: string) =>
+    id({
+      name: "x",
+      version: "1.0",
+      type: "java-archive",
+      locations: [
+        { path: "/lib/x-1.0.jar", accessPath: "/lib/x-1.0.jar:" + entry },
+      ],
+    });
+  expect(root("a.jar")).not.toBe(root("b.jar"));
+});
