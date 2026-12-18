@@ -7181,6 +7181,18 @@ test("CrowdStrike Cloud locations and identities use the Git root across entrypo
     source_finding_id: publishedId,
     expected_version: 1,
   });
+  // FCS has no detection ID. A line move changes identity even at the same path.
+  const moved = crowdstrikeReport(path);
+  moved.rule_detections[0]!.detections[0]!.line++;
+  await writeFile(rootReport, JSON.stringify(moved));
+  const movedPreview = await prepareExternalPublication(rootReport, settings, {
+    ...deps,
+    sourceCheckout: local.repository,
+  });
+  expect(movedPreview.preview.findings[0]!.source_finding_id).not.toBe(
+    publishedId,
+  );
+
   const renamed = structuredClone(root);
   renamed.findings[0]!.source_finding_id = "caller-supplied-id";
   const normalizedFromRoot = await prepareNormalizedExternalPublication(
@@ -7227,49 +7239,32 @@ test("CrowdStrike Cloud locations and identities use the Git root across entrypo
     );
 });
 
-test("ArmorCode negotiates scanner imports and requires an explicit account scope", async () => {
-  const report = {
-    data: {
-      findings: [
-        {
-          id: 1,
-          title: "Unchecked index",
-          severity: "HIGH",
-          scanType: ["SAST"],
-          repositoryUrl: exampleRepository,
-        },
-      ],
-    },
-  };
-  const { f, prepareFile, inbox, uploads, jobs, polls } =
-    await privateUploadFixture(report, "armorcode", exampleRepository);
-  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
+test("CrowdStrike checks the Cloud representation, scope and private provider before uploading", async () => {
+  const { f, uploads } = await privateUploadFixture(
+    crowdstrikeReport("main.tf"),
+    "crowdstrike",
+    exampleRepository,
+  );
+  await using local = await storedPublicationFixture(f);
+  await writeFile(join(local.repository, "main.tf"), "");
+  const prepare = () =>
+    prepareExternalPublication(
+      f.file,
+      {
+        ...options,
+        provider: "crowdstrike",
+        sourceRepositoryUrl: exampleRepository,
+      },
+      { ...local.deps, sourceCheckout: local.repository },
+    );
   f.state.catalogHeaders = { [scopeHeader]: "personal" };
   await expect(prepare()).rejects.toThrow(/representation/);
   f.state.mediaType = scannerMedia;
   delete f.state.catalogHeaders[scopeHeader];
   await expect(prepare()).rejects.toThrow(/invalid import scope/);
   f.state.catalogHeaders[scopeHeader] = "workspace";
+  f.state.catalogHeaders[privateProvidersHeader] = "semgrep";
   await expect(prepare()).rejects.toThrow(/unavailable/);
   expect(uploads).toHaveLength(0);
   expect(f.posts).toHaveLength(0);
-
-  f.state.catalogHeaders[scopeHeader] = "personal";
-  const direct = await prepare();
-  f.state.mediaType = "application/json";
-  await expect(direct.publish()).rejects.toThrow(/representation/);
-  f.state.mediaType = scannerMedia;
-  expect((await (await prepare()).publish()).verified).toBe(1);
-  expect(f.reports.size).toBe(1);
-
-  f.state.catalogHeaders[scopeHeader] = "workspace";
-  f.state.catalogHeaders[privateProvidersHeader] = "armorcode";
-  inbox.interruptUpload = false;
-  inbox.status = "queued";
-  expect((await (await prepare()).publish()).privateJob?.status).toBe(
-    "completed",
-  );
-  expect(uploads).toHaveLength(1);
-  expect(jobs).toHaveLength(1);
-  expect(polls).toHaveLength(1);
 });

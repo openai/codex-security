@@ -73,6 +73,11 @@ codex-security publish findings "$report" --to cloud --provider crowdstrike \
   --source-key example/project/main --dry-run --format json
 ```
 
+The destination must return the scanner import representation and identify the
+account scope. For a workspace it must also advertise CrowdStrike as an
+available private import provider. If preview fails, use a local import until
+your deployment supports this provider.
+
 The preview verifies the Git fetch remote and FCS file hashes. Symlink
 targets must resolve inside the scanned directory. For `main.tf` scanned
 from `infra`, Cloud uses `infra/main.tf` for the location and finding ID.
