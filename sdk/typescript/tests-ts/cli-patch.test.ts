@@ -1572,6 +1572,7 @@ describe("scan and patch workflow", () => {
           {
             ...fixtures,
             onCodex: async (_args, output) => {
+              if (output?.command === "verify-fix") return rechecked(output);
               const finding = completePatch(output, { files: [reported] });
               if (finding!.occurrenceId === "occ_1") {
                 reported = "entry";
@@ -1604,6 +1605,11 @@ describe("scan and patch workflow", () => {
         );
 
         expect(outcome.exitCode, outcome.stderr).toBe(0);
+        expect(JSON.parse(outcome.stdout).patches[0]).toMatchObject({
+          occurrenceId: "occ_1",
+          status: "verified",
+          verification: "Checked the final source.",
+        });
         const branch = "codex-security/patch-scan-1";
         const published = repositoryGit(remote);
         expect(published("rev-parse", `${branch}^{tree}`)).toBe(expectedTree);

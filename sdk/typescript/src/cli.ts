@@ -11635,17 +11635,22 @@ async function runFindingPatches(
                 )
               ).map((path) => resolve(repository, path)),
             );
-      const verified = new Set(
+      const verified =
         patch.status === "verified"
           ? patch.files.map((file) => resolve(repository, file))
-          : [],
-      );
+          : [];
+      // Git publication selects a whole subtree for a literal directory path,
+      // including deleted children when a file replaces that directory.
+      const covers = (path: string) =>
+        verified.some((file) =>
+          publication ? isWithin(file, path) : file === path,
+        );
       for (const earlier of bases.keys()) {
         const overlap = earlier.files
           .map((file) => resolve(repository, file))
           .filter((path) => touched.has(path));
         if (!overlap.length) continue;
-        if (overlap.every((path) => verified.has(path))) recheck.add(earlier);
+        if (overlap.every(covers)) recheck.add(earlier);
         else {
           bases.delete(earlier);
           invalidate(
