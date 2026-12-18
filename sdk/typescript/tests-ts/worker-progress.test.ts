@@ -177,6 +177,21 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
+test("keeps live progress after backticks in an indented code block", () => {
+  const event = message(
+    ["    ```", "    " + progress(1), "", progress(2), dispatch(2)].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(event)).toEqual({
+    kind: "dispatch",
+    phase: "ranking",
+    planned: 2,
+    started: 2,
+  });
+});
+
 test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
