@@ -694,6 +694,75 @@ describe("skip-recorded publication", () => {
   });
 });
 describe("direct Linear API publication", () => {
+  const restart = "restarts between Linear creation and issue lookup";
+  test(restart, async () => {
+    const injected = dependencies(preparedPublication());
+    const id = process.env["TEST_ACK_ID"] ?? randomUUID();
+    const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+    if (
+      !runTestInSubprocess(import.meta.path, restart, {
+        TEST_ACK_ID: id,
+        TEST_ACK_STATE: injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
+      })
+    ) {
+      injected.environment!["CODEX_SECURITY_STATE_DIR"] =
+        process.env["TEST_ACK_STATE"]!;
+      injected.linearClient = () =>
+        ({
+          createIssue: async () => ({
+            success: true,
+            issueId: id,
+            get issue() {
+              // Simulate an abrupt restart before the readback request.
+              process.exit(0);
+            },
+          }),
+        }) as unknown as LinearClient;
+      await publishScanInternal("scan", options, injected);
+      throw new Error("Expected the subprocess to stop at readback.");
+    }
+    const issue = mock(async (issueId: string) => ({
+      id: issueId,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    }));
+    injected.linearClient = () => ({ issue }) as unknown as LinearClient;
+    const result = await publishScanInternal("scan", options, injected);
+    expect(result.created).toMatchObject([{ issueIdentifier: "SEC-1" }]);
+    expect(issue.mock.calls).toEqual([[id]]);
+  });
+
+  const failedWrite =
+    "blocks a blind retry when saving the acknowledged ID fails";
+  test(failedWrite, async () => {
+    if (runTestInSubprocess(import.meta.path, failedWrite)) return;
+    const id = randomUUID();
+    const createIssue = mock(async () => ({ success: true, issueId: id }));
+    const injected = dependencies(preparedPublication(), {
+      linearClient: () => ({ createIssue }) as unknown as LinearClient,
+    });
+    const { open } = filesystem;
+    let failOnce = true;
+    using _open = spyOn(filesystem, "open").mockImplementation(
+      async (path, flags, mode) => {
+        if (failOnce && String(path).endsWith(".pending") && flags === "wx") {
+          failOnce = false;
+          throw new Error("Synthetic write failure");
+        }
+        return open(path, flags, mode);
+      },
+    );
+    const run = () =>
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, linearApiKey: "synthetic-key" },
+        injected,
+      );
+    await expect(run()).rejects.toThrow("could not be saved");
+    await expect(run()).rejects.toThrow("without a usable issue ID");
+    expect(createIssue).toHaveBeenCalledTimes(1);
+  });
+
   test("retries verify an acknowledged issue without creating it again", async () => {
     const publication = preparedPublication();
     const id = randomUUID();

@@ -9,11 +9,10 @@ import {
   type ProjectConfigInput,
 } from "../src/index.js";
 import { TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test("a typed project and its file resolve to the same usable SDK settings", async () => {
   const root = await temporaryDirectory();

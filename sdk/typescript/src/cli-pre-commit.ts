@@ -21,7 +21,7 @@ async function checkStagedChanges(): Promise<void> {
       "-z",
     ],
     undefined,
-    index === undefined ? {} : { GIT_INDEX_FILE: index },
+    { overrides: index === undefined ? {} : { GIT_INDEX_FILE: index } },
   );
   // Disabling renames gives one XY status and path per entry. Git reports
   // a recreated staged deletion as separate deleted and untracked rows.

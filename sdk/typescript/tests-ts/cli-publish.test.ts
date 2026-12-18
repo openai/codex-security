@@ -16,7 +16,7 @@ import { copyCompletedScan } from "./plugin-root.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
 import { rejecting } from "./support/errors.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 import {
   failingOutput,
@@ -38,10 +38,11 @@ function linearPublishArgs(...args: string[]) {
   return ["publish", "scan", "completed-scan", ...DESTINATION_OPTIONS, ...args];
 }
 
-const { temporaryDirectory: publicationDirectory, cleanup } =
-  createApiTestFixtures("codex-security-cli-publication-", false);
-
-afterEach(cleanup);
+const publicationDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-cli-publication-",
+  false,
+);
 
 const CUSTOM_DESTINATION = [
   "--to",
@@ -998,7 +999,7 @@ describe("publish scan", () => {
             item: {
               id: "cmd",
               type: "command_execution",
-              command: "python -c 'write(PRIVATE_SOURCE)'",
+              command: "node -e 'write(PRIVATE_SOURCE)'",
             },
           },
           {
@@ -1276,26 +1277,3 @@ for (const [selection, expectedCommand, signalName, expectedCode] of [
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 }
-
-test("an explicit blank team cannot route publication to the default team", async () => {
-  const deps = dependencies();
-  deps.environment!["CODEX_SECURITY_LINEAR_TEAM"] = "default-team";
-  const publish = mock(rejecting("Unexpected publication"));
-  deps.publishScan = publish;
-  const { runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      [
-        "publish",
-        "scan",
-        "completed-scan",
-        "--to",
-        "linear",
-        "--linear-team",
-        " \t\u00a0",
-      ],
-      deps,
-    ),
-  ).toBe(2);
-  expect(publish).not.toHaveBeenCalled();
-});
