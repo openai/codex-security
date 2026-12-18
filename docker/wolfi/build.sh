@@ -60,7 +60,7 @@ node "$root/build-inputs.mts" key
 "$apko" lock builder.yaml --arch x86_64 --output builder.lock.json --cache-dir "$scratch/cache"
 # Sign an index over exactly the APK bytes authenticated by the builder lock.
 snapshot=$scratch/builder-repo
-pins=$(node "$root/build-inputs.mts" builder builder.lock.json "$snapshot")
+pins=$(node "$root/build-inputs.mts" builder builder.lock.json "$snapshot" "$scratch/cache")
 "$melange" index --arch x86_64 --signing-key "$scratch/melange.rsa" \
   --output "$snapshot/x86_64/APKINDEX.tar.gz" "$snapshot"/x86_64/*.apk
 # Stage the scanner and render its digest. The reviewed OS locks stay fixed.
