@@ -3640,7 +3640,8 @@ finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
 
 When the selected provider requires stored OpenAI credentials, the patch worker
-checks its account before starting remediation. Codex handles token refresh.
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
 If the session expires, run `codex-security login` and retry the same patch
 command from that checkout. Failed patches include the worker's diagnostic
 when available.

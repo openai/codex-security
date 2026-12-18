@@ -1250,6 +1250,24 @@ describe("skill authentication", () => {
     },
   );
 
+  test("a multi-pass solver stops before remediation when the stored account is missing", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      multiPass: true,
+      storedCredentials: true,
+      environment: {
+        PATH: process.env.PATH,
+        SYNTHETIC_AUTH_ERRORS: JSON.stringify({ "account/read": null }),
+      },
+    });
+    const methods = result.requests.map(({ method }) => method);
+    expect(methods, result.stderr).toContain("account/read");
+    expect(methods).not.toContain("thread/start");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("codex-security login");
+  });
+
   test.each([0, 1])(
     "retains the account diagnostic without treating it as the cause of an unexplained worker exit (%i)",
     async (exitCode) => {
@@ -1898,6 +1916,10 @@ describe("skill authentication", () => {
       const login = result.requests.find(
         ({ method }) => method === "account/login/start",
       );
+      if (!stored)
+        expect(
+          result.requests.some(({ method }) => method === "account/read"),
+        ).toBe(false);
       if (stored) {
         expect(login).toBeUndefined();
         const config = parseToml(result.launch.config);

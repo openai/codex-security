@@ -2331,9 +2331,7 @@ async function runCodexSkillProcess(
           : directory;
       const protectedRoots = [
         directory,
-        ...(await enclosingGitWorktreeRoots(checkout, output.signal, {
-          protectEmptyAncestorMarkers: output.command === "patch",
-        })),
+        ...(await enclosingGitWorktreeRoots(checkout, output.signal)),
       ];
       if (output.stackTarget)
         protectedRoots.push(
@@ -2455,6 +2453,7 @@ async function runCodexSkillProcess(
           provider,
         );
         checkPatchAccount =
+          authentication.method === "stored_credentials" &&
           output.appServer?.threadSource ===
           CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
@@ -11470,9 +11469,7 @@ async function resolvePatchValidationPrompt(
   if (file === undefined) return undefined;
   const roots = new Set([repository, directory]);
   for (const root of [...roots]) {
-    for (const enclosing of await enclosingGitWorktreeRoots(root, undefined, {
-      protectEmptyAncestorMarkers: true,
-    })) {
+    for (const enclosing of await enclosingGitWorktreeRoots(root)) {
       roots.add(enclosing);
     }
   }
