@@ -268,8 +268,8 @@ if (kind === "preflight") {
   function report(id, findings) {
     send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings }) } });
   }
-  report("intermediate", [finding("src/client.py", 3)]);
-  report("final", [finding("src/retired.py", 2), finding("config/.env", 1)]);
+  report("intermediate", [finding("src/client.ts", 3)]);
+  report("final", [finding("src/retired.ts", 2), finding("config/.env", 1)]);
   if (scenario.mode.startsWith("fallback-")) {
     const message = "Configured value for \x60permission_profile\x60 is disallowed by requirements; falling back from \x60" + config.default_permissions + "\x60 to required value \x60:read-only\x60.";
     send(scenario.mode === "fallback-item"
@@ -381,7 +381,7 @@ test(
         (finding: { locations: unknown }) => finding.locations,
       ),
       [
-        [{ path: "src/retired.py", startLine: 2 }],
+        [{ path: "src/retired.ts", startLine: 2 }],
         [{ path: "config/.env", startLine: 1 }],
       ],
     );

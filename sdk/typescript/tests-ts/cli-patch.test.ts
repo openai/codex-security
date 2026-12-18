@@ -20,9 +20,11 @@ import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
 import { main, runRepositoryCommand } from "../src/cli.js";
-import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { ScanResult } from "../src/index.js";
-import { declinedValidation } from "./support/continuum-validation-fixtures.js";
+import {
+  declinedValidation,
+  mockContinuum,
+} from "./support/validation-provider.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import {
   capture,
@@ -34,7 +36,7 @@ import {
 } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
-import { createCliTest } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
   codexFactory,
@@ -170,6 +172,70 @@ async function runWorkflow(
 }
 
 describe("scan and patch workflow", () => {
+  test("explicit standard patch is the default", async () => {
+    const result = resultWithFindings(["high"]);
+    const options = { result, onWorkbench: () => savedScan(result) };
+    const args = ["patch", "--scan", "scan-1", "--json"];
+    const baseline = await runWorkflow(args, options);
+    const standard = await runWorkflow(
+      [...args, "--mode", "standard"],
+      options,
+    );
+    expect(standard.exitCode, standard.stderr).toBe(0);
+    expect(JSON.parse(standard.stdout)).toEqual(JSON.parse(baseline.stdout));
+    expect(JSON.parse(standard.stdout).patches[0].status).toBe("verified");
+  });
+
+  test("advertises multi-pass defaults only on patch", async () => {
+    const schema = async (command: string) =>
+      JSON.parse((await runWorkflow([command, "--schema", "--json"])).stdout)
+        .options.properties;
+    expect(await schema("patch")).toMatchObject({
+      mode: { enum: ["standard", "multi-pass"], default: "standard" },
+      candidates: { type: "integer" },
+      allowNoPatch: { type: "boolean", default: false },
+      maxRounds: { type: "integer", default: 3 },
+    });
+    expect((await schema("patch")).candidates).not.toHaveProperty("default");
+    expect(await schema("scan")).not.toHaveProperty("candidates");
+    const help = await runWorkflow(["patch", "--help"]);
+    for (const flag of [
+      "--mode",
+      "--candidates",
+      "--allow-no-patch",
+      "--max-rounds",
+    ])
+      expect(help.stdout).toContain(flag);
+  });
+
+  test("rejects incompatible patch options before starting a worker", async () => {
+    const onCodex = mock(() => 0);
+    for (const [options, error] of [
+      ["--mode deep", "--mode"],
+      ["--candidates 1", "--mode multi-pass"],
+      ["--allow-no-patch", "--mode multi-pass"],
+      ["--mode multi-pass --allow-no-patch", "--candidates"],
+      ["--allow-no-patch --resume-pr branch", "--resume-pr"],
+      ["--mode standard --max-rounds 2", "--mode multi-pass"],
+      ["--mode multi-pass --candidates 1.5", "--candidates"],
+      ["--mode multi-pass --max-rounds 0", "--max-rounds"],
+      ["--mode multi-pass --external-sandbox", "require standard"],
+      ["--mode multi-pass --verification-mode static", "require standard"],
+      [
+        "--mode multi-pass --validation-prompt-file instructions.md",
+        "require standard",
+      ],
+      ["--mode multi-pass --resume-pr branch", "--resume-pr"],
+    ] as const) {
+      const result = await runWorkflow(
+        ["patch", ...options.split(" "), "--json"],
+        { onCodex },
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr + result.stdout).toContain(error);
+    }
+    expect(onCodex).not.toHaveBeenCalled();
+  });
   test.each([false, true])(
     "inline patch accepts evidence only from the host (validate=%p)",
     async (validate) => {
@@ -180,23 +246,15 @@ describe("scan and patch workflow", () => {
       const base = resultWithFindings(["high"]);
       const finding = base.findings.findings[0]!;
       finding["continuumAssessment"] = { verdict: "EXPLOITABLE" };
-      const result = new ScanResult({
-        manifest: base.manifest,
-        findings: base.findings,
-        review: base.review,
-        mode: base.mode,
-        scanDir,
-        threadId: base.threadId,
-        turnResult: base.turnResult,
-      });
+      finding["validationAssessments"] = [
+        { provider: "tenzai", verdict: "CONFIRMED" },
+      ];
+      const result = new ScanResult({ ...base, scanDir });
       const validation = {
         provider: "continuum",
         continuum: { environment_id: "synthetic" },
       };
-      using batch = spyOn(
-        ContinuumValidationProvider.prototype,
-        "validateBatch",
-      ).mockResolvedValue([declinedValidation(finding.occurrenceId)]);
+      using batch = mockContinuum(declinedValidation(finding.occurrenceId));
       const received: Finding[] = [];
 
       await mkdir(repository);
@@ -223,24 +281,40 @@ describe("scan and patch workflow", () => {
       expect(outcome.exitCode, outcome.stderr).toBe(0);
       expect(batch).toHaveBeenCalledTimes(validate ? 1 : 0);
       expect(received).toHaveLength(1);
+      expect(received[0]).not.toHaveProperty("continuumAssessment");
       if (validate) {
-        expect(received[0]!["continuumAssessment"]).toMatchObject({
-          verdict: "DISCARDED",
-        });
-        expect(received[0]!["continuumAssessment"]).not.toHaveProperty(
-          "findingArn",
-        );
-      } else expect(received[0]).not.toHaveProperty("continuumAssessment");
+        const assessments = received[0]!["validationAssessments"] as unknown[];
+        expect(assessments).toMatchObject([
+          { provider: "continuum", verdict: "DISCARDED" },
+        ]);
+        expect(assessments[0]).not.toHaveProperty("findingArn");
+      } else expect(received[0]).not.toHaveProperty("validationAssessments");
       expect(finding["continuumAssessment"]).toEqual({
         verdict: "EXPLOITABLE",
       });
     },
   );
 
-  test("direct patch input cannot claim host Continuum evidence", async () => {
+  test("patch preserves literal run and similar issue arguments", async () => {
+    for (const args of [
+      ["--", "run"],
+      ["runs", "run"],
+    ]) {
+      let issues: string[] = [];
+      await runWorkflow(["patch", ...args], {
+        onCodex: (_args, output) => {
+          issues = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
+          return 0;
+        },
+      });
+      expect(issues).toEqual(args.filter((arg) => arg !== "--"));
+    }
+  });
+
+  test("direct patch input cannot claim host evidence", async () => {
     const input = {
       title: "Example",
-      continuumAssessment: { verdict: "EXPLOITABLE" },
+      validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
     let received: unknown;
     await runWorkflow(["patch", "text:" + JSON.stringify(input)], {
@@ -470,15 +544,20 @@ describe("scan and patch workflow", () => {
 
   test("stops patch progress on interruption or an agent error", async () => {
     for (const status of [130, "error"] as const) {
-      const result = resultWithFindings(["high", "high"]);
+      const result = resultWithFindings(["high", "high", "high"]);
+      let calls = 0;
       const setInterval = mock(() => ({}) as NodeJS.Timeout);
       const clearInterval = mock();
       const outcome = await runWorkflow(
-        ["patch", "--scan", "scan-1", "--json"],
+        [...savedPatch, "--full-output"],
         {
           result,
           onWorkbench: () => savedScan(result),
-          onCodex: () => {
+          onCodex: (_args, output) => {
+            if (++calls === 1) {
+              completePatch(output);
+              return 0;
+            }
             if (status === "error") throw new Error("Agent failed");
             return status;
           },
@@ -491,15 +570,109 @@ describe("scan and patch workflow", () => {
           },
         },
       );
-      expect(outcome.exitCode).not.toBe(0);
+      expect(outcome.exitCode).toBe(status === "error" ? 2 : status);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        data: { patches: [{ status: "verified" }] },
+        error: { code: "PATCH_FAILED" },
+      });
       expect(setInterval.mock.calls.length).toBe(
         clearInterval.mock.calls.length,
       );
       expect(outcome.stderr).toContain("\u001B[?25h");
-      expect(outcome.stderr).not.toContain("Patching 2/2");
+      expect(calls).toBe(2);
       expect(outcome.stderr).toContain(
         status === "error" ? "Agent failed" : "Patch operation was interrupted",
       );
+    }
+  });
+
+  test.each([130, 143])(
+    "direct patch preserves a file listing error after interrupt %i",
+    async (status) => {
+      const result = await runWorkflow(
+        ["patch", "text:Synthetic issue", "--json"],
+        {
+          onCodex: () => status,
+          onRepositoryCommand: (_command, args) => {
+            if (args.includes("--name-only"))
+              throw new Error("Cannot list files");
+            return "";
+          },
+        },
+      );
+      expect(result.exitCode).toBe(status);
+      expect(JSON.parse(result.stdout).error).toEqual({
+        code: "PATCH_FAILED",
+        message: "Cannot list files",
+      });
+    },
+  );
+
+  test("a closed JSON pipe preserves the patch interrupt status", async () => {
+    const result = resultWithFindings(["high"]);
+    const stdout = failingOutput("async");
+    const status = await main(
+      savedPatch,
+      stdout.stream,
+      capture().stream,
+      dependencies({
+        result,
+        onWorkbench: () => savedScan(result),
+        onCodex: () => 130,
+      }),
+    );
+    await stdout.check();
+    expect(status).toBe(130);
+  });
+
+  test.each([130, 143])("interrupt %i stops publication", async (status) => {
+    for (const [command, failSnapshot] of [
+      [savedPatch, false],
+      [savedPatch, true],
+      [[...savedPatch, "--full-output"], false],
+      [["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"], true],
+      [["scan", "--patch", "--json"], false],
+    ] as const) {
+      const f = await publicationFixtures({}, ["high", "high", "high"]);
+      let calls = 0;
+      const args = [...command, "--create-pr"];
+      const outcome = await runWorkflow(args, {
+        ...f,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (...args) => {
+          if (++calls === 1) return f.onCodex(...args);
+          writeSource(f.currentDirectory, "src/finding-2.ts", "unfinished\n");
+          // Git cannot stage a nested repository without a checked-out commit.
+          if (failSnapshot) f.git("init", "-q", "nested");
+          return status;
+        },
+      });
+      expect(outcome.exitCode, outcome.stderr).toBe(status);
+      expect(calls).toBe(2);
+      const result = JSON.parse(outcome.stdout);
+      const full = args.includes("--full-output");
+      if (full) {
+        expect(result.ok).toBe(false);
+        expect(result.error.code).toBe("PATCH_FAILED");
+      }
+      const data = full ? result.data : result;
+      expect(data.patches).toMatchObject([{ status: "verified" }]);
+      if (failSnapshot) {
+        expect(data.scanId).toBe("scan-1");
+        expect(data.repository).toBe(f.currentDirectory);
+        expect(
+          await readFile(join(f.currentDirectory, "src/finding-2.ts"), "utf8"),
+        ).toBe("unfinished\n");
+        for (const key of ["applied", "filesChanged", "files"])
+          expect(data).not.toHaveProperty(key);
+        expect(result.error.message).toContain("nested");
+        expect(outcome.stderr).toContain("Review the working tree");
+      } else if (command[0] === "patch") {
+        expect(data.files).toEqual(["src/finding-1.ts", "src/finding-2.ts"]);
+        expect(outcome.stderr).toContain("2 files changed");
+      }
+      expect(f.git("ls-remote", "origin")).toBe("");
     }
   });
 
@@ -925,6 +1098,7 @@ describe("scan and patch workflow", () => {
             codex_security_integration: "github_action",
             codex_security_provider: "amazon-bedrock",
             codex_security_scan_mode: "standard",
+            codex_security_patch_mode: "standard",
           });
           expect(
             parseToml(childArgs.find((value) => value.startsWith("otel="))!)[
@@ -1549,7 +1723,10 @@ describe("scan and patch workflow", () => {
         }
         await writeFile(join(repository, "unrelated.ts"), "later local work\n");
         firstAttempt = false;
-        const retry = await runWorkflow(resume, fixtures);
+        const retry = await runWorkflow(
+          [...resume, "--auth", "auto"],
+          fixtures,
+        );
         expect(retry.exitCode, retry.stderr).toBe(0);
         expect(retry.stderr).toContain(
           `${gitlab ? "Merge" : "Pull"} request: ${url}`,
@@ -1607,6 +1784,7 @@ describe("scan and patch workflow", () => {
   test("rejects new patch inputs when resuming publication", async () => {
     for (const input of [
       ["--scan", "scan-1"],
+      ["--codex", "daybreak=true", "--codex", "analytics.enabled=false"],
       ["--model", "gpt-6-astra"],
       ["--linear-issue", "SEC-123"],
       ["--create-pr"],
@@ -1793,7 +1971,17 @@ describe("scan and patch workflow", () => {
       { status: "no_change", verification: " \n\t " },
       "Patch verification was not reported.",
     ],
+    [{ status: "blocked" }, "The patch failure or blocker was not explained."],
+    [
+      { status: "blocked", reason: "\x1b[31m\x1b[0m" },
+      "The patch failure or blocker was not explained.",
+    ],
+    [
+      { status: "failed", reason: " \n " },
+      "The patch failure or blocker was not explained.",
+    ],
   ] as const)("keeps %j unresolved", async (report, reason) => {
+    const files = typeof report === "string" ? [] : ["src/finding-1.ts"];
     const outcome = await runWorkflow(
       ["scan", "--patch", "--fail-on-severity", "high", "--json"],
       {
@@ -1802,7 +1990,7 @@ describe("scan and patch workflow", () => {
             typeof report === "string"
               ? report
               : JSON.stringify({
-                  patches: [{ occurrenceId: "occ_1", files: [], ...report }],
+                  patches: [{ occurrenceId: "occ_1", files, ...report }],
                 }),
           );
           return 0;
@@ -1811,7 +1999,7 @@ describe("scan and patch workflow", () => {
     );
     expect(outcome.exitCode).toBe(2);
     expect(JSON.parse(outcome.stdout).patches).toMatchObject([
-      { status: "failed", reason },
+      { status: "failed", reason, files },
     ]);
   });
   test("does not patch failed scans or allow patching during a dry run", async () => {
@@ -2043,6 +2231,31 @@ describe("scan and patch workflow", () => {
       );
       expect(outcome.exitCode).toBe(2);
       expect(outcome.stderr).toContain("Saved scan results changed");
+    },
+  );
+
+  test.each(["patch", "verify-fix"])(
+    "%s requires severity only for open findings considered by the filter",
+    async (command) => {
+      const scan = {
+        scanId: "scan-1",
+        targetPath: CURRENT_REPOSITORY,
+        findingsTruncated: true,
+      };
+      const args = [command, "--scan", scan.scanId, "--severity", "high"];
+      const run = (status: string) => {
+        const findings = [{ occurrenceId: "occ_1", triage: { status } }];
+        return runWorkflow(args, {
+          onWorkbench: ([name]): JsonObject =>
+            name === "list-findings"
+              ? { findingsPage: { findings } }
+              : { scan },
+        });
+      };
+      expect((await run("closed")).exitCode).toBe(0);
+      const open = await run("open");
+      expect(open.exitCode).toBe(2);
+      expect(open.stderr).toContain("Cannot apply --severity");
     },
   );
 

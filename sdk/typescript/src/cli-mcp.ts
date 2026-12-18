@@ -2,19 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  realpath,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isConfigTable, parseCodexSettings } from "./config.js";
+import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -82,18 +76,16 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
+function readSettings(path: string) {
+  return readUtf8File(path).catch(nullIfMissingFile);
+}
+
 async function ampSettings(
   path: string,
   cliName: string,
   config: McpServerConfig,
 ) {
-  const text = await readFile(path, "utf8").catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return "{}";
-    },
-  );
-  const settings: unknown = JSON.parse(text);
+  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
   if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
     throw new Error(`Invalid Amp settings in ${path}.`);
   const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
@@ -132,7 +124,7 @@ async function registerCodexServer(
   name: string,
   launcher: unknown,
 ) {
-  const text = await readFile(path, "utf8").catch(nullIfMissingFile);
+  const text = await readSettings(path);
   const settings = parseCodexSettings(text ?? "");
   const servers = settings["mcp_servers"] ?? {};
   if (!isConfigTable(servers))

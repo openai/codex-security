@@ -2,7 +2,6 @@ import { readFile } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   canonicalDirectory,
-  defined,
   type ArtifactContext,
 } from "./src/artifact-context.js";
 import { CODEX_SANDBOX_STATE_META_CAPABILITY } from "./src/deep-scan/parent-sandbox.js";
@@ -26,12 +25,8 @@ export async function createCodexSecurityArtifactWriterServer(
   /**
    * Bind a lightweight worker to host-supplied state, never model-supplied paths.
    */
-  const scanId = environment.CODEX_SECURITY_SCAN_ID
-    ? environment.CODEX_SECURITY_SCAN_ID
-    : undefined;
-  const scope = environment.CODEX_SECURITY_SCOPE
-    ? environment.CODEX_SECURITY_SCOPE
-    : undefined;
+  const scanId = environment.CODEX_SECURITY_SCAN_ID || undefined;
+  const scope = environment.CODEX_SECURITY_SCOPE || undefined;
   const scopeInput: unknown =
     environment.CODEX_SECURITY_INCLUDE_PATHS_FILE === undefined
       ? undefined
@@ -55,12 +50,7 @@ export async function createCodexSecurityArtifactWriterServer(
       "The coordinator-bound include paths must be an array of paths.",
     );
   }
-  const pluginRoot = environment.CODEX_SECURITY_PLUGIN_ROOT
-    ? environment.CODEX_SECURITY_PLUGIN_ROOT
-    : undefined;
-  const pythonCommand = environment.CODEX_SECURITY_PYTHON_COMMAND
-    ? environment.CODEX_SECURITY_PYTHON_COMMAND
-    : undefined;
+  const pluginRoot = environment.CODEX_SECURITY_PLUGIN_ROOT || undefined;
   const context: ArtifactContext = {
     root: await canonicalDirectory(root, "Codex Security worker artifact root"),
     repoRoot: await canonicalDirectory(
@@ -77,13 +67,12 @@ export async function createCodexSecurityArtifactWriterServer(
         ),
       },
     }),
-    ...defined("scanId", scanId),
-    ...defined("scope", scope),
-    ...defined("includePaths", includePaths as string[] | undefined),
-    ...defined("filePaths", filePaths as string[] | undefined),
-    ...defined("excludePaths", excludePaths as string[] | undefined),
-    ...defined("pluginRoot", pluginRoot),
-    ...defined("pythonCommand", pythonCommand),
+    scanId,
+    scope,
+    includePaths: includePaths as string[] | undefined,
+    filePaths,
+    excludePaths,
+    pluginRoot,
   };
   const server = new McpServer(
     { name: "codex-security-artifacts", version: MCP_APP_VERSION },
