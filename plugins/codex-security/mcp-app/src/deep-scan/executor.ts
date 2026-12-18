@@ -207,7 +207,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   ): Promise<BoundCodexExecutable> {
     while (true) {
       signal.throwIfAborted();
-      const binding = (this.codexExecutable ??= bindCodexExecutable(
+      this.codexExecutable ??= bindCodexExecutable(
         environment,
         cwd,
         signal,
@@ -216,8 +216,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         if (!signal.aborted) throw error;
         // Other workers can retry a canceled first lookup with their own settings.
         return undefined;
-      }));
-      const executable = await awaitExecutableCheck(binding, signal);
+      });
+      const executable = await abortableCheck(this.codexExecutable, signal);
       signal.throwIfAborted();
       if (executable) return executable;
     }
@@ -986,7 +986,7 @@ async function codexExecutableDigest(
 ): Promise<string> {
   signal?.throwIfAborted();
   const digest = createHash("sha256");
-  await awaitExecutableCheck(
+  await abortableCheck(
     pipeline(createReadStream(path), digest, { signal }),
     signal,
   );
@@ -994,7 +994,7 @@ async function codexExecutableDigest(
 }
 
 // Neither stat nor a closing stream can interrupt an outstanding filesystem read.
-async function awaitExecutableCheck<T>(
+async function abortableCheck<T>(
   check: Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -1026,7 +1026,7 @@ async function codexExecutableIdentity(
   path: string,
   signal?: AbortSignal,
 ): Promise<BigIntStats> {
-  const metadata = await awaitExecutableCheck(
+  const metadata = await abortableCheck(
     fs.stat(path, { bigint: true }),
     signal,
   );

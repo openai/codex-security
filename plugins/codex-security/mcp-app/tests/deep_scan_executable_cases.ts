@@ -271,27 +271,24 @@ export async function testExecutorExecutablePinning() {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const stat = fs.stat;
-    const lookup = {
-      entered: entered.promise,
-      reads: 0,
-      release() {
-        fs.stat = stat;
-        release.resolve();
-      },
-    };
     fs.stat = (async (...args: Parameters<typeof fs.stat>) => {
       const result = await stat(...args);
       if (
         args[0] === fixture.executablePath &&
-        (phase === "binding" || existsSync(fixture.preflightMarkerPath)) &&
-        ++lookup.reads === 1
+        (phase === "binding" || existsSync(fixture.preflightMarkerPath))
       ) {
         entered.resolve();
         await release.promise;
       }
       return result;
     }) as typeof fs.stat;
-    return lookup;
+    return {
+      entered: entered.promise,
+      release() {
+        fs.stat = stat;
+        release.resolve();
+      },
+    };
   }
 
   async function testExecutorPinCancellation() {
@@ -326,6 +323,8 @@ export async function testExecutorExecutablePinning() {
       await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
         const owner = new AbortController();
         const waiter = new AbortController();
+        const waiterPath = path.join(fixture.root, "waiter.mjs");
+        await copyFile(fixture.executablePath, waiterPath);
         const reason = new Error("canceled " + canceled);
         const lookup = pauseExecutableStat(fixture);
         const waiting = Promise.withResolvers<void>();
@@ -350,6 +349,7 @@ export async function testExecutorExecutablePinning() {
         let second;
         try {
           await lookup.entered;
+          process.env.CODEX_CLI_PATH = waiterPath;
           second = run(waiter.signal);
           await waiting.promise;
           (canceled === "owner" ? owner : waiter).abort(reason);
@@ -362,8 +362,11 @@ export async function testExecutorExecutablePinning() {
           if (canceled === "waiter") lookup.release();
           const surviving = await (canceled === "owner" ? second : first);
           assert.equal(surviving.threadId, "fixture-thread-id");
-          if (canceled === "owner")
-            assert.ok(lookup.reads > 1, "waiter retries the canceled lookup");
+          const worker = await readJson(fixture.markerPath);
+          assert.equal(
+            await realpath(worker.executablePath),
+            canceled === "owner" ? waiterPath : fixture.executablePath,
+          );
           lookup.release();
           // Completing and then canceling the original caller cannot invalidate the pin.
           (canceled === "owner" ? waiter : owner).abort();
