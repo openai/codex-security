@@ -80,13 +80,14 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const locations = Array.isArray(finding["locations"])
     ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
     : [];
-  const isFallback = (role: unknown) =>
-    role === "expected_control" || role === "concrete_implementation";
   let controls = locations.filter(
     (location) => location["role"] === "root_control",
   );
   if (controls.length === 0)
-    controls = locations.filter((location) => isFallback(location["role"]));
+    controls = locations.filter(
+      ({ role }) =>
+        role === "expected_control" || role === "concrete_implementation",
+    );
   if (controls.length === 0) controls = locations.slice(0, 1);
 
   return {

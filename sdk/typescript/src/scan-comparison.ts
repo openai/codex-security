@@ -978,7 +978,7 @@ function reconcileComparison(
   response: ScanComparisonResult,
   allowHistoricalUncertainty: boolean,
 ) {
-  const selected = response.matches;
+  const { matches: selected } = response;
   const roots = findingGroupRoots(
     selected
       .values()
@@ -994,7 +994,8 @@ function reconcileComparison(
     input.catalogue.get(id)!.map((finding) => finding.occurrenceId);
   // Model-selected occurrences lead each side, followed by implicit links in input order.
   function groupSide(side: "before" | "after") {
-    if (!selected.length) return Map.groupBy(input[side].keys(), key);
+    const occurrences = input[side];
+    if (!selected.length) return Map.groupBy(occurrences.keys(), key);
     const preferred = selected
       .values()
       .flatMap((match) =>
@@ -1002,7 +1003,7 @@ function reconcileComparison(
           ? match.beforeOccurrenceIds.flatMap(expandBefore)
           : match.afterOccurrenceIds,
       );
-    return Map.groupBy(new Set(preferred).union(input[side]), key);
+    return Map.groupBy(new Set(preferred).union(occurrences), key);
   }
   const before = groupSide("before");
   const after = groupSide("after");

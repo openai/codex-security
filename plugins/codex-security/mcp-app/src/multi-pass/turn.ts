@@ -1,10 +1,6 @@
-import type { JsonObject } from "../config.js";
+import type { JsonObject } from "./host.js";
 import { isReviewRefusal } from "../deduplication/refusal.js";
 import { CodexSecurityError } from "../errors.js";
-import {
-  createDependencyEvidenceCapture,
-  isCommandEvidence,
-} from "../validation/evidence-sources.js";
 import { prepareFindingPrompt } from "../finding-prompt.js";
 import { asRecord } from "../record.js";
 import type { ReviewerRole } from "./contracts.js";
@@ -32,6 +28,7 @@ export async function runPatchTurn(
     directory,
     context,
     outputSchema,
+    inline,
     onCommandOutput,
     instructions,
   }: {
@@ -39,28 +36,29 @@ export async function runPatchTurn(
     directory: string;
     context: object;
     outputSchema: JsonObject;
+    inline?: boolean;
     instructions?: string;
     onCommandOutput?: (output: string) => void;
   },
 ) {
   signal.throwIfAborted();
-  const capture =
-    role === "judge" || role === "solver"
-      ? createDependencyEvidenceCapture({})
-      : undefined;
   let verifiedCalls = 0;
   const policy = new AbortController();
-  const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
+  const render = (data: string) =>
     [flow.prompts[role], instructions, "Execution context (data):\n" + data]
       .filter(Boolean)
-      .join("\n\n"),
-  );
+      .join("\n\n");
+  const data = JSON.stringify(context);
+  // A request can outlive this process and its temporary prompt files.
+  const prepared = inline
+    ? undefined
+    : await prepareFindingPrompt(data, render);
   try {
     const message = await run({
       directory,
       role,
       outputSchema,
-      prompt: prepared.prompt,
+      prompt: prepared?.prompt ?? render(data),
       signal: AbortSignal.any([signal, policy.signal]),
       onEvent(event) {
         const params = asRecord(event["params"]);
@@ -72,16 +70,27 @@ export async function runPatchTurn(
           const detail = String(error?.["message"] ?? "");
           if (error && isReviewRefusal(detail, error["codexErrorInfo"]))
             policy.abort(
-              new CodexSecurityError(
-                detail || "Codex blocked the repair turn.",
-              ),
+              new CodexSecurityError(detail || "Codex blocked the patch turn."),
             );
         }
-        const evidence = capture?.(event);
-        if (evidence && isCommandEvidence(evidence)) {
-          const { output } = evidence.result;
-          if (role !== "judge" || output !== null) verifiedCalls++;
-          if (output !== null) onCommandOutput?.(output);
+        if (
+          (role === "judge" || role === "solver") &&
+          method === "item/completed"
+        ) {
+          const item = asRecord(params?.["item"]);
+          if (
+            item?.["type"] === "commandExecution" &&
+            item["status"] === "completed" &&
+            item["exitCode"] === 0 &&
+            typeof item["command"] === "string" &&
+            typeof item["cwd"] === "string" &&
+            (typeof item["aggregatedOutput"] === "string" ||
+              item["aggregatedOutput"] === null)
+          ) {
+            const output = item["aggregatedOutput"];
+            if (role !== "judge" || output !== null) verifiedCalls++;
+            if (typeof output === "string") onCommandOutput?.(output);
+          }
         }
       },
     });
@@ -95,6 +104,6 @@ export async function runPatchTurn(
     policy.signal.throwIfAborted();
     throw error;
   } finally {
-    await prepared[Symbol.asyncDispose]();
+    await prepared?.[Symbol.asyncDispose]();
   }
 }
