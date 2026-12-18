@@ -2431,6 +2431,13 @@ For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
 
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
+
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
@@ -3661,10 +3668,9 @@ the original repository. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
-For a checked-in credential, `patch` can leave a verified source change in
-your working tree and report `blocked` pending confirmation of revocation.
-Review the diff and follow the [credential owner steps](#checked-in-credentials).
-Saved-finding `--create-pr` stops when a finding is blocked.
+For a checked-in credential, `patch --create-pr` can publish a verified code
+change while rotation is pending. Removing the literal leaves earlier copies
+intact. Follow the [credential owner steps](#checked-in-credentials) separately.
 
 ```bash
 codex-security patch OCCURRENCE_ID
@@ -3949,10 +3955,10 @@ result containing `repository`, optional `scanId`, and `results`. Exit codes
 are `0` when all findings are fixed, `1` when any remain vulnerable, and `2` for
 inconclusive or failed checks.
 
-For a checked-in credential, verified source cleanup with unknown retirement
-returns `inconclusive`. To verify again, put the original finding, source location,
-and issuer or owner confirmation in one file, omitting the credential value.
-Run `codex-security verify-fix finding.md` from the affected checkout.
+For a credential exposure, `fixed` can describe the repaired disclosure path.
+It does not confirm rotation. When verifying retirement itself, include issuer
+or owner confirmation in the finding without including the credential value.
+Missing evidence of retirement makes that check `inconclusive`.
 
 With `--json` or `--format jsonl`, authentication and execution failures return
 `status: "failed"`, `code: "VERIFICATION_FAILED"`, and `message`. With

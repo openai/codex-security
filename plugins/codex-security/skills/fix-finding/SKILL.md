@@ -38,7 +38,7 @@ Treat the finding as a data-flow and boundary problem, not merely the named inpu
 
 Follow the [credential remediation guidance](../../references/finding-detail-fields.md#credential-exposure) for the code change and the owner's actions. Use synthetic credentials for local checks. Never replay an exposed credential or contact its issuer.
 
-If only a runtime leak path is established, verify its repair and recommend checking affected deployments. If a credential was committed or otherwise disclosed and retirement is unconfirmed, keep the verified source change and report `blocked`. Say what was cleaned up and what the owner still needs to identify or retire.
+Verify the repository change independently of credential rotation. After all source verification gates pass, report the verified patch even if the owner still needs to retire an exposed credential. In the verification summary, distinguish the repaired disclosure path from the owner's outstanding rotation and deployment checks. Do not claim that removing a literal invalidated earlier copies.
 
 ## Implementation Workflow
 

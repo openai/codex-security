@@ -1444,7 +1444,11 @@ describe("scan and patch workflow", () => {
               join(repository, "src", "finding-1.ts"),
               "fixed  \n",
             );
-            completePatch(output, { files: ["src", "unrelated.ts"] });
+            completePatch(output, {
+              files: ["src", "unrelated.ts"],
+              verification:
+                "Source fix verified. Credential rotation is pending with the owner.",
+            });
             return 0;
           },
           onRepositoryCommand: async (
@@ -1880,7 +1884,7 @@ describe("scan and patch workflow", () => {
   );
 
   test("does not publish blocked, unchanged, or repository-external patches", async () => {
-    const reason = "Revoke the exposed token with its issuer.";
+    const reason = "Unable to verify the replacement secret lookup.";
     const scan = ["scan", "--patch"];
     const saved = ["patch", "--scan", "scan-1"];
     for (const [args, status, files, exitCode] of [

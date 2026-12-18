@@ -97,6 +97,40 @@ function expectGuidance(text: string, policies: [string, string][]): void {
 
 afterEach(temporaryDirectories.cleanup);
 
+posix(
+  "diff policy ignores checkout links and never reads a linked policy outside the revision",
+  () => {
+    const { root, output } = fixture();
+    git(root, "init", "-q");
+    write(root, "SECURITY.md", "Base guidance.");
+    write(root, "service/SECURITY.md", "Nested base policy.");
+    write(root, "service/source.ts", "original");
+    mkdirSync(join(root, "linked"));
+    symlinkSync("../../output/SECURITY.md", join(root, "linked/SECURITY.md"));
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "base");
+    const base = git(root, "rev-parse", "HEAD");
+    git(root, "rm", "-qr", "service");
+    write(output, "SECURITY.md", "Outside the checkout.");
+    symlinkSync(output, join(root, "service"));
+    const args = ["--repo", root, "--revision", base];
+    for (const path of ["service/source.ts", join(root, "service/source.ts")]) {
+      expectGuidance(success(run([...args, "--scope", path])), [
+        ["SECURITY.md", "Base guidance."],
+        ["service/SECURITY.md", "Nested base policy."],
+      ]);
+    }
+    expectGuidance(success(run([...args, "--scope", "linked"])), [
+      ["SECURITY.md", "Base guidance."],
+    ]);
+    expect(JSON.parse(success(run([...args, "--list"])))).toEqual([
+      "SECURITY.md",
+      "service/SECURITY.md",
+    ]);
+  },
+  120_000,
+);
+
 test("diff policy comes from the pinned base even for new or deleted scopes", () => {
   const { root } = fixture();
   git(root, "init", "-q");
