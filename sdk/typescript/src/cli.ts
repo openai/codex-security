@@ -4828,8 +4828,8 @@ export async function main(
           suffix: "[options]",
         },
         {
-          options: { importId: true, to: "cloud", repository: true },
-          suffix: "[options]",
+          options: { importId: true, repository: true },
+          suffix: "--to cloud [options]",
         },
       ],
       examples: [
@@ -5205,6 +5205,7 @@ export async function main(
             const selection = noFindings?.selection;
             if (
               selection &&
+              options.provider !== undefined &&
               externalImportDisposition(selection) === "empty" &&
               !signal.aborted
             ) {
