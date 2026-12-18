@@ -221,7 +221,9 @@ function evidenceRows(artifact: Record<string, unknown>) {
   const signals = asRecord(object(artifact["body"])["prevalidationSignals"])?.[
     "signals"
   ];
-  return Array.isArray(signals) ? signals.map(object) : [];
+  if (!Array.isArray(signals)) return [];
+  // Skip holes in custom launcher arrays, but still validate explicit entries.
+  return signals.flatMap<Record<string, unknown>>(object);
 }
 
 function createdAt(artifact: Record<string, unknown>) {
@@ -314,8 +316,11 @@ function scoreDetails(score: Record<string, unknown>) {
     { basis: "INFERRED", reason: factors },
     { basis, reason: signal },
   ];
-  for (const { preconditions, impactDimensions } of rows) {
-    const details = { ...object(preconditions), ...object(impactDimensions) };
+  for (const evidence of rows) {
+    const details = {
+      ...object(evidence["preconditions"]),
+      ...object(evidence["impactDimensions"]),
+    };
     for (const [name, raw] of Object.entries(details)) {
       const detail = object(raw);
       reasons.push({
@@ -855,7 +860,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const details = score && scoreDetails(score);
     if (details) {
       report.push(...details.lines);
-      reasons.push(...details.reasons);
+      for (const reason of details.reasons) reasons.push(reason);
     } else if (pendingScoreReason) {
       unavailable = pendingScoreReason;
       disposition = "deferred";
