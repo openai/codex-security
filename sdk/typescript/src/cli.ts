@@ -4979,6 +4979,7 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          let selectedProvider = options.provider;
           try {
             const { inspectorProjectArn, ...readerOptions } = options;
             const directory = dependencies.currentDirectory();
@@ -4988,6 +4989,7 @@ export async function main(
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
             const prepare = async (provider: ExternalFindingsReader) => {
+              selectedProvider = provider;
               let inspectorProjectMap: Map<string, string> | undefined;
               if (inspectorProjectArn !== undefined) {
                 if (provider !== "inspector")
@@ -5149,6 +5151,7 @@ export async function main(
             const selection = noFindings?.selection;
             if (
               selection &&
+              selectedProvider !== undefined &&
               externalImportDisposition(selection) === "empty" &&
               !signal.aborted
             ) {
@@ -5163,7 +5166,7 @@ export async function main(
                 ready: 0,
                 repository: options.repository,
                 source: {
-                  provider: EXTERNAL_FINDINGS_PROVIDERS[options.provider],
+                  provider: EXTERNAL_FINDINGS_PROVIDERS[selectedProvider],
                   source_key: options.sourceKey,
                 },
                 ...(options.dryRun ? { dryRun: true } : {}),
