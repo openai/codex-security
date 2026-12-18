@@ -513,6 +513,13 @@ export function summarizeDependencyReport(report: model.Report): string {
       );
       continue;
     }
+    for (const search of model.outstandingSources(section.analyses)) {
+      const { source, tool, completeness, details } = search;
+      const stage = tool === "MCP startup" ? " at startup" : "";
+      lines.push(
+        join(["  Evidence source", source, completeness + stage, ...details]),
+      );
+    }
     if (section.blocked) {
       lines.push("Investigation blocked · " + section.blocked.reason);
       if (!section.prepared?.findings.length) {
