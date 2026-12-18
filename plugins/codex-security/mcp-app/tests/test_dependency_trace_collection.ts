@@ -259,6 +259,40 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   assert.ok(files.at(-1)?.endsWith("consumer-999.py"));
 });
 
+test(
+  "incomplete filename lists retain verified entries and report a gap",
+  posix,
+  async (t) => {
+    const dirs = traceDirectories(t);
+    const root = await dirs.create("partial-list-");
+    const tools = await dirs.create("partial-list-tool-");
+    const output = join(root, "match.py") + "\0" + join(root, "partial");
+    await writeFile(
+      join(tools, "rg"),
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(output)});\n`,
+      { mode: 0o755 },
+    );
+    const originalPath = process.env.PATH;
+    process.env.PATH = [tools, originalPath].join(delimiter);
+    t.after(() => {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    });
+    const provider = localProvider(root);
+    t.after(provider.close);
+    const result = await provider.run(
+      imageSearch(),
+      new AbortController().signal,
+    );
+    assert.equal(result.complete, false);
+    assert.match(result.reason ?? "", /Incomplete filename list/);
+    assert.deepEqual(
+      result.next.flatMap((scope) => scope.files ?? []),
+      ["match.py"],
+    );
+  },
+);
+
 async function descriptorLauncherFixture(
   t: TestContext,
   mode: "closing" | "unrelated" | "abort",

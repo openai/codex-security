@@ -6,7 +6,7 @@ import {
   boundGraphResponse,
   type ServiceResolution,
 } from "./graph.js";
-import { openTraceCheckout, localProvider } from "./provider.js";
+import { localProvider, openTraceCheckout } from "./provider.js";
 import {
   boundTraceResponse,
   traceHistory,
@@ -88,15 +88,16 @@ export async function createDependencyGraphSession(
   } = {},
 ) {
   const bound = openTraceCheckout(checkout);
-  const { root } = bound;
+  const { root, readRoot } = bound;
   const sourceScope =
     productionDiscovery || excludedSourcePaths?.length
       ? await createDiscoveryScope(
           root,
+          readRoot,
           excludedSourcePaths ?? [],
           productionDiscovery,
         ).catch((error) => {
-          bound.readRoot.close();
+          readRoot.close();
           throw error;
         })
       : undefined;

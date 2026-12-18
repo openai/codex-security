@@ -739,8 +739,12 @@ test("a replaced checkout cannot supply graph evidence, cached results, or servi
   await checkReplacement();
 });
 
-for (const kind of ["catalog", "search"] as const) {
-  test(`a directory swapped after scope validation cannot supply ${kind} results`, async (t) => {
+for (const [kind, replacement] of [
+  ["catalog", "symlink"],
+  ["search", "symlink"],
+  ["search", "directory"],
+] as const) {
+  test(`a directory swapped after scope validation cannot supply ${kind} results via a ${replacement}`, async (t) => {
     if (kind === "search" && !rg) return t.skip("rg required");
     const { root, other, moved } = await checkoutPair(t);
     const path = kind === "catalog" ? "app/catalog-info.yaml" : "app";
@@ -755,7 +759,9 @@ for (const kind of ["catalog", "search"] as const) {
       if (!swapped && args[0] === join(root, path)) {
         const app = join(root, "app");
         await rename(app, moved);
-        await symlink(join(other, "app"), app, "junction");
+        if (replacement === "symlink")
+          await symlink(join(other, "app"), app, "junction");
+        else await rename(join(other, "app"), app);
         swapped = true;
       }
       return result;

@@ -124,7 +124,10 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
   let start = 0;
   while (start < bytes.length) {
     const end = bytes.indexOf(0, start);
-    if (end === -1) break;
+    if (end === -1) {
+      reason = "Incomplete filename list from dependency discovery.";
+      break;
+    }
     const entry = bytes.subarray(start, end);
     start = end + 1;
     const path = entry.toString();
@@ -395,13 +398,21 @@ async function checkoutTarget(checkout: TraceCheckout, requested: string) {
   if (isAbsolute(requested))
     throw new Error("A checkout-relative scope is required.");
   const path = resolve(canonicalRoot, requested);
-  if (!isWithin(canonicalRoot, path) || (await checkoutRealpath(path)) !== path)
+  if (!isWithin(canonicalRoot, path))
+    throw new Error("Scope must be a non-symlink path in the checkout.");
+  const before = lstatSync(path, { bigint: true });
+  if ((await checkoutRealpath(path)) !== path)
     throw new Error("Scope must be a non-symlink path in the checkout.");
   // Native discovery still operates on paths. Reject a substituted scope
   // before launch and before using its output, even if the root is unchanged.
   function verify() {
     readRoot.verify();
-    if (decodeUtf8(realpathSync.native(path, { encoding: "buffer" })) !== path)
+    const current = lstatSync(path, { bigint: true });
+    if (
+      current.dev !== before.dev ||
+      current.ino !== before.ino ||
+      decodeUtf8(realpathSync.native(path, { encoding: "buffer" })) !== path
+    )
       throw new Error("The dependency trace scope changed during discovery.");
   }
   verify();
@@ -614,7 +625,9 @@ export function localProvider(
     if (git) {
       const names = paths.map(toRelative);
       const list = await listGitFiles(git, checkout, "--others", names, signal);
-      const { paths: visible } = decodePaths(list.stdout);
+      const { paths: visible, reason } = decodePaths(list.stdout);
+      if (list.truncated || reason)
+        throw new Error(reason ?? "Catalog listing did not finish.");
       return names.filter((file) => visible.has(file));
     }
     const list = await grep(
@@ -634,7 +647,9 @@ export function localProvider(
       signal,
       "files",
     );
-    const { paths: visible } = decodePaths(list.stdout);
+    const { paths: visible, reason } = decodePaths(list.stdout);
+    if (list.truncated || reason)
+      throw new Error(reason ?? "Catalog listing did not finish.");
     return paths.filter((file) => visible.has(file)).map(toRelative);
   }
 
@@ -735,7 +750,8 @@ export function localProvider(
             );
             if (match.truncated)
               reason ??= "Tracked ignored file search did not finish.";
-            const { paths: found } = decodePaths(match.stdout);
+            const { paths: found, reason: gap } = decodePaths(match.stdout);
+            reason ??= gap;
             for (const [index, { path }] of inputs.entries())
               if (found.has(names[index])) files.add(path);
           } catch (error) {
@@ -1323,8 +1339,11 @@ export function localProvider(
               signal,
             ).catch(() => {
               signal.throwIfAborted();
+              coverage.complete = false;
+              coverage.reason ??= "Catalog discovery did not finish.";
               return [];
             });
+            verify();
             for (const catalog of catalogs) {
               next.push({
                 kind: "catalog",
