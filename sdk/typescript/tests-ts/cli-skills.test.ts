@@ -351,7 +351,7 @@ describe("CLI skill commands", () => {
           .version,
         ...(command === "validate"
           ? { codex_security_provider: "openai" }
-          : {}),
+          : { codex_security_patch_mode: "standard" }),
       });
       if (command === "validate") {
         expect(prompt).toContain(

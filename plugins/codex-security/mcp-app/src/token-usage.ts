@@ -35,6 +35,8 @@ export function normalizeTokenUsage(
   ) {
     return null;
   }
+  const total = input + output;
+  if (!Number.isSafeInteger(total)) return null;
   // Some legacy rollouts store zero as a placeholder alongside the write count.
   const hasLegacyCount =
     isSafeNonNegativeInteger(legacyCacheWrite) &&
@@ -57,6 +59,6 @@ export function normalizeTokenUsage(
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
+    total_tokens: total,
   };
 }

@@ -1507,7 +1507,11 @@ function fitActivityPrefix(prefix: string, width: number): string {
   return width <= 2 ? "" : fitLine(terminalText(prefix), width - 2);
 }
 
-function wrapActivity(prefix: string, value: string, width: number): string[] {
+export function wrapActivity(
+  prefix: string,
+  value: string,
+  width: number,
+): string[] {
   prefix = fitActivityPrefix(prefix, width);
   const available = Math.max(1, width - stringWidth(prefix));
   const continuation = " ".repeat(prefix.length);

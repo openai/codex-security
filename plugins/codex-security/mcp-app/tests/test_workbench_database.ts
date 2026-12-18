@@ -1302,6 +1302,20 @@ test("Node installs additive evidence columns without overwriting partially reco
   );
 });
 
+test("dependency review previews preserve the opt-in without skipping the macOS backfill", (t) => {
+  const database = memory(t, 83);
+  insertScan(database);
+  database.exec(`
+    ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));
+    UPDATE scans SET include_dependencies = 1;
+    INSERT INTO schema_migrations VALUES (84, 'remember native dependency review opt-in', 'preview');
+  `);
+  applyMigrations(database);
+  assertMigrationNames(database, 84, 85, 86);
+  assert.equal(migrationRecord(database, 86)?.applied_at, "preview");
+  assertRow(database, "scans", { include_dependencies: 1 });
+});
+
 test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {
   const checks: { path: string; check: () => void }[] = [];
   // Published schema version, followed by the historical identity migration range if installed.
