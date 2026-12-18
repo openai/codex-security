@@ -113,12 +113,9 @@ export function workbenchCompletionBinding(
   const version = loadedPluginVersion();
   // A pre-existing seal without measurements must remain byte-for-byte intact.
   // A supplied list is checked against these measurements by verifyBinding.
-  const workers = JSON.parse(String(scan.worker_digests ?? "[]")) as (
-    string | null
-  )[];
+  const workers = JSON.parse(String(scan.worker_digests ?? "[]")) as string[];
   const measured =
     typeof scan.instruction_digest === "string" &&
-    !workers.includes(null) &&
     (!sealed ||
       (isRecord(sealed.producer) && "instructionDigests" in sealed.producer));
   if (!version)

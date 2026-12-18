@@ -1,4 +1,3 @@
-import { instructionDigest } from "./instruction-digest";
 import { recordDeepIterationUpdates } from "./finding-updates";
 import { replaceableFailureKinds } from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
@@ -115,6 +114,7 @@ export function upsertWorker(
   args: z.infer<typeof upsert>,
   run: DeepState,
   existing: Worker | undefined,
+  digest: string | null,
   requireRunning: () => void,
 ) {
   const {
@@ -157,15 +157,6 @@ export function upsertWorker(
 
   const now = timestamp();
   const running = status === "running";
-  const discoveryDigest = process.env._CODEX_SECURITY_DISCOVERY_DIGEST;
-  const digest =
-    running &&
-    kind !== "setup" &&
-    !existing?.startedAt &&
-    discoveryDigest &&
-    /^[0-9a-f]{64}$/u.test(discoveryDigest)
-      ? instructionDigest(undefined, discoveryDigest)
-      : null;
   const attempt = args.attempt ?? existing?.attempt ?? (running ? 1 : 0);
   const current = attempt === existing?.attempt ? existing : undefined;
   const result = args.resultManifestPath ?? current?.resultManifestPath ?? null;

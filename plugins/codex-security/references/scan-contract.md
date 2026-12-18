@@ -49,7 +49,7 @@ The optional `location` identifies a standard artifact or completion field. Cons
 
 ## Manifest Semantics
 
-When available, `scan.producer.instructionDigests` lists the Markdown bundles available to a native scan. Registration comes first, followed by distinct Deep Scan worker bundles in first-start order. Missing measurements, imports and mocks omit the field. Existing seals keep their original producer data.
+When available, `scan.producer.instructionDigests` lists the Markdown bundles available to a native scan. Registration comes first, followed by distinct Deep Scan worker bundles in first-start order. Workers without a measurement are skipped. Missing registration measurements, imports and mocks omit the field. Existing seals keep their original producer data.
 
 To reproduce a digest, sort the UTF-8 plugin-relative paths of Markdown files (case-insensitive `.md`) under `skills/` and `references/` bytewise, using `/` separators. For each path, feed its bytes, a NUL byte and the raw 32-byte SHA-256 of the file into a single SHA-256 hash. For Deep Scan workers, use the compiled discovery template for `references/deep-scan/discovery.md`. Prefix the lowercase hex result with `sha256:`. This identifies the available instructions. It does not track reads, later edits, caller prompts or settings.
 

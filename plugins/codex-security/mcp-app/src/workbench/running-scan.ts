@@ -5,7 +5,6 @@ import { isWithin } from "../trusted-executable";
 import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
-import { instructionDigest } from "./instruction-digest";
 import { reviewedFeedback } from "./scan-feedback";
 import { escapeNonAscii, stringifyJson } from "../helpers/json";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
@@ -123,6 +122,7 @@ export function insertWorkspace(
 }
 
 type RunningScan = ScanWorkspace & {
+  instructions: string | null;
   scanId: string;
   scanDir: string;
   handoffStatus: "pending" | "delivered";
@@ -135,7 +135,6 @@ type RunningScan = ScanWorkspace & {
     packageVersion: string | null;
     hosted: boolean;
     leadsOnly: boolean;
-    customValidationSources?: unknown;
   };
 };
 export function loadedPluginVersion() {
@@ -202,14 +201,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     surface: cli ? cli.surface : "plugin",
     version: cli?.packageVersion ?? null,
     plugin: loadedPluginVersion(),
-    instructions:
-      kind === "scan"
-        ? instructionDigest(
-            cli ? process.env._CODEX_SECURITY_INSTRUCTION_ROOT : undefined,
-            undefined,
-            cli?.customValidationSources,
-          )
-        : null,
+    instructions: args.instructions,
   });
   db.prepare(
     "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",

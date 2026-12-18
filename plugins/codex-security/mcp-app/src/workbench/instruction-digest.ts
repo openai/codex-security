@@ -80,6 +80,7 @@ export function workerDigests(database: DatabaseSync, scanId: string) {
     SELECT json_group_array(instruction_digest) AS digests FROM (
       SELECT instruction_digest FROM deep_scan_workers
       WHERE scan_id=? AND kind IN ('discovery','dedup') AND started_at IS NOT NULL
+        AND instruction_digest IS NOT NULL
       GROUP BY instruction_digest ORDER BY min(rtrim(started_at,'Z')), instruction_digest
     )`,
     )

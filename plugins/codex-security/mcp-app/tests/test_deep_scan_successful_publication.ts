@@ -180,7 +180,7 @@ test(
 );
 
 test(
-  "Deep publication includes the registered bundle and distinct started worker bundles in order",
+  "Deep publication preserves measured bundles in order when a worker measurement is missing",
   linux,
   async (t) => {
     const f = await publication(t);
@@ -190,7 +190,7 @@ test(
     assert.match(String(parent), /^sha256:[a-f0-9]{64}$/);
     const a = "sha256:" + "a".repeat(64);
     const b = "sha256:" + "b".repeat(64);
-    for (const [i, digest] of [b, a, b].entries()) {
+    for (const [i, digest] of [b, null, a, b].entries()) {
       const worker = await createWorkerFixture(
         f.deepScan,
         "review-" + i,
