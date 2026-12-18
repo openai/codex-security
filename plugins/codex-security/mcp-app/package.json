@@ -3,6 +3,7 @@
   "version": "0.1.161",
   "type": "module",
   "imports": {
+    "#dependency-runtime": "./src/standalone-dependencies.ts",
     "#validation-runtime": "./src/standalone-validation.ts"
   },
   "private": true,
