@@ -346,6 +346,8 @@ jobs:
         run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
       - name: Build and test the standalone host runtime
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
+      - name: Reconcile a thorough scan on the native filesystem
+        run: node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/kanban/thorough-engine.test.ts
 
   plugin-source:
     if: fromJSON(needs.classify-changes.outputs.required).plugin-source

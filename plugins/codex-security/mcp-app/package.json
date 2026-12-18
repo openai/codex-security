@@ -16,6 +16,7 @@
     "test:kanban": "pnpm run build:kanban && node --experimental-strip-types --test --test-concurrency=2 \"tests/kanban/*.test.ts\""
   },
   "dependencies": {
+    "@babel/parser": "7.29.19",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@noble/hashes": "2.4.0",
     "@openai/codex-sdk": "0.179.0",

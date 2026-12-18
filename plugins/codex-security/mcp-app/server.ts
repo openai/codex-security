@@ -35,6 +35,7 @@ import {
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
 import { registerExampleAudit } from "./src/server/example-audit-tool.js";
+import { registerThoroughTools } from "./src/kanban/thorough/mcp.js";
 import { AsyncLock } from "./src/async-lock.js";
 import {
   DeepScanCoordinatorRegistry,
@@ -1821,7 +1822,10 @@ export function createCodexSecurityServer(): McpServer {
   );
 
   registerFindingIssueTools(server, runWorkbench);
+  const isSubagent = (extra: unknown) =>
+    isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id);
   const boardHost = {
+    isSubagent,
     pluginRoot: PLUGIN_ROOT,
     hostSignal: deepScanHost.signal,
     modelSettings: (extra: unknown) => ({
@@ -1830,11 +1834,11 @@ export function createCodexSecurityServer(): McpServer {
     }),
   };
   registerExampleAudit(server, boardHost);
+  registerThoroughTools(server, boardHost);
   registerCompactArtifactTools(server, {
     runWorkbench,
     threadIdFromExtra,
-    isSubagent: (extra) =>
-      isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id),
+    isSubagent,
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
     resolveHandoffClaimToken: (scanId, requestContext) => {

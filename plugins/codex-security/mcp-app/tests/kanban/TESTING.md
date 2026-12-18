@@ -31,3 +31,15 @@ The Go reference coordinator produced both [fixtures](fixtures/) using a fixed c
 We imported that archive into a fresh reference store and recorded the next eight calls in `bounds-rpc.json`. Each `raw` string preserves the UTF-8 request body. A `now_us` value sets the clock in Unix microseconds until the next such value. The test compares every reply and error field, including which fields are absent.
 
 The first two calls show why the stored record matters. Replaying the planner's finish returns the original private ticket ID. Adding a single newline to the same request returns 409. Later calls check what the planner can see of the private report, what a viewer can see of the parent’s history, and whether a lease can be renewed at its exact deadline.
+
+## Does a budget stop preserve the full backlog?
+
+From the MCP app directory, run the scale check with Git and the package dependencies installed. Allow a few gigabytes of temporary disk space, several minutes and permission to listen on loopback. The test creates a commit containing 160,001 files, each exporting one TypeScript function. A deterministic executor reads assigned files through the snapshot reader’s MCP interface and returns evidence through the production worker adapter. The test makes no model calls.
+
+```sh
+node tests/kanban/scale.ts
+```
+
+After the threat model and 23 file reviews, the test closes the board, reopens it, replays the seed requests and reconstructs coverage. It expects exactly **23 of 160,001** for both files and functions, **159,978 pending** and **incomplete**.
+
+The test then opens the board through the authenticated viewer and checks that the Source review column displays the full pending count and 40 ticket cards. It prints the time to receive the HTML, the response size and peak coordinator memory.

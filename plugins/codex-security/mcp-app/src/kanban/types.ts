@@ -248,6 +248,8 @@ export interface OperationResults {
   find: Ticket[];
   "agent-find": Ticket[];
   "viewer-find": Ticket[];
+  "stage-counts": { stage: string; total: number }[];
+  "viewer-stage-counts": OperationResults["stage-counts"];
   show: Detail;
   "agent-show": Detail;
   "viewer-show": Detail;

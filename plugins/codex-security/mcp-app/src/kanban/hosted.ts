@@ -144,6 +144,8 @@ export function authorize(
         "show",
         "active-runs",
         "viewer-find",
+        "stage-counts",
+        "viewer-stage-counts",
         "viewer-show",
         "viewer-active-runs",
       ].includes(op)

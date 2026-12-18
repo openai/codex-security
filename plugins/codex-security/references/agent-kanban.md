@@ -6,7 +6,7 @@ Use a board when a review spans several Codex sessions, or when two reviewers sh
 
 To follow several agents through an audit, try the [photo pickup example](../examples/intent-audit/README.md). Can a customer use the order number on a queue display to retrieve someone else’s pickup code?
 
-**“No ready tickets” doesn’t establish scan coverage.** A file might be unassigned, or its ticket might be waiting for a dependency. Agent Kanban tracks the work you assign. It doesn't launch a security scan, enumerate files or functions, publish findings or schedule a changed-file rescan. See the [scan contract](scan-contract.md) for a scan's completion criteria.
+**“No ready tickets” doesn’t establish scan coverage.** A file might be unassigned, or its ticket might be waiting for a dependency. To enumerate a commit, create the tickets automatically and see exactly which paths are still missing reviews, use [Thorough mode](../skills/security-scan/references/thorough-mode.md).
 
 ## Start locally
 

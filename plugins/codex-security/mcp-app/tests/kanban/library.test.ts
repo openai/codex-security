@@ -77,6 +77,10 @@ test("atomic seeding, bounded reads, and attachments across embedded and authent
     [created[1].id],
   );
   equal(next.next, upper);
+  deepEqual(await local.call("viewer-stage-counts", { board_id }), []);
+  deepEqual(await remote.call("stage-counts", { board_id }), [
+    { stage: "Reveal", total: 3 },
+  ]);
   await rejects(viewer.call("ticket-page", { board_id }));
   await rejects(viewer.call("create-batch", { ...seed, request_id: newId() }));
   await remote.get(file, join(data, "copy"));

@@ -1,3 +1,4 @@
+import { auditReport, auditAssignment } from "./audit.ts";
 import type { Session } from "../server.ts";
 import type { Board, Detail, Request, Ticket, Report } from "../types.ts";
 import { stageDialog } from "./board.ts";
@@ -19,7 +20,7 @@ import {
 } from "./html.ts";
 import { relationships } from "./relationships.ts";
 
-function overview(t: Ticket, prefix: string, latest?: Report) {
+function overview(b: Board, t: Ticket, prefix: string, latest?: Report) {
   const recorded = latest?.revision === t.revision;
   const facts = {
     Stage: t.stage,
@@ -29,11 +30,11 @@ function overview(t: Ticket, prefix: string, latest?: Report) {
     "Active worker": t.worker,
   };
   return markup`<div class="detail-layout"><div class="detail-main">
-    <section class="panel" id="${recorded ? "assignment" : "recorded-context"}"><h2>Assignment</h2>${markdown(t.assignment, t.files)}</section>
+    <section class="panel" id="${recorded ? "assignment" : "recorded-context"}"><h2>Assignment</h2>${auditAssignment(b, t) ?? markdown(t.assignment, t.files)}</section>
     <section class="panel" id="${recorded ? "recorded-context" : "latest-report"}"><h2>Latest report</h2>
     ${
       latest
-        ? markup`<p class="section-meta">Published in revision ${latest.revision}</p>${markdown(latest.text, latest.files)}
+        ? markup`<p class="section-meta">Published in revision ${latest.revision}</p>${auditReport(b, latest) ?? markdown(latest.text, latest.files)}
       ${latest.files?.length ? markup`<h3>Report files</h3>${fileList(prefix, latest.files)}` : null}`
         : "No report has been published yet."
     }</section>
@@ -75,6 +76,7 @@ function activity(d: Detail, url: URL) {
     ${pager(url, "activity", 100, rows.length === 100, "Activity")}</div>`;
 }
 function history(
+  b: Board,
   t: Ticket,
   prefix: string,
   reports: Report[],
@@ -85,7 +87,7 @@ function history(
     <nav class="revision-navigation" aria-label="Ticket revisions">
       ${t.revision > 1 && markup`<a href="?revision=${t.revision - 1}">← Previous revision</a>`}
       ${t.revision < current && markup`<a href="?revision=${t.revision + 1}">Next revision →</a>`}</nav>
-    ${reports.length ? reports.map((r) => markup`<details class="report-history"><summary>Report published in revision ${r.revision}</summary>${markdown(r.text, r.files)}${fileList(prefix, r.files)}</details>`) : "No reports yet."}</div>`;
+    ${reports.length ? reports.map((r) => markup`<details class="report-history"><summary>Report published in revision ${r.revision}</summary>${auditReport(b, r) ?? markdown(r.text, r.files)}${fileList(prefix, r.files)}</details>`) : "No reports yet."}</div>`;
 }
 
 export function ticket(s: Session, b: Board, id: string, url: URL) {
@@ -143,12 +145,12 @@ export function ticket(s: Session, b: Board, id: string, url: URL) {
       : t.revision;
   const panel =
     tab === "history"
-      ? history(t, prefix, reports, current)
+      ? history(b, t, prefix, reports, current)
       : tab === "relationships"
         ? relationships(d, url)
         : tab === "activity"
           ? activity(d, url)
-          : overview(t, prefix, reports[0]);
+          : overview(b, t, prefix, reports[0]);
 
   return {
     title: t.title,

@@ -107,7 +107,7 @@ try {
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
     await check(t, testReportOnlyComparison);
-    await check(t, testBoardReviewLaunch);
+    await check(t, testBoardReviewRequiresToolPreflight);
     await check(t, testRuntimeSnapshotReadRetry);
     if (process.platform !== "win32") {
       await check(
@@ -910,7 +910,7 @@ async function testRuntimeSnapshotReadRetry() {
   });
 }
 
-async function testBoardReviewLaunch() {
+async function testBoardReviewRequiresToolPreflight() {
   await withWorkerFixture(async (fixture, _promptPath, workingDirectory) => {
     const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandboxWithDenials,
@@ -924,39 +924,28 @@ async function testBoardReviewLaunch() {
       attemptId: "fixture-claim",
       signal: new AbortController().signal,
     };
-    const result = await executor.review(request);
-    assert.deepEqual(JSON.parse(result.finalResponse), { reviews: [] });
-    assert.equal(result.threadId, "fixture-thread-id");
-    assert.equal(result.usage?.total_tokens, 2);
-    const worker = await readJson(fixture.markerPath);
+    // This older CLI fixture cannot confirm the absence of an execution environment.
+    await assert.rejects(executor.review(request), /environment\/status/);
+    await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
     const preflight = await readJson(fixture.preflightMarkerPath);
-    assert.equal(worker.stdin, request.prompt);
-    assertFlagPair(worker.argv, "--cd", workingDirectory);
-    assertFlagPair(worker.argv, "--model", "review-model");
-    assertWorkerPermissionProfile(worker.argv, deniedWorkerPermissionProfile);
-    assert.equal(
-      workerPermissionProfileOverride(preflight.argv),
-      workerPermissionProfileOverride(worker.argv),
-    );
-    assertConfigOverrides(worker.argv, {
+    assertWorkerPermissionProfile(preflight.argv, {
+      filesystem: { ":root": "deny" },
+      network: { enabled: false },
+    });
+    assertConfigOverrides(preflight.argv, {
       model_reasoning_effort: "low",
       approval_policy: "never",
       web_search: "disabled",
-      "features.shell_tool": undefined,
-      "features.unified_exec": undefined,
+      "features.shell_tool": false,
+      "features.unified_exec": false,
+      "agents.enabled": false,
+      "skills.include_instructions": false,
       "features.request_permissions_tool": false,
       "mcp_servers.codex-security.enabled": false,
       "responses_api_metadata.codex_security_attempt_id": request.attemptId,
       "responses_api_metadata.codex_security_worker_role": "review",
     });
-    await assert.rejects(
-      executor.review({
-        ...request,
-        prompt: "PERMISSION_PROFILE_FALLBACK_ITEM",
-      }),
-      (error: unknown) => executor.isNonRetryable(error),
-    );
-  }, deniedWorkerPermissionProfile);
+  }, null);
 }
 
 async function testReportOnlyComparison() {

@@ -31,6 +31,7 @@ import {
   detail,
   find,
   ticketPage,
+  stageCounts,
 } from "./store-read.ts";
 import { parseRequest, type DecodedRequest as Query } from "./store-request.ts";
 import {
@@ -115,7 +116,8 @@ function apply(
     if (role === "reader") {
       if (op === "board")
         return hosted.publicBoard(loadBoard(db, q.board_id, q.revision));
-      if (["show", "find", "active-runs"].includes(op)) op = "viewer-" + op;
+      if (["show", "find", "stage-counts", "active-runs"].includes(op))
+        op = "viewer-" + op;
     }
     if (
       [
@@ -167,6 +169,9 @@ function apply(
     case "edit":
     case "resume":
       return writeTicket(tx, op, q);
+    case "stage-counts":
+    case "viewer-stage-counts":
+      return stageCounts(db, q.board_id, op === "viewer-stage-counts");
     case "find":
     case "viewer-find":
       return find(db, q, op === "viewer-find");

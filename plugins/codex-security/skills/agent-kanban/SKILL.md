@@ -7,6 +7,7 @@ If you can only open one skill at a time, use `$codex-security:security-referenc
 
 Follow the [operator guide](../../references/agent-kanban.md) to use the bundled entry point at `../../mcp/kanban.cjs`. For a first run, the [example](../../examples/agent-kanban/README.md) walks through creating a board before launching any workers.
 
+- If asked to queue a security review for every file or account for scan coverage, use [Thorough mode](../security-scan/references/thorough-mode.md).
 - Inspect an existing board before changing it. Preserve the user's stage order, verifier instructions, and confidentiality settings.
 - Choose a request ID for each change. Retry an interrupted write with the same ID and arguments. On a revision conflict, read the latest state before editing.
 - Give workers the credentials and repository scope needed for their assigned tickets. Keep operator credentials out of agent and verifier environments and private evidence out of public tickets.

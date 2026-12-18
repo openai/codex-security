@@ -6,6 +6,7 @@ import {
 } from "../deep-scan/executor.js";
 import { resolveDeepWorkerParentSandbox } from "../deep-scan/parent-sandbox.js";
 import { openLocalBoard } from "../kanban/index.ts";
+import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
 import { statePath } from "../workbench/state-path.js";
 import { parentReadGuard, withinLocation } from "./parent-read-guard.ts";
 
@@ -13,6 +14,7 @@ type Extra = Parameters<ToolCallback>[0];
 export interface BoardHost {
   pluginRoot: string;
   hostSignal: AbortSignal;
+  isSubagent(extra: unknown): boolean;
   modelSettings(extra: unknown): CodexSdkWorkerModelSettings;
 }
 
@@ -24,6 +26,10 @@ export function boardRequest(
 ) {
   const signal = AbortSignal.any([host.hostSignal, extra.signal]);
   signal.throwIfAborted();
+  if (host.isSubagent(extra))
+    throw new Error(
+      "Use the parent session to manage scans and read their results.",
+    );
   const parentSandbox = resolveDeepWorkerParentSandbox(
     extra,
     host.pluginRoot,
@@ -46,15 +52,13 @@ export function boardRequest(
       signal.throwIfAborted();
       return openLocalBoard({ dataDir });
     },
-    executor(workerSourceRoot = sourceRoot) {
-      if (workerSourceRoot) assertReadable(workerSourceRoot);
+    executor(reviewReader?: SnapshotEndpoint) {
+      if (reviewReader) assertReadable(reviewReader.workspace);
       const settings = host.modelSettings(extra);
       const executor = new CodexSdkWorkerExecutor({
         ...settings,
-        parentSandbox: {
-          ...parentSandbox,
-          ...(workerSourceRoot && { sourceReadRoot: workerSourceRoot }),
-        },
+        parentSandbox,
+        reviewReader,
       });
       if (settings.parentTurn)
         executor.watchParentTurn(settings.parentTurn.threadId);

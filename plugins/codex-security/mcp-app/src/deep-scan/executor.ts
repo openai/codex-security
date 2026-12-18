@@ -59,6 +59,15 @@ import {
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
+import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
+import {
+  SourceObservations,
+  sourceTokenLimit,
+  disableExecutionEnvironment,
+  reviewPermissionProfile,
+  registerReader,
+  verifyReviewTools,
+} from "./review-policy.ts";
 import type {
   CodexWorkerDiagnostic,
   CodexWorkerExecutor,
@@ -78,6 +87,7 @@ export interface CodexSdkWorkerModelSettings {
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
+  reviewReader?: SnapshotEndpoint;
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
@@ -282,13 +292,14 @@ export class CodexSdkWorkerExecutor
           "Deep Scan cannot start a read-only worker without verified parent sandbox metadata.",
         );
       }
-      const workerProfile = workerPermissionProfile(
-        parentSandbox,
-        request.workerUsageDirectory,
-      );
+      const review = request.kind === "review";
+      const workerProfile = review
+        ? reviewPermissionProfile
+        : workerPermissionProfile(parentSandbox, request.workerUsageDirectory);
       const originalCwd = process.cwd();
       const { childEnv, runtimeSettings } =
         await this.workerEnvironment(parentSandbox);
+      if (review) disableExecutionEnvironment(childEnv);
       if (deepConfigFile !== undefined) {
         const config = this.modelSettings.deepScanConfig!;
         // The saved run owns these limits, including after a coordinator restart.
@@ -405,6 +416,16 @@ export class CodexSdkWorkerExecutor
           : {
               web_search: "disabled",
               project_doc_max_bytes: 0,
+              ...(review && {
+                agents: { enabled: false },
+                ...(this.modelSettings.reviewReader && {
+                  tool_output_token_limit: sourceTokenLimit,
+                }),
+                skills: {
+                  bundled: { enabled: false },
+                  include_instructions: false,
+                },
+              }),
               tools: {
                 experimental_request_user_input: { enabled: false },
                 update_plan: { enabled: false },
@@ -413,11 +434,11 @@ export class CodexSdkWorkerExecutor
                 ...workerFeatures,
                 apps: false,
                 plugins: false,
-                // Reviewers inspect source with the host's sandboxed shell.
-                // Comparisons use only the findings supplied in their prompt.
-                ...(request.kind === "compare" && {
-                  shell_tool: false,
-                  unified_exec: false,
+                shell_tool: false,
+                unified_exec: false,
+                ...(review && {
+                  memories: false,
+                  shell_snapshot: false,
                 }),
                 view_image: false,
                 image_generation: false,
@@ -532,10 +553,22 @@ export class CodexSdkWorkerExecutor
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
+      const reader = review
+        ? registerReader(
+            this.modelSettings.reviewReader,
+            request.workingDirectory,
+            inheritedServers,
+            childEnv,
+          )
+        : undefined;
       const launch = launchOptions({
         ...preflight.approvals,
-        mcp_servers: servers,
+        mcp_servers: { ...servers, ...reader },
       });
+      if (review) {
+        await verifyExecutable();
+        await verifyReviewTools(launch, reader);
+      }
       if (artifactServer && preflight.writerUnavailable) {
         const error = await unavailableWriterError(
           preflight.writerUnavailable,
@@ -628,11 +661,15 @@ export class CodexSdkWorkerExecutor
           ? "unobserved"
           : undefined;
         let turnId: string | undefined;
+        const observations = new SourceObservations(
+          request.kind === "review" ? request.sourcePath : undefined,
+        );
         const turn = await readCodexSessionTurn({
           thread,
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
+            if (reader) observations.observe(event);
             if (
               artifactServer &&
               (event.type === "item.started" ||
@@ -712,6 +749,7 @@ export class CodexSdkWorkerExecutor
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(reader && { delivery: observations.delivery }),
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,

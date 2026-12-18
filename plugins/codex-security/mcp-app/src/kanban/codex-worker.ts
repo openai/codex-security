@@ -1,5 +1,8 @@
 import Ajv2020 from "ajv/dist/2020.js";
-import type { StructuredReviewExecutor } from "./review-executor.ts";
+import type {
+  SourceDelivery,
+  StructuredReviewExecutor,
+} from "./review-executor.ts";
 import type { BoardConnection } from "./index.ts";
 import {
   KanbanError,
@@ -21,12 +24,15 @@ export type CodexFinish = Pick<
 };
 
 export interface CodexAssignment {
+  /** Record reader delivery for this file during the turn. */
+  sourcePath?: string;
   prompt: string;
   schema: Record<string, unknown>;
   /** Verify the evidence against the assigned inputs before authorizing any board mutations. */
   accept(
     result: unknown,
     signal: AbortSignal,
+    delivery?: SourceDelivery,
   ): CodexFinish | Promise<CodexFinish>;
   dispose?(): Promise<void>;
 }
@@ -39,6 +45,8 @@ export interface CodexTicketOptions {
   /** Supplied by the scan host. Tickets and model responses cannot choose a checkout. */
   workingDirectory: string;
   executor: StructuredReviewExecutor;
+  /** Account for a claim even if cancellation arrives before preparation. */
+  onClaim?(ticketId: string): void;
   prepare(
     claim: Claim,
     signal: AbortSignal,
@@ -115,6 +123,7 @@ export async function runCodexTicket(
   const renewal = session.renew({ stopAtDeadline: true });
   let assignment: CodexAssignment | undefined;
   try {
+    options.onClaim?.(claim.ticket.id);
     session.signal.throwIfAborted();
     if (
       claim.isolated ||
@@ -139,20 +148,24 @@ export async function runCodexTicket(
     const validate = ajv.compile(assignment.schema);
     session.signal.throwIfAborted();
     session.waiting++;
-    const { finalResponse, ...receipt } = await options.executor.review({
-      workingDirectory: options.workingDirectory,
-      prompt: assignment.prompt,
-      schema: assignment.schema,
-      attemptId: claim.id,
-      signal: session.signal,
-    });
+    const { finalResponse, delivery, ...receipt } =
+      await options.executor.review({
+        ...(assignment.sourcePath !== undefined && {
+          sourcePath: assignment.sourcePath,
+        }),
+        workingDirectory: options.workingDirectory,
+        prompt: assignment.prompt,
+        schema: assignment.schema,
+        attemptId: claim.id,
+        signal: session.signal,
+      });
     session.signal.throwIfAborted();
     const evidence: unknown = JSON.parse(finalResponse);
     if (!validate(evidence))
       throw new Error(
         "Invalid worker response: " + ajv.errorsText(validate.errors),
       );
-    const finish = await assignment.accept(evidence, session.signal);
+    const finish = await assignment.accept(evidence, session.signal, delivery);
     for (const proposal of finish.prepared ?? []) {
       if (session.stage(proposal.stage).verifier)
         throw new UnsupportedAssignment(

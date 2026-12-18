@@ -74,6 +74,10 @@ export async function buildMcpApp({ output }) {
   await writeRuntime("helpers", "helpers-main.ts");
   await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
   await buildKanban(mcpDir);
+  await copyFile(
+    join(root, "node_modules/@babel/parser/LICENSE"),
+    join(mcpDir, "babel-parser-LICENSE.txt"),
+  );
   // The standalone collector bundles both parsers and their dependencies.
   // saxes 6.0.0 omits its ISC license from npm, so keep the upstream copy.
   const require = createRequire(join(root, "package.json"));

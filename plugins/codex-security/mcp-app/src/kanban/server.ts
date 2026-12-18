@@ -58,6 +58,7 @@ export function viewerDispatch(dispatch: Dispatch): Dispatch {
         return visible(dispatch(op, body) as Board);
       case "show":
       case "find":
+      case "stage-counts":
       case "active-runs":
         return dispatch("viewer-" + op, body);
       default:

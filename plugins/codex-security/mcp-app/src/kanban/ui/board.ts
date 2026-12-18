@@ -1,5 +1,6 @@
 import type { Board, Stage, Ticket } from "../types.ts";
 import type { Session } from "../server.ts";
+import { auditHeader } from "./audit.ts";
 import {
   boardPath,
   call,
@@ -72,6 +73,12 @@ function card(t: Ticket) {
 export function board(s: Session, b: Board, url: URL) {
   const base = boardPath(b.id),
     search = [...(url.searchParams.get("q") ?? "")].slice(0, 500).join("");
+  const counts = new Map(
+    call(s, "stage-counts", { board_id: b.id }).map(({ stage, total }) => [
+      stage,
+      total,
+    ]),
+  );
   const selected = b.stages.find(
     (x) => x.name === url.searchParams.get("stage"),
   );
@@ -83,7 +90,7 @@ export function board(s: Session, b: Board, url: URL) {
       <a class="button secondary" href="${base}/activity">Worker activity</a>${refresh}
       ${!s.readOnly && markup`<button class="button primary" type="button" data-open="create-ticket">+ New ticket</button>`}
     </div></div>
-    ${b.prompt && markup`<details class="shared-prompt"><summary>Shared board instructions</summary>${markdown(b.prompt)}</details>`}
+    ${auditHeader(b, counts) ?? (b.prompt && markup`<details class="shared-prompt"><summary>Shared board instructions</summary>${markdown(b.prompt)}</details>`)}
     <form class="filter-bar" method="get" action="${base}"><label class="search-field"><span class="sr-only">Search tickets</span>
       <input name="q" value="${search}" placeholder="Search tickets…" maxlength="500"></label>
       <label><span class="sr-only">Filter by stage</span><select name="stage"><option value="">All stages</option>
@@ -104,7 +111,7 @@ export function board(s: Session, b: Board, url: URL) {
         return markup`<section class="kanban-column" data-stage="${stage.name}" aria-labelledby="stage-heading-${i}">
         <header class="column-heading"><button class="stage-title" id="stage-heading-${i}" type="button" data-open="stage-${i}">
           <span class="stage-dot ${stage.final && "final"}"></span><span>${stage.name}${stage.confidential && " · confidential"}</span><span class="stage-info" aria-label="View stage instructions">ⓘ</span></button>
-          <span class="column-count">${Math.min(rows.length, 40)}${rows.length > 40 && "+"}</span></header>
+          <span class="column-count" title="Total tickets in this stage">${(counts.get(stage.name) ?? 0).toLocaleString("en-US")}</span></header>
         <p class="column-hint">${stage.final ? "Final stage · tickets are closed" : stage.verifier ? "New tickets are verified" : "Work stage"}</p>
         <div class="ticket-list" tabindex="0" role="region" aria-label="${stage.name} tickets">${rows.length ? rows.slice(0, 40).map(card) : markup`<div class="column-empty">No tickets in this view.</div>`}</div>
         ${pager(url, key, 40, rows.length > 40, stage.name, "column-pagination")}</section>${stageDialog(stage, "stage-" + i)}`;

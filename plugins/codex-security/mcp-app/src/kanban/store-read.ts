@@ -349,3 +349,18 @@ export function ticketPage(db: DatabaseSync, q: Query) {
   }
   return { tickets, next, upper };
 }
+
+export function stageCounts(
+  db: DatabaseSync,
+  board: string,
+  restricted: boolean,
+) {
+  loadBoard(db, board);
+  return all<{ stage: string; total: number }>(
+    db,
+    "SELECT stage,count(*) AS total FROM tickets WHERE board=?" +
+      (restricted ? " AND confidential=0" : "") +
+      " GROUP BY stage",
+    board,
+  );
+}

@@ -2060,3 +2060,36 @@ a.graph-node:focus-visible {
 .rename-dialog .dialog-body label {
   margin: 0;
 }
+
+.audit-summary {
+  margin-block: 1rem 1.5rem;
+}
+.audit-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-block: 1rem;
+}
+.audit-stages a {
+  display: grid;
+  flex: 1 0 auto;
+  padding: 0.7rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--canvas);
+}
+.audit-stages strong {
+  font-size: 1.5rem;
+}
+.audit-evidence {
+  margin: 0.8rem 0;
+}
+.audit-summary,
+.audit-evidence {
+  overflow-wrap: anywhere;
+}
+.audit-evidence pre {
+  white-space: pre-wrap;
+  padding: 0.75rem;
+  background: var(--soft);
+}
