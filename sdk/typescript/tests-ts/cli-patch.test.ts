@@ -925,6 +925,27 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test("rejects a second patch identity in the assessment before publication", async () => {
+    const fixture = await publicationFixtures(initialPatchFiles);
+    const outcome = await runWorkflow(
+      [...savedPatch, "--create-pr", "--assess-patch-risk"],
+      {
+        ...fixture,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: withAssessment(fixture.onCodex, (patch) =>
+          patchRiskAssessment(
+            summary,
+            receipt(patch).replace('"patch":', '"patch":{},"patch":'),
+          ),
+        ),
+      },
+    );
+    expect(outcome.exitCode).toBe(2);
+    expect(outcome.stderr).toContain("Duplicate JSON key");
+    expect(outcome.stderr).not.toContain(summary);
+    expect(fixture.git("branch", "--show-current")).toBe("main");
+  });
+
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const { currentDirectory: repository, git } = await publicationFixtures({
       ".gitattributes": "*.sh diff=summary\n",

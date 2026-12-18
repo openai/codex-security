@@ -1164,7 +1164,8 @@ can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
 Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
-`occurrenceId` in JSON) must be unique within the file.
+`occurrenceId` in JSON) must be unique within the file. JSON keys must also
+be unique within each object, including escaped spellings of the same key.
 
 Import creates a completed scan in local history and retains the file under
 `artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
