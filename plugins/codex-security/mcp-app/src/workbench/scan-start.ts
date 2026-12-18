@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
 import { optionalText } from "./scan-text";
@@ -37,6 +38,7 @@ import { savedSetup, targetBinding } from "./workspace-setup";
 export type ScanStart = Partial<Setup> & {
   workspaceId?: string;
   workspaceVersion?: string;
+  includeDependencies?: boolean;
   confirmedConcurrentScanId?: string[];
   threadId?: string;
   scanRoot: string;
@@ -257,6 +259,14 @@ async function start(
   const mode = headless ? ("standard" as const) : fields.mode;
   if (!fields.targetPath || !mode || (!saved && mode === "deep"))
     throw new Error("A standard or diff scan target is required.");
+  const includeDependencies = args.includeDependencies ?? false;
+  if (
+    includeDependencies &&
+    (!saved || mode !== "standard" || fields.scope !== ".")
+  )
+    throw new Error(
+      "Dependency review requires a full-repository Standard scan.",
+    );
   const setup = { ...fields, targetPath: fields.targetPath, mode };
   const repository = resolvedPathText(
     expandHome(setup.targetPath, process.env.HOME),
@@ -272,7 +282,7 @@ async function start(
   const active = () =>
     db
       .prepare(
-        "SELECT id,target_id,repository_generation FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
+        "SELECT id,target_id,repository_generation,include_dependencies FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
       )
       .get(workspaceId);
   const consent = () => {
@@ -297,6 +307,10 @@ async function start(
         );
     }
     if (existing) {
+      if (Boolean(existing.include_dependencies) !== includeDependencies)
+        throw new Error(
+          "The running scan has a different dependency review selection.",
+        );
       const inspected = inspectTarget(repository, db);
       const binding = targetBinding(db, inspected.target, inspected.tools);
       if (
@@ -352,6 +366,7 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
+  const instructions = instructionDigest();
   const { identity } = await recheckScanTarget(db, selected, () =>
     inspect(db, setup, before, true),
   );
@@ -400,10 +415,12 @@ async function start(
         insertWorkspace(db, submission, args.validationProjectJson);
       scanDir = createScanDirectory(args.scanRoot, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,
         handoffStatus: workspace ? "pending" : "delivered",
+        includeDependencies,
         model: optionalText(args.model, 200),
         reasoningEffort: args.reasoningEffort,
       });

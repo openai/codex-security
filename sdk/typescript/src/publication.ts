@@ -13,6 +13,7 @@ import type {
   SeverityLevel,
 } from "./models.js";
 import { bundledPluginRoot } from "./runtime.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   severityClassificationSchema,
@@ -109,6 +110,7 @@ export async function prepareScanPublication(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       expectedScanId: options.expectedScanId,
     });
+  const { chainMarkdown } = await contractHelper();
   const uploadedAt = options.uploadedAt ?? new Date().toISOString();
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
@@ -173,6 +175,7 @@ export async function prepareScanPublication(
           contract,
           finding,
           uploadedAt,
+          chainMarkdown(finding),
           assessment,
         ),
         ...(priority === undefined ? {} : { priority }),
@@ -185,10 +188,12 @@ function renderFindingDescription(
   contract: LoadedContract,
   finding: Finding,
   uploadedAt: string,
+  chains: string,
   assessment?: SeverityAssessment,
 ): string {
   const { scan } = contract.manifest;
   const lines = ["## Summary", "", finding.summary];
+  if (chains) lines.push("", "## Attack chains", "", chains);
   if (assessment?.source === "rubric") {
     lines.push(
       "",

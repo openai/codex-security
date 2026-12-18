@@ -829,10 +829,16 @@ test("an empty monitored Snyk capture finishes without an upload after catalog l
   const report = snykRestFixture("open-source");
   report.pages = [{ startingAfter: null, responseJson: '{"data":[]}' }];
   const f = await fixture(report, report.sourceRepositoryUrl);
-  expect(await runJson(f.commandFor("snyk"), f.cliDeps)).toMatchObject({
-    status: "empty",
-    published: false,
-  });
+  const explicit = f.commandFor("snyk");
+  const detected = [...explicit];
+  detected.splice(detected.indexOf("--provider"), 2);
+  for (const command of [explicit, detected]) {
+    expect(await runJson(command, f.cliDeps)).toMatchObject({
+      status: "empty",
+      published: false,
+      source: { provider: "snyk", source_key: options.sourceKey },
+    });
+  }
   expect(f.posts).toHaveLength(0);
 });
 

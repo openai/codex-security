@@ -1,5 +1,12 @@
 import { expect, mock, test } from "bun:test";
-import { mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
@@ -11,6 +18,7 @@ import {
   resolveDependencies,
   type DependencyResolution,
 } from "../src/dependency-tools.js";
+import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
@@ -47,7 +55,7 @@ test("matches active OSV advisories at every severity for affected releases only
       },
     ],
   };
-  const { matches, alerts } = await matchDependencies(
+  const { matches, alerts, advisories } = await matchDependencies(
     [pin, { ...pin, version: "v2.0.0" }],
     new AbortController().signal,
     async () =>
@@ -63,6 +71,15 @@ test("matches active OSV advisories at every severity for affected releases only
   );
 
   expect(matches).toEqual([pin]);
+  expect(advisories.map(({ record }) => record.id).sort()).toEqual([
+    "GO-2099-1234",
+    "LOW",
+    "MODERATE",
+    "UNRATED",
+  ]);
+  for (const { entries } of advisories) {
+    expect(entries.flatMap((entry) => entry.pins)).toEqual([pin]);
+  }
   const source = "vendor/example.org/codec/codec.go";
   const results = alerts(new Map([[pin, source]]));
   expect(results.map((r) => r.ruleId).sort()).toEqual([
@@ -92,28 +109,35 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     version,
     locations: [`vendor/codec-${version}.pom`],
   }));
-  const { matches, inconclusive, inconclusiveExample } =
-    await matchDependencies(pins, new AbortController().signal, async () =>
-      osvArchive({
-        id: "GHSA-example",
-        affected: [
-          {
-            package: pkg,
-            versions: ["15.10.12"],
-            ranges: [
-              {
-                type: "ECOSYSTEM",
-                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
-              },
-            ],
-          },
-        ],
-      }),
-    );
-  expect(matches).toEqual([pins[0]!]);
-  expect(inconclusive).toBe(2);
-  expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-  expect(inconclusiveExample).toContain("1.9M1");
+  const explicit = { package: pkg, versions: ["15.10.12"] };
+  const unknown = {
+    package: pkg,
+    ranges: [
+      {
+        type: "ECOSYSTEM",
+        events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+      },
+    ],
+  };
+  for (const affected of [
+    [{ ...explicit, ...unknown }],
+    [explicit, unknown],
+    [unknown, explicit],
+  ]) {
+    const gaps: string[] = [];
+    const { matches, inconclusive, inconclusiveExample } =
+      await matchDependencies(
+        pins,
+        new AbortController().signal,
+        async () => osvArchive({ id: "GHSA-example", affected }),
+        (gap) => gaps.push(gap.version),
+      );
+    expect(matches).toEqual([pins[0]!]);
+    expect(gaps).toEqual(["15.10.13", "15.10.14"]);
+    expect(inconclusive).toBe(2);
+    expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
+    expect(inconclusiveExample).toContain("1.9M1");
+  }
 });
 
 test("groups aliases only for the same resolved versions", async () => {
@@ -581,4 +605,120 @@ test("reads exact module cache releases, ignoring external projects and their lo
       expect(await owned("example.org/!codec@v2.0.0/lib/main.go")).toBeFalse();
     }
   }
+});
+
+test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
+  await using target = await scopedTemporaryDirectory("native-checkout-");
+  await using output = await scopedTemporaryDirectory("native-scan-");
+  const scan = {
+    includeDependencies: true,
+    mode: "standard",
+    scope: ".",
+    progress: { status: "running" },
+    scanDir: output.path,
+    targetPath: target.path,
+    contract: {
+      scope: {
+        requiredIncludePaths: ["."],
+        requiredExcludePaths: ["excluded"],
+        filePaths: [],
+      },
+    },
+  };
+  for (const [name, prefix] of [
+    ["codec", ""],
+    ["other", "excluded/"],
+  ] as const) {
+    await writeFixture(
+      target.path,
+      prefix + "node_modules/" + name + "/package.json",
+      JSON.stringify({ name, version: "1.0.0" }),
+    );
+  }
+  await writeJson(join(target.path, "package-lock.json"), {
+    packages: { "node_modules/missing": { version: "1.0.0" } },
+  });
+  const request = mock(async () =>
+    osvArchive(
+      {
+        id: "GHSA-example",
+        affected: ["codec", "other", "missing"].map((name) => ({
+          package: { ecosystem: "npm", name },
+          versions: ["1.0.0"],
+        })),
+      },
+      {
+        id: "GHSA-no-range",
+        affected: [{ package: { ecosystem: "npm", name: "codec" } }],
+      },
+      {
+        id: "GHSA-stream",
+        aliases: ["CVE-2099-12001"],
+        summary: "Buffer overrun in stream decoder",
+        details: "Only affects streams decoded with allowPartial enabled.",
+        affected: [
+          {
+            package: { ecosystem: "npm", name: "codec" },
+            versions: ["1.0.0"],
+          },
+        ],
+      },
+    ),
+  );
+  const signal = new AbortController().signal;
+  for (const patch of [
+    { mode: "deep" },
+    { scope: "subdir" },
+    { includeDependencies: false },
+  ]) {
+    await expect(
+      prepareDependencyReview({ ...scan, ...patch }, signal, request),
+    ).rejects.toThrow();
+  }
+  expect(request).not.toHaveBeenCalled();
+  await prepareDependencyReview(scan, signal, request);
+  await prepareDependencyReview(scan, signal, request);
+  expect(request).toHaveBeenCalledTimes(1);
+  const dir = join(output.path, "dependency-review");
+  const saved = await readJson<{
+    index: { file: string; catalog: string }[];
+    inconclusiveFile: string;
+  }>(join(dir, "index.json"));
+  expect(saved).toMatchObject({
+    versions: 2,
+    matched: 2,
+    missing: [expect.objectContaining({ name: "missing" })],
+    index: [{ key: "npm:codec", records: 2 }],
+    inconclusive: 1,
+  });
+  const rows = async (file: string) =>
+    (await readFile(join(dir, file), "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  expect(await rows(saved.inconclusiveFile)).toMatchObject([
+    { key: "npm:codec", version: "1.0.0", id: "GHSA-no-range" },
+  ]);
+  const { file, catalog } = saved.index[0]!;
+  const match = (await rows(catalog)).find((entry) =>
+    entry.summary?.includes("stream decoder"),
+  );
+  expect(match.aliases).toContain("CVE-2099-12001");
+  const row = (await rows(file))[match.line - 1];
+  expect(row.record).toMatchObject({
+    id: match.id,
+    details: expect.stringContaining("allowPartial"),
+  });
+  expect(row.entries[0].pins[0].locations).toEqual([
+    "node_modules/codec/package.json",
+  ]);
+  await using failed = await scopedTemporaryDirectory("native-failed-");
+  await prepareDependencyReview(
+    { ...scan, scanDir: failed.path },
+    signal,
+    async () => new Response(null, { status: 503 }),
+  );
+  expect(
+    await readJson(join(failed.path, "dependency-review", "index.json")),
+  ).toMatchObject({ error: expect.stringContaining("503") });
 });

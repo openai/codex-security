@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -112,6 +113,7 @@ async function attemptLaunch<T>(
   const initial = await captureTarget({ target, tools, git }, [scope]);
   if (!initial)
     throw new Error("Could not snapshot the selected working-tree changes.");
+  const instructions = instructionDigest();
   const { identity } = await recheckScanTarget(
     db,
     { binding, identity: initial, scope, summary: null },
@@ -182,6 +184,7 @@ async function attemptLaunch<T>(
       insertWorkspace(db, submission, JSON.stringify(config));
       scanDir = createScanDirectory(args.scanRoot, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,

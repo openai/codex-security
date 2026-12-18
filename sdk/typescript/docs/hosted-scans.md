@@ -177,8 +177,10 @@ requests without exclusions retain the previous scope shape.
 
 Repository and path scans can start with local changes at the requested commit.
 The manifest records a `git_worktree` target with the revision and snapshot
-digest when those changes affect the snapshot. A detected change during the
-scan still fails the receipt, even when HEAD stays the same.
+digest when those changes affect the snapshot. If files change during the scan,
+the workbench saves a warning. The host can still receive a completed report
+when HEAD matches the requested commit. Findings may reflect local edits.
+Committed diff scans still require a clean checkout.
 
 Every included path must exist at the frozen revision and resolve inside the
 repository before execution. A missing path, including one that exists only in

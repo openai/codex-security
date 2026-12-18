@@ -13,10 +13,13 @@ import {
   checkoutBoundaries,
   enclosingCheckouts,
   filesystemId,
-  gitGeneration,
 } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
-import { repositoryOwner, setupTools } from "./repository-scope";
+import {
+  liveGeneration,
+  repositoryOwner,
+  setupTools,
+} from "./repository-scope";
 import { requireUuid } from "./scan-owner";
 import {
   scanResult,
@@ -81,7 +84,7 @@ export function targetBinding(
   const id = inspected.target?.id ?? stableTargetId(path);
   const root = [...enclosingCheckouts(path)].at(-1) ?? path;
   const live = targetMetadata.isGit
-    ? gitGeneration(path, inspected.git, inspected.stat)
+    ? liveGeneration(database, path, inspected)
     : undefined;
   if (targetMetadata.isGit && !live)
     throw new Error("Cannot establish the selected Git checkout identity.");
