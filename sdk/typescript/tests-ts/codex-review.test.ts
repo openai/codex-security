@@ -646,9 +646,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
   });
-  expect(
-    configArg(session.args, "permissions.codex_security_review"),
-  ).toMatchObject({
+  expect(configArg(session.args, "permissions.codex_security_review")).toEqual({
     extends: ":read-only",
     filesystem: {
       [server.home]: literalDeny,
