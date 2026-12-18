@@ -20,6 +20,7 @@ import {
 } from "../src/dependency-tools.js";
 import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { affectedByFrozenVersion } from "../src/validation/advisory.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -102,6 +103,48 @@ test("matches active OSV advisories at every severity for affected releases only
   ]);
 });
 
+test("matches declared PyPI releases in advisories with both Git and release ranges", async () => {
+  const pkg = { ecosystem: "PyPI", name: "example" } as const;
+  const git = {
+    type: "GIT",
+    repo: "https://example.invalid/repo",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
+  const release = {
+    type: "ECOSYSTEM",
+    events: [{ introduced: "1" }, { fixed: "2" }],
+  };
+  const pins = ["1", "2", "3", "2+private"].map((version) => ({
+    ...pkg,
+    version,
+    locations: [version],
+  }));
+  const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
+  const review = (entry: typeof mixed) =>
+    matchDependencies(pins, new AbortController().signal, async () =>
+      osvArchive({ id: "EXAMPLE", affected: [entry] }),
+    );
+
+  expect(await review(mixed)).toMatchObject({
+    matches: [pins[0], pins[2]],
+    inconclusive: 1,
+  });
+  for (const versions of [[], ["unparseable"]])
+    expect(await review({ ...mixed, versions })).toMatchObject({
+      matches: [pins[0]],
+      inconclusive: 3,
+    });
+  expect(await review({ ...mixed, ranges: [git] })).toMatchObject({
+    matches: [pins[2]],
+    inconclusive: 3,
+  });
+  // A source verdict still requires evaluating the Git range.
+  const frozen = [
+    { id: "EXAMPLE", url: "https://example.invalid", affected: [mixed] },
+  ];
+  expect(affectedByFrozenVersion(pkg, "2", frozen)).toBeUndefined();
+});
+
 test("an explicit OSV match wins even when Maven range comparisons are inconclusive", async () => {
   const pkg = { ecosystem: "Maven", name: "org.example:codec" } as const;
   const pins = ["15.10.12", "15.10.13", "15.10.14"].map((version) => ({
@@ -120,7 +163,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
             ranges: [
               {
                 type: "ECOSYSTEM",
-                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+                events: [{ introduced: "1.9-vendor-2" }, { fixed: "15.10.14" }],
               },
             ],
           },
@@ -130,7 +173,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
   expect(matches).toEqual([pins[0]!]);
   expect(inconclusive).toBe(2);
   expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-  expect(inconclusiveExample).toContain("1.9M1");
+  expect(inconclusiveExample).toContain("1.9-vendor-2");
 });
 
 test("groups aliases only for the same resolved versions", async () => {
