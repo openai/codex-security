@@ -73,7 +73,7 @@ async function replay(
 }
 
 describe("CLI workbench", () => {
-  test("findings list and show resolve parent paths for missing checkouts", async () => {
+  test("findings list resolves parent paths for missing checkouts", async () => {
     await using temp = await scopedTemporaryDirectory("missing-checkout-");
     const moved = join(temp.path, "moved");
     await mkdir(join(moved, "child"), { recursive: true });
@@ -90,19 +90,14 @@ describe("CLI workbench", () => {
       ]);
     }
     for (const [requested, repository] of requests) {
-      const finding = { occurrenceId: "saved" };
-      const read = (...args: string[]) =>
-        readHistory(["findings", ...args], {
-          currentDirectory: temp.path,
-          onWorkbench: (args) => {
-            expect(args[args.indexOf("--repository") + 1]).toBe(repository);
-            return { findings: [finding] };
-          },
-        });
-      expect((await read("list", requested)).repository).toBe(repository);
-      expect(
-        await read("show", finding.occurrenceId, "--repository", requested),
-      ).toEqual({ kind: "scan", finding });
+      const result = await readHistory(["findings", "list", requested], {
+        currentDirectory: temp.path,
+        onWorkbench: (args) => {
+          expect(args[args.indexOf("--repository") + 1]).toBe(repository);
+          return { findings: [] };
+        },
+      });
+      expect(result.repository).toBe(repository);
     }
   });
 

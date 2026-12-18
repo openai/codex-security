@@ -21,13 +21,13 @@ test("Semgrep import advertises its saved report format and native finding JSON 
   });
 });
 
-test("upload reports invalid scanner options in machine output", async () => {
+test("publish validation names the missing CLI options and preserves machine error fields", async () => {
   const args = [
+    "publish",
     "findings",
-    "upload",
     "report.json",
     "--provider",
-    "unknown",
+    "wiz",
     "--repository",
     ".",
     "--dry-run",
@@ -35,12 +35,17 @@ test("upload reports invalid scanner options in machine output", async () => {
   for (const flags of [["--json"], ["--format=jsonl", "--full-output"]]) {
     const cli = createCliTest(main);
     expect(await cli.runCli([...args, ...flags], dependencies())).toBe(2);
+    expect(cli.stderr.text()).toContain(
+      "Missing required option --source-key.",
+    );
     const parsed = JSON.parse(cli.stdout.text());
     const error = flags.includes("--full-output") ? parsed.error : parsed;
     expect(error.code).toBe("VALIDATION_ERROR");
+    expect(error.message).toContain("Missing required option --to.");
+    expect(error.message).toContain("Missing required option --source-key.");
     expect(
       error.fieldErrors.map((field: { path: string }) => field.path),
-    ).toContain("provider");
+    ).toEqual(["to", "sourceKey"]);
   }
 });
 

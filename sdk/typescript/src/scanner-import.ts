@@ -1,17 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
-import {
-  open,
-  readFile,
-  realpath,
-  stat,
-  type FileHandle,
-} from "node:fs/promises";
-import { isAbsolute, posix } from "node:path";
+import { readFile, type FileHandle } from "node:fs/promises";
+import { posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
-import { sameCheckedFileDevice } from "./contract.js";
 import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
@@ -341,49 +334,34 @@ async function loadScannerInput(path: string | FileHandle) {
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
 }
 
-type ScannerSnapshot = { read: typeof loadScannerInput };
+type ScannerSnapshot = {
+  path: string;
+  input?: Awaited<ReturnType<typeof loadScannerInput>>;
+};
 const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 
-// A pipe or unlinked descriptor can supply bytes without a persistent name.
-async function namedReportPath(path: string, file: FileHandle) {
-  const resolved = await realpath(path).catch(() => null);
-  if (!resolved || !isAbsolute(resolved)) return null;
-  const metadata = await stat(resolved, { bigint: true }).catch(() => null);
-  if (!metadata) return null;
-  const opened = await file.stat({ bigint: true });
-  const checked = { path: resolved, metadata };
-  const matches = await sameCheckedFileDevice(file, checked, opened).catch(
-    () => false,
-  );
-  return matches ? resolved : null;
-}
-
-/** @internal Detect, infer the source and prepare evidence from the same export. */
+/** Keep detection and the selected reader on one decompressed input, including for pipes. */
 export async function withScannerInput<T>(
   path: string,
-  prepare: (sourcePath: string | null) => Promise<T>,
+  prepare: () => Promise<T>,
 ): Promise<T> {
-  const selected = await open(path, "r");
-  let input: ReturnType<typeof loadScannerInput> | undefined;
   const snapshot: ScannerSnapshot = {
-    read: (file) =>
-      file === path
-        ? (input ??= loadScannerInput(selected))
-        : loadScannerInput(file),
+    path,
+    input: await loadScannerInput(path),
   };
   try {
-    const sourcePath = await namedReportPath(path, selected);
-    return await activeReport.run(snapshot, prepare, sourcePath);
+    return await activeReport.run(snapshot, prepare);
   } finally {
-    // A detached task may retain the async context after preparation returns.
-    snapshot.read = loadScannerInput;
-    await selected.close();
+    // Detached tasks may keep the async context after preparation.
+    delete snapshot.input;
   }
 }
 
 function readScannerInput(path: string | FileHandle) {
-  const read = activeReport.getStore()?.read ?? loadScannerInput;
-  return read(path);
+  const snapshot = activeReport.getStore();
+  return snapshot?.path === path && snapshot.input
+    ? snapshot.input
+    : loadScannerInput(path);
 }
 
 export async function readScannerBytes(

@@ -141,18 +141,13 @@ type Occurrence = {
 
 type Group = {
   latest: Occurrence;
-  selected?: Occurrence;
   decision?: Occurrence;
   count: number;
   findingIds: Set<string>;
   scans: Map<string, string>;
 };
 
-export function findingGroups(
-  database: DatabaseSync,
-  scope?: ScanFilter,
-  occurrenceId?: string,
-) {
+export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const index = indexedScans(scope);
   const times = new Map<string, string>();
   const compare = (a: string, b: string) => {
@@ -220,7 +215,6 @@ export function findingGroups(
       };
       groups.set(key, group);
     }
-    if (entry.id === occurrenceId) group.selected = entry;
     group.count++;
     group.findingIds.add(entry.finding);
     group.scans.set(entry.scanId, entry.started);

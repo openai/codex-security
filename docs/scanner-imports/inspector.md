@@ -60,7 +60,7 @@ ARN-only findings, add `--inspector-project-arn FULL_PROJECT_ARN` using the ARN
 you independently matched to that URL.
 
 ```sh
-cs findings import "$report" \
+codex-security publish findings "$report" --to local --repository . \
   --provider inspector --source-repository-url https://github.com/example/project \
   --source-key inspector/account-alias/us-east-1/example/project \
   --dry-run --format json
@@ -73,9 +73,7 @@ To save the selected findings in your local workbench, remove `--dry-run` and co
 
 <a id="publish-to-your-cloud-inbox"></a>
 
-<a id="publish-to-cloud"></a>
-
-### Upload to Cloud
+### Publish to Cloud
 
 Preview the same file and source key using the connected repository URL.
 If the local preview required a project ARN, add
@@ -83,7 +81,7 @@ If the local preview required a project ARN, add
 
 ```sh
 repo=https://github.com/example/project
-cs findings upload "$report" --repository "$repo" \
+codex-security publish findings "$report" --to cloud --repository "$repo" \
   --provider inspector --source-repository-url "$repo" \
   --source-key inspector/account-alias/us-east-1/example/project \
   --dry-run --format json

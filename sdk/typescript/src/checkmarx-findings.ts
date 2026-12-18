@@ -26,5 +26,3 @@ export async function readCheckmarxFindings(
     "Expected a Checkmarx One CLI JSON report or a CxSAST XML report.",
   );
 }
-
-export { reportEncoding as checkmarxReportEncoding };

@@ -1,4 +1,4 @@
-import { checkmarxReportEncoding } from "./checkmarx-findings.js";
+import { reportEncoding } from "./checkmarx-encoding.js";
 import { continuumIssueFormat } from "./continuum-findings.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFindingsReader } from "./external-findings-read.js";
@@ -169,7 +169,7 @@ export async function detectScannerProvider(
   signal?.throwIfAborted();
   const bytes = await readScannerBytes(file);
   signal?.throwIfAborted();
-  const encoding = checkmarxReportEncoding(bytes);
+  const encoding = reportEncoding(bytes);
   const contents = new TextDecoder(encoding, { fatal: true })
     .decode(bytes)
     .trimStart();

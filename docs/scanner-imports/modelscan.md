@@ -8,7 +8,7 @@ From the checkout root, set `REPORT` to the report path and `SOURCE_REPOSITORY_U
 to a Git fetch remote’s HTTP(S) URL. The report needs a relative `input_path`.
 
 ```sh
-codex-security findings import "$REPORT" --provider modelscan \
+codex-security publish findings "$REPORT" --provider modelscan --to local \
   --repository . --source-repository-url "$SOURCE_REPOSITORY_URL" \
   --source-key example/project/models --dry-run --format json
 ```

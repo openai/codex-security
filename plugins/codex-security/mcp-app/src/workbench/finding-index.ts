@@ -28,7 +28,6 @@ type Filters = {
   targetId?: string;
 };
 export type GlobalFindings = Filters & {
-  occurrenceId?: string;
   severity?: string;
   repository?: string;
 };
@@ -124,7 +123,7 @@ export async function listGlobalFindings(
       throw new Error(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
-    const index = findingGroups(database, scope, request.occurrenceId);
+    const index = findingGroups(database, scope);
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
     registerScanTime(database, decoder);
@@ -159,15 +158,11 @@ export async function listGlobalFindings(
       JSON.parse(String(description.get(id)!.details));
     const selected = [];
     for (const group of index.groups.values()) {
-      // Keep triage and scan membership group-wide when showing a past occurrence.
-      const occurrence =
-        request.occurrenceId === undefined ? group.latest : group.selected;
-      if (!occurrence) continue;
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
-      if (request.severity && request.severity !== occurrence.severity)
+      if (request.severity && request.severity !== group.latest.severity)
         continue;
-      const item = query ? details(occurrence.id) : undefined;
+      const item = query ? details(group.latest.id) : undefined;
       if (item) {
         const found = matches(
           query,
@@ -178,20 +173,20 @@ export async function listGlobalFindings(
         );
         if (!found) continue;
       }
-      selected.push({ group, occurrence, item, status });
+      selected.push({ group, item, status });
     }
     selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
-        rank(a.occurrence.severity) - rank(b.occurrence.severity) ||
-        index.compare(b.occurrence.created, a.occurrence.created) ||
-        compareCodePoints(a.occurrence.id, b.occurrence.id),
+        rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
+        index.compare(b.group.latest.created, a.group.latest.created) ||
+        compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
     const findings = selected
       .slice(offset, offset + limit)
-      .map(({ group, occurrence, item = details(occurrence.id), status }) => {
-        const { decision } = group;
-        const last = latestScan.get(scope ? "" : occurrence.generation);
+      .map(({ group, item = details(group.latest.id), status }) => {
+        const { latest, decision } = group;
+        const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
             index.compare(a, b) || compareCodePoints(idA, idB),
@@ -199,24 +194,24 @@ export async function listGlobalFindings(
         const decided = decision?.decided;
         const updatedAt =
           decided &&
-          (index.compare(decided, occurrence.updated) ||
-            compareCodePoints(decided, occurrence.updated)) > 0
+          (index.compare(decided, latest.updated) ||
+            compareCodePoints(decided, latest.updated)) > 0
             ? decided
-            : occurrence.updated;
+            : latest.updated;
         return {
           ...item,
           title: truncateUtf8(item.title, 512),
           summary: truncateUtf8(item.summary, 2000),
           severity: { level: item.severity },
           confirmedInLatestScan: last !== undefined && group.scans.has(last),
-          createdAt: occurrence.created,
-          findingId: occurrence.finding,
+          createdAt: latest.created,
+          findingId: latest.finding,
           knownSince: scans[0][1],
           knownScanIds: scans.map(([id]) => id),
           matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
           occurrenceCount: group.count,
-          occurrenceId: occurrence.id,
-          scanId: occurrence.scanId,
+          occurrenceId: latest.id,
+          scanId: latest.scanId,
           status,
           updatedAt,
         };

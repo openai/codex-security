@@ -1,4 +1,3 @@
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
 import { isDeepStrictEqual } from "node:util";
 import cloudSchema from "../schemas/external-findings.schema.json" with { type: "json" };
 import { CodexSecurityError } from "./errors.js";
@@ -76,11 +75,7 @@ function cloudSelection(
     read: metadata?.excluded.length ?? 0,
     findings: [],
     excluded: [...(metadata?.excluded ?? [])],
-    report:
-      metadata?.report ??
-      (rows[0]?.provider === "crowdstrike"
-        ? { format: crowdstrikeReportFormat }
-        : undefined),
+    report: metadata?.report,
   };
   const skipped = new Set(selected.excluded.map((item) => item.position));
   let position = 0;
@@ -118,7 +113,6 @@ function cloudSelection(
 function receiptRecorder(
   rows: StoredExternalFinding[],
   dependencies: Dependencies,
-  localId: (cloudId: string) => string,
 ): WorkbenchPublication["record"] {
   const repository = rows[0]!.repository;
   const pins = new Map(
@@ -136,7 +130,7 @@ function receiptRecorder(
     if (privateJobId) {
       for (const finding of findings)
         entries.push({
-          ...pins.get(localId(finding.source_finding_id))!,
+          ...pins.get(finding.source_finding_id)!,
           receiptId: privateJobId,
           outcome: "private_job",
         });
@@ -144,7 +138,7 @@ function receiptRecorder(
     for (const { receipt, saved } of receipts)
       for (const item of saved)
         entries.push({
-          ...pins.get(localId(item.expected.source_finding_id))!,
+          ...pins.get(item.expected.source_finding_id)!,
           receiptId: receipt.id,
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,
@@ -199,34 +193,6 @@ export async function prepareStoredFindingsPublication(
   options: { repository: string },
   dependencies: Dependencies = {},
 ): Promise<StoredFindingsPublication> {
-  return prepareGroups(selection, options, dependencies);
-}
-
-/** CLI previews one saved source and needs the original report if all rows are excluded. */
-export async function prepareStoredImportPublication(
-  selection: { repository: string; importId: string },
-  options: { repository: string },
-  dependencies: Dependencies,
-) {
-  const { groups } = await prepareGroups(
-    selection,
-    options,
-    dependencies,
-    true,
-  );
-  if (groups.length !== 1)
-    throw new CodexSecurityError(
-      "A saved import must contain exactly one source.",
-    );
-  return groups[0]!;
-}
-
-async function prepareGroups(
-  selection: LocalExternalFindingSelection,
-  options: { repository: string },
-  dependencies: Dependencies,
-  requirePublishable = false,
-) {
   const { importId } = selection;
   const stored = await selectLocalExternalFindings(selection, dependencies);
   const groups: StoredFindingsPublicationGroup[] = [];
@@ -238,13 +204,10 @@ async function prepareGroups(
     const { provider, sourceKey, repository } = rows[0]!;
     if (!cloudProvider(provider)) {
       const reason = `The Cloud import contract does not support provider ${JSON.stringify(provider)}.`;
-      if (requirePublishable) throw new CodexSecurityError(reason);
       for (const row of rows) excluded.push({ ...reference(row), reason });
       continue;
     }
     const findings = rows.map(({ id, version }) => ({ id, version }));
-    const localSourceIds = new Map<string, string>();
-    const localId = (id: string) => localSourceIds.get(id) ?? id;
     let prepared: PreparedExternalPublication;
     try {
       prepared = await prepareSource(
@@ -254,23 +217,21 @@ async function prepareGroups(
         {
           checkout: repository,
           findings,
-          localSourceIds,
-          record: receiptRecorder(rows, dependencies, localId),
+          record: receiptRecorder(rows, dependencies),
         },
         importId === undefined ? undefined : stored,
       );
     } catch (error) {
       if (
-        requirePublishable ||
         !(error instanceof NoPublishableFindingsError) ||
         externalImportDisposition(error.selection) === "failed"
       )
         throw error;
-      appendExclusions(rows, error.selection, localId);
+      appendExclusions(rows, error.selection);
       continue;
     }
     const { preview } = prepared;
-    appendExclusions(rows, preview, localId);
+    appendExclusions(rows, preview);
     const first = groups[0]?.preview;
     if (
       first &&
@@ -302,10 +263,9 @@ async function prepareGroups(
   function appendExclusions(
     rows: StoredExternalFinding[],
     projected: ExternalFindings,
-    localId: (cloudId: string) => string,
   ) {
     const accepted = new Set(
-      projected.findings.map((f) => localId(f.source_finding_id)),
+      projected.findings.map((f) => f.source_finding_id),
     );
     const reasons = new Map(
       projected.excluded.map((f) => [f.source_finding_id, f.reason]),

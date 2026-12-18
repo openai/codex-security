@@ -1,29 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
-import { readRegularInputFile } from "./prompt-files.js";
-import {
-  requireOutputDirectoryOwnership,
-  validatePreparedOutputDir,
-} from "./runtime.js";
+import { validatePreparedOutputDir } from "./runtime.js";
 import { withSqliteLock } from "./sqlite.js";
 import { nullIfMissingFile } from "./targets.js";
-
-export async function readTrustedStateFile(
-  path: string,
-  metadata?: BigIntStats,
-): Promise<string> {
-  metadata ??= await lstat(path, { bigint: true });
-  requireOutputDirectoryOwnership({ uid: Number(metadata.uid) }, path);
-  if (
-    metadata.nlink !== 1n ||
-    (process.platform !== "win32" && metadata.mode & 0o022n)
-  )
-    throw new CodexSecurityError("Untrusted state file.");
-  return readRegularInputFile(path, null, metadata);
-}
 
 export async function writeAtomicJson(
   path: string,

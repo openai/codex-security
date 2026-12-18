@@ -95,9 +95,9 @@ const IMPORT_CHOICES: Row[] = Object.entries({
   "CLI, API, or MCP source":
     "Ask Codex to import findings with the publish-findings skill.",
   "Workbench findings":
-    "Use findings upload --import-id ID --repository REPO to upload a stored import.",
+    "Ask Codex to publish a stored import or selected versions of its findings.",
   "Saved vendor report":
-    "See findings import --help to save locally or findings upload --help to send to Cloud.",
+    "Run codex-security publish findings --help for local import and publication options.",
   "Codex Security CSV or JSON":
     "Run codex-security scan import --help to add the export to local scan history.",
 }).map(([label, description]) => ({ label, description }));

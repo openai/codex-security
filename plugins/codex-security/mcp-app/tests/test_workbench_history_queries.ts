@@ -304,13 +304,6 @@ for (const matched of [false, true])
       assert.equal(found.scanId, ids[0]);
       assert.deepEqual(found.knownScanIds, ids.slice(0, 2));
       assert.equal(found.confirmedInLatestScan, true);
-      const inspect = async (occurrenceId: string) =>
-        (await findings({ targetId: "target0", occurrenceId })).findings;
-      const [prior] = await inspect("occurrence-1");
-      assert.equal(prior.scanId, ids[1]);
-      assert.equal(prior.occurrenceId, "occurrence-1");
-      assert.deepEqual(prior.knownScanIds, found.knownScanIds);
-      assert.deepEqual(await inspect("occurrence-2"), []);
       db.exec(
         "DELETE FROM scan_comparison_matches; DELETE FROM finding_occurrences WHERE id='occurrence-1'",
       );

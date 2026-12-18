@@ -8,7 +8,7 @@ import {
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { localOnlyPreview } from "./support/scanner-import.js";
+import { localOnlyPreview } from "./support/local-only-import.js";
 
 const source = {
   provider: "modelscan",

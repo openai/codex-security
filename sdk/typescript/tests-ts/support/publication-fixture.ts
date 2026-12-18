@@ -99,7 +99,6 @@ async function fixture(
     loseResponse: false,
     brokenReadback: false,
     throttle: false,
-    mediaType: "application/json",
     catalogReads: 0,
     catalogHeaders: {} as Record<string, string>,
     sourceLookups: [] as string[],
@@ -117,7 +116,7 @@ async function fixture(
     import_environment_id: state.environmentId,
   });
   function json(response: ServerResponse, value: unknown, status = 200) {
-    response.writeHead(status, { "Content-Type": state.mediaType });
+    response.writeHead(status, { "Content-Type": "application/json" });
     response.end(JSON.stringify(value));
   }
   const server = createServer(async (incoming, response) => {
@@ -132,18 +131,6 @@ async function fixture(
           401,
         );
       const url = new URL(incoming.url!, "http://localhost");
-      if (
-        state.mediaType !== "application/json" &&
-        (url.pathname.includes("/external/v2/") ||
-          incoming.headers.accept?.split(",", 1)[0] !== state.mediaType ||
-          (incoming.method === "POST" &&
-            incoming.headers["content-type"] !== state.mediaType))
-      )
-        return json(
-          response,
-          { error: { message: "Unsupported representation" } },
-          406,
-        );
       if (url.pathname.endsWith("/repositories")) {
         state.catalogReads++;
         for (const [name, value] of Object.entries(state.catalogHeaders))
@@ -347,9 +334,11 @@ async function fixture(
     cloudFetch: transport,
   };
   const commandFor = (provider: ExternalPublicationOptions["provider"]) => [
+    "publish",
     "findings",
-    "upload",
     file,
+    "--to",
+    "cloud",
     "--repository",
     options.repository,
     "--provider",

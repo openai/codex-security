@@ -1,4 +1,3 @@
-import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
 import { isNumberObject } from "node:util/types";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
@@ -7,63 +6,10 @@ import type {
   ExternalFindingEvidence,
   FindingImportRequest,
   FindingImportReceipt,
-  Provider,
   ImportRepositoryPage,
   SourceReportPage,
   SourceReport,
 } from "./external-import-models.js";
-
-export function addSourceFindingId(
-  ids: Set<string>,
-  provider: string | undefined,
-  id: string,
-) {
-  // Older Tenzai previews preserve the original UUID spelling.
-  const key = provider === "tenzai" ? id.toLowerCase() : id;
-  if (ids.has(key))
-    throw new CodexSecurityError(
-      `Duplicate source finding id ${JSON.stringify(id)}.`,
-    );
-  ids.add(key);
-}
-
-export const SCANNER_IMPORT_MEDIA_TYPE =
-  "application/vnd.openai.codex-security.scanner-imports.v1+json";
-
-// Older deployments support only JSON for the original providers.
-const legacyAccept = SCANNER_IMPORT_MEDIA_TYPE + ", application/json;q=0.9";
-
-export function scannerImportAccept(provider: Provider) {
-  return ["armorcode", "crowdstrike", "tenable", "tenzai"].includes(provider)
-    ? SCANNER_IMPORT_MEDIA_TYPE
-    : legacyAccept;
-}
-
-/** Pin the first catalog page's representation for pagination and publication. */
-export function negotiateScannerImportMedia(
-  response: Response,
-  accept: string,
-) {
-  const selected = response.headers
-    .get("Content-Type")
-    ?.split(";", 1)[0]
-    ?.trim()
-    .toLowerCase();
-  if (
-    (selected === SCANNER_IMPORT_MEDIA_TYPE ||
-      selected === "application/json") &&
-    (accept === selected || accept === legacyAccept)
-  )
-    return selected;
-  throw new CodexSecurityError(
-    "Cloud returned an unexpected scanner import representation.",
-  );
-}
-
-export function checkScannerImportMedia(response: Response, expected: string) {
-  if (expected === SCANNER_IMPORT_MEDIA_TYPE)
-    negotiateScannerImportMedia(response, expected);
-}
 
 const ajv = new Ajv2020({
   strict: false,

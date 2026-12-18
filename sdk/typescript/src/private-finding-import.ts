@@ -1,4 +1,3 @@
-import { checkScannerImportMedia } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
 import { z } from "zod";
@@ -338,11 +337,7 @@ export function privateImportClient(
   fetch: (url: string, options: RequestInit) => Promise<Response>,
   signal?: AbortSignal,
 ) {
-  async function request(
-    path: string,
-    body?: FormData | string,
-    mediaType = "application/json",
-  ) {
+  async function request(path: string, body?: FormData | string) {
     const timeout = AbortSignal.timeout(body === undefined ? 30_000 : 60_000);
     const response = await fetch(`${base}${path}`, {
       method: body === undefined ? "GET" : "POST",
@@ -351,8 +346,10 @@ export function privateImportClient(
       headers: {
         Authorization: `Bearer ${credentials.access_token}`,
         "ChatGPT-Account-ID": credentials.account_id,
-        Accept: mediaType,
-        ...(typeof body === "string" ? { "Content-Type": mediaType } : {}),
+        Accept: "application/json",
+        ...(typeof body === "string"
+          ? { "Content-Type": "application/json" }
+          : {}),
       },
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
@@ -370,7 +367,6 @@ export function privateImportClient(
         `Private import failed (HTTP ${response.status}): ${detail?.message ?? detail?.code ?? response.statusText}`,
       );
     }
-    checkScannerImportMedia(response, mediaType);
     return response;
   }
   return {
@@ -437,16 +433,14 @@ export function privateImportClient(
         repository: { id: string; repo_connector_id: string };
         jobId?: string;
         jobApiVersion?: PrivateJobVersion;
-        mediaType: string;
       },
       accepted: (id: string) => Promise<void>,
     ) {
       const prefix = input.jobApiVersion ? `/v${input.jobApiVersion}` : "";
       const jobs = prefix + "/finding-imports/jobs";
-      const { mediaType } = input;
       let id = input.jobId;
       let response = id
-        ? await request(`${jobs}/${id}`, undefined, mediaType)
+        ? await request(`${jobs}/${id}`)
         : await request(
             jobs,
             JSON.stringify({
@@ -467,7 +461,6 @@ export function privateImportClient(
                 },
               ],
             }),
-            mediaType,
           );
       for (;;) {
         const job = jobSchema.parse(await response.json());
@@ -494,7 +487,7 @@ export function privateImportClient(
           Math.max(retry ?? 0, (job.poll_after_seconds ?? 1) * 1000),
           signal,
         );
-        response = await request(`${jobs}/${id}`, undefined, mediaType);
+        response = await request(`${jobs}/${id}`);
       }
     },
   };

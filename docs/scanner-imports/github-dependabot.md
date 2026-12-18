@@ -52,7 +52,7 @@ the original filters. [Dependabot alerts endpoint](https://docs.github.com/en/re
 ### Preview the report
 
 ```sh
-cs findings import "$report" \
+codex-security publish findings "$report" --to local --repository . \
   --provider github --source-key "$source_key" --dry-run --format json
 ```
 
@@ -61,7 +61,7 @@ cs findings import "$report" \
 Check the alert numbers, packages and manifest paths. The repository must
 match a configured network remote when available. If the checkout has only
 filesystem remotes or no remote, verify the export belongs to it. Then
-[save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

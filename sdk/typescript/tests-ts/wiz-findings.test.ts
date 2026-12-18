@@ -896,7 +896,7 @@ test("failed CLI preparations keep diagnostics with output filters and full outp
     ok: false,
     error: { code: "IMPORT_FAILED" },
     data: { status: "failed" },
-    meta: { command: "findings upload" },
+    meta: { command: "publish findings" },
   });
   for (const flags of [[], ["--format", "yaml"]])
     expect(
