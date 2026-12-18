@@ -2,7 +2,7 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import { isRecord } from "./record.js";
 import { parseNodeLockfiles, scaInputBasename } from "./sca-inputs.js";
-import { relativePathIsOutside } from "./targets.js";
+import { isWithin } from "./trusted-executable.js";
 import type { ScaPackageContext, ScaResult } from "./sca-types.js";
 
 interface Package {
@@ -21,7 +21,7 @@ const dependencyFields = [
 
 async function readLocalFile(path: string, repository: string) {
   const canonical = await realpath(path);
-  if (relativePathIsOutside(relative(repository, canonical))) return null;
+  if (!isWithin(repository, canonical)) return null;
   if (!(await stat(canonical)).isFile()) return null;
   return readFile(canonical, "utf8");
 }
@@ -33,7 +33,7 @@ async function readPackage(
 ): Promise<Package | null> {
   try {
     const directory = await realpath(path);
-    if (relativePathIsOutside(relative(repository, directory))) return null;
+    if (!isWithin(repository, directory)) return null;
     const content = await readLocalFile(
       join(directory, "package.json"),
       repository,
@@ -76,14 +76,14 @@ async function resolvePackage(
   repository: string,
 ): Promise<Package | null> {
   let directory = from;
-  while (!relativePathIsOutside(relative(repository, directory))) {
+  while (isWithin(repository, directory)) {
     if (basename(directory) === "node_modules") {
       directory = dirname(directory);
       continue;
     }
     const modules = join(directory, "node_modules");
     const candidate = join(modules, name);
-    if (relativePathIsOutside(relative(modules, candidate))) return null;
+    if (!isWithin(modules, candidate)) return null;
     try {
       await lstat(candidate);
       // A nearer installed package shadows hoisted copies even when its
