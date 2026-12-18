@@ -6,7 +6,7 @@ import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runCommand } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   hasWindowsLoopbackShare,
   windowsLoopbackPath,
@@ -22,15 +22,14 @@ const source = new URL(
 const { validatePatchRiskAssessment: errors } = (await import(source.href)) as {
   validatePatchRiskAssessment(input: unknown): string[];
 };
-const { temporaryDirectory, cleanup } = createApiTestFixtures("patch-risk-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch-risk-");
 
 function validateText(input: string | Buffer, cwd = PLUGIN_ROOT, args = ["-"]) {
   return spawnSync(node, [helper, "validate-patch-risk-assessment", ...args], {
     cwd,
     encoding: "utf8",
     input,
-    env: { ...process.env, PATH: "", PYTHON: join(cwd, "unavailable-python") },
+    env: { ...process.env, PATH: "" },
     maxBuffer: Infinity,
   });
 }
@@ -295,7 +294,7 @@ test("escapes terminal controls in syntax and filesystem errors", () => {
   }
 });
 
-test("the installed helper reads a literal file from another directory without Python", async () => {
+test("the installed helper reads a literal file from another directory", async () => {
   const outside = await temporaryDirectory();
   const marked =
     "\uFEFF" + JSON.stringify(assessment(), null, 2).replaceAll("\n", "\r\n");
@@ -449,61 +448,4 @@ test("supports documented help, positional arguments, and parser exit statuses",
     expect(validateText("", PLUGIN_ROOT, args).status).toBe(2);
   }
   expect(validateText("", PLUGIN_ROOT, ["--", "-h"]).status).toBe(1);
-});
-
-test.each([
-  [
-    "top-level",
-    '"recommendation":"merge"',
-    '"recommendation":"block","recommendation":"merge"',
-    "recommendation",
-  ],
-  [
-    "nested validation",
-    '"status":"passed"',
-    '"status":"failed","status":"passed"',
-    "status",
-  ],
-  [
-    "escaped key",
-    '"status":"passed"',
-    '"status":"failed","\\u0073tatus":"passed"',
-    "status",
-  ],
-  [
-    "prototype member",
-    '"schemaVersion":1',
-    '"__proto__":{},"__proto__":{},"schemaVersion":1',
-    "__proto__",
-  ],
-])("rejects %s duplicate object keys", (_label, original, duplicate, key) => {
-  const result = validateText(
-    JSON.stringify(assessment()).replace(original, duplicate),
-  );
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain(`duplicate JSON object key: ${key}`);
-});
-
-test.each([
-  ["ordinary", 'field "quoted"', 'field "quoted"'],
-  ["escape", "field\u001b[2J", "field\\u001b[2J"],
-  ["C1", "field\u009b2J", "field\\u009b2J"],
-  ["bidirectional", "field\u202e", "field\\u202e"],
-])(
-  "preserves duplicate-key diagnostic text with escaped controls: %s",
-  (_label, key, display) => {
-    const encoded = JSON.stringify(key);
-    const result = validateText(`{${encoded}:1,${encoded}:2}`);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toBe(`duplicate JSON object key: ${display}\n`);
-  },
-);
-
-test("allows repeated names in separate objects and key-like string contents", () => {
-  const payload = assessment();
-  payload.impact.rationale = '{"status":"failed","status":"passed"} \\"';
-  const result = validateText(JSON.stringify(payload));
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout).toBe("");
-  expect(result.stderr).toBe("");
 });

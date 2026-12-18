@@ -225,7 +225,6 @@ const patchFile = "src/finding-1.ts";
 
 export function dependencies(
   options: {
-    bulkScan?: MainDependencies["bulkScan"];
     onConfig?: (config: CodexSecurityConfig) => void;
     onTurn?: (repository: string, options: ScanOptions) => void;
     onRun?: () => void;
@@ -233,13 +232,12 @@ export function dependencies(
     onClose?: () => void | Promise<void>;
     onValidate?: (options: ValidationOptions) => Promise<ValidationResult>;
     onCodex?: OnCodex;
-    manualCodexPreparation?: boolean;
     linearClient?: MainDependencies["linearClient"];
     importGitHubAlerts?: MainDependencies["importGitHubAlerts"];
     importGitHubAdvisories?: MainDependencies["importGitHubAdvisories"];
     onRepositoryCommand?: (
       ...arguments_: Parameters<MainDependencies["runRepositoryCommand"]>
-    ) => string | undefined | Promise<string | undefined>;
+    ) => string | Promise<string>;
     onWorkbench?: (
       args: readonly string[],
       input?: string,
@@ -318,39 +316,14 @@ export function dependencies(
       signals.remove(signal, listener),
     writeSynchronously: (stream, value) => stream.write(value),
     forceExit: () => {},
-    runCodex: async (...args) => {
-      // Simple model doubles are ready immediately; native fixtures own preparation.
-      if (!options.manualCodexPreparation)
-        await args[1]?.appServer?.onBeforeTurn?.();
-      return (await options.onCodex?.(...args)) ?? 0;
-    },
-    runRepositoryCommand: async (command, args, repository, commandOptions) => {
-      const overridden = await options.onRepositoryCommand?.(
+    runCodex: async (...args) => (await options.onCodex?.(...args)) ?? 0,
+    runRepositoryCommand: async (command, args, repository, commandOptions) =>
+      (await options.onRepositoryCommand?.(
         command,
         args,
         repository,
         commandOptions,
-      );
-      if (overridden !== undefined) return overridden;
-      const output =
-        command === "gh" && args[0] === "pr" && args[1] === "list"
-          ? "[]"
-          : command === "git" && args.includes("--absolute-git-dir")
-            ? (commandOptions?.environment?.["GIT_DIR"] ??
-              commandOptions?.directory ??
-              repository)
-            : args.includes("--name-only")
-              ? (
-                  options.result?.findings.findings.flatMap((finding) =>
-                    finding.locations.map((location) => location.path),
-                  ) ?? ["src/finding-1.ts"]
-                ).join("\0") + "\0"
-              : "";
-      return commandOptions?.encoding === "base64"
-        ? Buffer.from(output).toString("base64")
-        : output;
-    },
-    ...(options.bulkScan === undefined ? {} : { bulkScan: options.bulkScan }),
+      )) ?? (args.includes("--name-only") ? patchFile + "\0" : ""),
     ...(options.linearClient === undefined
       ? {}
       : { linearClient: options.linearClient }),

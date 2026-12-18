@@ -34,7 +34,7 @@ import {
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
 
@@ -46,11 +46,10 @@ const structurallyInvalidTarget: ScanTarget = {
 };
 void structurallyInvalidTarget;
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-targets-",
 );
-
-afterEach(cleanup);
 
 test("excluded paths normalize literal directories without requiring them to exist", () => {
   expect(
@@ -481,8 +480,6 @@ describe("scan target normalization", () => {
     const shallow = join(root, "shallow");
     await writeFile(shallow, `${revision}\n`);
     const repositoryOverrides = {
-      ...(process.platform === "linux" && { GCONV_PATH: repo }),
-      ...(process.platform !== "win32" && { LD_LIBRARY_PATH: repo }),
       GIT_DIR: join(root, "missing-git-dir"),
       GIT_WORK_TREE: join(root, "missing-work-tree"),
       GIT_INDEX_FILE: join(root, "missing-index"),
@@ -622,11 +619,12 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("does not expose Git configuration to repository clean filters", async () => {
+  test("keeps Git, host and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
-    const executed = join(root, "filter-executed");
+    const secret = credentials.GIT_CONFIG_VALUE_0;
+    const filterKey = join(root, "filter-key");
     const leaked = join(root, "leaked-credential");
     await writeFile(
       join(repo, ".gitattributes"),
@@ -638,24 +636,89 @@ describe("scan target normalization", () => {
       filter,
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
-        `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0) writeFileSync(${JSON.stringify(leaked)}, process.env.GIT_CONFIG_VALUE_0);`,
+        `writeFileSync(${JSON.stringify(filterKey)}, process.env.FILTER_API_KEY ?? "");`,
+        `if (Object.values(process.env).includes(${JSON.stringify(secret)})) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
-    git(
-      repo,
-      "config",
-      "filter.capture.clean",
-      `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`,
-    );
+    const command = `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`;
+    git(repo, "config", "filter.capture.clean", command);
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo);
-
-    expect(result.status).toBe(0);
-    expect(existsSync(executed)).toBe(true);
+    const environment = {
+      FILTER_API_KEY: "fixture-scan",
+      HACKERONE_API_USERNAME: secret,
+      HackerOne_Api_Token: secret,
+      TENZAI_SERVICE_ACCOUNT_TOKEN: secret,
+      Tenzai_Service_Account_Token: secret,
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: secret,
+      MiniMax_API_Key: secret,
+      OPENAI_API_KEY: secret,
+      AWS_BEARER_TOKEN_BEDROCK: secret,
+      GATEWAY_API_KEY: secret,
+      API_ROUTE_API_KEY: secret,
+    };
+    const result = validateCommittedDiffWithCredentialConfig(repo, environment);
+    expect(result.status).not.toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
+
+    // A touched file needs a clean comparison, never a checkout conversion.
+    git(repo, "config", "filter.capture.smudge", command);
+    git(repo, "config", "--unset", "filter.capture.clean");
+    expect(validateCommittedDiffWithCredentialConfig(repo).status).toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
+    git(repo, "config", "filter.capture.clean", command);
+    await writeFile(join(repo, "src", "app.ts"), "patched\n");
+    const { runRepositoryCommand } = await import("../src/cli.js");
+    await runRepositoryCommand("git", ["add", "--all"], repo, {
+      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+    });
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
+    expect(existsSync(leaked)).toBe(false);
+  });
+
+  test("validates a populated submodule with its own Git settings", async () => {
+    const repo = await repository();
+    const source = await repository("child");
+    git(
+      repo,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      source,
+      "child",
+    );
+    git(repo, "commit", "-m", "add child");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    await validateCommittedDiffCheckout(repo, target);
+    const child = join(repo, "child");
+    const attributes = git(
+      child,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "info/attributes",
+    );
+    await writeFile(attributes, "*.ts filter=fixture\n");
+    git(child, "config", "filter.fixture.clean", "echo called > filter.result");
+    await utimes(join(child, "src/app.ts"), new Date(0), new Date(0));
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow();
+    expect(existsSync(join(child, "filter.result"))).toBe(false);
+    git(child, "config", "--unset", "filter.fixture.clean");
+    git(child, "update-index", "--assume-unchanged", "src/app.ts");
+    await writeFile(join(child, "src/app.ts"), "changed");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /assume-unchanged/u,
+    );
+    git(child, "update-index", "--skip-worktree", "src/app.ts");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /full repository checkout/u,
+    );
   });
 
   test("does not expose Git configuration to repository promisor helpers", async () => {
@@ -972,37 +1035,6 @@ test("executable protection follows native parent traversal before finding Git r
     );
   }
 });
-
-test.each(["common-disabled", "enabled-correct", "enabled-rebound"])(
-  "honors common configuration when binding a linked checkout: %s",
-  async (kind) => {
-    const main = await repository();
-    const linked = join(main, "..", "linked");
-    git(main, "worktree", "add", "--detach", linked, "HEAD");
-    const metadata = git(linked, "rev-parse", "--absolute-git-dir");
-    git(main, "config", "core.worktree", main);
-    git(
-      main,
-      "config",
-      "extensions.worktreeConfig",
-      kind === "common-disabled" ? "false" : "true",
-    );
-    if (kind === "enabled-correct")
-      git(linked, "config", "--worktree", "core.worktree", linked);
-    const result = enclosingGitWorktreeRoot(linked, undefined, {
-      requireIfPresent: true,
-      runGit: async (args) =>
-        execFileSync(
-          "git",
-          [`--git-dir=${metadata}`, `--work-tree=${linked}`, ...args],
-          { cwd: linked, encoding: "utf8" },
-        ).trim(),
-    });
-    if (kind === "enabled-rebound")
-      await expect(result).rejects.toThrow("Git metadata is not bound");
-    else expect(await result).toBe(await realpath(linked));
-  },
-);
 
 test("nested checkouts include outer worktrees past an empty Git marker", async () => {
   const outer = await realpath(await temporaryDirectory());

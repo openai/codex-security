@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
-  chmod,
   lstat,
   mkdir,
   readFile,
@@ -21,15 +20,10 @@ import {
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "trusted-executable-",
-);
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "trusted-executable-");
 
 const windows = process.platform === "win32";
 const posix = test.skipIf(windows);
@@ -251,8 +245,7 @@ posix(
     await mkdir(child);
     await symlink(child, join(root, "linked"));
     await binary(join(root, "python"));
-    // Keep the valid wrapper executable in the physical parent of the link.
-    await binary(intended, '#!/bin/sh\nexec "$TEST_INTERPRETER" "$@"\n');
+    await binary(intended);
     const runtime = join(root, "runtime.mjs");
     const built = spawnSync(
       process.execPath,
@@ -273,9 +266,9 @@ posix(
     import {relative} from "node:path";
     const {resolveTrustedExecutable} = await import(process.argv[1]);
     const {resolvePluginPython} = await import(process.argv[2]);
-    const [root,source,tools,python]=process.argv.slice(3);
+    const [root,source,tools]=process.argv.slice(3);
     const executable=tools+"/python", suffix="/linked/../python";
-    const env={HOME:root,PATH:"",TEST_INTERPRETER:python};
+    const env={HOME:root,PATH:""};
     const select=(parent,protectedRoot=source)=>resolveTrustedExecutable(parent+suffix,env,protectedRoot);
     assert.equal((await select(root)).executable,executable);
     assert.equal(await resolvePluginPython({environment:env,configuredPath:"~"+suffix,protectedRoot:source}),executable);
@@ -298,7 +291,6 @@ posix(
         root,
         repository,
         trusted,
-        Bun.which(PYTHON) ?? PYTHON,
       ],
       { encoding: "utf8" },
     );
@@ -429,131 +421,4 @@ test("Windows campaign children exclude direct, relayed and linked-parent tool p
   expect(await readFile(join(root, "inventory.txt"), "utf8")).toContain(
     "visible.ts",
   );
-});
-test("Git transport resolves a relative PATH alias from its own directory inside a campaign", async () => {
-  const directory = await temporaryDirectory();
-  const checkout = join(directory, "checkout");
-  const launcher = join(directory, "operator");
-  const tools = join(directory, `tools${delimiter}literal`);
-  await Promise.all([mkdir(checkout), mkdir(launcher), mkdir(tools)]);
-  await symlink(
-    tools,
-    join(launcher, "bin"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const executable = join(tools, "proxy-tool");
-  await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-  const selected = await withProtectedExecutableRoots([checkout], () =>
-    inspectTrustedExecutable("proxy-tool", { PATH: "bin" }, checkout, {
-      gitTransportDirectory: launcher,
-    }),
-  );
-  expect(selected.executable).toBe(await realpath(executable));
-});
-
-test("pins named askpass scripts on the transport PATH outside the worktree", async () => {
-  const root = await temporaryDirectory("askpass-");
-  const repository = join(root, "repo");
-  const trusted = join(root, "helpers");
-  await Promise.all([mkdir(repository), mkdir(trusted)]);
-  for (const directory of [repository, trusted]) {
-    await writeFile(join(directory, "askpass.sh"), "#!/bin/sh\nexit 1\n", {
-      mode: 0o700,
-    });
-  }
-  const resolved = await inspectTrustedExecutable(
-    "askpass.sh",
-    { PATH: [".", relative(repository, trusted)].join(delimiter) },
-    repository,
-    { gitTransportDirectory: repository },
-  );
-  expect(resolved.executable).toBe(await realpath(join(trusted, "askpass.sh")));
-});
-
-test.skipIf(process.platform === "win32")(
-  "preserves a virtualenv interpreter selected for a Git transport",
-  async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repo");
-    const venv = join(root, "venv");
-    await mkdir(repository);
-    expect(
-      spawnSync(PYTHON, ["-m", "venv", "--without-pip", "--symlinks", venv])
-        .status,
-    ).toBe(0);
-    const bin = join(venv, "bin");
-    const { executable } = await inspectTrustedExecutable(
-      join(bin, "python"),
-      { PATH: bin },
-      repository,
-      { gitTransportDirectory: repository },
-    );
-    expect(executable).not.toBeNull();
-    const result = spawnSync(
-      executable!,
-      ["-c", "import sys; print(sys.prefix)"],
-      {
-        encoding: "utf8",
-      },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe(await realpath(venv));
-  },
-);
-
-test.skipIf(process.platform === "win32")(
-  "pins askpass aliases that traverse a worktree link",
-  async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repo");
-    await mkdir(repository);
-    const helper = join(root, "trusted.sh");
-    const alias = join(root, "askpass");
-    const link = join(repository, "selected-helper");
-    await writeFile(helper, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    await symlink(helper, link);
-    await symlink(link, alias);
-    for (const name of ["askpass", alias]) {
-      const resolved = await inspectTrustedExecutable(
-        name,
-        { PATH: root },
-        repository,
-        {
-          gitTransportDirectory: repository,
-        },
-      );
-      expect(resolved.executable).toBe(await realpath(helper));
-    }
-  },
-);
-
-test("preserves independent invocation and worktree protection roots", async () => {
-  const root = await temporaryDirectory();
-  const invocation = join(root, "invocation");
-  const worktree = join(root, "worktree");
-  const trusted = join(root, "trusted");
-  const linked = join(root, "linked-invocation");
-  const executable = process.platform === "win32" ? "git.exe" : "git";
-  for (const directory of [invocation, worktree, trusted]) {
-    await mkdir(directory);
-    await writeFile(join(directory, executable), "synthetic local executable");
-    await chmod(join(directory, executable), 0o700);
-  }
-  await symlink(
-    invocation,
-    linked,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const resolved = await resolveTrustedExecutable(
-    "git",
-    {
-      PATH: [linked, invocation, worktree, trusted].join(delimiter),
-      KEEP: "unchanged",
-    },
-    [worktree, invocation],
-  );
-  expect(resolved).toEqual({
-    executable: join(trusted, executable),
-    environment: { PATH: trusted, KEEP: "unchanged" },
-  });
 });

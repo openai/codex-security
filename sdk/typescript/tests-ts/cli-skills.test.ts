@@ -4,6 +4,7 @@ import {
   setCollidingInode,
 } from "./support/colliding-inodes.js";
 import { jsonLines, readJsonLines, writeJson } from "./support/json.js";
+import { paginated } from "./support/linear-pagination.js";
 import { completedMessage } from "./support/usage-rollout.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
@@ -72,17 +73,6 @@ function fixedFindingJson(evidence: string) {
   });
 }
 
-function linearPage<T>(nodes: T[]) {
-  return {
-    nodes: nodes.slice(0, 1),
-    pageInfo: { hasNextPage: nodes.length > 1 },
-    async fetchNext() {
-      this.nodes = nodes;
-      this.pageInfo.hasNextPage = false;
-      return this;
-    },
-  };
-}
 function linearIssue(identifier: string, comments: string[] = []) {
   const url = `https://linear.app/example/issue/${identifier}`;
   return {
@@ -91,7 +81,7 @@ function linearIssue(identifier: string, comments: string[] = []) {
     title: `Fix ${identifier}`,
     description: `Synthetic evidence for ${identifier}`,
     comments: async () =>
-      linearPage(
+      paginated(
         comments.map((body, index) => ({
           body,
           url: `${url}#comment-${index}`,
@@ -114,7 +104,7 @@ describe("CLI skill commands", () => {
     async (_name, response, status) => {
       const directory = await skillState.temporaryDirectory();
       const context =
-        "Deployment: internal service.\nReviewer feedback: check the tenant guard.\n";
+        "Deployment: café \uFFFD.\nReviewer feedback: check the tenant guard.\n";
       const schemaPath = join(directory, "result schema.json");
       await writeFile(join(directory, "context.md"), context);
       await writeJson(schemaPath, {
@@ -184,13 +174,19 @@ describe("CLI skill commands", () => {
     ["--knowledge-base", "missing-directory"],
     ["--output-schema", "missing.json"],
     ["--output-schema", "invalid.json"],
+    ["--output-schema", "latin1.json"],
+    ["--context-file", "latin1.json"],
   ])(
     "rejects unreadable or malformed validation input (%s %s)",
     async (flag, file) => {
       const directory = await skillState.temporaryDirectory();
       await writeFile(join(directory, "invalid.json"), "{invalid");
+      await writeFile(
+        join(directory, "latin1.json"),
+        Buffer.from('{"const":"café"}', "latin1"),
+      );
       const onCodex = mock(() => 0);
-      const { stdout, runCli } = createCliTest(main);
+      const { stdout, stderr, runCli } = createCliTest(main);
       expect(
         await runCli(
           ["validate", "Candidate", flag!, file!],
@@ -202,6 +198,7 @@ describe("CLI skill commands", () => {
       ).toBe(2);
       expect(onCodex).not.toHaveBeenCalled();
       expect(stdout.text()).toBe("");
+      if (file === "latin1.json") expect(stderr.text()).toContain("UTF-8");
     },
   );
 
@@ -354,7 +351,7 @@ describe("CLI skill commands", () => {
           .version,
         ...(command === "validate"
           ? { codex_security_provider: "openai" }
-          : {}),
+          : { codex_security_patch_mode: "standard" }),
       });
       if (command === "validate") {
         expect(prompt).toContain(
@@ -417,7 +414,6 @@ describe("CLI skill commands", () => {
           "lin_api_SYNTHETIC_EXPLICIT",
         ],
         dependencies({
-          currentDirectory: await skillState.temporaryDirectory(),
           environment: {
             CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
             LINEAR_API_KEY: "lin_api_SYNTHETIC_FALLBACK",
@@ -433,6 +429,7 @@ describe("CLI skill commands", () => {
                 return {
                   ...linearIssue(id, [
                     `Additional evidence for ${id}`,
+                    "Reproduced on the latest build.",
                     laterComment,
                   ]),
                   description,
@@ -459,7 +456,7 @@ describe("CLI skill commands", () => {
     expect(inputs[1]).toContain("Additional evidence for SEC-124");
     expect(inputs[1]).toContain(laterComment);
     expect(inputs[0]).toContain(
-      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-1\n\n${laterComment}\n</comment>`,
+      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-2\n\n${laterComment}\n</comment>`,
     );
     expect(environment).toEqual({
       OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
@@ -516,7 +513,7 @@ describe("CLI skill commands", () => {
 
   test("imports every matching open project issue across Linear pages", async () => {
     const issues = mock(async () =>
-      linearPage([
+      paginated([
         linearIssue("SEC-123", ["First issue comment"]),
         linearIssue("SEC-124", ["Second issue comment"]),
       ]),
@@ -535,7 +532,6 @@ describe("CLI skill commands", () => {
           '{"labels":{"name":{"eq":"security"}}}',
         ],
         dependencies({
-          currentDirectory: await skillState.temporaryDirectory(),
           environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
           linearClient: ({ accessToken }) => {
             expect(accessToken).toBe("SYNTHETIC_OAUTH_TOKEN");
@@ -970,7 +966,6 @@ describe("CLI skill commands", () => {
             ]),
           ],
           dependencies({
-            currentDirectory: await skillState.temporaryDirectory(),
             onCodex,
             environment: { SYNTHETIC_GATEWAY_KEY: "key" },
           }),
@@ -1187,7 +1182,7 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test("preserves the selected Codex home and excludes the embedding key from copied environments", async () => {
+  test("preserves the selected Codex home and excludes host credentials from child environments", async () => {
     const configuredHome = "./synthetic home with spaces";
     const source = `
 process.stdout.write(JSON.stringify({
@@ -1198,6 +1193,8 @@ process.stdout.write(JSON.stringify({
       home: process.env.CODEX_HOME ?? null,
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
       hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
+      hasTenzaiToken: "TENZAI_SERVICE_ACCOUNT_TOKEN" in process.env,
+      hasHackerOneToken: "HACKERONE_API_TOKEN" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1207,6 +1204,8 @@ process.stdout.write(JSON.stringify({
       const environment = Object.freeze({
         [name]: configuredHome,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+        TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+        HACKERONE_API_TOKEN: "synthetic-hackerone-token",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1219,6 +1218,8 @@ process.stdout.write(JSON.stringify({
         home: selected ? resolve(configuredHome) : null,
         homeKeys: selected ? ["CODEX_HOME"] : [],
         hasEmbeddingKey: false,
+        hasTenzaiToken: false,
+        hasHackerOneToken: false,
         other: "preserved",
       });
       expect(stderr).toBe("");
@@ -1463,52 +1464,42 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  test("preserves filtered validation text with terminal controls", async () => {
-    const cli = createCliTest(main);
-    const report = "one\u001btwo\u009fthree\n";
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--filter-output", "report"],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
-    expect(JSON.parse(cli.stdout.text())).toBe(report);
+  async function filteredReport(
+    report: string,
+    flags: readonly string[],
+    status = 0,
+  ) {
+    const { runCli, stdout } = createCliTest(main);
+    const deps = dependencies({
+      onCodex: (_args, output) => {
+        output!.stdout.write(report);
+        return status;
+      },
+    });
+    const args = ["validate", "issue", "--filter-output", "report", ...flags];
+    expect(await runCli(args, deps)).toBe(status);
+    return stdout.text();
+  }
+
+  const toon = ["--format", "toon"];
+  test.each([
+    ["a\u001bb\u009f\n", []],
+    ['a\nb: "c\\d"\n', toon],
+    ["false", toon],
+    ["a: b", toon],
+  ] as const)("preserves filtered text %j with %j", async (report, flags) => {
+    const text = await filteredReport(report, flags);
+    expect(text).not.toMatch(/[\u001b\u009f]/u);
+    expect(JSON.parse(text)).toBe(report);
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const deps = dependencies({
-      onCodex: (_args, output) => {
-        output!.stdout.write("\u007f".repeat(6));
-        return 0;
-      },
-    });
-    const run = async (...flags: string[]) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [
-            "validate",
-            "issue",
-            "--format",
-            "toon",
-            "--filter-output",
-            "report",
-            ...flags,
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      return cli.stdout.text().trimEnd();
-    };
+    const report = "\u007f".repeat(6);
+    const run = async (...flags: string[]) =>
+      (await filteredReport(report, [...toon, ...flags])).trimEnd();
     const text = await run();
     const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe("\u007f".repeat(6));
+    expect(JSON.parse(text)).toBe(report);
     expect(total).toBeGreaterThan(3);
     expect(await run("--token-count")).toBe(String(total));
     expect(await run("--token-limit", "3")).toBe(
@@ -1517,29 +1508,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("applies token limits to filtered, interrupted validation output", async () => {
-    const cli = createCliTest(main);
     const report = "Start\u009f words here followed by more text at the end.";
-    expect(
-      await cli.runCli(
-        [
-          "validate",
-          "issue",
-          "--filter-output",
-          "report",
-          "--token-limit",
-          "4",
-        ],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 130;
-          },
-        }),
-      ),
-    ).toBe(130);
-    expect(cli.stdout.text()).toContain("Start\\u009f");
-    expect(cli.stdout.text()).toContain("[truncated:");
-    expect(cli.stdout.text()).not.toContain("at the end.");
+    const text = await filteredReport(report, ["--token-limit", "4"], 130);
+    expect(text).toContain("Start\\u009f");
+    expect(text).toContain("[truncated:");
+    expect(text).not.toContain("at the end.");
   });
 
   test("escapes native validation launch failures at the CLI boundary", async () => {

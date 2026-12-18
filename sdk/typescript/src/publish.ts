@@ -4,7 +4,8 @@ import {
 } from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -247,26 +248,9 @@ export async function publishScanInternal(
   options: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "linear",
-    options.onTelemetry,
+  return recordPublication("linear", options, (telemetry) =>
+    publishScanAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    result.telemetry ??= telemetry.snapshot(
-      options.dryRun ? "preview" : "completed",
-    );
-    telemetry.notify(result.telemetry);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanAttempt(
@@ -913,9 +897,16 @@ async function publishLinearApiIssues(
   }
 }
 
+type IssueCompletion =
+  | { issueIdentifier: string; error?: never }
+  | { error: string; issueIdentifier?: never };
+
 function reportPublicationProgress(
   observer: PublishScanOptions["onProgress"],
-  event: PublishScanProgress,
+  event:
+    | Exclude<PublishScanProgress, { type: "issue_completed" }>
+    | (Extract<PublishScanProgress, { type: "issue_completed" }> &
+        IssueCompletion),
 ): void {
   if (observer === undefined) return;
   notify(() => observer(event));
@@ -1425,9 +1416,9 @@ async function runPublicationCodex(
     const onAbort = (): void => {
       if (cancellationRequested) return;
       cancellationRequested = true;
-      termination = terminateChildProcess(child, signal);
+      termination = terminatePublicationProcess(child, signal);
       forcedTermination = setTimeout(() => {
-        signalChildProcessGroup(child, "SIGKILL");
+        terminatePublicationProcessGroup(child, "SIGKILL");
       }, 1_000);
       forcedTermination.unref();
     };
@@ -1474,7 +1465,7 @@ async function runPublicationCodex(
     child.once("close", (code, terminationSignal) => {
       void (termination ?? Promise.resolve()).finally(() => {
         if (cancellationRequested && process.platform !== "win32") {
-          signalChildProcessGroup(child, "SIGKILL");
+          terminatePublicationProcessGroup(child, "SIGKILL");
         }
         cleanup();
         resolve({
@@ -1489,19 +1480,19 @@ async function runPublicationCodex(
   });
 }
 
-export function terminateChildProcess(
-  child: Pick<ChildProcessWithoutNullStreams, "pid" | "kill">,
+function terminatePublicationProcess(
+  child: ChildProcessWithoutNullStreams,
   signal?: AbortSignal,
 ): Promise<void> {
   if (process.platform !== "win32") {
-    signalChildProcessGroup(
+    terminatePublicationProcessGroup(
       child,
       signal?.reason === "SIGINT" ? "SIGINT" : "SIGTERM",
     );
     return Promise.resolve();
   }
   if (child.pid === undefined) {
-    signalChildProcessGroup(child, "SIGKILL");
+    terminatePublicationProcessGroup(child, "SIGKILL");
     return Promise.resolve();
   }
 
@@ -1512,15 +1503,16 @@ export function terminateChildProcess(
       "taskkill.exe",
     );
     const taskkill = spawn(command, ["/PID", String(child.pid), "/T", "/F"], {
+      env: definedEnvironment(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
     taskkill.once("error", () => {
-      signalChildProcessGroup(child, "SIGKILL");
+      terminatePublicationProcessGroup(child, "SIGKILL");
       resolve();
     });
     taskkill.once("close", (code) => {
-      if (code !== 0) signalChildProcessGroup(child, "SIGKILL");
+      if (code !== 0) terminatePublicationProcessGroup(child, "SIGKILL");
       resolve();
     });
   });
@@ -1540,14 +1532,18 @@ function forceTerminatePublicationProcess(
     const args = ["/PID", String(child.pid), "/T", "/F"];
     const taskkill =
       dependencies.runTaskkill?.(command, args) ??
-      spawnSync(command, args, { stdio: "ignore", windowsHide: true });
+      spawnSync(command, args, {
+        env: definedEnvironment(process.env),
+        stdio: "ignore",
+        windowsHide: true,
+      });
     if (taskkill.error === undefined && taskkill.status === 0) return;
   }
-  signalChildProcessGroup(child, "SIGKILL");
+  terminatePublicationProcessGroup(child, "SIGKILL");
 }
 
-export function signalChildProcessGroup(
-  child: Pick<ChildProcessWithoutNullStreams, "pid" | "kill">,
+export function terminatePublicationProcessGroup(
+  child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): void {
   if (child.pid === undefined) return;

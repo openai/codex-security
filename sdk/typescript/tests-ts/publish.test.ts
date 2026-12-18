@@ -36,7 +36,7 @@ import { VERSION } from "../src/version.js";
 import {
   forceTerminatePublicationProcesses,
   publishScanInternal,
-  signalChildProcessGroup,
+  terminatePublicationProcessGroup,
   type PublicationCodexResult,
   type PublishScanDependencies,
   type PublishScanOptions,
@@ -2226,7 +2226,7 @@ describe("connected Linear publication", () => {
       const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
       const closed = once(child, "close");
       try {
-        signalChildProcessGroup(child, "SIGTERM");
+        terminatePublicationProcessGroup(child, "SIGTERM");
       } finally {
         child.stdin.end();
       }

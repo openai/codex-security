@@ -6,16 +6,18 @@ import {
   resolveCodexCommand,
 } from "../../src/runtime.js";
 
-export const nativeTestTimeoutMs = Number(
+const nativeTestTimeoutMs = Number(
   process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
 );
 
-export function spawnNativeAppServer(
+export async function nativeRequest(
   environment: NodeJS.ProcessEnv,
   cwd: string,
-  args: string[] = [],
+  args: string[],
+  method: string,
+  params: unknown,
 ) {
-  return spawn(
+  const child = spawn(
     executablePathForSpawn(resolveCodexCommand({}).command),
     [...args, "app-server", "--stdio"],
     {
@@ -29,16 +31,6 @@ export function spawnNativeAppServer(
       windowsHide: true,
     },
   );
-}
-
-export async function nativeRequest(
-  environment: NodeJS.ProcessEnv,
-  cwd: string,
-  args: string[],
-  method: string,
-  params: unknown,
-) {
-  const child = spawnNativeAppServer(environment, cwd, args);
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout });
   let stderr = "";

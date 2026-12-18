@@ -1,7 +1,7 @@
 /** Split quoted command words without evaluating shell expansions. */
 export function splitCommand(
   command: string,
-  backslashes: "escape" | "literal" | "ssh" = "escape",
+  backslashes: "escape" | "literal" = "escape",
 ): string[] | null {
   const separators = backslashes === "escape" ? " \t\n" : " \t\r\n";
   const words: string[] = [];
@@ -10,20 +10,7 @@ export function splitCommand(
   let quote: "'" | '"' | null = null;
   for (let index = 0; index < command.length; index++) {
     const character = command[index]!;
-    if (backslashes === "ssh" && !started && character === "#") break;
-    if (character === "\\" && backslashes === "ssh") {
-      // OpenSSH argv_split escapes quotes and backslashes in any context,
-      // and spaces outside quotes. Other backslashes are literal.
-      const next = command[index + 1];
-      if (next && ("'\"\\".includes(next) || (!quote && next === " "))) {
-        word += next;
-        index++;
-      } else word += character;
-    } else if (
-      character === "\\" &&
-      quote !== "'" &&
-      backslashes === "escape"
-    ) {
+    if (character === "\\" && quote !== "'" && backslashes === "escape") {
       const next = command[++index];
       if (next === undefined) return null;
       if (next === "\n") continue;

@@ -39,7 +39,6 @@ import * as runtime from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   POLICY,
-  PYTHON,
   addPolicySubmodule,
   createPolicyTestFixtures,
   createPolicyWorktree,
@@ -344,7 +343,7 @@ describe("CodexSecurity policy API", () => {
     expect(draft.reviewNotes).toContain(marker);
   });
 
-  test("renders preview controls without resolving the client's Python", async () => {
+  test("renders preview controls and omits legacy options from the draft", async () => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
       config: { pythonPath: "configured-policy-python" },
@@ -352,29 +351,11 @@ describe("CodexSecurity policy API", () => {
         yield* policyEvents(stage, stageResult(stage, content));
       },
     });
-    const python = spyOn(runtime, "resolvePluginPython");
-    let draft;
-    try {
-      draft = await f.generate();
-      expect(python).toHaveBeenCalled();
-      for (const [selection] of python.mock.calls)
-        expect(selection).toMatchObject({
-          configuredPath: PYTHON,
-          protectedRoot: f.repository,
-        });
-    } finally {
-      python.mockRestore();
-    }
+    const draft = await f.generate();
     const preview = await f.security.previewPolicy(draft);
-    expect(f.pythonSelections).toHaveLength(1);
-    for (const selection of f.pythonSelections)
-      expect(selection).toMatchObject({
-        configuredPath: "configured-policy-python",
-        protectedRoot: f.repository,
-      });
     expect(preview).not.toMatch(/[\u001b\u0007\p{Bidi_Control}]/u);
     expect(preview).toContain("\\u001b]52;c;c3ludGhldGlj\\u0007\\u202e");
-    expect(await securityPolicyDiff(draft, PYTHON)).toContain(
+    expect(await securityPolicyDiff(draft)).toContain(
       "\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note",
     );
     expect(await readFile(draft.draftPath, "utf8")).toBe(content);
@@ -928,7 +909,7 @@ describe("CodexSecurity policy API", () => {
       const generated = await f.security.generatePolicy(f.repository, options);
       expect(generated.scope).toBe(scope);
       expect(f.prompts[0]).toContain("Inherited guidance.");
-      expect(await securityPolicyDiff(generated, PYTHON)).toContain(
+      expect(await securityPolicyDiff(generated)).toContain(
         `b/${scope}/SECURITY.md`,
       );
       expect(await readdir(component)).toEqual([]);
