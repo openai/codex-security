@@ -92,7 +92,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Errors, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -3182,12 +3182,35 @@ export async function main(
         message: string;
       }
     | undefined;
-  let unfilteredFailure: Record<string, unknown> | undefined;
+  let failureData: Record<string, unknown> | undefined;
   const includeFailureResults = (
     format: string,
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
     fullOutput &&
     (isJsonFormat(format) || format === "toon" || format === "yaml");
+  // Batch handlers can return useful results after a failure. Keep Incur's
+  // field selection and add the original outcome and totals for JSON callers.
+  function recordBatchFailure(
+    format: string,
+    code: string,
+    message: string,
+    result: object,
+  ) {
+    if (includeFailureResults(format))
+      failedResultOutput = { format, code, message };
+    const selector = frameworkFlags.filters.at(-1);
+    if (!selector || !isJsonFormat(format)) return;
+    const paths = Filter.parse(selector);
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    const selected = Filter.apply(result, paths);
+    if (isJsonObject(selected)) failureData = selected;
+  }
   function recordValidationFailure(format: string) {
     if (exitCode !== 0 && includeFailureResults(format))
       failedResultOutput = {
@@ -3225,7 +3248,7 @@ export async function main(
     if (isJsonFormat(format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
-        if (frameworkFlags.filters.length) unfilteredFailure = failure;
+        if (frameworkFlags.filters.length) failureData = failure;
         return failure;
       }
       // Incur would wrap returned data in an ok: true envelope.
@@ -4497,6 +4520,17 @@ export async function main(
               "--workflow-id is only supported with --to custom.",
             );
           }
+          if (
+            options.to === "linear" &&
+            !options.dryRun &&
+            frameworkFlags.filters.some(
+              (filter) =>
+                filter && /(?:^|,)(?:issues|dryRun)(?:[.\[,]|$)/u.test(filter),
+            )
+          )
+            throw new CodexSecurityError(
+              "--filter-output issues and dryRun require --dry-run for Linear publication.",
+            );
           const destination =
             options.to === "linear"
               ? publicationDestination(
@@ -4886,7 +4920,15 @@ export async function main(
           } finally {
             progress.stop();
           }
-          if (result.failed.length > 0) exitCode = 2;
+          if (result.failed.length > 0) {
+            exitCode = 2;
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              `${result.failed.length} issue publication(s) failed.`,
+              result,
+            );
+          }
           if ("warnings" in result && Array.isArray(result.warnings)) {
             for (const warning of result.warnings) {
               if (typeof warning !== "string") continue;
@@ -4930,6 +4972,14 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
+          if (cloudBatch && exitCode !== 0) {
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              `Cloud publication failed for ${cloudBatch.failed.length} scans, with ${cloudBatch.notAttempted.length} not attempted.`,
+              cloudBatch,
+            );
+          }
           removeSignalListeners?.();
         }
       });
@@ -5263,7 +5313,15 @@ export async function main(
               return { published: false, preview };
             }
             const result = await prepared.publish();
-            if (result.status === "partial") exitCode = 1;
+            if (result.status === "partial") {
+              exitCode = 1;
+              recordBatchFailure(
+                format,
+                "IMPORT_FAILED",
+                "Some findings could not be published.",
+                result,
+              );
+            }
             if (humanSummary)
               renderedOutput = renderExternalPublicationSummary(result);
             else if (!structured)
@@ -5305,6 +5363,12 @@ export async function main(
               };
             reportPublicationError(message, signal.reason);
             if (error instanceof ExternalPublicationError) {
+              recordBatchFailure(
+                format,
+                "IMPORT_FAILED",
+                message,
+                error.result,
+              );
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
               return { ...error.result };
@@ -5326,7 +5390,7 @@ export async function main(
               (!fullOutput || selection !== undefined) &&
               frameworkFlags.filters.length
             )
-              unfilteredFailure = failure;
+              failureData = failure;
             return structured ? failure : undefined;
           } finally {
             removeSignals();
@@ -6989,7 +7053,7 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
@@ -7231,6 +7295,13 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Component scan or finding matching failed.",
+              result,
+            );
           return { ...result };
         } catch (error) {
           stopDashboard();
@@ -7308,7 +7379,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7550,6 +7621,13 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Bulk scan has failed or deferred repositories.",
+              result,
+            );
           return { ...result };
         } catch (error) {
           exitCode =
@@ -8726,7 +8804,7 @@ export async function main(
           ) {
             failedResultOutput = { format, ...failure };
             if (multiPass && frameworkFlags.filters.length)
-              unfilteredFailure = patchResult;
+              failureData = patchResult;
             return patchResult;
           }
           if (jsonOutput && !fullOutput)
@@ -9360,6 +9438,17 @@ export async function main(
     if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
     }
+    if (!inspection && frameworkFlags.filters.length) {
+      if (command === "export")
+        return "--filter-output is not supported for exported artifacts.";
+      if (
+        command === "init" &&
+        frameworkFlags.filters.some((filter) =>
+          filter?.split(",").some((field) => field !== "path"),
+        )
+      )
+        return "--filter-output must select path for init.";
+    }
     if (command === "scan" && !inspection) {
       if (frameworkFlags.filters.length) {
         return "--filter-output is not supported for scan results.";
@@ -9774,7 +9863,7 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
-    unfilteredFailure === undefined &&
+    failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
@@ -9805,7 +9894,7 @@ export async function main(
           frameworkOutput = `${JSON.stringify(
             {
               ...envelope,
-              ...(unfilteredFailure && { data: unfilteredFailure }),
+              ...(failureData && { data: failureData }),
               ...failure,
             },
             null,
@@ -9835,8 +9924,8 @@ export async function main(
           jsonFormat,
         ) + "\n";
     }
-    if (jsonFormat && unfilteredFailure && !failedResultOutput)
-      response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
+    if (jsonFormat && failureData && !failedResultOutput)
+      response = Formatter.format(failureData, jsonFormat) + "\n";
     const { formats, reportFormat, transformFlag, tokenView } = frameworkFlags;
     if (reportFormat && !jsonFormat && transformFlag) {
       // The internal envelope must not turn a diagnostic into raw JSON.

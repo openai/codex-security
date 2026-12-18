@@ -214,6 +214,24 @@ describe("CLI", () => {
     },
   );
 
+  test("rejects a filtered file export before writing", async () => {
+    const deps = dependencies();
+    deps.exportFindings = mock(async () => Buffer.from("unexpected"));
+    const cli = await expectCliExit(
+      2,
+      [
+        "export",
+        "scan",
+        "--output=existing.json",
+        "--json",
+        "--filter-output=path",
+      ],
+      deps,
+    );
+    expect(cli.stderr).toContain("--filter-output");
+    expect(deps.exportFindings).not.toHaveBeenCalled();
+  });
+
   test("saved JSON exports keep the manifest pin without hard links", async () => {
     const directory = await temporaryDirectory();
     const scanDir = await copyCompletedScan(directory);
