@@ -2765,11 +2765,12 @@ By default, publishing a fully recorded scan again creates new issues.
 Pending acknowledgments always resume verification. With `--skip-existing`,
 the CLI also skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
-The CLI checks local history only. After an interrupted or concurrent run,
-check Linear for an existing issue before retrying. If the publisher reports
-a replaced or missing handoff, review the recovery file at the path in the
-diagnostic alongside the connector events. Verified issues may already be
-recorded even when publication returns an indeterminate outcome.
+The CLI checks local history only. Two concurrent publishers can create
+duplicate issues before either receives an acknowledgment. After an interrupted
+or concurrent run, check Linear for an existing issue before retrying. If the
+publisher reports a replaced or missing handoff, review the recovery file at
+the path in the diagnostic alongside the connector events. Verified issues may
+already be recorded even when publication returns an indeterminate outcome.
 
 If the CLI and plugin share a database from an older installation, upgrade
 both together. The shared history preserves existing Linear receipts, but

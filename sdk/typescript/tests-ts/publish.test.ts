@@ -833,6 +833,67 @@ describe("direct Linear API publication", () => {
     expect(createIssue).toHaveBeenCalledTimes(2);
   });
 
+  test("a failed partial receipt still resumes only the acknowledged destination", async () => {
+    const publication = preparedPublication();
+    const id = randomUUID();
+    const issue = {
+      id,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    };
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: id,
+      get issue() {
+        throw new Error("Synthetic readback denied");
+      },
+    }));
+    const lookup = mock(async (_id: string) => issue);
+    const injected = dependencies(publication, {
+      linearClient: () =>
+        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+      writeReceipt: rejecting("Synthetic receipt storage failure"),
+    });
+    const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+    await expect(
+      publishScanInternal("scan", options, injected),
+    ).rejects.toThrow(
+      "partial receipt could not be saved: Synthetic receipt storage failure",
+    );
+
+    const another = preparedPublication();
+    another.destination.projectId = "another-project";
+    const createAnother = mock(async () => ({ success: false }));
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...options, projectId: "another-project" },
+        {
+          ...injected,
+          prepare: async () => another,
+          linearClient: () =>
+            ({
+              createIssue: createAnother,
+              issue: lookup,
+            }) as unknown as LinearClient,
+          writeReceipt: async () => {},
+        },
+      ),
+    ).resolves.toMatchObject({ counts: { created: 0, failed: 1 } });
+    expect(createAnother).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+
+    const recovered = await publishScanInternal("scan", options, {
+      ...injected,
+      writeReceipt: async () => {},
+    });
+    expect(recovered.created).toMatchObject([
+      { issueIdentifier: issue.identifier },
+    ]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual([[id]]);
+  });
+
   test.each([false, true])(
     "a create without an issue ID requires reconciliation (lookup throws: %s)",
     async (denied) => {
