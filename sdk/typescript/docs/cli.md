@@ -3639,6 +3639,13 @@ If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
 
+When the selected provider requires stored OpenAI credentials, the patch worker
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
+If the session expires, run `codex-security login` and retry the same patch
+command from that checkout. Failed patches include the worker's diagnostic
+when available.
+
 `patch --scan latest` and `verify-fix --scan latest` use the repository's latest
 completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
