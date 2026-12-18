@@ -1,26 +1,29 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test, onTestFinished } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { useTestPython } from "./support/python.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import {
+  completeFixtureScans,
+  copyRegisteredDraft,
+} from "./support/workbench-fixtures.js";
 import {
   workbenchCommand,
   scanRegistrationArguments,
 } from "./support/workbench-command.js";
 
-const python = useTestPython();
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "workbench-compressed-usage-",
 );
-afterEach(cleanup);
 
 // Native level-3 frames keep these integration cases available on Node 22.13,
 // which has no compressor. The first two frames report cumulative 12 then 34.
@@ -56,7 +59,7 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   };
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbenchCommand(python()!, () => env);
+  const command = workbenchCommand(env);
   const registered = await command(
     scanRegistrationArguments(repository, scanDir, kind ? "deep" : "standard"),
   );
@@ -87,7 +90,8 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
       workerDir,
     ]);
   }
-  using db = new Database(join(state, "workbench.sqlite3"));
+  const open = () => new Database(join(state, "workbench.sqlite3"));
+  using db = open();
   db.query(
     "UPDATE scans SET started_at='2026-01-01T00:00:00.500123Z' WHERE id=?",
   ).run(scanId);
@@ -100,6 +104,9 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   return {
     root,
     native,
+    command,
+    scanId,
+    open,
     read,
     readArgs,
     env,
@@ -122,6 +129,14 @@ const complete = {
   cachedInputTokens: 0,
   cacheWriteInputTokens: 0,
   reasoningOutputTokens: 0,
+};
+const cost = {
+  inputTokens: 10,
+  outputTokens: 2,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  model: "test",
+  estimatedUsd: 0.25,
 };
 
 type Thread = [id: string, path: string, cwd?: string, createdAt?: number];
@@ -150,49 +165,115 @@ async function nodeReader({
   env,
   readArgs,
 }: Awaited<ReturnType<typeof setup>>) {
-  const dir = await mkdtemp(join(import.meta.dir, ".usage-reader-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
-  const runtime = await buildNodeModule(
-    join(import.meta.dir, "../src/runtime.ts"),
-    dir,
-  );
-  const scripts = join(root, "scripts");
-  await mkdir(scripts);
-  // Observe the selected executable in Python even when it provides its own zstd decoder.
+  const runtime = await buildNodeModule("src/runtime.ts");
+  // Observe the selected executable in the process that actually reads the rollout.
+  const mcp = join(root, "mcp");
+  await mkdir(mcp);
   await writeFile(
-    join(scripts, "workbench_db.py"),
-    `import os, runpy, sys
-assert os.environ["CODEX_MCP_NODE_PATH"] == os.environ["EXPECTED_RUNTIME"]
-sys.path.insert(0, ${JSON.stringify(join(PLUGIN_ROOT, "scripts"))})
-runpy.run_module("workbench_db", run_name="__main__")
-`,
+    join(mcp, "helpers.mjs"),
+    `
+    import assert from "node:assert/strict";
+    import {realpathSync} from "node:fs";
+    import {toNamespacedPath} from "node:path";
+    import {fileURLToPath} from "node:url";
+    const canonical = path => toNamespacedPath(realpathSync.native(path));
+    assert.equal(canonical(process.execPath),canonical(process.env.EXPECTED_RUNTIME));
+    const helper=${JSON.stringify(pathToFileURL(join(PLUGIN_ROOT, "mcp", "helpers.mjs")).href)};
+    process.argv[1]=fileURLToPath(helper);
+    await import(helper);
+  `,
   );
   const script = `
 import { basename, dirname, sep } from "node:path";
 import { runWorkbench } from ${JSON.stringify(pathToFileURL(runtime).href)};
-const [python, pluginRoot, mode, ...args] = process.argv.slice(1);
+const [pluginRoot, mode, ...args] = process.argv.slice(1);
 const node = process.execPath;
 const selected = mode === "configured" ? dirname(node) + sep + "." + sep + basename(node) : undefined;
 const environment = { ...process.env, EXPECTED_RUNTIME: selected ?? node };
 if (selected) environment.CODEX_MCP_NODE_PATH = selected;
-const usage = await runWorkbench({ python, pluginRoot, environment: Object.freeze(environment) }, args);
+const usage = await runWorkbench({ pluginRoot, environment: Object.freeze(environment) }, args);
 console.log(JSON.stringify(usage));`;
   const node = env.CODEX_MCP_NODE_PATH;
   const childEnv: NodeJS.ProcessEnv = { ...env, PATH: "" };
   for (const key of Object.keys(childEnv)) {
     if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
-    if (key.toUpperCase() === "PATH") childEnv[key] = "";
+    if (key.toUpperCase() === "PATH") delete childEnv[key];
   }
-  const invoke = ["--input-type=module", "--eval", script, python()!, root];
-  return async (mode: "automatic" | "configured") => {
+  const invoke = ["--input-type=module", "--eval", script];
+  return async (
+    mode: "automatic" | "configured" | "bundled" | "untrusted",
+    args = readArgs,
+  ) => {
+    const plugin = mode === "bundled" ? PLUGIN_ROOT : root;
     const { stdout } = await promisify(execFile)(
       node,
-      [...invoke, mode, ...readArgs],
-      { env: childEnv },
+      [...invoke, plugin, mode, ...args],
+      {
+        env: {
+          ...childEnv,
+          PATH: mode === "untrusted" ? join(root, "repository") : "",
+        },
+      },
     );
     return JSON.parse(stdout);
   };
 }
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "SDK failure retains usage, observed scope and the first message without Python",
+  async () => {
+    const scan = await setup("compressed");
+    const { scanId } = scan;
+    const path = join(scan.root, "compressed.jsonl.zst");
+    indexRollouts(scan.native, [["compressed", path]]);
+    await writeFile(path, firstFrame);
+    const repository = join(scan.root, "repository");
+    using db = scan.open();
+    db.query(
+      `UPDATE scans SET continuation_thread_id='compressed',
+      recipe_json=json_set(recipe_json, '$.target',json('{"kind":"paths","paths":["fixture.py"]}')) WHERE id=?`,
+    ).run(scanId);
+    await writeFile(
+      join(scan.root, "scan/scoped-source-input.receipt.json"),
+      JSON.stringify({ scanId, repository, count: 3 }),
+    );
+    const bundled = await nodeReader(scan);
+    expect(
+      await bundled("bundled", [
+        "update-progress",
+        "--scan-id",
+        scanId,
+        "--refresh-scope-file-count",
+      ]),
+    ).toEqual({ scopeFileCount: 3 });
+    const failed = await bundled("bundled", [
+      "fail-scan",
+      "--scan-id",
+      scanId,
+      "--message=-stopped",
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(failed.scan).toMatchObject({
+      scanId,
+      cost,
+      failureMessage: "-stopped",
+      usage: counts(10, 2),
+      progress: { status: "failed", coverage: { filesTotal: 3 } },
+    });
+    const retry = await bundled("bundled", [
+      "fail-scan",
+      "--scan-id",
+      scanId,
+      "--message=retry",
+    ]);
+    expect(retry.scan).toMatchObject({
+      failureMessage: "-stopped",
+      logCompletedAt: failed.scan.logCompletedAt,
+      cost,
+    });
+  },
+);
 
 test("reads complete compressed frames without PATH using the current or configured Node", async () => {
   const scan = await setup("compressed");
@@ -221,6 +302,145 @@ test("reads complete compressed frames without PATH using the current or configu
     }
   }
 }, 30000);
+
+test("the compressed usage reader ignores a repository-provided Node on PATH", async () => {
+  const scan = await setup("compressed");
+  const path = join(scan.root, "compressed.jsonl.zst");
+  indexRollouts(scan.native, [["compressed", path]]);
+  await writeFile(path, firstFrame);
+  const executable = process.platform === "win32" ? "node.exe" : "node";
+  await writeFile(join(scan.root, "repository", executable), "not a runtime", {
+    mode: 0o700,
+  });
+  const readInNode = await nodeReader(scan);
+  expect(await readInNode("untrusted")).toMatchObject({
+    ...complete,
+    ...counts(10, 2),
+  });
+}, 30000);
+
+test.skipIf(process.platform !== "linux")(
+  "the bundled Node reader measures compressed usage without Python",
+  async () => {
+    const scan = await setup("compressed");
+    const path = join(scan.root, "compressed.jsonl");
+    indexRollouts(scan.native, [["compressed", path]]);
+    const bundled = await nodeReader(scan);
+    await writeFile(path + ".zst", Buffer.concat([firstFrame, laterFrame]));
+    expect(await bundled("bundled")).toMatchObject({
+      ...complete,
+      ...counts(30, 4),
+    });
+    await writeFile(
+      path + ".zst",
+      Buffer.concat([firstFrame, laterFrame.subarray(0, -3)]),
+    );
+    expect(await bundled("bundled")).toMatchObject({
+      coverage: "unavailable",
+      warnings: expect.arrayContaining(["rollout_unavailable"]),
+    });
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "a completion retry excludes later usage on the same thread while live reads include it",
+  async () => {
+    const scan = await setup("owner");
+    const { scanId } = scan;
+    await copyRegisteredDraft(join(scan.root, "scan"), scanId);
+    await completeFixtureScans(scan.env, [{ scanId }]);
+    using db = scan.open();
+    const end = "2026-01-01T00:00:01Z";
+    db.query(
+      "UPDATE scans SET continuation_thread_id='owner', completed_at=?",
+    ).run(end);
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      { ...token(10, 2), timestamp: end },
+      token(30, 4),
+    ]);
+    const bundled = await nodeReader(scan);
+    expect(await bundled("bundled")).toMatchObject(counts(30, 4));
+    const retry = await bundled("bundled", [
+      "complete-scan",
+      "--scan-id",
+      scanId,
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(retry.scan.cost).toEqual(cost);
+    expect(retry.scan.usage).toMatchObject({ ...complete, ...counts(10, 2) });
+    expect(retry.scan.usage).not.toHaveProperty("warnings");
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "Node finalizes the bound turn once and keeps later turns out of saved usage",
+  async () => {
+    const scan = await setup("owner");
+    using db = scan.open();
+    const turnId = "finish";
+    const completion = { threadId: "owner", turnId, finalized: false };
+    const usage = {
+      source: complete.source,
+      coverage: "unavailable",
+      threadCount: 0,
+      completion,
+    };
+    const end = "2026-01-01T00:00:01Z";
+    db.query(
+      "UPDATE scans SET status='complete', completed_at=?,cost_json=?",
+    ).run(end, JSON.stringify({ usage }));
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    const task = (type: string, turn_id = "finish") => ({
+      type: "event_msg",
+      timestamp: "2026-01-01T00:00:02Z",
+      payload: { type, turn_id },
+    });
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      { ...task("task_started", "before"), timestamp: end },
+      { ...token(4, 1), timestamp: end },
+      { ...task("task_complete", "before"), timestamp: end },
+      task("task_started"),
+    ]);
+    const bundled = await nodeReader(scan);
+    const args = ["finalize-scan-usage", ...scan.readArgs.slice(1)];
+    const finalize = (turn = turnId) =>
+      bundled("bundled", [...args, "--turn-id", turn]);
+    await expect(finalize("x")).rejects.toThrow("different completion turn");
+    const pending = (await finalize()).scan.usage;
+    expect(pending).toMatchObject({
+      ...counts(4, 1),
+      coverage: "partial",
+      completion,
+    });
+    expect(pending.warnings).toContain("completion_turn_unavailable");
+    await appendRecords(path, [
+      token(10, 3),
+      task("task_complete"),
+      task("task_started", "later"),
+      token(900, 500),
+    ]);
+    const context = await finalize();
+    expect(context.scan.usage).toMatchObject({
+      ...counts(10, 3),
+      completion: { ...completion, finalized: true },
+    });
+    expect(context.workspace.results.usage).toEqual(context.scan.usage);
+    expect((await finalize()).scan.usage).toEqual(context.scan.usage);
+    // The workbench projection must see the committed receipt too.
+    const savedContext = await scan.command([
+      "get-scan",
+      "--scan-id",
+      scan.scanId,
+    ]);
+    expect(savedContext["scan"]).toMatchObject({ usage: context.scan.usage });
+  },
+);
 
 const jan1 = 1767225600;
 const earlier = jan1 - 86400;
@@ -296,5 +516,5 @@ test.each(["discovery", "dedup"] as const)(
       },
     });
   },
-  30000,
+  process.platform === "win32" ? 120_000 : 30_000,
 );

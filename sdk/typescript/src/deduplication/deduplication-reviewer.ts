@@ -7,9 +7,9 @@ import {
 import type { Finding } from "../models.js";
 import type { CodexReviewRunner } from "./codex-review.js";
 import {
-  pairReviewPrompt,
+  recordsPrompt,
+  recordsInstructions,
   groupingReviewPrompt,
-  screeningPrompt,
 } from "./deduplication-prompts.js";
 import { scanModelConfiguration, type JsonObject } from "../config.js";
 
@@ -80,17 +80,13 @@ export function validateReview(
   return result;
 }
 
-export function validateScreening(
+function validateScreening(
   value: unknown,
-  findings: readonly unknown[],
+  required: string[],
 ): ScreeningResult {
   const result = screeningSchema.parse(value);
-  const required = findings
-    .slice(1)
-    .map((_finding, index) => screeningPairSlot(index));
-  const submitted = Object.keys(result.decisions);
   if (
-    submitted.length !== required.length ||
+    Object.keys(result.decisions).length !== required.length ||
     required.some((slot) => !Object.hasOwn(result.decisions, slot))
   ) {
     throw new Error(
@@ -100,12 +96,9 @@ export function validateScreening(
   return result;
 }
 
-function screeningToolSchema(neighborCount: number): object {
+function screeningToolSchema(required: string[]): object {
   const slots = Object.fromEntries(
-    Array.from({ length: neighborCount }, (_value, index) => [
-      screeningPairSlot(index),
-      screeningDecisionSchema,
-    ]),
+    required.map((slot) => [slot, screeningDecisionSchema]),
   );
   return z.toJSONSchema(z.strictObject({ decisions: z.strictObject(slots) }), {
     target: "openapi-3.0",
@@ -132,13 +125,16 @@ class CodexReviewer<T extends Pick<Finding, "findingId"> = Finding> {
     return { model: selected.model, effort: selected.reasoningEffort };
   }
   async screen(findings: readonly T[]): Promise<ScreeningResult> {
+    const required = findings
+      .slice(1)
+      .map((_, index) => screeningPairSlot(index));
     return await this.runner.run({
       stage: "screening",
       findingIds: findings.map((finding) => finding.findingId),
       ...this.settings("gpt-5.6-luna", "xhigh"),
-      prompt: `${this.sourceContext(findings)}${screeningPrompt(findings)}`,
-      schema: screeningToolSchema(findings.length - 1),
-      validate: (value) => validateScreening(value, findings),
+      prompt: `${this.sourceContext(findings)}${recordsPrompt(findings, recordsInstructions.screening)}`,
+      schema: screeningToolSchema(required),
+      validate: (value) => validateScreening(value, required),
     });
   }
 }
@@ -163,7 +159,7 @@ export class CodexDeduplicationReviewer
       stage: "pair-review",
       findingIds: findings.map((finding) => finding.findingId),
       ...this.settings("gpt-5.6-sol", "high"),
-      prompt: pairReviewPrompt(findings),
+      prompt: recordsPrompt(findings, recordsInstructions["pair-review"]),
       schema: {
         type: "object",
         ...z.toJSONSchema(reviewSchema, { target: "openapi-3.0" }),
