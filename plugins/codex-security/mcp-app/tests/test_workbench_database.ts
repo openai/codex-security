@@ -266,18 +266,32 @@ test("log completion migration leaves legacy terminal boundaries unknown", (t) =
   });
 });
 
-for (const version of [74, 79]) {
+for (const version of [74, 79, 92]) {
   test(`preserves the stopped phase preview receipt from migration ${version}`, (t) => {
     const db = memory(t, 91);
-    const phase = migrations.find((item) => item.version === 92)!;
+    const phase = migrations.find((item) => item.version === 93)!;
     applyMigrations(db, [{ ...phase, version }]);
     const preview = migrationRecord(db, version);
     applyMigrations(db);
     applyMigrations(db);
-    assert.deepEqual(migrationRecord(db, 92), preview);
-    assert.equal(migrationRecord(db, version), undefined);
+    assert.deepEqual(migrationRecord(db, 93), preview);
+    assert.equal(
+      migrationRecord(db, version)?.name,
+      migrations.find((item) => item.version === version)?.name,
+    );
   });
 }
+
+test("the stopped phase migration leaves the instruction digest receipt intact", (t) => {
+  const db = memory(t, 91);
+  db.exec(
+    "INSERT INTO schema_migrations VALUES (92, 'record scan and worker instruction digests', 'original')",
+  );
+  const digest = migrationRecord(db, 92);
+  applyMigrations(db);
+  assert.deepEqual(migrationRecord(db, 92), digest);
+  assertMigrationNames(db, 86, 93);
+});
 
 for (const version of [48, 50, 63]) {
   test(`preserves terminal logs from preview migration ${version}`, (t) => {
@@ -1313,6 +1327,20 @@ test("Node installs additive evidence columns without overwriting partially reco
       .get()?.dflt_value,
     "0",
   );
+});
+
+test("dependency review previews preserve the opt-in without skipping the macOS backfill", (t) => {
+  const database = memory(t, 83);
+  insertScan(database);
+  database.exec(`
+    ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));
+    UPDATE scans SET include_dependencies = 1;
+    INSERT INTO schema_migrations VALUES (84, 'remember native dependency review opt-in', 'preview');
+  `);
+  applyMigrations(database);
+  assertMigrationNames(database, 84, 85, 86);
+  assert.equal(migrationRecord(database, 86)?.applied_at, "preview");
+  assertRow(database, "scans", { include_dependencies: 1 });
 });
 
 test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {

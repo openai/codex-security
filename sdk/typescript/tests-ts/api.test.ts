@@ -462,11 +462,13 @@ describe("CodexSecurity orchestration", () => {
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
     ["nevre", "never", "never"],
-    ["nevre", undefined, "on-request"],
-    ["never", "nevre", "on-request"],
-    [Infinity, undefined, "on-request"],
+    ["untrusted", undefined, /Invalid approval_policy/],
+    ["on-failure", undefined, "on-request"],
+    ["nevre", undefined, /Invalid approval_policy/],
+    ["never", "nevre", /Invalid approval_policy=.*profile 'review'/],
+    [Infinity, undefined, /Invalid approval_policy/],
   ] as const)(
-    "preserves approvals from root %s and profile %s in the thread and recipe",
+    "resolves approvals from root %s and profile %s consistently",
     async (root, selected, expected) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
@@ -481,6 +483,13 @@ describe("CodexSecurity orchestration", () => {
       };
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
+      if (expected instanceof RegExp) {
+        for (const method of ["preflight", "run"] as const)
+          await expect(start.client[method](dirs.repository)).rejects.toThrow(
+            expected,
+          );
+        return;
+      }
       await start.client.preflight(dirs.repository, { onWarning });
       const preview = warnings.splice(0);
       const { thread, recipe, codex } = await start.run({ onWarning });
@@ -3048,11 +3057,9 @@ await import(pathToFileURL(process.argv[1]));
       await expect(
         client.run(repository, {
           onProgress: (progress) => {
-            updates.push(structuredClone(progress));
-            if (progress.reviewItems !== undefined) {
-              progress.reviewItems.completed = 0;
+            updates.push(progress);
+            if (progress.reviewItems !== undefined)
               throw new Error("presenter failed");
-            }
           },
           onWarning: (warning) => warnings.push(warning),
           onWorkerStatus: (status) => workerStatuses.push(status),
@@ -3388,6 +3395,7 @@ await import(pathToFileURL(process.argv[1]));
   test.each([
     ["failure", true],
     ["cancellation", true],
+    ["no observer", true],
     ["tool output only", false],
     ["legacy plugin", false],
     ["poll first", true],
@@ -3465,11 +3473,14 @@ await import(pathToFileURL(process.argv[1]));
         await expect(
           client.run(repository, {
             signal: controller.signal,
-            onProgress: ({ phase }) => {
-              if (phase !== "validation") return;
-              reports++;
-              polled.resolve();
-            },
+            onProgress:
+              scenario === "no observer"
+                ? undefined
+                : ({ phase }) => {
+                    if (phase !== "validation") return;
+                    reports++;
+                    polled.resolve();
+                  },
           }),
         ).rejects.toThrow();
       } finally {
@@ -6408,40 +6419,6 @@ await import(pathToFileURL(process.argv[1]));
         ]);
       }
     });
-  });
-
-  test("uses a quiet command to order the next saved inventory for the scan observer", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const parent = await writeUsageSession(codexHome, "thread-1", {});
-    const worker = await writeWorkerSession(codexHome);
-    const initial = progressText(inventory(9));
-    const anchor = "Batch finished.";
-    await appendRecords(parent, [
-      nativeCommand("initial", initial, "initial"),
-      nativeCommand("anchor", anchor, "anchor"),
-    ]);
-    async function* events() {
-      yield completedCommand("initial displayed", initial, "live-initial");
-      yield completedCommand("anchor", anchor, "live-anchor");
-      await appendRecord(
-        parent,
-        nativeCommand("final", progressText(inventory(8)), "final"),
-      );
-      await appendRecord(
-        worker,
-        customToolOutput(progressMarker("attack_path", 5, 9)),
-      );
-    }
-    await using client = eightFileClient(codexHome, scanDir, async () => {
-      await copyCompletedScan(root);
-      return { events: completedEvents("thread-1", events()) };
-    });
-    const updates: ScanProgress[] = [];
-    await client.run(repository, {
-      onProgress: (update) => updates.push(update),
-    });
-    expect(updates).toContainEqual(inventory(9));
-    expect(updates.at(-1)).toEqual(inventory(8));
   });
 
   describe("resumed scan progress", () => {

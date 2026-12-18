@@ -622,6 +622,13 @@
     ]
   },
   {
+    "version": 86,
+    "name": "remember native dependency review opt-in",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));"
+    ]
+  },
+  {
     "version": 87,
     "name": "Standard scan reviewed finding updates",
     "statements": [
@@ -635,7 +642,7 @@
     "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
   },
   {
-    "version": 92,
+    "version": 93,
     "name": "retain the last observed phase of stopped Standard scans",
     "statements": [
       "ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;"
