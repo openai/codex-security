@@ -320,9 +320,12 @@ for that exact commit:
    version and integrity, and fetches the locked runtime through Socket Firewall
    with an empty cache before executing it. The lock retains public npm URLs.
    It builds and tests the distribution in a job with read-only repository
-   permissions. A fresh publisher checks out the same
-   source, downloads only the tested runtime lock by artifact ID, and rebuilds
-   and verifies the bundles without executing the CLI. It creates
+   permissions. A second read-only job downloads the tested runtime lock by
+   artifact ID and independently rebuilds and checks the distribution. A fresh
+   publisher downloads the rebuilt distribution by exact artifact ID, checks
+   its SHA-256 against the independent verifier before parsing it, checks its release/run identity, and
+   promotes only the matching distribution without installing build dependencies.
+   It revalidates the remote tag before publishing release metadata. It creates
    `action-vX.Y.Z` and publishes a companion GitHub Release with the Action
    manifest and SBOM attached before publication makes those assets immutable.
    The companion links to the `npm-vX.Y.Z` changelog and lists the full Action
@@ -496,7 +499,11 @@ original tag and package identity.
 `node-release` can recover only the highest stable version published on npm.
 A newer stable version stops recovery before approval. On eligible retries,
 **Verify existing npm release** requests **npm** approval to check the
-original archive and its signed provenance.
+original archive and its signed provenance. This recovery job has read-only
+access. Only the new-version publisher can request an npm publishing token.
+When updating the npm CLI in `.github/scripts/release-npm.sh`, update its
+version and SHA-512 digest together. The release jobs verify the archive
+before unpacking it.
 
 Container publication reuses the signing attempt’s combined approval.
 If none was recorded, the coordinator requests **container** approval before
