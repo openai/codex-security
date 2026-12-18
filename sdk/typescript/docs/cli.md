@@ -3972,7 +3972,9 @@ A temporary installation such as an `npx` cache may be removed.
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
 settings on that server entry before replacing it. Codex and Amp settings
-files must be valid UTF-8. For Codex, an unchanged
+files must be valid UTF-8. JSON settings must have unique keys in each object.
+For project registration in Claude Code or Copilot CLI, put existing servers
+under `mcpServers` before running the command. For Codex, an unchanged
 launcher leaves the file untouched. A new launcher keeps enablement, tool
 preferences, and timeouts. Reapply any environment or HTTP settings the new
 launcher needs. Registration preserves unrelated entries and comments when

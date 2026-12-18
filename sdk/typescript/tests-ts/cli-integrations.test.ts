@@ -281,6 +281,9 @@ describe("integration command dispatch", () => {
     );
     expect(projectConfig.mcpServers["codex-security"]).toEqual(defaultLauncher);
     expect(await readdir(home)).toEqual([]);
+    const settings = join(home, ".config", "amp", "settings.json");
+    await mkdir(dirname(settings), { recursive: true });
+    await writeFile(settings, '{"exact":9007199254740993}');
     const global = await run(
       "mcp",
       "add",
@@ -296,9 +299,9 @@ describe("integration command dispatch", () => {
       agents: ["Amp"],
       command: "my-tool --mcp",
     });
-    const userConfig = JSON.parse(
-      await readFile(join(home, ".config", "amp", "settings.json"), "utf8"),
-    );
+    const updated = await readFile(settings, "utf8");
+    expect(updated).toContain("9007199254740993");
+    const userConfig = JSON.parse(updated);
     expect(userConfig["amp.mcpServers"]["codex-security"]).toEqual({
       command: "my-tool",
       args: ["--mcp"],
@@ -468,6 +471,8 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
 
   test.each([
     ["amp", '{"label":"café"}', "UTF-8"],
+    ["amp", '{"label":1,"lab\\u0065l":2}', "Duplicate JSON key"],
+    ["amp", '{"amp.mcpServers":null}', "Invalid Amp settings"],
     ["codex", 'label = "café"', "UTF-8"],
     ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
     ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
@@ -720,6 +725,15 @@ test("registration preserves unrelated TOML and JSONC entries on first install a
     true,
   );
   expect(JSON.parse(edited!)).toHaveProperty("theme.type", "dark");
+  expect(() =>
+    editMcpConfig(
+      '{"legacy":{"command":"keep"}}',
+      agents["claude-code"],
+      "test",
+      { command: "test", args: [] },
+      true,
+    ),
+  ).toThrow("Move the existing server map under mcpServers");
   const number = "9007199254740993";
   for (const [agent, original] of [
     [

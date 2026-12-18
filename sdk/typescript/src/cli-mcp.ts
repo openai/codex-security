@@ -1,4 +1,3 @@
-import { editMcpConfig } from "./cli-mcp-config.js";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
 import {
@@ -13,6 +12,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
+import { editJsonServer, editMcpConfig } from "./cli-mcp-config.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
@@ -90,15 +91,20 @@ async function ampSettings(
   cliName: string,
   config: McpServerConfig,
 ) {
-  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
-  if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
+  const text = (await readSettings(path)) ?? "{}";
+  const settings: unknown = JSON.parse(text);
+  assertUniqueJsonKeys(text);
+  if (
+    !isRecord(settings) ||
+    (Object.hasOwn(settings, "amp.mcpServers") &&
+      !isRecord(settings["amp.mcpServers"]))
+  )
     throw new Error(`Invalid Amp settings in ${path}.`);
-  const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
-  settings["amp.mcpServers"] = {
-    ...servers,
-    [cliName]: config.url ? { url: config.url } : config,
-  };
-  return JSON.stringify(settings, null, 2) + "\n";
+  return editJsonServer(
+    text,
+    ["amp.mcpServers", cliName],
+    config.url ? { url: config.url } : config,
+  );
 }
 
 async function checkProjectConfig(root: string, file: string) {

@@ -119,7 +119,7 @@ function editCodexServer(
   return editToml(text, "mcp_servers", name, { ...retained, ...launcher });
 }
 
-function editJsonServer(text: string, path: string[], entry: unknown) {
+export function editJsonServer(text: string, path: string[], entry: unknown) {
   const edits = modify(text, path, entry, {
     formattingOptions: {
       insertSpaces: true,
@@ -159,7 +159,10 @@ export function editMcpConfig(
   assertUniqueJsonKeys(stripComments(text, " "));
   if (agent.name === "github-copilot-cli") {
     JSON.parse(text); // Copilot CLI requires strict JSON.
-    if (local && Object.hasOwn(settings, "servers")) return; // SDK diagnoses a VS Code wrapper.
+    if (local && Object.hasOwn(settings, "servers"))
+      throw new Error(
+        `Move VS Code servers to mcpServers before updating ${path}.`,
+      );
   }
   // OpenCode distinguishes native and legacy server maps.
   if (
@@ -203,7 +206,8 @@ export function editMcpConfig(
         ),
     )
   )
-    // Migrate legacy bare server maps without re-serializing their values.
-    text = `{"mcpServers":${text}\n}`;
+    throw new Error(
+      `Move the existing server map under mcpServers before updating ${path}.`,
+    );
   return editJsonServer(text, [key, name], value(key));
 }
