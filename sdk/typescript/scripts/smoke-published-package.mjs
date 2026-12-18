@@ -49,6 +49,44 @@ function run(command, args, { capture, batch, ...options } = {}) {
   });
 }
 
+export function verifyScopedCli(consumer, npm, name, version) {
+  const scopedVersion = run(
+    npm.command,
+    [...npm.args, "exec", "--offline", "--no", "--", name, "--version"],
+    { cwd: consumer, capture: true },
+  );
+  assert.equal(scopedVersion.trim(), version);
+}
+
+export async function compileConsumer(consumer, name) {
+  const source = await readFile(
+    new URL("./fixtures/package-consumer.ts", import.meta.url),
+    "utf8",
+  );
+  await writeFile(
+    join(consumer, "consumer.ts"),
+    source.replaceAll("@openai/codex-security", name),
+  );
+  run(
+    process.execPath,
+    [
+      join(consumer, "node_modules", "typescript", "bin", "tsc"),
+      "--strict",
+      "--noEmitOnError",
+      "--target",
+      "ES2022",
+      "--lib",
+      "ESNext",
+      "--module",
+      "NodeNext",
+      "--types",
+      "node",
+      "consumer.ts",
+    ],
+    { cwd: consumer },
+  );
+}
+
 export async function verifyInstalledCli(consumer, env, name, version) {
   const bin = join(consumer, "node_modules", ".bin", name);
   if (

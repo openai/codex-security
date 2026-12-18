@@ -765,85 +765,82 @@ describe("published npm release verification", () => {
   });
 });
 
-describe("Daybreak npm release verification", () => {
-  const name = "@openai/daybreak";
-  const metadata = { ...publishedMetadata, name };
+describe("protected npm verification", () => {
+  const daybreak = { ...publishedMetadata, name: "@openai/daybreak" };
   const audit = signatureAudit((statement) => {
     statement.subject[0]!.name = "pkg:npm/%40openai/daybreak@0.1.2";
   });
-  audit.verified[0]!.name = name;
+  audit.verified[0]!.name = daybreak.name;
+  const wrongSubject = signatureAudit();
+  wrongSubject.verified[0]!.name = daybreak.name;
 
-  function verify(command: string, input: object, ...args: string[]) {
-    const path = join(directories.create("npm verification "), "release.tgz");
-    writeFileSync(path, archive);
-    return runCommand(
-      "node",
-      [
-        fileURLToPath(automationScript),
-        command,
-        path,
-        expected.version,
-        releaseCommit,
-        ...args,
-      ],
-      { input: JSON.stringify(input) },
-    );
-  }
-
-  test("requires Daybreak metadata and the exact archive", async () => {
-    const command = "daybreak-verify-publication";
-    const result = await verify(command, metadata);
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual(verified);
-    const legacy = await verify(command, publishedMetadata);
-    expect(legacy.status).toBe(1);
-    expect(legacy.stderr).toContain(
-      "Release package must be @openai/daybreak.",
-    );
-    const mismatch = await verify(command, {
-      ...metadata,
-      "dist.integrity": "sha512-wrong",
-    });
-    expect(mismatch.status).toBe(1);
-    expect(mismatch.stderr).toContain("match the verified release artifact");
-    expect(() => verifyPublishedRelease(metadata, archive, expected)).toThrow(
-      "Release package must be @openai/codex-security.",
-    );
-  });
-
-  test("verifies the Daybreak signer for both publication and recovery", async () => {
-    const command = "daybreak-verify-provenance";
-    const result = await verify(command, audit, releaseRepository, releaseRun);
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual(provenance);
-    const recovered = await verify(
-      "daybreak-verify-recovered-provenance",
+  const codex = publishedMetadata;
+  test.each([
+    ["publish", "", daybreak, audit, archive, releaseRun],
+    ["recover", "", daybreak, audit, archive, "123"],
+    [
+      "publish",
+      "integrity",
+      daybreak,
       audit,
-      releaseRepository,
-    );
-    expect(recovered.status, recovered.stderr).toBe(0);
-    expect(JSON.parse(recovered.stdout)).toEqual(provenance);
-    const mismatch = await verify(command, audit, releaseRepository, "123");
-    expect(mismatch.status).toBe(1);
-    expect(mismatch.stderr).toContain("successful release run");
-    expect(() => verifySignatureAudit(audit, archive, expected)).toThrow(
-      "cryptographically verified attestation",
-    );
-  });
-
-  test("rejects a Codex Security audit even with a substituted npm package name", async () => {
-    const command = "daybreak-verify-recovered-provenance";
-    const legacy = signatureAudit();
-    const wrongPackage = await verify(command, legacy, releaseRepository);
-    expect(wrongPackage.status).toBe(1);
-    expect(wrongPackage.stderr).toContain(
-      "cryptographically verified attestation",
-    );
-    legacy.verified[0]!.name = name;
-    const wrongSubject = await verify(command, legacy, releaseRepository);
-    expect(wrongSubject.status).toBe(1);
-    expect(wrongSubject.stderr).toContain("exact published tarball");
-  });
+      Buffer.from("rebuilt"),
+      releaseRun,
+    ],
+    ["recover", "integrity", daybreak, audit, Buffer.from("rebuilt"), "123"],
+    ["publish", "successful release run", daybreak, audit, archive, "123"],
+    ["recover", "must be @openai/daybreak", codex, audit, archive, "123"],
+    ["recover", "exact published", daybreak, wrongSubject, archive, "123"],
+    ["legacy", "", codex, signatureAudit(), archive, "123"],
+  ] as const)(
+    "checks the uploaded candidate for %s (error %j)",
+    (mode, error, metadata, report, candidate, run) => {
+      const cwd = releaseWorkspace();
+      const legacy = mode === "legacy";
+      const script = ".github/scripts/verify-npm-release.sh";
+      writeSource(
+        cwd,
+        script,
+        readFileSync(new URL("../../../" + script, import.meta.url)),
+      );
+      writeSource(
+        cwd,
+        legacy ? "dist/release.tgz" : "dist/daybreak/release.tgz",
+        candidate,
+      );
+      const execute = releaseRunner(cwd, {
+        needs: { verify: { outputs: { version: expected.version } } },
+        steps: { daybreak: { outputs: { mode } } },
+      });
+      const result = execute(
+        protectedReleaseWorkflow,
+        legacy ? "recover" : "publish",
+        legacy
+          ? "Verify recovered npm release provenance"
+          : "Verify Daybreak publication and provenance",
+        {
+          PACKAGE:
+            (legacy ? packageName : daybreak.name) + "@" + expected.version,
+          GITHUB_SHA: releaseCommit,
+          GITHUB_REPOSITORY: releaseRepository,
+          GITHUB_RUN_ID: run,
+          METADATA: JSON.stringify(metadata),
+          AUDIT: JSON.stringify(report),
+        },
+        `
+npm() {
+  case "$1" in
+    view) [[ "$2" == "$PACKAGE" ]] || return 64; echo "$METADATA" ;;
+    install) [[ "\${!#}" == "$PACKAGE" && " $* " == *" --ignore-scripts "* ]] ;;
+    audit) [[ "$2" == signatures && " $* " == *" --include-attestations "* ]] || return 64; echo "$AUDIT" ;;
+    *) return 65 ;;
+  esac
+}
+export -f npm`,
+      );
+      expect(result.status, result.stderr).toBe(error ? 1 : 0);
+      if (error) expect(result.stderr).toContain(error);
+    },
+  );
 });
 
 describe("GitHub release publication verification", () => {
@@ -1570,7 +1567,6 @@ ${script}`,
     });
     expect(recover?.permissions).toEqual({ contents: "read" });
     expect(audit?.if).toBeUndefined();
-    expect(audit?.run).toContain("verify-recovered-provenance");
     for (const mode of ["publish", "recover", ""]) {
       const context = { needs: { verify: { outputs: { mode } } } };
       expect(expression(macos!.if!, context)).toBe(mode === "publish");
@@ -1624,12 +1620,16 @@ ${script}`,
       expect(expression(pack.if!, context)).toBe(enabled);
       expect(expression(upload.if!, context)).toBe(enabled);
     }
-    expect(steps.indexOf(pack)).toBeLessThan(steps.indexOf(upload));
+    const inspect = namedStep(steps, "Inspect package");
+    expect(inspect.env?.["PACK_DAYBREAK"]).toBe(pack.if);
     expect(pack.run).toContain("smoke-daybreak.mjs --audit");
     expect(upload.with).toMatchObject({
       path: "dist/daybreak/*.tgz",
       "if-no-files-found": "error",
     });
+    expect(verify.outputs?.["paired"]).toBe(
+      `\${{ steps.${upload.id}.outcome == 'success' }}`,
+    );
     expect(verify.outputs?.["daybreak-artifact-id"]).toBe(
       `\${{ steps.${upload.id}.outputs.artifact-id }}`,
     );
@@ -1658,27 +1658,22 @@ ${script}`,
     expect(publish.run).toContain(
       'npm publish "./dist/daybreak/openai-daybreak-$RELEASE_VERSION.tgz" --provenance --access public --tag latest',
     );
-    expect(verify.run).toContain("verify-daybreak-release.sh");
-    expect(legacy.run).toContain("npm publish ./dist/*.tgz --provenance");
     const sequence = [download, history, revalidate, publish, verify, legacy];
     expect(steps.filter((step) => sequence.includes(step))).toEqual(sequence);
     for (const [flag, mode, enabled] of [
-      ["", "", []],
+      ["false", "", []],
       ["true", "recover", [download, history, verify]],
       ["true", "publish", [download, history, revalidate, publish, verify]],
     ] as const) {
       const context = {
-        vars: { PUBLISH_DAYBREAK: flag },
-        needs: { verify: { outputs: { version: expected.version } } },
+        needs: {
+          verify: { outputs: { paired: flag, version: expected.version } },
+        },
         steps: { [history.id!]: { outputs: { mode } } },
       };
       expect(
         sequence.slice(0, -1).filter((step) => expression(step.if!, context)),
       ).toEqual([...enabled]);
-      expect(bindValues(verify.env, context)).toMatchObject({
-        RELEASE_VERSION: expected.version,
-        RELEASE_MODE: mode,
-      });
       expect(bindValues(publish.env, context)["RELEASE_VERSION"]).toBe(
         expected.version,
       );
@@ -1686,7 +1681,8 @@ ${script}`,
   });
 
   test.each([
-    [1, '{"error":{"code":"E404"}}', "publish"],
+    [1, '{"error":{"code":"E404"}}', null],
+    [0, "[]", null],
     [0, '"0.0.0-alpha.0"', "publish"],
     [0, '"0.1.2"', "recover"],
     [0, "", null],
@@ -1694,17 +1690,17 @@ ${script}`,
     [0, '["0.1.1","0.1.2"]', "recover"],
     [0, '["0.1.2","0.1.3"]', null],
     [1, '{"error":{"code":"E403"}}', null],
-    [1, "registry unavailable", null],
-    [1, "", null],
   ] as const)(
     "resolves Daybreak publication from npm status %i and history %s",
-    async (status, versions, mode) => {
-      const cwd = releaseWorkspace();
-      const step = namedStep(
-        protectedReleaseWorkflow.jobs["publish"]!.steps!,
+    (status, versions, mode) => {
+      const execute = releaseRunner(releaseWorkspace(), {
+        needs: { verify: { outputs: { version: expected.version } } },
+      });
+      const result = execute(
+        protectedReleaseWorkflow,
+        "publish",
         "Check Daybreak publication history",
-      );
-      const result = await runShell(
+        { NPM_EXIT: String(status), VERSIONS: versions },
         `
 ${jqSetup}
 npm() {
@@ -1712,26 +1708,10 @@ npm() {
   [[ " $* " == *" --registry=https://registry.npmjs.org/ "* ]] || return 65
   printf '%s\\n' "$VERSIONS"
   return "$NPM_EXIT"
-}
-${step.run}`,
-        {
-          ...bindValues(step.env, {
-            needs: { verify: { outputs: { version: expected.version } } },
-          }),
-          GITHUB_OUTPUT: "outputs",
-          NPM_EXIT: String(status),
-          VERSIONS: versions,
-        },
-        { cwd },
+}`,
       );
-      const output = lines(join(cwd, "outputs"));
-      if (mode) {
-        expect(result.status, result.stderr).toBe(0);
-        expect(output).toEqual([`mode=${mode}`]);
-      } else {
-        expect(result.status).not.toBe(0);
-        expect(output).toEqual([]);
-      }
+      expect(result.status === 0, result.stderr).toBe(mode !== null);
+      expect(result.outputs).toEqual(mode ? { mode } : {});
     },
   );
 
@@ -2203,6 +2183,38 @@ ${verify}`,
     );
     expect(result.queries).toEqual([]);
     expect(result.outputs).toEqual([]);
+  });
+
+  test("checks the exact Daybreak version on recovery of a paired release", async () => {
+    const signingJob = job(combinedPublisher);
+    signingJob.steps.push({
+      name: "Verify Daybreak publication and provenance",
+      conclusion: "success",
+    });
+    const result = await verifyReleaseArtifact({
+      resolvedRun: recoveryRun,
+      signingJob,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.outputs).toContain("paired=true");
+    const inputs = githubReleaseWorkflow.jobs["installed"]!.with!;
+    const needs = {
+      release: { outputs: { version: "0.1.2", paired: "true" } },
+    };
+    const context = {
+      inputs: {
+        version: expression(String(inputs["version"]), { needs }),
+        paired: expression(String(inputs["paired"]), { needs }),
+      },
+      github: { event_name: "workflow_dispatch" },
+      vars: {},
+    };
+    const install = workflow("published-install-smoke").jobs["install"]!;
+    const daybreak = namedStep(install.steps!, "Install and start Daybreak");
+    expect(expression(daybreak.if!, context)).toBe(true);
+    expect(bindValues(install.env, context)["PUBLISHED_VERSION"]).toBe("0.1.2");
+    context.inputs.paired = false;
+    expect(expression(daybreak.if!, context)).toBe(false);
   });
 
   test.each([

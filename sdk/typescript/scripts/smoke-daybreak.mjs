@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import {
   runSmokeCommand as run,
   smokeEnvironment,
+  compileConsumer,
   verifyInstalledCli,
+  verifyScopedCli,
   verifyInstalledPackage,
   withInstalledConsumer,
 } from "./smoke-published-package.mjs";
@@ -38,46 +40,9 @@ await withInstalledConsumer(
       version,
       true,
     );
-    const scopedVersion = run(
-      npm.command,
-      [
-        ...npm.args,
-        "exec",
-        "--offline",
-        "--no",
-        "--",
-        "@openai/daybreak",
-        "--version",
-      ],
-      { cwd: consumer, capture: true },
-    );
-    assert.equal(scopedVersion.trim(), version);
-    const source = await readFile(
-      new URL("./fixtures/package-consumer.ts", import.meta.url),
-      "utf8",
-    );
-    await writeFile(
-      join(consumer, "consumer.ts"),
-      source.replaceAll("@openai/codex-security", "@openai/daybreak"),
-    );
-    run(
-      process.execPath,
-      [
-        join(consumer, "node_modules", "typescript", "bin", "tsc"),
-        "--strict",
-        "--noEmit",
-        "--target",
-        "ES2022",
-        "--lib",
-        "ESNext",
-        "--module",
-        "NodeNext",
-        "--types",
-        "node",
-        "consumer.ts",
-      ],
-      { cwd: consumer },
-    );
+    const name = "@openai/daybreak";
+    verifyScopedCli(consumer, npm, name, version);
+    await compileConsumer(consumer, name);
   },
   { audit },
 );

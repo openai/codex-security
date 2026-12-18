@@ -416,12 +416,22 @@ skip containers. For retry instructions and independent Wolfi OS revisions, see
 ## Publish Daybreak alongside Codex Security
 
 By default, the npm release publishes only `@openai/codex-security`.
-To enable both names, have an npm organization owner confirm access and
-configure [trusted publishing](https://docs.npmjs.com/trusted-publishers/)
-for `@openai/daybreak` with this repository, `node-release.yml`, the
-protected `npm` environment and direct publication enabled. Complete
-any first-publish setup before cutting the paired release. Keep the
-intended release version unused so the signed workflow can publish it.
+Before enabling Daybreak, have an npm organization owner confirm that
+direct trusted publishing is permitted for both packages. If npm requires
+[dual-use declarations](https://docs.npmjs.com/policies/dual-use/), both
+packages need disclosure metadata and a root `DISCLOSURE` file. Keep
+pairing disabled until the workflow supports staged publication with
+provenance and npm two-factor approval.
+
+The name must exist before configuring [trusted publishing](https://docs.npmjs.com/trusted-publishers/).
+If direct publication is permitted and the name is new, have an
+authorized maintainer publish a reviewed public
+`0.0.0-bootstrap.0` prerelease with two-factor authentication under the
+`bootstrap` tag. Leave the intended stable version unused. Configure
+`@openai/daybreak` for this repository, `node-release.yml`, the protected
+`npm` environment and direct publication. Disallow publish tokens.
+Complete the first trusted publication within two days or recreate the
+expired configuration.
 
 Set the Actions repository variable `PUBLISH_DAYBREAK` to `true` before
 cutting a new release. The same deployment approval covers both packages.
@@ -437,8 +447,7 @@ Check a pair locally from the repository root with build dependencies installed.
 ```sh
 out="$(mktemp -d)"
 pnpm --dir sdk/typescript pack --pack-destination "$out"
-node sdk/typescript/scripts/check-package.mjs "$out"/*.tgz plugins/codex-security/plugin-files.json
-node sdk/typescript/scripts/pack-daybreak.mjs "$out"/*.tgz "$out/daybreak"
+node sdk/typescript/scripts/check-package.mjs --pack-daybreak "$out/daybreak" "$out"/*.tgz plugins/codex-security/plugin-files.json
 node sdk/typescript/scripts/check-package.mjs --daybreak "$out"/daybreak/*.tgz plugins/codex-security/plugin-files.json
 node sdk/typescript/scripts/smoke-daybreak.mjs "$out"/*.tgz "$out"/daybreak/*.tgz
 ```
@@ -446,16 +455,17 @@ node sdk/typescript/scripts/smoke-daybreak.mjs "$out"/*.tgz "$out"/daybreak/*.tg
 The protected workflow publishes Daybreak first and verifies its integrity
 and signed provenance before publishing Codex Security. Each publish sets
 that package's `latest` tag independently. There can be a brief version
-difference. Before announcing a paired release, run
-`node sdk/typescript/scripts/smoke-published-package.mjs --daybreak X.Y.Z`
-with the exact published version in addition to the usual Codex Security checks.
+difference. The signing job records whether Daybreak was verified. For paired
+releases, `published-install-smoke` checks both packages at the exact version,
+including on GitHub release retries. To repeat these checks manually, select
+`paired` and supply `X.Y.Z`. Check both `latest` tags before announcing.
 
 If Daybreak succeeds and Codex Security fails, leave the variable enabled
-and rerun the workflow on the same `npm-vX.Y.Z` tag. The retry verifies the
-original signed Daybreak archive instead of publishing it again. A newer
-stable Daybreak version or a provenance mismatch stops the release. Resolve
-partial releases before tagging another version. Recovering an already
-published Codex Security release never adds a Daybreak package to it.
+and rerun the failed jobs on the same `npm-vX.Y.Z` tag to reuse both verified
+artifacts. The signed Daybreak archive must match the candidate byte for byte.
+A different rebuild, a newer stable Daybreak version or a provenance mismatch
+stops the release. Resolve partial releases before tagging another version.
+Recovery of a published Codex Security release never adds Daybreak.
 Unset the variable to return future releases to Codex Security only.
 
 ## Publish to GitHub Marketplace

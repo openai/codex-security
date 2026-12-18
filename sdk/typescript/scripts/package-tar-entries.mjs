@@ -59,6 +59,7 @@ const tar = await resolveNpmTar();
 function readNpmInventory(bytes, entries, files) {
   const pending = new Set(entries.map(({ path }) => path));
   const npmFiles = new Map();
+  const modes = new Map();
   let valid = pending.size === entries.length;
   let finished = false;
   const reject = () => {
@@ -71,6 +72,7 @@ function readNpmInventory(bytes, entries, files) {
     onwarn: reject,
     onentry(entry) {
       const { path, type } = entry;
+      modes.set(path, entry.mode);
       if (!pending.delete(path)) reject();
       if (type === "Directory" && path.endsWith("/")) return;
       if (type !== "File" && type !== "OldFile") return reject();
@@ -93,7 +95,11 @@ function readNpmInventory(bytes, entries, files) {
   // zstd magic. One write of the expanded tar avoids buffering chunks past EOF.
   if (bytes[0]) parser.write(Buffer.alloc(blockSize));
   parser.end(bytes);
-  return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
+  return {
+    npmFiles,
+    modes,
+    matchesNpm: finished && valid && pending.size === 0,
+  };
 }
 
 export function readTarArchive(archiveBytes) {
