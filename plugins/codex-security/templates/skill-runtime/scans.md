@@ -18,11 +18,11 @@ After completion, read `get_codex_security_completed_scan` and return the genera
 
 Resolve the authorized target and scope. For a scoped directory, use that directory as `targetPath` and `scope: "."`. Continue a supplied `scanId` through `get_codex_security_scan_context` with its handoff token when present. Use the saved configuration, identity and scope. If its mode is Standard or diff, continue with the corresponding scan skill. Immediately persist requested context additions, edits or clearances through `update_codex_security_scan_context` using the complete replacement and current handoff token. Leave phase transitions to the running coordinator.
 
-For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", mode: "deep", projectConfigPath? })`. Show the effective settings and their sources. Pass a project file only when the user selected it.
+For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", mode: "deep", projectConfigPath? })`. Show the effective settings and their sources. Start with `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath?, returnScanIdEarly: true })`. Pass the same project file to both calls only when the user selected it.
 
-Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath?, returnScanIdEarly: true })` for a new target. Reuse the project file selected at setup.
+If the ID arrives early, share it and any validation notice in a progress update. Explain how to return to this conversation with the ID. In Desktop, also point to Security → Scans on the same machine.
 
-If the target call returns instructions to wait, show the user the scan ID and any validation notice in a progress update. Tell them they can return to this conversation with that ID if the connection drops. In Desktop, also point them to Security → Scans on the same machine. Then call `start_codex_security_deep_scan({ scanId })` in the same thread to await the result. Reconnect by ID once available. If the connection closes before the ID arrives, rejoin with the same target arguments.
+With an early or supplied ID, call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` in the owning thread and wait for the result. On disconnect, repeat that call with any issued token. Repeat the target call only if no ID arrived. Never rejoin after cancellation, refusal or a terminal error.
 
 The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
 
