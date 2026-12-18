@@ -141,6 +141,8 @@ jobs:
       - name: Inspect archive contents
         working-directory: sdk/typescript
         run: node scripts/check-package.mjs ../../dist/*.tgz ../../plugins/codex-security/plugin-files.json
+      - name: Test the offline Splunk activity workflow
+        run: node --test examples/splunk-activity/*.test.mjs
       - name: Upload package for this commit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
