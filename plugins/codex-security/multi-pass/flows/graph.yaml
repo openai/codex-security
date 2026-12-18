@@ -1,0 +1,13 @@
+# After each solve -> independent reviews -> batch judgment, follow one edge.
+# The round limit takes precedence over reaching the target score.
+version: 1
+serial:
+  on_limit: reassess
+  on_target: reassess
+  on_selected: refine
+  on_rejected: refine
+parallel:
+  on_limit: select
+  on_target: select
+  on_selected: refine
+  on_rejected: restart

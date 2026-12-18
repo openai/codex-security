@@ -16,7 +16,7 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   isExternalModelProvider,
-  providerOverrideLayer,
+  nativeOverrideLayer,
   scanModelProvider,
   selectedScanProfile,
   type JsonObject,
@@ -366,8 +366,8 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
     }
   }
 
-  const projectLayer = providerOverrideLayer(project);
-  const cliLayer = providerOverrideLayer(cli);
+  const cliLayer = nativeOverrideLayer(cli);
+  const projectLayer = nativeOverrideLayer(project, cliLayer);
   // Keep the layers intact for provenance. A selected profile can override
   // a root --codex model_provider, while --provider also sets the profile.
   const codexOverrides = deepMerge({ ...projectLayer }, cliLayer);

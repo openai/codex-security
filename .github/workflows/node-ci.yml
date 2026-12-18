@@ -440,12 +440,12 @@ jobs:
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
       - name: Build plugin for Standard eval integration
         run: pnpm --dir sdk/typescript run build:plugin
-      - name: Test dependency reachability eval contracts
+      - name: Test dependency validation eval contracts
         run: |
-          node --test evals/dependency-reachability/test-eval.mjs
+          node --test evals/dependency-validation/test-eval.mjs
           node --experimental-strip-types --test evals/package-application-mapping/test_grade.mts
-          node --experimental-strip-types --test evals/dependency-reachability/upstream/fixtures/zip/test_catalog.mts
-          node evals/dependency-reachability/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
+          node --experimental-strip-types --test evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts
+          node evals/dependency-validation/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
       - name: Test Standard time-budget eval contracts
         run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
       - name: Test encryption and PQC eval contracts
