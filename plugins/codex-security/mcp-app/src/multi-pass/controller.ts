@@ -19,6 +19,10 @@ import {
 } from "./contracts.js";
 import { flow } from "./prompts.js";
 
+// A coordinator can leave a turn outstanding between invocations. Let the
+// other slots reach their own dispatch points before returning control.
+export class PendingPatchTurn extends Error {}
+
 export interface MultiPassProgress {
   round: number;
   maxRounds: number;
@@ -477,8 +481,18 @@ export async function runController(
   const signal = AbortSignal.any([input.signal, stop.signal]);
   async function parallel(tasks: Promise<void>[]) {
     try {
-      await Promise.all(tasks);
+      const results = await Promise.all(
+        tasks.map((task) =>
+          task.catch((error: unknown) => {
+            if (error instanceof PendingPatchTurn) return error;
+            throw error;
+          }),
+        ),
+      );
+      const pending = results.find(Boolean);
+      if (pending) throw pending;
     } catch (error) {
+      if (error instanceof PendingPatchTurn) throw error;
       stop.abort(error);
       await Promise.allSettled(tasks);
       // A sibling can finish cancellation before the original failure drains.
@@ -534,6 +548,7 @@ export async function runController(
             record.round,
             record.round === 1 && !!input.allowNoPatch,
             () => progress(record, "retry"),
+            target.slot,
           );
           if ("already_fixed" in solved) {
             if (!input.allowNoPatch || record.round !== 1)
@@ -554,7 +569,7 @@ export async function runController(
             if (target.reviews[role]) return;
             signal.throwIfAborted();
             target.reviews[role] = reviewSchema.parse(
-              await backend.review(role, candidate, signal),
+              await backend.review(role, candidate, signal, target.slot),
             );
             progress(record);
             await save();
@@ -614,6 +629,7 @@ export async function runController(
     await save();
     return result;
   } catch (error) {
+    if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);
     await save();
     throw error;

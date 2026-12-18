@@ -1520,7 +1520,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     },
   };
   const forbidden = {
-    approval_policy: "on-request",
+    approval_policy: explicit ? "on-request" : "on-failure",
     sandbox_mode: "danger-full-access",
     sandbox_workspace_write: { network_access: true },
     projects: { [root]: { trust_level: "trusted" } },
@@ -2259,11 +2259,15 @@ async function testManagedWorkerApprovals() {
         [run, { allowedApprovalPolicies: ["untrusted"] }],
       ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        await assert.rejects(launch("saved"), {
-          name: "DeepScanNonRetryableError",
-          message: /approval_policy.*approvals_reviewer.*Standard scan/,
-        });
-        await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+        for (const id of [undefined, "saved"]) {
+          await assert.rejects(launch(id), {
+            name: "DeepScanNonRetryableError",
+            message: /approval_policy.*approvals_reviewer.*Standard scan/,
+          });
+          await assert.rejects(readFile(fixture.markerPath), {
+            code: "ENOENT",
+          });
+        }
       }
       for (const [requirements, policy, reviewer] of [
         [null, "never", "auto_review"],

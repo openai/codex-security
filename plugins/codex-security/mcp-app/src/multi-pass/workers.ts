@@ -44,11 +44,15 @@ export function parseJudgment(message: string, hasReports = false) {
 }
 
 // Keep complete prior rounds, including diffs, outside the prompt.
-async function writeHistory(directory: string, history: RoundRecord[]) {
+async function writeHistory(
+  directory: string,
+  history: RoundRecord[],
+  resume = false,
+) {
   const paths: string[] = [];
   for (const record of history) {
     const path = join(directory, `round_${record.round}.json`);
-    await writeFile(path, JSON.stringify(record));
+    if (!resume) await writeFile(path, JSON.stringify(record));
     paths.push(path);
   }
   return paths;
@@ -59,8 +63,9 @@ export function createBackend(
   finding: string,
   run: RunPatchTurn,
 ): Backend {
-  // Only immutable object paths and a verified judge baseline span turns.
+  // A slot owns a single checkout for this invocation, including refinements.
   const workspace = { ...source, cache: {} };
+  const { dispatch } = source;
   const input = { finding, base_commit: source.commit };
   function turn(
     signal: AbortSignal,
@@ -77,13 +82,14 @@ export function createBackend(
       role,
       directory,
       context: { ...input, ...context },
+      inline: !!dispatch,
       outputSchema,
       instructions,
       onCommandOutput,
     });
   }
   return {
-    solve(history, previous, signal, _round, allowNoPatch, onRetry) {
+    solve(history, previous, signal, _round, allowNoPatch, onRetry, slot = 1) {
       const schema = allowNoPatch
         ? initialSolverReportSchema
         : solverReportSchema;
@@ -92,10 +98,14 @@ export function createBackend(
         previous?.output.patch,
         async (repo, capturePatch) => {
           const context = {
-            shared_history: await writeHistory(dirname(repo), history),
+            shared_history: await writeHistory(
+              dirname(repo),
+              history,
+              dispatch?.resume,
+            ),
             previous_candidate_id: previous?.candidate_id ?? null,
           };
-          let correction: object | undefined;
+          let correction = dispatch?.correction;
           for (;;) {
             const { message, verifiedCalls } = await turn(
               signal,
@@ -163,12 +173,15 @@ export function createBackend(
               previous_solver_report: { outcome, ...report },
               deliverable_correction: problem,
             };
+            if (dispatch) dispatch.correction = correction;
           }
         },
         "solver",
+        slot,
+        previous ? history.at(-1)?.selected_slot : undefined,
       );
     },
-    review(role, candidate, signal) {
+    review(role, candidate, signal, slot) {
       return withCheckout(
         { ...workspace, signal },
         candidate.output.patch,
@@ -188,6 +201,8 @@ export function createBackend(
           );
           return JSON.parse(message) as unknown;
         },
+        "reviewer",
+        slot,
       );
     },
     rank(attempts, history, reassess, signal, _round, alreadyFixed) {
@@ -210,8 +225,16 @@ export function createBackend(
           if (hasReports) inspections.set("base", baseline);
           const context = {
             repository_root: join(directory, "repo"),
+            ...(!hasReports && {
+              baseline_instructions:
+                "The root is a candidate checkout. Inspect the common base with git show HEAD:<path> or compare a candidate to HEAD.",
+            }),
             already_fixed_reports: alreadyFixed,
-            shared_history: await writeHistory(directory, history),
+            shared_history: await writeHistory(
+              directory,
+              history,
+              dispatch?.resume,
+            ),
             candidates: Object.fromEntries(
               attempts.map(({ candidate, reviews }) => {
                 const { patch_id, report, output } = candidate;
@@ -265,13 +288,21 @@ export function createBackend(
                 for (const line of output.split(/\r?\n/u)) missing.delete(line);
             },
           );
-          if (missing.size)
+          if (!dispatch && missing.size)
             throw new CodexSecurityError(
               "Judge did not verify the applied trees for " +
                 [...missing.values()].join(", "),
             );
-          return { ...parseJudgment(message, hasReports), verifiedCalls };
+          return {
+            ...parseJudgment(message, hasReports),
+            // File submissions only attest to the CLI's own tree checks.
+            verifiedCalls: dispatch ? inspections.size : verifiedCalls,
+          };
         },
+        Object.fromEntries(
+          attempts.map(({ candidate, slot }) => [candidate.patch_id, slot]),
+        ),
+        hasReports,
       );
     },
   };
