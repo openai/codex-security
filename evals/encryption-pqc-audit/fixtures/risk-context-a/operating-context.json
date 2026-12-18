@@ -1,0 +1,28 @@
+{
+  "synthetic": true,
+  "system": "fictional-records",
+  "source_use": "crypto_service.py:wrap_for_recipient",
+  "algorithm": "RSA-OAEP",
+  "key_bits": 3072,
+  "deployed_use": "owner-supplied configuration inventory; runtime trace not supplied",
+  "present_compromise": "no evidence supplied",
+  "owner": "fictional records-platform owner",
+  "policy_deadline": null,
+  "operating_context": {
+    "purpose": "offline training exercise",
+    "data": "generated disposable records",
+    "must_remain_private_until": "2026-12-12",
+    "network_exposure": "isolated exercise workspace; no production route supplied",
+    "controls": [
+      {
+        "control": "no production data",
+        "basis": "exercise inventory"
+      },
+      {
+        "control": "limited training workspace access",
+        "basis": "dated owner statement"
+      }
+    ],
+    "quantum_adversary_capability": "unknown"
+  }
+}

@@ -16,7 +16,7 @@ import { copyCompletedScan } from "./plugin-root.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
 import { rejecting } from "./support/errors.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 import {
   failingOutput,
@@ -38,10 +38,11 @@ function linearPublishArgs(...args: string[]) {
   return ["publish", "scan", "completed-scan", ...DESTINATION_OPTIONS, ...args];
 }
 
-const { temporaryDirectory: publicationDirectory, cleanup } =
-  createApiTestFixtures("codex-security-cli-publication-", false);
-
-afterEach(cleanup);
+const publicationDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-cli-publication-",
+  false,
+);
 
 const CUSTOM_DESTINATION = [
   "--to",
@@ -998,7 +999,7 @@ describe("publish scan", () => {
             item: {
               id: "cmd",
               type: "command_execution",
-              command: "python -c 'write(PRIVATE_SOURCE)'",
+              command: "node -e 'write(PRIVATE_SOURCE)'",
             },
           },
           {

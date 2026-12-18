@@ -2,10 +2,12 @@ import {
   environmentValue,
   isMissingPathError,
   normalizePath,
+  loadScopes,
+  replaceFile,
+  writeFile,
   resolvedPathText as canonical,
 } from "./helper-files";
-import { randomBytes } from "node:crypto";
-import { renameSync, unlinkSync } from "node:fs";
+import { EOL } from "node:os";
 import {
   basename,
   dirname,
@@ -15,27 +17,28 @@ import {
   relative,
   sep,
 } from "node:path";
-import { parseArgs } from "node:util";
-import { mkdir, readFile, writeFile } from "./helper-files";
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { compareCodePoints, stringifyJson } from "./json";
-import { print, reportCommandError, ArgumentError } from "./rank-worklists";
-import { decodeUtf8 } from "./utf8";
+import { asciiJson, compareCodePoints } from "./json";
+import {
+  argumentsFor,
+  print,
+  reportCommandError,
+  ArgumentError,
+} from "./command";
 import {
   ancestors,
   append,
   directory,
   exists,
-  fsPath,
   inside,
+  isSourceMetadata,
   lstat,
   regular,
   rejectStreams,
   sameFile,
   stat,
-  sourceMetadata,
   walk,
   windows,
 } from "./inventory-paths";
@@ -72,10 +75,6 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function isSourceMetadata(path: string): boolean {
-  return path.split("/").some((part) => sourceMetadata.has(part));
-}
-
 function excluded(path: string, exclusions: readonly string[]): boolean {
   const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
   return exclusions.some(
@@ -99,10 +98,9 @@ function scopePath(
   repo: string,
   scope: string,
   home: string | undefined,
-  explicit: boolean,
-  rejectLinks: boolean,
+  fromFile = false,
 ): string {
-  const requested = normalizePath(explicit ? scope : expandHome(scope, home));
+  const requested = normalizePath(fromFile ? scope : expandHome(scope, home));
   rejectStreams(requested);
   const requestedRoot = parse(requested).root;
   const path = windows
@@ -113,7 +111,7 @@ function scopePath(
     : isAbsolute(requested)
       ? requested
       : append(repo, requested);
-  if (rejectLinks) {
+  if (fromFile) {
     inside(repo, path);
     // Do not normalize away a link before checking link/.. scopes.
     let ancestor = repo;
@@ -141,9 +139,18 @@ function scopePath(
   return resolved;
 }
 
-async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
+async function scopeCandidates(
+  repo: string,
+  scope: string,
+  exclusions: readonly string[],
+): Promise<string[]> {
   if (regular(scope)) return [scope];
-  const indexed = await directoryPaths(scope);
+  const indexed = await directoryPaths(
+    scope,
+    exclusions.length
+      ? (path) => excluded(inside(repo, path), exclusions)
+      : undefined,
+  );
   if (indexed !== undefined) return indexed;
   let result;
   try {
@@ -175,16 +182,12 @@ async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
     let ignored =
       [...ancestors(repo)].some((path) => exists(append(path, ".git"))) ||
       [...ancestors(scope)].some((path) => {
-        try {
-          inside(repo, path);
-        } catch {
-          return false;
-        }
+        if (!isWithin(repo, path)) return false;
         return ignoreNames.some((name) => isIgnoreFile(append(path, name)));
       });
     const files: string[] = [];
     if (!ignored)
-      for (const path of walk(scope, false, true)) {
+      for (const path of walk(scope, false)) {
         if (
           ignoreNames.some((name) => path.endsWith(sep + name)) &&
           isIgnoreFile(path)
@@ -210,24 +213,6 @@ async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
     .map((path) => append(repo, path));
 }
 
-function loadScopes(path: string): string[] {
-  let scopes: unknown;
-  try {
-    scopes = JSON.parse(decodeUtf8(readFile(path)));
-  } catch {
-    throw new Error(`Unable to read scopes file: ${path}`);
-  }
-  if (
-    !Array.isArray(scopes) ||
-    !scopes.length ||
-    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
-  )
-    throw new Error(
-      `Scopes file must contain a non-empty JSON string array: ${path}`,
-    );
-  return scopes as string[];
-}
-
 function inventoryOutput(value: string): string {
   if (!value || value.includes("\0"))
     throw new Error("--out: expected an inventory file path");
@@ -237,22 +222,6 @@ function inventoryOutput(value: string): string {
   if (exists(output) && !regular(output))
     throw new Error(`--out: expected a regular file path: ${output}`);
   return output;
-}
-
-function replaceInventory(output: string, rows: Buffer[]): void {
-  mkdir(dirname(output));
-  const temporary = append(
-    dirname(output),
-    `.${randomBytes(12).toString("hex")}.tmp`,
-  );
-  try {
-    writeFile(temporary, rows, true);
-    renameSync(fsPath(temporary), fsPath(output));
-  } finally {
-    if (exists(temporary)) {
-      unlinkSync(fsPath(temporary));
-    }
-  }
 }
 
 function reportScopedInventoryCount(
@@ -278,7 +247,7 @@ function reportScopedInventoryCount(
     )
       return;
 
-    replaceInventory(append(scanDir, "scoped-source-input.receipt.json"), [
+    replaceFile(append(scanDir, "scoped-source-input.receipt.json"), [
       Buffer.from(JSON.stringify({ scanId, repository: repo, count }) + "\n"),
     ]);
   } catch {
@@ -302,7 +271,7 @@ export async function generateInventory(
     string,
     { path: string; area?: string; preview?: string }
   >();
-  const inventoryRows: Buffer[] = [];
+  const inventoryRows = new Map<string, Buffer>();
   const diff =
     command === "make-diff-rank-input" ||
     (inventory && options.base !== undefined);
@@ -311,7 +280,7 @@ export async function generateInventory(
     if (!scope || scope.includes("\0"))
       throw new Error("--scope: expected a non-empty file or directory");
     try {
-      return scopePath(repo, scope, home, false, false);
+      return scopePath(repo, scope, home);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message.startsWith("Scope must be inside repo"))
@@ -340,7 +309,7 @@ export async function generateInventory(
     )
       roots.push(alias);
     if (isSourceMetadata(resolvedScope)) {
-      replaceInventory(output, []);
+      replaceFile(output, []);
       return { count: 0, output };
     }
     const result = await runRipgrep(
@@ -384,7 +353,7 @@ export async function generateInventory(
         throw new Error(
           "Repository contains a path that cannot fit in the file inventory",
         );
-      inventoryRows.push(encodePosixPath(path + "\n"));
+      inventoryRows.set(path, encodePosixPath(path + "\n"));
     }
     const requestedRoot = resolve(repo, requested);
     for (const path of decodePosixBytes(result.stdout).split("\0"))
@@ -410,7 +379,7 @@ export async function generateInventory(
       inventory &&
       ![".", "./"].includes(
         isAbsolute(expandHome(scope, home))
-          ? inside(repo, scopePath(repo, scope, home, false, false))
+          ? inside(repo, scopePath(repo, scope, home))
           : scope,
       )
     )
@@ -428,23 +397,23 @@ export async function generateInventory(
       },
     );
     const selectedChanges = changes.filter(
-      ({ path }) => !excluded(path, exclusions),
+      ([path]) => !excluded(path, exclusions),
     );
     const refs = selectedChanges.filter(
-      ({ status }) => mode === "revisions" || status === "D",
+      ([, status]) => mode === "revisions" || status === "D",
     );
-    const samples = new Map(refs.map((change, index) => [change.path, index]));
+    const samples = new Map(refs.map(([path], index) => [path, index]));
     const previewBytes = inventory
       ? 0
       : (options.previewBytes ?? PREVIEW_BYTES);
     const blobs = await blobPreviews(
       repo,
-      refs.map(({ path, status }) => ({
+      refs.map(([path, status]) => ({
         name: `${status === "D" ? base : head}:${path}`,
         previewBytes: status === "D" ? 0 : previewBytes,
       })),
     );
-    for (const { path, status } of selectedChanges) {
+    for (const [path, status] of selectedChanges) {
       let preview = "";
       if (samples.has(path)) {
         const sample = blobs[samples.get(path)!];
@@ -473,22 +442,20 @@ export async function generateInventory(
         }
       }
       if (inventory) {
-        const encoded = encodeGitPath(path);
+        const encoded = encodeGitPath(path + "\n");
         if (/[\r\n]/u.test(path))
           throw new Error(
             "Git changes contain a path that cannot fit in the file inventory",
           );
-        inventoryRows.push(Buffer.concat([encoded, Buffer.from("\n")]));
+        inventoryRows.set(path, encoded);
       } else
         rankRows.set(path, { path, area: options.area ?? "diff", preview });
     }
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
-    const resolved = scopes.map((value) =>
-      scopePath(repo, value, home, true, true),
-    );
+    const resolved = scopes.map((value) => scopePath(repo, value, home, true));
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected)) {
+      for (const path of await scopeCandidates(repo, selected, exclusions)) {
         let name: string;
         try {
           if (!regular(path)) continue;
@@ -503,24 +470,13 @@ export async function generateInventory(
     }
   }
   if (inventory) {
-    const unique = [
-      ...new Map(
-        inventoryRows.map((row) => [row.toString("hex"), row]),
-      ).values(),
-    ].sort(Buffer.compare);
-    replaceInventory(output, unique);
+    const unique = [...inventoryRows.values()].sort(Buffer.compare);
+    replaceFile(output, unique);
     return { count: unique.length, output };
   }
   const rows = [...rankRows.values()]
     .sort((left, right) => compareCodePoints(left.path, right.path))
-    .map((row) =>
-      Buffer.from(
-        stringifyJson(row, 0).replace(
-          /[\u007f-\uffff]/g,
-          (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        ) + (windows ? "\r\n" : "\n"),
-      ),
-    );
+    .map((row) => Buffer.from(asciiJson(row) + EOL));
   if (command === "make-hosted-repo-scope-input") {
     if (options.stateDir !== undefined) {
       const hosted = writeHostedScopeInventory(
@@ -532,10 +488,9 @@ export async function generateInventory(
       );
       if (hosted !== undefined) return { count: rows.length, output: hosted };
     }
-    if (windows) replaceInventory(output, rows);
+    if (windows) replaceFile(output, rows);
     else writeHostedOutput(output, rows);
   } else {
-    mkdir(dirname(output));
     writeFile(output, rows);
     if (command === "make-repo-scope-input")
       reportScopedInventoryCount(
@@ -569,74 +524,43 @@ export async function inventoryCommand(
   if (command === "make-hosted-repo-scope-input") optional.push("state-dir");
   const usage = `usage: launch_codex_security_mcp[.cmd] --helper ${command} ${required.map((name) => `--${name} VALUE`).join(" ")}`;
   try {
-    let values: Record<string, string | boolean | undefined>;
-    try {
-      const normalizedArgs = args.flatMap((value, index) =>
-        value === "--preview-bytes" && /^-\d+$/u.test(args[index + 1] ?? "")
-          ? [`${value}=${args[index + 1]}`]
-          : index > 0 &&
-              args[index - 1] === "--preview-bytes" &&
-              /^-\d+$/u.test(value)
-            ? []
-            : [value],
-      );
-      values = parseArgs({
-        args: normalizedArgs,
-        options: {
-          ...Object.fromEntries(
-            [...required, ...optional].map((name) => [
-              name,
-              { type: "string" as const },
-            ]),
-          ),
-          help: { type: "boolean", short: "h" },
-        },
-      }).values;
-      if (values.help) {
-        print(
-          `${usage}\n\nGenerate deterministic repository file inventories and bounded source previews.\n\n${[...required, ...optional].map((name) => `  --${name} VALUE`).join("\n")}
+    // parseArgs would otherwise treat a negative byte count as a flag.
+    const normalized: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      let arg = args[i];
+      if (arg === "--preview-bytes" && /^-\d+$/u.test(args[i + 1] ?? ""))
+        arg += "=" + args[++i];
+      normalized.push(arg);
+    }
+    const values = argumentsFor(normalized, required, optional);
+    if (!values) {
+      print(
+        `${usage}\n\nGenerate deterministic repository file inventories and bounded source previews.\n\n${[...required, ...optional].map((name) => `  --${name} VALUE`).join("\n")}
 
 Directory scopes honor tool ignore rules; explicitly requested files are retained.
 Defaults: scope=., head=HEAD, mode=revisions, preview-bytes=1024; area uses the scope or diff.`,
-        );
-        return 0;
-      }
-      if (required.some((name) => values[name] === undefined))
-        throw new Error(
-          `Missing required options: ${required
-            .filter((name) => values[name] === undefined)
-            .map((name) => `--${name}`)
-            .join(", ")}`,
-        );
-      const mode = values["diff-mode"] ?? values.mode;
-      if (mode !== undefined && mode !== "revisions" && mode !== "local-patch")
-        throw new Error("mode must be revisions or local-patch");
-      if (
-        values["preview-bytes"] !== undefined &&
-        !/^[+-]?\d+$/u.test(String(values["preview-bytes"]).trim())
-      )
-        throw new Error("--preview-bytes must be an integer");
-    } catch (error) {
-      throw new ArgumentError(
-        error instanceof Error ? error.message : String(error),
       );
+      return 0;
     }
+    const mode = values["diff-mode"] ?? values.mode;
+    if (mode !== undefined && mode !== "revisions" && mode !== "local-patch")
+      throw new ArgumentError("mode must be revisions or local-patch");
+    const preview = values["preview-bytes"];
+    if (preview !== undefined && !/^[+-]?\d+$/u.test(preview.trim()))
+      throw new ArgumentError("--preview-bytes must be an integer");
     const { count, output } = await generateInventory(
       command,
       {
-        repo: values.repo as string,
-        out: values.out as string,
-        scope: values.scope as string | undefined,
-        scopesFile: values["scopes-file"] as string | undefined,
-        stateDir: values["state-dir"] as string | undefined,
-        area: values.area as string | undefined,
-        previewBytes:
-          values["preview-bytes"] === undefined
-            ? PREVIEW_BYTES
-            : Number(values["preview-bytes"]),
-        base: (values["diff-base"] ?? values.base) as string | undefined,
-        head: (values["diff-head"] ?? values.head) as string | undefined,
-        mode: (values["diff-mode"] ?? values.mode) as string | undefined,
+        repo: values.repo!,
+        out: values.out!,
+        scope: values.scope,
+        scopesFile: values["scopes-file"],
+        stateDir: values["state-dir"],
+        area: values.area,
+        previewBytes: preview === undefined ? PREVIEW_BYTES : Number(preview),
+        base: values["diff-base"] ?? values.base,
+        head: values["diff-head"] ?? values.head,
+        mode,
       },
       home,
     );
