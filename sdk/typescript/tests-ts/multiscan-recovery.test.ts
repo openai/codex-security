@@ -40,6 +40,7 @@ import {
   type SecurityClient,
   type MultiscanOptions,
   createMultiscanFixtures,
+  commit,
   git,
   repository,
   customPlugin,
@@ -225,6 +226,43 @@ describe("multiscan", () => {
     await expectCleanup(paths.output);
   });
 
+  testPosix(
+    "keeps aliased checkout until the scoped receipt is durable",
+    async () => {
+      const { paths, source } = await repositoryFixture("scoped");
+      await symlink("src", join(source.path, "alias"));
+      const revision = commit(source.path);
+      await writeFile(
+        paths.input,
+        `id,repository,revision,scope\nscoped,${source.path},${revision},alias\n`,
+      );
+      const ledger = join(paths.output, "results.jsonl");
+      const run = mock(completeRun).mockImplementationOnce(async (...args) => {
+        const result = await completeRun(...args);
+        await mkdir(ledger);
+        return result;
+      });
+      const configured = options(paths, client(run));
+      await expect(runMultiscan(configured)).rejects.toThrow();
+      await rm(ledger, { recursive: true });
+      const checkout = join(paths.output, "checkouts", "scoped");
+      await access(join(checkout, "alias"));
+      const recoverScan = mock(async (scanDir: string) => ({
+        ...(await completedScan(scanDir)),
+        alreadyCompleted: true,
+      }));
+      expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+        completed: 1,
+      });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await results(ledger)).toMatchObject([
+        { attempt: 1, resolvedPaths: ["src"] },
+      ]);
+      expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
+      await expect(lstat(checkout)).rejects.toHaveProperty("code", "ENOENT");
+    },
+  );
+
   test("reuses completed scoped output after checkout cleanup partially succeeds", async () => {
     const { paths, source } = await repositoryFixture("partial-cleanup");
     await writeFile(
@@ -359,6 +397,12 @@ describe("multiscan", () => {
       delete receipt["operationId"];
       delete receipt["scanId"];
       await writeFile(first.resultsPath, `${JSON.stringify(receipt)}\n`);
+      if (legacy) {
+        await expect(runMultiscan(configured)).rejects.toThrow("--recover");
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(await results(first.resultsPath)).toEqual([receipt]);
+        configured.recoverScan = async () => undefined;
+      }
       expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
         skipped: legacy ? 0 : 1,

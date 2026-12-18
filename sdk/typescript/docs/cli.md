@@ -2205,8 +2205,11 @@ Worker and retry counts can change when resuming.
 
 Reusing a sealed result also requires its original private scan registration,
 complete request identity, and recorded manifest seal. Older artifacts remain
-readable, but campaigns without that authority start a fresh attempt. An editable
-campaign receipt alone cannot establish that a result used the requested settings.
+readable. If the CLI cannot verify the original request for a completed scan,
+it stops before scanning again. Restore the original registration and receipt
+or use `--recover` to authorize a new attempt that may incur charges. The new
+attempt uses the original revision and scope. Scoped checkouts remain until
+the campaign records their resolved paths in the ledger.
 
 On POSIX, local repository paths retain `..` components in the campaign manifest
 so distinct symlink traversals remain distinct sources. Older campaigns may have
@@ -2398,6 +2401,13 @@ These providers import locally only:
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
+
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and

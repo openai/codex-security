@@ -323,6 +323,11 @@ for (const kind of ["prompt", "configuration", "legacy", "seal"] as const) {
         );
       }
       await writeFile(manifestPath, JSON.stringify(campaign, null, 2) + "\n");
+      if (!recovery && kind !== "seal") {
+        await expect(runMultiscan(value.options)).rejects.toThrow("--recover");
+        expect(value.runs()).toBe(1);
+        return;
+      }
       expect(await runMultiscan(value.options)).toMatchObject({
         completed: 1,
         skipped: 0,
@@ -374,6 +379,9 @@ test.skipIf(process.platform === "win32")(
       pluginPath: pluginRoot,
     });
     await writeFile(file, JSON.stringify(manifest, null, 2) + "\n");
+    await expect(runMultiscan(value.options)).rejects.toThrow("--recover");
+    expect(value.runs()).toBe(1);
+    value.options.recoverScan = async () => undefined;
     expect(await runMultiscan(value.options)).toMatchObject({
       completed: 1,
       skipped: 0,

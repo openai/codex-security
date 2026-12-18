@@ -770,7 +770,7 @@ async function runCampaign(
                 if (accepted instanceof Error) throw accepted;
                 if (accepted?.authority.id !== authority.id) return undefined;
                 const root = await verifiedCampaignCheckout(accepted, selected);
-                return root === undefined ? undefined : accepted;
+                return root === undefined ? undefined : { ...accepted, root };
               };
               if (
                 authority.status !== "complete" ||
@@ -809,6 +809,14 @@ async function runCampaign(
                   }
                   if (accepted && reportAvailable) {
                     result = { ...result, ...accepted.contract };
+                    // A lost scoped receipt kept its checkout for alias resolution.
+                    // Cleanup still requires the original directory marker.
+                    if (
+                      !recorded &&
+                      (task.scope !== undefined ||
+                        Array.isArray(scanSettings?.target))
+                    )
+                      checkout = accepted.root;
                   } else if (result.alreadyCompleted) {
                     result = undefined;
                   } else {
@@ -984,7 +992,13 @@ async function runCampaign(
             ? `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved. Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.`
             : errorMessage(error);
         } finally {
-          if (options.recoverScan === undefined && checkout !== undefined) {
+          // A scoped receipt must durably record resolved aliases before
+          // removing the checkout that resolved them.
+          if (
+            options.recoverScan === undefined &&
+            checkout !== undefined &&
+            (failure !== undefined || !details.resolvedPaths)
+          ) {
             cleanupFailure = await removeCheckout(checkout, scanDir);
           }
         }
@@ -1000,8 +1014,9 @@ async function runCampaign(
           threatModelPath = await readThreatModelPath(scanDir, {
             signal: options.signal?.aborted ? undefined : options.signal,
           });
-        const recoveryCheckout =
-          options.recoverScan !== undefined && failure === undefined
+        const cleanupAfterReceipt =
+          (options.recoverScan !== undefined || details.resolvedPaths) &&
+          failure === undefined
             ? checkout
             : undefined;
         const receipt: MultiscanReceipt = {
@@ -1015,9 +1030,10 @@ async function runCampaign(
           outcome: details.outcome ?? status,
           error: reportedError,
         };
-        if (recoveryCheckout !== undefined)
-          receipt.cleanupPending = "recovery-checkout";
-        else if (failure === undefined && cleanupFailure !== undefined)
+        if (
+          cleanupAfterReceipt !== undefined ||
+          (failure === undefined && cleanupFailure !== undefined)
+        )
           receipt.cleanupPending =
             checkout === join(checkoutRoot, task.id)
               ? "checkout"
@@ -1030,8 +1046,8 @@ async function runCampaign(
           receipt.cost = cost;
         await appendReceipt(receipt);
         options.signal?.throwIfAborted();
-        if (recoveryCheckout !== undefined) {
-          reportedError = await removeCheckout(recoveryCheckout, scanDir);
+        if (cleanupAfterReceipt !== undefined) {
+          reportedError = await removeCheckout(cleanupAfterReceipt, scanDir);
         }
         const { deferredCount } = receipt;
         progress(task.id, attempt, status, {
@@ -1844,14 +1860,19 @@ async function loadRegisteredCampaignScan(
     environment ?? process.env,
     signal,
   );
-  if (authority === undefined) return undefined;
+  if (!authority || !matchesRegisteredRequest(authority, attempt)) {
+    if (attempt.receipt?.completed && !attempt.options.recoverScan)
+      throw new Error(
+        `Cannot verify the original request for completed bulk scan ${attempt.task.id}. Restore the registration and receipt or use --recover to authorize a new scan that may incur charges.`,
+      );
+    return undefined;
+  }
   if (authority.id !== loaded.contract.manifest.scan.id)
     return new ContractValidationError(
       `Scan artifacts do not match selected scan ${authority.id}.`,
     );
   if (
     authority.status !== "complete" ||
-    !matchesRegisteredRequest(authority, attempt) ||
     authority.seal_manifest_digest !==
       `sha256:${validatedFileDigests.get(loaded.contract.manifest)!.get("scan-manifest.json")!}`
   )
