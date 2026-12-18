@@ -31,6 +31,24 @@ async function readArchive(name: string, bytes: Uint8Array) {
   return pins;
 }
 
+test("reads continued Maven properties without treating their contents as new keys", async () => {
+  const bytes = Buffer.from(
+    "groupId=org.example\r\nartifactId=co\\\r\n  dec\r\nversion=1.2.3.Final\r\nnote=continued\\\r\n  version=9.0\r\n",
+  );
+  expect(await mavenPackages(descriptor, bytes, signal)).toEqual([codec]);
+  const separate = Buffer.from(
+    "# comment\\\ngroupId=org.example\nnote=two\\\\\nartifactId=codec\nversion=1.2.3.Final",
+  );
+  expect(await mavenPackages(descriptor, separate, signal)).toEqual([codec]);
+});
+
+test("finishes continued Maven coordinates at end of file", async () => {
+  const bytes = Buffer.from(
+    "groupId=org.example\nartifactId=codec\nversion=1.\\\n  2.\\\n  3.Final\\",
+  );
+  expect(await mavenPackages(descriptor, bytes, signal)).toEqual([codec]);
+});
+
 test("reads exploded and shaded Maven descriptors without guessing from jar names", async () => {
   expect(await mavenPackages("app/" + descriptor, metadata, signal)).toEqual([
     codec,
