@@ -1,5 +1,6 @@
-import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
+import type { ScanUsageMeasurement } from "./cost.js";
 import {
+  addTokenUsage,
   estimateScanCost,
   sumScanCostRanges,
   tokenUsage,

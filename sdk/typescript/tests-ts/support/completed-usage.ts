@@ -69,7 +69,6 @@ export async function completedUsageFixture(
         ...preparedRuntime(codexHome),
         environment,
       }),
-      resolvePluginPython: async () => "/managed/python",
       createOperationTelemetry: (options) => new OperationTelemetry(options),
       createCodex: (options) => {
         const codex = new Codex({
