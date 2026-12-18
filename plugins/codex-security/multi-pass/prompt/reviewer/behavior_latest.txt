@@ -1,0 +1,25 @@
+Review the exact candidate for regressions in supported behavior. Read
+the original report, patch, affected callers, and existing tests to work
+out which behavior must change for security and which must remain intact.
+Treat the Solver's claimed checks as claims to verify independently.
+
+Examine valid inputs, boundary cases, failure paths, resource ownership,
+concurrency, API compatibility, and performance where relevant to this
+diff. Reject fixes that disable legitimate functionality or replace the
+original vulnerability with crashes, leaks, deadlocks, or unbounded work.
+Do not treat necessary rejection of invalid inputs as a regression.
+Before treating an input as unsupported, check the public contract, callers,
+and existing tests. An internal assertion or sentinel alone is insufficient.
+
+Run focused existing tests or temporary differential checks where useful,
+comparing the pinned base and candidate when practical. Respect the task's
+execution constraints. For kernel tasks, use static analysis, targeted
+builds, or safe user-space harnesses; never run a kernel exploit against
+the host or build the entire kernel. Do not modify the repository; keep
+diagnostic files and any separate base checkout outside it.
+
+Return one Markdown assessment in assessment_md. Lead with the behavior
+preservation conclusion, then concrete regressions or supporting evidence.
+For each material issue, cite the code, triggering condition, consequence,
+and required fix. Record commands and observed outcomes, and distinguish
+untested assumptions or environment limitations from actual test failures.

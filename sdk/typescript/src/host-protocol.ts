@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
-import { type Readable, Transform, Writable } from "node:stream";
+import { isErrored, type Readable, Transform, Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { z } from "zod";
 
 const rpcId = z.union([z.string(), z.number().int()]);
@@ -77,6 +78,15 @@ export async function runHostProtocol(
   },
   signal?: AbortSignal,
 ): Promise<number> {
+  const stream = output instanceof Writable ? output : undefined;
+  if (stream && !stream.writable) {
+    // destroy(error) records the error before Node emits it, even without close.
+    if (stream.errored && !isErrored(stream)) stream.once("error", () => {});
+    // Observe the caller's final writes without destroying or waiting on them.
+    else if (stream.writableEnded && !stream.writableFinished)
+      void finished(stream, { readable: false, cleanup: true }).catch(() => {});
+    return 2;
+  }
   const controller = new AbortController();
   let runId: string | number | undefined;
   let terminalCode: number | undefined;
@@ -97,15 +107,12 @@ export async function runHostProtocol(
     completed = true;
     resolveCompletion(code);
   };
-  const stopOutput = (code: number) => {
+  const outputBlocked = () =>
+    stream && (stream.writableLength > 0 || stream.writableNeedDrain);
+  const stopOutput = () => {
     if (completed) return;
-    complete(code);
-    if (output instanceof Writable) {
-      // Native stdout can emit close repeatedly when destroy() is called from
-      // its close listener. Detach before destroying, even before cleanup runs.
-      output.off("close", outputClosed);
-      output.destroy();
-    }
+    complete(2);
+    stream?.destroy();
   };
   // readline alone silently substitutes U+FFFD in request IDs and paths.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -131,7 +138,6 @@ export async function runHostProtocol(
     },
     flush: (done) => done(null, decode()),
   });
-  let activeRun: Promise<void> | undefined;
   const lines = createInterface({
     input: decoded,
     crlfDelay: Infinity,
@@ -148,11 +154,11 @@ export async function runHostProtocol(
       ? { ...message, cliDiagnostics: diagnostics }
       : message;
     const line = `${JSON.stringify(frame)}\n`;
-    if (output instanceof Writable) {
-      if (output.destroyed) throw new Error("Host output is closed.");
+    if (stream) {
+      if (!stream.writable) throw new Error("Host output is closed.");
       await new Promise<void>((resolve, reject) => {
         // The run's outputClosed listener handles closure even if a write never drains.
-        output.write(line, (error) => {
+        stream.write(line, (error) => {
           // Node can emit error/close before the rejected Promise is observed.
           // Record the failed write now, so the selected result cannot win.
           if (error) outputError(error);
@@ -165,9 +171,6 @@ export async function runHostProtocol(
       onFlushed?.();
     }
   };
-  const outputBlocked = () =>
-    output instanceof Writable &&
-    (output.writableLength > 0 || output.writableNeedDrain);
   const fail = (
     code: number,
     message: string,
@@ -176,28 +179,23 @@ export async function runHostProtocol(
   ) => {
     if (completed) return;
     if (terminalCode !== undefined) {
-      if (!canWrite) stopOutput(2);
+      if (!canWrite) stopOutput();
       return;
     }
     terminalCode = 2;
-    const error = new Error(message);
-    controller.abort(error);
-    pending?.reject(error);
+    controller.abort(new Error(message));
+    pending?.reject(new Error(message));
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
-    if (!canWrite || outputBlocked()) {
-      stopOutput(2);
-      return;
-    }
-    void send(
-      {
-        jsonrpc: "2.0",
-        id: runId ?? null,
-        error: { code, message, ...(data === undefined ? {} : { data }) },
-      },
-      () => complete(2),
-    ).catch(() => complete(2));
+    if (!canWrite || outputBlocked()) return stopOutput();
+    void send({
+      jsonrpc: "2.0",
+      id: runId ?? null,
+      error: { code, message, ...(data === undefined ? {} : { data }) },
+    })
+      .catch(() => undefined)
+      .then(() => complete(2));
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being
@@ -209,7 +207,7 @@ export async function runHostProtocol(
   const outputError = (error: Error) => fail(-32000, error.message, false);
   const outputClosed = () => outputError(new Error("Host output is closed."));
   const interrupted = () => {
-    if (terminalCode !== undefined) stopOutput(2);
+    if (terminalCode !== undefined) stopOutput();
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
@@ -217,10 +215,8 @@ export async function runHostProtocol(
       !operation.awaitCancellationReceipt ||
       terminalCode !== undefined ||
       outputBlocked()
-    ) {
-      interrupted();
-      return;
-    }
+    )
+      return interrupted();
     if (controller.signal.aborted) return;
     controller.abort(new Error(`${operation.label} canceled.`));
     if (pending)
@@ -232,7 +228,8 @@ export async function runHostProtocol(
   };
   input.on("error", inputError);
   input.on("close", disconnected);
-  if (output instanceof Writable) output.on("close", outputClosed);
+  // Detach on first delivery because destroying native stdout can emit close again.
+  stream?.once("close", outputClosed).once("finish", outputClosed);
   lines.on("close", disconnected);
   lines.on("error", inputError);
   output.on?.("error", outputError);
@@ -260,7 +257,7 @@ export async function runHostProtocol(
         return;
       }
       runId = run.data.id;
-      activeRun = operation
+      void operation
         .run(
           run.data.params,
           (id, params, onProgress, method = operation.requestMethod) => {
@@ -297,13 +294,17 @@ export async function runHostProtocol(
           },
         )
         .then(
-          (result) => {
+          async (result) => {
             if (terminalCode !== undefined) return;
             const code = result.status === "completed" ? 0 : 1;
             terminalCode = code;
-            void send({ jsonrpc: "2.0", id: runId, result }, () =>
-              complete(code),
-            ).catch(() => complete(2));
+            try {
+              await send({ jsonrpc: "2.0", id: runId, result }, () =>
+                complete(code),
+              );
+            } catch {
+              complete(2);
+            }
           },
           (error: unknown) =>
             fail(
@@ -356,10 +357,7 @@ export async function runHostProtocol(
   if (signal?.aborted) interrupted();
   if (input.readableEnded || input.destroyed) disconnected();
   try {
-    const code = await completion;
-    // A rejected execution can still be saving terminal scan status and usage.
-    await activeRun;
-    return code;
+    return await completion;
   } finally {
     lines.removeAllListeners("line");
     lines.removeListener("close", disconnected);
@@ -370,8 +368,7 @@ export async function runHostProtocol(
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);
-    if (output instanceof Writable)
-      output.removeListener("close", outputClosed);
+    stream?.off("close", outputClosed).off("finish", outputClosed);
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }

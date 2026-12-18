@@ -1,0 +1,91 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { installedPackages } from "./installed-packages.js";
+import { matchDependencies, type LeadRequest } from "./dependency-leads.js";
+import { errorMessage } from "./errors.js";
+
+const fullScan = z.object({
+  includeDependencies: z.literal(true),
+  mode: z.literal("standard"),
+  scope: z.literal("."),
+  progress: z.object({ status: z.literal("running") }),
+  scanDir: z.string().min(1),
+  targetPath: z.string().min(1),
+  contract: z.object({
+    scope: z.object({
+      requiredIncludePaths: z.tuple([z.literal(".")]),
+      requiredExcludePaths: z.array(z.string()),
+      filePaths: z.array(z.string()).length(0).nullish(),
+    }),
+  }),
+});
+
+/** Run once at native launch, using the workbench's saved target and exclusions. */
+export async function prepareDependencyReview(
+  scan: Record<string, unknown>,
+  parentSignal: AbortSignal,
+  request: LeadRequest = fetch,
+): Promise<void> {
+  const { scanDir, targetPath, contract } = fullScan.parse(scan);
+  // Share one download budget across ecosystems to leave time for handoff.
+  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(120_000)]);
+  const directory = join(scanDir, "dependency-review");
+  try {
+    await mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    // A repeated launch rejoins the same scan. Never replace its evidence.
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw error;
+  }
+  const save = (name: string, body: string) =>
+    writeFile(join(directory, name), body, { flag: "wx", mode: 0o600 });
+  const warnings: string[] = [];
+  let summary;
+  try {
+    const packages = await installedPackages({
+      repository: targetPath,
+      excludePaths: contract.scope.requiredExcludePaths,
+      signal,
+      warn: (message) => warnings.push(message),
+    });
+    const { matches, advisories, inconclusive } = await matchDependencies(
+      packages,
+      signal,
+      request,
+    );
+    const missing = matches.filter((pin) => !pin.locations.length);
+    const records = new Map<string, string[]>();
+    for (const { key, entries, record } of advisories) {
+      const installed = entries
+        .map((entry) => ({
+          ...entry,
+          pins: entry.pins.filter((pin) => pin.locations.length),
+        }))
+        .filter((entry) => entry.pins.length);
+      if (!installed.length) continue;
+      const rows = records.get(key) ?? [];
+      rows.push(JSON.stringify({ record, entries: installed }));
+      records.set(key, rows);
+    }
+    const index: { key: string; file: string; records: number }[] = [];
+    for (const [key, rows] of records) {
+      signal.throwIfAborted();
+      // Never use external identifiers as paths.
+      const file = String(index.length + 1) + ".jsonl";
+      await save(file, rows.join("\n") + "\n");
+      index.push({ key, file, records: rows.length });
+    }
+    summary = {
+      versions: packages.length,
+      matched: matches.length,
+      index,
+      missing,
+      warnings,
+      inconclusive,
+    };
+  } catch (error) {
+    summary = { error: errorMessage(error), warnings };
+  }
+  await save("index.json", JSON.stringify(summary));
+}

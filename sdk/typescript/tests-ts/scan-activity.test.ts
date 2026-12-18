@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { shellEnvironmentReference } from "../src/codex-prompt.js";
 import {
   scanActivitiesFromEvent,
@@ -10,10 +10,16 @@ const repo = "/repo";
 const windows = process.platform === "win32";
 type Payload = Record<string, unknown>;
 
-function live(item: Payload, repository = repo, type = "item.started") {
+function live(
+  item: Payload,
+  repository = repo,
+  type = "item.started",
+  verify?: Parameters<typeof scanActivityFromEvent>[2],
+) {
   return scanActivityFromEvent(
     { type, item: { id: "live", ...item } },
     repository,
+    verify,
   );
 }
 
@@ -51,6 +57,53 @@ function customExec(input: string) {
   return session({ type: "custom_tool_call", name: "exec", input });
 }
 
+describe("source-host Windows activity", () => {
+  test("checks only drive-directory case aliases and keeps verified suffix spelling", () => {
+    const repository = "C:/Work/Repo";
+    const verify = mock(
+      (_repository: string, alias: string) => alias === "c:/WORK/REPO",
+    );
+    const paths = [
+      "c:/WORK/REPO/Src/App.ts",
+      "c:/Work/repo/Other.ts",
+      "c:/Work/Repo/Src/Exact.ts",
+      "c:/Work/Repo-other/Foreign.ts",
+      "D:/WORK/REPO/Foreign.ts",
+    ];
+    const read = (root: string, paths: string[]) =>
+      live(
+        { type: "mcp_tool_call", tool: "read_file", arguments: { paths } },
+        root,
+        "item.started",
+        verify,
+      )?.paths;
+    expect(read(repository, paths)).toEqual(["Src/App.ts", "Src/Exact.ts"]);
+    expect(read("//Server/Share", ["//server/share/File.ts"])).toEqual([]);
+    expect(verify.mock.calls).toEqual([
+      [repository, "c:/WORK/REPO"],
+      [repository, "c:/Work/repo"],
+    ]);
+
+    const cmd = 'type "c:/WORK/REPO//Src/App.ts"';
+    const item = { type: "command_execution", command: cmd };
+    const saved = {
+      type: "response_item",
+      payload: {
+        type: "local_shell_call",
+        call_id: "worker",
+        action: { type: "exec", command: ["type", paths[0]] },
+      },
+    };
+    expect(live(item, repository, "item.started", verify)?.paths).toEqual([
+      "Src/App.ts",
+    ]);
+    expect(
+      scanActivityFromSessionEvent(saved, repository, verify)?.paths,
+    ).toEqual(["Src/App.ts"]);
+    expect(scanActivityFromSessionEvent(saved, repository)?.paths).toEqual([]);
+  });
+});
+
 describe("scan activity", () => {
   test.each([
     [
@@ -74,6 +127,11 @@ describe("scan activity", () => {
       ["src/O'Brien.ts"],
     ],
     ["sh -c \"cat '\\$CODEX_SECURITY_REPOSITORY/src/file.ts'\"", undefined, []],
+    ["cat /repo/a # /repo/no", "dash", ["a"]],
+    ["(# skip /repo/no\ncat /repo/yes)", "sh", ["yes"]],
+    ["cat /repo/a \\\n# skip /repo/no", "sh", ["a"]],
+    ["cat /repo/a\u00a0#b\\ c", "sh", ["a\u00a0#b c"]],
+    ["sh -c 'cat /repo/a\\\n#b;# skip /repo/no'", undefined, ["a#b"]],
     ["ls '/repo/src/'", "sh", ["src"]],
     ['cat "/repo/src/result:42:7"', "sh", ["src/result:42:7"]],
     [
@@ -122,12 +180,13 @@ describe("scan activity", () => {
       expect(command(cmd, "/bin/bash", repository)?.paths).toEqual([...paths]),
   );
 
-  test("live exec tools and saved commands use the recorded shell for escaped paths", () => {
-    const args = { cmd: "cat /repo/my\\ file.txt", shell: "/bin/zsh" };
+  test("live and saved commands ignore POSIX comments", () => {
+    const cmd = "cat /repo/my\\ file /repo/a#b # /repo/no\ncat '/repo/#notes'";
+    const args = { cmd, shell: "/bin/zsh" };
     const expected = {
       status: "running" as const,
-      paths: ["my file.txt"],
-      description: args.cmd,
+      paths: ["my file", "a#b", "#notes"],
+      description: cmd.replace("\n", " "),
     };
     expect(
       live({ type: "mcp_tool_call", tool: "exec", arguments: args }),
@@ -187,15 +246,20 @@ describe("scan activity", () => {
       "/repo",
       ["my file.ts", "one\\two.ts"],
     ],
-    [
-      ["sh", "-e", "-c", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
-      "/repo",
-      ["direct.ts"],
-    ],
+    [["/bin/zsh", "-oNoRcs", "/repo/my file.zsh"], "/repo", ["my file.zsh"]],
+    [["bash", "-c", "-", "-f", "/repo/file"], "/repo", ["file"]],
+    [["zsh", "-cb", "-f", "/repo/file"], "/repo", ["file"]],
+    [["sh", "-C", "/repo/run.sh"], "/repo", ["run.sh"]],
     [
       ["sh", "/repo/run.sh", "-c", "/repo/options.conf"],
       "/repo",
       ["run.sh", "options.conf"],
+    ],
+    [["pwsh", "-ep", "Bypass", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
+    [
+      ["pwsh", "-f", "/repo/run.ps1", "-c", "/repo/config.json"],
+      "/repo",
+      ["run.ps1", "config.json"],
     ],
     [
       ["pwsh", "-Command", "/repo/script.ps1", "/repo/script text"],
@@ -248,7 +312,33 @@ describe("scan activity", () => {
     );
   });
 
+  test.each([
+    "/bin/dash -ec",
+    "/bin/bash -Euc",
+    "bash -E -uc",
+    "bash -c -e",
+    "bash --rcfile bashrc +e -Ec",
+    "sh -coo errexit noclobber",
+    "zsh --emulate zsh -1c +e",
+    "bash -euo pipefail -c",
+    "bash -cO extglob",
+    "zsh -cEoNO_RCS",
+    "zsh -oNoRcs -c",
+    "sh -e -c",
+    "sh -Cec --",
+  ])("distinguishes the script from literal arguments for %s", (launcher) => {
+    const script = "cat /repo/my\\ file.ts";
+    expect(command(`${launcher} '${script}'`)).toMatchObject({
+      description: script,
+      paths: ["my file.ts"],
+    });
+    const cmd = [...launcher.split(" "), "/repo/a /repo/b", "/repo/c"];
+    expect(call("exec_command", { cmd })?.paths).toEqual(["c"]);
+  });
+
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
+    const python = "python -c 'print(1)'";
+    expect(command(python)?.description).toBe(python);
     const repository = "/code/scan\u00a0project";
     const script =
       'cat  "/code/scan\u00a0project/src/a  b.ts"\n  "$CODEX_SECURITY_REPOSITORY/src/a\u00a0b.ts"';
@@ -284,16 +374,18 @@ describe("scan activity", () => {
 
   test.each([
     '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile',
-    "PowerShell.EXE -noprofile",
+    'PowerShell.EXE -noprofile -ExecutionPolicy Bypass -wd "C:\\scan root"',
     "pwsh",
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
       'Get-Content -LiteralPath "$env:CODEX_SECURITY_REPOSITORY/app.ts"';
-    const wrapped = launcher + " -Command '" + script + "'";
-    expect(command(wrapped)).toMatchObject({
-      description: windows ? script : wrapped,
-      paths: windows ? ["app.ts"] : [],
-    });
+    for (const flag of ["-Command", "-c"]) {
+      const wrapped = launcher + " " + flag + " '" + script + "'";
+      expect(command(wrapped)).toMatchObject({
+        description: windows ? script : wrapped,
+        paths: windows ? ["app.ts"] : [],
+      });
+    }
   });
 
   test("keeps inner PowerShell literals quoted after stripping the launcher", () => {
@@ -308,9 +400,11 @@ describe("scan activity", () => {
   test("keeps commands with shell names outside supported launcher syntax", () => {
     for (const script of [
       "/bin/zsh -lc unquoted-script",
+      "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
+      "pwsh -f example.ps1 -c 'argument'",
       "pwsh -EncodedCommand 'ZQB4AGEAbQBwAGwAZQA='",
       "other.exe -Command 'example'",
       "echo pwsh -Command 'example'",
@@ -350,7 +444,7 @@ describe("scan activity", () => {
 
   test("POSIX variables remain case-sensitive for Windows repositories", () => {
     const script =
-      'cat "$CODEX_SECURITY_REPOSITORY/Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
+      'cat "$CODEX_SECURITY_REPOSITORY//Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
     expect(command(script, undefined, "C:\\repo")?.paths).toEqual([
       "Src/App.ts",
       "Src/Other.ts",
@@ -369,6 +463,7 @@ describe("scan activity", () => {
       ],
     ],
     ["C:/", "c:", ["D:"]],
+    ["C:/", "C:/", ["D:/"]],
     ["C:Repo", "C:Repo", ["c:Repo"]],
     ["//?/C:/Repo", "//?/c:/Repo", []],
     [
@@ -440,9 +535,9 @@ describe("scan activity", () => {
   test("preserves code and strips internal markers inside fenced assistant and worker prose", () => {
     const text =
       "**Review**   `server  source.ts`\n\n" +
-      '```ts\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
+      '```ts\nCODEX_SECURITY_WORKER_STATUS\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
     const description =
-      "Review `server  source.ts`\n```ts\n  check();\n```\nThen continue.";
+      "Review `server  source.ts`\n```ts\nCODEX_SECURITY_WORKER_STATUS\n  check();\n```\nThen continue.";
     expect(live({ type: "agent_message", text })).toMatchObject({
       kind: "message",
       description,
@@ -558,7 +653,8 @@ describe("scan activity", () => {
   });
 
   test("omits marker-only events and keeps user-visible prose on mixed lines", () => {
-    const status = 'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking"}';
+    const status =
+      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2,"started":1}';
     expect(live({ type: "agent_message", text: status })).toBeNull();
     expect(
       session({
@@ -567,10 +663,9 @@ describe("scan activity", () => {
         content: [{ type: "output_text", text: status }],
       }),
     ).toBeNull();
-    expect(
-      message({ type: "agent_message", message: "Reviewed login.\n" + status }),
-    ).toMatchObject({
-      description: "Reviewed login.",
+    const text = `Reviewed login.\r${status}\rChecking logout.`;
+    expect(message({ type: "agent_message", message: text })).toMatchObject({
+      description: "Reviewed login. Checking logout.",
       kind: "message",
       status: "completed",
     });

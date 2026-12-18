@@ -4,7 +4,7 @@ import type { CyberAccessProgram } from "@openai/codex-sdk";
 import {
   configuredCodexHome,
   environmentEntry,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import {
   daybreakAccountType,
@@ -300,7 +300,7 @@ export async function resolveScanCyberAccessProgram(
   const apiKey = environmentEntry(environment, "CODEX_API_KEY");
   const launch = await nativeCodexLaunch(
     resolveBundledCodexExecutable(),
-    withoutOpenAiApiKeys(environment),
+    withoutProviderKeys(environment),
   );
   const env = launch.environment!;
   if (!environmentEntry(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"))
