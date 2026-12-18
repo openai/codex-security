@@ -77,11 +77,23 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       status: "running",
       threadId: "first",
     });
+    const measured = db.prepare(
+      "SELECT instruction_digest FROM deep_scan_workers WHERE id=?",
+    );
+    assert.match(
+      String(measured.get(worker.id)!.instruction_digest),
+      /^sha256:[a-f0-9]{64}$/,
+    );
+    const previous = "sha256:" + "a".repeat(64);
+    db.prepare(
+      "UPDATE deep_scan_workers SET instruction_digest=? WHERE id=?",
+    ).run(previous, worker.id);
     const retry = await store.updateWorker({
       ...worker,
       status: "running",
       attempt: 2,
     });
+    assert.equal(measured.get(worker.id)!.instruction_digest, previous);
     assert.equal(retry.threadId, undefined);
     assert.equal(retry.resultManifestPath, undefined);
     const done = {

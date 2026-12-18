@@ -208,6 +208,7 @@ export interface PluginPythonOptions {
 }
 
 export interface WorkbenchCommandOptions {
+  instructionRoot?: string;
   /** @internal Claim the bulk checkout when registration can first reach the helper. */
   onRegistrationStart?: () => void;
   pluginRoot: string;
@@ -1194,6 +1195,10 @@ export async function runWorkbench(
     signal?.throwIfAborted();
     const child = localToolEnvironment({
       ...node.environment,
+      _CODEX_SECURITY_INSTRUCTION_ROOT:
+        args[0] === "register-cli-scan"
+          ? (options.instructionRoot ?? options.pluginRoot)
+          : undefined,
       ...(args[0] === "list-unmatched-scan-pairs"
         ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
         : {}),

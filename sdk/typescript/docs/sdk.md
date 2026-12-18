@@ -150,6 +150,13 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
