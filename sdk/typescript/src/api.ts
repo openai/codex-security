@@ -3584,6 +3584,8 @@ export class CodexSecurity {
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
+        CODEX_SECURITY_POLICY_BASE:
+          "base" in normalized ? normalized.base : undefined,
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
@@ -5066,6 +5068,7 @@ export class CodexSecurity {
     );
     this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
+      CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
       ...(launch && {
         CODEX_SECURITY_SCAN_ID: launch.scanId,

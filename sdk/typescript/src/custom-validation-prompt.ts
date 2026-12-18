@@ -9,6 +9,7 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "c11d28fdef004b009282e83fa9616bd933c00a613b44c8be55b88b028bfac07d",
     "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
     "07abac7382a66338bfbe3def9a0e89e715a89561332c88ccb4477f97b6e84fe5",
     "0e301a70d9f20acbb797f5eafcac84c09dd0513991714812d5c4f7b1f64a4a89",
@@ -24,6 +25,7 @@ const SOURCES = {
     "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "2b15b0fa9cece35f0eecf8c2260b35a7af512512df779089d711b6183b07de7e",
     "ae993ea6c4f30a7b4b56455a35447f0aa7e1a0d5b0b2e8874d692259cfb6efba",
     "9dc01a3038baa9f5a2d30376ea4eb203fe207bc812959dc0ac10a6ef4c161652",
     "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
