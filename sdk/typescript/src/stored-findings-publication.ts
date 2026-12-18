@@ -209,6 +209,34 @@ export async function prepareStoredFindingsPublication(
   options: { repository: string },
   dependencies: Dependencies = {},
 ): Promise<StoredFindingsPublication> {
+  return prepareGroups(selection, options, dependencies);
+}
+
+/** CLI previews one saved source and needs the original report if all rows are excluded. */
+export async function prepareStoredImportPublication(
+  selection: { repository: string; importId: string },
+  options: { repository: string },
+  dependencies: Dependencies,
+) {
+  const { groups } = await prepareGroups(
+    selection,
+    options,
+    dependencies,
+    true,
+  );
+  if (groups.length !== 1)
+    throw new CodexSecurityError(
+      "A saved import must contain exactly one source.",
+    );
+  return groups[0]!;
+}
+
+async function prepareGroups(
+  selection: LocalExternalFindingSelection,
+  options: { repository: string },
+  dependencies: Dependencies,
+  requirePublishable = false,
+) {
   const { importId } = selection;
   const stored = await selectLocalExternalFindings(selection, dependencies);
   const groups: StoredFindingsPublicationGroup[] = [];
@@ -220,6 +248,7 @@ export async function prepareStoredFindingsPublication(
     const { provider, sourceKey, repository } = rows[0]!;
     if (!cloudProvider(provider)) {
       const reason = `The Cloud import contract does not support provider ${JSON.stringify(provider)}.`;
+      if (requirePublishable) throw new CodexSecurityError(reason);
       for (const row of rows) excluded.push({ ...reference(row), reason });
       continue;
     }
@@ -242,6 +271,7 @@ export async function prepareStoredFindingsPublication(
       );
     } catch (error) {
       if (
+        requirePublishable ||
         !(error instanceof NoPublishableFindingsError) ||
         externalImportDisposition(error.selection) === "failed"
       )
