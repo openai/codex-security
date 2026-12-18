@@ -2319,6 +2319,47 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(history.map((row) => row.version).sort()).toEqual([1, 3]);
 });
 
+test("Sonar source inference and recall accept Enterprise case aliases only for Cloud", async () => {
+  const url = "https://git.example.test/Example/Project";
+  const cloud = await fixture(sonarCapture(url), url);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders[scopeHeader] = "personal";
+  await using local = await storedPublicationFixture(cloud);
+  const deps = {
+    ...cloud.cliDeps,
+    environment: local.deps.environment,
+    currentDirectory: () => local.repository,
+  };
+  const file = [
+    cloud.file,
+    "--source-repository-url",
+    url.toLowerCase(),
+    "--json",
+  ];
+  const upload = [
+    "findings",
+    "upload",
+    ...file,
+    "--repository",
+    "repo-example",
+  ];
+  const preview = () => runJson([...upload, "--dry-run"], deps);
+  expect((await preview()).source.source_key).toStartWith("sonar:");
+  await runJson(
+    [...upload, "--source-key", "chosen", "--remember-source", "--yes"],
+    deps,
+  );
+  expect((await preview()).source.source_key).toBe("chosen");
+  const localPreview = await runJson(
+    ["findings", "import", ...file, "--dry-run"],
+    deps,
+    2,
+  );
+  expect(localPreview.error).toContain(
+    "does not match the declared source repository",
+  );
+});
+
 test("Sonar uses the negotiated scanner routes for lookup, submission and readback", async () => {
   const f = await fixture(sonarCapture(exampleRepository), exampleRepository);
   f.state.mediaType = scannerMedia;

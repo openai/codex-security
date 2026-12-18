@@ -5242,6 +5242,7 @@ export async function main(
                   await resolveScannerDefaults(
                     {
                       ...options,
+                      target: local ? "local" : "cloud",
                       file: report,
                       sourcePath,
                       checkout: local ? repository : directory,
