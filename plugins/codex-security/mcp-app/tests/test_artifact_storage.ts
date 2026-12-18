@@ -191,7 +191,6 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   );
   const admitted = await createScanArtifactContext(scanId, workbench, {
     requireRunning: true,
-    requireClaim: true,
     handoffClaimToken,
   });
   workbench(["prepare-scan-completion", ...credentials]);
@@ -405,14 +404,20 @@ test("standalone collections stay under the selected scan root", async (t) => {
 });
 test("temporary evidence survives a blocked persistent root and can be imported after repair", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
-  const blocker = path.join(root, "blocked");
+  const persistent = path.join(root, "persistent");
+  const alias = path.join(root, "alias");
+  await mkdir(persistent);
+  await symlink(persistent, alias, linkType);
+  const blocker = path.join(persistent, "blocked");
   await writeFile(blocker, "blocker");
-  const env = { CODEX_SECURITY_SCAN_ROOT: path.join(blocker, "missing") };
+  const scanRoot = (parent: string) => ({
+    CODEX_SECURITY_SCAN_ROOT: path.join(parent, "blocked", "missing", "scans"),
+  });
   const evidence = { targetPath: repo, ...temporary, path: "proof.txt" };
-  const tools = await connect(env);
+  const tools = await connect(scanRoot(alias));
   const saved = await tools.call<Saved>(save, { ...evidence, content });
   await tools.close();
-  const restarted = await connect(env);
+  const restarted = await connect(scanRoot(persistent));
   assert.equal((await restarted.call(read, evidence)).content, content);
   assert.equal(await readFile(blocker, "utf8"), "blocker");
   await rm(blocker);

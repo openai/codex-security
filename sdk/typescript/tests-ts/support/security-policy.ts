@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -18,13 +17,6 @@ import { createTemporaryDirectories } from "./temporary-directories.js";
 
 export const POLICY =
   "# Security Policy\n\n## Security Invariants\n\nRequests must be authorized before reading another account's records.\n";
-export const PYTHON = execFileSync(
-  process.env["PYTHON"] ??
-    (process.platform === "win32" ? "python" : "python3"),
-  ["-c", "import sys; print(sys.executable)"],
-  { encoding: "utf8" },
-).trim();
-
 export function policyGit(repository: string, ...args: string[]) {
   return git(repository, "-c", "commit.gpgsign=false", ...args);
 }

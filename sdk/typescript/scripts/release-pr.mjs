@@ -12,6 +12,7 @@ export const actionPackagePath = "github-action/package.json";
 export const actionLockPath = "github-action/package-lock.json";
 export const citationPath = "CITATION.cff";
 export const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
+const azurePipelinePath = "examples/azure-pipelines/azure-pipelines.yml";
 export const notesPath = ".github/release-notes.md";
 export const statePath = ".github/release-pr-state.json";
 const packagePaths = [packagePath, actionPackagePath, actionLockPath];
@@ -23,6 +24,8 @@ const citationVersionPattern =
   /^(version:[ \t]+)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
 const exampleVersionPattern =
   /^([ \t]*CODEX_SECURITY_VERSION:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
+const azureVersionPattern =
+  /^([ \t]*codexSecurityVersion:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
 
 function isReleaseTitle(title) {
   const [, type, scope] = conventionalTitle.exec(title) ?? [];
@@ -264,6 +267,14 @@ export function createReleasePlan(history, previous = null) {
       "GitHub Actions example CLI",
     );
   }
+  if (history.azurePipelineText != null) {
+    files[azurePipelinePath] = updateYamlVersion(
+      history.azurePipelineText,
+      version,
+      azureVersionPattern,
+      "Azure Pipelines example CLI",
+    );
+  }
   if (history.citationText != null) {
     files[citationPath] = updateYamlVersion(
       history.citationText,
@@ -392,6 +403,7 @@ export async function readReleaseHistory(repo, mainSha, github) {
     actionLockText: repo.readFile(mainSha, actionLockPath),
     citationText: repo.readFile(mainSha, citationPath),
     exampleWorkflowText: repo.readFile(mainSha, exampleWorkflowPath),
+    azurePipelineText: repo.readFile(mainSha, azurePipelinePath),
     changes: [...changes.values()],
   };
 }
@@ -410,6 +422,7 @@ function readReleaseBranch(repo, mainSha, headSha) {
           ...packagePaths,
           citationPath,
           exampleWorkflowPath,
+          azurePipelinePath,
           notesPath,
           statePath,
         ].includes(path),
@@ -441,6 +454,11 @@ function readReleaseBranch(repo, mainSha, headSha) {
       exampleWorkflowPath,
       exampleVersionPattern,
       "GitHub Actions example edits beyond its CLI version",
+    ],
+    [
+      azurePipelinePath,
+      azureVersionPattern,
+      "Azure Pipelines example edits beyond its CLI version",
     ],
     [citationPath, citationVersionPattern, "citation edits beyond its version"],
   ]) {

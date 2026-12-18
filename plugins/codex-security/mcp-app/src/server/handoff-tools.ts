@@ -1,4 +1,5 @@
-import { workbenchArgs } from "../workbench-arguments.js";
+import type { WorkbenchFields } from "../workbench-arguments.js";
+import type { HandoffCommand } from "../workbench/cli-options.js";
 import { writingAnnotations } from "./tool-annotations.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -15,7 +16,10 @@ export interface HandoffWorkspaceState extends JsonObject {
 
 interface ScanHandoffToolDependencies {
   appMeta: Record<string, unknown>;
-  runWorkbench: (args: string[]) => Promise<JsonObject>;
+  workbench: (
+    command: HandoffCommand,
+    fields: WorkbenchFields,
+  ) => Promise<JsonObject>;
   workspaceResult: (workspace: HandoffWorkspaceState) => CallToolResult;
 }
 
@@ -41,12 +45,12 @@ const scanContinuationThreadSchema = handoffClaimSchema.extend({
 
 export function registerScanHandoffTools(
   server: McpServer,
-  { appMeta, runWorkbench, workspaceResult }: ScanHandoffToolDependencies,
+  { appMeta, workbench, workspaceResult }: ScanHandoffToolDependencies,
 ) {
   for (const { name, title, description, inputSchema, command } of [
     {
       name: "mark_codex_security_scan_handoff_delivered",
-      title: "Record Delivered Codex Security Handoff",
+      title: "Record Codex Security Handoff Delivery",
       description:
         "App-only. Record that the launched scan instructions were delivered to Codex.",
       inputSchema: handoffClaimSchema,
@@ -56,7 +60,7 @@ export function registerScanHandoffTools(
       name: "claim_codex_security_scan_handoff_delivery",
       title: "Claim Codex Security Handoff Delivery",
       description:
-        "App-only. Durably claim scan handoff delivery before sending continuation instructions to Codex.",
+        "App-only. Save a scan handoff delivery claim before sending continuation instructions to Codex.",
       inputSchema: handoffTakeoverSchema,
       command: "claim-handoff-delivery",
     },
@@ -72,7 +76,7 @@ export function registerScanHandoffTools(
       name: "attach_codex_security_scan_continuation_thread",
       title: "Attach Codex Security Scan Thread",
       description:
-        "App-only. Persist the normal local Codex thread created for a claimed scan handoff.",
+        "App-only. Save the local Codex thread created for a claimed scan handoff.",
       inputSchema: scanContinuationThreadSchema,
       command: "attach-scan-continuation-thread",
     },
@@ -87,7 +91,7 @@ export function registerScanHandoffTools(
         _meta: appMeta,
       },
       async (input: z.infer<typeof inputSchema>) => {
-        const workspace = await runWorkbench(workbenchArgs(command, input));
+        const workspace = await workbench(command, input);
         return workspaceResult(workspace as HandoffWorkspaceState);
       },
     );
