@@ -295,6 +295,22 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test("patch preserves literal run and similar issue arguments", async () => {
+    for (const args of [
+      ["--", "run"],
+      ["runs", "run"],
+    ]) {
+      let issues: string[] = [];
+      await runWorkflow(["patch", ...args], {
+        onCodex: (_args, output) => {
+          issues = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
+          return 0;
+        },
+      });
+      expect(issues).toEqual(args.filter((arg) => arg !== "--"));
+    }
+  });
+
   test("direct patch input cannot claim host evidence", async () => {
     const input = {
       title: "Example",

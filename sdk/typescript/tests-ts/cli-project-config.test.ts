@@ -420,18 +420,61 @@ test("disabling the only lead source clears its project defaults", async () => {
   expect(options).not.toHaveProperty("onLeadResolutionFailure");
 });
 
+test.each([
+  [{ " approval_policy ": "nevre" }, "Invalid"],
+  [{ approval_policy: "never", " approval_policy": "on-request" }, "Duplicate"],
+  [{ " approval_policy": "on-request", approval_policy: "never" }, "Duplicate"],
+] as const)(
+  "a CLI policy can replace invalid project settings %p",
+  async (codex, reason) => {
+    const input = await fixture({ codex });
+    const error = reason + " approval_policy";
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(["info", "-c", input.config], input.dependencies()),
+    ).toBe(2);
+    expect(stderr.text()).toContain(error);
+    await dryRun(input, [], undefined, error);
+    await dryRun(input, ["--codex", "approval_policy='never'"]);
+  },
+);
+
+test("CLI profile tables replace lower approval policies and reject their own duplicates", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { approval_policy: "nevre" } },
+    },
+  });
+  await dryRun(input, [
+    "--codex",
+    'profiles.review={" approval_policy "="never"}',
+  ]);
+  await dryRun(
+    input,
+    [
+      "--codex",
+      'profiles.review={" approval_policy "="never",approval_policy="on-request"}',
+    ],
+    undefined,
+    "Duplicate approval_policy",
+  );
+});
+
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
   const granular = {
     sandbox_approval: false,
     rules: false,
     mcp_elicitations: false,
+    request_permissions: true,
+    skill_approval: false,
   };
   const input = await fixture({
     codex: {
       approval_policy: "never",
       profile,
-      profiles: { [profile]: { approval_policy: { granular } } },
+      profiles: { [profile]: { "approval_policy ": { granular } } },
     },
   });
   const { runCli, stdout, stderr } = createCliTest(main);
@@ -446,7 +489,7 @@ test("info warns on stderr when scans override a selected approval policy", asyn
 });
 
 test("info returns JSON when the approval warning fails to write", async () => {
-  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const input = await fixture({ codex: { approval_policy: "on-failure" } });
   const { stdout } = createCliTest(main);
   const stderr = failingOutput("async");
   const args = ["info", "-c", input.config, "--json"];

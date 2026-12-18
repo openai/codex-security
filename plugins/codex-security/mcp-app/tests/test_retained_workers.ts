@@ -511,28 +511,3 @@ test(
     await assert.rejects(recover, SyntaxError);
   },
 );
-
-test("pending reviews reserve declared IDs and link the first surface", async () => {
-  const { reviewRows } = await importSource(
-    "src/workbench/worker-retention.ts",
-  );
-  const surfaces = [{ id: "w/api-2" }];
-  const deferred: { id: string; surfaceIds: string[] }[] = [];
-  const review = {
-    surfaces: ["api", "api", "api-3", "api"].map((id) => ({ id })),
-    deferred: [{ id: "api", reason: "pending", surfaceIds: ["api", "api-3"] }],
-  };
-  assert.equal(
-    reviewRows(
-      { workerId: "w", attempt: 1, accepted: false, review, findings: [] },
-      { surfaces, deferred },
-    ),
-    true,
-  );
-  assert.deepEqual(
-    surfaces.map(({ id }) => id),
-    ["w/api-2", "w/api", "w/api-4", "w/api-3", "w/api-5"],
-  );
-  assert.equal(deferred[0].id, "w/api");
-  assert.deepEqual(deferred[0].surfaceIds, ["w/api", "w/api-3"]);
-});

@@ -1455,6 +1455,7 @@ export function createCodexSecurityServer(): McpServer {
         asRecord(scan.progress)?.status === "running" &&
         !occurrenceId
       ) {
+        scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
       return scanActionResult(
@@ -1787,8 +1788,7 @@ export function createCodexSecurityServer(): McpServer {
   );
 
   registerFindingIssueTools(toolsFor(server, "model"), runWorkbench);
-  const artifactTools = toolsFor(server, "model", "per-tool");
-  registerCompactArtifactTools(artifactTools, {
+  registerCompactArtifactTools(toolsFor(server, "model", "per-tool"), {
     runWorkbench,
     threadIdFromExtra,
     isSubagent: (extra) =>

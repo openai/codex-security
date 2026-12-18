@@ -1,5 +1,7 @@
-import { PREFERRED_PATCH_MODEL, type JsonObject } from "./config.js";
+import type { JsonObject } from "./multi-pass/host.js";
 import { asRecord, isRecord } from "./record.js";
+
+export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
 
 type CyberAccessProgram = "standard" | "daybreakBlue" | "daybreakRed";
 
