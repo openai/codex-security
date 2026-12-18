@@ -49,6 +49,37 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
+  test("shows the known-since date for a compact timestamp from saved history", () => {
+    expect(
+      show({
+        findings: [
+          {
+            title: "Earlier finding",
+            severity: "low",
+            matches: [{ scanId: "historic" }],
+            knownSince: "20260615T010000+0200",
+          },
+        ],
+      }),
+    ).toContain("Known since Jun 14, 2026");
+  });
+
+  test("shows stale activity for an interrupted scan with a compact timestamp", () => {
+    const updatedAt = "20260614T020000+0200";
+    const scan = {
+      scanId: "interrupted",
+      targetPath: "/demo/service",
+      mode: "standard",
+      updatedAt,
+      progress: { status: "running" },
+    };
+    const output = renderScanHistory({ scans: [scan] }, "list", {
+      ...plain,
+      now: Date.UTC(2026, 5, 15),
+    });
+    expect(output).toContain(`Last activity: ${updatedAt}`);
+  });
+
   test("unrecognized comparison outcomes do not hide findings", () => {
     const entry = {
       title: "Needs review",
