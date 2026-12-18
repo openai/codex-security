@@ -3057,9 +3057,11 @@ await import(pathToFileURL(process.argv[1]));
       await expect(
         client.run(repository, {
           onProgress: (progress) => {
-            updates.push(progress);
-            if (progress.reviewItems !== undefined)
+            updates.push(structuredClone(progress));
+            if (progress.reviewItems) {
+              progress.reviewItems.completed = 0;
               throw new Error("presenter failed");
+            }
           },
           onWarning: (warning) => warnings.push(warning),
           onWorkerStatus: (status) => workerStatuses.push(status),
