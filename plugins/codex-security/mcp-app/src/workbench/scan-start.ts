@@ -105,6 +105,7 @@ async function inspect(
   db: DatabaseSync,
   args: Setup,
   before: ReturnType<typeof dataVersion>,
+  final = false,
 ) {
   const inspected = await inspectSetup(args, db);
   const {
@@ -117,6 +118,7 @@ async function inspect(
     { target, tools, git },
     [scope],
     diffTarget ?? undefined,
+    final && args.mode === "deep",
   );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
@@ -354,7 +356,7 @@ async function start(
     };
   }
   const selected = await inspect(db, setup, before);
-  const { binding, scope, identity } = selected;
+  const { binding, scope } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
       "The saved workspace no longer matches the selected repository target.",
@@ -365,7 +367,9 @@ async function start(
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, () => inspect(db, setup, before));
+  const { identity } = await recheckScanTarget(db, selected, () =>
+    inspect(db, setup, before, true),
+  );
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

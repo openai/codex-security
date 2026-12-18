@@ -5,6 +5,7 @@ import {
   requireFiniteNumbers,
 } from "../helpers/json.ts";
 import { isRecord } from "../record.ts";
+import { pausedProgress, canPause } from "./quota-state.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
@@ -20,6 +21,7 @@ const textColumns = `
   .join(", ");
 export const scanSummaryColumns = `${textColumns},
   scans.recipe_json IS NOT NULL AS recipe_available,
+  CASE WHEN ${canPause} THEN (SELECT coordinator_generation FROM deep_scan_runs WHERE scan_id=scans.id AND status='interrupted') END AS pause,
   lifecycle.snapshot AS lifecycle_json,
   progress.reportable_findings_count, progress.scope_file_count,
   progress.review_items_completed, progress.review_items_total,
@@ -118,6 +120,7 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
         worklistRows: row.review_items_total,
       },
       phase: row.phase,
+      ...pausedProgress(row.pause),
       status: row.canceled_at ? "canceled" : row.status,
       updatedAt: row.progress_updated_at,
     },

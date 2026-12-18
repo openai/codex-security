@@ -7,9 +7,12 @@ import { archiveDirectory, writePrivateFile } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import {
   deepScanErrorMessage,
+  errorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
   ConfirmedWriterUnavailableError,
+  shouldPauseForUsageLimit,
+  supersedesUsageLimit,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -253,7 +256,8 @@ export class DeepScanWorkerRunner {
           error instanceof ConfirmedWriterUnavailableError
             ? this.options.scanSignal
             : signal;
-        if (stop.aborted || terminalFailure) return;
+        const overridesPause = supersedesUsageLimit(run, stop.reason, error);
+        if (terminalFailure || (stop.aborted && !overridesPause)) return;
         terminalFailure = this.options.store
           .updateWorker({
             ...baseMutation,
@@ -262,7 +266,17 @@ export class DeepScanWorkerRunner {
             error: deepScanErrorMessage(error),
             terminalFailure: true,
           })
-          .then(() => ({ status: "failed", error }));
+          .then(
+            () => ({ status: "failed", error }),
+            (cause: unknown) => {
+              // A failed write must not turn a confirmed denial into a pause.
+              if (!overridesPause) throw cause;
+              throw new DeepScanNonRetryableError(
+                `${deepScanErrorMessage(error)}\nCould not save worker failure: ${deepScanErrorMessage(cause)}`,
+                { cause },
+              );
+            },
+          );
         // Await this write after executor cleanup, even if it rejects first.
         void terminalFailure.catch(() => {});
         this.options.onNonRetryableError(error);
@@ -498,8 +512,8 @@ export class DeepScanWorkerRunner {
     threadId: string | undefined,
   ) {
     const { reason } = this.options.signal;
-    // The plugin host and the direct CLI engine both stop coordinators this way.
-    const coordinatorShutdown =
+    const resumable =
+      shouldPauseForUsageLimit(this.options.run, reason) ||
       reason === "mcp_transport_closed" ||
       reason === "cli_interrupted" ||
       reason === "cli_engine_closed";
@@ -508,7 +522,9 @@ export class DeepScanWorkerRunner {
       status: "canceled",
       attempt,
       threadId,
-      ...(coordinatorShutdown && { error: `coordinator_shutdown: ${reason}` }),
+      ...(resumable && {
+        error: `coordinator_shutdown: ${errorMessage(reason)}`,
+      }),
     });
   }
 }

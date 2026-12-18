@@ -24,10 +24,12 @@ import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
 
-export const launch = begin.omit({ scanId: true }).extend({
-  targetPath: z.string(),
-  scanRoot: upsert.shape.promptPath,
-});
+export const launch = begin
+  .omit({ scanId: true, coordinatorGeneration: true })
+  .extend({
+    targetPath: z.string(),
+    scanRoot: upsert.shape.promptPath,
+  });
 
 // Terminal results may be recovered by another thread until acknowledged.
 // Compare the original spelling of the project path even if it no longer exists.
@@ -108,12 +110,14 @@ async function attemptLaunch<T>(
     return admission;
 
   const binding = launchBinding(db, inspected, before);
-  const identity = await captureTarget({ target, tools, git }, [scope]);
-  if (!identity)
+  const initial = await captureTarget({ target, tools, git }, [scope]);
+  if (!initial)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const instructions = instructionDigest();
-  await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
-    inspectScanTarget(db, { ...args, mode: "deep" }, before),
+  const { identity } = await recheckScanTarget(
+    db,
+    { binding, identity: initial, scope, summary: null },
+    () => inspectScanTarget(db, { ...args, mode: "deep" }, before, true),
   );
   let scanDir: string | undefined;
   try {
@@ -123,7 +127,7 @@ async function attemptLaunch<T>(
         throw new RetryStart(targetChanged);
       const previous = db
         .prepare(
-          `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
+          `SELECT s.id,s.target_id,w.deep_scan_config_json,json_extract(s.source_scopes_json,'$.deepScanGitInventory') AS inventory ${terminal}
         AND s.target_revision=? AND s.target_snapshot_digest=? AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
               (s.target_device=? OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
@@ -140,7 +144,11 @@ async function attemptLaunch<T>(
           binding.inode,
           threadId,
         );
-      if (previous) {
+      if (
+        previous &&
+        (previous.inventory == null ||
+          previous.inventory === identity.scopes.deepScanGitInventory)
+      ) {
         binding.verify();
         if (previous.target_id !== binding.id)
           throw new Error(

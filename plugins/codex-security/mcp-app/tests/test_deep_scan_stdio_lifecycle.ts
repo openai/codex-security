@@ -85,7 +85,8 @@ type ToolMessage = [
   args: Record<string, unknown>,
   metadata?: Record<string, unknown>,
 ];
-type WorkerMode = "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
+type WorkerMode =
+  "quota" | "complete" | "complete-first" | "wait" | "checkpoint-on-exit";
 
 function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
   test(
@@ -400,6 +401,11 @@ lifecycle(
       ),
       { code: "ENOENT" },
     );
+    const premature = await server.call("update_codex_security_scan_progress", {
+      scanId,
+      phase: "validation",
+    });
+    assert.match(toolError(premature), /Wait for Deep Scan discovery/);
     await server.success("update_codex_security_scan_progress", {
       scanId: scanId.toUpperCase(),
       phase: "discovery",
@@ -714,6 +720,106 @@ lifecycle(
       assert.deepEqual(worker.context.includePaths, ["."]);
       assertConfigOverrides(worker.argv, { service_tier: "default" });
     }
+  },
+);
+
+lifecycle(
+  "a usage limit pauses discovery until the owner resumes by ID",
+  async (fixture) => {
+    await fixture.workerMode("quota");
+    await fixture.failNext("lose-reply:fail-deep-scan");
+    const first = await fixture.connect();
+    const target = { targetPath: fixture.targetPath };
+    const model = "gpt-5.6-sol";
+    const later = {
+      [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
+    };
+    const { scanId } = await first.success(
+      startTool,
+      { ...target, returnScanIdEarly: true },
+      { [turnMetadata]: { model, reasoning_effort: "high" } },
+    );
+    const pause = await first.success(startTool, target);
+    const resume = { scanId, resumeGeneration: pause.resumeGeneration };
+    assert.match(pause.instructions, /usage limit.*deadline keeps running/s);
+    assert.equal(pause.status, "interrupted");
+    assert.equal(pause.resumeAvailable, true);
+    assert.equal((await fixture.deep(scanId)).completionSequence, 1);
+    assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+    const writes = (await fixture.helpers()).filter(
+      (c) => c.command === "fail-deep-scan",
+    );
+    assert.equal(writes.length, 1);
+    await first.rpc.stop();
+
+    await fixture.workerMode("wait");
+    const next = await fixture.connect();
+    const other = await fixture.connect();
+    assert.deepEqual(await next.success(startTool, { scanId }, later), pause);
+    assert.equal((await fixture.starts()).length, 2);
+    const progress = await next.call(
+      "update_codex_security_scan_progress",
+      { scanId, phase: "validation" },
+      later,
+    );
+    assert.match(toolError(progress), /Resume the paused Deep Scan/);
+    // Stop the resumed owner before another process joins the expired lease.
+    const resuming = await fixture.connect();
+    await resuming.start(resume, later);
+    checkWorker(fixture, (await fixture.workers(3))[2], scanId, model, "high");
+    await resuming.rpc.stop();
+    await expireCoordinator(fixture, scanId);
+    const source = path.join(fixture.targetPath, "fixture.py");
+    const original = await readFile(source);
+    await writeFile(source, "changed during downtime");
+    await fixture.workerMode("complete");
+    const rejected = await next.call(startTool, { scanId }, later);
+    assert.match(toolError(rejected), /checkout revision or contents changed/);
+    assert.equal((await fixture.starts()).length, 3);
+    assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+    await writeFile(source, original);
+    await fixture.workerMode("wait");
+    // Race two processes for immediate takeover, then expire the winner's lease.
+    const clients = [next, other].map((server) => ({
+      server,
+      id: server.send(startTool, { scanId }, later),
+    }));
+    checkWorker(fixture, (await fixture.workers(4))[3], scanId, model, "high");
+    const observer = await waitFor("remote observer", () =>
+      clients.find(({ server }) => server.events("coordinator_joined").length),
+    );
+    const owner = clients.find((c) => c !== observer)!;
+    assert.equal(owner.server.events("coordinator_started").length, 1);
+    process.kill(owner.server.rpc.pid!, "SIGSTOP");
+    let resumed;
+    try {
+      await expireCoordinator(fixture, scanId);
+      await fixture.workerMode("complete");
+      const response = await observer.server.rpc.waitForResponse(
+        observer.id,
+        lifecycleTimeoutMs * 2,
+      );
+      assertNoError(response);
+      resumed = response.result.structuredContent;
+    } finally {
+      process.kill(owner.server.rpc.pid!, "SIGCONT");
+      await owner.server.rpc.stop();
+    }
+    assert.equal(resumed.scanId, scanId);
+    assert.equal(resumed.completion.scan.reportAvailable, true);
+    assert.equal(resumed.completedAudits, 2);
+    const scan = await fixture.scan(scanId);
+    assert.deepEqual(scan.findings, []);
+    assert.match(
+      resumed.completion.scan.warnings.join(" "),
+      /Unfinished reviews saved checkpoints/,
+    );
+    const finished = await fixture.deep(scanId);
+    assert.equal(finished.model, model);
+    assert.equal(finished.reasoningEffort, "high");
+    const workers = await fixture.starts();
+    assert.equal(workers.length, 5);
+    checkWorker(fixture, workers[4], scanId, model, "high");
   },
 );
 
@@ -1444,7 +1550,12 @@ log(process.env.FAKE_CODEX_START_LOG, {
   draftTool: stdin.includes('record_codex_security_scan_draft'),
   readReference: readFileSync(path.join(context.pluginRoot, 'references/core-scan.md')).length > 0,
 });
-if (mode === 'complete' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
+if (mode === 'quota' && context.workerLabel === 'discovery-0002') {
+  checkpoint(${JSON.stringify(earlyFinding)});
+  event({ type: 'turn.failed', error: { message: 'You’ve hit your usage limit. Try again later.' } });
+  process.exit(1);
+}
+if (mode === 'quota' || mode === 'complete' || (mode === 'complete-first' && context.workerLabel === 'discovery-0001')) {
   writeFileSync(path.join(root, 'result.json'), JSON.stringify(review));
   event({ type: 'item.completed', item: { id: 'message-1', type: 'agent_message', text: 'fixture completed' } });
   event({ type: 'turn.completed', usage: { input_tokens: 7, cached_input_tokens: 3, output_tokens: 2 } });
@@ -1472,7 +1583,12 @@ if(process.argv[1]?.endsWith("/mcp/helpers.mjs")){
       const launch={command,flags:process.execArgv,script:process.argv[1],cwd:process.cwd()};
       fs.appendFileSync(process.env.FAKE_WORKBENCH_LAUNCH_LOG,JSON.stringify(launch)+"\\n");
       const control=process.env.FAKE_WORKBENCH_FAILURE;
-      if(fs.existsSync(control)&&original(control,"utf8")===command){
+      const failure=fs.existsSync(control)&&original(control,"utf8");
+      if(failure==="lose-reply:"+command){
+        fs.unlinkSync(control);
+        process.stdout.write=()=>true;
+      }
+      if(failure===command){
         fs.unlinkSync(control);
         console.error("injected "+command+" failure");
         process.exit(1);

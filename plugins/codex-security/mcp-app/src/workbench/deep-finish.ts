@@ -4,6 +4,7 @@ import { join } from "node:path";
 import * as z from "zod/v4";
 import {
   cancelActiveWorkers,
+  warnAboutCheckpoints,
   DeepStateUnavailable,
   requireGeneration,
 } from "./deep-coordinator";
@@ -198,5 +199,6 @@ export function finishDeepScan(
       allowEmpty: !standard,
       transition,
     };
+  if (state.coordinatorGeneration > 1) warnAboutCheckpoints(db, scanId, dir);
   transition();
 }

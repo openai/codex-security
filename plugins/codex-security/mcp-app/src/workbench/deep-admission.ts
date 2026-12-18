@@ -33,6 +33,7 @@ export function otherRunningDeepScans(
     SELECT json_object('scanId',id,'startedAt',started_at,'updatedAt',updated_at,
       'phase',phase,'targetPath',target_path) AS data
     FROM scans WHERE mode='deep' AND status='running' AND id IS NOT ?
+    AND NOT EXISTS (SELECT 1 FROM deep_scan_runs WHERE scan_id=scans.id AND status='interrupted')
     ORDER BY updated_at DESC, started_at DESC, id
   `,
     )

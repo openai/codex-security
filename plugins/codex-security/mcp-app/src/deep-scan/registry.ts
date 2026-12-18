@@ -18,12 +18,16 @@ export class DeepScanCoordinatorRegistry {
   private readonly observers = new Set<DeepScanCoordinator>();
   private closed = false;
 
-  get(scanId: string): DeepScanCoordinator | undefined {
-    return this.coordinators.get(scanId);
+  get(scan: string | DeepScanRunState): DeepScanCoordinator | undefined {
+    if (typeof scan === "string") return this.coordinators.get(scan);
+    const coordinator = this.coordinators.get(scan.scanId);
+    return coordinator?.generation === scan.coordinatorGeneration
+      ? coordinator
+      : undefined;
   }
 
   start(options: CoordinatorOptions): DeepScanCoordinator {
-    const existing = this.coordinators.get(options.run.scanId);
+    const existing = this.get(options.run);
     if (existing) return existing;
     if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
     let coordinator!: DeepScanCoordinator;
@@ -81,17 +85,17 @@ export class DeepScanCoordinatorRegistry {
   }
 }
 
+type CoordinatorRequest = {
+  run: DeepScanRunState;
+  registry: Pick<DeepScanCoordinatorRegistry, "get" | "start">;
+  options: Omit<CoordinatorOptions, "run" | "observeReplacement">;
+};
+
 /** Observes another MCP process without failing or duplicating its coordinator. */
 export class DeepScanRemoteCoordinator {
   private nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
 
-  constructor(
-    private readonly input: {
-      run: DeepScanRunState;
-      registry: Pick<DeepScanCoordinatorRegistry, "get" | "start">;
-      options: Omit<CoordinatorOptions, "run" | "observeReplacement">;
-    },
-  ) {}
+  constructor(private readonly input: CoordinatorRequest) {}
 
   async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState> {
     const { options, registry } = this.input;
@@ -120,7 +124,7 @@ export class DeepScanRemoteCoordinator {
             Date.now() - heartbeat >= COORDINATOR_LEASE_MS) &&
           Date.now() >= this.nextClaimAt
         ) {
-          const local = registry.get(run.scanId);
+          const local = registry.get(run);
           if (local) return await local.wait(signal);
           let claim: DeepScanCoordinatorClaim | undefined;
           try {
@@ -141,7 +145,7 @@ export class DeepScanRemoteCoordinator {
             }
           }
           if (claim?.acquired) {
-            const coordinator = registry.start({ ...options, ...claim });
+            const coordinator = startClaim(this.input, claim);
             return await coordinator.wait(signal);
           }
           if (claim) this.nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
@@ -154,12 +158,12 @@ export class DeepScanRemoteCoordinator {
 }
 
 export async function startOrJoinDeepScanCoordinator(
-  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
+  input: CoordinatorRequest,
 ): Promise<{
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
 }> {
-  const existing = input.registry.get(input.run.scanId);
+  const existing = input.registry.get(input.run);
   if (existing) return { coordinator: existing, joined: true };
   const threadId = input.options.threadId;
   if (!threadId) {
@@ -183,11 +187,23 @@ export async function startOrJoinDeepScanCoordinator(
     };
   }
   // A waiter that later takes over an expired lease did not initiate the scan.
-  input.options.executor.watchParentTurn?.(threadId);
   return {
-    coordinator: input.registry.start({ ...input.options, ...claim }),
+    coordinator: startClaim(input, claim, threadId),
     joined: false,
   };
+}
+
+function startClaim(
+  { registry, options }: CoordinatorRequest,
+  claim: DeepScanCoordinatorClaim,
+  initiatingThread?: string,
+) {
+  const { run } = claim;
+  const saved = !initiatingThread || run.quotaResumed;
+  const workers = saved ? options.workersWithSavedSettings?.(run) : undefined;
+  const claimed = { ...options, ...workers, ...claim };
+  if (initiatingThread) claimed.executor.watchParentTurn?.(initiatingThread);
+  return registry.start(claimed);
 }
 
 function remoteAbortError(reason: unknown): Error {

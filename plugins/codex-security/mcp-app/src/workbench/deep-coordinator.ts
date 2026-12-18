@@ -1,3 +1,6 @@
+import { isSubscriptionLimit } from "../deep-scan/errors";
+import { hasSnapshot, pluginRunning } from "./quota-state";
+import { getWorkerOutputs } from "./worker-archives";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -33,7 +36,9 @@ export const publicationFailure = z.strictObject({
 export const failure = publicationFailure.extend({
   manifestPath: upsert.shape.promptPath.optional(),
   stagedManifestPath: upsert.shape.promptPath.optional(),
-  deepStatus: z.enum(["failed", "interrupted"]).default("failed"),
+  deepStatus: z
+    .enum(["failed", "interrupted", "usage_limit"])
+    .default("failed"),
 });
 
 export function requireOrchestrator(caller: string, owner: string | null) {
@@ -124,6 +129,47 @@ export function cancelActiveWorkers(
   ).run(now, now, scanId);
 }
 
+const replacedAttempt =
+  "coordinator_shutdown_recovered: replacement attempt required";
+
+// Unaccepted checkpoints remain inspectable. Only deadline recovery
+// incorporates them into the published report.
+export function warnAboutCheckpoints(
+  db: DatabaseSync,
+  scanId: string,
+  dir: string,
+) {
+  const workers = db
+    .prepare(
+      `SELECT json_object('kind',kind,'attempt',attempt,'artifactDir',artifact_dir) AS worker
+       FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' AND error_message=?`,
+    )
+    .all(scanId, replacedAttempt);
+  if (!workers.length) return;
+  let warning;
+  try {
+    const saved = inspect(dir, (root) =>
+      workers.some(({ worker }) => {
+        const outputs = getWorkerOutputs(dir, JSON.parse(String(worker)), root);
+        if (!outputs) throw new DeepStateUnavailable();
+        return outputs.some(
+          ({ path }) => entries(root, path + "/checkpoints").length,
+        );
+      }),
+    );
+    if (!saved) return;
+    warning =
+      "Unfinished reviews saved checkpoints before the scan resumed. Check the saved drafts for leads that still need verification.";
+  } catch {
+    warning =
+      "Could not check for unfinished review checkpoints after resuming the scan.";
+  }
+  db.prepare(
+    `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
+      WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
+  ).run(warning, scanId, warning);
+}
+
 function recover(
   db: DatabaseSync,
   scanId: string,
@@ -132,12 +178,12 @@ function recover(
   now: string,
 ) {
   const restore = inspect(dir, (root) => ledgerRecovery(root, db, scanId, dir));
-  const stopped = `(status='canceled' AND (error_message LIKE 'coordinator_shutdown:%'
-    OR (?=1 AND error_message IS NULL)))`;
+  const stopped = `(status IN ('queued','running') OR (status='canceled' AND (error_message GLOB 'coordinator_shutdown:*'
+    OR (?=1 AND error_message IS NULL))))`;
   const interrupted = db
     .prepare(
       `SELECT COUNT(*) AS count FROM deep_scan_workers
-    WHERE scan_id=? AND kind='discovery' AND (status IN ('queued','running') OR ${stopped})`,
+    WHERE scan_id=? AND kind='discovery' AND ${stopped}`,
     )
     .get(scanId, Number(legacy))!.count;
   db.prepare(
@@ -145,13 +191,12 @@ function recover(
     WHERE scan_id=? AND merge_state='merging' AND id IN (
       SELECT discovery_worker_id FROM deep_scan_dedup_inputs i
       JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
-      WHERE r.scan_id=? AND kind='dedup' AND (status IN ('queued','running','failed') OR ${stopped}))`,
+      WHERE r.scan_id=? AND kind='dedup' AND (status='failed' OR ${stopped}))`,
   ).run(now, scanId, scanId, Number(legacy));
-  cancelActiveWorkers(db, scanId, now);
   db.prepare(
-    `UPDATE deep_scan_workers SET error_message='coordinator_shutdown_recovered: replacement attempt required',
-    updated_at=? WHERE scan_id=? AND ${stopped}`,
-  ).run(now, scanId, Number(legacy));
+    `UPDATE deep_scan_workers SET status='canceled',error_message=?,
+    completed_at=COALESCE(completed_at,?),updated_at=? WHERE scan_id=? AND ${stopped}`,
+  ).run(replacedAttempt, now, now, scanId, Number(legacy));
   db.prepare(
     `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
@@ -191,25 +236,39 @@ export function claimCoordinator(
   dir: string,
   request: z.infer<typeof claim>,
   state: DeepState,
+  paused: boolean,
+  verifyCheckout?: () => void,
 ) {
   const { scanId, coordinatorGeneration: requested } = request;
   const generation = state.coordinatorGeneration;
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  if (requested !== undefined) requireGeneration(generation, requested);
+  const resume = state.status === "interrupted";
+  const renewing = !resume && requested !== undefined;
+  if (renewing) requireGeneration(generation, requested);
   else {
-    const legacy = generation === 1;
-    if (coordinatorLeaseLive(db, dir, scanId, state, now)) return "observing";
-    if (!legacy || state.phase !== "setup") {
-      restore = recover(db, scanId, dir, legacy, now);
+    if (!resume && coordinatorLeaseLive(db, dir, scanId, state, now))
+      return "observing";
+    if (resume || paused) {
+      if (!verifyCheckout) return "verify";
+      verifyCheckout();
+    }
+    if (resume) {
+      db.prepare(
+        "UPDATE deep_scan_runs SET status='running',error_message=NULL,cancel_requested=0 WHERE scan_id=?",
+      ).run(scanId);
+      db.prepare("UPDATE scans SET updated_at=? WHERE id=?").run(now, scanId);
+    }
+    if (resume || generation !== 1 || state.phase !== "setup") {
+      restore = recover(db, scanId, dir, generation === 1, now);
       disposition = "adopted";
     }
   }
   db.prepare(
     `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
     WHERE scan_id=? AND status='running'`,
-  ).run(Number(requested === undefined), now, scanId);
+  ).run(Number(!renewing), now, scanId);
   if (restore) {
     requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
@@ -302,13 +361,15 @@ export function failDeepScan(
   workers: () => Worker[],
 ) {
   const { scanId } = request;
-  const message = stripScanText(request.message);
+  let message = stripScanText(request.message);
   if (!message) throw new Error("message is required.");
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT s.status, s.canceled_at, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
-    json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
+      `SELECT scans.status, scans.canceled_at, scans.seal_manifest_digest, json_quote(scans.failure_message) AS failure,
+        scans.recipe_json IS NULL AS plugin, ${pluginRunning} AS running, ${hasSnapshot} AS snapshot,
+        json_quote(r.error_message) AS original
+      FROM scans JOIN deep_scan_runs r ON r.scan_id=scans.id WHERE scans.id=?`,
     )
     .get(scanId)!;
   const now = timestamp();
@@ -340,16 +401,45 @@ export function failDeepScan(
       "Deep Scan failure manifest path",
     );
   const original = JSON.parse(String(scan.original)) as string | null;
+  // Siblings can hit different limits. Keep each attempt's diagnostic and
+  // make the coordinator's pause request replayable even if its reply is lost.
+  const permanent =
+    state.status === "running" &&
+    !(scan.plugin && isSubscriptionLimit(original))
+      ? original
+      : null;
+  const quota = request.deepStatus === "usage_limit";
+  if (quota && scan.plugin && !scan.snapshot && !permanent)
+    message +=
+      " Cannot resume because the original checkout inventory is unavailable. Start a new scan after the allowance resets.";
+  const pause =
+    quota &&
+    scan.running &&
+    scan.snapshot &&
+    (state.status === "running" || state.status === "interrupted") &&
+    !(
+      permanent ||
+      manifestPath ||
+      state.manifestPath ||
+      request.stagedManifestPath
+    );
+  const status =
+    request.deepStatus === "usage_limit"
+      ? pause
+        ? "interrupted"
+        : "failed"
+      : request.deepStatus;
   if (
     state.status === "failed" ||
     state.status === "interrupted" ||
     scan.status === "failed"
   ) {
     if (
-      state.status === request.deepStatus &&
-      scan.status === "failed" &&
+      state.status === status &&
       original === message &&
-      JSON.parse(String(scan.failure)) === message &&
+      (pause ||
+        (scan.status === "failed" &&
+          JSON.parse(String(scan.failure)) === message)) &&
       state.manifestPath === manifestPath
     )
       return;
@@ -366,7 +456,27 @@ export function failDeepScan(
   if (state.manifestPath !== null && state.manifestPath !== manifestPath)
     throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
-  const cause = state.status === "running" ? (original ?? message) : message;
+  const cause = permanent ?? message;
+  if (pause) {
+    db.prepare(
+      `UPDATE deep_scan_runs SET status='interrupted',cancel_requested=1,
+      error_message=?,updated_at=? WHERE scan_id=?`,
+    ).run(cause, now, scanId);
+    // Different workers can receive different subscription-limit messages.
+    // Recover the attempts exactly once when the owner resumes this generation.
+    db.function("is_usage_limit", (value) =>
+      Number(isSubscriptionLimit(value)),
+    );
+    db.prepare(
+      `UPDATE deep_scan_workers SET status='canceled',
+      error_message='coordinator_shutdown: ' || COALESCE(error_message,?),completed_at=?,updated_at=?
+      WHERE scan_id=? AND (status IN ('queued','running') OR (status='failed' AND is_usage_limit(error_message)))`,
+    ).run(cause, now, now, scanId);
+    db.prepare(
+      `UPDATE scans SET source_scopes_json=json_insert(coalesce(source_scopes_json,'{}'),'$.quotaPausedAt',?),updated_at=? WHERE id=?`,
+    ).run(now, now, scanId);
+    return;
+  }
   let publication;
   try {
     requireEmptyDrafts(db, scanId, dir, workers());
@@ -376,14 +486,14 @@ export function failDeepScan(
       kind: "stopped" as const,
       completedAt: now,
       message: cause,
-      outcome: scan.canceled_at ? ("canceled" as const) : request.deepStatus,
+      outcome: scan.canceled_at ? ("canceled" as const) : status,
     };
   }
   // Persist the cause with the manifest even if draft publication later fails.
   db.prepare(
     `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
     error_message=?,manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
-  ).run(request.deepStatus, cause, manifestPath, now, now, scanId);
+  ).run(status, cause, manifestPath, now, now, scanId);
   cancelActiveWorkers(db, scanId, now);
   if (!markRunningScanFailed(db, scanId, cause, now))
     throw new Error(

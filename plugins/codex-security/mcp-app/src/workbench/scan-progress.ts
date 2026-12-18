@@ -4,6 +4,7 @@ import {
   requireClaim,
   requireUuid,
 } from "./scan-owner";
+import { pausedProgress, canPause } from "./quota-state";
 import { sqliteBusy } from "../sqlite";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
@@ -48,6 +49,7 @@ function current(database: DatabaseSync, id: string) {
 
 const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
        coalesce(run.updated_at, '') AS review_updated_at,
+       CASE WHEN ${canPause} AND run.status='interrupted' THEN run.coordinator_generation END AS pause,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
@@ -69,7 +71,7 @@ const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS 
                    'active', active,
                    'completed', run.completion_sequence,
                    'maximum', run.max_discovery_runs,
-                   'consolidating', json(CASE WHEN scans.status = 'running' AND (
+                   'consolidating', json(CASE WHEN scans.status = 'running' AND run.status!='interrupted' AND (
                        run.phase IN ('reducing', 'terminal') OR (active = 0 AND buffered > 0)
                    ) THEN 'true' ELSE 'false' END)
                ))
@@ -91,10 +93,13 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
   if (!row) throw new Error("Codex Security scan not found.");
   return {
     reviewUpdatedAt: String(row.review_updated_at),
-    progress: parseJson(String(row.progress_json)) as {
-      updatedAt: string;
-      status: string;
-      coverage: { filesTotal: number | bigint | null };
+    progress: {
+      ...pausedProgress(row.pause),
+      ...(parseJson(String(row.progress_json)) as {
+        updatedAt: string;
+        status: string;
+        coverage: { filesTotal: number | bigint | null };
+      }),
     },
   };
 }
@@ -195,6 +200,24 @@ function authorize(
         "SELECT coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
       )
       .get(args.scanId);
+    if (coordinator?.status === "interrupted")
+      throw new Error("Resume the paused Deep Scan before updating progress.");
+    if (
+      coordinator?.status === "running" &&
+      args.modelUpdate &&
+      !scan.row.cli
+    ) {
+      if (
+        args.phase &&
+        phaseSchema.options.indexOf(args.phase) >
+          phaseSchema.options.indexOf("discovery")
+      )
+        throw new Error(
+          "Wait for Deep Scan discovery to finish before advancing.",
+        );
+      args.model = undefined;
+      args.reasoningEffort = undefined;
+    }
     if (
       coordinator &&
       (coordinator.status === "running" ||
@@ -218,7 +241,6 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
-  const model = optionalText(args.model, 200);
 
   // A model preflight observes the committed state even while the
   // coordinator holds the writer lock. All updates reread under that lock.
@@ -234,6 +256,7 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   return transaction(database, "BEGIN IMMEDIATE", () => {
     const result = authorize(database, args);
     if (result) return result;
+    const model = optionalText(args.model, 200);
     const row = current(database, scanId);
     const old = phaseSchema.parse(row.phase);
     const phase = args.phase ?? old;

@@ -1,3 +1,6 @@
+import { verifyRecoveryCheckout } from "./deep-quota";
+import { canPause } from "./quota-state";
+import { concurrentConfirmation } from "./deep-admission";
 import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
 import { lstatSync } from "node:fs";
@@ -30,7 +33,7 @@ import {
 } from "./deep-manifest";
 import { deadlineReached, finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
-import { begin, beginRegistered } from "./deep-begin";
+import { begin, beginRegistered, registeredCheckout } from "./deep-begin";
 import {
   iteration,
   recordIteration,
@@ -135,6 +138,10 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
+      ...(state.status === "interrupted" &&
+      db.prepare(`SELECT 1 FROM scans WHERE id=? AND ${canPause}`).get(scanId)
+        ? { resumeAvailable: true }
+        : {}),
       config: { ...state.config, maxTimeHours: row.max_time_hours as number },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
@@ -166,6 +173,9 @@ export async function deepScanCommand(
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
   const locked =
+    (command === "begin-deep-scan" &&
+      "coordinatorGeneration" in request &&
+      request.coordinatorGeneration !== undefined) ||
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
@@ -176,6 +186,7 @@ export async function deepScanCommand(
   );
   async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
+    let verifyCheckout: (() => void) | undefined;
     // Read the bundle before acquiring the write lock. The update preserves
     // the first measurement even if another request has started this worker.
     const discoveryDigest = process.env._CODEX_SECURITY_DISCOVERY_DIGEST;
@@ -213,8 +224,9 @@ export async function deepScanCommand(
         .prepare(
           `
         SELECT CAST(json_object('scanDir', s.scan_dir, 'scope', s.scope, 'targetPath', s.target_path,
-          'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
+          'model',s.model,'reasoningEffort',s.reasoning_effort,'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
           CAST(s.recipe_json AS BLOB) AS recipe,
+          json_type(s.source_scopes_json,'$.quotaPausedAt') AS paused,
           s.handoff_status, CAST(s.handoff_claim_token AS BLOB) AS token,
           CAST(coalesce(nullif(s.deep_scan_owner_thread_id,''), w.thread_id) AS BLOB) AS owner, w.id AS workspace
         FROM scans s LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?`,
@@ -277,19 +289,41 @@ export async function deepScanCommand(
       )
         throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
-      if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
+      // A stale resume generation only observes the current state.
+      const resume =
+        "workflowVersion" in request &&
+        request.coordinatorGeneration === state.coordinatorGeneration &&
+        state.status === "interrupted" &&
+        Boolean(row.running);
+      if (resume || command === "claim-deep-scan-coordinator") {
         const lease = request as z.infer<typeof claim>;
-        const token =
-          row.token === null ? null : decode.decode(row.token as Uint8Array);
-        requireClaim({ row, token }, lease.claimToken, deepClaimError);
-        requireRunning();
-        extra.coordinatorDisposition = claimCoordinator(
+        if (resume) {
+          if (!state.resumeAvailable)
+            throw new Error(
+              "Cannot verify the original snapshot. Cancel the paused scan before starting a new one.",
+            );
+          const pending = concurrentConfirmation(
+            db,
+            request.confirmedConcurrentScanId,
+          );
+          if (pending) return pending;
+        } else {
+          const token =
+            row.token === null ? null : decode.decode(row.token as Uint8Array);
+          requireClaim({ row, token }, lease.claimToken, deepClaimError);
+          requireRunning();
+        }
+        const disposition = claimCoordinator(
           db,
           scan.scanDir,
           lease,
           state,
+          Boolean(row.paused),
+          verifyCheckout,
         );
-        if (extra.coordinatorDisposition !== "observing")
+        if (disposition === "verify") return "verify" as const;
+        extra.coordinatorDisposition = disposition;
+        if (disposition !== "observing")
           extra.workbenchDatabasePath = workbenchDatabasePath(stateDirectory);
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
@@ -372,6 +406,8 @@ export async function deepScanCommand(
             ...scan,
             ...state,
             sdkOwnsCompletion: row.recipe !== null,
+            ...(row.paused &&
+              state.status === "running" && { quotaResumed: true }),
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
               : {}),
@@ -410,11 +446,24 @@ export async function deepScanCommand(
     const { scanId } = request;
     const apply = async () => {
       try {
-        const result = transaction(
-          db,
-          writing ? "BEGIN IMMEDIATE" : "BEGIN",
-          () => mutation(request),
-        );
+        // Recheck ownership and lease liveness after hashing. Passive observers
+        // and renewals of a held lease never need to read the checkout.
+        const execute = () =>
+          transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", () =>
+            mutation(request),
+          );
+        let result = execute();
+        if (result === "verify") {
+          // An observer may have joined before the Git checkout was replaced.
+          verifyCheckout = await verifyRecoveryCheckout(
+            db,
+            scanId,
+            command === "claim-deep-scan-coordinator"
+              ? () => registeredCheckout(db, decode, scanId)
+              : undefined,
+          );
+          result = execute();
+        }
         return typeof result === "function" ? await result() : result;
       } finally {
         // Publication may fail after committing the terminal row. The lock
