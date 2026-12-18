@@ -1517,7 +1517,8 @@ async function preparePublicationInput(
     throw new CodexSecurityError(
       "The saved submission belongs to a different import scope.",
     );
-  if (importScope === "workspace" && !canStartJob && !privateSaved)
+  // Only a job ID permits readback without a new file or job submission.
+  if (importScope === "workspace" && !canStartJob && !privateSaved?.jobId)
     throw new CodexSecurityError(
       "Private findings import is unavailable for this account or provider.",
     );
