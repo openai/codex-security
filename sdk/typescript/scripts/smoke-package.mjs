@@ -496,6 +496,64 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     await assert.rejects(stat(join(subdir, "executed")), { code: "ENOENT" });
   }
 
+  const patch = JSON.parse(
+    runLauncher(["patch", "--schema", "--json"], {
+      ...process.env,
+      PYTHON: join(consumer, "unavailable-python"),
+    }),
+  ).options.properties;
+  assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
+  assert.equal(patch.candidates.default, undefined);
+  assert.equal(patch.allowNoPatch.default, false);
+  assert.equal(
+    runLauncher(["patch", "run", "skill"]).trim(),
+    (
+      await readFile(
+        join(packageRoot, "docs/hosted-multi-pass-patch/SKILL.md"),
+        "utf8",
+      )
+    ).trim(),
+  );
+  const { flow } = await import(
+    pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
+  );
+  assert.equal(patch.maxRounds.default, flow.maxRounds);
+  const promptSource = join(
+    packageRoot,
+    "../../plugins/codex-security/multi-pass/prompt",
+  );
+  for (const [role, file] of Object.entries({
+    solver: "solver/latest",
+    completeness: "reviewer/completeness_latest",
+    behavior: "reviewer/behavior_latest",
+    maintainability: "reviewer/maintainability_latest",
+    judge: "review_agg/agentic_parallel",
+  })) {
+    const text = await readFile(
+      join(installedRoot, "multi-pass/prompt", file + ".txt"),
+      "utf8",
+    );
+    // Ship the original assets verbatim. Only the assembled solver and
+    // judge instructions adapt the I/O contract to the CLI.
+    assert.equal(
+      text,
+      await readFile(join(promptSource, file + ".txt"), "utf8"),
+      role,
+    );
+    const instructions = flow.prompts[role];
+    if (role === "solver") {
+      assert.match(instructions, /^Repair the reported vulnerability/u);
+      assert.match(instructions, /return the PR description in pr_desc_md/u);
+      assert.doesNotMatch(instructions, /supplied output path/u);
+    } else if (role === "judge") {
+      assert.match(instructions, /^You are the final review aggregator/u);
+      assert.match(instructions, /from finding in the execution context/u);
+      assert.doesNotMatch(instructions, /inputs_directory/u);
+    } else {
+      assert.ok(instructions.startsWith(text.trim()), role);
+    }
+  }
+
   const policyHelp = runLauncher(["policy", "--help"]);
   assert.match(policyHelp, /SECURITY\.md/u);
   const policyTarget = join(consumer, "policy-target");
