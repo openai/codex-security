@@ -609,6 +609,37 @@ describe("custom validation", () => {
     await expect(readFile(join(outside, "candidates.json"))).rejects.toThrow();
   });
 
+  test("cancellation stops the next write after an in-flight status completes", async () => {
+    const f = await fixture();
+    const controller = new AbortController();
+    const output = {
+      ...f,
+      writer: {
+        async restore(name: string, contents: Uint8Array) {
+          controller.abort(new Error("validation canceled"));
+          await f.writer.restore(name, contents);
+        },
+      },
+    };
+    await expect(
+      writeCustomValidationStatus(
+        output,
+        { status: "running" },
+        controller.signal,
+      ),
+    ).rejects.toThrow("validation canceled");
+    await expect(
+      writeCustomValidationStatus(
+        output,
+        { status: "complete" },
+        controller.signal,
+      ),
+    ).rejects.toThrow("validation canceled");
+    expect(await json(join(f.scanDir, resultName))).toEqual({
+      status: "running",
+    });
+  });
+
   test("a directory swap during status serialization cannot redirect publication", async () => {
     const f = await fixture();
     const outside = join(f.root, "outside");
