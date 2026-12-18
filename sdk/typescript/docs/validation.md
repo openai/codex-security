@@ -121,6 +121,8 @@ For **first-party findings**, each result lists the paths investigated. A decisi
 
 For **dependencies**, check the findings for each caller or captured call. An API can call an affected Lodash release while a worker loads a fixed one. Ruling out the worker leaves the API question open. If there are no findings, inspect the search coverage and limitations. A [blocked investigation](#handle-a-blocked-check) retains completed findings and identifies what prevented a result.
 
+The terminal shows each reason for an incomplete repository search once per vulnerability, even if synthesis is blocked. Counts of unvisited scopes describe the sample recorded at the trace hop limit. Inspect `vulnerabilities[].analyses[].coverage.searches` in JSON for individual searches.
+
 ### Read a dependency finding
 
 Choose a caller and build under **Results**. Here is an example from an API that uses Lodash.
@@ -546,7 +548,9 @@ Add `--report install.json` to the build’s `pip install` command. In `install`
 
 Source code can establish that a caller selects a dependency and passes input to an affected operation. It cannot, by itself, establish that the selected build is running or that a particular caller can reach it.
 
-The repository investigator queries [configured evidence sources](#set-the-scope-and-evidence-sources) when it needs those facts. For example, it can ask a service inventory for the deployed revision, an artifact inventory for the dependency copy in that build, or a telemetry service for observed access. The CLI records the original tool responses, follows linked records from the same server, and associates claims with precise citations. A partial response can support an observed match. Before using an empty result to establish absence, the investigator must establish that the source covered the requested search. For a service catalog, `resolve-services` requires `coverage.complete=true` and keeps the lookup open if the response indicates truncation or another page.
+The repository investigator queries [configured evidence sources](#set-the-scope-and-evidence-sources) when it needs those facts. For example, it can ask a service inventory for the deployed revision, an artifact inventory for the dependency copy in that build, or a telemetry service for observed access. The CLI records the original tool responses, follows linked records from the same server, and associates claims with precise citations. The terminal distinguishes skipped sources from servers that failed to start. A later response with a matching server and tool receipt clears the notice. JSON preserves the full search history.
+
+A partial response can support an observed match. Before using an empty result to establish absence, the investigator must establish that the source covered the requested search. For a service catalog, `resolve-services` requires `coverage.complete=true` and keeps the lookup open if the response indicates truncation or another page.
 
 If the evidence is missing, the finding retains the open question. A required source that cannot provide the requested scope can block the investigation. The report distinguishes an incomplete investigation from an individual use whose verdict requires more information.
 

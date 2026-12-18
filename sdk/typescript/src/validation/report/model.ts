@@ -20,6 +20,7 @@ import {
   type FirstPartyReport,
 } from "./schema.js";
 import type { DependencyTarget } from "../source-identity.js";
+import { compareTimestamps } from "../../timestamps.js";
 import { canonicalJson, isRecord } from "../../record.js";
 import { dependencyRecordHash } from "../attempt-store.js";
 import { dependencyVerdictLabels } from "../reachability.js";
@@ -413,6 +414,50 @@ export function captureContext(a: ReportObservation) {
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+function isSourceEvent(
+  analysis: ExploitabilityAnalysis,
+  search: DependencySearch,
+) {
+  if (search.result === "not_run")
+    return (
+      search.completeness === "unavailable" || search.completeness === "skipped"
+    );
+  if (search.result === "unknown") return false;
+  return search.evidenceReferences.some((id) => {
+    const receipt = analysis.evidence?.receipts[id];
+    return (
+      isRecord(receipt) &&
+      receipt["server"] === search.source &&
+      receipt["tool"] === search.tool &&
+      receipt["hostStatus"] === undefined
+    );
+  });
+}
+
+export function outstandingSources(analyses: Section["analyses"]) {
+  const events = analyses.flatMap((analysis) =>
+    analysis.analyzer === "repository"
+      ? (analysis.coverage?.searches ?? []).filter((search) =>
+          isSourceEvent(analysis, search),
+        )
+      : [],
+  );
+  // Analyzer order can differ from lookup order. Sort a copy, keeping ties stable.
+  events.sort((a, b) => compareTimestamps(a.finishedAt, b.finishedAt));
+  const missed = new Map<string, DependencySearch>();
+  for (const event of events) {
+    const { source } = event;
+    if (event.result !== "not_run") missed.delete(source);
+    // Skipping a later inventory cannot establish recovery from a failed startup.
+    else if (
+      event.completeness !== "skipped" ||
+      missed.get(source)?.completeness !== "unavailable"
+    )
+      missed.set(source, event);
+  }
+  return [...missed.values()];
 }
 
 export function captureCounts(observations: ReportObservation[]) {
