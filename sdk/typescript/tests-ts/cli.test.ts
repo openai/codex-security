@@ -864,6 +864,13 @@ describe("CLI", () => {
     const tracked = join(root, "tracked.ts");
     await writeFile(tracked, "original\n");
     git(root, "add", "tracked.ts");
+    if (process.platform === "linux") {
+      await writeFile(
+        Buffer.concat([Buffer.from(join(root, "old-")), Buffer.from([255])]),
+        "legacy",
+      );
+      git(root, "add", "--", "old-*");
+    }
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -871,11 +878,12 @@ describe("CLI", () => {
       `
 import { CodexSecurity } from ${JSON.stringify(new URL("../src/api.ts", import.meta.url).href)};
 import { fakeResult } from ${JSON.stringify(new URL("./cli-fixtures.ts", import.meta.url).href)};
-import { validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
+import { normalizeTarget, validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 CodexSecurity.prototype.run = async (repository, options) => {
   validatedGitEnvironment();
+  await normalizeTarget(repository, options.target);
   writeFileSync("../scan.json", JSON.stringify({
     launcher: process.argv.slice(0, 2),
     repository: resolve(repository),
@@ -917,11 +925,12 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-qm",
           "test",
         ],
-        { cwd: root, env: { ...env, HOOK_FINDING: severity } },
+        { cwd: root, env: { ...env, HOOK_FINDING: severity }, timeout: 60_000 },
       );
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
+    for (const [severity, exit, target] of [
+      ["medium", 1, ["."]],
+      ["low", 0, ["."]],
+      ["medium", 1, DiffTarget.workingTree()],
     ] as const) {
       const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
@@ -935,7 +944,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           ),
         ],
         repository: root,
-        target: DiffTarget.workingTree(),
+        target,
       });
       await rm(record);
     }
@@ -968,6 +977,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
     git(root, "add", "tracked.ts");
     await writeFile(tracked, "all edits\n");
+    const partial = await tryCommit("low", "--only", "new file.ts");
+    expect(partial.status, partial.stderr).toBe(0);
     const all = await tryCommit("low", "-a");
     expect(all.status, all.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
