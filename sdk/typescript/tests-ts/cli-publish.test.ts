@@ -202,6 +202,28 @@ function publicationResult(
   };
 }
 
+test("retains failed issue totals with a scalar output filter", async () => {
+  const { runCli, stdout } = createCliTest(main);
+  const deps = dependencies();
+  deps.publishScan = async () =>
+    publicationResult([
+      { findingId: "second", error: "Issue creation failed" },
+    ]);
+  expect(
+    await runCli(
+      linearPublishArgs("--json", "--full-output", "--filter-output=scanId"),
+      deps,
+    ),
+  ).toBe(2);
+  const envelope = JSON.parse(stdout.text());
+  expect(envelope).toMatchObject({
+    ok: false,
+    data: { scanId: "scan-123", counts: { created: 1, failed: 1 } },
+    error: { code: "PUBLICATION_FAILED" },
+  });
+  expect(envelope.data).not.toHaveProperty("created");
+});
+
 describe("optional publication diagnostics", () => {
   test.each([
     ["scan", "sync", undefined, 2],
