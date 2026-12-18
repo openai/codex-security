@@ -1,0 +1,35 @@
+{
+  "format": "codex-security.sinks/v2",
+  "cve": "CVE-2019-10744",
+  "advisoryDetails": [
+    {
+      "id": "GHSA-jf85-cpcp-j695",
+      "aliases": ["CVE-2019-10744"],
+      "modified": "2025-08-12T21:43:01Z",
+      "summary": "Prototype Pollution in lodash",
+      "url": "https://github.com/advisories/GHSA-jf85-cpcp-j695",
+      "body": "Versions of `lodash` before 4.17.12 are vulnerable to Prototype Pollution.  The function `defaultsDeep` allows a malicious user to modify the prototype of `Object` via `{constructor: {prototype: {...}}}` causing the addition or modification of an existing property that will exist on all objects.\n\n## Recommendation\n\nUpdate to version 4.17.12 or later.",
+      "affected": [
+        {
+          "package": {
+            "ecosystem": "npm",
+            "name": "lodash"
+          },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [
+                {
+                  "introduced": "0"
+                },
+                {
+                  "fixed": "4.17.12"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

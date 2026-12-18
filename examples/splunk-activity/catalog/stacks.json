@@ -1,0 +1,10 @@
+{
+  "format": "codex-security.stacks/v2",
+  "captures": [
+    {
+      "origin": "offline fixture",
+      "query": { "coverage": "unknown" },
+      "stacks": []
+    }
+  ]
+}

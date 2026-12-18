@@ -1,0 +1,86 @@
+{
+  "scope": {
+    "service": "orders-api",
+    "environment": "prod",
+    "route": "POST /settings",
+    "earliest": "2026-10-01T09:00:00Z",
+    "latestExclusive": "2026-10-01T10:00:00Z"
+  },
+  "deployments": [
+    {
+      "asset": "orders-a",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": "4.17.11",
+      "from": "2026-10-01T08:00:00Z",
+      "until": "2026-10-01T11:00:00Z"
+    },
+    {
+      "asset": "orders-b",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "version": "4.18.1",
+      "from": "2026-10-01T09:30:00Z",
+      "until": "2026-10-01T11:00:00Z"
+    }
+  ],
+  "results": [
+    {
+      "ref": "edge-1",
+      "_time": "2026-10-01T09:35:00Z",
+      "request_id": "r1",
+      "source": "waf",
+      "rule": "json-constructor-prototype-v1",
+      "action": "blocked"
+    },
+    {
+      "ref": "edge-2",
+      "_time": "2026-10-01T09:36:00Z",
+      "request_id": "r2",
+      "source": "waf",
+      "rule": "json-constructor-prototype-v1",
+      "action": "allowed"
+    },
+    {
+      "ref": "app-2",
+      "_time": "2026-10-01T09:36:01Z",
+      "request_id": "r2",
+      "source": "handler",
+      "asset": "orders-a",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ref": "edge-3",
+      "_time": "2026-10-01T09:37:00Z",
+      "request_id": "r3",
+      "source": "waf",
+      "rule": "json-constructor-prototype-v1",
+      "action": "allowed"
+    },
+    {
+      "ref": "app-3",
+      "_time": "2026-10-01T09:37:01Z",
+      "request_id": "r3",
+      "source": "handler",
+      "asset": "orders-b",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "scenarios": {
+    "reached": {
+      "sources": ["waf", "handler"],
+      "refs": ["edge-1", "edge-2", "app-2", "edge-3", "app-3"]
+    },
+    "blocked": {
+      "sources": ["waf", "handler"],
+      "refs": ["edge-1"]
+    },
+    "gap": {
+      "sources": ["waf"],
+      "refs": ["edge-2"]
+    },
+    "quiet": {
+      "sources": ["waf", "handler"],
+      "refs": []
+    }
+  }
+}
