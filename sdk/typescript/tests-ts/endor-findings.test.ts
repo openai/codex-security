@@ -433,6 +433,27 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
   expect(() => normalizeEndorSarif(sarif)).toThrow("endorctl");
 });
 
+test("Endor excludes a SARIF row if a caller-provided location list fails during projection", () => {
+  class Locations<T> extends Array<T> {
+    override map(): never {
+      throw new Error("location projection failed");
+    }
+  }
+  const input = endorSarif();
+  const result = input.runs[0]!.results[0]!;
+  result.locations = new Locations(...result.locations);
+
+  const { findings, excluded } = normalizeEndorSarif(input);
+  expect(findings).toEqual([]);
+  expect(excluded).toEqual([
+    {
+      position: 1,
+      source_finding_id: result.properties["finding-uuid"],
+      reason: "location projection failed",
+    },
+  ]);
+});
+
 test("Endor SARIF selects exact rule IDs and original indexes within each run", () => {
   const input = endorSarif();
   const originalRun = input.runs[0]!;

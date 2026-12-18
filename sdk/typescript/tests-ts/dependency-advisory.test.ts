@@ -2,23 +2,24 @@ import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
   affectedByOsvEntry,
+  groupOsvAliases,
   sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
-} from "../src/exploitability/advisory.js";
-import { issueScopes } from "../src/exploitability/analyzers/repository/scopes.js";
+} from "../src/validation/advisory.js";
+import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
   resolveSink,
-} from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
   parseDependencyPackage,
-} from "../src/exploitability/package.js";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
-import { versionTools } from "../src/exploitability/version-tools.js";
+} from "../src/validation/package.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
+import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
 const id = "SAMPLE-1";
@@ -46,6 +47,18 @@ const record = {
     },
   ],
 };
+
+test("late OSV bridges preserve group order and the latest record per ID", () => {
+  const first = { id: "Z", aliases: ["Y"] };
+  const other = { id: "M" };
+  const second = { id: "A", aliases: ["B"] };
+  const bridge = { id: "C", aliases: ["B", "Y", "B"] };
+  const revised = { id: "Z", summary: "Revision" };
+  expect(groupOsvAliases([first, other, second, bridge, revised])).toEqual([
+    { ids: ["A", "B", "C", "Y", "Z"], advisories: [second, bridge, revised] },
+    { ids: ["M"], advisories: [other] },
+  ]);
+});
 
 test("CVE aliases freeze the original advisory text and disjoint version events", async () => {
   const fetcher = async (url: string) =>
@@ -279,35 +292,74 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
 
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
   const pkg = parseDependencyPackage("npm:sample-codec");
-  const pages: (string | undefined)[] = [];
+  const query = { package: { ecosystem: "npm", name: "sample-codec" } };
+  const pages = [
+    {
+      vulns: [
+        { id: "SAMPLE-3", aliases: ["CVE-2099-0002"] },
+        { id: "SAMPLE-2", aliases: ["unpublished"] },
+        record,
+        { id: cve, aliases: [id] },
+        { id: "SAMPLE-4", aliases: ["A-private"] },
+      ],
+      next_page_token: "more",
+    },
+    {
+      vulns: [
+        { id: "bridge", aliases: ["unpublished", cve] },
+        { id, summary: "Revised" },
+        {
+          id: "withdrawn",
+          aliases: ["SAMPLE-2", "SAMPLE-3"],
+          withdrawn: record.modified,
+        },
+      ],
+    },
+  ];
+  const requests: unknown[] = [];
   const result = await lookupPackageAdvisories(
     pkg,
     undefined,
-    async (_url, init) => {
-      const request = JSON.parse(String(init.body));
-      expect(request.package).toEqual(pkg);
-      pages.push(request.page_token);
-      return request.page_token
-        ? Response.json({
-            vulns: [
-              { ...record, id: cve, aliases: [id] },
-              { ...record, id: "SAMPLE-2", aliases: [] },
-              { ...record, id: "withdrawn", withdrawn: "2020-04-01" },
-            ],
-          })
-        : Response.json({ vulns: [record], next_page_token: "more" });
+    async (url, init) => {
+      expect(url).toBe("https://api.osv.dev/v1/query");
+      expect(init.method).toBe("POST");
+      expect(new Headers(init.headers).get("content-type")).toBe(
+        "application/json",
+      );
+      requests.push(JSON.parse(String(init.body)));
+      return Response.json(pages.shift());
     },
   );
-  expect(pages).toEqual([undefined, "more"]);
+  expect(requests).toEqual([query, { ...query, page_token: "more" }]);
   expect(
     result.map(({ id, advisories }) => [id, advisories.map((a) => a.id)]),
   ).toEqual([
-    [cve, [cve, id]],
-    ["SAMPLE-2", ["SAMPLE-2"]],
+    [cve, [cve, id, "SAMPLE-2", "bridge"]],
+    ["CVE-2099-0002", ["SAMPLE-3"]],
+    ["SAMPLE-4", ["SAMPLE-4"]],
   ]);
+  expect(result[0]!.advisories.find((a) => a.id === id)?.summary).toBe(
+    "Revised",
+  );
   expect(() => parseDependencyPackage("npm:sample-codec@1.0.0")).toThrow(
     "unversioned",
   );
+});
+
+test("package lookup rejects a token cycle before issuing the same query twice", async () => {
+  const tokens = ["a", "b", "a"];
+  const queries: (string | undefined)[] = [];
+  await expect(
+    lookupPackageAdvisories(
+      parseDependencyPackage("Maven:tools:codec"),
+      undefined,
+      async (_url, init) => {
+        queries.push(JSON.parse(String(init.body)).page_token);
+        return Response.json({ next_page_token: tokens.shift() });
+      },
+    ),
+  ).rejects.toThrow("OSV repeated a page token for Maven:tools:codec");
+  expect(queries).toEqual([undefined, "a", "b"]);
 });
 
 test("frozen advisories match Python distribution aliases only in their ecosystem", () => {

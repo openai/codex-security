@@ -8,6 +8,7 @@ import {
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
+  canonicalManifestDigest,
   normalizeFindingLines,
   parseContractJson,
 } from "./contract-json";
@@ -253,9 +254,15 @@ function populateReview(scan: Scan, coverage: CoverageDocument) {
 function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   try {
     const seen = new Set<string>();
-    for (const finding of findings.findings) {
-      const { findingId, occurrenceId, fingerprints, ...authored } = finding;
-      if (scan.status === "completed") parseCurrentFindings([authored]);
+    for (const [index, finding] of findings.findings.entries()) {
+      if (!isRecord(finding))
+        throw new SealedContractError(
+          `findings[${index}]: expected an object.`,
+        );
+      if (scan.status === "completed") {
+        const { findingId, occurrenceId, fingerprints, ...authored } = finding;
+        parseCurrentFindings([authored], index);
+      }
       Object.assign(
         finding,
         deriveFindingIdentity(
@@ -267,7 +274,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
       );
       if (seen.has(finding.occurrenceId))
         throw new SealedContractError(
-          "Duplicate occurrence identity; use identity.instance to split siblings.",
+          `findings[${index}]: Duplicate occurrence identity; use identity.instance to split siblings.`,
         );
       seen.add(finding.occurrenceId);
       normalizeFindingLines(finding);
@@ -308,7 +315,7 @@ function record(path: string, value: unknown) {
   return {
     path,
     mediaType: "application/json",
-    sha256: hash("sha256", canonicalManifestBytes(value)),
+    sha256: canonicalManifestDigest(value),
   };
 }
 
@@ -602,7 +609,7 @@ async function publishProjections(
           "sha256:" +
           (prepared.wasSealed
             ? prepared.inputDigests.get(manifestFile)
-            : hash("sha256", canonicalManifestBytes(manifest))),
+            : canonicalManifestDigest(manifest)),
         schemaDirectory: prepared.schemaDirectory,
       });
       const contents = await findingsSarif(sealed, undefined, source);

@@ -200,6 +200,19 @@ test("rejects incomplete or inconsistent token accounting", () => {
   expect(estimateScanCost("gpt-5.6-sol", {})).toBeNull();
 });
 
+test("rejects token totals that would lose integer precision", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  expect(tokenUsage({ input_tokens: max - 2, output_tokens: 2 })).toMatchObject(
+    { total_tokens: max },
+  );
+  for (const [input_tokens, output_tokens] of [
+    [max, 2],
+    [max, 1],
+    [1, max],
+  ])
+    expect(tokenUsage({ input_tokens, output_tokens })).toBeNull();
+});
+
 test("does not infer a price from an alias or inherited property", () => {
   for (const model of [
     undefined,

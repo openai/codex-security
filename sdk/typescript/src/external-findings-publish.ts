@@ -2125,17 +2125,20 @@ async function preparePublicationInput(
           verified,
         };
       };
-      function interruptedPreview(
+      function interrupted(
         message: string,
         cause?: unknown,
         savedSubmission?: string,
+        // Until we acquire the lock and validate receipts, trust only this preview.
+        partial = result(
+          acknowledgedReceipts(requests, submission.receipts),
+          0,
+        ),
       ) {
-        // The expected file is gone or another publisher owns the lock. Use only
-        // the acknowledgements this caller saw when it prepared the request.
         return new ExternalPublicationError(
           message,
           {
-            ...result(acknowledgedReceipts(requests, submission.receipts), 0),
+            ...partial,
             status: "interrupted",
             error: message,
             ...(savedSubmission === undefined ? {} : { savedSubmission }),
@@ -2149,7 +2152,7 @@ async function preparePublicationInput(
         // Re-read under the lock to keep checkpoints from another publisher.
         let pending = await readPending().catch((error: unknown) => {
           if (!submission.receipts?.length) throw error;
-          throw interruptedPreview(errorMessage(error), error);
+          throw interrupted(errorMessage(error), error);
         });
         const current = pending ?? submission;
         const adoptProjectMap =
@@ -2169,7 +2172,7 @@ async function preparePublicationInput(
             const completed = await readCompletedPublication(requests);
             if (completed)
               return result(completed.acknowledged, completed.verified);
-            throw interruptedPreview(message);
+            throw interrupted(message);
           }
           if (pending) throw new CodexSecurityError(message);
           if ((await readOptionalFile(privatePath)) !== undefined)
@@ -2272,16 +2275,17 @@ async function preparePublicationInput(
               error = recordError;
             }
           }
-          const message = `${errorMessage(error)} ${error instanceof CloudImportError && error.status === 409 ? "The old submission was retired. Rediscover and approve a fresh publication." : pending ? `Repeat the same command to resume the saved request. Saved submission: ${pendingPath}` : "No resumable request was saved. Correct the error and review the input before retrying."}`;
-          throw new ExternalPublicationError(
-            message,
-            {
-              ...result(acknowledged, verified),
-              status: "interrupted",
-              error: message,
-              ...(pending ? { savedSubmission: pendingPath } : {}),
-            },
+          const guidance =
+            error instanceof CloudImportError && error.status === 409
+              ? "The old submission was retired. Rediscover and approve a fresh publication."
+              : pending
+                ? `Repeat the same command to resume the saved request. Saved submission: ${pendingPath}`
+                : "No resumable request was saved. Correct the error and review the input before retrying.";
+          throw interrupted(
+            `${errorMessage(error)} ${guidance}`,
             error,
+            pending ? pendingPath : undefined,
+            result(acknowledged, verified),
           );
         }
       }).catch((error: unknown) => {
@@ -2289,11 +2293,7 @@ async function preparePublicationInput(
         const message = saved
           ? `Publication canceled while waiting. Repeat the same command to resume the saved request. Saved submission: ${pendingPath}`
           : "Publication canceled while waiting. No resumable request was saved by this invocation.";
-        throw interruptedPreview(
-          message,
-          error,
-          saved ? pendingPath : undefined,
-        );
+        throw interrupted(message, error, saved ? pendingPath : undefined);
       });
     }
   }

@@ -33,6 +33,7 @@ export function reportPaths(resultsDirectory = '', coverage = false) {
 
 export interface ScanResults {
   reportIdentity?: {id: string; status: string; target: Record<string, unknown>};
+  sarifBytes?: Buffer;
   scanStatus: 'completed' | 'failed';
   policyStatus: 'passed' | 'failed' | 'not-evaluated';
   reportStatus: 'ready' | 'partial' | 'failed';
@@ -98,8 +99,8 @@ export function readReportFile(root: string, name: string) {
   return processReportFile(root, name);
 }
 
-async function prepareSarif(root: string, scanId: string): Promise<void> {
-  await processReportFile(root, 'exports/results.sarif', (bytes) => {
+function prepareSarif(root: string, scanId: string): Promise<Buffer> {
+  return processReportFile(root, 'exports/results.sarif', (bytes) => {
     const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
     let changed = false;
@@ -209,7 +210,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      await prepareSarif(options.resultsDirectory, id);
+      result.sarifBytes = await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch { result.errors.push('SARIF report is missing, unsafe, unreadable, or from a different scan.'); }
   }
