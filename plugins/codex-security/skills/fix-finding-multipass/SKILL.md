@@ -1,9 +1,9 @@
 ---
-name: patch-multipass
-description: Use Patch-Multipass only when explicitly requested to propose, independently review and refine a fix for one security finding without changing the user's checkout.
+name: fix-finding-multipass
+description: Propose and refine a fix with multiple iterative turns. Use only when explicitly requested for one security finding. Return an independently reviewed diff without changing the user's checkout.
 ---
 
-# Patch-Multipass
+# Fix Security Finding (Multipass)
 
 Coordinate native agents for one finding at the requested Git revision (default `HEAD`). Pin the commit and leave the user's checkout and index untouched. Use the host's sandbox and disposable workspaces outside the checkout. If independent agents or isolation are unavailable, stop and explain what is missing.
 
@@ -11,7 +11,9 @@ Read the [round settings](../../multi-pass/flows/latest.yaml) and [transitions](
 
 ## Run a round
 
-Start with one solver (`serial`) or the requested number of independent solvers (`parallel`). Keep that policy throughout. Retain every completed round in `shared_history`, including rejected candidates. Give it and the [history prompt](../../multi-pass/prompt/runtime/history.txt) only to solvers and the judge, even after a restart.
+Use the `parallel` route with three independent solvers in the first round, or use the candidate count the user requests. If the user explicitly asks for serial mode, start with one solver and use the `serial` route instead. Keep the chosen route throughout.
+
+Retain every completed round in `shared_history`, including rejected candidates. Give it and the [history prompt](../../multi-pass/prompt/runtime/history.txt) only to solvers and the judge, even after a restart.
 
 1. **Solve.** Give each solver a separate writable copy. For each proposed fix, capture the full diff against the pinned base (including new files), PR description, checks and limitations. If the diff is empty or cannot be exported, give that solver the reason and one chance to correct it in the same workspace. Stop if it still fails.
 2. **Review.** As soon as each solver finishes, freeze its patch under a unique four-digit hex ID and record its Git tree ID. Start reviews for that patch in parallel without waiting for other solvers. Use a fresh read-only agent per role to independently assess the same tree, diff and description.
