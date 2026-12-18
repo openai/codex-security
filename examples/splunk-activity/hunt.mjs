@@ -213,8 +213,9 @@ Open index.html to inspect requests and build attribution.`);
     );
     state.diffSha256 = digest;
     state.patch =
-      "cs verify-fix assessed the local candidate as fixed. Check the tests and limits in verification.json. No change deployed.";
-    console.log("Local verification: fixed. Patch SHA-256", digest);
+      "cs verify-fix reported fixed. This verdict alone does not establish that tests ran. Review verification.json and rerun the regression before applying. No change deployed.";
+    console.log(state.patch);
+    console.log("Patch SHA-256", digest);
     console.log("Proposed patch", diff);
   } finally {
     summary(dir, evidence, state);
