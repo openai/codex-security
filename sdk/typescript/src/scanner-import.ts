@@ -440,6 +440,10 @@ const sarifArtifactLocationFields = new Set([
 function sarifArtifactReferences(evidence: unknown) {
   const locations: Record<string, unknown>[] = [];
   let hasArtifactLink = false;
+  // A single SARIF list can exceed the engine's function argument limit.
+  function addLocation(value: unknown) {
+    if (isRecord(value)) locations.push(value);
+  }
   function visit(value: unknown): void {
     if (typeof value === "string") {
       // SARIF message links can refer to an artifact without an artifactLocation.
@@ -448,17 +452,16 @@ function sarifArtifactReferences(evidence: unknown) {
     else if (isRecord(value))
       for (const [key, child] of Object.entries(value)) {
         if (key === "properties") continue;
-        if (sarifArtifactLocationFields.has(key) && isRecord(child))
-          locations.push(child);
+        if (sarifArtifactLocationFields.has(key)) addLocation(child);
         if (
           ["locations", "responseFiles", "analysisToolLogFiles"].includes(
             key,
           ) &&
           Array.isArray(child)
         )
-          locations.push(...child.filter(isRecord));
+          child.forEach(addLocation);
         if (key === "originalUriBaseIds" && isRecord(child))
-          locations.push(...Object.values(child).filter(isRecord));
+          Object.values(child).forEach(addLocation);
         visit(child);
       }
   }
