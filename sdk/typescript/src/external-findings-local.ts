@@ -29,10 +29,11 @@ import {
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
+  sourcePositionCounter,
   validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
@@ -45,6 +46,7 @@ import {
 } from "./external-findings.js";
 import {
   cloudRepositoryUrlKey,
+  type ExternalImportTarget,
   requireSafeJsonInteger,
   repositoryUrlKey,
   validateExternalEvidence,
@@ -60,6 +62,7 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
+  requireCloudReader,
   type LocalFindingProvider,
 } from "./external-findings-read.js";
 import {
@@ -262,7 +265,7 @@ function validateLocalFindings(current: ExternalFindings, selected?: string) {
       );
     formats.add(finding.evidence.source_data?.["format"]);
   }
-  for (const format of formats) checkNativeProvider(format, selected);
+  for (const format of formats) checkNativeProvider(format, selected, "local");
 }
 
 function checkStoredNumber(value: number): void {
@@ -944,25 +947,30 @@ const checkoutReaders = {
 } as const;
 
 function needsCheckout(
-  provider: LocalFindingProvider,
+  provider: string,
 ): provider is keyof typeof checkoutReaders {
   return Object.hasOwn(checkoutReaders, provider);
 }
 
-const readersByFormat = new Map<unknown, { provider: string; name: string }>(
-  Object.entries(checkoutReaders).map(([provider, { format, name }]) => [
-    format,
-    { provider, name },
-  ]),
+const providersByFormat = new Map<unknown, keyof typeof checkoutReaders>(
+  Object.keys(checkoutReaders)
+    .filter(needsCheckout)
+    .map((provider) => [checkoutReaders[provider].format, provider]),
 );
 
-export function checkNativeProvider(format: unknown, selected?: string) {
-  const reader = readersByFormat.get(format);
-  if (reader && reader.provider !== selected)
+export function checkNativeProvider(
+  format: unknown,
+  selected: string | undefined,
+  target: ExternalImportTarget,
+) {
+  const provider = providersByFormat.get(format);
+  if (!provider) return;
+  if (target === "cloud") requireCloudReader({ provider });
+  if (provider !== selected)
     throw new CodexSecurityError(
-      reader.provider === "modelscan"
+      provider === "modelscan"
         ? "ModelScan evidence requires the native JSON report to verify model paths."
-        : `Retained ${reader.name} evidence requires the ${reader.provider} provider.`,
+        : `Retained ${checkoutReaders[provider].name} evidence requires the ${provider} provider.`,
     );
 }
 
@@ -1019,16 +1027,38 @@ export async function prepareCrowdStrikeCloudReport(
       "CrowdStrike Cloud imports require a verified source repository URL.",
     );
   await bindScannerCheckout(source, checkoutReaders.crowdstrike.name, context);
-  const findings = input.findings.map((finding) => {
+  const report: ExternalFindings = {
+    ...input,
+    findings: [],
+    excluded: [...input.excluded],
+  };
+  const nextPosition = sourcePositionCounter(input.excluded);
+  for (const finding of input.findings) {
+    const position = nextPosition();
     const projected = projectCrowdStrikeFinding(finding, prefix);
-    if (projected.source_finding_id !== finding.source_finding_id)
-      localSourceIds.set(
-        projected.source_finding_id,
-        finding.source_finding_id,
+    const id = projected.source_finding_id;
+    if (localSourceIds.has(id))
+      throw new CodexSecurityError(
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
       );
-    return projected;
-  });
-  return { source, report: { ...input, findings }, localSourceIds };
+    localSourceIds.set(id, finding.source_finding_id);
+    // The Git prefix can push a previously valid path or row over a Cloud limit.
+    try {
+      report.findings.push({
+        source_finding_id: id,
+        evidence: validateExternalEvidence(projected.evidence),
+      });
+    } catch (error) {
+      report.excluded.push({
+        position,
+        source_finding_id: finding.source_finding_id,
+        reason: errorMessage(error),
+      });
+    }
+  }
+  report.excluded.sort((a, b) => a.position - b.position);
+  if (!report.findings.length) throw new NoPublishableFindingsError(report);
+  return { source, report, localSourceIds };
 }
 
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */

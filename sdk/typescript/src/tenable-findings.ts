@@ -68,9 +68,9 @@ export function tenableSourceRepository(
   references: readonly ExternalSourceRepository[],
   target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
-  const first =
-    target === "cloud" ? input.findings[0]?.evidence.source_data : undefined;
-  const header = input.report ?? first;
+  const header =
+    input.report ??
+    (target === "cloud" ? input.findings[0]?.evidence.source_data : undefined);
   const asset = asRecord(header?.["asset"]);
   if (
     header?.["format"] !== tenableReportFormat ||
@@ -81,17 +81,17 @@ export function tenableSourceRepository(
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  const binding = scannerRepositoryBinding(
-    declared ??
-      (target === "cloud"
-        ? (input.report?.["repositoryUrl"] ?? first?.["repository_url"])
-        : undefined),
+  const { source, check } = scannerRepositoryBinding(
+    declared ?? (target === "cloud" ? references[0]?.url : undefined),
     "Tenable",
     target,
     references,
   );
-  binding.validateReport(input);
+  if (input.report) check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
+    validateExternalEvidence(evidence, target);
+    const claim = evidence.details?.repository?.url;
+    if (claim !== undefined) check(claim);
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
     const finding = asRecord(data?.["finding"]);
@@ -105,30 +105,29 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
-    binding.check(data["repository_url"]);
+    check(data["repository_url"]);
   }
-  return binding.source;
+  return source;
 }
 
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
-  destination:
-    ExternalImportTarget | readonly ExternalSourceRepository[] = "local",
+  references: readonly ExternalSourceRepository[] = [],
+  target: ExternalImportTarget = "local",
 ): Promise<ExternalFindings> {
-  const target = typeof destination === "string" ? destination : "local";
-  const binding = scannerRepositoryBinding(
+  const { check } = scannerRepositoryBinding(
     sourceRepositoryUrl,
     "Tenable",
     target,
-    typeof destination === "string" ? [] : destination,
+    references,
   );
   const {
     asset,
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = binding.check(repository_url);
+  const repository = check(repository_url);
   const ids = new Set<string>();
   const report = {
     format: tenableReportFormat,

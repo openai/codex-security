@@ -6,6 +6,10 @@ import {
   options,
 } from "./support/publication-fixture.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
+import {
+  prepareExternalPublication,
+  prepareNormalizedExternalPublication,
+} from "../src/external-findings-publish.js";
 import { readTenableFindings } from "../src/tenable-findings.js";
 import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
@@ -181,7 +185,7 @@ test("only Cloud folds repository path case on custom GitHub Enterprise hosts", 
   await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
     /different repository/,
   );
-  const result = await readTenableFindings(fixture.file, declared, "cloud");
+  const result = await readTenableFindings(fixture.file, declared, [], "cloud");
   expect(result.findings[0]!.evidence.source_data).toMatchObject({
     repository_url: original,
   });
@@ -200,6 +204,7 @@ test("Cloud excludes oversized Tenable fields and IDs while retaining eligible f
   const result = await readTenableFindings(
     fixture.file,
     repositoryUrl,
+    [],
     "cloud",
   );
   expect(result.read).toBe(3);
@@ -241,9 +246,41 @@ test("the CLI publishes a Tenable finding with its literal ID, source and eviden
   });
 });
 
+test("Cloud requires a verified Tenable repository independent of the report and rows", async () => {
+  const cloud = await destination();
+  const parsed = await readTenableFindings(
+    cloud.file,
+    repositoryUrl,
+    [],
+    "cloud",
+  );
+  const settings = { ...options, provider: source.provider };
+  const deps = { ...cloud.deps, sourceRepositories: [{ url: repositoryUrl }] };
+  await expect(
+    prepareExternalPublication(cloud.file, settings, deps),
+  ).rejects.toThrow(/source-repository-url/);
+  const rows = { ...parsed, report: undefined };
+  for (const input of [parsed, rows])
+    await expect(cloud.prepareNormalized(input, settings)).rejects.toThrow(
+      /source-repository-url/,
+    );
+  expect(cloud.state.catalogReads).toBe(0);
+  const prepared = await prepareNormalizedExternalPublication(
+    rows,
+    settings,
+    deps,
+  );
+  expect(prepared.preview.findings[0]?.source_finding_id).toBe(row.finding_id);
+});
+
 test("normalized Tenable publication rejects changed identities and mislabeled native rows before upload", async () => {
   const cloud = await destination();
-  const parsed = await readTenableFindings(cloud.file, repositoryUrl, "cloud");
+  const parsed = await readTenableFindings(
+    cloud.file,
+    repositoryUrl,
+    [],
+    "cloud",
+  );
   const settings = { ...options, ...source };
   const otherId = structuredClone(parsed);
   otherId.findings[0]!.source_finding_id = "17";

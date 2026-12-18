@@ -150,6 +150,13 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
@@ -950,7 +957,7 @@ preview changes, show the new preview for review.
 
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Local imports support
-custom provider names. Tenable requires a verified source repository URL.
+custom provider names.
 Cloud eligibility depends on the provider contract and selected destination.
 
 To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
@@ -958,6 +965,14 @@ or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
+
+For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
+`prepareExternalPublication` or `prepareNormalizedExternalPublication` to
+the directory that FCS scanned. It defaults to the current working directory.
+Cloud publication checks the files and Git remote against the report and
+destination. Saved imports use their original checkout. The standalone
+`readCrowdStrikeFindings(path, url, "cloud")` reader applies Cloud limits
+per detection. Omitting the third argument preserves local limits.
 
 In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
@@ -996,6 +1011,12 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For Tenable files, set `sourceRepositoryUrl` to the independently verified
+clone URL. When calling `prepareNormalizedExternalPublication()` for Tenable,
+pass that URL in `options.sourceRepositoryUrl` or in the third argument's
+`sourceRepositories`. The SDK checks the report and each finding against
+that URL. Stored findings reuse the repository verified during local import.
+
 For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
 when mapping a report to a custom Git server. If the hosting service is unknown,
 `/team/project` and `/team/project.git` can identify different repositories.
@@ -1003,6 +1024,9 @@ For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
 when preparing a file or normalized report. This lets the reader and checkout
 use the same rules for SSH remotes and the `.git` suffix. The standalone
 `readTenableFindings()` reader accepts this list as its third argument.
+Its optional fourth argument selects the validation target, `"local"` by
+default. Pass `"cloud"` to apply Cloud limits and report excluded rows
+before publication.
 
 #### Collect and normalize scanner evidence
 

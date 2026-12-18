@@ -47,7 +47,6 @@ import {
   fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
-  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -113,6 +112,7 @@ import {
   snapshotSourceRepositories,
   type ExternalSourceRepository,
   snapshotImportOptions,
+  sourcePositionCounter,
   validateSourceRecords,
   cloneImportPreview,
   snapshotNormalizedFindings,
@@ -425,7 +425,7 @@ function repositorySelection(
   const findings = repositoryFindings(report, severities);
   if (findings.length === report.findings.length) return report;
   const excluded = [...report.excluded];
-  const skipped = new Set(excluded.map(({ position }) => position));
+  const nextPosition = sourcePositionCounter(excluded);
   function exclude(position: number, id: string | null, severity: string) {
     excluded.push({
       position,
@@ -440,15 +440,12 @@ function repositorySelection(
     const [only] = report.findings;
     const id =
       only && report.findings.length === 1 ? only.source_finding_id : null;
-    for (let row = 1; row <= report.read; row++)
-      if (!skipped.has(row)) exclude(row, id, "unknown");
+    for (let row = nextPosition(); row <= report.read; row = nextPosition())
+      exclude(row, id, "unknown");
   } else {
     const retained = new Set(findings);
-    let position = 0;
     for (const finding of report.findings) {
-      do {
-        position++;
-      } while (skipped.has(position));
+      const position = nextPosition();
       if (retained.has(finding)) continue;
       const { source_finding_id, evidence } = finding;
       for (const row of sourcePositions?.get(source_finding_id) ?? [position])
@@ -634,9 +631,7 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    for (const reader of localOnlyReaders)
-      if (format === reader.format) requireCloudReader(reader);
-    checkNativeProvider(format, provider);
+    checkNativeProvider(format, provider, "cloud");
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -1183,7 +1178,6 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
-  if (crowdstrike) validatePublicationFindings(crowdstrike.report);
   const tenable =
     provider === "tenable" && typeof supplied !== "function"
       ? tenableSourceRepository(
@@ -1258,7 +1252,17 @@ async function preparePublicationInput(
     }
     checkScannerImportMedia(response, mediaType);
     if (repositoryCatalog) {
+      const advertised = (header: string) =>
+        response.headers
+          .get(header)
+          ?.split(",")
+          .map((item) => item.trim());
+      const enabled =
+        advertised("Codex-Security-Private-Import-Providers")?.includes(
+          provider,
+        ) ?? false;
       if (mediaType !== "application/json") {
+        // Pin the route across catalog pages and the final check before writing.
         const scope = response.headers.get("Codex-Security-Import-Scope");
         if (
           (scope !== "personal" && scope !== "workspace") ||
@@ -1267,20 +1271,16 @@ async function preparePublicationInput(
           throw new CodexSecurityError(
             "Cloud returned an invalid import scope for this account.",
           );
+        if (importScope === "workspace" && enabled !== canStartJob)
+          throw new CodexSecurityError(
+            "Private import provider availability changed. Review the destination again.",
+          );
         importScope = scope;
       }
-      const advertised = (header: string) =>
-        response.headers
-          .get(header)
-          ?.split(",")
-          .map((item) => item.trim());
       repositorySeverities = advertised(
         "Codex-Security-Repository-Import-Severities",
       );
-      canStartJob =
-        advertised("Codex-Security-Private-Import-Providers")?.includes(
-          provider,
-        ) ?? false;
+      canStartJob = enabled;
       jobApiVersion =
         response.headers.get(jobVersionHeader) === requestedJobVersion
           ? providerJobVersion
@@ -1377,14 +1377,16 @@ async function preparePublicationInput(
       ({ repository }) => repository.reset_marker !== destination.reset_marker,
     );
   }
-  async function confirmReset() {
-    // A newer pending request may have been written while the catalog response
-    // was in flight. Confirm the reset after observing this immutable request.
+  async function confirmDestination() {
     const confirmed = await discoverDestination();
     if (
       confirmed.id !== destination.id ||
       confirmed.repo_connector_id !== destination.repo_connector_id ||
-      confirmed.reset_marker !== destination.reset_marker
+      confirmed.reset_marker !== destination.reset_marker ||
+      (importScope &&
+        catalogKey(confirmed.url) !== catalogKey(destination.url)) ||
+      (importScope === "personal" &&
+        confirmed.import_environment_id !== destination.import_environment_id)
     )
       throw new CodexSecurityError(
         "The repository changed while preparing this publication. Review the destination again.",
@@ -1480,7 +1482,8 @@ async function preparePublicationInput(
     await underPublishLock(async () => {
       const current = await readPending();
       if (current && sameSubmission(current, saved)) {
-        await confirmReset();
+        // A newer pending request may have been written during discovery.
+        await confirmDestination();
         if (record && current.receipts?.length) {
           await record(
             {
@@ -1845,7 +1848,8 @@ async function preparePublicationInput(
     function requireAccess(value: typeof context, saved: typeof previous) {
       if (
         !value.can_read ||
-        (!saved && !canStartJob) ||
+        (!canStartJob &&
+          (!saved || (importScope === "workspace" && !saved.jobId))) ||
         (!saved?.jobId &&
           ((!saved?.fileId && !value.can_upload) ||
             !acceptsJob(value, report.format)))
@@ -1915,6 +1919,7 @@ async function preparePublicationInput(
             throw new CodexSecurityError(
               "A repository submission is pending. Review its saved request before continuing.",
             );
+          if (importScope && !active?.jobId) await confirmDestination();
           const checkpoint = active ?? {
             ...binding,
             sourceCheckpoint,
@@ -2271,6 +2276,8 @@ async function preparePublicationInput(
           throw new CodexSecurityError(
             "Saved publication has more receipts than requests.",
           );
+        if (importScope && cached.length < requests.length)
+          await confirmDestination();
         const acknowledged: AcknowledgedBatch[] = [];
         let verified = 0;
         try {

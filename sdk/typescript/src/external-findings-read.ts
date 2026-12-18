@@ -77,10 +77,6 @@ export const LOCAL_ONLY_PROVIDERS = {
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
-export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
-  .filter(isLocalOnly)
-  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
-
 export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
   return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
 }
@@ -243,17 +239,17 @@ export async function readExternalFindings(
   }
   if (provider === "crowdstrike")
     return {
-      findings: await readCrowdStrikeFindings(path, sourceRepositoryUrl),
+      findings: await readCrowdStrikeFindings(
+        path,
+        sourceRepositoryUrl,
+        target,
+      ),
     };
   const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
   if (provider === "tenable")
     return {
-      findings: await readTenableFindings(
-        path,
-        url,
-        target === "local" ? references : target,
-      ),
+      findings: await readTenableFindings(path, url, references, target),
     };
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);

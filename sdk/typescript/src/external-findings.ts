@@ -52,6 +52,18 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
+/** Assign one-based source positions while retaining earlier exclusions. */
+export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+  const skipped = new Set(excluded.map(({ position }) => position));
+  let position = 0;
+  return () => {
+    do {
+      position++;
+    } while (skipped.has(position));
+    return position;
+  };
+}
+
 export function validateSourceRecords(
   { read, findings, excluded }: ExternalFindings,
   mode: "reader" | "custom",

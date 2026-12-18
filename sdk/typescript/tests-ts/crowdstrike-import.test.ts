@@ -1,5 +1,6 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import { readExternalFindings } from "../src/external-findings-read.js";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import {
   prepareExternalPublication,
@@ -99,6 +100,25 @@ async function checkout() {
     await writeFile(join(fixture.repository, ...file.split("/")), "");
   return fixture;
 }
+
+test("Cloud excludes only oversized CrowdStrike rows while local imports retain them", async () => {
+  const mixed = {
+    ...report,
+    rule_detections: [
+      { ...misconfiguration, description: "x".repeat(65_537) },
+      secret,
+    ],
+  };
+  const local = await read(mixed);
+  expect(local.findings).toHaveLength(2);
+  const cloud = await fileReader(
+    async (path) =>
+      (await readExternalFindings(path, source, "cloud")).findings,
+    source,
+  )(mixed);
+  expect(cloud.findings).toEqual(local.findings.slice(1));
+  expect(cloud.excluded).toMatchObject([{ position: 1 }]);
+});
 
 test("the reader maps misconfigurations and secrets to typed IaC evidence", async () => {
   const first = secret.detections[0]!;
@@ -498,6 +518,34 @@ test("Cloud verifies the scanned checkout and retained evidence before authentic
     prepareNormalizedExternalPublication(preview, options, deps),
   ).rejects.toThrow(/changed after the FCS scan/);
   expect(unexpected).not.toHaveBeenCalled();
+});
+
+test("a normalized CrowdStrike row cannot borrow another row's Git scan", async () => {
+  await using fixture = await checkout();
+  const input = await readUnbound(report);
+  const credentials = mock(async () => {
+    throw new Error("Scans verified");
+  });
+  const prepare = () =>
+    prepareNormalizedExternalPublication(
+      input,
+      {
+        provider: "crowdstrike",
+        sourceKey: source.sourceKey,
+        repository: repositoryUrl,
+      },
+      {
+        environment: fixture.environment,
+        sourceCheckout: fixture.repository,
+        credentials,
+      },
+    );
+  const scan = "git::" + repositoryUrl;
+  input.findings[0]!.evidence.source_data!["git_scan"] = scan;
+  await expect(prepare()).rejects.toThrow(/verified source repository/);
+  expect(credentials).not.toHaveBeenCalled();
+  input.findings[1]!.evidence.source_data!["git_scan"] = scan;
+  await expect(prepare()).rejects.toThrow("Scans verified");
 });
 
 test("Cloud binds a git:: report to its scanned subdirectory even when file hashes match", async () => {

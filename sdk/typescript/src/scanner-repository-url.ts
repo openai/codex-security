@@ -4,13 +4,11 @@ import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
-  validateExternalEvidence,
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
 import type {
   ExternalFinding,
-  ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { requiredText } from "./scanner-import.js";
@@ -116,18 +114,7 @@ export function scannerRepositoryBinding(
       );
     check(ref.url);
   }
-  return {
-    source,
-    check,
-    validateReport(input: Pick<ExternalFindings, "findings" | "report">) {
-      if (input.report) check(input.report["repositoryUrl"]);
-      for (const { evidence } of input.findings) {
-        validateExternalEvidence(evidence, target);
-        const claim = evidence.details?.repository?.url;
-        if (claim !== undefined) check(claim);
-      }
-    },
-  };
+  return { source, check };
 }
 
 /** Check the repository declared for each retained native scope. */
