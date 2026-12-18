@@ -1,4 +1,4 @@
-import { parseDocument } from "yaml";
+import { isMap, parseDocument } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
@@ -68,8 +68,12 @@ export function pnpmPackages(text: string, shard = false) {
   const packages = shard ? lock : lock["packages"];
   if (packages === undefined) return [];
   if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  const packageMap = shard ? document.contents : document.get("packages", true);
+  const entries = Object.entries(packages);
+  if (isMap(packageMap) && packageMap.items.length !== entries.length)
+    throw new Error("Found duplicate pnpm package IDs.");
   const pins: PackagePin[] = [];
-  for (const [id, entry] of Object.entries(packages)) {
+  for (const [id, entry] of entries) {
     if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
     const resolution = asRecord(entry["resolution"]);
     if (
