@@ -430,3 +430,13 @@ test("Git returns only requested preview text and checks the whole blob for bina
     ],
   );
 });
+
+test("multiline previews keep whole code points and literal ellipses within the shared budget", () => {
+  const data = Buffer.from(" \r\nαβ\rx\n...\n😀😃\n  ");
+  assert.equal(renderTextPreview(data, 11), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 14), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 15), "αβ\nx\n...\n😀");
+  const literals = Buffer.from("...\n...\nx");
+  assert.equal(renderTextPreview(literals, 8), "...\n...\n");
+  assert.equal(renderTextPreview(literals, 7), "...\n...");
+});
