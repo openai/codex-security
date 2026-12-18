@@ -49,20 +49,27 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
-  test("shows the known-since date for a compact timestamp from saved history", () => {
-    expect(
-      show({
-        findings: [
-          {
-            title: "Earlier finding",
-            severity: "low",
-            matches: [{ scanId: "historic" }],
-            knownSince: "20260615T010000+0200",
-          },
-        ],
-      }),
-    ).toContain("Known since Jun 14, 2026");
-  });
+  test.each([
+    ["20260615T010000+0200", "Jun 14, 2026"],
+    ["20260615T010000.0000001+010000.0000002", "Jun 14, 2026"],
+    ["20260614T225959.9999999-010000.0000002", "Jun 15, 2026"],
+  ])(
+    "shows the known-since date for a compact timestamp (%s)",
+    (knownSince, date) => {
+      expect(
+        show({
+          findings: [
+            {
+              title: "Earlier finding",
+              severity: "low",
+              matches: [{ scanId: "historic" }],
+              knownSince,
+            },
+          ],
+        }),
+      ).toContain(`Known since ${date}`);
+    },
+  );
 
   test("shows stale activity for an interrupted scan with a compact timestamp", () => {
     const updatedAt = "20260614T020000+0200";
