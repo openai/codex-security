@@ -374,6 +374,31 @@ describe("CodexSecurity policy API", () => {
     },
   );
 
+  test("rechecks the output directory before publishing a staged checkpoint", async () => {
+    await using f = await setup();
+    const archived = join(f.root, "archived");
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        const file = await open(...args);
+        if (String(args[0]).includes(".policy-draft-")) {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            renameSync(f.outputDir, archived);
+            mkdirSync(f.outputDir, { mode: 0o700 });
+          };
+        }
+        return file;
+      },
+    );
+    await expect(f.generate()).rejects.toThrow(
+      "Policy output directory changed",
+    );
+    expect(await readdir(f.outputDir)).toEqual([]);
+    expect(await readdir(archived)).toContain("project-spec.md");
+  });
+
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
     const scope = `component-${marker}`;
