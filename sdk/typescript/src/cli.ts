@@ -934,6 +934,41 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function importedPackageAdvisory({
+  provider,
+  evidence,
+}: StoredExternalFinding): string | null {
+  if (
+    (provider !== "trivy" && provider !== "grype") ||
+    !evidence.packages?.length
+  )
+    return null;
+  // Normalize only standard identifiers. Scanner-specific IDs can be case-sensitive.
+  function advisoryId(value: unknown) {
+    const id = typeof value === "string" ? value.trim() : "";
+    if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
+    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
+      return id.toUpperCase();
+    return id;
+  }
+
+  const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
+  // Normalized Grype evidence may retain the match directly or in a wrapper.
+  const data = evidence.source_data;
+  const vulnerability = asRecord(data?.["vulnerability"]);
+  const candidates =
+    provider === "grype"
+      ? [
+          vulnerability?.["id"],
+          asRecord(asRecord(data?.["match"])?.["vulnerability"])?.["id"],
+        ]
+      : [vulnerability?.["VulnerabilityID"]];
+  const primary = new Set(candidates.map(advisoryId).filter(Boolean));
+  // Never promote an alias when the retained primary is missing or conflicts.
+  const [id, other] = primary.size ? primary : ids;
+  return id && !other && ids.has(id) ? id : null;
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -942,13 +977,16 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const {
-    id,
-    provider,
-    sourceKey,
-    sourceFindingId,
-    evidence,
-  } of findings) {
+  function appendFinding(
+    {
+      id,
+      provider,
+      sourceKey,
+      sourceFindingId,
+      evidence,
+    }: StoredExternalFinding,
+    showGuidance: boolean,
+  ) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -965,18 +1003,29 @@ function renderImportedFindings(
       `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Vendor ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
-    const pkg = evidence.packages?.[0];
-    if (pkg) {
+    for (const pkg of evidence.packages ?? []) {
       const parts = [`  Package: ${diagnosticValue(pkg.name)}`];
+      const fixedVersions = pkg.fixed_versions?.filter((version) =>
+        version.trim(),
+      );
       if (pkg.installed_version)
         parts.push(`Installed: ${diagnosticValue(pkg.installed_version)}`);
       if (pkg.vulnerable_version_range)
         parts.push(
           `Affected: ${diagnosticValue(pkg.vulnerable_version_range)}`,
         );
-      if (pkg.fixed_versions?.length)
-        parts.push(`Fixed: ${diagnosticValue(pkg.fixed_versions.join(", "))}`);
+      if (fixedVersions?.length)
+        parts.push(`Fixed: ${diagnosticValue(fixedVersions.join(", "))}`);
       lines.push(parts.join("  "));
+      if (!showGuidance) continue;
+      lines.push(
+        pkg.manifest_path?.trim()
+          ? `  Source to confirm: ${diagnosticValue(pkg.manifest_path)}`
+          : "  Next: Identify the consuming repository and build input.",
+        fixedVersions?.length
+          ? "  Once confirmed: Generate a patch for the reported upgrade and test it."
+          : "  Once confirmed: Investigate exposure and check for a vendor fix.",
+      );
     }
     const location = evidence.locations?.[0];
     if (location)
@@ -989,6 +1038,20 @@ function renderImportedFindings(
     if (fileUrl && fileUrl !== evidence.url)
       lines.push(`  File: ${diagnosticValue(fileUrl)}`);
   }
+
+  const groups = Map.groupBy(findings, importedPackageAdvisory);
+  const otherFindings = groups.get(null) ?? [];
+  groups.delete(null);
+  for (const [advisory, occurrences] of groups) {
+    lines.push(
+      "",
+      `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
+    );
+    for (const finding of occurrences) appendFinding(finding, true);
+  }
+  if (groups.size && otherFindings.length)
+    lines.push("", "Other imported findings");
+  for (const finding of otherFindings) appendFinding(finding, false);
   if (findings.length)
     lines.push(
       "",
