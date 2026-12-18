@@ -39,17 +39,71 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
   for (const output of [
     json,
     fenced.replaceAll("\n", "\r\n"),
+    fenced + "`",
+    fenced.replaceAll("```", "````"),
+    JSON.stringify(Array(32_000).fill({})) + "\n" + fenced,
+    "Example: " + json + "\n" + fenced,
+    fenced + "\n" + json + " (example)",
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
   ])
     assert.equal(verdict(output), "confirmed");
   for (const output of [
     "Summary: " + json,
+    fenced.replace("```json", "````json"),
     "```json " + json + "```",
     "```json\ninvalid\n```\n" + json,
     "```json\ntruncated output\n".repeat(16_000),
   ])
     assert.throws(() => verdict(output), /parseable triage-finding/);
+});
+
+test("multiple verdict blocks earn no decision, even if identical", () => {
+  const dismissal = answer({
+    ...finding,
+    verdict: "not_actionable",
+    fix_finding_handoff: null,
+    exploitability_stack_rank: {
+      rank_queue: null,
+      rank: null,
+      drivers: [],
+      rationale: "Dismissed findings have no priority.",
+    },
+  });
+  const closed = fenced.replace(json, dismissal);
+  const multiline = JSON.stringify(JSON.parse(dismissal), null, 2);
+  assert.equal(verdict(closed), "not_actionable");
+  for (const output of [
+    fenced + "\n" + fenced,
+    fenced + "\n" + closed,
+    closed + "\n" + fenced,
+    fenced + "\n" + closed + "`",
+    closed + "`\n" + fenced,
+    closed + "\n" + fenced + "`",
+    fenced + "`\n" + closed,
+    ...["The template starts with {.", 'The template starts with ".'].flatMap(
+      (prose) => [
+        prose + "\n" + dismissal + "\n" + fenced,
+        fenced + "\n" + prose + "\n" + dismissal,
+      ],
+    ),
+    dismissal + "\n" + fenced,
+    fenced + "\n" + dismissal,
+    json + "\n" + closed,
+    closed + "\n" + json,
+    fenced + "\n" + multiline,
+    multiline + "\n" + fenced,
+    fenced + "\nSummary\n" + multiline,
+  ]) {
+    assert.throws(() => verdict(output), /multiple result blocks/);
+    const row = afterEach({
+      result: { vars: { case_id: id }, response: { output } },
+      test: { metadata: { ground_truth: "true_positive", sample_weight: 2.5 } },
+    }).result;
+    assert.equal(row.namedScores.invalid_output, 2.5);
+    assert.equal(row.namedScores.decided_cases, 0);
+    assert.equal(row.namedScores.strict_tp, 0);
+  }
 });
 
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
