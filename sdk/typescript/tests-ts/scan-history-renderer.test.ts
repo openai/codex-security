@@ -404,7 +404,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
-      "FILES REVIEWED  3",
+      "FILES REVIEWED  3 (recorded paths only)",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",

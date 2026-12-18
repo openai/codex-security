@@ -475,7 +475,7 @@ export function renderScanHistory(
       if (parts.length) field("REVIEW", parts.join(separator));
     }
     if (typeof filesReviewed === "number" && filesReviewed > 0)
-      field("FILES REVIEWED", String(filesReviewed));
+      field("FILES REVIEWED", `${filesReviewed} (recorded paths only)`);
     if (recipe?.knowledgeBasePaths?.length)
       field(
         "KNOWLEDGE BASE",
