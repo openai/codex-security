@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { captureCodexTurn } from "./support/codex.js";
@@ -8,12 +8,12 @@ import type { DirectDeepScanOptions } from "../src/deep-scan.js";
 import { TestClient } from "./support/api-client.js";
 import {
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 interface RoutingCase {
   name: string;
@@ -128,12 +128,8 @@ test.each(cases)(
   "Deep Scan selects the $route route for $name",
   async (scenario) => {
     const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } =
+      await prepareScanDirectories(root);
     if (scenario.storedAuthMode !== undefined) {
       await writeFile(
         join(codexHome, "auth.json"),

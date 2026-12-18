@@ -169,6 +169,12 @@ test("runs CLI verification read-only and passes only its identified runtime loc
   expect(verification.permissions).toEqual({ contents: "read" });
   expect(publication.permissions).toEqual({ contents: "write" });
   expect(publication.needs).toContain("action-verify");
+  const steps = publication.steps!;
+  const promote = step("action", "Promote the latest Action release");
+  expect(steps.indexOf(promote)).toBeGreaterThan(
+    steps.indexOf(step("action", publish)),
+  );
+  expect(promote.if).toBeUndefined();
   expect(step("action", "Checkout verified CLI source").with).toMatchObject({
     ref: "${{ needs.release.outputs.sha }}",
     path: "release-source",
@@ -448,6 +454,15 @@ test("resumes the draft after losing the response to each committed upload", () 
   expect(result.status, result.stderr).toBe(0);
   expect(release.state()).toEqual({ latest: "false", assets });
   expect(release.writes()).toBe("upload\nupload\nedit\n");
+});
+
+test("stops before completing a draft marked as a prerelease", () => {
+  const release = recovery();
+  writeFileSync(join(release.dir, "prerelease"), "");
+  const result = release.publish();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("prerelease");
+  expect(release.writes()).toBe("");
 });
 
 test.each([

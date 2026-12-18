@@ -37,7 +37,7 @@ export function sqliteFilename(path: string): string {
 
 const UNSAFE_COMPONENT = /[<>:"|?*\u0000-\u001f]|[ .]$/u;
 const RESERVED_COMPONENT =
-  /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/iu;
+  /^(?:con|prn|aux|nul|con[i\u0130\u0131]n\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/isu;
 
 export function isWindowsUnsafePathComponent(value: string): boolean {
   return (

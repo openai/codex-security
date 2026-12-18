@@ -48,10 +48,9 @@ import {
   gitMarkerRoot,
   isolatedGitEnvironment,
   normalizeRepository,
-  relativePathIsOutside,
   validatedGitEnvironment,
 } from "./targets.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import { notify } from "./value.js";
 
 const execFile = promisify(execFileCallback);
@@ -738,10 +737,7 @@ export async function discoverScaInputs(
           inputs.pop();
           continue;
         }
-        if (
-          !metadata.isFile() ||
-          relativePathIsOutside(relative(repository, await realpath(path)))
-        ) {
+        if (!metadata.isFile() || !isWithin(repository, await realpath(path))) {
           input.status = "unsupported";
           input.reason =
             "Lockfile is not a regular file within the selected repository.";
@@ -855,10 +851,7 @@ export async function discoverScaInputs(
         },
       );
       if (metadata === null) continue;
-      if (
-        !metadata.isFile() ||
-        relativePathIsOutside(relative(repository, await realpath(path)))
-      )
+      if (!metadata.isFile() || !isWithin(repository, await realpath(path)))
         throw new Error(
           `OSV configuration must be a regular file within the selected repository: ${path}`,
         );

@@ -13,8 +13,10 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
 import { loadContract } from "../src/contract.js";
+import { exportHackerOneReports } from "../src/hackerone-reports.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
+import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   client,
@@ -37,22 +39,17 @@ windowsTest(
   "a selected registration script keeps its ordinary entrypoint and stdin",
   async () => {
     const pluginRoot = await temporaryDirectory();
-    const scripts = join(pluginRoot, "scripts");
-    await mkdir(scripts);
+    const helpers = join(pluginRoot, "mcp");
+    await mkdir(helpers);
     await writeFile(
-      join(scripts, "workbench_db.py"),
-      [
-        "import json, sys",
-        "if __name__ == '__main__':",
-        "    print(json.dumps({'args': sys.argv[1:], 'fd': sys.stdin.fileno(), 'input': sys.stdin.buffer.read().decode('utf-8')}))",
-      ].join("\n"),
+      join(helpers, "helpers.mjs"),
+      'import {readFileSync} from "node:fs";\nconst {args,input} = JSON.parse(readFileSync(0, "utf8"));\nconsole.log(JSON.stringify({args,fd:process.stdin.fd,input}));\n',
     );
     const args = ["register-cli-scan", "--plugin-option", "出力\0line\ntwo"];
     const input = "\ncafé\r\nlast";
     expect(
       await runtime.runWorkbench(
         {
-          python: await runtime.resolvePluginPython(),
           pluginRoot,
           environment: { SystemRoot: process.env["SystemRoot"] },
           signal: new AbortController().signal,
@@ -153,7 +150,6 @@ async function createDirectPluginOutput(scanRoot: string): Promise<{
   const targetRootAcl = await descriptor(targetRoot);
   const result = await runtime.runWorkbench(
     {
-      python: await runtime.resolvePluginPython(),
       pluginRoot: PLUGIN_ROOT,
       environment: {
         PATH: process.env["PATH"],
@@ -201,36 +197,21 @@ async function archiveWorkbenchOutput(
   output: string,
   root: string,
 ): Promise<string> {
-  const python = await runtime.resolvePluginPython();
-  const result = await exec(
-    python,
-    [
-      "-I",
-      "-B",
-      "-c",
-      [
-        "import argparse, json, sqlite3, sys",
-        "from pathlib import Path",
-        "sys.path.insert(0, sys.argv[1])",
-        "from workbench_scan_start import archive_scan",
-        "connection = sqlite3.connect(':memory:')",
-        "connection.execute('CREATE TABLE scans (id TEXT, status TEXT, scan_dir TEXT)')",
-        "args = argparse.Namespace(archived_scan_dir=None, archive_existing=True)",
-        "with archive_scan(connection, args, Path(sys.argv[2]), '2026-10-08T00:00:00Z', lambda path: path.resolve()) as archive:",
-        "    print(json.dumps(str(archive)))",
-      ].join("\n"),
-      join(PLUGIN_ROOT, "scripts"),
-      output,
-    ],
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  const result = await runtime.runWorkbench(
     {
-      env: {
+      pluginRoot: PLUGIN_ROOT,
+      environment: {
         PATH: process.env["PATH"],
         SystemRoot: process.env["SystemRoot"],
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       },
     },
+    [...scanRegistrationArguments(repository, output), "--archive-existing"],
   );
-  return JSON.parse(result.stdout) as string;
+  expect(result["archivedScanDir"]).toBeString();
+  return result["archivedScanDir"] as string;
 }
 
 windowsTest(
@@ -338,7 +319,6 @@ windowsTest(
     const originalAcl = await descriptor(output);
     const registered = await runtime.runWorkbench(
       {
-        python: await runtime.resolvePluginPython(),
         pluginRoot: PLUGIN_ROOT,
         environment: {
           PATH: process.env["PATH"],
@@ -520,5 +500,34 @@ windowsTest(
       }),
     ).rejects.toBe(failure);
     await expect(lstat(rejected)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+windowsTest(
+  "HackerOne export keeps its private ACL in a shared-readable parent",
+  async () => {
+    const root = await sharedRoot();
+    const before = await descriptor(root);
+    const output = join(root, "reports.json");
+    await exportHackerOneReports({
+      programId: "11",
+      reportIds: "7101",
+      output,
+      environment: {
+        HACKERONE_API_USERNAME: "example",
+        HACKERONE_API_TOKEN: "synthetic",
+      },
+      fetch: async () =>
+        Response.json({
+          data: {
+            id: "7101",
+            type: "report",
+            attributes: { title: "Example title", state: "triaged" },
+            relationships: { program: { data: { id: "11", type: "program" } } },
+          },
+        }),
+    });
+    expect(await descriptor(output)).not.toContain(";;;WD)");
+    expect(await descriptor(root)).toBe(before);
   },
 );

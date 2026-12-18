@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { runCodexSkillCommand } from "../src/cli.js";
@@ -190,7 +190,7 @@ async function checkNativeResource() {
           },
         },
       },
-      exploitability: {
+      validation: {
         evidence_sources: [
           { server: "fixture", instructions: "Look up frames." },
         ],

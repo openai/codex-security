@@ -41,12 +41,10 @@ import {
 } from "../src/index.js";
 import type { OsvScanResult } from "../src/sca-osv.js";
 import type { ScaResult, TriageFinding } from "../src/sca-types.js";
-import * as runtime from "../src/runtime.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
   resolveCodexCommand,
-  resolvePluginPython,
   runCodexCommand,
   type runWorkbench,
 } from "../src/runtime.js";
@@ -309,7 +307,6 @@ process.exit(child.status ?? 1);
     evidence: ScaResult;
   }[] = [];
   const sourceCalls: Parameters<typeof runWorkbench>[0][] = [];
-  const pythonResolutions: Parameters<typeof resolvePluginPython>[0][] = [];
   const selectedUserHome = join(root, "selected-user-home");
   const environment = {
     ...(options.homeVariable
@@ -471,11 +468,6 @@ process.exit(child.status ?? 1);
           throw new Error("synthetic authentication unavailable");
         return { ...preparedRuntime(codexHome), environment };
       },
-      resolvePluginPython: async (input) => {
-        if (!options.workbenchSnapshot) return "/managed/python";
-        pythonResolutions.push(input);
-        return await resolvePluginPython(input);
-      },
       createCodex: (codex) => {
         captured.codex = codex;
         calls.model++;
@@ -630,7 +622,6 @@ process.exit(child.status ?? 1);
     captured,
     turns,
     sourceCalls,
-    pythonResolutions,
     environment,
     codexHome,
     ambientHome,
@@ -2794,36 +2785,19 @@ test("zero-match inventory completes even when a source snapshot is unavailable"
 });
 
 test("dependency source snapshots preserve per-scan process environment, protected root, and cancellation", async () => {
-  const python = spyOn(runtime, "resolvePluginPython");
-  try {
-    const controller = new AbortController();
-    await using f = await fixture({ workbenchSnapshot: true });
-    const { repository, sourceCalls, pythonResolutions, environment } = f;
-    const result = await f.scan({ signal: controller.signal });
-    expect(result.status).toBe("completed");
-    expect(sourceCalls).toHaveLength(3);
-    expect(pythonResolutions[0]).toMatchObject({
-      environment,
-      protectedRoot: repository,
-    });
-    expect(python).toHaveBeenCalledWith(
-      expect.objectContaining({
-        configuredPath: sourceCalls[0]!.python,
-        environment,
-        protectedRoot: repository,
-      }),
-    );
-    for (const call of sourceCalls) {
-      expect(call.environment).toEqual(environment);
-      expect(call.signal).toBe(pythonResolutions[0]!.signal);
-      expect(call.signal!.aborted).toBe(false);
-    }
-    controller.abort("synthetic cancellation");
-    expect(sourceCalls[0]!.signal!.aborted).toBe(true);
-    expect(sourceCalls[1]!.signal!.aborted).toBe(true);
-  } finally {
-    python.mockRestore();
+  const controller = new AbortController();
+  await using f = await fixture({ workbenchSnapshot: true });
+  const result = await f.scan({ signal: controller.signal });
+  expect(result.status).toBe("completed");
+  expect(f.sourceCalls).toHaveLength(3);
+  for (const call of f.sourceCalls) {
+    expect(call.environment).toEqual(f.environment);
+    expect(call.protectedRoot).toContain(f.repository);
+    expect(call.signal).toBe(f.sourceCalls[0]!.signal);
+    expect(call.signal!.aborted).toBe(false);
   }
+  controller.abort("synthetic cancellation");
+  expect(f.sourceCalls[0]!.signal!.aborted).toBe(true);
 });
 
 test.each(["xdg", "explicit"] as const)(
