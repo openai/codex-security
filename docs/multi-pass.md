@@ -34,10 +34,10 @@ agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
 
 ## Propose a patch in the plugin
 
-Select [Patch-Multipass](../plugins/codex-security/skills/patch-multipass/SKILL.md)
+Select [Fix Security Finding (Multipass)](../plugins/codex-security/skills/fix-finding-multipass/SKILL.md)
 and give Codex a local checkout and one finding.
 
-> Use $codex-security:patch-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
+> Use $codex-security:fix-finding-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
 
 Codex reads the same role prompts, scoring rubric and round rules as the CLI
 directly from the plugin. The skill needs a host that can run independent

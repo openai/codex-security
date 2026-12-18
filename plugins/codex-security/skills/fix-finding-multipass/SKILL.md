@@ -1,9 +1,9 @@
 ---
-name: patch-multipass
-description: Use Patch-Multipass only when explicitly requested to propose, independently review and refine a fix for one security finding without changing the user's checkout.
+name: fix-finding-multipass
+description: Use Fix Security Finding (Multipass) only when explicitly requested to propose, independently review and refine a fix for one security finding without changing the user's checkout.
 ---
 
-# Patch-Multipass
+# Fix Security Finding (Multipass)
 
 Coordinate native agents for one finding at the requested Git revision (default `HEAD`). Pin the commit and leave the user's checkout and index untouched. Use the host's sandbox and disposable workspaces outside the checkout. If independent agents or isolation are unavailable, stop and explain what is missing.
 
