@@ -45,10 +45,36 @@ export function apkFilename(
   return filename;
 }
 
+async function downloadPackage(
+  url: string,
+  filename: string,
+  size: number,
+  download: typeof fetch,
+) {
+  // No redirects or bytes outside the authenticated ranges, even on a mirror.
+  const response = await download(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(60_000),
+  });
+  assert(response.status === 200 && response.body, "Download failed: " + url);
+  const bytes = Buffer.allocUnsafe(size);
+  let offset = 0;
+  for await (const chunk of response.body) {
+    assert(
+      offset + chunk.length <= size,
+      filename + ": bytes beyond locked ranges",
+    );
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  assert.equal(offset, size, filename + ": incomplete package");
+  return bytes;
+}
+
 async function stagePackage(
   pkg: Apk,
   directory: string,
-  download: typeof fetch,
+  source: string | typeof fetch,
 ) {
   const { url } = pkg;
   const filename = apkFilename(pkg);
@@ -69,38 +95,47 @@ async function stagePackage(
     ranges.push({ part, start: size, end, checksum });
     size = end;
   }
-  // No redirects or bytes outside the authenticated ranges, even on a mirror.
-  const response = await download(url, {
-    redirect: "error",
-    signal: AbortSignal.timeout(60_000),
-  });
-  assert(response.status === 200 && response.body, "Download failed: " + url);
-  const bytes = Buffer.allocUnsafe(size);
-  let offset = 0;
-  for await (const chunk of response.body) {
-    assert(
-      offset + chunk.length <= size,
-      filename + ": bytes beyond locked ranges",
-    );
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  assert.equal(offset, size, filename + ": incomplete package");
+  const input =
+    typeof source === "string"
+      ? join(
+          source,
+          encodeURIComponent(wolfi),
+          arch,
+          `${pkg.name}-${pkg.version}`,
+        )
+      : await downloadPackage(url, filename, size, source);
+  const apk = join(directory, filename);
   for (const { part, start, end, checksum } of ranges) {
     const algorithm = part === "data" ? "sha256" : "sha1";
+    let segment;
+    if (typeof input === "string") {
+      // apko 1.4.13 keys the signature and control files by the control digest.
+      const key = part === "data" ? pkg.data : pkg.control;
+      const digest = Buffer.from(
+        key.checksum.slice(algorithm.length + 1),
+        "base64",
+      ).toString("hex");
+      const suffix = { signature: "sig", control: "ctl", data: "dat" }[part];
+      segment = readFileSync(join(input, `${digest}.${suffix}.tar.gz`));
+    } else segment = input.subarray(start, end);
     assert.equal(
-      algorithm + "-" + hash(algorithm, bytes.subarray(start, end), "base64"),
+      segment.length,
+      end - start,
+      filename + ": invalid " + part + " length",
+    );
+    assert.equal(
+      algorithm + "-" + hash(algorithm, segment, "base64"),
       checksum,
       `${filename}: ${part} differs from builder lock`,
     );
+    writeFileSync(apk, segment, { flag: start === 0 ? "wx" : "a" });
   }
-  writeFileSync(join(directory, filename), bytes, { flag: "wx" });
 }
 
 export async function snapshot(
   lock: { version: string; contents: { packages: Apk[] } },
   output: string,
-  download: typeof fetch = fetch,
+  source: string | typeof fetch = fetch,
 ) {
   assert(
     lock.version === "v1" && lock.contents.packages.length,
@@ -113,7 +148,7 @@ export async function snapshot(
   );
   using staging = mkdtempDisposableSync(join(output, ".staging-"));
   for (const pkg of lock.contents.packages)
-    await stagePackage(pkg, staging.path, download);
+    await stagePackage(pkg, staging.path, source);
   renameSync(staging.path, join(output, arch)); // Publish only after the entire lock verifies.
 }
 

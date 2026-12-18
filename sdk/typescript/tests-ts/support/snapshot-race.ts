@@ -28,5 +28,8 @@ fs.openSync = (name, ...args) => {
     fs.renameSync(name, name + "-original");
     fs.symlinkSync(join(outside, "target.txt"), name, "file");
   }
-  return open(name, ...args);
+  const fd = open(name, ...args);
+  if (kind === "write" && name === "target.txt")
+    fs.appendFileSync(name, "surviving solver write\n");
+  return fd;
 };

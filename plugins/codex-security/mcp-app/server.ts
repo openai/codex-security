@@ -1486,6 +1486,7 @@ export function createCodexSecurityServer(): McpServer {
         asRecord(scan.progress)?.status === "running" &&
         !occurrenceId
       ) {
+        scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
       return scanActionResult(
