@@ -1,17 +1,13 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
-import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
-import { dirname } from "node:path";
-import { ContractValidationError, abortReason } from "./errors.js";
+import { lstat, open, type FileHandle } from "node:fs/promises";
+import { ContractValidationError, throwIfAborted } from "./errors.js";
 import { isRecord } from "./record.js";
-import type {
-  CoverageDocument,
-  FindingsDocument,
-  ScanManifest,
-} from "./models.js";
+import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
 import { contractHelper } from "./bundled-plugin.js";
+import type { ContractHelpers } from "./contract-helpers.js";
 import {
-  safeRelativePath,
+  type LoadedContract,
   safeScopePath as sharedSafeScopePath,
 } from "./contract-values.js";
 export {
@@ -33,12 +29,7 @@ export interface ScanExpectation {
   pluginVersion: string;
 }
 
-export interface LoadedContract {
-  mode: NonNullable<ScanManifest["scan"]["mode"]>;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: NonNullable<ScanManifest["scan"]["review"]>;
-}
+export type { LoadedContract } from "./contract-values.js";
 
 // Hosted receipts compare reread files with the bytes that passed validation.
 export const validatedFileDigests = new WeakMap<
@@ -59,34 +50,35 @@ type LoadContractOptions = {
 
 async function translateContractError<T>(
   signal: AbortSignal | undefined,
-  operation: (helper: Awaited<ReturnType<typeof contractHelper>>) => Promise<T>,
+  operation: (helper: ContractHelpers) => Promise<T>,
 ): Promise<T> {
   try {
     return await operation(await contractHelper());
   } catch (error) {
-    if (signal?.aborted) throw abortReason(signal);
-    if (error instanceof ContractValidationError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof Error && error.name === "SealedContractSchemaError")
-      throw new ContractSchemaError(message, { cause: error.cause });
-    throw new ContractValidationError(message, {
-      cause:
-        error instanceof Error && error.name === "SealedContractError"
-          ? error.cause
-          : error,
-    });
+    throwIfAborted(signal);
+    throw contractError(error);
   }
 }
 
-export async function digestScanFiles(
-  scanDirectory: string,
-  paths: readonly string[],
-  expected: ReadonlyMap<string, string>,
-): Promise<{ path: string; sha256: string; bytes: number }[]> {
-  return translateContractError(undefined, (helper) =>
-    helper.digestSealedScanFiles(scanDirectory, paths, expected),
-  );
+export function contractError(error: unknown) {
+  if (error instanceof ContractValidationError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && error.name === "SealedContractSchemaError")
+    return new ContractSchemaError(message, { cause: error.cause });
+  return new ContractValidationError(message, {
+    cause:
+      error instanceof Error && error.name === "SealedContractError"
+        ? error.cause
+        : error,
+  });
 }
+
+export const digestScanFiles: ContractHelpers["digestSealedScanFiles"] = (
+  ...args
+) =>
+  translateContractError(undefined, (helper) =>
+    helper.digestSealedScanFiles(...args),
+  );
 
 export async function snapshotHostedSources(
   scanDirectory: string,
@@ -116,17 +108,13 @@ export async function loadContractWithScanDirectory(
   options: LoadContractOptions & { validateRecoveryCoverage?: boolean },
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
   return translateContractError(options.signal, async (helper) => {
-    const result = (await helper.loadSealedContract(scanDirectory, {
+    const result = await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
       expectedManifestDigest: options.expectedManifestDigest,
       validateRecoveryCoverage: options.validateRecoveryCoverage,
       signal: options.signal,
-    })) as {
-      contract: LoadedContract;
-      scanDirectory: string;
-      fileDigests: ReadonlyMap<string, string>;
-    };
+    });
     if (options.expectation !== undefined)
       validateExpectation(
         result.contract.manifest,
@@ -153,72 +141,15 @@ export async function requireScanFile(
   );
 }
 
-// The manifest has already passed loadContract's seal and artifact collision checks.
-export async function hasSealedReport(
-  scanDirectory: string,
-  manifest: ScanManifest,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const reportName = /^[rR][eE][pP][oO][rR][tT]\.[mM][dD]$/u;
-  try {
-    signal?.throwIfAborted();
-    const artifact = manifest.scan.artifacts
-      .map(({ path }) => safeRelativePath(path, "sealed artifact path"))
-      .find((path) => reportName.test(path));
-    if (!artifact) return false;
-    if (artifact === "report.md") return true;
-
-    const report = await requireScanFile(
-      scanDirectory,
-      "report.md",
-      "report.md",
-      signal,
-    );
-    const entries = await readdir(dirname(report));
-    signal?.throwIfAborted();
-    if (entries.filter((name) => reportName.test(name)).length !== 1)
-      return false;
-
-    const artifactPath = await requireScanFile(
-      scanDirectory,
-      artifact,
-      "sealed report",
-      signal,
-    );
-    const file = await open(
-      artifactPath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const [metadata, opened] = await Promise.all([
-        lstat(report, { bigint: true }),
-        file.stat({ bigint: true }),
-      ]);
-      const sameFile =
-        opened.isFile() &&
-        metadata.isFile() &&
-        (await sameCheckedFileDevice(file, { path: report, metadata }, opened));
-      signal?.throwIfAborted();
-      return sameFile;
-    } finally {
-      await file.close();
-    }
-  } catch {
-    signal?.throwIfAborted();
-    return false;
-  }
-}
-
-export async function readScanFile(
-  scanDirectory: string,
-  relativePath: string,
-  context: string,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  return translateContractError(signal, (helper) =>
-    helper.readSealedScanFile(scanDirectory, relativePath, context, signal),
+export const readScanFile: ContractHelpers["readSealedScanFile"] = (
+  directory,
+  path,
+  context,
+  signal,
+) =>
+  translateContractError(signal, (helper) =>
+    helper.readSealedScanFile(directory, path, context, signal),
   );
-}
 
 export function safeScopePath(value: string): string {
   try {
@@ -235,12 +166,23 @@ export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,
   signal?: AbortSignal,
+  pluginRoot?: string,
 ): Promise<string | null> {
-  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  // Bind the optional document to the manifest the SDK already validated.
   const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
   if (!digest) return null;
   const helper = await contractHelper();
+  if (!manifest.scan.threatModel) {
+    const historical = await helper.readThreatModelExport(
+      directory,
+      signal,
+      "sha256:" + digest,
+      pluginRoot,
+    );
+    return historical.path;
+  }
   const { threatModelPath } = await helper.loadSealedContract(directory, {
+    pluginRoot,
     profile: "threat-model",
     expectedManifestDigest: `sha256:${digest}`,
     signal,

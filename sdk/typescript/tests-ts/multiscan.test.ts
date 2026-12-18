@@ -1,31 +1,21 @@
-import { commitStaged as commitFixture } from "./support/multiscan.js";
-import {
-  registeredCampaignResult,
-  type SecurityClient,
-  type MultiscanOptions,
-  createMultiscanFixtures,
-  git,
-  repository,
-  customPlugin,
-  client,
-  results,
-} from "./support/multiscan.js";
-import { throwing, rejecting } from "./support/errors.js";
-import * as runtime from "../src/runtime.js";
 import { resolveTrustedExecutable } from "../src/trusted-executable.js";
-import { PYTHON } from "./support/security-policy.js";
-import * as contract from "../src/contract.js";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
-import { sep, relative, basename, delimiter, dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { gitText } from "./support/shell.js";
+import { workbenchCommand } from "./support/workbench-command.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { normalizeTarget, DiffTarget } from "../src/targets.js";
+import type { ScanResult } from "../src/result.js";
+import { loadContract } from "../src/contract.js";
 import {
+  lstat,
   unlink,
   realpath,
   link,
   cp,
   chmod,
-  lstat,
   appendFile,
   access,
   mkdir,
@@ -36,16 +26,11 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
-import { gitText } from "./support/shell.js";
-import { workbenchCommand } from "./support/workbench-command.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { normalizeTarget, DiffTarget } from "../src/targets.js";
-import type { ScanResult } from "../src/result.js";
-import { loadContract } from "../src/contract.js";
 import { createCliTest, captureCli } from "./support/cli-run.js";
 import * as filesystem from "node:fs/promises";
+import { basename, delimiter, dirname, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { workflowDigest } from "../src/finding-workflow.js";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
@@ -56,6 +41,18 @@ import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { rejecting, throwing } from "./support/errors.js";
+import {
+  type SecurityClient,
+  type MultiscanOptions,
+  createMultiscanFixtures,
+  registeredCampaignResult,
+  git,
+  repository,
+  customPlugin,
+  client,
+  results,
+} from "./support/multiscan.js";
 
 const {
   cleanup,
@@ -716,7 +713,7 @@ second,${source.path},${source.revision}
     const source = await repository(paths.root, "comma, quoted");
     await writeFile(
       paths.input,
-      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Focus on authentication, authorization.","contains ""quotes"""\r\n\r\n`,
+      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Review café, keep \uFFFD.","contains ""quotes"""\r\n\r\n`,
     );
 
     const summary = await runMultiscan(
@@ -726,7 +723,7 @@ second,${source.path},${source.revision}
           expect(scanOptions.target).toEqual([join(repository, "src")]);
           expect(scanOptions.mode).toBe("deep");
           expect(scanOptions.scanPrompt).toBe(
-            "Review boundaries.\n\nFocus on authentication, authorization.",
+            "Review boundaries.\n\nReview café, keep \uFFFD.",
           );
           expect(scanOptions.postScanPrompt).toBe("Draft confirmed fixes.");
           expect(scanOptions.maxCostUsd).toBe(12.5);
@@ -753,9 +750,7 @@ second,${source.path},${source.revision}
       scanPrompt: "Review boundaries.",
       postScanPrompt: "Draft confirmed fixes.",
       maxCostUsd: 12.5,
-      tasks: [
-        { id: "payments", prompt: "Focus on authentication, authorization." },
-      ],
+      tasks: [{ id: "payments", prompt: "Review café, keep \uFFFD." }],
     });
   });
 
@@ -1254,9 +1249,24 @@ second,${source.path},${source.revision}
       standard: null,
     });
     await expect(run()).rejects.toThrow("manifest does not match");
+    const unbound = await read();
+    const invalid = JSON.parse(unbound);
+    invalid.knowledgeBaseDigests.standard = 42;
+    await writeFile(manifest, JSON.stringify(invalid));
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    await writeFile(manifest, unbound);
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const original = await readFile(ledger);
+    await filesystem.appendFile(
+      ledger,
+      '{"id":"repo","attempt":1,"status":"pending"}\n',
+    );
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":2:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, original);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {
@@ -1488,7 +1498,6 @@ second,${source.path},${source.revision}
           );
           return new TestClient(config, {
             prepareRuntime: async () => preparedRuntime(home),
-            resolvePluginPython: async () => "/managed/python",
             repositoryRevision: async () => paths.source.revision,
             runWorkbench: async (_, args, input) => {
               if (args[0] === "register-cli-scan")
@@ -1512,14 +1521,14 @@ second,${source.path},${source.revision}
       name: "0-threat.md.txt",
       contents: "Original model",
     };
+    expect(
+      (await results(summary.resultsPath)).map((row) => row["error"]),
+    ).toEqual(Array(3).fill("Read staged input"));
     expect(Object.fromEntries(staged)).toEqual({
       standard: architecture,
       deep: model,
       again: architecture,
     });
-    expect(
-      (await results(summary.resultsPath)).map((row) => row["error"]),
-    ).toEqual(Array(3).fill("Read staged input"));
     const manifest = await readFile(
       join(paths.output, "manifest.json"),
       "utf8",
@@ -1534,7 +1543,7 @@ second,${source.path},${source.revision}
     expect(manifest).not.toContain(model.contents);
   });
 
-  test("binds selected runtime paths and mode settings before creating a client for a pending task", async () => {
+  test("binds the plugin and mode settings before creating a client for a pending task", async () => {
     const paths = await twoModes();
     const pending = join(paths.output, "artifacts", "deep", "attempt-1");
     const run = mock<SecurityClient["run"]>(async (checkout, scan = {}) => {
@@ -1547,7 +1556,7 @@ second,${source.path},${source.revision}
     });
     const config = {
       pluginPath: await customPlugin(paths.root, "directory"),
-      pythonPath: PYTHON,
+      pythonPath: join(paths.root, "selected"),
       codexOverrides: { model: "model", features: { example: true } },
     };
     const security = client(run);
@@ -1567,12 +1576,10 @@ second,${source.path},${source.revision}
     const receipts = await readFile(initial.resultsPath);
     const recoverScan = mock((dir: string) => completedScan(dir));
     const resume = { ...configured, workers: 3, maxAttempts: 4, recoverScan };
-    for (const key of ["pythonPath", "pluginPath"]) {
-      for (const value of [undefined, join(paths.root, "different")])
-        await expect(
-          runMultiscan({ ...resume, config: { ...config, [key]: value } }),
-        ).rejects.toThrow("manifest does not match");
-    }
+    for (const pluginPath of [undefined, join(paths.root, "different")])
+      await expect(
+        runMultiscan({ ...resume, config: { ...config, pluginPath } }),
+      ).rejects.toThrow("manifest does not match");
     await expect(
       runMultiscan({ ...resume, scanOptionsByMode: undefined }),
     ).rejects.toThrow("manifest does not match");
@@ -1589,14 +1596,14 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
     expect(await readFile(initial.resultsPath)).toEqual(receipts);
     const reordered = {
-      ...config,
+      pluginPath: config.pluginPath,
       codexOverrides: { features: { example: true }, model: "model" },
     };
     expect(await runMultiscan({ ...resume, config: reordered })).toMatchObject({
       completed: 2,
       skipped: 1,
     });
-    expect(createSecurity).toHaveBeenLastCalledWith(config);
+    expect(createSecurity).toHaveBeenLastCalledWith(reordered);
     expect(recoverScan.mock.calls.map(([dir]) => dir)).toEqual([pending]);
     expect(run).toHaveBeenCalledTimes(2);
     expect(await readFile(join(pending, "checkpoint"), "utf8")).toBe(
@@ -1605,7 +1612,7 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
-  test("a saved default configuration distinguishes omitted values from explicit runtime paths", async () => {
+  test("ignores the retired interpreter when resuming a default configuration", async () => {
     const { paths } = await repositoryFixture("default");
     const configured = options(paths, client(completeRun));
     await runMultiscan(configured);
@@ -1614,7 +1621,6 @@ second,${source.path},${source.revision}
     expect(JSON.parse(before)).not.toHaveProperty("configurationDigest");
     for (const config of [
       { pluginPath: "plugin" },
-      { pythonPath: "python" },
       { codexOverrides: { model: "other" } },
     ])
       await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
@@ -1623,10 +1629,47 @@ second,${source.path},${source.revision}
     expect(
       await runMultiscan({
         ...configured,
-        config: { pluginPath: undefined, pythonPath: undefined },
+        config: { pluginPath: undefined, pythonPath: "ignored" },
       }),
     ).toMatchObject({ skipped: 1 });
     expect(await readFile(manifest, "utf8")).toBe(before);
+  });
+
+  test("upgrades legacy interpreter bindings only after verifying the full configuration", async () => {
+    const { paths } = await repositoryFixture("legacy");
+    const codexOverrides = { model: "selected" };
+    const configured = options(paths, client(completeRun), {
+      config: { codexOverrides },
+    });
+    await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const current = await readFile(manifest, "utf8");
+    const pythonPath = "/previous/interpreter";
+    const legacy = JSON.stringify({
+      ...JSON.parse(current),
+      configurationDigest: workflowDigest({
+        codex: codexOverrides,
+        pythonPath,
+      }),
+    });
+    await writeFile(manifest, legacy);
+    for (const config of [
+      { codexOverrides, pythonPath: "another" },
+      { codexOverrides: { model: "different" }, pythonPath },
+    ]) {
+      await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
+        "manifest does not match",
+      );
+      expect(await readFile(manifest, "utf8")).toBe(legacy);
+    }
+    expect(
+      await runMultiscan({
+        ...configured,
+        config: { codexOverrides, pythonPath },
+      }),
+    ).toMatchObject({ skipped: 1 });
+    expect(await readFile(manifest, "utf8")).toBe(current);
+    expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
   });
 
   test("rejects malformed inventory and unsafe paths before creating a campaign", async () => {
@@ -1636,10 +1679,11 @@ second,${source.path},${source.revision}
     const header = "id,repository,revision,scope\n";
     const sha = "a".repeat(40);
     const row = (name: string) => name + ",repo," + sha + ",";
-    const reject = async (text: string, match: string) => {
+    const reject = async (text: string | Buffer, match: string) => {
       await writeFile(paths.input, text);
       await expect(runMultiscan(configured)).rejects.toThrow(match);
     };
+    await reject(Buffer.from(header + row("id") + "café", "latin1"), "UTF-8");
     await reject(header + 'id,"unterminated', "could not be parsed");
     await reject(
       "id,repository,revision,id\n" + row("repo"),
@@ -1678,6 +1722,19 @@ second,${source.path},${source.revision}
     });
   });
 });
+
+function commitFixture(repo: string, message: string) {
+  git(
+    repo,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.test",
+    "commit",
+    "-qm",
+    message,
+  );
+}
 
 type ScanSettings = NonNullable<Parameters<SecurityClient["run"]>[1]>;
 type CampaignPaths = Awaited<ReturnType<typeof fixture>>;
@@ -2126,24 +2183,6 @@ for (const spelling of [
   );
 }
 
-test("qualified campaign recovers its report from an unrelated Python invocation directory", async () => {
-  const invocation = await fixture();
-  if (
-    await runTestInSubprocess(
-      fileURLToPath(import.meta.url),
-      "qualified campaign recovers its report from an unrelated Python invocation directory",
-      {},
-      invocation.root,
-    )
-  )
-    return;
-  const { paths } = await repositoryFixture("python-invocation-source", "repo");
-  const campaign = await completedCampaign(paths, {
-    config: { pythonPath: PYTHON },
-  });
-  await campaign.expectReused();
-});
-
 testPosix(
   "resume compatibility preserves a recovery checkout reached through a directory link",
   async () => {
@@ -2395,46 +2434,6 @@ for (const recovery of [false, true]) {
     });
   }
 }
-
-testPosix.each(["source", "campaign"] as const)(
-  "honors the executable boundary for a %s-local Python interpreter",
-  async (location) => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "source-local-python");
-    const interpreter =
-      location === "source"
-        ? join(source.path, ".venv", "bin", "python")
-        : join(paths.output, "tools", "bin", "python");
-    await mkdir(dirname(interpreter), { recursive: true });
-    await writeFile(
-      interpreter,
-      `#!/usr/bin/env node\nconst {spawnSync} = require("node:child_process");\nconst result = spawnSync(${JSON.stringify(PYTHON)}, process.argv.slice(2), {stdio: "inherit"});\nif (result.error) throw result.error;\nprocess.exit(result.status ?? 1);\n`,
-      { mode: 0o700 },
-    );
-    expect((await lstat(interpreter)).isFile()).toBe(true);
-    await writeRecoveryTask(paths, source);
-    const run = async (checkout: string, settings: ScanSettings = {}) => {
-      const selected = await runtime.resolvePluginPythonCommand({
-        configuredPath: interpreter,
-        protectedRoot: checkout,
-        environment: runtime.pluginHelperEnvironment(process.env),
-      });
-      expect(selected.executable).toBe(interpreter);
-      return completedScan(settings.outputDir!, "complete", checkout);
-    };
-    const overrides = { config: { pythonPath: interpreter } };
-    if (location === "source") {
-      const result = await runMultiscan(options(paths, client(run), overrides));
-      expect(result).toMatchObject({ completed: 0, failed: 1 });
-      expect((await results(result.resultsPath))[0]?.["error"]).toContain(
-        "configured plugin Python interpreter is unavailable",
-      );
-      return;
-    }
-    const campaign = await completedCampaign(paths, overrides, run);
-    await campaign.expectReused();
-  },
-);
 
 for (const binding of ["gitfile", "worktree", "common", "objects"] as const) {
   test(`retained Git bindings keep ${binding} writes inside the campaign checkout`, async () => {
@@ -2846,34 +2845,6 @@ test("final native recovery restores a locally pinned commit with an unavailable
   },
 );
 
-testPosix(
-  "final native recovery retains a tracked interpreter alias through report recovery",
-  async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "tracked-python-source");
-    const python = await realpath(PYTHON);
-    await symlink(python, join(source.path, "python-alias"));
-    await pinRecoveryTask(paths, source, "Tracked interpreter alias", "src");
-    const alias = join(paths.output, "checkouts", "repo", "python-alias");
-    const campaign = await completedCampaign(
-      paths,
-      {
-        config: { pythonPath: alias },
-      },
-      async (checkout: string, settings: ScanSettings = {}) => {
-        const selected = await runtime.resolvePluginPythonCommand({
-          configuredPath: alias,
-          protectedRoot: checkout,
-          environment: runtime.pluginHelperEnvironment(process.env),
-        });
-        expect(selected.executable).toBe(python);
-        return completedScan(settings.outputDir!, "complete", checkout);
-      },
-    );
-    await campaign.expectReused();
-  },
-);
-
 test.each(["FETCH_HEAD", "logs/HEAD"])(
   "recovery refuses a hardlinked %s before external bytes change",
   async (entry) => {
@@ -2916,93 +2887,6 @@ test("final native recovery refuses a linked pack directory before fetching miss
   expect(await readdir(outside)).toEqual([]);
 });
 
-for (const selection of [
-  "configured",
-  "inherited",
-  "literal",
-  "padded",
-  "parent",
-  "chain",
-  "external",
-  "external-parent",
-] as const) {
-  const inherited = ["inherited", "literal", "padded"].includes(selection);
-  const aliasName = selection === "literal" ? "python-alias " : "python-alias";
-  testPosix(
-    `current native recovery retains an unscoped tracked interpreter alias selection=${selection}`,
-    async () => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "tracked-python-source");
-      const python = await realpath(PYTHON);
-      if (selection === "chain")
-        await symlink(python, join(source.path, "middle"));
-      await symlink(
-        selection === "chain" ? "middle" : python,
-        join(source.path, aliasName),
-      );
-      await pinRecoveryTask(paths, source, "Tracked interpreter alias");
-      const parentAlias = join(paths.root, "output-parent-link");
-      if (selection === "parent")
-        await symlink(paths.output, parentAlias, "junction");
-      const checkoutAlias = join(
-        selection === "parent" ? parentAlias : paths.output,
-        "checkouts",
-        "repo",
-        aliasName,
-      );
-      const externalDirectory = join(paths.root, "external-python-directory");
-      const alias =
-        selection === "external"
-          ? join(paths.root, "external-python")
-          : selection === "external-parent"
-            ? join(externalDirectory, "python-alias")
-            : checkoutAlias;
-      if (selection === "external-parent") {
-        await symlink(dirname(checkoutAlias), externalDirectory);
-      } else if (selection === "external") {
-        await symlink(checkoutAlias, alias);
-      }
-      const environment = {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: join(paths.root, "state"),
-        ...(inherited && {
-          PYTHON: selection === "padded" ? alias + " " : alias,
-        }),
-      };
-      const campaign = await completedCampaign(
-        paths,
-        {
-          environment,
-          config: inherited ? {} : { pythonPath: alias },
-        },
-        async (checkout: string, settings: ScanSettings = {}) => {
-          const selected = await runtime.resolvePluginPythonCommand({
-            configuredPath: inherited ? undefined : alias,
-            protectedRoot: checkout,
-            environment: runtime.pluginHelperEnvironment(environment),
-          });
-          expect(selected.executable).toBe(python);
-          return completedScan(settings.outputDir!, "complete", checkout);
-        },
-      );
-      if (selection === "chain") {
-        const checkout = cloneRetained(paths, source);
-        await rm(join(checkout, "middle"));
-        await writeFile(
-          join(checkout, "retained.txt"),
-          "Preserve interrupted data.\n",
-        );
-      } else if (selection === "padded") {
-        const checkout = dirname(alias);
-        git(paths.root, "clone", "--quiet", source.path, checkout);
-        await rm(alias);
-        await writeFile(alias + " ", "Ordinary file.\n", { mode: 0o600 });
-      }
-      await campaign.expectReused();
-    },
-  );
-}
-
 for (const [entry, removeHead] of [
   ["info", true],
   ["loose-object", false],
@@ -3043,85 +2927,6 @@ for (const [entry, removeHead] of [
     expect(await readdir(outside)).toEqual([]);
   });
 }
-
-testPosix(
-  "CLI recovery repairs a completed report with a missing selected interpreter alias",
-  async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "selected-python-source");
-    await symlink(await realpath(PYTHON), join(source.path, "python-alias"));
-    await pinRecoveryTask(paths, source, "Track selected interpreter");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nfirst,${source.path},${git(source.path, "rev-parse", "HEAD")}\nsecond,${source.path},${git(source.path, "rev-parse", "HEAD")}\n`,
-    );
-    const alias = join(paths.output, "checkouts", "first", "python-alias");
-    const environment = {
-      ...options(paths, client(completeRun)).environment,
-      PYTHON: alias,
-    };
-    const run = mock(registeredCampaignResult);
-    const deps = dependencies({
-      currentDirectory: paths.root,
-      environment,
-      onWorkbench: async (args, input, signal) =>
-        runtime.runWorkbench(
-          {
-            python: await runtime.resolvePluginPython({ environment }),
-            pluginRoot: PLUGIN_ROOT,
-            environment,
-            signal,
-          },
-          args,
-          input,
-        ),
-    });
-    const cliDependencies: Parameters<typeof main>[3] = {
-      ...deps,
-      createSecurity: (config) => ({
-        ...deps.createSecurity(config),
-        run: (checkout, scan) =>
-          run(
-            { ...environment, PYTHON },
-            config,
-            checkout,
-            scan!,
-            basename(checkout) === "first" ? "findings" : "sealed",
-          ),
-      }),
-    };
-    const args = [
-      "bulk-scan",
-      paths.input,
-      "--output-dir",
-      paths.output,
-      "--workers",
-      "1",
-      "--json",
-    ];
-    const initial = createCliTest(main);
-    expect(await initial.runCli(args, cliDependencies)).toBe(0);
-    const { resultsPath } = JSON.parse(initial.stdout.text());
-    const ledger = await readFile(resultsPath);
-    const [receipt] = await results(resultsPath);
-    const report = join(receipt!["outputDir"] as string, "report.md");
-    await rm(report);
-    await expect(lstat(alias)).rejects.toMatchObject({ code: "ENOENT" });
-
-    const recovered = createCliTest(main);
-    expect(
-      await recovered.runCli([...args, "--recover"], cliDependencies),
-    ).toBe(0);
-    expect(JSON.parse(recovered.stdout.text())).toMatchObject({
-      completed: 2,
-      failed: 0,
-      skipped: 2,
-    });
-    expect(await readFile(report, "utf8")).toContain("#");
-    expect(await readFile(resultsPath)).toEqual(ledger);
-    expect(run).toHaveBeenCalledTimes(2);
-  },
-);
 
 test("retained scope recovery rejects mismatched artifacts without resurrecting unrelated files", async () => {
   const paths = await fixture();
@@ -3232,43 +3037,6 @@ for (const missingAncestor of [false, true]) {
     await campaign.expectReused();
   });
 }
-test("final snapshot recovery skips a sealed report's unavailable interpreter ancestor", async () => {
-  const { paths } = await repositoryFixture("sealed-python-source", "repo");
-  const parent = join(paths.root, "python-parent");
-  await mkdir(parent);
-  const interpreter = join(parent, "bin", "python");
-  const campaign = await completedCampaign(
-    paths,
-    {
-      config: { pythonPath: interpreter },
-    },
-    async (checkout: string, settings: ScanSettings = {}) => {
-      const result = await completedScan(
-        settings.outputDir!,
-        "complete",
-        checkout,
-      );
-      result.manifest.scan.artifacts.push({
-        path: "report.md",
-        sha256: "0".repeat(64),
-        mediaType: "text/markdown",
-      });
-      await writeFile(
-        join(settings.outputDir!, "scan-manifest.json"),
-        JSON.stringify(result.manifest),
-      );
-      await reseal(settings.outputDir!);
-      expect(
-        await contract.hasSealedReport(settings.outputDir!, result.manifest),
-      ).toBe(true);
-      return result;
-    },
-  );
-  await rm(parent, { recursive: true });
-  await writeFile(parent, "Ancestor is now an ordinary file.\n");
-  await campaign.expectReused();
-});
-
 for (const linked of [false, true]) {
   test(`final snapshot recovery fetches without maintaining linked server info=${linked}`, async () => {
     const paths = await fixture();
@@ -3508,93 +3276,6 @@ for (const linked of [false, true]) {
     await campaign.expectReused();
   },
 );
-(process.platform === "win32" ? test : test.skip)(
-  "retained edge recovery rejects an unscoped interpreter repair through a Windows parent junction",
-  async () => {
-    const { paths, source } = await repositoryFixture(
-      "unscoped-junction-source",
-      "repo",
-    );
-    const outsideParent = join(paths.root, "outside-recovery-parent");
-    const outsideCheckout = join(outsideParent, "attempt-2");
-    const config = { pythonPath: join(outsideCheckout, "missing-python.exe") };
-    await runMultiscan(
-      options(paths, client(rejecting("Interrupted")), {
-        maxAttempts: 1,
-        config,
-      }),
-    );
-    await mkdir(outsideParent, { mode: 0o700 });
-    git(paths.root, "clone", "--quiet", source.path, outsideCheckout);
-    const campaign = await completedCampaign(
-      paths,
-      {
-        recoverScan: async () => undefined,
-        config,
-      },
-      async (_checkout: string, settings: ScanSettings = {}) =>
-        completedScan(settings.outputDir!, "complete", outsideCheckout),
-    );
-    await rename(outsideCheckout, join(outsideParent, "retained-attempt"));
-    const lexicalParent = join(paths.output, "recovery-checkouts", "repo");
-    await rm(lexicalParent, { recursive: true, force: true });
-    await symlink(outsideParent, lexicalParent, "junction");
-    await campaign.expectRejected();
-    await expect(lstat(outsideCheckout)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  },
-);
-
-for (const configured of [false, true]) {
-  test(`retained spelling recovery keeps a bare PATH interpreter configured=${configured}`, async () => {
-    const { paths, source } = await repositoryFixture(
-      "bare-interpreter-source",
-      "repo",
-    );
-    const runs = mock(completeRun);
-    const python = basename(PYTHON);
-    const initial = await runMultiscan(
-      options(paths, client(runs), {
-        config: configured ? { pythonPath: python } : {},
-      }),
-    );
-    const receipt = (await results(initial.resultsPath)).find(
-      (row) => row["status"] === "completed",
-    )!;
-    const output = receipt["outputDir"] as string;
-    await appendFile(
-      join(output, "report.md"),
-      "Refresh this synthetic report.\n",
-    );
-    const checkout = cloneRetained(paths, source);
-    await rm(join(checkout, ".git"), { recursive: true });
-    await rm(source.path, { recursive: true });
-    const code = `import {runMultiscan} from ${JSON.stringify(join(dirname(import.meta.path), "..", "src", "multiscan.ts"))};
-      const options=${JSON.stringify({ inputPath: paths.input, outputDir: paths.output, workers: 1, mode: "standard", maxAttempts: 2, config: configured ? { pythonPath: python } : {} })};
-      options.createSecurity=()=>({run:async()=>{throw new Error("Completed receipt must be reused");},close:async()=>{}});
-      options.recoverScan=async()=>undefined;
-      console.log(JSON.stringify(await runMultiscan(options)));`;
-    const summary = JSON.parse(
-      execFileSync(process.execPath, ["-e", code], {
-        cwd: checkout,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          CODEX_SECURITY_STATE_DIR: join(paths.root, "state"),
-          PATH: dirname(PYTHON) + delimiter + (process.env["PATH"] ?? ""),
-          PYTHON: configured ? undefined : python,
-        },
-      }),
-    );
-    expect(summary).toMatchObject({ completed: 1, skipped: 1 });
-    expect(runs).toHaveBeenCalledTimes(1);
-    expect(
-      await lstat(join(checkout, ".git")).catch(() => undefined),
-    ).toBeUndefined();
-  });
-}
-
 for (const nested of [false, true]) {
   const name = `retained spelling recovery preserves accepted alias casing nested=${nested}`;
   test(name, async () => {
@@ -3654,98 +3335,6 @@ for (const nested of [false, true]) {
     );
   });
 }
-
-test("retained spelling recovery restores a tracked interpreter selection", async () => {
-  const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
-  if (
-    runTestInSubprocess(
-      fileURLToPath(import.meta.url),
-      "retained spelling recovery restores a tracked interpreter selection",
-      {
-        ...process.env,
-        GIT_CONFIG_COUNT: String(count + 1),
-        [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
-        [`GIT_CONFIG_VALUE_${count}`]: "true",
-      },
-    )
-  )
-    return;
-  const paths = await fixture();
-  const source = await repository(paths.root, "extensionless-python-source");
-  const interpreterPath =
-    process.platform === "win32" ? "python.exe" : join("tools", "python.exe");
-  if (process.platform !== "win32") {
-    await mkdir(join(source.path, "tools", "child"), { recursive: true });
-    await writeFile(join(source.path, "tools", "child", "marker"), "");
-    await symlink("tools/child", join(source.path, "jump"));
-  }
-  await symlink(await realpath(PYTHON), join(source.path, interpreterPath));
-  await pinRecoveryTask(paths, source, "Tracked interpreter link");
-  const checkout = recoveryCheckout(paths);
-  const alias =
-    process.platform === "win32"
-      ? join(checkout, "python")
-      : `${checkout}/jump/../python.exe`;
-  await runMultiscan(
-    options(paths, client(rejecting("Interrupted")), {
-      maxAttempts: 1,
-      config: { pythonPath: alias },
-    }),
-  );
-  const campaign = await completedCampaign(
-    paths,
-    {
-      config: { pythonPath: alias },
-      recoverScan: async () => undefined,
-    },
-    async (root: string, settings: ScanSettings = {}) => {
-      expect(root).toBe(checkout);
-      const selected = await runtime.resolvePluginPythonCommand({
-        configuredPath: alias,
-        protectedRoot: root,
-        environment: runtime.pluginHelperEnvironment(process.env),
-      });
-      expect(await realpath(selected.executable)).toBe(await realpath(PYTHON));
-      return completedScan(settings.outputDir!, "complete", root);
-    },
-  );
-  expect(await results(campaign.resultsPath)).toEqual(
-    expect.arrayContaining([expect.objectContaining({ status: "completed" })]),
-  );
-  const receipt = (await results(campaign.resultsPath)).find(
-    (row) => row["status"] === "completed",
-  )!;
-  expect(receipt["attempt"]).toBe(2);
-  git(
-    paths.root,
-    "clone",
-    "--quiet",
-    "-c",
-    "core.symlinks=true",
-    source.path,
-    checkout,
-  );
-  const marker = join(checkout, "retained.txt");
-  await writeFile(marker, "Keep this retained checkout.\n");
-  const originalMarker = await lstat(marker);
-  await appendFile(
-    join(receipt["outputDir"] as string, "report.md"),
-    "Refresh this synthetic report.\n",
-  );
-
-  if (process.platform !== "win32") await rm(join(checkout, "jump"));
-  await rm(join(checkout, interpreterPath));
-  await campaign.expectReused();
-  expect(await realpath(join(checkout, interpreterPath))).toBe(
-    await realpath(PYTHON),
-  );
-  expect(await readFile(marker, "utf8")).toBe("Keep this retained checkout.\n");
-  const retainedMarker = await lstat(marker);
-  expect([retainedMarker.dev, retainedMarker.ino]).toEqual([
-    originalMarker.dev,
-    originalMarker.ino,
-  ]);
-});
 
 for (const tracked of [false, true]) {
   for (const allMetadata of [false, true]) {
@@ -3911,7 +3500,7 @@ for (const { parentThroughLink, missing, configured = false } of [
         configured ? undefined : "alias/app.ts",
       );
       const overrides = {
-        config: { pythonPath: PYTHON },
+        config: {},
         ...(configured && {
           scanOptionsByMode: { standard: { target: [target] } },
         }),
@@ -4264,8 +3853,7 @@ for (const scenario of [
       ...process.env,
       CODEX_SECURITY_STATE_DIR: join(paths.root, "state"),
     };
-    const python = await runtime.resolvePluginPython({ environment });
-    const call = workbenchCommand(python, () => environment);
+    const call = workbenchCommand(environment);
     const writeActualScan = (checkout: string, scan: ScanSettings = {}) =>
       registeredCampaignResult(environment, {}, checkout, scan, "findings");
     const initial = client(writeActualScan);

@@ -1,45 +1,35 @@
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   chmod,
   cp,
-  link,
   lstat,
   mkdir,
   readFile,
   realpath,
   rename,
-  rm,
   symlink,
   type FileHandle,
   writeFile,
 } from "node:fs/promises";
-import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
+import { runArtifactExport } from "../src/artifact-export.js";
 import { ContractValidationError, loadContract } from "../src/index.js";
 import {
-  hasSealedReport,
   loadContractWithScanDirectory,
   readScanFile,
   sameCheckedFileDevice,
   validatedFileDigests,
 } from "../src/contract.js";
-import type {
-  NormalizedTarget,
-  ScanExpectation,
-  ScanManifest,
-} from "../src/index.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
-import { runPython } from "./support/python-probe.js";
+import type { NormalizedTarget, ScanExpectation } from "../src/index.js";
+import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { createContractTestFixtures } from "./support/contract-fixture.js";
 import { reseal } from "./support/sealed-scan.js";
 import { readJson as readJsonFile, writeJson } from "./support/json.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-
-const pythonExecutable = useTestPython();
 
 const { temporaryDirectory, cleanup, copyExample } =
   createContractTestFixtures();
@@ -80,37 +70,36 @@ async function editableContract() {
   };
 }
 
-function finalize(scanDir: string, ...args: string[]) {
-  const result = runPython(pythonExecutable() ?? "python", [
-    join(PLUGIN_ROOT, "scripts", "finalize_scan_contract.py"),
-    "--scan-dir",
-    scanDir,
-    ...args,
-  ]);
-  return {
-    status: result.exitCode,
-    output: new TextDecoder().decode(result.stdout),
-    error: new TextDecoder().decode(result.stderr),
-  };
-}
-function pythonExport(scanDir: string) {
-  const { status, output, error } = finalize(
-    scanDir,
-    "--export-format",
-    "json",
+function finalize(scanDir: string) {
+  const result = spawnSync(
+    Bun.which("node")!,
+    [
+      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+      "finalize-scan-contract",
+      "--scan-dir",
+      scanDir,
+    ],
+    { encoding: "utf8" },
   );
-  expect(status, error).toBe(0);
-  return JSON.parse(output);
+  expect(result.status, result.stderr).toBe(0);
+}
+
+async function exportBytes(scanDir: string) {
+  return Buffer.from(
+    (await runArtifactExport({ scanDir, output: "-", format: "json" }))!,
+  );
+}
+
+async function exportedFindings(scanDir: string) {
+  return JSON.parse(new TextDecoder().decode(await exportBytes(scanDir)));
 }
 async function bothReject(
   scanDir: string,
   reason: string,
-  pythonReason = reason,
+  exportReason = reason,
 ) {
   await expect(load(scanDir)).rejects.toThrow(reason);
-  const { status, error } = finalize(scanDir, "--export-format", "json");
-  expect(status).not.toBe(0);
-  expect(error).toContain(pythonReason);
+  await expect(exportBytes(scanDir)).rejects.toThrow(exportReason);
 }
 const evidence = {
   id: "source",
@@ -135,80 +124,36 @@ function expectation(
 }
 
 describe("canonical scan contract", () => {
-  test("recognizes only the authenticated report directory entry", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "recognizes only the authenticated report directory entry",
-      )
-    )
-      return;
-    const scanDirectory = await realpath(await temporaryDirectory());
-    const alias = join(scanDirectory, "REPORT.md");
-    const report = join(scanDirectory, "report.md");
-    const manifest = (...paths: string[]) =>
-      ({
-        scan: { artifacts: paths.map((path) => ({ path })) },
-      }) as ScanManifest;
-    await writeFile(alias, "Sealed report.");
-    expect(await hasSealedReport(scanDirectory, manifest("./report.md"))).toBe(
-      true,
-    );
-    expect(
-      await hasSealedReport(scanDirectory, manifest("findings.json")),
-    ).toBe(false);
-    const caseSensitive = await lstat(report).then(
-      () => false,
-      () => true,
-    );
-    if (caseSensitive) {
-      expect(await hasSealedReport(scanDirectory, manifest("REPORT.md"))).toBe(
-        false,
+  test("the packaged helper preserves inline and legacy review projections", async () => {
+    for (const example of [
+      "completed-scan",
+      "legacy-completed-scan",
+    ] as const) {
+      const directory = join(await temporaryDirectory(), "scan");
+      await copyCompletedScanFixture(directory, example);
+      if (process.platform !== "win32") await chmod(directory, 0o700);
+      const digest = sha256(
+        await readFile(join(directory, "scan-manifest.json")),
       );
-      await link(alias, report);
-      expect(await hasSealedReport(scanDirectory, manifest("REPORT.md"))).toBe(
-        false,
+      const { contract, scanDirectory } = await loadContractWithScanDirectory(
+        directory,
+        {
+          pluginRoot: PLUGIN_ROOT,
+          expectedManifestDigest: "sha256:" + digest,
+        },
       );
-    }
-    // Simulate one case-insensitive directory entry while comparing real file identities.
-    const original = { ...fsPromises };
-    let onList: (() => void) | undefined;
-    mock.module("node:fs/promises", () => ({
-      ...original,
-      readdir: async (...args: Parameters<typeof original.readdir>) => {
-        if (args[0] !== scanDirectory) return original.readdir(...args);
-        onList?.();
-        return ["REPORT.md"];
-      },
-    }));
-    try {
-      expect(await hasSealedReport(scanDirectory, manifest("REPORT.md"))).toBe(
-        true,
-      );
-      if (caseSensitive) {
-        await rm(report);
-        await writeFile(report, "Different file.");
-        expect(
-          await hasSealedReport(scanDirectory, manifest("REPORT.md")),
-        ).toBe(false);
-      }
-      for (const throwDuringList of [false, true]) {
-        const controller = new AbortController();
-        const reason = new Error("Report inspection cancelled.");
-        onList = () => {
-          controller.abort(reason);
-          if (throwDuringList) throw reason;
-        };
-        await expect(
-          hasSealedReport(
-            scanDirectory,
-            manifest("REPORT.md"),
-            controller.signal,
-          ),
-        ).rejects.toBe(reason);
-      }
-    } finally {
-      mock.module("node:fs/promises", () => original);
+      expect(scanDirectory).toBe(await realpath(directory));
+      expect(
+        validatedFileDigests.get(contract.manifest)?.get("scan-manifest.json"),
+      ).toBe(digest);
+      expect(contract.mode).toBe("repository");
+      if (example === "completed-scan")
+        expect(contract.manifest.scan.review).toBe(contract.review);
+      else
+        expect(contract.review).toEqual({
+          excludedPaths: [],
+          deferredCount: 0,
+        });
     }
   });
 
@@ -228,8 +173,7 @@ describe("canonical scan contract", () => {
     }
     await writeJson(manifestPath, manifest);
     await load(scanDir);
-    const result = finalize(scanDir);
-    expect(result.status, result.error).toBe(0);
+    finalize(scanDir);
     for (const path of projections)
       expect(await readFile(join(scanDir, path), "utf8")).toBe(path);
     await load(scanDir);
@@ -482,8 +426,7 @@ describe("canonical scan contract", () => {
     for (const kind of ["directory_snapshot", "git_worktree", "git_diff"]) {
       Object.assign(scan.target, { kind, revision: "" });
       await saveAndSeal("manifest");
-      const result = finalize(scanDir);
-      expect(result.status, result.error).toBe(0);
+      finalize(scanDir);
       expect((await load(scanDir)).manifest.scan.target).toMatchObject({
         kind,
         revision: "",
@@ -504,7 +447,7 @@ describe("canonical scan contract", () => {
       };
       await saveAndSeal("findings");
       const bytes = await readFile(findingsPath);
-      expect(pythonExport(scanDir)).toEqual(findings);
+      expect(await exportedFindings(scanDir)).toEqual(findings);
       const loaded = await load(scanDir);
       expect(loaded.findings.findings[0]?.[section as "rootCause"]).toEqual({
         summary: "Synthetic root cause.",
@@ -549,7 +492,7 @@ describe("canonical scan contract", () => {
     },
   );
 
-  test("the SDK and Python admit BOM-prefixed sealed documents containing legacy evidence", async () => {
+  test("the SDK and sealed export reader admit BOM-prefixed sealed documents containing legacy evidence", async () => {
     const scanDir = await copyExample();
     const evidence = {
       id: "legacy-reversed-end",
@@ -577,7 +520,8 @@ describe("canonical scan contract", () => {
       await writeFile(path, bytes);
       saved.set(path, bytes);
     }
-    const exported = pythonExport(scanDir);
+    expect(await exportBytes(scanDir)).toEqual(saved.get(findingsPath)!);
+    const exported = await exportedFindings(scanDir);
     const result = await runEvents(scanDir, completedEvents());
     expect(result.manifest.scan.id).toBe("scan_example_001");
     expect(result.findings.findings[0]).toMatchObject({
@@ -627,7 +571,9 @@ describe("canonical scan contract", () => {
       await symlink(parent, alias);
       await chmod(scanDir, 0o775);
       const contract = await load(join(alias, "scan"));
-      expect(pythonExport(scanDir).scanId).toBe(contract.manifest.scan.id);
+      expect((await exportedFindings(scanDir)).scanId).toBe(
+        contract.manifest.scan.id,
+      );
       expect((await lstat(scanDir)).mode & 0o777).toBe(0o775);
       await chmod(scanDir, 0o700);
       await chmod(parent, 0o777);
@@ -759,7 +705,7 @@ describe("canonical scan contract", () => {
     expect(contract.manifest.scan.scope.includePaths).toEqual(paths);
     for (const value of [
       contract.findings.findings[0],
-      pythonExport(scanDir).findings[0],
+      (await exportedFindings(scanDir)).findings[0],
     ]) {
       expect(value.locations).toEqual(finding.locations);
       expect(value.codeEvidence).toEqual(finding.codeEvidence);
@@ -836,7 +782,7 @@ describe("canonical scan contract", () => {
     location.endLine = location.startLine;
     await saveAndSeal("findings");
     expect((await load(scanDir)).findings.findings[0]?.locations[0]).toEqual(
-      pythonExport(scanDir).findings[0].locations[0],
+      (await exportedFindings(scanDir)).findings[0].locations[0],
     );
     location.endLine--;
     await saveAndSeal("findings");
@@ -1104,7 +1050,7 @@ describe("canonical scan contract", () => {
     });
     await saveAndSeal("manifest", "findings", "coverage");
     expect((await load(scanDir)).findings.findings[0]).toEqual(finding);
-    expect(pythonExport(scanDir).findings[0]).toEqual(finding);
+    expect((await exportedFindings(scanDir)).findings[0]).toEqual(finding);
   });
 
   test("binds Git-backed repository scans to a known revision and accepts revisionless directories", async () => {

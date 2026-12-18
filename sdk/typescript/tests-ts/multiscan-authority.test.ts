@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { execFileSync } from "node:child_process";
 import {
   chmod,
   cp,
@@ -13,7 +12,6 @@ import {
 import { join, sep } from "node:path";
 import { PLUGIN_ROOT as pluginRoot } from "./plugin-root.js";
 import {
-  hasSealedReport,
   loadContract,
   loadContractWithScanDirectory,
 } from "../src/contract.js";
@@ -22,7 +20,6 @@ import { reseal } from "./support/sealed-scan.js";
 import { readJson, writeJson } from "./support/json.js";
 import { scanRequestDigest, workflowDigest } from "../src/finding-workflow.js";
 import { runMultiscan } from "../src/multiscan.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import type { ScanOptions } from "../src/api.js";
 import type { CodexSecurityConfig } from "../src/config.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -73,36 +70,18 @@ async function fixture(registerOnly = false) {
       close: async () => {},
       run: async (checkout, scan = {}) => {
         runs++;
-        const result = await registeredCampaignResult(
+        return registeredCampaignResult(
           environment,
           config,
           checkout,
           scan,
-          registerOnly ? "interrupted" : "sealed",
+          registerOnly ? "interrupted" : "empty",
         );
-        expect(await hasSealedReport(result.scanDir, result.manifest)).toBe(
-          true,
-        );
-        return result;
       },
     }),
   };
   return { root, source, state, options, runs: () => runs };
 }
-
-test("registered sealed campaign reuse does not need report Python", async () => {
-  const value = await fixture();
-  value.options.config.pythonPath = join(value.root, "unavailable-python");
-  expect(await runMultiscan(value.options)).toMatchObject({
-    completed: 1,
-    skipped: 0,
-  });
-  expect(await runMultiscan(value.options)).toMatchObject({
-    completed: 1,
-    skipped: 1,
-  });
-  expect(value.runs()).toBe(1);
-});
 
 for (const recovery of [false, true]) {
   test(`concurrent campaigns retain independent invocation authority with recovery=${recovery}`, async () => {
@@ -456,7 +435,6 @@ test.each([undefined, 6])(
         CODEX_HOME: home,
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       },
-      resolvePluginPython: async () => "/managed/python",
       prepareRuntime: async () => ({
         codexHome: home,
         environment: {},
@@ -520,7 +498,7 @@ test.each([
   "failed",
   "canceled",
   "interrupted",
-] as const)("canonical sealed readers agree for %s", async (kind) => {
+] as const)("checks sealed recovery coverage for %s", async (kind) => {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
   await cp(join(pluginRoot, "examples/legacy-completed-scan"), scanDir, {
@@ -579,21 +557,6 @@ test.each([
   await writeJson(join(scanDir, "findings.json"), findings);
   await reseal(scanDir, manifest);
   const before = await readFile(join(scanDir, "findings.json"));
-  const python = await resolvePluginPython({ environment: process.env });
-  const canonical = () =>
-    execFileSync(
-      python,
-      [
-        "-I",
-        "-B",
-        join(pluginRoot, "scripts/finalize_scan_contract.py"),
-        "--scan-dir",
-        scanDir,
-        "--export-format",
-        "json",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
   if (
     kind.includes("legacy") ||
     ["partial", "failed", "canceled", "interrupted"].includes(kind)
@@ -602,9 +565,7 @@ test.each([
       pluginRoot,
       validateRecoveryCoverage: true,
     });
-    expect(canonical().length).toBeGreaterThan(0);
   } else {
-    expect(canonical).toThrow();
     await expect(
       loadContractWithScanDirectory(scanDir, {
         pluginRoot,

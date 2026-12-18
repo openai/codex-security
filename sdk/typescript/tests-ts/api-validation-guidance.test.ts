@@ -74,11 +74,7 @@ describe("CodexSecurity finding validation", () => {
     const plugin = join(installed.root, "plugin");
     const references = join(plugin, "references");
     await cp(join(PLUGIN_ROOT, "references"), references, { recursive: true });
-    await symlink(
-      join(PLUGIN_ROOT, "scripts"),
-      join(plugin, "scripts"),
-      "junction",
-    );
+    await symlink(join(PLUGIN_ROOT, "mcp"), join(plugin, "mcp"), "junction");
     installed.runtime.plugin.pluginRoot = plugin;
     const request = await installed.workflowRequest();
     const first = await client.validate(request);
@@ -236,11 +232,7 @@ describe("CodexSecurity finding validation", () => {
       execFileSync("git", ["init", "-q", repository]);
       const entry = join(repository, "ignored-pipe");
       await writeFile(join(repository, ".gitignore"), "ignored-pipe\n");
-      execFileSync(fixture.python, [
-        "-c",
-        "import os,sys; os.mkfifo(sys.argv[1])",
-        entry,
-      ]);
+      execFileSync("mkfifo", [entry]);
       const request = await fixture.workflowRequest();
       expect(await client.validate(request)).toMatchObject(assessment);
       expect(await client.validate(request)).toMatchObject(assessment);
