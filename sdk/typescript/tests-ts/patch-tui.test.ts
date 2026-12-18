@@ -2,11 +2,16 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
-import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import {
+  PatchTui,
+  runPatchTui,
+  type PatchSelection,
+} from "../src/patch-tui.js";
 import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -509,3 +514,55 @@ for (const color of [true, false]) {
     }
   });
 }
+
+test("short, narrow review keeps actions visible and wraps wide graphemes intact", async () => {
+  const items = findings(["high"]);
+  items[0]!.summary = "界👩‍💻".repeat(25);
+  const { app } = renderSelection(items);
+  Object.defineProperties(app.stdout, {
+    columns: { value: 40 },
+    rows: { value: 16 },
+  });
+  await update(() => app.stdout.emit("resize"));
+  for (const label of [
+    "FINDINGS",
+    "r toggle",
+    "Enter patch",
+    "q skip",
+    "Space toggle",
+  ])
+    expect(app.lastFrame()).toContain(label);
+  await press(app, "\t");
+  const frame = app.lastFrame()!;
+  expect(frame.split("\n").length).toBeLessThanOrEqual(16);
+  expect(frame).toContain("DETAILS");
+  expect(frame.match(/👩‍💻/gu)).toHaveLength(25);
+  expect(frame.match(/界/gu)).toHaveLength(25);
+});
+
+test.each(["q", "\x03", "i\x03"])(
+  "patch review distinguishes a skip from Ctrl+C even while editing (%j)",
+  async (keys) => {
+    const input = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode() {},
+      ref() {},
+      unref() {},
+    });
+    const output = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 80,
+      rows: 24,
+    });
+    const selection = runPatchTui("/work/project", findings(["high"]), {
+      stdin: input as unknown as NodeJS.ReadStream,
+      stdout: output as unknown as NodeJS.WriteStream,
+    });
+    input.write(keys);
+    if (keys === "q") await expect(selection).resolves.toBeNull();
+    else
+      await expect(selection).rejects.toMatchObject({
+        name: "ExitPromptError",
+      });
+  },
+);

@@ -1,7 +1,8 @@
 import { basename, relative } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
-import { fitCell, graphemes } from "./terminal-columns.js";
+import { fitCell, graphemes, wrapLine } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
@@ -151,7 +152,10 @@ export function renderScanHistory(
   options: RendererOptions = {},
 ): string {
   const color = options.color ?? true;
-  const width = Math.max(48, Math.min(options.columns ?? 96, 120));
+  const width = Math.max(
+    command === "list" ? 24 : 48,
+    Math.min(options.columns ?? 96, 120),
+  );
   const paint = (value: string, code: number): string =>
     color ? `\u001B[${code}m${value}\u001B[0m` : value;
   const dim = (value: string): string => paint(value, 90);
@@ -174,9 +178,16 @@ export function renderScanHistory(
     compare: "SCAN COMPARISON",
     "match-all": "MATCH RESULTS",
   };
+  // Only fold display text. Keep IDs and resume commands intact for copying.
+  const display = (line: string) =>
+    command === "list" && stringWidth(line) > width
+      ? wrapLine(stripVTControlCharacters(line), width)
+      : [line];
   const lines = [
     "",
-    `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
+    ...display(
+      `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
+    ),
     `  ${accent("━".repeat(width - 4))}`,
   ];
 
@@ -318,7 +329,9 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
+      ...display(
+        `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
+      ),
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -341,16 +354,17 @@ export function renderScanHistory(
         );
         if (ambiguous) wrap([repositoryPath], 4);
       } else {
-        lines.push(`  ${clean(scan["scanId"])}`);
+        const id = clean(scan["scanId"]);
+        lines.push(stringWidth(id) + 2 > width ? id : "  " + id);
         const summary = `${quantity(scan["findingCount"], "finding")}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
         const location = multipleRepositories ? scanRepository + separator : "";
         const line = `    ${started}${separator}${location}${summary}`;
         if (location && stringWidth(line) > width) {
-          lines.push(`    ${started}${separator}${summary}`);
+          lines.push(...display(`    ${started}${separator}${summary}`));
           wrap([scanRepository], 4);
         } else {
-          lines.push(line);
+          lines.push(...display(line));
         }
       }
       const updatedAt = scan["updatedAt"];
@@ -360,7 +374,9 @@ export function renderScanHistory(
         (options.now ?? Date.now()) - Date.parse(updatedAt) >=
           STALE_SCAN_MILLISECONDS
       ) {
-        lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
+        lines.push(
+          ...display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`),
+        );
         if (
           (scan["mode"] === "deep" || scan["mode"] === "standard") &&
           scan["recipeAvailable"] === true &&
