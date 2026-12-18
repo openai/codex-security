@@ -19,11 +19,7 @@ import {
   tenableReportFormat,
   tenableSourceRepository,
 } from "./tenable-findings.js";
-import {
-  readCrowdStrikeFindings,
-  crowdstrikeReportFormat,
-  crowdstrikeCheckout,
-} from "./crowdstrike-findings.js";
+import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import {
   readTenzaiFindings,
   tenzaiReportFormat,
@@ -82,12 +78,6 @@ export const LOCAL_ONLY_PROVIDERS = {
     read: (path: string, url = "", local?: LocalReaderContext) =>
       readTenableFindings(path, url, local?.references),
     checkout: tenableSourceRepository,
-  },
-  crowdstrike: {
-    name: "CrowdStrike",
-    format: crowdstrikeReportFormat,
-    read: readCrowdStrikeFindings,
-    checkout: crowdstrikeCheckout,
   },
   tenzai: {
     name: "Tenzai",
@@ -262,6 +252,14 @@ export async function readExternalFindings(
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
     return { findings: await read(path, sourceRepositoryUrl, local) };
   }
+  if (provider === "crowdstrike")
+    return {
+      findings: await readCrowdStrikeFindings(
+        path,
+        sourceRepositoryUrl,
+        target,
+      ),
+    };
   const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
   if (provider === "sonar") {

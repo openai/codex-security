@@ -99,6 +99,7 @@ async function fixture(
     loseResponse: false,
     brokenReadback: false,
     throttle: false,
+    mediaType: "application/json",
     catalogReads: 0,
     catalogHeaders: {} as Record<string, string>,
     sourceLookups: [] as string[],
@@ -116,7 +117,7 @@ async function fixture(
     import_environment_id: state.environmentId,
   });
   function json(response: ServerResponse, value: unknown, status = 200) {
-    response.writeHead(status, { "Content-Type": "application/json" });
+    response.writeHead(status, { "Content-Type": state.mediaType });
     response.end(JSON.stringify(value));
   }
   const server = createServer(async (incoming, response) => {
@@ -129,6 +130,17 @@ async function fixture(
           response,
           { error: { message: "Invalid Cloud account or token" } },
           401,
+        );
+      if (
+        state.mediaType !== "application/json" &&
+        (incoming.headers.accept !== state.mediaType ||
+          (incoming.method === "POST" &&
+            incoming.headers["content-type"] !== state.mediaType))
+      )
+        return json(
+          response,
+          { error: { message: "Unsupported representation" } },
+          406,
         );
       const url = new URL(incoming.url!, "http://localhost");
       if (url.pathname.endsWith("/repositories")) {
