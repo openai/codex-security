@@ -45,6 +45,7 @@ export interface ContractHelpers {
   ): Promise<{ path: string; sha256: string; bytes: number }[]>;
   requireSealedScanFile: ScanFileReader<string>;
   readSealedScanFile: ScanFileReader<Buffer>;
+  chainMarkdown(finding: Finding): string;
   readThreatModelExport(
     directory: string,
     signal?: AbortSignal,
@@ -62,6 +63,7 @@ export interface ContractHelpers {
     contents: Uint8Array,
   ): Promise<void>;
   parseCurrentFindings(input: unknown): ParsedFinding[];
+  chainReferences(finding: ParsedFinding): readonly object[];
   parseCanonicalScanDraft(input: {
     scanId?: string;
     manifest: Record<string, unknown>;

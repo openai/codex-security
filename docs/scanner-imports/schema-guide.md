@@ -102,16 +102,24 @@ readers also apply the Cloud size limit to the evidence they return.
 
 **Local workbench**
 
-Run this with the repository path from your preview. Add `--format json` to
-see the full evidence, all locations, the version and the assessment.
+Use the repository path from your preview:
 
 ```sh
 codex-security findings imported /path/to/project
 ```
 
-Check the source key, finding IDs, packages and locations. The scanner name
-can differ from the stored provider. For example, OpenGrep findings use
-the `semgrep` provider.
+Check the source key, finding ID, severity and title. The terminal also shows
+the reported packages, the first location, the primary reference and a separate
+file link when available. For Trivy and normalized Grype reports, the CLI groups
+findings by primary advisory when it can identify one.
+
+If the scanner reported installed, affected or fixed versions, check those
+alongside the package names. The CLI shows both the scanner and the stored
+provider when they differ, such as OpenGrep and `semgrep`. A rule ID used as
+a title can include a short scanner message.
+
+Add `--format json` for all locations and the full saved evidence. Each record
+includes `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
 
 **Both Cloud destinations**
 

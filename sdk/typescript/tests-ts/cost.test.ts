@@ -1,3 +1,4 @@
+import { ActivityObservations } from "../src/observed-activities.js";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { jsonLines, readJsonLines } from "./support/json.js";
@@ -203,6 +204,44 @@ async function workerSessionFixture() {
   return { home, usage, parent, worker };
 }
 
+function driveObservations(
+  home: string,
+  verify?: ActivityObservations["verifyDirectory"],
+) {
+  const repository = "C:/Work/Repo";
+  return {
+    repository,
+    activityObservations: new ActivityObservations(
+      home,
+      "scan-example",
+      repository,
+      verify,
+    ),
+  };
+}
+
+function onFirstSessionClose(
+  paths: string[],
+  afterClose: (path: string) => Promise<void>,
+) {
+  const pending = new Set(paths);
+  const open = filesystem.open;
+  return spyOn(filesystem, "open").mockImplementation(
+    async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const path = String(args[0]);
+      if (pending.delete(path)) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          await afterClose(path);
+        };
+      }
+      return handle;
+    },
+  );
+}
+
 function costTracker(
   home: string,
   options: Partial<
@@ -368,6 +407,26 @@ test.each([
     tracker.recordParentItem(completedMessage("anchor", "Finished the batch."));
     await tracker.refresh();
     expect(updates).toEqual(matched ? [later] : []);
+  },
+);
+
+test.each([true, false])(
+  "keeps a later command match after skipping its other signature (full first=%s)",
+  async (fullFirst) => {
+    const { parent, tracker, updates, accept, poll } = await parentReplay();
+    const current = scanProgress("validation", 1, 8);
+    const later = scanProgress("reporting", 1, 8);
+    const full = commandOutput(progressText(current));
+    tracker.recordParentItem(completedMessage("anchor", "Ready"));
+    accept("inspect", current, full);
+    await poll(
+      parent,
+      nativeCommand("inspect", fullFirst ? full : persistedCommandOutput),
+      nativeMessage("Ready"),
+      nativeCommand("inspect", fullFirst ? persistedCommandOutput : full),
+      nativeCommand("report", progressText(later)),
+    );
+    expect(updates).toEqual([later]);
   },
 );
 
@@ -840,6 +899,167 @@ describe("scan cost", () => {
 });
 
 describe("live scan cost tracking", () => {
+  test("keeps parent and worker usage at their first read boundary when capturing drive aliases", async () => {
+    const { home, parent, worker } = await workerSessionFixture();
+    const totals: number[] = [];
+    const tracker = costTracker(home, {
+      ...driveObservations(home, () => false),
+      onUsage: (usage) => totals.push(usage.input_tokens),
+    });
+    using _opening = onFirstSessionClose([parent, worker], (path) =>
+      appendRecord(
+        path,
+        legacyUsageRecord({ input_tokens: 300, output_tokens: 10 }),
+      ),
+    );
+    tracker.beginParentTurn();
+    tracker.start("scan-thread");
+    await tracker.stop();
+    expect(totals).toEqual([200, 600]);
+  });
+
+  test("saving drive aliases alone stops at the first unreadable log", async () => {
+    const { home } = await workerSessionFixture();
+    const tracker = costTracker(
+      home,
+      driveObservations(home, () => true),
+    );
+    try {
+      using opening = spyOn(filesystem, "open").mockRejectedValue(
+        Object.assign(new Error("Synthetic session read failure"), {
+          code: "EACCES",
+          syscall: "open",
+        }),
+      );
+      tracker.start(scanThreadId);
+      await expect(tracker.refresh()).rejects.toMatchObject({ code: "EACCES" });
+      expect(new Set(opening.mock.calls.map(([path]) => path)).size).toBe(1);
+    } finally {
+      await tracker.stop();
+    }
+  });
+
+  test("keeps a worker alias through archive handoff and late shell completion", async () => {
+    const { home, worker } = await workerSessionFixture();
+    const archive = await archivePath(home);
+    const activities: ScanActivity[] = [];
+    const tracker = costTracker(home, {
+      ...driveObservations(home, () => true),
+      onActivity: (activity) => activities.push(activity),
+    });
+    tracker.beginParentTurn();
+    await appendRecord(worker, {
+      timestamp: new Date().toISOString(),
+      type: "response_item",
+      payload: {
+        type: "local_shell_call",
+        call_id: "owned",
+        action: { command: ["type", "c:/WORK/Repo/Src/owned.ts"] },
+      },
+    });
+    using _opening = onFirstSessionClose([worker], (path) =>
+      filesystem.rename(path, archive),
+    );
+    tracker.start(scanThreadId);
+    await tracker.stop();
+    await appendRecord(archive, {
+      type: "response_item",
+      payload: { type: "local_shell_call_output", call_id: "owned" },
+    });
+    await tracker.refresh();
+    expect(activities.map(({ status, paths }) => [status, paths])).toEqual([
+      ["running", ["Src/owned.ts"]],
+      ["completed", ["Src/owned.ts"]],
+    ]);
+    const logs = await readScanLogs({
+      codexHome: home,
+      scanId: "scan-example",
+      threadId: scanThreadId,
+    });
+    expect(logs.events.flatMap((row) => row["paths"] ?? [])).toEqual([
+      "Src/owned.ts",
+    ]);
+  });
+
+  test("saves only current owned drive aliases and replays the originating call", async () => {
+    const { home, parent, worker, usage } = await workerSessionFixture();
+    const unrelated = await writeSession(home, "other-thread", usage);
+    const archived = await archivePath(home);
+    await filesystem.rename(
+      await writeScanWorker(home, "archived-worker", usage),
+      archived,
+    );
+    const checked: string[] = [];
+    const tracker = costTracker(
+      home,
+      driveObservations(home, (_repository, candidate) => {
+        checked.push(candidate);
+        return candidate === "c:/WORK/Repo";
+      }),
+    );
+    // Resume replays existing rows before the new local turn is launched.
+    await appendRecord(worker, {
+      ...shellCall("previous-turn", "type c:/WORK/Repo/Src/previous.ts"),
+      timestamp: new Date().toISOString(),
+    });
+    tracker.start("scan-thread");
+    await tracker.refresh();
+    expect(checked).toBeEmpty();
+    tracker.beginParentTurn();
+    const timestamp = new Date().toISOString();
+    for (const [file, id, prefix, time] of [
+      [parent, "parent", "c:/WORK/Repo", timestamp],
+      [worker, "owned", "c:/WORK/Repo", timestamp],
+      [worker, "sibling", "c:/Work/repo", timestamp],
+      [worker, "stale", "c:/WORK/Repo", "2020-01-01T00:00:00Z"],
+      [worker, "undated", "c:/WORK/Repo", undefined],
+      [archived, "archived", "c:/WORK/Repo", timestamp],
+      [unrelated, "unrelated", "c:/WORK/Repo", timestamp],
+    ] as const) {
+      await appendRecords(file, [
+        { ...shellCall(id, `type ${prefix}/Src/${id}.ts`), timestamp: time },
+        shellOutput(id, ""),
+      ]);
+    }
+    await tracker.stop();
+    expect(checked.sort()).toEqual(["c:/WORK/Repo", "c:/Work/repo"]);
+
+    const logs = await readScanLogs({
+      codexHome: home,
+      scanId: "scan-example",
+      threadId: "scan-thread",
+    });
+    expect(logs.events.flatMap((row) => row["paths"] ?? [])).toEqual([
+      "Src/owned.ts",
+    ]);
+    // Same call ID, different native row. A receipt must not bleed into it.
+    await appendRecord(
+      worker,
+      shellCall("owned", "type c:/WORK/Repo/unobserved.ts"),
+    );
+    const replayed: ScanActivity[] = [];
+    const replay = costTracker(home, {
+      ...driveObservations(home),
+      onActivity: (activity) => replayed.push(activity),
+    });
+    replay.start("scan-thread");
+    await replay.stop();
+    expect(
+      replayed
+        .filter((activity) => activity.id === "worker-thread:owned")
+        .map((activity) => [activity.status, activity.paths]),
+    ).toEqual([
+      ["running", ["Src/owned.ts"]],
+      ["completed", ["Src/owned.ts"]],
+      ["running", []],
+    ]);
+    expect(
+      replayed
+        .filter((activity) => activity.id !== "worker-thread:owned")
+        .flatMap((activity) => activity.paths),
+    ).toEqual([]);
+  });
+
   test("observes account limits and actual token measurement times from this scan", async () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, {});
