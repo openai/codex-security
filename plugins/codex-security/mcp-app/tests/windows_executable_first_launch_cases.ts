@@ -19,6 +19,7 @@ import { executablePathForSpawn } from "../src/executable-path.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import {
   bindCodexExecutable,
+  executor,
   verifyBoundCodexExecutable,
 } from "./support/deep-scan-executor-module.ts";
 
@@ -147,6 +148,55 @@ export function registerWorkerExecutableFirstLaunchTests() {
       },
     );
   }
+
+  test("canceling a Windows digest releases the worker before a pending read finishes", async (t) => {
+    const { executable } = await setup(t);
+    const controller = new AbortController();
+    const reason = new Error("canceled during digest");
+    const create = fs.createReadStream;
+    let stream: fs.ReadStream | undefined;
+    let pending = false;
+    const mock = t.mock.method(
+      fs,
+      "createReadStream",
+      (...args: Parameters<typeof create>) => {
+        if (args[0] !== executable || typeof args[1] === "string")
+          return create(...args);
+        stream = create(executable, {
+          ...args[1],
+          fs: {
+            open: fs.open,
+            close: fs.close,
+            read(fd, buffer, offset, length, position, done) {
+              fs.read(fd, buffer, offset, length, position, (...result) => {
+                // The stream cannot close until its current read returns.
+                pending = true;
+                controller.abort(reason);
+                setImmediate(() => {
+                  pending = false;
+                  done(...result);
+                });
+              });
+            },
+          },
+        });
+        return stream;
+      },
+    );
+    t.after(() => {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    });
+    syncBuiltinESMExports();
+    await assert.rejects(
+      executor.codexExecutableDigest(executable, controller.signal),
+      (error) => error === reason,
+    );
+    assert.ok(pending);
+    assert.ok(stream?.destroyed);
+    if (!stream.closed)
+      await new Promise<void>((resolve) => stream!.once("close", resolve));
+  });
 
   test(
     "cancellation during binding closes the active content stream",
