@@ -489,6 +489,45 @@ describe("multiscan", () => {
     }
   });
 
+  test("checks campaign output and repository links before creating files", async () => {
+    const { paths, source } = await repositoryFixture("source");
+    const external = join(paths.root, "external");
+    await mkdir(external);
+    const link = join(source.path, "redirect");
+    await linkDirectory(external, link);
+    const configured = options(paths, client(completeRun));
+    for (const outputDir of [
+      join(source.path, "results"),
+      join(link, "results"),
+      ...(process.platform === "win32" ? [] : [link + "/../escaped"]),
+    ]) {
+      await expect(
+        runMultiscan({ ...configured, outputDir }),
+      ).rejects.toThrow();
+      await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
+  test.each(["checkouts", ".supervisor", "artifacts"])(
+    "refuses a source below campaign %s before taking the lock",
+    async (managed) => {
+      const { paths, source } = await repositoryFixture(
+        join(managed, "repo"),
+        "repo",
+      );
+      const before = await readdir(paths.root);
+      await expect(
+        runMultiscan({
+          ...options(paths, client(completeRun)),
+          outputDir: paths.root,
+        }),
+      ).rejects.toThrow("protected scan root");
+      expect(await readdir(paths.root)).toEqual(before);
+      expect(git(source.path, "rev-parse", "HEAD")).toBe(source.revision);
+    },
+  );
+
   test("reclaims an interrupted lock recovery after expiry", async () => {
     const { paths } = await repositoryFixture("interrupted");
     const lock = join(paths.output, ".lock");
@@ -845,7 +884,7 @@ describe("multiscan", () => {
     }) as typeof originalLstat);
     await expect(
       runMultiscan(options(paths, client(completeRun))),
-    ).rejects.toThrow("symbolic links");
+    ).rejects.toThrow(/symbolic links|not a directory/u);
     expect(await readdir(external)).toEqual([]);
   });
 

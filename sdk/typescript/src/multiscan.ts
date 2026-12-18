@@ -70,6 +70,7 @@ import {
   canonicalConfigPath,
   acquireSqliteExecutionLock,
   requirePrivateOutputDirectory,
+  requireOutputOutsideRepositories,
   requireSecureOutputAncestry,
   resolvePluginPath,
   resolveScanOutputPath,
@@ -292,7 +293,6 @@ export async function runMultiscan(
       "Bulk scans do not support diff or working-tree scopes because their checkouts are clean, shallow snapshots. Use repository or path scopes instead.",
     );
   }
-  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -303,9 +303,13 @@ export async function runMultiscan(
   const worktrees = await Promise.all(
     localSources.map((source) => gitProtectionRoots(source, options.signal)),
   );
+  const protectedSources = [...localSources, ...worktrees.flat()];
+  const requestedOutput = await resolveScanOutputPath(
+    options.outputDir,
+    (link) => requireOutputOutsideRepositories(protectedSources, link),
+  );
   const executableRoots = (output: string) => [
-    ...localSources,
-    ...worktrees.flat(),
+    ...protectedSources,
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
@@ -342,7 +346,33 @@ export async function runMultiscan(
     if (!manifest?.isFile())
       throw new Error("Bulk recovery requires an existing campaign manifest.");
   }
-  const output = await ensureOutputDirectory(requestedOutput);
+  // A campaign can contain local sources alongside its managed files. Check
+  // each path the supervisor creates or cleans up before taking either lock.
+  const existing = await ensureOutputDirectory(requestedOutput, false).catch(
+    nullIfMissingFile,
+  );
+  const destination =
+    existing ?? (await validateOutputDir(requestedOutput, true))!;
+  for (const name of [
+    ".supervisor",
+    ".lock",
+    "manifest.json",
+    "results.jsonl",
+    "artifacts",
+    "checkouts",
+    "recovery-checkouts",
+  ]) {
+    requireOutputOutsideRepositories(
+      protectedSources,
+      join(requestedOutput, name),
+    );
+    if (requestedOutput !== destination)
+      requireOutputOutsideRepositories(
+        protectedSources,
+        join(destination, name),
+      );
+  }
+  const output = existing ?? (await ensureOutputDirectory(destination));
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
   const unlock = await acquireLock(output);
   let pluginWorkspace: string | undefined;
@@ -1342,7 +1372,6 @@ async function inspectLease(
   const { pid, ownerId, hostname: host, processStartedAt } = identity;
   if (!isSafeNonNegativeInteger(pid) || pid === 0) throw invalid();
   const fields = Object.keys(identity).length;
-  const expired = Date.now() - modifiedAt > LOCK_LEASE_MS;
   if (
     fields === 4 &&
     typeof ownerId === "string" &&
@@ -1353,10 +1382,13 @@ async function inspectLease(
       pid === process.pid &&
       host === hostname() &&
       processStartedAt === performance.timeOrigin;
-    return { owner, stale: expired && !sameProcess };
+    return {
+      owner,
+      stale: !sameProcess && Date.now() - modifiedAt > LOCK_LEASE_MS,
+    };
   }
 
-  // Legacy leases only recorded a process ID.
+  // Legacy locks recorded only the process ID.
   if (fields !== 1) throw invalid();
   try {
     process.kill(pid, 0);
@@ -1401,6 +1433,7 @@ async function recoverLease(
     await rm(recoveryPath, { force: true });
     throw error;
   }
+  // Do not recursively delete unrelated files that arrived during recovery.
   await rm(join(stale, ".recovering"));
   if (expectedOwner !== undefined) await rm(join(stale, "owner.json"));
   await rmdir(stale);
