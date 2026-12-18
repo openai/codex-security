@@ -8,12 +8,12 @@ import {
   assembleExploitabilityReport,
   completedVulnerability,
   type AnalyzerBatch,
-} from "../../src/exploitability/check-output.js";
-import type { ExploitabilityAnalysis } from "../../src/exploitability/report/schema.js";
+} from "../../src/validation/check-output.js";
+import type { ExploitabilityAnalysis } from "../../src/validation/report/schema.js";
 import type {
   DependencyReviewReference,
   ReviewedDependencyUse,
-} from "../../src/exploitability/reachability.js";
+} from "../../src/validation/reachability.js";
 type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
 type DependencyCoverageDisposition = Coverage["dispositions"][number];
 type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
@@ -328,9 +328,7 @@ export async function checkReportSchema(report: unknown) {
   expect(
     await runCli(
       ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
+      dependencies(),
     ),
     stderr.text(),
   ).toBe(0);

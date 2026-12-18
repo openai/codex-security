@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import {
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import {
   partialSearch,
   variantReport,
