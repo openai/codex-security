@@ -44,6 +44,13 @@ directly from the plugin. The skill needs a host that can run independent
 agents in isolated workspaces. It requires no Codex Security CLI installation.
 The skill starts with three independent candidates by default. You can ask for
 a different count. Later rounds use one solver.
+
+Each solver and reviewer starts with a fresh conversation. Reviewers see only
+their assigned patch. The judge compares the submissions after all reviews
+arrive. Later solvers receive completed round results without agent transcripts.
+The skill stops if the host cannot prevent agents from discovering one another
+or accessing each other's conversations and workspaces.
+
 You get the reviewed diff, PR description and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
 
