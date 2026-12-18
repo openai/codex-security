@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -236,65 +237,97 @@ test(
   nativeTestTimeoutMs,
 );
 
-test("returns the workbench's final rendering when it replaces the draft during completion", async () => {
-  const { root, repo, home, scanDir, environment } = await caller();
-  const workspace = join(root, "private");
-  await mkdir(workspace);
-  const render = "# Final workbench report\n";
-  await using client = TestClient.withDependencies({
-    ...scanRuntimeDependencies(home, scanDir),
-    environment: { ...environment, CODEX_API_KEY: "synthetic-key" },
-    canRunDirectDeepScan: () => true,
-    prepareRuntime: async () => ({
-      ...preparedRuntime(home),
-      bootstrapWorkspace: workspace,
-    }),
-    createCodex: codexFactory(() => {
-      throw new Error("unexpected parent turn");
-    }),
-    async *runDeepScan(options) {
-      const env = options.codexOptions.env!;
-      expect(options.pluginRoot).toBe(PLUGIN_ROOT);
-      expect(env).toMatchObject({
-        CODEX_SECURITY_REPOSITORY: repo,
-        CODEX_SECURITY_SCAN_DIR: scanDir,
-        CODEX_SECURITY_SCAN_ID: options.scanId,
-      });
-      const shell = env["CODEX_SECURITY_PLUGIN_ROOT"]!;
-      if (process.platform === "win32") {
-        expect(dirname(shell)).toBe(workspace);
-        const skill = join("skills", "security-scan", "SKILL.md");
-        expect(await readFile(join(shell, skill))).toEqual(
-          await readFile(join(PLUGIN_ROOT, skill)),
-        );
-        const override = options.codexOptions.configOverrides!.find((x) =>
-          x.startsWith("permissions.codex_security_scan.filesystem="),
-        );
-        expect(parseToml(override!)).toMatchObject({
-          permissions: {
-            codex_security_scan: { filesystem: { [shell]: { ".": "read" } } },
-          },
+test.each([undefined, false])(
+  "Deep Scan uses the expected plugin and final workbench report with chaining=%p",
+  async (chaining) => {
+    const { root, repo, home, scanDir, environment } = await caller();
+    const workspace = join(root, "private");
+    await mkdir(workspace);
+    const render = "# Final workbench report\n";
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(home, scanDir),
+      environment: { ...environment, CODEX_API_KEY: "synthetic-key" },
+      canRunDirectDeepScan: () => true,
+      prepareRuntime: async () => ({
+        ...preparedRuntime(home),
+        bootstrapWorkspace: workspace,
+      }),
+      createCodex: codexFactory(() => {
+        throw new Error("unexpected parent turn");
+      }),
+      async *runDeepScan(options) {
+        const env = options.codexOptions.env!;
+        expect(options.pluginRoot).toBe(PLUGIN_ROOT);
+        expect(env).toMatchObject({
+          CODEX_SECURITY_REPOSITORY: repo,
+          CODEX_SECURITY_SCAN_DIR: scanDir,
+          CODEX_SECURITY_SCAN_ID: options.scanId,
         });
-      } else expect(shell).toBe(PLUGIN_ROOT);
-      await copyCompletedScan(root, "deep");
-      yield* completedEvents("owner");
-    },
-    async runWorkbench(_, args, input) {
-      if (args[0] === "complete-scan")
-        await writeFile(join(scanDir, "report.md"), render);
-      return mockWorkbench(args, input);
-    },
-  });
-  const started = mock();
-  const result = await client.run(repo, {
-    mode: "deep",
-    onScanStarted: started,
-  });
-  expect(started).toHaveBeenCalledTimes(1);
-  expect(result.reportPath).toBe(join(scanDir, "report.md"));
-  expect(result.turnResult.finalResponse).toBe(render);
-  expect(result.toJSON()["turn"]).toMatchObject({ finalResponse: render });
-});
+        const shell = env["CODEX_SECURITY_PLUGIN_ROOT"]!;
+        if (process.platform === "win32" || chaining === false) {
+          expect(dirname(shell)).toBe(workspace);
+          const skill = join("skills", "security-scan", "SKILL.md");
+          expect(await readFile(join(shell, skill))).toEqual(
+            await readFile(join(PLUGIN_ROOT, skill)),
+          );
+          const override = options.codexOptions.configOverrides!.find((x) =>
+            x.startsWith("permissions.codex_security_scan.filesystem="),
+          );
+          expect(parseToml(override!)).toMatchObject({
+            permissions: {
+              codex_security_scan: { filesystem: { [shell]: { ".": "read" } } },
+            },
+          });
+        } else expect(shell).toBe(PLUGIN_ROOT);
+        expect(options.prompt).not.toMatch(/chaining|chain-findings/iu);
+        const mirror = "skills/security-references/assets";
+        for (const root of [shell, join(shell, mirror)]) {
+          expect(existsSync(join(root, "references/chain-findings.md"))).toBe(
+            chaining !== false,
+          );
+        }
+        expect(
+          await readFile(join(shell, mirror, "references/core-scan.md")),
+        ).toEqual(await readFile(join(shell, "references/core-scan.md")));
+        for (const [file, retained] of [
+          ["references/core-scan.md", "validate-scan-findings.md"],
+          ["skills/finding-discovery/SKILL.md", "root_control"],
+          [
+            "skills/security-diff-scan/references/compact-phases.md",
+            "record_codex_security_discovery_candidates",
+          ],
+        ] as const) {
+          const workflow = await readFile(join(shell, file), "utf8");
+          expect(workflow).toContain(retained);
+          expect(workflow.includes("chain-findings.md")).toBe(
+            chaining !== false,
+          );
+          if (chaining === false)
+            expect(workflow).not.toMatch(
+              /chaining|vulnerability chains|unmet prerequisites/iu,
+            );
+        }
+        await copyCompletedScan(root, "deep");
+        yield* completedEvents("owner");
+      },
+      async runWorkbench(_, args, input) {
+        if (args[0] === "complete-scan")
+          await writeFile(join(scanDir, "report.md"), render);
+        return mockWorkbench(args, input);
+      },
+    });
+    const started = mock();
+    const result = await client.run(repo, {
+      mode: "deep",
+      chaining,
+      onScanStarted: started,
+    });
+    expect(started).toHaveBeenCalledTimes(1);
+    expect(result.reportPath).toBe(join(scanDir, "report.md"));
+    expect(result.turnResult.finalResponse).toBe(render);
+    expect(result.toJSON()["turn"]).toMatchObject({ finalResponse: render });
+  },
+);
 
 test("Bun Deep Scans retain the parent route and managed Node configuration", async () => {
   const paths = await caller();

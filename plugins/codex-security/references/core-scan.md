@@ -15,6 +15,10 @@ Include any caller-supplied rendered investigation time allowance unchanged amon
 7. Follow the caller’s validation handoff if supplied. Otherwise [validate each distinct candidate](validate-scan-findings.md) against the source.
 8. Assemble `scope`, `threatModel`, `findings`, and `reviewState` following `final-report.md` and `schemas/tools/scan-draft.schema.json`. Follow `finding-detail-fields.md` for rich evidence and narrative fields. Preserve genuine findings, source provenance, supplied assumptions, exclusions, pending work, and uncertainty. Examples under `examples/completed-scan/` illustrate shape, not values to copy.
 
+<!-- finding-chains -->
+9. Once all assigned reviews return and the full draft from step 8 is ready, save it as a checkpoint (`complete: false`). If it contains findings or promising leads, open [Construct vulnerability chains](chain-findings.md). Give one focused investigator their titles, summaries and locations plus the guide as a fresh assignment under the same scope, security context and allowance. Ask only for new, stronger attacks with a complete reproduction in each summary. Do this yourself if delegation is unavailable. Apply steps 6–8 to the additions. `record_codex_security_scan_draft` retains the saved findings. Send only the additions in its final `findings` array (`[]` if none). For a file handoff, append them to the saved findings.
+<!-- /finding-chains -->
+
 Keep discovery, validation, and attack-path reasoning within this one self-contained audit; do not invoke separate phase skills or add ranking phases, per-file ledgers, separate phase worker pools, or receipt files.
 
 When the assigned reviews have returned, reconcile their evidence and submit the result; retain concrete unfinished questions at a user limit. Resume an idle worker with `followup_task` when available; `send_message` alone does not start a new turn. Wait only for assigned work that remains pending.

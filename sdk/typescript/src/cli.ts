@@ -1667,6 +1667,7 @@ const scanPreflightOutput = z.looseObject({
   repository: z.string(),
   target: resolvedTargetSchema,
   mode: ScanSettingsSchema.shape.mode.unwrap(),
+  chaining: ScanSettingsSchema.shape.chaining,
   model: z.string(),
   reasoningEffort: z.string(),
   modelProvider: z.string().optional(),
@@ -6269,6 +6270,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         leads: optionalRepeatedValue("--leads").describe(
           "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
         ),
@@ -6965,6 +6967,7 @@ export async function main(
         knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
           "Read shared security docs for every component.",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         scanPromptFile: "Append instructions from FILE to every scan.",
         postScanPromptFile: POST_SCAN_PROMPT_OPTION,
         ...modelOptions("Model for planning and component scans.").shape,
@@ -7270,6 +7273,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "Default scan mode for repositories without a CSV mode.",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         scanPromptFile: "Append instructions from FILE to every scan.",
         validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
           "Replace final validation with FILE for every standard scan.",
@@ -7355,7 +7359,7 @@ export async function main(
             outputDir = settings.outputDir;
           }
           const scanOptionsByMode =
-            project === undefined
+            project === undefined && settings.chaining === undefined
               ? undefined
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
