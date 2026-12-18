@@ -122,9 +122,11 @@ function clean(value: unknown): string {
 
 const severityOrder = Object.keys(SEVERITY_COLORS);
 function bySeverity(a: string, b: string) {
+  const aRank = severityOrder.indexOf(a.toUpperCase());
+  const bRank = severityOrder.indexOf(b.toUpperCase());
   return (
-    severityOrder.indexOf(a.toUpperCase()) -
-    severityOrder.indexOf(b.toUpperCase())
+    (aRank < 0 ? severityOrder.length : aRank) -
+    (bRank < 0 ? severityOrder.length : bRank)
   );
 }
 function quantity(count: unknown, noun: string, suffix = "s") {
