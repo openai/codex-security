@@ -67,7 +67,7 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
     const size = typeof reported === "string" ? Number(reported) : reported;
     if (typeof size === "number" && size > values.length)
       throw new Error(
-        "Endor list.objects contains fewer findings than the summary reports. Supply a complete export or an explicitly selected array.",
+        `Endor list.objects contains fewer findings (${values.length}) than the summary reports (${size}). Supply a complete export or an explicitly selected array.`,
       );
   }
   if (values.length) return values;
