@@ -17,6 +17,13 @@ With a resolved dependency and a second distinct lead, the CLI saves both review
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
 
+On Desktop, enabling **Dependencies** includes this chain check in the
+Standard scan's attack-path review. The report explains how the issues
+connect or why the reviewer ruled out a chain. If a check is blocked, the
+report names the path that remains unverified and what evidence is missing.
+If the scanner can't tell whether an advisory applies to an installed version,
+it saves the version and advisory together so you can check that comparison.
+
 ## Export matches for review
 
 To see which advisories match without calling a model, export them as SARIF.
