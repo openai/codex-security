@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
 import { optionalText } from "./scan-text";
@@ -363,6 +364,7 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
+  const instructions = instructionDigest();
   await recheckScanTarget(db, selected, () => inspect(db, setup, before));
   let scanDir: string | undefined;
   try {
@@ -409,6 +411,7 @@ async function start(
         insertWorkspace(db, submission, args.validationProjectJson);
       scanDir = createScanDirectory(args.scanRoot, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,

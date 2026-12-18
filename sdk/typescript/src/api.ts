@@ -229,7 +229,12 @@ import {
   type PreparedKnowledgeBase,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
-import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
+import {
+  scanInputIdentity,
+  saveScanKnowledge,
+  deepModelFileInputs,
+  validateDeepModelFileInputs,
+} from "./scan-inputs.js";
 import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
@@ -2608,7 +2613,7 @@ export class CodexSecurity {
           ? await pluginCapabilities(shellPluginRoot)
           : undefined;
       const standard = standardCapabilities?.["standardScanHandoff"] === 1;
-      const discoveryPrompt =
+      const customDiscovery =
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
@@ -2616,7 +2621,7 @@ export class CodexSecurity {
               skillName,
               standard,
             );
-      if (discoveryPrompt !== undefined)
+      if (customDiscovery !== undefined)
         session.sessionConfig = await customValidationConfig(
           resolveCodexProfile(session.sessionConfig),
           runtime.plugin.installedRoot,
@@ -2933,12 +2938,19 @@ export class CodexSecurity {
             ? cyberAccessProgram
             : undefined,
       };
+      if (mode === "deep" && !hosted && !resumeRegistration)
+        Object.assign(recipe.scanInputs, {
+          modelFileInputs: await deepModelFileInputs(
+            workerRuntimeConfig,
+            signal,
+          ),
+        });
       const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
           : await workbench(
-              workbenchOptions,
+              { ...workbenchOptions, instructionRoot: shellPluginRoot },
               scanRegistrationArgs(repo, scanDir, {
                 archiveExisting: options.archiveExisting === true,
                 parentScanId: options.parentScanId,
@@ -2946,6 +2958,7 @@ export class CodexSecurity {
               JSON.stringify({
                 scanId: requestedScanId,
                 recipe,
+                customValidationSources: customDiscovery?.sourceDigests,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
                 packageVersion: VERSION,
@@ -3017,6 +3030,8 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
+      const pendingBudgetStop =
+        resumeRegistration?.["pendingBudgetStop"] === true;
       if (options.resumeScanId !== undefined) {
         const savedRecipe = registration["recipe"];
         if (
@@ -3055,6 +3070,16 @@ export class CodexSecurity {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
         const savedInputs = savedRecipe["scanInputs"];
+        if (
+          mode === "deep" &&
+          registration["sealedProducerVersion"] === undefined &&
+          !pendingBudgetStop
+        )
+          await validateDeepModelFileInputs(
+            savedInputs,
+            workerRuntimeConfig,
+            signal,
+          );
         if (
           savedRecipe["dependencySourcesSha256"] !==
           recipe.dependencySourcesSha256
@@ -3297,7 +3322,7 @@ export class CodexSecurity {
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
-      if (resumeRegistration?.["pendingBudgetStop"] === true) {
+      if (pendingBudgetStop) {
         // The workbench already bound the stop to its original cost. Finish
         // publication before another turn or a new usage reading can intervene.
         const completion = await workbench(
@@ -3833,7 +3858,7 @@ export class CodexSecurity {
           knowledgeBase !== null,
           userContext,
           hosted || options.maxCostUsd !== undefined || leadTeam !== undefined,
-          discoveryPrompt,
+          customDiscovery?.prompt,
           modelProvider,
           options.ownerSuggestions,
           severityRubric,
