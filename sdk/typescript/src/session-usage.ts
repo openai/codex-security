@@ -553,11 +553,13 @@ const PERSISTED_OUTPUT_GAP =
 // This signature mirrors that representation; emitted diagnostics stay intact.
 const PERSISTED_COMMAND_OUTPUT_BYTES = 64 * 1024;
 const PERSISTED_OUTPUT_GAP_BYTES = Buffer.byteLength(PERSISTED_OUTPUT_GAP);
-const PERSISTED_FRAGMENT_BYTES =
-  PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES;
-const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(PERSISTED_FRAGMENT_BYTES / 2);
+const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(
+  (PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES) / 2,
+);
 const PERSISTED_COMMAND_SUFFIX_BYTES =
-  PERSISTED_FRAGMENT_BYTES - PERSISTED_COMMAND_PREFIX_BYTES;
+  PERSISTED_COMMAND_OUTPUT_BYTES -
+  PERSISTED_OUTPUT_GAP_BYTES -
+  PERSISTED_COMMAND_PREFIX_BYTES;
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -659,24 +661,24 @@ export function streamedProgressItem(
 
 function nativeProgressItem(value: unknown) {
   if (!isRecord(value)) return null;
+  let kind: ProgressItem["kind"];
+  let text: string;
+  let command: string[] | undefined;
   if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
-    const text = sessionContentText(value["content"], ["Text"], "");
-    return {
-      signature: progressSignature("message", text),
-      updates: scanProgressUpdatesFromText(text),
-    };
-  }
-  if (
-    value["type"] !== "CommandExecution" ||
-    typeof value["aggregated_output"] !== "string" ||
-    !Array.isArray(value["command"]) ||
-    !value["command"].every((arg) => typeof arg === "string")
-  )
-    return null;
-  const { aggregated_output: text, command } = value;
+    kind = "message";
+    text = sessionContentText(value["content"], ["Text"], "");
+  } else if (
+    value["type"] === "CommandExecution" &&
+    typeof value["aggregated_output"] === "string" &&
+    Array.isArray(value["command"]) &&
+    value["command"].every((arg): arg is string => typeof arg === "string")
+  ) {
+    kind = "command";
+    text = value["aggregated_output"];
+    command = value["command"];
+  } else return null;
   let progressText = text;
-  // If an accessor changed the value, preserve the native conversion error.
-  if (typeof text !== "string" || text.includes(PERSISTED_OUTPUT_GAP)) {
+  if (kind === "command") {
     const bytes = Buffer.from(text);
     // Native UTF-8 boundary adjustment can shorten each fragment by up to
     // three bytes. An earlier literal sentinel is ordinary command output.
@@ -699,7 +701,7 @@ function nativeProgressItem(value: unknown) {
     }
   }
   return {
-    signature: progressSignature("command", text, command),
+    signature: progressSignature(kind, text, command),
     updates: scanProgressUpdatesFromText(progressText),
   };
 }

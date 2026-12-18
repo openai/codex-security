@@ -3,15 +3,14 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type {
-  ExternalFinding,
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   locationLine,
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   readScannerJson,
   record,
   repositoryFilePath,
@@ -228,7 +227,7 @@ export async function readCrowdStrikeFindings(
       }),
     );
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ rule, detection }) => {
       const kind =
@@ -236,50 +235,46 @@ export async function readCrowdStrikeFindings(
       const reason = text(detection["reason"]);
       const recommendation = text(detection["recommendation"]);
       const file = detectionPath(detection, scan);
-      return validateExternalEvidence(
-        {
-          title: requiredText(rule["rule_name"], "CrowdStrike rule_name"),
-          severity: scannerSeverity(text(rule["severity"])?.toLowerCase()),
-          description: joined(text(rule["description"]), reason),
-          locations: [{ path: file, line: detectionLine(detection) }],
-          source_scan_id: text(document["scan_uuid"]),
-          // Typed IaC and secret details must name their source repository.
-          details: repositoryUrl && {
-            kind,
-            repository: { url: repositoryUrl },
-            rule: {
-              id: text(rule["rule_uuid"]),
-              name: text(rule["rule_name"]),
-            },
-            configuration:
-              kind === "iac"
-                ? {
-                    platform: text(rule["platform"]),
-                    cloud_platform: text(rule["cloud_provider"]),
-                    expected: recommendation,
-                    actual: reason,
-                  }
-                : null,
-            remediation_instructions: joined(
-              recommendation,
-              text(detection["module_remediation"]),
-            ),
-            scanner_origin: version
-              ? `CrowdStrike FCS CLI ${version}`
-              : "CrowdStrike FCS CLI",
+      return {
+        title: requiredText(rule["rule_name"], "CrowdStrike rule_name"),
+        severity: scannerSeverity(text(rule["severity"])?.toLowerCase()),
+        description: joined(text(rule["description"]), reason),
+        locations: [{ path: file, line: detectionLine(detection) }],
+        source_scan_id: text(document["scan_uuid"]),
+        // Typed IaC and secret details must name their source repository.
+        details: repositoryUrl && {
+          kind,
+          repository: { url: repositoryUrl },
+          rule: {
+            id: text(rule["rule_uuid"]),
+            name: text(rule["rule_name"]),
           },
-          source_data: structuredClone({
-            format: crowdstrikeReportFormat,
-            fcs_version: version,
-            ...(repositoryUrl && { repository_url: repositoryUrl }),
-            ...(scan !== undefined && { git_scan: scan }),
-            rule,
-            detection,
-          }),
-        } satisfies Pick<ExternalFinding["evidence"], "title" | "severity"> &
-          Record<string, unknown>,
-        "local",
-      );
+          configuration:
+            kind === "iac"
+              ? {
+                  platform: text(rule["platform"]),
+                  cloud_platform: text(rule["cloud_provider"]),
+                  expected: recommendation,
+                  actual: reason,
+                }
+              : null,
+          remediation_instructions: joined(
+            recommendation,
+            text(detection["module_remediation"]),
+          ),
+          scanner_origin: version
+            ? `CrowdStrike FCS CLI ${version}`
+            : "CrowdStrike FCS CLI",
+        },
+        source_data: structuredClone({
+          format: crowdstrikeReportFormat,
+          fcs_version: version,
+          ...(repositoryUrl && { repository_url: repositoryUrl }),
+          ...(scan !== undefined && { git_scan: scan }),
+          rule,
+          detection,
+        }),
+      };
     },
     ({ rule, detection }) =>
       stableId("crowdstrike", [

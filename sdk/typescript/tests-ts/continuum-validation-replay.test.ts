@@ -97,15 +97,20 @@ function scoringFixture() {
   };
 }
 
-test("a trailing empty signal slot preserves a linked score", async () => {
-  const { fake, score } = scoringFixture();
+test("a linked score skips empty signal slots but still validates explicit nulls", async () => {
+  const { fake, score, signal } = scoringFixture();
+  const signals = [signal];
+  score.body.prevalidationSignals.signals = signals;
   const expected = await validate(fake);
-  score.body.prevalidationSignals.signals.length += 1;
+  signals.length += 1;
 
   const result = await validate(fake);
   expect(result.disposition).toBe("reportable");
   expect(result.record?.scoringArtifactId).toBe(scoreId);
   expect(result.record?.reasons).toEqual(expected.record?.reasons);
+
+  signals[signals.length - 1] = null;
+  expect((await validate(fake)).record?.scoringArtifactId).toBeUndefined();
 });
 
 test("a launcher can derive impact after its preconditions are read", async () => {

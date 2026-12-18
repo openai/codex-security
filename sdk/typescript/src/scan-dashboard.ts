@@ -112,7 +112,6 @@ interface ScanDashboardOptions {
 
 interface TimedScanActivity extends ScanActivity {
   recordedAt: number;
-  rendered?: { width: number; icon?: string; lines: DashboardActivityLine[] };
 }
 
 interface ComponentView {
@@ -181,6 +180,10 @@ export class ScanDashboard {
   #showComponent = false;
   #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
+  readonly #activityCache = new WeakMap<
+    TimedScanActivity,
+    { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
+  >();
   readonly #details: (ScanSessionEvent & { recordedAt: number })[] = [];
   #detailsCache: {
     width: number;
@@ -654,42 +657,42 @@ export class ScanDashboard {
           isFileInventory(entry) &&
           isFileInventory(activity)),
     );
-    const replacing = existing >= 0;
-    const recordedAt = replacing
-      ? this.#activities[existing]!.recordedAt
-      : this.#options.clock.now();
-    const entry = { ...activity, recordedAt, rendered: undefined };
+    const previous = this.#activities[existing];
+    const recordedAt = previous?.recordedAt ?? this.#options.clock.now();
+    const entry = { ...activity, recordedAt };
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
       const rows = (entries: TimedScanActivity[]) =>
         this.#summaryLines(width, entries).length;
-      // Measuring the new entry can trigger another update to the same activity.
       const newRows = rows([entry]);
-      const change = replacing
-        ? newRows - rows([this.#activities[existing]!])
-        : newRows;
-      if (!replacing) this.#scrollOffset += change;
-      else if (change) {
-        // A replacement above the viewport leaves its distance from the end intact.
-        const after = rows(this.#activities.slice(existing + 1));
-        const visible = this.#scrollOffset + this.#activityRows() - after;
-        if (visible > 0) {
-          const delta = Math.max(change, -visible);
-          this.#scrollOffset = Math.max(0, this.#scrollOffset + delta);
+      if (!previous) {
+        // Count the append before evicting the oldest entry.
+        this.#scrollOffset += newRows;
+      } else {
+        const change = newRows - rows([previous]);
+        if (change) {
+          const rowsAfter = rows(this.#activities.slice(existing + 1));
+          const topFromEnd = this.#scrollOffset + this.#activityRows();
+          if (rowsAfter < topFromEnd) {
+            // Changes above the viewport move its index but not its distance from the end.
+            this.#scrollOffset = Math.max(
+              0,
+              this.#scrollOffset + Math.max(change, rowsAfter - topFromEnd),
+            );
+          }
         }
       }
     }
-    if (replacing) this.#activities[existing] = entry;
+    if (previous) this.#activities[existing] = entry;
     else this.#activities.push(entry);
     if (this.#activities.length > MAX_HISTORY_ENTRIES) this.#activities.shift();
     this.#scheduleRefresh();
   }
 
   public recordDetails(session: ScanSessionEvent): void {
-    const previousRows =
-      this.#view === "details" && this.#scrollOffset !== 0
-        ? this.#activityLines(this.#width()).length
-        : 0;
+    const scrolled = this.#view === "details" && this.#scrollOffset !== 0;
+    const detailRows = () => this.#activityLines(this.#width()).length;
+    const previousRows = scrolled ? detailRows() : 0;
     const timestamp = session.event["timestamp"];
     const recordedAt =
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
@@ -706,15 +709,9 @@ export class ScanDashboard {
     if (index + 1 < (this.#detailsCache?.count ?? 0)) {
       this.#detailsCache = null;
     }
-    if (this.#view === "details") {
-      if (this.#scrollOffset !== 0) {
-        this.#scrollOffset += Math.max(
-          0,
-          this.#activityLines(this.#width()).length - previousRows,
-        );
-      }
-      this.#scheduleRefresh();
-    }
+    if (scrolled)
+      this.#scrollOffset += Math.max(0, detailRows() - previousRows);
+    if (this.#view === "details") this.#scheduleRefresh();
   }
 
   public scroll(lines: number): void {
@@ -768,13 +765,15 @@ export class ScanDashboard {
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    const history = this.#activityLines(width);
-    history.groups.push(details);
-    history.length += details.length;
+    let history = this.#activityLines(width);
+    if (details.length > 0) history = history.concat(details);
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
-    const first = maximumOffset - this.#scrollOffset;
-    const activity = sliceHistory(history, first, first + activityRows);
+    const first = Math.max(
+      0,
+      history.length - activityRows - this.#scrollOffset,
+    );
+    const activity = history.slice(first, first + activityRows);
     if (activity.length === 0) {
       activity.push({
         text: `  [${formatLocalTime(this.#options.clock.now())}] · Waiting for ${this.#view === "details" ? "session events" : publication ? "publication activity" : verification ? "verification activity" : "scan activity"}…`,
@@ -796,52 +795,6 @@ export class ScanDashboard {
     }
     if (this.#options.componentName !== undefined)
       scrollStatus = `Esc components · ${scrollStatus}`;
-    const header = this.#frameTitle(publication, verification);
-    const lines: (string | DashboardActivityLine)[] = [header.title];
-    if (availableRows > 0) lines.push(divider);
-    for (let i = 0; i < activity.length; i++) lines.push(activity[i]!);
-    if (availableRows >= 0) lines.push(divider);
-    const budget = this.#budget;
-    if (findingProgress) {
-      const progress = this.#publicationProgress;
-      lines.push(
-        `  STAGE     ${this.#stage}`,
-        `  FINDINGS  ${progress ? ratio(progress) + " processed" : "waiting for findings"}`,
-      );
-    } else {
-      if (header.mode !== "deep") {
-        const count = this.#files && scanProgressCount(this.#files);
-        const reviews = count?.label === "reviews";
-        let files = "waiting for inventory";
-        if (count)
-          files =
-            reviews || count.completed > 0
-              ? `${ratio(count)} ${reviews ? "completed" : "reviewed"}`
-              : `${formatCount(count.total)} in scope`;
-        lines.push(
-          `  STAGE    ${this.#stage}`,
-          `  ${reviews ? "REVIEWS" : "FILES  "}  ${files}`,
-        );
-      }
-      for (let i = 0; i < footer.length; i++) lines.push(footer[i]!);
-      if (budget)
-        lines.push(
-          budgetField(budget.input, width),
-          width < 54
-            ? budget.error.replace("Enter a finite total", "Total must be") ||
-                "Enter blank/Esc keeps limit"
-            : `           ${budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
-        );
-    }
-    lines.push(
-      budget && width < 45
-        ? "Enter apply · Ctrl+C exit"
-        : `  TIME     ${time}  ·  ${budget ? "Enter to apply · Ctrl+C to exit" : scrollStatus}`,
-    );
-    return this.#formatFrame(lines);
-  }
-
-  #frameTitle(publication: boolean, verification: boolean) {
     const { model, componentName, repository, mode } = this.#options;
     const title = ["  CODEX SECURITY"];
     if (publication) title.push("PUBLISH");
@@ -858,7 +811,48 @@ export class ScanDashboard {
       title.push(source === "all" ? "DETAILS" : `DETAILS · ${source}`);
     }
 
-    return { title: title.join("  ·  "), mode };
+    const lines: (string | DashboardActivityLine)[] = [title.join("  ·  ")];
+    if (availableRows > 0) lines.push(divider);
+    for (const line of activity) lines.push(line);
+    if (availableRows >= 0) lines.push(divider);
+    const budget = this.#budget;
+    if (findingProgress) {
+      const progress = this.#publicationProgress;
+      lines.push(
+        `  STAGE     ${this.#stage}`,
+        `  FINDINGS  ${progress ? ratio(progress) + " processed" : "waiting for findings"}`,
+      );
+    } else {
+      if (mode !== "deep") {
+        const count = this.#files && scanProgressCount(this.#files);
+        const reviews = count?.label === "reviews";
+        let files = "waiting for inventory";
+        if (count)
+          files =
+            reviews || count.completed > 0
+              ? `${ratio(count)} ${reviews ? "completed" : "reviewed"}`
+              : `${formatCount(count.total)} in scope`;
+        lines.push(
+          `  STAGE    ${this.#stage}`,
+          `  ${reviews ? "REVIEWS" : "FILES  "}  ${files}`,
+        );
+      }
+      for (const line of footer) lines.push(line);
+      if (budget)
+        lines.push(
+          budgetField(budget.input, width),
+          width < 54
+            ? budget.error.replace("Enter a finite total", "Total must be") ||
+                "Enter blank/Esc keeps limit"
+            : `           ${budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
+        );
+    }
+    lines.push(
+      budget && width < 45
+        ? "Enter apply · Ctrl+C exit"
+        : `  TIME     ${time}  ·  ${budget ? "Enter to apply · Ctrl+C to exit" : scrollStatus}`,
+    );
+    return this.#formatFrame(lines);
   }
 
   #formatFrame(lines: (string | DashboardActivityLine)[]): string {
@@ -1171,96 +1165,144 @@ export class ScanDashboard {
     );
   }
 
-  #activityLines(width: number) {
-    if (this.#view !== "details")
-      return this.#summaryLines(width, this.#activities);
-    let cache = this.#detailsCache;
-    if (
-      cache === null ||
-      cache.width !== width ||
-      cache.source !== this.#source
-    ) {
-      this.#detailsCache = cache = {
-        width,
-        source: this.#source,
-        count: 0,
-        lines: [],
-        summaries: new Map(),
-      };
-    }
-    const events = this.#details.slice(cache.count);
-    cache.count = this.#details.length;
-    for (const { threadId, worker, event, recordedAt } of events) {
-      if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
-        continue;
+  #activityLines(width: number): DashboardActivityLine[] {
+    if (this.#view === "details") {
+      let cache = this.#detailsCache;
+      if (
+        cache === null ||
+        cache.width !== width ||
+        cache.source !== this.#source
+      ) {
+        this.#detailsCache = cache = {
+          width,
+          source: this.#source,
+          count: 0,
+          lines: [],
+          summaries: new Map(),
+        };
       }
-      const type = typeof event["type"] === "string" ? event["type"] : "event";
-      const raw = event["payload"];
-      let description = detailsDescription(type, raw);
-      if (description === undefined) continue;
+      if (cache.count === this.#details.length) return cache.lines;
+      const events = this.#details.slice(cache.count);
+      cache.count = this.#details.length;
+      for (const { threadId, worker, event, recordedAt } of events) {
+        if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
+          continue;
+        }
+        const type =
+          typeof event["type"] === "string" ? event["type"] : "event";
+        const raw = event["payload"];
+        let description = detailsDescription(type, raw);
+        if (description === undefined) continue;
 
-      const payload = isRecord(raw) ? raw : {};
-      const itemType = payload["type"];
-      const prose =
-        typeof itemType === "string" &&
-        /^(?:message|agent_message|reasoning|agent_reasoning.*)$/u.test(
-          itemType,
-        );
-      if (prose) {
-        const seen = cache.summaries.get(threadId) ?? new Set<string>();
-        cache.summaries.set(threadId, seen);
-        if (itemType === "reasoning" && Array.isArray(payload["summary"])) {
-          const summary = payload["summary"].filter(
-            (part) => !isRecord(part) || !seen.has(String(part["text"])),
+        const payload = isRecord(raw) ? raw : {};
+        const itemType = payload["type"];
+        const prose =
+          typeof itemType === "string" &&
+          /^(?:message|agent_message|reasoning|agent_reasoning.*)$/u.test(
+            itemType,
           );
-          if (summary.length === 0) continue;
-          for (const part of summary) {
-            if (isRecord(part) && typeof part["text"] === "string") {
-              seen.add(part["text"]);
-            }
-          }
-          description = detailsDescription(type, { ...payload, summary });
-        }
-        if (description === undefined || seen.has(description)) continue;
-        seen.add(description);
-        if (itemType === "agent_reasoning") {
-          seen.add(detailsText(payload["text"]));
-        }
-      } else {
-        cache.summaries.delete(threadId);
-      }
-
-      const source = worker === undefined ? "main" : `worker ${worker}`;
-      const prefix = fitActivityPrefix(
-        `  [${formatLocalTime(recordedAt)}] ${source} · `,
-        width,
-      );
-      const rendered = prose
-        ? inlineMarkup(description, "details")
-        : { text: description, markup: undefined };
-      const paragraphs = rendered.text.split(/\r?\n/u);
-      const lines =
-        paragraphs.length === 1
-          ? wrapActivity(prefix, rendered.text, width)
-          : paragraphs.flatMap((line, index) =>
-              wrapCode(index ? " ".repeat(prefix.length) : prefix, line, width),
+        if (prose) {
+          const seen = cache.summaries.get(threadId) ?? new Set<string>();
+          cache.summaries.set(threadId, seen);
+          if (itemType === "reasoning" && Array.isArray(payload["summary"])) {
+            const summary = payload["summary"].filter(
+              (part) => !isRecord(part) || !seen.has(String(part["text"])),
             );
-      for (let i = 0; i < lines.length; i++) {
-        const text = lines[i]!;
-        cache.lines.push({
-          text,
-          kind: "path",
-          markup: rendered.markup?.(text, prefix.length),
-        });
+            if (summary.length === 0) continue;
+            for (const part of summary) {
+              if (isRecord(part) && typeof part["text"] === "string") {
+                seen.add(part["text"]);
+              }
+            }
+            description = detailsDescription(type, { ...payload, summary });
+          }
+          if (description === undefined || seen.has(description)) continue;
+          seen.add(description);
+          if (itemType === "agent_reasoning") {
+            seen.add(detailsText(payload["text"]));
+          }
+        } else {
+          cache.summaries.delete(threadId);
+        }
+
+        const source = worker === undefined ? "main" : `worker ${worker}`;
+        const prefix = fitActivityPrefix(
+          `  [${formatLocalTime(recordedAt)}] ${source} · `,
+          width,
+        );
+        const { text: content, markup } = prose
+          ? inlineMarkup(description, "details")
+          : { text: description };
+        const paragraphs = content.split(/\r?\n/u);
+        const lines =
+          paragraphs.length === 1
+            ? wrapActivity(prefix, content, width)
+            : paragraphs.flatMap((line, index) =>
+                wrapCode(
+                  index === 0 ? prefix : " ".repeat(prefix.length),
+                  line,
+                  width,
+                ),
+              );
+        for (const text of lines) {
+          cache.lines.push({
+            text,
+            kind: "path",
+            markup: markup?.(text, prefix.length),
+          });
+        }
       }
+      return cache.lines;
     }
-    return { groups: [cache.lines], length: cache.lines.length };
+    return this.#summaryLines(width, this.#activities);
   }
 
-  #summaryLines(width: number, activities: readonly TimedScanActivity[]) {
+  #summaryLines(
+    width: number,
+    activities: readonly TimedScanActivity[],
+  ): DashboardActivityLine[] {
     const runningIcon = ["◐", "◓", "◑", "◒"][this.#elapsed() % 4];
-    const groups: DashboardActivityLine[][] = [];
-    let length = 0;
+    const lines: DashboardActivityLine[] = [];
+    const append = (
+      prefix: string,
+      value: string,
+      kind: DashboardActivityLine["kind"],
+    ): void => {
+      prefix = fitActivityPrefix(prefix, width);
+      if (kind !== "message" && kind !== "reasoning") {
+        for (const text of wrapActivity(prefix, value, width)) {
+          lines.push({ text, kind });
+        }
+        return;
+      }
+
+      const continuation = " ".repeat(prefix.length);
+      let started = false;
+      let fenced = false;
+      for (const source of value.split(/\r?\n/u)) {
+        if (/^\s*```/u.test(source)) {
+          fenced = !fenced;
+          continue;
+        }
+        const { text: description, markup } = fenced
+          ? { text: source }
+          : inlineMarkup(source, "activity");
+        const wrap = fenced ? wrapCode : wrapActivity;
+        const wrapped = wrap(
+          started ? continuation : prefix,
+          description,
+          width,
+        );
+        for (const text of wrapped) {
+          lines.push({
+            text,
+            kind: fenced ? "code" : kind,
+            markup: markup?.(text, prefix.length),
+          });
+          started = true;
+        }
+      }
+    };
     for (const entry of activities) {
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
@@ -1275,74 +1317,28 @@ export class ScanDashboard {
           : entry.status === "running"
             ? runningIcon
             : ACTIVITY_MARKERS[kind];
-      const cached = entry.rendered;
+      const cached = this.#activityCache.get(entry);
       if (cached?.width === width && cached.icon === icon) {
-        groups.push(cached.lines);
-        length += cached.lines.length;
+        for (const line of cached.lines) lines.push(line);
         continue;
       }
-      const lines: DashboardActivityLine[] = [];
-      const time = formatLocalTime(entry.recordedAt);
-      const label = `  [${time}] ${icon} `;
-      const prefix = fitActivityPrefix(label, width);
+      const first = lines.length;
+      const timestamp = `[${formatLocalTime(entry.recordedAt)}]`;
       const worker =
         entry.worker === undefined ? "" : `worker ${entry.worker} · `;
-      const value = `${worker}${entry.description}`;
-      if (kind === "message" || kind === "reasoning") {
-        const indent = " ".repeat(prefix.length);
-        let fenced = false;
-        for (const source of value.split(/\r?\n/u)) {
-          if (/^\s*```/u.test(source)) {
-            fenced = !fenced;
-            continue;
-          }
-          const { text: description, markup } = fenced
-            ? { text: source }
-            : inlineMarkup(source, "activity");
-          const start = lines.length ? indent : prefix;
-          const wrap = fenced ? wrapCode : wrapActivity;
-          for (const text of wrap(start, description, width)) {
-            lines.push({
-              text,
-              kind: fenced ? "code" : kind,
-              markup: markup?.(text, start.length),
-            });
-          }
-        }
-      } else {
-        for (const text of wrapActivity(prefix, value, width))
-          lines.push({ text, kind });
-      }
+      const prefix = `  ${timestamp} ${icon} `;
+      append(prefix, `${worker}${entry.description}`, kind);
       for (const path of entry.paths) {
-        const indent = fitActivityPrefix(" ".repeat(label.length), width);
-        for (const text of wrapActivity(indent, path, width))
-          lines.push({ text, kind: "path" });
+        append(" ".repeat(prefix.length), path, "path");
       }
-      entry.rendered = { width, icon, lines };
-      groups.push(lines);
-      length += lines.length;
+      this.#activityCache.set(entry, {
+        width,
+        icon,
+        lines: lines.slice(first),
+      });
     }
-    return { groups, length };
+    return lines;
   }
-}
-
-// Most refreshes show the live end. Walk back only to the first visible row.
-function sliceHistory(
-  { groups, length }: { groups: DashboardActivityLine[][]; length: number },
-  start: number,
-  end: number,
-) {
-  const result: DashboardActivityLine[] = [];
-  start = Math.trunc(start);
-  end = Math.trunc(end);
-  for (let i = groups.length - 1; i >= 0 && length > start; i--) {
-    const rows = groups[i]!;
-    length -= rows.length;
-    const last = Math.min(rows.length, end - length);
-    const first = Math.max(0, start - length);
-    for (let j = last - 1; j >= first; j--) result.push(rows[j]!);
-  }
-  return result.reverse();
 }
 
 function detailsDescription(

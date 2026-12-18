@@ -1048,11 +1048,17 @@ codex-security scans show SCAN_ID --json
 codex-security scans logs SCAN_ID
 ```
 
-Replace `SCAN_ID` with the ID from the completion or failure summary. A scan can
-fail after registration but before writing its artifacts; investigate those
-failures through its history record and any available logs. When artifacts were
-retained, use the saved results directory returned by `scans show` to inspect
-the saved files:
+Replace `SCAN_ID` with the ID from the completion or failure summary. A scan
+can fail after registration and leave the results directory empty. Check
+the scan history and any available logs to see where it stopped.
+
+If the provider refuses the first request in a Standard scan before the
+model responds or uses a tool, the CLI may already have listed the files
+in scope. File review hasn't started, so there's no review checkpoint or
+report to recover. A scan marked `failed` can't resume.
+
+If the scan saved results, look for these files in the directory returned
+by `scans show`.
 
 | File                 | What to check                                                                                                                                                                                            |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1642,6 +1648,9 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+`info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
+Use `--codex "approval_policy='never'"` to deny permission requests.
+
 To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:
@@ -1854,6 +1863,25 @@ and does not migrate existing credentials or reports.
 
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
+
+On Linux or WSL2, if `bwrap: execvp` reports `Permission denied` for
+`codex-linux-sandbox` under `codex-home/tmp/arg0-linux/`, check whether
+`bwrap --help` lists `--argv0`. Without that option, Codex can try to start
+the helper through a link inside the protected credential directory.
+
+Keep the `CODEX_HOME` deny rule in place. If the system copy lacks `--argv0`
+and your host permits it, try the copy bundled with Codex. Look for
+`codex-resources` alongside the native Codex `bin` directory and use its
+absolute path in this check.
+
+```bash
+/path/to/codex-resources/bwrap --help | grep -F -- '--argv0'
+```
+
+If the option appears, prefix the diagnostic command with
+`PATH="/path/to/codex-resources:$PATH"`. If it succeeds, use the same
+prefix on your scan command. This selects Bubblewrap for that invocation
+without changing your shell's default.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. Staged plugin files inherit permissions from
@@ -2363,6 +2391,13 @@ These providers import locally only:
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
+
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
@@ -3632,6 +3667,20 @@ These flags customize `--mode multi-pass` (serial by default).
 Counts must be positive integers. Larger values increase model usage.
 Validation and sandbox flags require standard mode.
 
+For one multi-pass finding without `--create-pr`, start with a clean checkout
+and leave it unchanged during the run. The CLI pins `HEAD` and skips
+working-tree snapshots. Candidates start from that commit, excluding local
+edits. The CLI checks the winning patch's paths before and after application,
+including added and deleted files. Before reporting `already_fixed`, the CLI
+checks all tracked files against `HEAD`. Batches and `--create-pr` still take
+working-tree snapshots.
+
+For each finding, `--candidates N` creates at most N candidate checkouts
+across all rounds. Export, three independent read-only reviews per patch,
+and judging reuse those checkouts. A later round reuses the selected
+checkout or restores one to the base after rejection. Earlier patches
+remain available as diffs.
+
 With `--json`, each entry in `patches` reports one outcome.
 
 - `accepted` applies the patch and permits risk assessment and publication.
@@ -3642,6 +3691,13 @@ With `--json`, each entry in `patches` reports one outcome.
 
 Each entry lists that step’s files. The total counts net changes. A failed
 check after application still reports `applied: true`.
+
+#### Coordinate a resumable patch
+
+If you supply the agents, run `cs patch run skill` for the
+[workflow and example input](hosted-multi-pass-patch/SKILL.md). The CLI
+[exports a reviewed diff](hosted-remediation.md#resumable-patches) without
+applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
 
