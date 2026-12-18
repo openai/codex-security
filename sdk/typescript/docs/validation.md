@@ -121,6 +121,8 @@ For **first-party findings**, each result lists the paths investigated. A decisi
 
 For **dependencies**, check the findings for each caller or captured call. An API can call an affected Lodash release while a worker loads a fixed one. Ruling out the worker leaves the API question open. If there are no findings, inspect the search coverage and limitations. A [blocked investigation](#handle-a-blocked-check) retains completed findings and identifies what prevented a result.
 
+The terminal shows each reason for an incomplete repository search once per vulnerability, even if synthesis is blocked. Counts of unvisited scopes describe the sample recorded at the trace hop limit. Inspect `vulnerabilities[].analyses[].coverage.searches` in JSON for individual searches.
+
 ### Read a dependency finding
 
 Choose a caller and build under **Results**. Here is an example from an API that uses Lodash.
