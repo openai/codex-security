@@ -104,6 +104,7 @@ function approved(evidence = e) {
 test("patch input requires approved citations for the call and exact case", () => {
   const issue = patchFinding(approved(), e);
   assert.match(issue, /app.cjs/);
+  assert.match(issue, /constructor\.prototype/);
   assert.doesNotMatch(issue, /edge-2|orders-a/);
   for (const change of [
     (v) => (v.result.review.status = "not_reviewed"),
@@ -159,6 +160,7 @@ test("other mapped CVEs require a reviewed finding for their package", () => {
   const finding = report.vulnerabilities[0].findings[0];
   finding.proof.sink.function = "parse";
   assert.match(patchFinding(report, custom), /CVE-2099-1234 in test-lib/);
+  assert.doesNotMatch(patchFinding(report, custom), /constructor\.prototype/);
   finding.component = "lodash";
   assert.equal(patchFinding(report, custom), undefined);
 });
@@ -273,10 +275,12 @@ test("reviewed CLI reports must cite the full hunt for this window", async (t) =
     signal,
     directory,
     subject: cve,
+    scope: project.validation.scope.instructions,
     evidenceSources: project.validation.evidence_sources,
   };
   const window = observationWindow(evidence);
   assert.ok(options.evidenceSources[0].instructions.includes(window));
+  assert.doesNotMatch(options.scope, /orders-a|edge-2/);
 
   for (const [record, textBlock, observationWindow, expected] of [
     [["hunt"], null, window, true],

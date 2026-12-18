@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -79,12 +79,17 @@ export function patchFinding(report, e) {
     if (f?.analyzer !== "repository" || !matchesFinding(f, e)) continue;
     const site = f.proof.sink.callSite;
     if (!f.decidingEvidence.some(citesCase)) continue;
+    const regression =
+      cve === "CVE-2019-10744" && target.package === "lodash"
+        ? "Test that merging untrusted constructor.prototype keys leaves unrelated objects unchanged. Check that ordinary settings still work. Confirm which dependency version actually loaded.\n"
+        : "";
     return `# ${cve} in ${target.package} ${target.version}
 
 Check the affected call at ${JSON.stringify(site.path)}, line ${site.line}, commit ${target.revision}.
 Resolve the affected dependency copy. Prevent the advisory trigger and preserve
-expected behavior. Add a regression test. Check for an existing fix first.
-`;
+expected behavior. Check for an existing fix first. Add and run a regression test.
+Report what ran and any limits. Keep installed dependencies and scratch files out of the diff.
+${regression}`;
   }
 }
 
@@ -140,14 +145,14 @@ Open index.html to inspect requests and build attribution.`);
   try {
     requirePinned(repo, target.revision);
     state.review =
-      "No independent result. Check advisory access and CLI sign-in. You can use cs validate session to investigate the saved receipt in Codex.";
+      "No independent result. Check advisory access and cs login status. If the login expired on a headless host, run cs login --device-auth in the same environment. Retry with the saved export or open the receipt in cs validate session.";
     if (o.propose)
       state.patch = "Withheld pending a reviewed finding for this build.";
     console.log(
       "Running cs validate with the pinned case as a read-only MCP source…",
     );
     const path = join(dir, "report.json");
-    execFileSync(
+    const validation = spawnSync(
       process.execPath,
       [
         cli,
@@ -160,6 +165,11 @@ Open index.html to inspect requests and build attribution.`);
       ],
       { cwd: repo, stdio: "inherit" },
     );
+    if (validation.error) throw validation.error;
+    if (validation.status !== 0)
+      throw new Error(
+        `cs validate stopped (${validation.signal ?? validation.status}). ${state.review}`,
+      );
     const reportBytes = readFileSync(path);
     const report = JSON.parse(reportBytes);
     requirePinned(repo, target.revision);

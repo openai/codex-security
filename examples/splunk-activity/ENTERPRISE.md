@@ -122,16 +122,30 @@ wrote them. Keep them private and recheck the digest before applying.
 
 ## Retry unattended review
 
-Before removing the lab, save only the normalized full-role export and
-inventory alongside a separate clean checkout. Set `EXPORT`,
+Before removing the lab, save only `inputs/lab_full.json` and
+`inputs/inventory.json` alongside a separate clean checkout. Set `EXPORT`,
 `INVENTORY` and `REPO` to their paths. Sign in to the model provider
 and allow public advisory lookup. Run only on trusted code with permission
 to send the case to the model and execute tests in disposable checkouts.
+
+On a headless host, check `cs login status`. If your workspace permits
+device sign-in, run `cs login --device-auth` and approve the code in
+your browser. Keep the same private `CODEX_HOME` and
+`CODEX_SECURITY_STATE_DIR` for sign-in and review. The SDK can retain
+credentials in its own state directory. For a one-off trial, keep both
+outside the repository and dispose of both after the run. Never include
+them in the case. A saved login can still fail when the token refreshes.
 
 ```sh
 node examples/splunk-activity/hunt.mjs CVE-2019-10744 \
   --repo "$REPO" --inventory "$INVENTORY" --export "$EXPORT" --review --propose
 ```
+
+The export reuses the original search job and window. No Splunk token or
+new search is needed. On failure, inspect the CLI diagnostic and the
+case's `index.html`. Retry against the same pinned commit. A successful
+run saves `proposal.diff` and `verification.json` in a new case. Check
+which tests ran and compare the saved digest before applying the patch.
 
 In the trial, the live search succeeded. A runtime ownership check
 blocked investigation in the lab sandbox. On retry with the saved

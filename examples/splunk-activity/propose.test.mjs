@@ -221,7 +221,7 @@ for (const mode of ["success", "auth", "sandbox", "unchecked"]) {
           assert.match(
             error.message,
             {
-              auth: /cs login/,
+              auth: /cs login --device-auth/,
               sandbox: /SANDBOX_UNAVAILABLE/,
               unchecked: /cs verify-fix failed/,
             }[mode],

@@ -36,7 +36,7 @@ function failureHint(code, diagnostic) {
       diagnostic,
     )
   )
-    return " Check OPENAI_API_KEY and CODEX_API_KEY or renew your login with cs login.";
+    return " Check the provider credentials or renew your login with cs login. For a headless host, try cs login --device-auth in the same environment.";
   if (code === "NO_PATCH_APPLIED")
     return " Check the finding and pinned source before retrying.";
   if (/module.not.found/i.test(diagnostic))
