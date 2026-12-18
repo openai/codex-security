@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -175,6 +176,22 @@ export async function deepScanCommand(
   );
   async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
+    // Read the bundle before acquiring the write lock. The update preserves
+    // the first measurement even if another request has started this worker.
+    const discoveryDigest = process.env._CODEX_SECURITY_DISCOVERY_DIGEST;
+    const digest =
+      "kind" in request &&
+      request.status === "running" &&
+      request.kind !== "setup" &&
+      discoveryDigest &&
+      /^[0-9a-f]{64}$/u.test(discoveryDigest) &&
+      !db
+        .prepare(
+          "SELECT 1 FROM deep_scan_workers WHERE id=? AND started_at IS NOT NULL",
+        )
+        .get(request.workerId)
+        ? instructionDigest(undefined, discoveryDigest)
+        : null;
     let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
       request: Exclude<Request, { targetPath: string }>,
@@ -300,6 +317,7 @@ export async function deepScanCommand(
             request,
             state,
             current,
+            digest,
             requireRunning,
           );
         else recordIteration(db, scan.scanDir, request, current);

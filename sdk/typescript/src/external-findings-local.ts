@@ -25,10 +25,11 @@ import {
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
+  sourcePositionCounter,
   validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
@@ -994,16 +995,38 @@ export async function prepareCrowdStrikeCloudReport(
       "CrowdStrike Cloud imports require a verified source repository URL.",
     );
   await bindScannerCheckout(source, crowdstrike.name, context);
-  const findings = input.findings.map((finding) => {
+  const report: ExternalFindings = {
+    ...input,
+    findings: [],
+    excluded: [...input.excluded],
+  };
+  const nextPosition = sourcePositionCounter(input.excluded);
+  for (const finding of input.findings) {
+    const position = nextPosition();
     const projected = projectCrowdStrikeFinding(finding, prefix);
-    if (projected.source_finding_id !== finding.source_finding_id)
-      localSourceIds.set(
-        projected.source_finding_id,
-        finding.source_finding_id,
+    const id = projected.source_finding_id;
+    if (localSourceIds.has(id))
+      throw new CodexSecurityError(
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
       );
-    return projected;
-  });
-  return { source, report: { ...input, findings }, localSourceIds };
+    localSourceIds.set(id, finding.source_finding_id);
+    // The Git prefix can push a previously valid path or row over a Cloud limit.
+    try {
+      report.findings.push({
+        source_finding_id: id,
+        evidence: validateExternalEvidence(projected.evidence),
+      });
+    } catch (error) {
+      report.excluded.push({
+        position,
+        source_finding_id: finding.source_finding_id,
+        reason: errorMessage(error),
+      });
+    }
+  }
+  report.excluded.sort((a, b) => a.position - b.position);
+  if (!report.findings.length) throw new NoPublishableFindingsError(report);
+  return { source, report, localSourceIds };
 }
 
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */

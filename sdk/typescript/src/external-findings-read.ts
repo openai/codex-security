@@ -254,7 +254,11 @@ export async function readExternalFindings(
   }
   if (provider === "crowdstrike")
     return {
-      findings: await readCrowdStrikeFindings(path, sourceRepositoryUrl),
+      findings: await readCrowdStrikeFindings(
+        path,
+        sourceRepositoryUrl,
+        target,
+      ),
     };
   const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";

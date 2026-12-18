@@ -150,6 +150,13 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
@@ -958,6 +965,14 @@ or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
+
+For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
+`prepareExternalPublication` or `prepareNormalizedExternalPublication` to
+the directory that FCS scanned. It defaults to the current working directory.
+Cloud publication checks the files and Git remote against the report and
+destination. Saved imports use their original checkout. The standalone
+`readCrowdStrikeFindings(path, url, "cloud")` reader applies Cloud limits
+per detection. Omitting the third argument preserves local limits.
 
 In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
