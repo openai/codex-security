@@ -19,11 +19,8 @@ import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
-import {
-  main,
-  runCodexSkillCommand,
-  runRepositoryCommand,
-} from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
+import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import {
   capture,
   dependencies,

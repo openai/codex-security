@@ -2392,6 +2392,13 @@ For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
 
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
+
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
@@ -3836,6 +3843,13 @@ their existing model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
+Use a single push URL for `origin`. GitHub lookup and draft creation both
+use its host and repository. To send a draft from a fork to an upstream
+repository, configure `origin` to fetch from the upstream and push to the fork
+on the same host. Set `GH_REPO` to the upstream repository. An unrelated
+`GH_REPO` stops publication before a push. An open review for the same source
+branch at another commit also stops publication.
+
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.
@@ -3863,7 +3877,7 @@ and reports the conflict.
 
 Before patching, the CLI records the selected Git checkout for assessment and
 publication. For `--create-pr`, it also records the effective `origin` fetch URL,
-all push URLs, and the GitHub or GitLab host and repository overrides. If those
+the push URL, and the GitHub or GitLab host and repository overrides. If those
 selections change, the CLI stops and leaves local edits available for review.
 Keep the selected directory in place until the command finishes.
 

@@ -19,7 +19,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
-import { main, runRepositoryCommand } from "../src/cli.js";
+import { main } from "../src/cli.js";
+import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import { ScanResult } from "../src/index.js";
 import {
   declinedValidation,
@@ -1528,6 +1529,8 @@ describe("scan and patch workflow", () => {
         "fix: patch verified security findings",
         "--body",
         expectedPullRequestBody,
+        "--repo",
+        "github.example.test/example/repository",
       ]);
       expect(
         git(
@@ -1797,6 +1800,29 @@ describe("scan and patch workflow", () => {
     expect(contacted).toBe(false);
     expect(f.git("branch", "--show-current")).toBe("main");
     expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
+  });
+
+  test("refuses multiple push URLs before contacting the provider", async () => {
+    const f = await publicationFixtures(initialPatchFiles);
+    f.git("remote", "set-url", "--push", "origin", f.remote);
+    f.git(
+      "remote",
+      "set-url",
+      "--push",
+      "--add",
+      "origin",
+      "https://example.test/other/repository",
+    );
+    const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+      ...f,
+      onRepositoryCommand: (cmd, args, cwd, options) => {
+        expect(cmd).toBe("git");
+        expect(args[0]).not.toBe("push");
+        return runGitRepositoryCommand(cmd, args, cwd, options);
+      },
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(outcome.stderr).toContain("single push URL");
   });
 
   test("rechecks the patch destination after provider lookup and on resume", async () => {
