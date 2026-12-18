@@ -403,6 +403,13 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
+### Deep Scan worker profiles
+
+When a worker starts or resumes, Deep Scan keeps the selected provider and
+profile. It puts shell assignments, exporter headers and credential-bearing
+endpoint URLs in a private temporary Codex profile so they stay out of process
+arguments. It removes the file when the worker finishes or fails to start.
+
 ### xAI Responses API
 
 For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary

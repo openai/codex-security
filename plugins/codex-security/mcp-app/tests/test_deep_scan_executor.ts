@@ -1476,7 +1476,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: mode },
+      set: { SHELL_MARKER: `private-input-shell-${mode}` },
     },
     features: {
       goals: true,
@@ -1541,6 +1541,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     config,
     stringifyToml({
       ...parent,
+      ...(!explicit && {
+        "shell_environment_policy.set.SHELL_MARKER": `private-input-shell-${mode}`,
+      }),
       ...forbidden,
       profile: "selected",
       profiles: {
@@ -1731,6 +1734,18 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       serverName: "cs_artifacts",
       detail: "toolsAndAuthOnly",
     });
+    for (const child of [preflight, worker]) {
+      assert.doesNotMatch(
+        JSON.stringify(child.argv),
+        /X-Scan|token=sample|otlp-http/,
+      );
+    }
+    const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
+    assert.notEqual(overlay, mode);
+    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
+      code: "ENOENT",
+    });
+    Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
         [provider]: {
@@ -1739,7 +1754,6 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
           requires_openai_auth: false,
         },
       });
-      assertFlagPair(worker.argv, "--profile", mode);
       assert.deepEqual(plainToml(worker.profileContents).model_providers, {
         [provider]: providerConfig,
       });
@@ -1755,6 +1769,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       ...parent,
       ...selected,
       analytics: parent.analytics,
+      shell_environment_policy: {
+        set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      },
       otel: {
         ...parent.otel,
         environment: "profile",
@@ -1839,10 +1856,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       );
       const launch = launches.find((l) => l.args[0] === "exec");
       assert.ok(launch);
-      const overrides = nativeConfigOverrides(
-        (await readJson(launch.markerPath)).argv,
-      );
-      const selected = plainToml(overrides.join("\n"));
+      const invocation = await readJson(launch.markerPath);
+      const overrides = nativeConfigOverrides(invocation.argv);
+      const selected = {
+        ...plainToml(invocation.profileContents),
+        ...plainToml(overrides.join("\n")),
+      };
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",
@@ -1898,6 +1917,28 @@ async function testWorkerRuntimeSettings() {
     }
     launches.length = 0;
     await scans[1].compare(launches);
+
+    // Fail after the profile has been written, before the worker starts.
+    const spawn = childProcess.spawn;
+    let temporaryProfile: string | undefined;
+    childProcess.spawn = ((
+      command: string,
+      args: readonly string[],
+      options: SpawnOptions,
+    ) => {
+      if (args[0] !== "exec") return spawn(command, args, options);
+      const profile = args[args.indexOf("--profile") + 1];
+      assert.match(profile, /^codex_security_/);
+      temporaryProfile = path.join(
+        options.env!.CODEX_HOME!,
+        profile + ".config.toml",
+      );
+      throw new Error("synthetic worker launch failure");
+    }) as typeof childProcess.spawn;
+    syncBuiltinESMExports();
+    await assert.rejects(scans[1].run(true), /synthetic worker launch failure/);
+    assert.ok(temporaryProfile);
+    await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
   } finally {
     childProcess.spawn = original;
     syncBuiltinESMExports();
