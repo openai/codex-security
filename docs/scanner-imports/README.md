@@ -7,6 +7,32 @@ CLI directly, or
 CLI, API, or MCP connection. Cloud-eligible findings saved locally can be
 published later using their stored IDs and versions.
 
+## Try a preview
+
+If Trivy scanned the whole checkout, you can review its findings before
+saving anything. Keep the report in a private directory outside the checkout.
+
+**In Codex**, [enable the plugin](../agent-workflows.md#get-started) and ask
+in a new chat, replacing the path with your own.
+
+> Preview `../reports/trivy.json` for this checkout. Show the affected packages
+> and versions, which findings would be skipped and why. Stop before saving
+> or publishing.
+
+**In the terminal**, run this from the checkout root with the [CLI installed](../../README.md#quick-start).
+Replace the path and [source key](schema-guide.md#record-identity-and-source-keys)
+with your own values.
+
+```sh
+codex-security publish findings ../reports/trivy.json --provider trivy \
+  --repository . --trivy-scan-root . --source-key example/project/main \
+  --to local --dry-run --format json
+```
+
+Check that the manifest paths and versions match your checkout. If the
+preview looks right, [save or publish the findings](#save-or-publish-and-verify).
+For other formats, [choose your scanner](#choose-your-scanner).
+
 ## Choose your input
 
 | Starting point                 | Command                                                                                                                                                                |
