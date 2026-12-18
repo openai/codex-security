@@ -178,6 +178,9 @@ test("patch capture ignores Git metadata rewritten after its index is prepared",
         async (...args) => {
           await original(...args);
           expect(String(args[0])).not.toStartWith(dirname(repo) + sep);
+          expect(await readdir(dirname(dirname(String(args[0]))))).toEqual([
+            ".git",
+          ]);
           await writeFile(join(repo, ".git", "config"), config);
           rewrites++;
         },
@@ -192,6 +195,24 @@ test("patch capture ignores Git metadata rewritten after its index is prepared",
     },
   );
   expect(patch).toContain("+changed\n");
+});
+
+test("a late solver write cannot enter the shared review checkout", async () => {
+  const source = { ...(await fixture()), cache: {} };
+  await expect(
+    withCheckout(
+      source,
+      undefined,
+      async (repo, capturePatch) => {
+        await writeFile(join(repo, "target.txt"), "candidate\n");
+        const patch = await capturePatch();
+        await writeFile(join(repo, "target.txt"), "late edit\n");
+        return patch;
+      },
+      "solver",
+      1,
+    ),
+  ).rejects.toThrow("Working files differ");
 });
 
 test("a solver cannot redirect index updates into the original checkout", async () => {
@@ -215,36 +236,32 @@ test("patch capture does not follow a worktree replaced after its index is prepa
   const source = await fixture();
   const outside = await temporaryDirectory();
   await writeFile(join(outside, "private.txt"), "synthetic host secret\n");
-  const patch = await withCheckout(
-    source,
-    undefined,
-    async (repo, capturePatch) => {
-      await writeFile(join(repo, "target.txt"), "changed\n");
-      const original = filesystem.utimes;
-      let replacements = 0;
-      const replace = spyOn(filesystem, "utimes").mockImplementation(
-        async (...args) => {
-          await original(...args);
-          await rename(repo, repo + "-previous");
-          await symlink(
-            outside,
-            repo,
-            process.platform === "win32" ? "junction" : "dir",
-          );
-          replacements++;
-        },
-      );
-      try {
-        const result = await capturePatch();
-        expect(replacements).toBe(1);
-        return result;
-      } finally {
-        replace.mockRestore();
-      }
-    },
-  );
-  expect(patch).not.toContain("synthetic host secret");
-  expect(patch).toContain("+changed\n");
+  const patch = withCheckout(source, undefined, async (repo, capturePatch) => {
+    await writeFile(join(repo, "target.txt"), "changed\n");
+    const original = filesystem.utimes;
+    let replacements = 0;
+    const replace = spyOn(filesystem, "utimes").mockImplementation(
+      async (...args) => {
+        await original(...args);
+        await rename(repo, repo + "-previous");
+        await symlink(
+          outside,
+          repo,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        replacements++;
+      },
+    );
+    try {
+      const result = await capturePatch();
+      expect(replacements).toBe(1);
+      return result;
+    } finally {
+      replace.mockRestore();
+    }
+  });
+  await expect(patch).rejects.toThrow("Candidate checkout changed");
+  await expect(patch).rejects.not.toThrow("synthetic host secret");
 });
 
 test("overlapping reviews isolate build output and temporary tracked edits", async () => {

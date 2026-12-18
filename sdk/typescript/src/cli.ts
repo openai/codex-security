@@ -237,6 +237,7 @@ import {
 import { runHostRecordsProtocol } from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
+import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
@@ -919,6 +920,41 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function importedPackageAdvisory({
+  provider,
+  evidence,
+}: StoredExternalFinding): string | null {
+  if (
+    (provider !== "trivy" && provider !== "grype") ||
+    !evidence.packages?.length
+  )
+    return null;
+  // Normalize only standard identifiers. Scanner-specific IDs can be case-sensitive.
+  function advisoryId(value: unknown) {
+    const id = typeof value === "string" ? value.trim() : "";
+    if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
+    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
+      return id.toUpperCase();
+    return id;
+  }
+
+  const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
+  // Normalized Grype evidence may retain the match directly or in a wrapper.
+  const data = evidence.source_data;
+  const vulnerability = asRecord(data?.["vulnerability"]);
+  const candidates =
+    provider === "grype"
+      ? [
+          vulnerability?.["id"],
+          asRecord(asRecord(data?.["match"])?.["vulnerability"])?.["id"],
+        ]
+      : [vulnerability?.["VulnerabilityID"]];
+  const primary = new Set(candidates.map(advisoryId).filter(Boolean));
+  // Never promote an alias when the retained primary is missing or conflicts.
+  const [id, other] = primary.size ? primary : ids;
+  return id && !other && ids.has(id) ? id : null;
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -927,7 +963,10 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const { provider, sourceKey, sourceFindingId, evidence } of findings) {
+  function appendFinding(
+    { provider, sourceKey, sourceFindingId, evidence }: StoredExternalFinding,
+    showGuidance: boolean,
+  ) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -943,18 +982,29 @@ function renderImportedFindings(
       `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Finding ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
-    const pkg = evidence.packages?.[0];
-    if (pkg) {
+    for (const pkg of evidence.packages ?? []) {
       const parts = [`  Package: ${diagnosticValue(pkg.name)}`];
+      const fixedVersions = pkg.fixed_versions?.filter((version) =>
+        version.trim(),
+      );
       if (pkg.installed_version)
         parts.push(`Installed: ${diagnosticValue(pkg.installed_version)}`);
       if (pkg.vulnerable_version_range)
         parts.push(
           `Affected: ${diagnosticValue(pkg.vulnerable_version_range)}`,
         );
-      if (pkg.fixed_versions?.length)
-        parts.push(`Fixed: ${diagnosticValue(pkg.fixed_versions.join(", "))}`);
+      if (fixedVersions?.length)
+        parts.push(`Fixed: ${diagnosticValue(fixedVersions.join(", "))}`);
       lines.push(parts.join("  "));
+      if (!showGuidance) continue;
+      lines.push(
+        pkg.manifest_path?.trim()
+          ? `  Source to confirm: ${diagnosticValue(pkg.manifest_path)}`
+          : "  Next: Identify the consuming repository and build input.",
+        fixedVersions?.length
+          ? "  Once confirmed: Generate a patch for the reported upgrade and test it."
+          : "  Once confirmed: Investigate exposure and check for a vendor fix.",
+      );
     }
     const location = evidence.locations?.[0];
     if (location)
@@ -967,6 +1017,20 @@ function renderImportedFindings(
     if (fileUrl && fileUrl !== evidence.url)
       lines.push(`  File: ${diagnosticValue(fileUrl)}`);
   }
+
+  const groups = Map.groupBy(findings, importedPackageAdvisory);
+  const otherFindings = groups.get(null) ?? [];
+  groups.delete(null);
+  for (const [advisory, occurrences] of groups) {
+    lines.push(
+      "",
+      `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
+    );
+    for (const finding of occurrences) appendFinding(finding, true);
+  }
+  if (groups.size && otherFindings.length)
+    lines.push("", "Other imported findings");
+  for (const finding of otherFindings) appendFinding(finding, false);
   if (findings.length)
     lines.push(
       "",
@@ -3190,6 +3254,14 @@ export async function main(
     exitCode = status;
     writeCommandError(error, hint);
     throw error;
+  }
+  async function withSignal<T>(run: (signal: AbortSignal) => Promise<T>) {
+    const { signal, removeSignals } = commandSignal(dependencies);
+    try {
+      return await run(signal);
+    } finally {
+      removeSignals();
+    }
   }
   async function runFindingCommand<T>(
     canceled: string,
@@ -8116,13 +8188,17 @@ export async function main(
         }
       },
     })
-    .command("patch", {
+    .command(createPatchCommands());
+
+  function createPatchCommands() {
+    return Cli.create("patch", {
       usage: [
         { suffix: "ISSUE... [options]" },
         { suffix: "--scan ID [--severity LEVEL] [options]" },
         { suffix: "(--linear-issue ID | --linear-project PROJECT) [options]" },
         { suffix: "--resume-pr BRANCH" },
         { suffix: "--host" },
+        { suffix: "run <command>" },
       ],
       description: "Patch one or more security issues.",
       destructive: true,
@@ -8133,7 +8209,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -8145,12 +8221,12 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard).",
+            "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
         candidates: positiveInteger
           .optional()
           .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial repair.",
+            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
           ),
         allowNoPatch: optInFlag(
           "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
@@ -8503,7 +8579,15 @@ export async function main(
           await snapshots.close();
         }
       },
-    })
+    }).command(
+      patchRunCommands(
+        dependencies.currentDirectory,
+        dependencies.environment,
+        withSignal,
+      ),
+    );
+  }
+  cli
     .command(
       Cli.create("login", {
         description:
@@ -8789,7 +8873,7 @@ export async function main(
           scanModelProvider(overrides),
           "info",
         );
-        const codex = await mergedCodexConfig(resolved.config, home);
+        const codex = await mergedCodexConfig(resolved.config, home, "scan");
         scanApprovalPolicy(codex, (warning) =>
           writeOptionalDiagnostic(
             errorOutput,
@@ -8876,14 +8960,7 @@ export async function main(
         recordValidationFailure(format);
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
-      async withSignal(run) {
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
-          return await run(signal);
-        } finally {
-          removeSignals();
-        }
-      },
+      withSignal,
       async createAgent(project, checkoutOwned) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(
@@ -9000,6 +9077,7 @@ export async function main(
   argv = importArgs.args;
   if (
     ((command === "scan" && !scanImport) ||
+      (command === "patch" && following !== "run") ||
       (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
       argv.some(
@@ -9206,7 +9284,7 @@ export async function main(
     const variadic =
       commandPath === "validate" ||
       command === "verify-fix" ||
-      command === "patch";
+      commandPath === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
@@ -12088,7 +12166,7 @@ async function prepareMultiPassRuntime(
     if (status !== 0)
       throw new CodexSecurityError(
         diagnostic.text().trimEnd() ||
-          "Codex repair turn exited with code " + status,
+          "Codex patch turn exited with code " + status,
       );
     return response.text();
   };
@@ -12190,6 +12268,11 @@ async function runMultiPassPatches(
       "Pull request creation for supplied issues requires a clean working tree and index.",
     );
 
+  // Batches build on preceding edits and publication must account for local changes.
+  const snapshot =
+    findings.length > 1 || publication
+      ? () => snapshotPatchTree(repository, local, privateGit)
+      : undefined;
   const accepted: {
     index: number;
     id: string;
@@ -12252,7 +12335,7 @@ async function runMultiPassPatches(
             repository,
             git,
             worktree,
-            () => snapshotPatchTree(repository, local, privateGit),
+            snapshot,
             repair,
             signal,
             () => {

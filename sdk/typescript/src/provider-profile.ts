@@ -11,6 +11,7 @@ import {
   resolveCodexProfile,
   deepMerge,
   modelProviderConfigOverride,
+  removeReplayApprovalPolicy,
   inlineToml,
   writeCodexConfig,
   writePrivateConfig,
@@ -246,12 +247,13 @@ export async function restoreProviderProfile(
       "The saved provider profile contains no provider configuration.",
     );
   }
-  const { model_providers: providers, ...overrides } = saved;
+  const { model_providers: providers, ...overrides } = saved as JsonObject;
+  removeReplayApprovalPolicy(overrides, config);
   return {
-    ...deepMerge({ ...config }, overrides as JsonObject),
+    ...deepMerge({ ...config }, overrides),
     ...(providers === null ||
     (isRecord(providers) && Object.keys(providers).length > 0)
-      ? { model_providers: providers as JsonObject | null }
+      ? { model_providers: providers }
       : {}),
   };
 }
@@ -356,22 +358,16 @@ export async function withCodexPreflightLock<T>(
   }
 }
 
-export async function nativePermissionPreflight() {
-  return await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
+async function pluginModule(path: string, root?: string) {
+  return import(
+    pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href
   );
 }
 
-export async function nativeProfileClient() {
-  return await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_profile.mjs"),
-    ).href
-  );
+export function nativePermissionPreflight(root?: string) {
+  return pluginModule("mcp/permission-profile-preflight.mjs", root);
+}
+
+export function nativeProfileClient(root?: string) {
+  return pluginModule("scripts/codex_profile.mjs", root);
 }

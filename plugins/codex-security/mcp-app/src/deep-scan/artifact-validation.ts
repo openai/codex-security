@@ -245,11 +245,11 @@ export function projectAcceptedReview(
       }),
     };
   };
-  const surfaceIds = new Map<string | undefined, string>();
+  const surfaceIds = new Map<unknown, string>();
   const surfaces = coverage.surfaces.map((surface, index) => {
     const id = `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
-    const receipts = surface.receiptRefs ?? [];
+    const receipts = (surface.receiptRefs as string[] | undefined) ?? [];
     const scanRefs = new Set(
       artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
     );
@@ -281,7 +281,9 @@ export function projectAcceptedReview(
       ...(item.surfaceIds === undefined
         ? {}
         : {
-            surfaceIds: item.surfaceIds.map((id) => surfaceIds.get(id) ?? id),
+            surfaceIds: (item.surfaceIds as string[]).map(
+              (id) => surfaceIds.get(id) ?? id,
+            ),
           }),
     })),
     ...(coverage.resolvedDeferred === undefined

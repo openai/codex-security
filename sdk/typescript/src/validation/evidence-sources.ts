@@ -89,6 +89,24 @@ export type DependencyEvidenceFailure = Pick<
   "server" | "tool" | "arguments"
 >;
 
+// Native resource reads bypass enabled_tools, but can still be explicitly denied.
+export function allowsDependencyTools(settings: unknown, ...tools: string[]) {
+  if (!isRecord(settings) || settings["enabled"] === false) return false;
+  const allow = settings["enabled_tools"];
+  const deny = settings["disabled_tools"];
+  return tools.every(
+    (tool) =>
+      !(Array.isArray(deny) && deny.includes(tool)) &&
+      (tool === "read_mcp_resource" ||
+        !Array.isArray(allow) ||
+        allow.includes(tool)),
+  );
+}
+
+export function failedMcpResult(result: Record<string, unknown>) {
+  return result["isError"] === true || result["is_error"] === true;
+}
+
 /** Remember linked resources only for the lifetime of this investigator run. */
 export function createDependencyEvidenceCapture(
   servers: JsonObject,
@@ -124,14 +142,9 @@ export function createDependencyEvidenceCapture(
       return;
 
     const linked = links.get(server);
-    const settings = servers[server];
-    if (!linked || !isRecord(settings) || settings["enabled"] === false) return;
-    const allow = settings["enabled_tools"];
-    const deny = settings["disabled_tools"];
-    if (Array.isArray(deny) && deny.includes(tool)) return;
+    if (!linked || !allowsDependencyTools(servers[server], tool)) return;
     const args = item["arguments"];
     if (tool === "read_mcp_resource") {
-      // Codex reads linked resources using its own tool, outside enabled_tools.
       if (
         !isRecord(args) ||
         args["server"] !== server ||
@@ -139,12 +152,11 @@ export function createDependencyEvidenceCapture(
         !linked.has(args["uri"])
       )
         return;
-    } else if (Array.isArray(allow) && !allow.includes(tool)) return;
+    }
     if (
       item["status"] === "failed" ||
       item["error"] != null ||
-      (isRecord(result) &&
-        (result["isError"] === true || result["is_error"] === true))
+      (isRecord(result) && failedMcpResult(result))
     ) {
       onFailure?.(
         { server, tool, arguments: args },
