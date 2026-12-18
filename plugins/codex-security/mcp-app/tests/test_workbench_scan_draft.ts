@@ -80,10 +80,16 @@ test("an unfinished dependency chain check can be checkpointed and explicitly de
   };
   await save(false);
   await assert.rejects(save(true), /dependency-chain-review/);
+  const task = {
+    id: "dependency-chain-review",
+    reason: "Parser source unavailable.",
+  };
+  await assert.rejects(save(true, [task]), /unverifiedStep/);
   await save(true, [
     {
-      id: "dependency-chain-review",
-      reason: "Parser source is unavailable.",
+      ...task,
+      unverifiedStep: "An upload reaches the vulnerable parser.",
+      evidenceNeeded: "Source of the deployed parser.",
     },
   ]);
 });

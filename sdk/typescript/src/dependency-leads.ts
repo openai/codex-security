@@ -119,6 +119,7 @@ export async function matchDependencies(
   for (const ecosystem of [...ecosystems].sort()) {
     for await (const record of fetchAdvisories(ecosystem, signal, request)) {
       const selected = [];
+      const undecided = [];
       for (const entry of record.affected ?? []) {
         // One advisory can appear in more than one ecosystem archive.
         if (entry.package?.ecosystem !== ecosystem) continue;
@@ -132,15 +133,7 @@ export async function matchDependencies(
             affected.push(pin);
             matches.add(pin);
           } else if (match === undefined) {
-            inconclusive++;
-            onInconclusive?.({
-              key,
-              version: pin.version,
-              id: record.id,
-              aliases: record.aliases ?? [],
-              affected: { ranges: entry.ranges, versions: entry.versions },
-            });
-            inconclusiveExample ??= `${key}@${pin.version} against ${record.id}, ranges ${JSON.stringify(entry.ranges ?? [])}`;
+            undecided.push({ key, pin, entry });
           }
         }
         if (!affected.length) continue;
@@ -154,6 +147,19 @@ export async function matchDependencies(
           symbols: affectedSymbols(entry),
           pins: affected,
         });
+      }
+      // A match in any affected entry settles this release for this advisory.
+      for (const { key, pin, entry } of undecided) {
+        if (selected.some(({ pins }) => pins.includes(pin))) continue;
+        inconclusive++;
+        onInconclusive?.({
+          key,
+          version: pin.version,
+          id: record.id,
+          aliases: record.aliases ?? [],
+          affected: { ranges: entry.ranges, versions: entry.versions },
+        });
+        inconclusiveExample ??= `${key}@${pin.version} against ${record.id}, ranges ${JSON.stringify(entry.ranges ?? [])}`;
       }
       if (!selected.length) continue;
       // Keep only the fields reviewers need after matching version ranges.

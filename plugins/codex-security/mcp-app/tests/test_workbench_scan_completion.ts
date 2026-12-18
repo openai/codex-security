@@ -39,14 +39,33 @@ test("resuming a dependency scan requires a chain verdict before sealing and pre
   await assert.rejects(finish(), /dependency-chain-review/);
 
   const draft = await readJson(manifest);
-  const notes = "No installed package version matched an advisory.";
+  const notes = "The queue rejects unsigned jobs.";
   draft.scan.reviewState.surfaces.push({
     id: "dependency-chain-review",
     label: "Dependency chaining",
-    disposition: "not_applicable",
+    disposition: "rejected",
     notes,
     receiptRefs: [],
   });
+  const tasks = [
+    {
+      id: "route",
+      surfaceIds: ["dependency-chain-review"],
+      candidateId: "upload-chain",
+      paths: ["src/routes.ts"],
+      reason: "The route policy is external.",
+      unverifiedStep: "A guest can upload an archive.",
+      evidenceNeeded: "Production access rules.",
+    },
+    {
+      id: "dependency-chain-review",
+      reason: "The importer loads a native extension.",
+      unverifiedStep: "The importer passes filenames to the shell.",
+      evidenceNeeded: "Deployed extension source.",
+    },
+  ];
+  draft.scan.reviewState.explicitExclusions = [];
+  draft.scan.reviewState.deferred = tasks;
   await writeJson(manifest, draft);
   await finish();
   const sealed = await readFile(manifest);
@@ -54,7 +73,22 @@ test("resuming a dependency scan requires a chain verdict before sealing and pre
   await unlink(reportPath);
   await finish();
   assert.deepEqual(await readFile(manifest), sealed);
-  assert.ok((await readFile(reportPath, "utf8")).includes(notes));
+  const review = (await readJson(manifest)).scan.extensions
+    .dependencyChainReview;
+  assert.equal(review.disposition, "needs_follow_up");
+  const report = await readFile(reportPath, "utf8");
+  for (const detail of [
+    "rejected",
+    notes,
+    "upload-chain",
+    "src/routes.ts",
+    ...tasks.flatMap((task) => [
+      task.reason,
+      task.unverifiedStep,
+      task.evidenceNeeded,
+    ]),
+  ])
+    assert.ok(report.includes(detail), detail);
 });
 
 for (const [replacement, name] of [
