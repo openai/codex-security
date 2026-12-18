@@ -10949,7 +10949,13 @@ async function prepareSavedPatchPublication(
     get hasChanges() {
       return tree !== parentTree;
     },
-    async record(paths: string[], before: string, after: string) {
+    diff,
+    async record(
+      paths: string[],
+      before: string,
+      after: string,
+      verifiedPaths?: Set<string>,
+    ) {
       const changes = paths.length
         ? await diff(before, after, paths)
         : new Map<string, string>();
@@ -10984,6 +10990,9 @@ async function prepareSavedPatchPublication(
       )
         return "The selected changes also replace an unreported path. Local edits were kept for review.";
       tree = next;
+      // Preserve the exact Git paths, including deletions and every leaf of
+      // a reported directory, without conflating non-UTF-8 filenames.
+      if (verifiedPaths) for (const path of changed) verifiedPaths.add(path);
       return undefined;
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
@@ -11643,7 +11652,23 @@ async function runFindingPatches(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
-  for (const finding of await remediationFindings(selected, dependencies)) {
+  const findings = await remediationFindings(selected, dependencies);
+  type PatchBase = Awaited<ReturnType<typeof snapshotPatchState>>;
+  const bases = new Map<
+    FindingPatch,
+    { base: PatchBase; paths: Set<string> }
+  >();
+  const recheck = new Set<FindingPatch>();
+  function invalidate(patch: FindingPatch, reason: string) {
+    patch.status = "failed";
+    patch.reason = reason;
+    delete patch.verification;
+    recheck.delete(patch);
+    stderr.write(
+      `  FAILED  ${safePatchText(patch.occurrenceId)}: ${safePatchText(reason)}\n`,
+    );
+  }
+  for (const finding of findings) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
     const progress = findingProgress(
@@ -11658,8 +11683,9 @@ async function runFindingPatches(
     let workerFailure: string | undefined;
     let status: number;
     let changes: Set<string> | { before: string; after: string };
+    let base: PatchBase;
     try {
-      const base = await snapshotPatchState(repository, dependencies);
+      base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11743,6 +11769,7 @@ async function runFindingPatches(
       }
     }
 
+    const verified = new Set<string>();
     if (patch.status === "no_change" && changed) {
       patch = failed("The patch reported no change, but files changed.");
     } else if (patch.status === "verified") {
@@ -11753,28 +11780,105 @@ async function runFindingPatches(
           "The verified patch did not identify any changed files.",
         );
       } else if (changes instanceof Set) {
-        if (
-          patch.files.some((file) => !changes.has(resolve(repository, file)))
-        ) {
+        const paths = patch.files.map((file) => resolve(repository, file));
+        if (paths.some((file) => !changes.has(file))) {
           patch = failed(
             "The patch reported files that did not change for this finding.",
             patch.files,
           );
-        }
+        } else for (const path of paths) verified.add(path);
       } else if (publication) {
         const reason = await publication.record(
           verifiedPatchFiles(selected, [patch]),
           changes.before,
           changes.after,
+          verified,
         );
         if (reason) patch = failed(reason);
       }
     }
+    if (bases.size && changed) {
+      const touched =
+        changes instanceof Set
+          ? changes
+          : await publication!.diff(changes.before, changes.after);
+      for (const [earlier, { paths }] of bases) {
+        const overlap = [...paths].filter((path) => touched.has(path));
+        if (!overlap.length) continue;
+        if (overlap.every((path) => verified.has(path))) recheck.add(earlier);
+        else {
+          bases.delete(earlier);
+          invalidate(
+            earlier,
+            "A later patch changed a verified file without verifying the replacement.",
+          );
+        }
+      }
+    }
+    if (patch.status === "verified")
+      bases.set(patch, { base, paths: verified });
     const title = safePatchText(finding.title);
     stderr.write(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
     patches.push(patch);
+  }
+  // A later successful patch validates its own finding only. Recheck each
+  // affected earlier finding once against the final checkout.
+  for (const earlier of recheck) {
+    const id = earlier.occurrenceId;
+    const response = captureOutput();
+    try {
+      const { base, paths } = bases.get(earlier)!;
+      const remaining =
+        publication && typeof base === "string"
+          ? await publication.diff(
+              base,
+              await snapshotPatchTree(repository, dependencies),
+            )
+          : new Set(
+              (
+                await capturePatchChanges(repository, base, dependencies, [
+                  "--relative",
+                  "--no-renames",
+                ])
+              ).files.map((path) => resolve(repository, path)),
+            );
+      if ([...paths].some((path) => !remaining.has(path)))
+        throw new CodexSecurityError(
+          "A verified file was restored to its pre-patch state.",
+        );
+      const status = await runSkill(
+        "verify-fix",
+        [],
+        configuration,
+        response.stream,
+        stderr,
+        dependencies,
+        {
+          ...options,
+          directory: repository,
+          findings: findings.filter((f) => f.occurrenceId === id),
+          verificationIds: [id],
+          findingInstructions: undefined,
+        },
+      );
+      if (isInterruptedExit(status)) {
+        for (const pending of recheck) invalidate(pending, PATCH_INTERRUPTED);
+        return status;
+      }
+      if (status !== 0)
+        throw new CodexSecurityError(
+          `Final verification failed with status ${status}.`,
+        );
+      const [result] = parseFindingVerifications(response.text(), [id]);
+      if (result!.status !== "fixed")
+        throw new CodexSecurityError(result!.evidence);
+      earlier.verification = result!.evidence;
+      recheck.delete(earlier);
+    } catch (error) {
+      invalidate(earlier, errorMessage(error));
+    }
   }
   if (patches.some(({ status }) => status === "failed")) return 2;
   return patches.some(({ status }) => status === "blocked") ? 1 : 0;
