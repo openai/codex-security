@@ -228,7 +228,7 @@ export function directPublicationClaims(
   return claims;
 }
 
-function isCanonicalUuid(value: string): boolean {
+export function isCanonicalUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
     value,
   );

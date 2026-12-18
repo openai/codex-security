@@ -694,6 +694,233 @@ describe("skip-recorded publication", () => {
   });
 });
 describe("direct Linear API publication", () => {
+  const restart = "restarts between Linear creation and issue lookup";
+  test(restart, async () => {
+    const injected = dependencies(preparedPublication());
+    const id = process.env["TEST_ACK_ID"] ?? randomUUID();
+    const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+    if (
+      !runTestInSubprocess(import.meta.path, restart, {
+        TEST_ACK_ID: id,
+        TEST_ACK_STATE: injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
+      })
+    ) {
+      injected.environment!["CODEX_SECURITY_STATE_DIR"] =
+        process.env["TEST_ACK_STATE"]!;
+      injected.linearClient = () =>
+        ({
+          createIssue: async () => ({
+            success: true,
+            issueId: id,
+            get issue() {
+              // Simulate an abrupt restart before the readback request.
+              return process.exit(0);
+            },
+          }),
+        }) as unknown as LinearClient;
+      await publishScanInternal("scan", options, injected);
+      throw new Error("Expected the subprocess to stop at readback.");
+    }
+    const issue = mock(async (issueId: string) => ({
+      id: issueId,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    }));
+    injected.linearClient = () => ({ issue }) as unknown as LinearClient;
+    const result = await publishScanInternal("scan", options, injected);
+    expect(result.created).toMatchObject([{ issueIdentifier: "SEC-1" }]);
+    expect(issue.mock.calls).toEqual([[id]]);
+  });
+
+  const failedWrite =
+    "blocks a blind retry when saving the acknowledged ID fails";
+  test(failedWrite, async () => {
+    if (runTestInSubprocess(import.meta.path, failedWrite)) return;
+    const id = randomUUID();
+    const createIssue = mock(async () => ({ success: true, issueId: id }));
+    const injected = dependencies(preparedPublication(), {
+      linearClient: () => ({ createIssue }) as unknown as LinearClient,
+    });
+    const { open } = filesystem;
+    let failOnce = true;
+    using _open = spyOn(filesystem, "open").mockImplementation(
+      async (path, flags, mode) => {
+        if (failOnce && String(path).endsWith(".pending") && flags === "wx") {
+          failOnce = false;
+          throw new Error("Synthetic write failure");
+        }
+        return open(path, flags, mode);
+      },
+    );
+    const run = () =>
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, linearApiKey: "synthetic-key" },
+        injected,
+      );
+    await expect(run()).rejects.toThrow("could not be saved");
+    await expect(run()).rejects.toThrow("without a usable issue ID");
+    expect(createIssue).toHaveBeenCalledTimes(1);
+  });
+
+  test("retries verify an acknowledged issue without creating it again", async () => {
+    const publication = preparedPublication();
+    const id = randomUUID();
+    const issue = {
+      id,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    };
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: id,
+      get issue() {
+        throw new Error("Synthetic readback denied");
+      },
+    }));
+    let readback = { ...issue, id: randomUUID() };
+    const lookup = mock(async (_id: string) => readback);
+    const receipts: PublishScanResult[] = [];
+    const injected = dependencies(publication, {
+      inspectPublicationStore: async () =>
+        createIssue.mock.calls.length
+          ? [
+              {
+                findingId: "finding-1",
+                occurrenceId: "occurrence-1",
+                issueIdentifier: "SEC-101",
+              },
+            ]
+          : [],
+      writeReceipt: recordReceipts(receipts),
+      linearClient: () =>
+        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+    });
+    const run = () =>
+      publishScanInternal(
+        "scan",
+        {
+          ...OPTIONS,
+          skipExisting: true,
+          linearApiKey: "synthetic-key",
+        },
+        injected,
+      );
+
+    await expect(run()).rejects.toThrow("could not verify");
+    expect(receipts.at(-1)?.telemetry?.counts).toMatchObject({
+      created: 0,
+      acknowledged: 1,
+    });
+    await expect(
+      publishScanInternal("scan", OPTIONS, injected),
+    ).rejects.toThrow("already acknowledged");
+    await expect(run()).rejects.toThrow("could not verify");
+    readback = { ...issue, url: "https://unrelated.example/issue/SEC-1" };
+    await expect(run()).rejects.toThrow("could not verify");
+    readback = issue;
+    expect((await run()).created).toMatchObject([{ issueIdentifier: "SEC-1" }]);
+    expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    // A later deliberate publication is free to create another issue.
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, linearApiKey: "synthetic-key" },
+        injected,
+      ),
+    ).rejects.toThrow("could not verify");
+    expect(createIssue).toHaveBeenCalledTimes(2);
+  });
+
+  test("a failed partial receipt still resumes only the acknowledged destination", async () => {
+    const publication = preparedPublication();
+    const id = randomUUID();
+    const issue = {
+      id,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    };
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: id,
+      get issue() {
+        throw new Error("Synthetic readback denied");
+      },
+    }));
+    const lookup = mock(async (_id: string) => issue);
+    const injected = dependencies(publication, {
+      linearClient: () =>
+        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+      writeReceipt: rejecting("Synthetic receipt storage failure"),
+    });
+    const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+    await expect(
+      publishScanInternal("scan", options, injected),
+    ).rejects.toThrow(
+      "partial receipt could not be saved: Synthetic receipt storage failure",
+    );
+
+    const another = preparedPublication();
+    another.destination.projectId = "another-project";
+    const createAnother = mock(async () => ({ success: false }));
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...options, projectId: "another-project" },
+        {
+          ...injected,
+          prepare: async () => another,
+          linearClient: () =>
+            ({
+              createIssue: createAnother,
+              issue: lookup,
+            }) as unknown as LinearClient,
+          writeReceipt: async () => {},
+        },
+      ),
+    ).resolves.toMatchObject({ counts: { created: 0, failed: 1 } });
+    expect(createAnother).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+
+    const recovered = await publishScanInternal("scan", options, {
+      ...injected,
+      writeReceipt: async () => {},
+    });
+    expect(recovered.created).toMatchObject([
+      { issueIdentifier: issue.identifier },
+    ]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual([[id]]);
+  });
+
+  test.each([false, true])(
+    "a create without an issue ID requires reconciliation (lookup throws: %s)",
+    async (denied) => {
+      const createIssue = mock(async () => ({
+        success: true,
+        get issue() {
+          if (denied) throw new Error("Synthetic readback denied");
+          return undefined;
+        },
+      }));
+      const receipts: PublishScanResult[] = [];
+      const injected = dependencies(preparedPublication(), {
+        writeReceipt: recordReceipts(receipts),
+        linearClient: () => ({ createIssue }) as unknown as LinearClient,
+      });
+      const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+      await expect(
+        publishScanInternal("scan", options, injected),
+      ).rejects.toThrow("could not verify");
+      await expect(
+        publishScanInternal("scan", options, injected),
+      ).rejects.toThrow("without a usable issue ID");
+      expect(receipts.at(-1)?.telemetry?.counts.acknowledged).toBe(1);
+      expect(createIssue).toHaveBeenCalledTimes(1);
+    },
+  );
+
   test("leaves issues unassigned unless an email or user ID is selected", async () => {
     for (const scenario of [
       { requested: undefined, assigned: undefined, teamOnly: false },
