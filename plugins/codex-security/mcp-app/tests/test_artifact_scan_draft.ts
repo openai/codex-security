@@ -124,6 +124,26 @@ async function readHead(root: string) {
 const archive = (root: string, name = "attempt-01") =>
   archiveDirectory(root, path.join(path.dirname(root), "attempts", name));
 
+for (const code of ["ENOSPC", "EINTR"]) {
+  test(`a scratch copy failure (${code}) leaves the original worker evidence archived`, async (t) => {
+    const { root, write } = await fixture(t, "worker");
+    await write(workerInput);
+    await writeFile(path.join(root, "notes"), "original");
+    const previous = path.join(path.dirname(root), "attempts", "attempt-01");
+    t.mock.method(fs, "cp", async () => {
+      await writeFile(path.join(root, "notes"), "partial");
+      throw Object.assign(new Error("scratch copy failed"), { code });
+    });
+    await assert.rejects(archiveDirectory(root, previous, true), { code });
+    assert.deepEqual(await readHead(previous), workerInput);
+    assert.equal(
+      await readFile(path.join(previous, "notes"), "utf8"),
+      "original",
+    );
+    assert.deepEqual(await readdir(root), ["notes"]);
+  });
+}
+
 test(
   "unreadable files and links in worker scratch space do not block a retry",
   { skip: process.platform === "win32" || process.getuid?.() === 0 },
