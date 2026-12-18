@@ -8,6 +8,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { importedAlert } from "./support/github-import-fixtures.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
 import { createPublicationFixture } from "./support/publication-fixture.js";
+import { row, selection } from "./support/tenable.js";
 
 const publication = createPublicationFixture();
 const remote = "https://github.com/example/project";
@@ -16,7 +17,7 @@ const sourceKey = "example/application/test";
 
 async function fixture(
   local: Awaited<ReturnType<typeof localFindingsFixture>>,
-  provider: "tenzai" | "opengrep" | "github" = "github",
+  provider?: "tenzai" | "opengrep" | "github",
   report: unknown = [finding],
 ) {
   const cloud = await publication(report, remote);
@@ -37,8 +38,7 @@ async function fixture(
   }
   const file = [
     cloud.file,
-    "--provider",
-    provider,
+    ...(provider ? ["--provider", provider] : []),
     "--source-key",
     sourceKey,
     "--source-repository-url",
@@ -57,7 +57,15 @@ async function fixture(
     "repo-example",
   ];
   const publish = [...upload, "--import-id", saved.importId];
+  const history = () =>
+    listLocalFindingPublications(
+      { repository: local.repository },
+      { environment },
+    );
+  const previewFile = () => run([...upload, ...file, "--dry-run"]);
   return {
+    previewFile,
+    history,
     cloud,
     environment,
     run,
@@ -67,9 +75,9 @@ async function fixture(
   };
 }
 
-test("the CLI publishes an import after the scanner export is removed and records the receipt", async () => {
+test("the CLI publishes an auto-detected import after the export is removed and records the receipt", async () => {
   await using local = await localFindingsFixture({ remote });
-  const { cloud, environment, run, saved, publish } = await fixture(local);
+  const { cloud, history, run, saved, publish } = await fixture(local);
   await rm(cloud.file);
   expect(cloud.state.catalogReads).toBe(0);
   expect(await run([...publish, "--dry-run"])).toMatchObject({
@@ -83,15 +91,11 @@ test("the CLI publishes an import after the scanner export is removed and record
     error: expect.stringContaining("confirmation"),
   });
   expect(cloud.posts).toHaveLength(0);
+  expect(await history()).toEqual([]);
   const result = await run([...publish, "--yes"]);
   expect(result).toMatchObject({ status: "complete", verified: 1 });
   expect(cloud.posts).toHaveLength(1);
-  expect(
-    await listLocalFindingPublications(
-      { repository: local.repository },
-      { environment },
-    ),
-  ).toMatchObject([
+  expect(await history()).toMatchObject([
     {
       id: saved.findings[0].id,
       version: 1,
@@ -99,6 +103,51 @@ test("the CLI publishes an import after the scanner export is removed and record
       outcome: "created",
       destinationId: "repo-example",
     },
+  ]);
+});
+
+test("auto-detected Tenable evidence survives a local import and removal of the export", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, history, previewFile, run, saved, publish } = await fixture(
+    local,
+    undefined,
+    {
+      ...selection,
+      repository_url: remote,
+      findings: [row],
+    },
+  );
+  expect(cloud.state.catalogReads).toBe(0);
+  cloud.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  cloud.state.catalogHeaders["Codex-Security-Import-Scope"] = "personal";
+  const fresh = await previewFile();
+  expect(fresh).toMatchObject({
+    source: { provider: "tenable", source_key: sourceKey },
+    findings: [
+      {
+        source_finding_id: row.finding_id,
+        evidence: {
+          source_data: {
+            repository_url: remote,
+            asset: selection.asset,
+            finding: row,
+          },
+        },
+      },
+    ],
+  });
+  await rm(cloud.file);
+  const replay = await run([...publish, "--dry-run"]);
+  expect(replay.importId).toBe(saved.importId);
+  expect(replay.source).toEqual(fresh.source);
+  expect(replay.findings).toEqual(fresh.findings);
+  expect(cloud.posts).toHaveLength(0);
+  expect(await history()).toEqual([]);
+  expect(await run([...publish, "--yes"])).toMatchObject({ verified: 1 });
+  expect(cloud.posts).toHaveLength(1);
+  expect(await history()).toMatchObject([
+    { id: saved.findings[0].id, version: saved.findings[0].version },
   ]);
 });
 
