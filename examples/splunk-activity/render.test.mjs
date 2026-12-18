@@ -102,3 +102,14 @@ test("hosted handoff displays only a session for this exact snapshot", (t) => {
   assert.doesNotMatch(page, /proposal.diff/);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "report.json"))), report);
 });
+
+test("a successful search with hidden handlers shows the discrepancy", () => {
+  const data = caseData("filtered");
+  assert.equal(data.evidence.search.status, "completed");
+  assert.deepEqual(data.evidence.search.missing, ["handler"]);
+  const page = render(data);
+  assert.match(page, /Partial/);
+  assert.match(page, /Handler 0 \/ 2/);
+  assert.match(page, /Blocked at edge/);
+  assert.doesNotMatch(page, /No matches|Reached target|Complete for scope/);
+});

@@ -56,6 +56,7 @@ export function validateInventory({
   cve,
   scope,
   sources,
+  expectedRows,
   deployments,
   targetDigest,
   synthetic,
@@ -77,6 +78,13 @@ export function validateInventory({
   if (start >= end) throw new Error("Invalid search window");
   if (!Array.isArray(sources) || sources.some((s) => !channels.includes(s)))
     throw new Error("Expected attested sources");
+  const expected = {};
+  for (const source of channels) {
+    const count = expectedRows?.[source] ?? null;
+    if (count !== null && (!Number.isSafeInteger(count) || count < 0))
+      throw new Error("Invalid expected row count for " + source);
+    expected[source] = count;
+  }
   const builds = deployments.map(
     ({ asset, digest, revision, version, from, until }) => {
       check(asset, id, "asset");
@@ -101,6 +109,7 @@ export function validateInventory({
     rule: { detector: rule.detector, package: rule.package },
     scope: { service, environment, route, earliest, latestExclusive },
     sources,
+    expectedRows: expected,
     deployments: builds,
     targetDigest,
   };
@@ -146,7 +155,14 @@ function groupEvents(results, scope, detector) {
     check(ref, id, "record ID");
     check(request_id, id, "request ID");
     if (source === "waf") check(rule, id, "WAF rule");
-    if (source === "waf" && rule !== detector) rejected++;
+    const valid =
+      source === "waf"
+        ? rule === detector && ["allowed", "blocked"].includes(action)
+        : typeof asset === "string" &&
+          id.test(asset) &&
+          typeof digest === "string" &&
+          digestPattern.test(digest);
+    if (!valid) rejected++;
     const event = {
       ref,
       source,
@@ -158,13 +174,17 @@ function groupEvents(results, scope, detector) {
       digest,
     };
     const key = JSON.stringify(event);
-    if (refs.get(ref) === key) continue;
+    if (refs.get(ref)?.key === key) continue;
     if (refs.has(ref)) conflicts.add(ref);
-    refs.set(ref, key);
+    refs.set(ref, { key, source, valid });
     if (!groups.has(request_id)) groups.set(request_id, []);
     groups.get(request_id).push({ ...event, _time });
   }
-  return { groups, conflicts, rejected };
+  const observed = { waf: 0, handler: 0 };
+  for (const [ref, { source, valid }] of refs) {
+    if (valid && !conflicts.has(ref)) observed[source]++;
+  }
+  return { groups, conflicts, rejected, observed };
 }
 
 function classify(events, conflicts, { cve, deployments, rule }, target) {
@@ -238,7 +258,7 @@ export function correlate(inventory, response) {
   )
     throw new Error("Invalid denied sources");
   if (job !== null || results.length) check(job, id, "search job ID");
-  const { groups, conflicts, rejected } = groupEvents(
+  const { groups, conflicts, rejected, observed } = groupEvents(
     results,
     scope,
     rule.detector,
@@ -258,12 +278,11 @@ export function correlate(inventory, response) {
     (!results.length &&
       (response.notChecked === true ||
         channels.every((s) => deniedSources.includes(s))));
-  const sources = notChecked
+  const attested = notChecked
     ? []
     : channels.filter(
         (s) => checked.sources.includes(s) && !deniedSources.includes(s),
       );
-  const missing = channels.filter((source) => !sources.includes(source));
   const warnings = [];
   if (!job) warnings.push("No verified search job.");
   if (response.notChecked === true)
@@ -273,12 +292,31 @@ export function correlate(inventory, response) {
   if (deniedSources.length)
     warnings.push("Access denied for " + deniedSources.join(", ") + ".");
   if (rejected)
-    warnings.push("Records outside the requested scope or detector.");
+    warnings.push(
+      "Invalid records or records outside the requested scope or detector.",
+    );
   if (response.warnings.length)
     warnings.push("Search returned diagnostics. Check the original job.");
   if (response.complete !== true)
     warnings.push("Search results may be incomplete.");
   if (conflicts.size) warnings.push("Conflicting record IDs.");
+  // Job counts reflect the searcher's permissions. Compare against independent
+  // counts from the source owner for this detector, scope and time window.
+  const rows = {};
+  const sources = [];
+  for (const source of channels) {
+    const expected = checked.expectedRows[source];
+    rows[source] = { expected, observed: notChecked ? null : observed[source] };
+    if (!attested.includes(source)) continue;
+    if (expected === null)
+      warnings.push("Missing independent row count for " + source + ".");
+    else if (observed[source] !== expected)
+      warnings.push(
+        `Expected ${expected} distinct ${source} records, received ${observed[source]}. Check role filters, field extraction and ingestion.`,
+      );
+    else sources.push(source);
+  }
+  const missing = channels.filter((source) => !sources.includes(source));
   const complete = !missing.length && !warnings.length;
   const coverage = notChecked
     ? "not_checked"
@@ -310,6 +348,7 @@ export function correlate(inventory, response) {
           : "incomplete",
       coverage,
       complete,
+      rows,
       sources,
       missing,
       deniedSources,

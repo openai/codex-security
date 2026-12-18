@@ -1,0 +1,109 @@
+# Try a real Splunk search
+
+This opt-in lab runs Splunk Enterprise with five synthetic events for
+CVE-2019-10744. It tests something a mock cannot establish. Does a completed
+search tell the analyst when a role hid part of the evidence?
+
+| Search role | WAF records | Handler records | What the analyst can conclude |
+| --- | ---: | ---: | --- |
+| lab_full | 3 of 3 | 2 of 2 | r2 reached orders-a. r1 was blocked. r3 reached orders-b. |
+| lab_edge | 3 of 3 | 0 of 2 | Partial. r1 was blocked. Neither allowed request can be assigned to a build. |
+| lab_handler | 0 of 3 | 2 of 2 | Partial. No visible request can be attributed to the detector. |
+
+All three jobs completed without warnings on Enterprise 9.4.2. The last
+role formerly produced **No matches**. The check now compares distinct event
+IDs per source with counts from the original fixture. It detects a
+discrepancy without assuming its cause. Real deployments need
+[independent coverage checks](SEARCH.md#prepare-the-records).
+
+## Start a disposable instance
+
+Use an unprivileged Linux x86-64 account and private local storage outside
+Git. Use an isolated machine with no public listeners. The lab pins an
+older build for repeatability. Never point it at an existing installation.
+Requirements include Node 24.2+, Git, OpenSSL and permission to use a
+Splunk Enterprise license or trial with role-based access. Build the
+[SDK](README.md#setup-and-tests) for the Codex handoff.
+
+Obtain the Splunk Enterprise 9.4.2 Linux tarball from
+[Splunk](https://www.splunk.com/en_us/download/previous-releases.html).
+Verify its SHA-512 checksum against the one Splunk publishes. Set
+`ARCHIVE` to that file. Run the following from the Codex Security checkout.
+
+```sh
+umask 077
+LAB=$(mktemp -d)
+tar -xzf "$ARCHIVE" -C "$LAB"
+node examples/splunk-activity/enterprise-lab.mjs init "$LAB"
+"$LAB/splunk/bin/splunk" start
+```
+
+Read the license terms and proceed only if authorized. The lab binds to
+loopback, disables Splunk Web and uses a local certificate. Keep the
+same terminal and network namespace. Allow about 90 seconds for indexing
+and the KV Store. On a cold start the full role briefly saw just three
+events. The lab retries a short full-role result for up to six more searches.
+If Splunk rejects the filesystem, use supported storage.
+
+```sh
+INPUT="$LAB/inputs"
+NODE_EXTRA_CA_CERTS="$INPUT/cert.pem" \
+  node examples/splunk-activity/enterprise-lab.mjs test "$LAB"
+```
+
+The test creates three users with access to the activity index. Two roles
+have a search filter on the indexed `source` field. It dispatches jobs over
+verified HTTPS, checks the table above and saves normalized results.
+The private directory also contains an admin password, TLS key and one-hour
+REST tokens. Never share it with the agent.
+
+## Take the result into Codex
+
+In the analyst terminal choose a role. Review the search and type the
+displayed origin to dispatch it.
+
+```sh
+ROLE=lab_full
+NODE_EXTRA_CA_CERTS="$INPUT/cert.pem" SPLUNK_TOKEN="$(cat "$INPUT/$ROLE.token")" \
+  node examples/splunk-activity/hunt.mjs CVE-2019-10744 \
+    --repo "$INPUT/repo" --inventory "$INPUT/inventory.json" \
+    --profile "$INPUT/profile.json"
+```
+
+Repeat with `ROLE=lab_edge` and `ROLE=lab_handler`. Inspect each case's
+`index.html` and job ID. Copy only the clean Git checkout to a separate
+developer workspace. Stop Splunk, then dispose of the private lab directory.
+
+```sh
+"$LAB/splunk/bin/splunk" stop
+```
+
+Keep the case at its original path for MCP. In the copied checkout,
+[launch Codex with that case](README.md#inspect-the-evidence-from-codex).
+Ask the installed skill to review it.
+
+> $check-for-activity Check CVE-2019-10744 on orders-a. Which requests
+> can we attribute to this build? Review the code and propose a tested diff
+> after independent review. Leave the checkout unchanged.
+
+## Use the CLI with an existing agent
+
+An agent can follow [cs validate session](../../sdk/typescript/docs/validation-session.md)
+and import `receipt.json` directly instead of calling MCP. Use the frozen
+advisory from the skill's catalog for this sample, or allow advisory lookup.
+Keep the report's native `not_reviewed` marker and record the separate
+review. Hosts that enforce workspace isolation can delegate the code-only
+finding through [cs patch --host and cs verify-fix --host](../../sdk/typescript/docs/hosted-remediation.md).
+These commands use the host's executor over JSON-RPC and require a separate
+read-only checkout for verification. They are distinct from unattended
+`--review --propose`, which requires provider credentials.
+
+In the trial, Codex used the pinned MCP response and a second CLI
+session imported the REST receipt. Both cited `app.cjs:4` at `f82e561` and
+assessed this build as potentially exploitable. The CLI labels imported
+receipts unverified. A separate Codex agent checked the full receipt and
+source before the hosted patch. The regression failed on Lodash 4.17.11.
+Both tests passed on 4.18.1. A separate read-only verifier checked the same
+diff and returned `fixed` for the local candidate. The unattended path
+withheld the patch when the model login failed. Production traffic, image
+contents and rollout remain untested.

@@ -9,7 +9,7 @@ Answer three questions separately. Can the code be exploited? What happened on t
 
 ## Try the sample
 
-If the user asks to try this skill, run `node "$SKILL/scripts/sample.mjs" reached`, where SKILL is this installed skill directory. Compare with `denied` (exit 2, Not checked) or `quiet`. Use only the disposable checkout printed in the result. For that sample alone, pass `--analyzer-input "stacks=$SKILL/catalog"` at session initialization for the frozen Lodash advisory and empty stack capture. Inspect the source instead of assuming the simulated request succeeded.
+If the user asks to try this skill, run `node "$SKILL/scripts/sample.mjs" reached`, where SKILL is this installed skill directory. Compare with `filtered` (completed job with hidden handler rows), `denied` (exit 2, Not checked) or `quiet`. Use only the disposable checkout printed in the result. For that sample alone, pass `--analyzer-input "stacks=$SKILL/catalog"` at session initialization for the frozen Lodash advisory and empty stack capture. Inspect the source instead of assuming the simulated request succeeded.
 
 ## Select the evidence
 
@@ -29,7 +29,7 @@ Only the analyst removes --plan for dispatch. See [input formats](inputs.md). Th
 
 ## Decide from the records
 
-Use actual job and tool status. Report blocked reads as **Not checked**, gaps as **Partial**, and **No matches in scope** only for a completed search with coverage. Retain positives even when coverage is partial. Cite the job, event IDs, UTC window and missing sources. Do not lower urgency on silence. Name the next check that would resolve uncertainty.
+Check job status and per-source counts separately. Compare the distinct records returned to the independent counts in the inventory. A role filter can hide records from a completed job without an error. Missing or mismatched counts limit coverage. Ask the source owner to check role filters, ingestion and field extraction. Never copy counts from this job into the inventory to clear a gap. Report blocked reads as **Not checked**, gaps as **Partial**, and **No matches in scope** only for a completed search with coverage. Retain positives even when coverage is partial. Cite the job, event IDs, UTC window and missing sources. Do not lower urgency on silence. Name the next check that would resolve uncertainty.
 
 A WAF block shows targeting at the edge. A trusted request ID plus handler and deployment evidence can establish access to a specific build. Check ties, other builds and authorized tests. Neither event proves the payload reached the vulnerable operation. Escalate corroborated effects for incident response alongside remediation.
 
@@ -42,7 +42,7 @@ A WAF block shows targeting at the edge. A trusted request ID plus handler and d
 
 ## Finish a hosted session
 
-Select the full `["hunt"]` record as a receipt citation. Quote values as returned by `read-evidence`. For observed deployments, cite the target and matching request in separate observations for running and access. Account for absent stack captures separately from log coverage.
+Select the full `["hunt"]` record as a receipt citation. Quote values as returned by `read-evidence`. For observed deployments, cite the target and matching request in separate observations for running and access. The access quote must also identify the workload. Select the shortest contiguous excerpt that includes the matching request and service name. Without handler evidence, use configured deployment and leave access unresolved. Account for absent stack captures separately from log coverage.
 
 Save the finalized `report` object without its wrapper as `report.json` in the private case directory. Put the review method, evidence limits and actual test results in `handoff.txt`. Include `proposal.diff` only after the separate review. Run `node "$CHECK" attach-session "$CASE"` to update the page. This step displays the files and checks for a matching receipt. It grants no approval.
 

@@ -68,18 +68,27 @@
   "scenarios": {
     "reached": {
       "sources": ["waf", "handler"],
+      "expectedRows": { "waf": 3, "handler": 2 },
       "refs": ["edge-1", "edge-2", "app-2", "edge-3", "app-3"]
     },
     "blocked": {
       "sources": ["waf", "handler"],
+      "expectedRows": { "waf": 1, "handler": 0 },
       "refs": ["edge-1"]
     },
     "gap": {
       "sources": ["waf"],
+      "expectedRows": { "waf": 1 },
       "refs": ["edge-2"]
+    },
+    "filtered": {
+      "sources": ["waf", "handler"],
+      "expectedRows": { "waf": 3, "handler": 2 },
+      "refs": ["edge-1", "edge-2", "edge-3"]
     },
     "quiet": {
       "sources": ["waf", "handler"],
+      "expectedRows": { "waf": 0, "handler": 0 },
       "refs": []
     },
     "denied": {

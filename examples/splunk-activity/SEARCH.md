@@ -59,7 +59,19 @@ field and discards Splunk's native `source` and unrequested fields.
 
 Independently verify ingestion, sampling, retention, detector configuration
 and access for the entire window. Attest only sources with verified coverage
-in the inventory. Include every relevant deployment and verify the mapping
+in the inventory. Set `expectedRows` from a separate, trusted source, such
+as an ingestion manifest, for the exact scope of the query below. Example
+counts are `{"waf":3,"handler":2}`. Use distinct record references, across
+all builds. Count WAF records for the detector and all handler entries.
+Keep these counts in the trusted inventory, independent of the search
+role, job and export. Share them only with readers authorized to know the
+totals. Missing or mismatched counts yield Partial, including on older
+inventories. In high-volume or uninstrumented services, an independent
+count may be unavailable. Positive hits still inform priority.
+Matching counts cannot detect substituted records or upstream logging
+failures. Never generate counts from the restricted search itself.
+
+Include every relevant deployment and verify the mapping
 from asset and image digest to source revision and installed lodash version.
 An allowed request plus handler entry can establish delivery to that handler.
 Neither record measures successful prototype pollution or compromise.

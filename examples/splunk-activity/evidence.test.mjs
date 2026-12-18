@@ -225,3 +225,38 @@ test("invalid dates fail closed and exact deployment end is excluded", () => {
     assert.throws(() => validateInventory(inventory), /date|timestamp/);
   }
 });
+
+test("a completed, silently filtered job cannot establish absence", () => {
+  const { inventory, response } = inputs();
+  response.results = [];
+  const result = correlate(inventory, response);
+  assert.equal(result.search.status, "completed");
+  assert.equal(result.search.coverage, "partial");
+  assert.equal(result.activity, "unknown");
+  assert.deepEqual(result.search.rows, {
+    waf: { expected: 3, observed: 0 },
+    handler: { expected: 2, observed: 0 },
+  });
+  delete inventory.expectedRows;
+  // Counts from the same search cannot replace an independent attestation.
+  response.expectedRows = { waf: 0, handler: 0 };
+  const missing = correlate(inventory, response);
+  assert.equal(missing.search.coverage, "partial");
+  assert.equal(missing.search.rows.handler.expected, null);
+  assert.equal(missing.activity, "unknown");
+  assert.equal(run("denied").search.rows.handler.observed, null);
+});
+
+test("selective loss remains visible even with duplicate rows and a positive match", () => {
+  const { inventory, response } = inputs();
+  response.results[4] = { ...response.results[2] };
+  const result = correlate(inventory, response);
+  assert.equal(result.search.coverage, "partial");
+  assert.equal(result.activity, "reached");
+  assert.deepEqual(result.search.rows, {
+    waf: { expected: 3, observed: 3 },
+    handler: { expected: 2, observed: 1 },
+  });
+  inventory.expectedRows.handler = -1;
+  assert.throws(() => validateInventory(inventory), /expected row count/);
+});

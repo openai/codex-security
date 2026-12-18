@@ -55,6 +55,11 @@ export function summary(dir, evidence, state) {
     (evidence.search.coverage === "not_checked"
       ? "Keep baseline priority. Ask the SOC to check access and rerun the scoped search."
       : next[evidence.activity]) +
+    (evidence.search.coverage === "partial" && evidence.search.missing.length
+      ? " Ask the source owner to verify access and record counts for " +
+        evidence.search.missing.join(", ") +
+        "."
+      : "") +
     (evidence.matches.some((m) => m.status === "excluded" && m.affectedVersion)
       ? " Review the other affected build separately."
       : "");
@@ -126,6 +131,7 @@ async function collect(options, inventory, token) {
         cve: inventory.cve,
         scope: inventory.scope,
         targetDigest: inventory.targetDigest,
+        expectedRows: inventory.expectedRows,
         ...query,
       },
       null,
@@ -188,6 +194,7 @@ export async function check(cve, options) {
       target,
       cve,
       query: evidence,
+      expectedRows: inventory.expectedRows,
       coverage: "not_checked",
     };
   const dir = mkdtempSync(join(tmpdir(), "splunk-case-"));

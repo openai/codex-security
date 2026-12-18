@@ -67,7 +67,8 @@ export const plan = { ...defaults, scope: fixture.scope };
 export function fixtureInputs({ revision, scenario }) {
   if (!Object.hasOwn(fixture.scenarios, scenario))
     throw new Error("Unknown fixture scenario");
-  const { sources, refs, rejection } = fixture.scenarios[scenario];
+  const { sources, expectedRows, refs, rejection } =
+    fixture.scenarios[scenario];
   const { service, environment, route } = fixture.scope;
   const [target, other] = fixture.deployments;
   return {
@@ -77,6 +78,7 @@ export function fixtureInputs({ revision, scenario }) {
       rule: { detector: plan.detector, package: "lodash" },
       scope: { ...fixture.scope },
       sources: [...sources],
+      expectedRows: { ...expectedRows },
       targetDigest: target.digest,
       deployments: [{ ...target, revision }, { ...other }],
     },
@@ -123,7 +125,7 @@ async function sample(scenario = "reached") {
 
 if (import.meta.main) {
   const [scenario = "reached", ...extra] = process.argv.slice(2);
-  const usage = "node sample.mjs [reached|blocked|gap|quiet|denied]";
+  const usage = "node sample.mjs [reached|blocked|gap|filtered|quiet|denied]";
   if (scenario === "--help") console.log(usage);
   else if (extra.length || !Object.hasOwn(fixture.scenarios, scenario)) {
     console.error(usage);

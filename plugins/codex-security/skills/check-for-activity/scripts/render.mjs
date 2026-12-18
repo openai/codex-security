@@ -74,6 +74,14 @@ a { color:#08615b; font-weight:650; text-underline-offset:3px }
 export function render({ evidence, action, verdict, review, patch, report }) {
   const { search, target, matches } = evidence;
   const { scope } = search;
+  const sourceLabel =
+    search.queryHash && search.job
+      ? evidence.synthetic
+        ? "Splunk job · Synthetic events"
+        : "Splunk job"
+      : evidence.synthetic
+        ? "Simulated evidence"
+        : "User-supplied evidence";
   const title =
     search.coverage === "not_checked"
       ? "Activity was not checked"
@@ -88,7 +96,7 @@ export function render({ evidence, action, verdict, review, patch, report }) {
 </head><body><main>
 <header>
   <div class="bar"><b>Codex Security &nbsp;/&nbsp; Activity review</b>
-    <span>${evidence.synthetic ? "Simulated evidence" : "User-supplied evidence"}</span></div>
+    <span>${sourceLabel}</span></div>
   <p><b>${html(evidence.cve)}</b> &nbsp;·&nbsp; ${html(target.service)} / ${html(target.environment)}</p>
   <h1>${title}</h1>
   <strong>Exploit outcome unknown.</strong> Handler entry alone does not establish that the vulnerable operation ran.
@@ -107,12 +115,23 @@ export function render({ evidence, action, verdict, review, patch, report }) {
     <dt>Sources with reported coverage</dt><dd>${html(search.sources.join(", ") || "None")}
     ${search.missing.length ? `<small>Missing coverage for ${html(search.missing.join(", "))}.</small>` : ""}</dd>
     ${search.deniedSources.length ? `<dt>Not checked (access denied)</dt><dd>${html(search.deniedSources.join(", "))}</dd>` : ""}
+    ${
+      search.rows
+        ? `<dt>Distinct records returned / expected</dt>
+    <dd>${["waf", "handler"]
+      .map((source) => {
+        const { observed, expected } = search.rows[source];
+        return `${source === "waf" ? "WAF" : "Handler"} ${html(observed ?? "unread")} / ${html(expected ?? "unknown")}`;
+      })
+      .join(" &nbsp;·&nbsp; ")}</dd>`
+        : ""
+    }
     <dt>Detector and search job</dt><dd><code>${html(search.detector)}</code>
     <small>${html(search.job ?? "No job ID")} · ${html(search.status)}</small></dd></dl>
     ${search.warnings.map((w) => `<p>${html(w)}</p>`).join("")}
   </div>
 </section>
-<section><h2 id="requests">Flagged requests (${matches.length})</h2>
+<section><h2 id="requests">Visible flagged requests (${matches.length})</h2>
   ${
     matches.length
       ? `<div class="scroll" tabindex="0" role="region" aria-labelledby="requests">

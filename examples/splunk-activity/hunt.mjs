@@ -139,7 +139,8 @@ Open index.html to inspect requests and build attribution.`);
   if (!o.review) return;
   try {
     requirePinned(repo, target.revision);
-    state.review = "Blocked. No independent result.";
+    state.review =
+      "No independent result. Check advisory access and CLI sign-in. You can use cs validate session to investigate the saved receipt in Codex.";
     if (o.propose)
       state.patch = "Withheld pending a reviewed finding for this build.";
     console.log(

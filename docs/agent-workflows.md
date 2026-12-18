@@ -88,7 +88,7 @@ preview the search before allowing live access. The helper includes a version
 check for CVE-2019-10744 in Lodash. For other CVEs, establish affected versions
 separately. See the [required inputs](../plugins/codex-security/skills/check-for-activity/inputs.md).
 
-To try it offline with Node.js and Git, ask `$check-for-activity Try the sample`.
+To try it offline with Node.js and Git, ask `$check-for-activity Try the sample. Compare reached and filtered.`.
 This uses a disposable checkout and synthetic events. It needs no Splunk account.
 
 > Use $check-for-activity to investigate CVE-2019-10744 using inventory.json
