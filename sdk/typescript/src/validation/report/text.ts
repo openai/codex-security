@@ -1,3 +1,5 @@
+import { parseJson } from "../../value.js";
+import { isRecord } from "../../record.js";
 import * as model from "./model.js";
 import { searchCoverage } from "../analyzers/stacks/packet.js";
 import { inspectPath, sourceFrames } from "./path.js";
@@ -511,9 +513,19 @@ export function summarizeDependencyReport(report: model.Report): string {
       );
       continue;
     }
+    for (const search of model.outstandingSources(section.analyses)) {
+      const { source, tool, completeness, details } = search;
+      const stage = tool === "MCP startup" ? " at startup" : "";
+      lines.push(
+        join(["  Evidence source", source, completeness + stage, ...details]),
+      );
+    }
     if (section.blocked) {
       lines.push("Investigation blocked · " + section.blocked.reason);
-      if (!section.prepared?.findings.length) continue;
+      if (!section.prepared?.findings.length) {
+        appendSummaryGaps(lines, section.analyses);
+        continue;
+      }
     }
     if (section.result)
       lines.push(
@@ -571,10 +583,103 @@ export function summarizeDependencyReport(report: model.Report): string {
         lines.push("   Next: " + question);
       else lines.push("   " + f.item.reason);
     }
-    for (const note of section.analyses.flatMap(
-      (a) => a.coverage?.limitations ?? [],
-    ))
-      lines.push("  Gap: " + note);
+    appendSummaryGaps(lines, section.analyses);
   }
   return lines.map((line) => formatSecurityPolicyText(line)).join("\n");
+}
+
+// Trace counts and graph history describe the search, even when it has no gaps.
+function isTraceContext(detail: string) {
+  return (
+    detail ===
+      "The graph retains earlier trace matches even when files change." ||
+    /^(?:The working tree at search time yielded )?\d+ structural trace entries and \d+ text match groups\.$/u.test(
+      detail,
+    )
+  );
+}
+
+// Group recorded scopes from traceSearch, retaining distinct failure reasons.
+function traceGapLabel(detail: string) {
+  if (detail.startsWith("Not visited: "))
+    return "recorded unvisited trace scopes";
+  if (detail.startsWith("Source search omission: "))
+    return "source search omissions";
+  const prefix = "Incomplete: ";
+  if (!detail.startsWith(prefix)) return;
+  const row = parseJson(() => detail.slice(prefix.length));
+  const reason = isRecord(row) && row["reason"];
+  if (typeof reason === "string" && reason.trim())
+    return "incomplete trace scopes · " + reason.trim();
+}
+
+function appendSummaryGaps(
+  lines: string[],
+  analyses: model.Section["analyses"],
+) {
+  const limits = new Set(
+    analyses
+      .flatMap((a) => a.coverage?.limitations ?? [])
+      .map((d) => d.trim())
+      .filter(Boolean),
+  );
+  const reasons = new Map<string, { sources: Set<string>; trace: boolean }>();
+  function add(detail: string, source = "", trace = false) {
+    if (limits.has(detail)) return;
+    const row = reasons.get(detail) ?? { sources: new Set<string>(), trace };
+    row.sources.add(source);
+    // Preserve a literal reason if another tool also reported it.
+    row.trace &&= trace;
+    reasons.set(detail, row);
+  }
+  for (const analysis of analyses) {
+    if (analysis.analyzer !== "repository") continue;
+    for (const search of analysis.coverage?.searches ?? []) {
+      if (search.completeness !== "partial") continue;
+      const trace =
+        search.tool === "trace-code" ||
+        search.tool === "trace_codex_security_code";
+      const source = search.source.trim();
+      const details = search.details
+        .map((d) => d.trim())
+        .filter((d) => d && !(trace && isTraceContext(d)));
+      if (!details.length)
+        add(join([source, search.tool.trim()], " / ") || "No reason recorded");
+      for (const detail of details) {
+        // Normalize the old trace prefix only for trace records.
+        if (limits.has(detail)) continue;
+        add(
+          trace
+            ? detail.replace(
+                /^Broad discovery omission: /u,
+                "Source search omission: ",
+              )
+            : detail,
+          source,
+          trace,
+        );
+      }
+    }
+  }
+  const groups = Map.groupBy(
+    reasons,
+    ([detail, row]) => row.trace && traceGapLabel(detail),
+  );
+  for (const [label, rows] of groups) {
+    if (!label || rows.length === 1) continue;
+    const summary = `${rows.length} ${label}`;
+    for (const [detail, { sources }] of rows) {
+      reasons.delete(detail);
+      for (const source of sources) add(summary, source);
+    }
+  }
+  for (const gap of limits) lines.push("  Gap: " + gap);
+  for (const [detail, { sources }] of reasons)
+    lines.push(
+      join([
+        "  Partial repository search",
+        [...sources].filter(Boolean).join(", "),
+        detail,
+      ]),
+    );
 }

@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { constants, open, writeFile } from "node:fs/promises";
+import { constants, promises } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { MODEL_FILE_SETTINGS, type JsonObject } from "./config.js";
-import { isRecord } from "./record.js";
 import { z } from "zod";
+import { MODEL_FILE_SETTINGS, type JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { workflowDigest } from "./finding-workflow.js";
 import type { KnowledgeBaseSnapshot } from "./knowledge-base.js";
 import { readRegularInputFile } from "./prompt-files.js";
+import { isRecord } from "./record.js";
 
 const KNOWLEDGE_SNAPSHOT_FILE = ".scan-knowledge.json";
 
@@ -55,7 +56,10 @@ async function modelFileInput(
 ) {
   const path = config[setting];
   if (typeof path !== "string" || !path) return null;
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const file = await promises.open(
+    path,
+    constants.O_RDONLY | constants.O_NONBLOCK,
+  );
   try {
     if (!(await file.stat()).isFile())
       throw new CodexSecurityError(

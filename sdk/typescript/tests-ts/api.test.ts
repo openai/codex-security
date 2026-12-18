@@ -7157,7 +7157,7 @@ await import(pathToFileURL(process.argv[1]));
     ["experimental_compact_prompt_file", "compactPromptFileSha256"],
     ["model_catalog_json", "modelCatalogFileSha256"],
   ] as const)(
-    "checks the recorded %s before resuming a Deep model turn",
+    "checks the path and bytes of %s before resuming a Deep model turn",
     async (setting, legacyKey) => {
       const { repository, codexHome, scanDir } = await scanDirectories();
       const path = join(codexHome, "scan-model-input.json");
