@@ -14,6 +14,7 @@ import {
   record,
   relativePath,
   requiredText,
+  calendarTimestampSeconds,
   text,
 } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
@@ -391,7 +392,7 @@ export function normalizeSonarFindings(
         locations: path ? [{ path, line }] : [],
         branch: scope.branch ?? null,
         source_updated_at: updated
-          ? Math.floor(Date.parse(updated) / 1000)
+          ? Math.floor(calendarTimestampSeconds(updated))
           : null,
         details: {
           kind: "sast",

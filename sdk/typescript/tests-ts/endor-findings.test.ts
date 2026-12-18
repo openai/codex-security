@@ -498,3 +498,16 @@ test("Endor SARIF selects exact rule IDs and original indexes within each run", 
     );
   }
 });
+
+test("an impossible calendar date excludes the row and a leap day keeps its instant", () => {
+  const impossible = endorFinding();
+  impossible.meta.update_time = "2026-04-31T00:00:00.123456789Z";
+  expect(normalizeEndorFindings([impossible]).excluded[0]?.reason).toContain(
+    "source_updated_at",
+  );
+  const leapDay = endorFinding();
+  leapDay.meta.update_time = "2024-02-29T23:30:00-01:00";
+  expect(project([leapDay]).evidence.source_updated_at).toBe(
+    Date.parse("2024-03-01T00:30:00Z") / 1000,
+  );
+});

@@ -198,6 +198,14 @@ export function awsTimestampSeconds(value: unknown): number {
   return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
 }
 
+const calendarDate = z.iso.date();
+
+export function calendarTimestampSeconds(value: string): number {
+  return calendarDate.safeParse(value.slice(0, 10)).success
+    ? Date.parse(value) / 1000
+    : NaN;
+}
+
 export function concreteVersion(
   value: unknown,
   ecosystem: string | null,

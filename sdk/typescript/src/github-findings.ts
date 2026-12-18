@@ -21,6 +21,7 @@ import {
   parseJsonOrJsonl,
   readScannerText,
   scannerSeverity,
+  calendarTimestampSeconds,
   text,
 } from "./scanner-import.js";
 
@@ -45,7 +46,8 @@ function sourceUrl(value: string): {
 
 function sourceTimestamp(value: unknown): number | null {
   if (value === undefined || value === null) return null;
-  const seconds = typeof value === "string" ? Date.parse(value) / 1000 : NaN;
+  const seconds =
+    typeof value === "string" ? calendarTimestampSeconds(value) : NaN;
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error("GitHub updated_at is not a valid timestamp.");
   return Math.floor(seconds);
