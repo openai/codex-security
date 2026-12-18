@@ -1675,6 +1675,9 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+`info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
+Use `--codex "approval_policy='never'"` to deny permission requests.
+
 To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:
@@ -2415,6 +2418,13 @@ These providers import locally only:
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
+
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
@@ -3708,6 +3718,13 @@ With `--json`, each entry in `patches` reports one outcome.
 
 Each entry lists that step’s files. The total counts net changes. A failed
 check after application still reports `applied: true`.
+
+#### Coordinate a resumable patch
+
+If you supply the agents, run `cs patch run skill` for the
+[workflow and example input](hosted-multi-pass-patch/SKILL.md). The CLI
+[exports a reviewed diff](hosted-remediation.md#resumable-patches) without
+applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
 

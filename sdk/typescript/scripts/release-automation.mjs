@@ -679,7 +679,7 @@ function verifyAuditForRun(report, archive, expected, expectedRunId) {
   }
 
   const sha512 = hash("sha512", archive);
-  const expectedSubject = `pkg:npm/${name.replace("@", "%40")}@${version}`;
+  const expectedSubject = `pkg:npm/${name.replaceAll("@", "%40")}@${version}`;
   if (
     !Array.isArray(statement.subject) ||
     !statement.subject.some(
