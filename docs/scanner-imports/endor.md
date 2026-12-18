@@ -51,6 +51,9 @@ out=$(mktemp -d) &&
 ```
 
 Keep `--list-all` to fetch every page. Omit `--field-mask` to keep every field.
+The importer rejects responses that indicate another page or report more
+findings in `list.response.total_size` or `count_response.count` than appear in
+`list.objects`.
 [Endor CLI API](https://docs.endorlabs.com/developers-api/cli/commands/api)
 
 **Preview the report.**
