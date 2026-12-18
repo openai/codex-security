@@ -127,13 +127,17 @@ test.each([
   },
 );
 
-test.each([undefined, "https://elsewhere.example.test/other/project.git"])(
+test.each([
+  undefined,
+  "https://elsewhere.example.test/other/project.git",
+  "https://forge.example.test:8443/other/project.git",
+])(
   "rejects a conflicting GH_REPO before review lookup (fetch %s)",
   (fetchRemote) => {
     const run = mock(async () => "");
     expect(() =>
       resolvePatchReviewPublisher(
-        "git@github.com:team/project.git",
+        "git@forge.example.test:team/project.git",
         { GH_REPO: "other/project" },
         run,
         fetchRemote,
@@ -142,13 +146,32 @@ test.each([undefined, "https://elsewhere.example.test/other/project.git"])(
     expect(run).not.toHaveBeenCalled();
   },
 );
-test.each([{}, { GITLAB_HOST: "other.example.test" }])(
-  "binds gh commands to the origin push host and repository with %j",
-  async (environment) => {
+
+test.each([
+  [
+    "https://forge.example.test:8443/team/project.git",
+    "forge.example.test:8443",
+    {},
+  ],
+  [
+    "ssh://git@forge.example.test:2222/team/project.git",
+    "forge.example.test",
+    {},
+  ],
+  ["ssh://git@ssh.github.com:443/team/project.git", "github.com", {}],
+  ["ssh://git@gitlab.example.test/team/project.git", "gitlab.example.test", {}],
+  [
+    "ssh://git@gitlab.example.test/team/project.git",
+    "gitlab.example.test",
+    { GITLAB_HOST: "other.example.test" },
+  ],
+] as const)(
+  "routes gh lookup and creation for %s to %s with %j",
+  async (origin, host, environment) => {
     const url = "https://forge.example.test/team/project/pull/42";
     const calls: Array<readonly string[]> = [];
     const publisher = resolvePatchReviewPublisher(
-      "ssh://git@gitlab.example.test/team/project.git",
+      origin,
       environment,
       async (command, args) => {
         expect(command).toBe("gh");
@@ -168,9 +191,7 @@ test.each([{}, { GITLAB_HOST: "other.example.test" }])(
       ["pr", "create"],
     ]);
     for (const args of calls)
-      expect(args[args.indexOf("--repo") + 1]).toBe(
-        "gitlab.example.test/team/project",
-      );
+      expect(args[args.indexOf("--repo") + 1]).toBe(`${host}/team/project`);
     const create = calls[1]!;
     expect(create[create.indexOf("--body") + 1]).toBe(request.body);
   },

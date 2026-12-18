@@ -93,9 +93,11 @@ function githubRepository(remote: string) {
     !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
   )
     throw new Error("Expected a GitHub or GitLab repository URL for origin.");
-  const host = isGitHubSshOverHttps(parsed.url)
+  // Only HTTPS ports select the API endpoint. SSH ports select Git transport.
+  const { url } = parsed;
+  const host = isGitHubSshOverHttps(url)
     ? "github.com"
-    : parsed.url.hostname.toLowerCase();
+    : (url.protocol === "https:" ? url.host : url.hostname).toLowerCase();
   return { host, project, qualified: host + "/" + project };
 }
 
