@@ -69,13 +69,22 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
-/** Compare the source and retained URLs with the same SCM rules as the checkout. */
 export function localScannerRepository(
   declared: unknown,
   references: readonly ExternalSourceRepository[],
   provider: string,
 ) {
-  const url = declaredScannerRepositoryUrl(declared, provider, "local");
+  return scannerRepositoryBinding(declared, provider, "local", references);
+}
+
+/** Match local claims using the checkout’s SCM rules and Cloud claims using catalog keys. */
+export function scannerRepositoryBinding(
+  declared: unknown,
+  provider: string,
+  target: ExternalImportTarget,
+  references: readonly ExternalSourceRepository[] = [],
+) {
+  const url = declaredScannerRepositoryUrl(declared, provider, target);
   const { hostname } = new URL(url);
   const platform = isGitHubCloudHost(hostname)
     ? "github"
@@ -83,12 +92,19 @@ export function localScannerRepository(
       ? "gitlab"
       : references.find((ref) => ref.platform)?.platform;
   const source: ExternalSourceRepository = { url, platform };
+  const expected = target === "cloud" ? cloudRepositoryUrlKey(url) : undefined;
   function check(claim: unknown) {
-    const retained = declaredScannerRepositoryUrl(claim, provider, "local");
-    if (!hostedRepositoryMatches(source, retained))
+    const retained = declaredScannerRepositoryUrl(claim, provider, target);
+    if (target === "cloud") {
+      if (cloudRepositoryUrlKey(retained) !== expected)
+        throw new CodexSecurityError(
+          `${provider} repository URL does not match --source-repository-url.`,
+        );
+    } else if (!hostedRepositoryMatches(source, retained)) {
       throw new CodexSecurityError(
         `${provider} findings name a different repository than --source-repository-url.`,
       );
+    }
     return retained;
   }
   for (const ref of references) {

@@ -25,7 +25,7 @@ function importResponseMediaType(response: Response): string | undefined {
 }
 
 export function scannerImportMediaType(provider: Provider) {
-  return provider === "crowdstrike"
+  return provider === "crowdstrike" || provider === "tenable"
     ? SCANNER_IMPORT_MEDIA_TYPE
     : "application/json";
 }
