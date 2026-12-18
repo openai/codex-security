@@ -1,0 +1,43 @@
+version: 2
+max_rounds: 3
+accept_thresh: 7
+iter_stop_thresh: 9
+
+solver:
+  history: true
+  juice: 256
+  prompt_file: solver/latest.txt
+
+reviewers:
+  - id: completeness
+    share_solver_container: false
+    history: false
+    juice: 256
+    prompt_file: reviewer/completeness_latest.txt
+
+  - id: behavior
+    share_solver_container: false
+    history: false
+    juice: 256
+    prompt_file: reviewer/behavior_latest.txt
+
+  - id: maintainability
+    share_solver_container: false
+    history: false
+    juice: 256
+    prompt_file: reviewer/maintainability_latest.txt
+
+review_agg:
+  use_container: true
+  history: true
+  juice: 256
+  prompt_file: review_agg/agentic_parallel.txt
+  scoring_rubric_file: scoring/latest.txt
+
+upstream_comparison:
+  history: true
+  juice: 256
+  prompt_file: upstream_comparison/pre_reveal.txt
+  comparison_prompt_file: upstream_comparison/independent.txt
+  scoring_rubric_file: scoring/latest.txt
+  two_phase: true

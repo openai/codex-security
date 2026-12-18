@@ -1,6 +1,5 @@
 import { copyFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { resolvePluginPython } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 import { describe, expect, test, mock } from "bun:test";
@@ -14,16 +13,9 @@ import {
 import { rejecting, throwing } from "./support/errors.js";
 import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
 
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { LEGACY_FINDINGS_PATH } from "./plugin-root.js";
 import { csvHeader, csvRow } from "./support/cloud-publication.js";
 import { readJson } from "./support/json.js";
-
-const jsonSource = join(
-  PLUGIN_ROOT,
-  "examples",
-  "legacy-completed-scan",
-  "findings.json",
-);
 
 describe("scan import", () => {
   const args = [
@@ -129,7 +121,7 @@ describe("scan import", () => {
       await using temp = await scopedTemporaryDirectory("import-preview-");
       const path = join(temp.path, file);
       if (format === "csv") await writeFile(path, `${csvHeader}\n${csvRow}`);
-      else await copyFile(jsonSource, path);
+      else await copyFile(LEGACY_FINDINGS_PATH, path);
       const deps = dependencies({
         currentDirectory: temp.path,
         onConfig: throwing("unexpected model"),
@@ -205,17 +197,14 @@ describe("scan import", () => {
       CODEX_HOME: join(temp.path, "codex-home"),
       CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
     };
-    const workbench = workbenchCommand(
-      await resolvePluginPython(),
-      () => environment,
-    );
+    const workbench = workbenchCommand(environment);
     const deps = dependencies({
       currentDirectory: temp.path,
       environment,
       onWorkbench: workbench,
       onConfig: throwing("Import must not start a scan"),
     });
-    await copyFile(jsonSource, join(temp.path, "source"));
+    await copyFile(LEGACY_FINDINGS_PATH, join(temp.path, "source"));
     const output = "saved scan";
     const manifestPath = join(temp.path, output, "scan-manifest.json");
     const savedId = async () =>
