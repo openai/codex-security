@@ -43,7 +43,6 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   const args = [
     "bin/codex-security.mjs",
     "optimize-container",
-    "--experimental",
     "--plan",
     "plan.json",
   ];
