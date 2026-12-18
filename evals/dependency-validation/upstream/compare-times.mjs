@@ -65,13 +65,15 @@ function median(rows) {
 
 function summarize(rows) {
   const passed = rows.filter((r) => r.status === "passed");
-  const rightVerdict = rows.filter(
+  const correctVerdict = (r) =>
+    r.status !== "execution_error" &&
+    (r.grade?.verdictCorrect ?? r.grade?.verdictLabelCorrect);
+  const rightVerdict = rows.filter(correctVerdict);
+  const rightCaller = rows.filter(
     (r) =>
       r.status !== "execution_error" &&
-      (r.grade?.verdictCorrect ?? r.grade?.verdictLabelCorrect),
-  );
-  const rightCaller = rightVerdict.filter(
-    (r) => r.grade.callerCorrect && r.grade.versionCorrect,
+      (r.grade?.callerVerdictVersionCorrect ??
+        (correctVerdict(r) && r.grade.callerCorrect && r.grade.versionCorrect)),
   );
   return {
     attempts: rows.length,

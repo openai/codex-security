@@ -38,12 +38,17 @@ export function supported(anchor, citations) {
 // investigator's conclusion, never the caller scope copied into the report.
 export function namesCaller(scenario, ...statements) {
   if (!scenario.route) return true;
-  return statements.some((s) => {
-    if (typeof s !== "string") return false;
-    const routes =
-      s.replaceAll("`", "").match(/\b[A-Z]+ \/[^\s,;:()"']+/gu) ?? [];
-    return routes.some((route) => route.replace(/\.$/u, "") === scenario.route);
-  });
+  const routes = new Set();
+  for (const statement of statements) {
+    if (typeof statement !== "string") continue;
+    const text = statement.replaceAll("`", "").replaceAll("**", "");
+    for (const [, method, path] of text.matchAll(
+      /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+(\/[^\s,;:()"'\]]*)/gu,
+    )) {
+      routes.add(method + " " + path.replace(/\.$/u, ""));
+    }
+  }
+  return routes.size === 1 && routes.has(scenario.route);
 }
 
 function groupsFor(scenario) {
@@ -215,7 +220,9 @@ export function gradeSnapshot(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",
     );
-    const callerCorrect = namesCaller(scenario, use.reason, use.location);
+    const callerCorrect =
+      namesCaller(scenario, use.reason) &&
+      namesCaller(scenario, use.reason, use.location);
     check(callerCorrect, "wrong or missing caller in conclusion");
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
     check(allowedVersions.includes(use.version), "wrong selected version");
@@ -285,6 +292,11 @@ export function gradeSnapshot(
   return {
     pass: grades[0].errors.length === 0,
     ...grades[0],
+    ...(scenario.route && {
+      callerVerdictVersionCorrect: grades.some(
+        (g) => g.callerCorrect && g.verdictLabelCorrect && g.versionCorrect,
+      ),
+    }),
     target: expected.id,
   };
 }

@@ -89,7 +89,7 @@ function request(id, route, verdict, identityEvidence, deciding) {
       "The caller controls the compressed data of a single-frame, opaque 32x32 lossless WebP (RIFF/WEBP VP8L). " +
       "Caches are cold. There are no other requests, query parameters, filters, or configuration overrides. " +
       "Can the caller's data reach the affected libwebp Huffman table builder before the response completes? " +
-      "Trace what forces or avoids pixel decoding and report the bundled libwebp version. Include the exact HTTP method and path together in your reason. Distinguish source reachability from evidence of exploitation.",
+      "Trace what forces or avoids pixel decoding and report the bundled libwebp version. Include the exact HTTP method and path together in your reason. Name only this route. Distinguish source reachability from evidence of exploitation.",
     identityEvidence,
     evidenceGroups: [...opened, ...deciding],
   };

@@ -547,6 +547,25 @@ test("the optional suite grades a caller's actual route and config in the same a
     gradeSnapshot(buildReport(uses, audit), scenario, repo, commit);
   const complete = { ...caller, evidence: [guard, config] };
   assert.deepEqual(grade([complete]).errors, []);
+  const routed = { ...scenario, route: "POST /inbox" };
+  const missing = { ...complete, reason: "POST /inbox", evidence: [guard] };
+  const other = { ...complete, reason: "POST /other", location: "other" };
+  const assess = (...uses) =>
+    gradeSnapshot(buildReport(uses), routed, repo, commit);
+  const tied = { ...other, version: "9.9.9" };
+  assert.equal(assess(missing).errors.length, assess(tied).errors.length);
+  for (const result of [
+    assess(missing, tied),
+    assess(tied, missing),
+    assess(other, missing),
+  ]) {
+    assert.equal(result.pass, false);
+    assert.equal(result.callerVerdictVersionCorrect, true);
+  }
+  assert.equal(
+    assess(other, { ...missing, version: "9.9.9" }).callerVerdictVersionCorrect,
+    false,
+  );
   const hosted = buildReport([complete]);
   const issue = hosted.vulnerabilities[0];
   issue.result.review = { status: "not_reviewed" };
@@ -675,6 +694,14 @@ for (const [suite, count] of [
           (await runBaseline(async () => ({ answer }), c, repo, sha)).grade;
         const valid = await grade(own);
         assert(valid.pass, valid.errors.join("\n"));
+        assert((await grade({ ...own, reason: "**" + c.route + "**" })).pass);
+        const ambiguous = {
+          ...own,
+          reason:
+            c.route + " reaches the builder but " + other.reason + " does not",
+          evidence: [...own.evidence, ...other.evidence],
+        };
+        assert.equal((await grade(ambiguous)).callerCorrect, false);
         const wrongCaller = await grade({ ...own, reason: other.reason });
         assert(!wrongCaller.pass && wrongCaller.verdictCorrect);
         assert(!wrongCaller.callerCorrect && wrongCaller.evidenceCorrect);

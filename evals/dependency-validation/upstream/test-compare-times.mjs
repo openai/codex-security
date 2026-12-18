@@ -102,3 +102,26 @@ test("rejects unmatched cases, snapshots, questions, and historical timings that
     assert.notEqual(run(baseline, "--", other).status, 0);
   }
 });
+
+test("partial timing includes a matching finding even when the selected finding is wrong", (t) => {
+  const save = fixtures(t);
+  const dir = save([
+    {
+      ...pass,
+      status: "grade_error",
+      elapsedMs: 800,
+      grade: {
+        pass: false,
+        verdictLabelCorrect: false,
+        callerCorrect: false,
+        versionCorrect: true,
+        callerVerdictVersionCorrect: true,
+      },
+    },
+  ]);
+  const proc = run(dir, "--", dir);
+  assert.equal(proc.status, 0, proc.stderr);
+  const [row] = JSON.parse(proc.stdout);
+  assert.equal(row.baseline.medianCallerVerdictVersionMs, 800);
+  assert.equal(row.baseline.medianPassedMs, null);
+});

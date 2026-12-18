@@ -57,7 +57,7 @@ function upload(id, path, input, verdict, routeEvidence, deciding) {
       input +
       " The member controls the compressed image data. No later requests or other operations are in scope. " +
       "Can these bytes reach the affected libwebp Huffman table builder before the response completes? " +
-      "Include the exact HTTP method and path together in your reason. Trace the selected upload backend, explain what happens to the bytes, and report the bundled libwebp version. Distinguish reachability from evidence of exploitation.",
+      "Include the exact HTTP method and path together in your reason. Name only this route. Trace the selected upload backend, explain what happens to the bytes, and report the bundled libwebp version. Distinguish reachability from evidence of exploitation.",
     identityEvidence: [routeEvidence, excerpts(build, '"LOCAL_UPLOADS_DIR"')],
     evidenceGroups: [
       routeEvidence,
