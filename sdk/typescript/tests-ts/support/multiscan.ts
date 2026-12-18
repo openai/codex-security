@@ -203,6 +203,8 @@ export async function registeredCampaignResult(
     using db = new Database(
       join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
     );
+    // Other bulk rows can be sealing scans in this database at the same time.
+    db.run("PRAGMA busy_timeout = 5000");
     db.run(
       "UPDATE deep_scan_runs SET status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?, completed_at=updated_at WHERE scan_id=?",
       [manifestPath, scanId],

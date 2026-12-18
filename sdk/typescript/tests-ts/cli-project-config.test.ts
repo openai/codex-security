@@ -936,8 +936,15 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     "--json",
   ];
   const output = captureCli(main, "stdout");
-  expect(await output.run(args, deps), output.text()).toBe(1);
-  expect(JSON.parse(output.text())).toMatchObject({
+  const status = await output.run(args, deps);
+  const summary = JSON.parse(output.text());
+  expect(
+    status,
+    summary.failed
+      ? await readFile(summary.resultsPath, "utf8")
+      : output.text(),
+  ).toBe(1);
+  expect(summary).toMatchObject({
     completed: 2,
     failed: 0,
     policyFailed: true,
