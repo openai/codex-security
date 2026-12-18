@@ -1087,10 +1087,12 @@ export const reportInteractions = String.raw`
         expand.textContent = expanded ? 'Collapse others' : 'Expand all';
         expand.setAttribute('aria-pressed', String(expanded));
       }
+      const focused = document.activeElement;
       const at = frames.indexOf(active);
       if (prev) prev.disabled = at === 0;
       if (next) next.disabled = at === frames.length - 1;
       if (position) position.textContent = (at + 1) + ' / ' + frames.length;
+      if ((focused === prev || focused === next) && focused?.disabled) header(active).focus();
     }
     function visit(frame, keyboard = false) {
       if (!frame) return;

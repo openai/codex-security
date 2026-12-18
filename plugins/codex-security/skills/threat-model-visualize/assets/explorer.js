@@ -5,7 +5,14 @@ const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const textMeasureCache = new Map();
 const mapLayoutCache = new Map();
+function xmlText(text) {
+  // HTML may contain characters that XML 1.0 forbids even in character references.
+  return text
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff\ufffe\uffff]/gu,
+      ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+}
 function measureSvgText(text, size, weight = 400) {
+  text = xmlText(text);
   const family = typeof getComputedStyle === 'function' ? getComputedStyle($('map')).fontFamily : 'Arial,sans-serif';
   const key = JSON.stringify([text,size,weight,family]);
   if (textMeasureCache.has(key)) return textMeasureCache.get(key);
@@ -82,9 +89,9 @@ function focusTarget(el) {
 function restoreFocus(selector) {
   if (!selector) return;
   const target = document.querySelector(selector);
-  if (target && !target.disabled) return target.focus({preventScroll:true});
+  if (target && !target.disabled) return target.focus({preventScroll: target.tagName !== 'SELECT'});
   if (target?.disabled) {
-    const step = document.querySelector('[data-step="' + state.step + '"]')
+    const step = document.querySelector('[data-step="' + state.step + '"]:enabled')
       || document.querySelector('#trace-navigation button:enabled');
     if (step) return step.focus();
   }
@@ -190,7 +197,7 @@ function render(active = document.activeElement) {
 function renderInspector({scenario:s, roles}) {
   const n = M.nodes.find(n => n.id === state.node);
   $('inspector').classList.toggle('hidden', !n);
-  if (!n) return;
+  if (!n) { $('inspector').innerHTML = ''; return; }
   const role = roles.nodes.get(n.id);
   $('inspector').innerHTML = `<button class="close" id="close-inspector">Close</button><div class="eyebrow">COMPONENT</div><h2>${esc(n.title)}</h2>${n.subtitle ? `<p>${esc(n.subtitle)}</p>` : ''}${role ? `<p class="source-inspect" style="--source-fill:${role.fill};--source-ink:${role.ink}"><strong>${esc(role.label)}</strong>${role.items.map(item => `<br>${esc(item.label)}${item.authority ? `: ${esc(item.authority)}` : ''}`).join('')}</p>${refs([...new Set(role.items.flatMap(item => item.evidence))])}` : ''}<p>${esc(n.description)}</p>${s ? `<p><strong>${esc(s.id)} remains selected.</strong> ${esc(s.prerequisites)}</p>` : ''}${refs(n.evidence)}`;
 }
@@ -397,11 +404,11 @@ function exportMapSvg() {
     ...continuing.map(item => `${qualifiedCaption(item)}: ${item.effect.label}. ${item.effect.conditions} ${item.effect.residual}${blocker ? ' A separate barrier may stop the flow before this effect occurs.' : ''}`),
     c && c.id !== blocker?.id && !controls.some(item => item.id === c.id && item.effect.traffic === 'continues') ? `${qualifiedCaption(c)}: ${c.title}${c.effect ? `. ${c.effect.conditions} ${c.effect.residual}` : ''}` : '',
     !blocker && !c ? M.exportNote || 'Assessment evidence; no runtime validation implied.' : ''];
-  const lines = foot.filter(Boolean).flatMap(line => SvgLayout.lines(line, M.canvas.width - 40, 14, 400, measureSvgText));
+  const lines = foot.filter(Boolean).flatMap(line => SvgLayout.lines(xmlText(line), M.canvas.width - 40, 14, 400, measureSvgText));
   const height = lines.length * 22 + 30;
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); clone.setAttribute('viewBox', `0 0 ${M.canvas.width} ${M.canvas.height + height}`); clone.setAttribute('width', M.canvas.width); clone.setAttribute('height', M.canvas.height + height); clone.setAttribute('style', `font-family:${typeof getComputedStyle === 'function' ? getComputedStyle($('map')).fontFamily : 'Arial,sans-serif'};background:#fbfcfb`);
   clone.insertAdjacentHTML('beforeend', `<rect x="0" y="${esc(M.canvas.height)}" width="${esc(M.canvas.width)}" height="${height}" fill="#fbfcfb"/>${lines.map((line, i) => `<text x="20" y="${esc(M.canvas.height + 25 + i * 22)}" font-size="14" fill="#49616b">${esc(line)}</text>`).join('')}`);
-  return new XMLSerializer().serializeToString(clone);
+  return xmlText(new XMLSerializer().serializeToString(clone));
 }
 $('svg-download').onclick = () => download(exportMapSvg(), 'image/svg+xml', 'threat-model-map.svg');
 $('html-download').onclick = () => { const clone = document.documentElement.cloneNode(true); clone.querySelector('dialog').removeAttribute('open'); download('<!doctype html>\n' + clone.outerHTML, 'text/html', 'threat-model-explorer.html'); };
