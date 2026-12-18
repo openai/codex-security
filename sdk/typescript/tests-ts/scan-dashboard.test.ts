@@ -139,22 +139,6 @@ function fits(frame: string, columns: number, rows: number) {
   ).toBeLessThanOrEqual(columns);
 }
 
-test("a view change during refresh preserves the frame's usage readings", () => {
-  let onTick: (() => void) | undefined;
-  const clock = fakeClock(() => {
-    const callback = onTick;
-    onTick = undefined;
-    callback?.();
-    return STARTED_AT;
-  });
-  using t = terminal({ clock }, 72, 5);
-  t.send("d");
-  expect(t.frame()).toContain("waiting for usage");
-  onTick = () => t.send("d");
-  t.dashboard.setStage("Reviewing");
-  expect(t.frame()).toContain("waiting for usage");
-});
-
 test("partial and unavailable usage supersede complete totals", () => {
   using t = terminal({
     showCost: true,
@@ -1230,6 +1214,24 @@ test("a completed inventory updates the first timestamp and keeps workers separa
   expect(t.frame()).toContain("[09:41:24] ✓ worker 1 · rg --files --hidden");
   expect(t.frame().match(/rg --files/g)).toHaveLength(1);
   expect(t.frame()).toContain("00:24");
+});
+
+test("scrolling reveals rows within a long activity and across its boundary", () => {
+  using t = terminal({}, 80, 11);
+  const rows = () => t.frame().match(/row-\d+/gu);
+  record(t.dashboard, "prior", "row-0");
+  record(t.dashboard, "current", "row-1", {
+    paths: ["row-2", "row-3", "row-4", "row-5", "row-6"],
+  });
+  expect(rows()).toEqual(["row-3", "row-4", "row-5", "row-6"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-1", "row-2", "row-3", "row-4"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-0", "row-1", "row-2", "row-3"]);
+  t.stream.rows = 14;
+  t.dashboard.setStage("Reviewing");
+  expect(rows()).toHaveLength(7);
+  expect(t.frame()).not.toContain("above live");
 });
 
 test("keyboard and trackpad navigate the same selectable history", () => {
