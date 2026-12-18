@@ -920,6 +920,41 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function importedPackageAdvisory({
+  provider,
+  evidence,
+}: StoredExternalFinding): string | null {
+  if (
+    (provider !== "trivy" && provider !== "grype") ||
+    !evidence.packages?.length
+  )
+    return null;
+  // Normalize only standard identifiers. Scanner-specific IDs can be case-sensitive.
+  function advisoryId(value: unknown) {
+    const id = typeof value === "string" ? value.trim() : "";
+    if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
+    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
+      return id.toUpperCase();
+    return id;
+  }
+
+  const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
+  // Normalized Grype evidence may retain the match directly or in a wrapper.
+  const data = evidence.source_data;
+  const vulnerability = asRecord(data?.["vulnerability"]);
+  const candidates =
+    provider === "grype"
+      ? [
+          vulnerability?.["id"],
+          asRecord(asRecord(data?.["match"])?.["vulnerability"])?.["id"],
+        ]
+      : [vulnerability?.["VulnerabilityID"]];
+  const primary = new Set(candidates.map(advisoryId).filter(Boolean));
+  // Never promote an alias when the retained primary is missing or conflicts.
+  const [id, other] = primary.size ? primary : ids;
+  return id && !other && ids.has(id) ? id : null;
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -928,7 +963,10 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const { provider, sourceKey, sourceFindingId, evidence } of findings) {
+  function appendFinding(
+    { provider, sourceKey, sourceFindingId, evidence }: StoredExternalFinding,
+    showGuidance: boolean,
+  ) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -944,18 +982,29 @@ function renderImportedFindings(
       `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Finding ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
-    const pkg = evidence.packages?.[0];
-    if (pkg) {
+    for (const pkg of evidence.packages ?? []) {
       const parts = [`  Package: ${diagnosticValue(pkg.name)}`];
+      const fixedVersions = pkg.fixed_versions?.filter((version) =>
+        version.trim(),
+      );
       if (pkg.installed_version)
         parts.push(`Installed: ${diagnosticValue(pkg.installed_version)}`);
       if (pkg.vulnerable_version_range)
         parts.push(
           `Affected: ${diagnosticValue(pkg.vulnerable_version_range)}`,
         );
-      if (pkg.fixed_versions?.length)
-        parts.push(`Fixed: ${diagnosticValue(pkg.fixed_versions.join(", "))}`);
+      if (fixedVersions?.length)
+        parts.push(`Fixed: ${diagnosticValue(fixedVersions.join(", "))}`);
       lines.push(parts.join("  "));
+      if (!showGuidance) continue;
+      lines.push(
+        pkg.manifest_path?.trim()
+          ? `  Source to confirm: ${diagnosticValue(pkg.manifest_path)}`
+          : "  Next: Identify the consuming repository and build input.",
+        fixedVersions?.length
+          ? "  Once confirmed: Generate a patch for the reported upgrade and test it."
+          : "  Once confirmed: Investigate exposure and check for a vendor fix.",
+      );
     }
     const location = evidence.locations?.[0];
     if (location)
@@ -968,6 +1017,20 @@ function renderImportedFindings(
     if (fileUrl && fileUrl !== evidence.url)
       lines.push(`  File: ${diagnosticValue(fileUrl)}`);
   }
+
+  const groups = Map.groupBy(findings, importedPackageAdvisory);
+  const otherFindings = groups.get(null) ?? [];
+  groups.delete(null);
+  for (const [advisory, occurrences] of groups) {
+    lines.push(
+      "",
+      `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
+    );
+    for (const finding of occurrences) appendFinding(finding, true);
+  }
+  if (groups.size && otherFindings.length)
+    lines.push("", "Other imported findings");
+  for (const finding of otherFindings) appendFinding(finding, false);
   if (findings.length)
     lines.push(
       "",
@@ -3406,14 +3469,6 @@ export async function main(
       }
     });
   };
-  const findingOccurrenceArgs = z.object({
-    occurrenceId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(256)
-      .describe("Finding occurrence identifier."),
-  });
   const findingFeedback = Cli.create("findings", {
     description: "Review saved findings (default: list).",
   }).command("false-positive", {
@@ -3427,9 +3482,16 @@ export async function main(
           "Use the occurrence ID from findings list and explain why it does not apply.",
       },
     ],
-    hint: "Future scans of the repository can reuse the reason while it applies. Read the saved reason with codex-security findings show OCCURRENCE_ID.",
+    hint: "Future scans of the repository can reuse the reason while it applies. Read the occurrence’s triage.note in codex-security scans show SCAN_ID --json --full-output.",
     destructive: true,
-    args: findingOccurrenceArgs,
+    args: z.object({
+      occurrenceId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(256)
+        .describe("Finding occurrence identifier."),
+    }),
     options: z.object({
       reason: z
         .string()
@@ -3454,135 +3516,29 @@ export async function main(
       );
     },
   });
-  findingFeedback.command("show", {
-    description:
-      "Show one saved occurrence with its scan, linked findings and triage decision.",
-    args: findingOccurrenceArgs,
+  findingFeedback.command("list", {
+    description: "List open findings for a repository across its scans.",
+    examples: [{ args: { repository: "." } }],
+    hint: "Use findings false-positive to record a triage decision for an occurrence.",
+    args: repositoryArgs(),
     output: jsonDocument.optional(),
     async run({ args, format }) {
-      return history(async () => {
-        const { finding } = await dependencies.runWorkbench(
-          workbenchArgs("get-finding", args),
-        );
-        if (
-          !isJsonObject(finding) ||
-          finding["occurrenceId"] !== args.occurrenceId
-        )
-          throw new CodexSecurityError(
-            "The workbench did not return the requested occurrence.",
-          );
-        return presentHistory({ kind: "scan", finding }, "finding", format);
-      });
-    },
-  });
-  findingFeedback.command("list", {
-    description: "List open findings across scans or inspect one saved scan.",
-    examples: [
-      { args: { repository: "." } },
-      { args: {}, options: { scan: "01234567" } },
-    ],
-    hint: "Use findings show OCCURRENCE_ID to inspect one finding.",
-    args: repositoryArgs(),
-    options: z.object({
-      scan: optionalValue("--scan").describe(
-        "Saved scan ID or unique prefix (includes both statuses).",
-      ),
-      allRepositories: optInFlag(
-        "Include findings from every saved repository.",
-      ),
-      query: optionalValue("--query").describe(
-        "Search finding titles, summaries or source paths.",
-      ),
-      severity: z
-        .enum(SCAN_SEVERITIES)
-        .optional()
-        .describe("Include only findings with this severity."),
-      status: z
-        .enum(["open", "closed"])
-        .optional()
-        .describe("Triage status (defaults to open for repository views)."),
-      offset: z
-        .number()
-        .int()
-        .nonnegative()
-        .optional()
-        .describe("Number of findings to skip."),
-      limit: z
-        .number()
-        .int()
-        .positive()
-        .optional()
-        .describe("Page size (default 20 for filtered or scoped results)."),
-    }),
-    output: jsonDocument.optional(),
-    async run({ args, format, options }) {
-      const { scan, allRepositories, query, severity, status, limit, offset } =
-        options;
-      if (scan && allRepositories)
-        throw new CodexSecurityError(
-          "--scan cannot be combined with --all-repositories.",
-        );
-      if ((scan || allRepositories) && args.repository !== undefined)
-        throw new CodexSecurityError(
-          "A repository argument cannot be combined with --scan or --all-repositories.",
-        );
-      const repositoryPath = async () => {
-        const requestedPath = resolveInputPath(
-          args.repository ?? ".",
-          dependencies.currentDirectory(),
-        );
-        const storedPath = await resolveParentTraversal(requestedPath).catch(
-          () => undefined,
-        );
-        const canonicalPath =
-          storedPath === undefined
-            ? undefined
-            : await realpath(storedPath).catch(() => undefined);
-        return canonicalPath === undefined
+      const requestedPath = resolveInputPath(
+        args.repository ?? ".",
+        dependencies.currentDirectory(),
+      );
+      const storedPath = await resolveParentTraversal(requestedPath).catch(
+        () => undefined,
+      );
+      const canonicalPath =
+        storedPath === undefined
+          ? undefined
+          : await realpath(storedPath).catch(() => undefined);
+      const requestedRepository =
+        canonicalPath === undefined
           ? (storedPath ?? requestedPath)
           : requestedPath;
-      };
       return await history(async () => {
-        const requestedRepository =
-          scan || allRepositories ? undefined : await repositoryPath();
-        // Keep the existing complete, unpaginated repository view for scripts and terminals.
-        if (
-          requestedRepository === undefined ||
-          query !== undefined ||
-          severity !== undefined ||
-          status !== undefined ||
-          offset !== undefined ||
-          limit !== undefined
-        ) {
-          const response = await dependencies.runWorkbench(
-            workbenchArgs(scan ? "list-findings" : "list-global-findings", {
-              scanId: scan,
-              repository: requestedRepository,
-              query,
-              severity,
-              status: status ?? (scan ? undefined : "open"),
-              offset,
-              limit,
-            }),
-          );
-          const page = scan ? response["findingsPage"] : response;
-          if (
-            !isJsonObject(page) ||
-            !Array.isArray(page["findings"]) ||
-            page["projectionAvailable"] === false
-          )
-            throw new CodexSecurityError("Saved findings are unavailable.");
-          return presentHistory(
-            {
-              ...page,
-              ...(requestedRepository
-                ? { repository: requestedRepository }
-                : {}),
-            },
-            "findings",
-            format,
-          );
-        }
         const findings = await listRepositoryFindings(
           dependencies.runWorkbench,
           {
@@ -9377,7 +9333,6 @@ export async function main(
         "scans match",
         "scans compare",
         "findings list",
-        "findings show",
         "findings imported",
         "findings false-positive",
         "publish scan",
