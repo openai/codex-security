@@ -536,3 +536,52 @@ test("pending reviews reserve declared IDs and link the first surface", async ()
   assert.equal(deferred[0].id, "w/api");
   assert.deepEqual(deferred[0].surfaceIds, ["w/api", "w/api-3"]);
 });
+
+test("accepted worker surfaces reserve IDs between unfinished reviews", async () => {
+  const { projectWorkers } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const worker = (workerId: string, id: string, accepted = false) => ({
+    workerId,
+    attempt: 1,
+    accepted,
+    findings: [],
+    review: {
+      surfaces: [reviewSurface(id, "API", "needs_follow_up")],
+      deferred: [{ id: "task", reason: "Review caller", surfaceIds: [id] }],
+    },
+  });
+  const surfaces: { id: string }[] = [];
+  const deferred: { surfaceIds: string[] }[] = [];
+  const scan = {
+    mode: "deep",
+    scope: ".",
+    recipe_json: JSON.stringify({ mock: true }),
+  };
+  const workers = [
+    worker("w/pending", "api"),
+    worker("w/next", "app", true),
+    worker("w", "next-attempt-1-surface-1"),
+  ];
+  assert.equal(
+    projectWorkers(
+      scan,
+      [{}, { findings: [] }, { surfaces, deferred }],
+      workers,
+      [],
+    ),
+    true,
+  );
+  assert.deepEqual(
+    surfaces.map(({ id }) => id),
+    [
+      "w/pending/api",
+      "w/next-attempt-1-surface-1",
+      "w/next-attempt-1-surface-1-2",
+    ],
+  );
+  assert.deepEqual(
+    deferred.map((task) => task.surfaceIds),
+    surfaces.map(({ id }) => [id]),
+  );
+});

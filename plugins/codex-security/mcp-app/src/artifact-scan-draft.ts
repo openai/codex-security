@@ -1373,8 +1373,6 @@ async function preserveScanDraft(
   const ambiguousDeferredIds = ambiguousGenericDeferredIds(sources);
   const keepsGenericWork = (row: JsonObject) =>
     ambiguousGenericEntry(row, ambiguousDeferredIds);
-  const hasOutcome = (row: DraftTask, ids: Set<string>) =>
-    !keepsGenericWork(row) && includesWork(ids, row);
   const retainedFinal =
     input.complete === false
       ? savedSources.find(({ input }) => input.complete !== false)
@@ -1416,8 +1414,8 @@ async function preserveScanDraft(
         .filter((row) => !needsFollowUp(row))
         .flatMap(coverageIds),
     );
-    const reopenable = terminalSurfaceIds.union(closedIds);
-    const terminalWorkIds = reopenable.union(terminalOutcomeIds);
+    const reopenableIds = terminalSurfaceIds.union(closedIds);
+    const terminalWorkIds = reopenableIds.union(terminalOutcomeIds);
     for (const id of result.reviewState.deferred.flatMap(coverageIds))
       terminalWorkIds.add(id);
     const retainedHasOutstandingWork =
@@ -1428,7 +1426,8 @@ async function preserveScanDraft(
       const progress = structuredClone(observation);
       const review = progress.reviewState;
       const deferred = review.deferred.filter(
-        (row) => !hasOutcome(row, terminalOutcomeIds),
+        (row) =>
+          !hasDeferredOutcome(row, terminalOutcomeIds, ambiguousDeferredIds),
       );
       const pending = linkedSurfaces(deferred);
       const linked = linkedSurfaces(review.deferred);
@@ -1439,7 +1438,7 @@ async function preserveScanDraft(
           pending.has(surface.id),
       );
       const reopenedIds = new Set(
-        deferred.flatMap(coverageIds).filter((id) => reopenable.has(id)),
+        deferred.flatMap(coverageIds).filter((id) => reopenableIds.has(id)),
       );
       const newWork = [
         ...review.deferred,
@@ -1520,8 +1519,10 @@ async function preserveScanDraft(
   const resolvedFollowUpSurfaces = sources.flatMap(({ reviewState }) => {
     const { deferred, surfaces } = reviewState;
     const resolved =
-      deferred.length &&
-      deferred.every((row) => hasOutcome(row, currentCandidateIds));
+      deferred.length > 0 &&
+      deferred.every((row) =>
+        hasDeferredOutcome(row, currentCandidateIds, ambiguousDeferredIds),
+      );
     return resolved ? surfaces.filter(needsFollowUp) : [];
   });
 
@@ -1625,15 +1626,11 @@ async function preserveScanDraft(
     );
     const previousCoverage = {
       ...source.reviewState,
-      deferred: source.reviewState.deferred.filter((item) => {
-        const candidateId = item.candidateId ?? item.id;
-        return (
-          (keepsGenericWork(item) ||
-            typeof candidateId !== "string" ||
-            !resolvedIds.has(candidateId)) &&
-          !(item.id !== undefined && closedDeferredIds.has(item.id))
-        );
-      }),
+      deferred: source.reviewState.deferred.filter(
+        (row) =>
+          !hasDeferredOutcome(row, resolvedIds, ambiguousDeferredIds) &&
+          !(row.id !== undefined && closedDeferredIds.has(row.id)),
+      ),
       surfaces: source.reviewState.surfaces.filter((surface) => {
         if (resolvedSurfaces.has(surface)) return false;
         const candidateId = surface.candidateId ?? surface.id;
@@ -1906,6 +1903,17 @@ function includesWork(ids: Set<string>, row: DraftTask | DraftSurface) {
   return typeof id === "string" && ids.has(id);
 }
 
+function hasDeferredOutcome(
+  row: DraftTask,
+  completedIds: Set<string>,
+  ambiguousIds: Set<string>,
+) {
+  // A candidate outcome cannot close unrelated work that shares its ID.
+  return (
+    !ambiguousGenericEntry(row, ambiguousIds) && includesWork(completedIds, row)
+  );
+}
+
 function linkedSurfaces(rows: DraftTask[]) {
   // Many tasks can link to the same surfaces. Store each ID only once.
   const ids = new Set<string | undefined>();
@@ -2144,8 +2152,7 @@ function reconcileDeferredSurfaces(
     latestDeferred.filter(
       (row) =>
         !(row.id !== undefined && closedDeferredIds.has(row.id)) &&
-        (ambiguousGenericEntry(row, ambiguousDeferredIds) ||
-          !includesWork(resolvedCandidateIds, row)),
+        !hasDeferredOutcome(row, resolvedCandidateIds, ambiguousDeferredIds),
     ),
   );
   const firstInherited = current.length;
