@@ -1,4 +1,4 @@
-import type { ScheduledArm } from "./effort-plan.mts";
+import { scheduledWorkload, type ScheduledArm } from "./effort-plan.mts";
 import type { RunRecord } from "./experiment.mts";
 
 type Plan = Pick<ScheduledArm, "runtimeVersion" | "model" | "reasoningEffort">;
@@ -42,5 +42,40 @@ export function checkRuntime(plan: Plan, attempts: Attempt[]) {
       }
     }
     return { missing, differences };
+  });
+}
+
+type Workload = Omit<ScheduledArm, keyof Plan>;
+
+type Observation = { [K in keyof Workload]?: Workload[K] | null };
+
+/** Check one arm against independent scheduler observations in attempt order. */
+export function checkTrialAttempts(
+  plan: ScheduledArm,
+  attempts: (Attempt & { workload?: Observation })[],
+) {
+  const planned: Workload = scheduledWorkload(plan);
+  const fields = Object.keys(planned) as (keyof Workload)[];
+  return checkRuntime(plan, attempts).map((runtime, index) => {
+    const { workload } = attempts[index];
+    const missing: string[] = [];
+    const differences: {
+      field: string;
+      expected: string | number;
+      observed: string | number;
+    }[] = [];
+    for (const field of fields) {
+      const expected = planned[field];
+      const observed = workload?.[field];
+      if (
+        observed == null ||
+        (typeof observed === "string" && !observed.trim())
+      ) {
+        missing.push(field);
+      } else if (observed !== expected) {
+        differences.push({ field, expected, observed });
+      }
+    }
+    return { runtime, workload: { missing, differences } };
   });
 }
