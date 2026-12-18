@@ -7240,7 +7240,7 @@ test("CrowdStrike Cloud locations and identities use the Git root across entrypo
 });
 
 test("CrowdStrike checks the Cloud representation, scope and private provider before uploading", async () => {
-  const { f, uploads } = await privateUploadFixture(
+  const { f, uploads, deps, inbox, jobs } = await privateUploadFixture(
     crowdstrikeReport("main.tf"),
     "crowdstrike",
     exampleRepository,
@@ -7255,7 +7255,7 @@ test("CrowdStrike checks the Cloud representation, scope and private provider be
         provider: "crowdstrike",
         sourceRepositoryUrl: exampleRepository,
       },
-      { ...local.deps, sourceCheckout: local.repository },
+      { ...local.deps, fetch: deps.fetch, sourceCheckout: local.repository },
     );
   f.state.catalogHeaders = { [scopeHeader]: "personal" };
   await expect(prepare()).rejects.toThrow(/representation/);
@@ -7267,4 +7267,24 @@ test("CrowdStrike checks the Cloud representation, scope and private provider be
   await expect(prepare()).rejects.toThrow(/unavailable/);
   expect(uploads).toHaveLength(0);
   expect(f.posts).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Interrupted private upload",
+  );
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(prepare()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  inbox.recoverUpload = true;
+  const accepted = await (await prepare()).publish();
+  expect(accepted.privateJob?.status).toBe("completed");
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  expect((await (await prepare()).publish()).privateJob?.id).toBe(
+    accepted.privateJob?.id,
+  );
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
 });
