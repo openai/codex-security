@@ -91,7 +91,7 @@ export async function tenzaiSubmissions(
 
       if (!checkOccurrence || (selected && !selected.has(itemId)))
         throw new Error(
-          "Select a saved finding with codex-security validate --scan before starting a paid Tenzai test.",
+          "Select a saved finding with validate --scan before starting a paid Tenzai test.",
         );
       const submittedAt = now().toISOString();
       // There is no idempotency key. A lost response must block another POST.

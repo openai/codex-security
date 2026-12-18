@@ -294,7 +294,7 @@ function findingPatchDestination(
     const arn = record(patch, "Continuum patch artifact")["issueArn"];
     if (arn !== expected && (arn !== undefined || links.length > 1))
       throw new Error(
-        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with codex-security import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
+        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
       );
   }
   return destination;
