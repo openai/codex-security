@@ -1106,11 +1106,16 @@ The scan profile allows reads across the local filesystem and writes to workspac
 roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
-If you select a Codex profile, its explicit `approval_policy` takes precedence
-over the root setting.
-Local scans default to `on-request`. If the effective policy is set to anything
-other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
-warn on stderr about the fallback. The SDK reports it through `onWarning`.
+A selected inline profile's `approval_policy` overrides the root setting.
+Root overrides replace the whole file profile policy, including granular flags.
+Local scans default to `on-request`. Preflight and launch check only the
+effective policy. Duplicate keys, the retired `untrusted` value, and unknown
+`granular` keys are errors.
+For `on-failure` or a valid granular table, scans use `on-request` and warn
+via `onWarning` or CLI stderr, even in a dry run.
+Resume and rerun keep the original scan's effective policy when reloading a
+file profile. If a saved scan contains conflicting policies, start a new scan
+with an explicit `approval_policy`.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize
