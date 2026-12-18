@@ -7,16 +7,19 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifySeverity,
+  classifySeverityInternal,
+  type SeverityClassificationCheckpoint,
+  type SeverityAssessment,
   validateSeverityClassification,
   type SeverityClassificationFinding,
 } from "../src/classify-severity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "severity-policy-",
   false,
 );
-afterEach(cleanup);
 
 async function document(contents: string): Promise<string> {
   const directory = await temporaryDirectory();
@@ -227,6 +230,37 @@ test("supplies complete evidence and separate policy/context to a restricted str
       [finding],
     ),
   ).toThrow("does not match");
+});
+
+test("a review and its checkpoint use the original finding even if its caller mutates it", async () => {
+  const original = { ...finding, evidence: { source: "original" } };
+  const mutable = structuredClone(original);
+  const saved: SeverityAssessment[] = [];
+  const checkpoint: SeverityClassificationCheckpoint = {
+    async load() {
+      return saved;
+    },
+    async save(input, assessment) {
+      expect(input).toEqual(original);
+      saved.push(assessment);
+    },
+  };
+  const { codex, calls } = recordingCodex(() => {
+    mutable.occurrenceId = "changed";
+    mutable.evidence.source = "changed";
+    return assessed;
+  });
+  const classify = (input: SeverityClassificationFinding) =>
+    classifySeverityInternal(
+      [input],
+      { codex, classificationRuns: 1 },
+      "sdk",
+      checkpoint,
+    );
+  const result = await classify(mutable);
+  expect(validateSeverityClassification(result, [original])).toEqual(result);
+  expect((await classify(original)).assessments).toEqual(result.assessments);
+  expect(calls).toHaveLength(1);
 });
 
 test("represents policy exclusions independently from Low", async () => {

@@ -9,6 +9,8 @@ description: Use only when the user explicitly requests verification that a secu
 
 Invoke this skill only for an explicit request to verify a security fix, including a direct `$verify-fix` invocation. A request to implement a fix or run its tests does not by itself request this skill. For other tasks, follow the user's requested workflow and response format.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Objective
 
 Determine whether each supplied security finding has been fixed in the current checkout. Operate in standalone verification-only mode; do not create, modify, or delete repository files, apply patches, commit changes, write artifacts, or modify issue trackers.

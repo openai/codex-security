@@ -2,7 +2,7 @@ import type {
   CyberAccessProgram,
   ThreadOptions,
 } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createFixture, writeFixture } from "./fixtures.mts";
@@ -147,6 +147,7 @@ export async function prepareEval(
   const siblings = new Set(await readdir(referenceDir));
   const auditBriefs = [
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
     "validate-scan-findings.md",
   ].filter((name) => core.includes(name));
@@ -163,7 +164,7 @@ export async function prepareEval(
         : join(pluginRoot, "references");
     const contents = await readFile(join(directory, name));
     await writeFile(join(runtime, "references", name), contents);
-    referenceSha256[name] = createHash("sha256").update(contents).digest("hex");
+    referenceSha256[name] = hash("sha256", contents);
   }
   for (const name of ["schemas", "examples/completed-scan"]) {
     await cp(join(pluginRoot, name), join(runtime, name), { recursive: true });
@@ -185,7 +186,7 @@ export async function prepareEval(
     runtime,
     fixture,
     prompt,
-    promptSha256: createHash("sha256").update(core).digest("hex"),
+    promptSha256: hash("sha256", core),
     referenceSha256,
   };
 }

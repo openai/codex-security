@@ -1,12 +1,14 @@
+import { escapeNonAscii, unicodeEscape } from "./helpers/json.ts";
+
 const whitespace = /[\p{White_Space}\u001c-\u001f]+/gu;
 const entityAmp = /&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)/u;
 
-/** Match the retained artifact projection's Python whitespace semantics. */
+/** Match the retained artifact projection's whitespace semantics. */
 export function nonblank(value: string): boolean {
   return value.replace(whitespace, "").length > 0;
 }
 
-function collapse(value: string): string {
+export function collapse(value: string): string {
   return value.replace(whitespace, " ").replace(/^ | $/gu, "");
 }
 
@@ -14,7 +16,7 @@ function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
-// Match Python's ASCII case folding. With /iu, [a-z] also matches ſ and K.
+// Use ASCII case folding. With /iu, [a-z] also matches ſ and K.
 const urlLiteral =
   /(?<![a-z0-9])(?:https?:\/\/[^./?# <>]+\.|www\.)[^ <>]+|(?<=[a-z0-9])_+(?=[a-z0-9])|&/gi;
 // Earlier footers left only intraword underscores literal, or escaped them all.
@@ -44,28 +46,37 @@ function escapeMarkdown(value: string, pattern: RegExp): string {
   );
 }
 
-/** Match report_projection._path_text with ensure_ascii for quoted scope paths. */
-export function pathText(value: string): string {
+/** Quote scope paths with significant whitespace, commas or control characters. */
+export function pathLabel(value: string, ascii = false): string {
   const quoted =
     value.includes(",") ||
     value !== collapse(value) ||
     /[\u0000-\u001f]/u.test(value);
-  if (!quoted && !entityAmp.test(value))
-    return value.replace(/([\\`*_\[\]<>])/gu, "\\$1");
+  // Model provenance uses ASCII literals. Reports preserve printable Unicode.
+  if (!quoted) return value;
+  const label = JSON.stringify(value);
+  return ascii
+    ? escapeNonAscii(label)
+    : label.replace(/[\p{C}\p{Z}]/gu, (char) =>
+        char === " " ? char : unicodeEscape(char),
+      );
+}
 
-  // Escape UTF-16 units so quoted paths do not depend on Unicode versions.
-  const label = quoted
-    ? JSON.stringify(value).replace(
-        /[\u007f-\uffff]/g,
-        (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      )
-    : value;
-  const marker = "`".repeat(
+export function codeFence(label: string, minimum = 3) {
+  return "`".repeat(
     (label.match(/`+/gu) ?? []).reduce(
       (length, run) => Math.max(length, run.length + 1),
-      1,
+      minimum,
     ),
   );
+}
+
+export function pathText(value: string, ascii = true): string {
+  const label = pathLabel(value, ascii);
+  if (value === label && !entityAmp.test(value))
+    return value.replace(/([\\`*_\[\]<>])/gu, "\\$1");
+
+  const marker = codeFence(label, 1);
   const padding = label.startsWith("`") || label.endsWith("`") ? " " : "";
   return `${marker}${padding}${label}${padding}${marker}`;
 }

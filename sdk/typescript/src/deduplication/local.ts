@@ -1,12 +1,12 @@
 import { environmentEntry } from "../auth.js";
-import { abortable, gitProtectionRoots } from "../targets.js";
+import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
-} from "../finding-retrieval.js";
+  FindingStoreCommands,
+} from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
-import type { SavedToolDiscovery } from "../saved-scan-bootstrap.js";
 import { workflowDigest } from "../finding-workflow.js";
 import {
   bundledPluginRoot,
@@ -74,9 +74,16 @@ function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
   ].find((value) => value?.trim());
 }
 
+type LocalReplies = {
+  prepare: { cacheKeys: Record<string, string>; findingsToEmbed: Finding[] };
+  embed: Record<string, never>;
+  neighbors: FindingStoreCommands["find-potential-duplicates"]["output"];
+  commit: FindingStoreCommands["store-dedupe-groups"]["output"];
+};
+
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
   private cacheKeys: Record<string, string> = {};
   private readonly space: string;
   private readonly embedding: FindingEmbeddingBinding;
@@ -89,7 +96,6 @@ export class LocalDeduplication {
     private readonly workbench: typeof runWorkbench = runWorkbench,
     embedding?: FindingEmbeddingBinding,
     onEmbeddingUsage?: EmbeddingUsageObserver,
-    private readonly nodeDiscovery?: SavedToolDiscovery,
   ) {
     const url = environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL");
     const custom = embedding
@@ -125,14 +131,13 @@ export class LocalDeduplication {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<void> {
-    const result = await this.command({
+    const { cacheKeys, findingsToEmbed } = await this.command({
       action: "prepare",
       findings,
       anchorRepositoryId: repositoryId,
       repositoryPath: this.repositoryPath,
     });
-    this.cacheKeys = result["cacheKeys"] as Record<string, string>;
-    const findingsToEmbed = result["findingsToEmbed"] as unknown as Finding[];
+    this.cacheKeys = cacheKeys;
     for (
       let offset = 0;
       offset < findingsToEmbed.length;
@@ -154,9 +159,9 @@ export class LocalDeduplication {
         );
       await this.command({
         action: "embed",
-        entries: batch.map((finding, index) => ({
-          findingId: finding.findingId,
-          cacheKey: this.cacheKeys[finding.findingId],
+        entries: batch.map(({ findingId }, index) => ({
+          findingId,
+          cacheKey: cacheKeys[findingId],
           embedding: embeddings[index],
         })),
       });
@@ -164,40 +169,30 @@ export class LocalDeduplication {
   }
 
   async potentialDuplicates(findingId: string): Promise<FindingNeighborhood> {
-    return (await this.command({
+    return this.command({
       action: "neighbors",
       findingId,
       cacheKeys: this.cacheKeys,
-    })) as unknown as FindingNeighborhood;
+    });
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
     await this.command({ action: "commit", groups, cacheKeys: this.cacheKeys });
   }
 
-  private async command(payload: { action: string; [key: string]: unknown }) {
+  private async command<Action extends keyof LocalReplies>(payload: {
+    action: Action;
+    [key: string]: unknown;
+  }) {
     this.signal?.throwIfAborted();
     this.options ??= (async () => {
-      // Bun finds Node on PATH. Native Node helpers use the running process executable.
-      if (
-        process.versions["bun"] &&
-        this.nodeDiscovery?.allowPathLookup === false
-      )
-        throw new CodexSecurityError(
-          "Could not establish the saved checkout boundary for Node.js discovery. Run local deduplication with Node.js.",
-        );
       const environment = workbenchEnvironment(this.environment);
       return {
         pluginRoot: await bundledPluginRoot(),
         stateDirectory: environment.CODEX_SECURITY_STATE_DIR,
         environment,
         signal: this.signal,
-        protectedRoot: [
-          ...(this.nodeDiscovery?.protectedRoots ?? []),
-          this.repositoryPath,
-          ...(await gitProtectionRoots(this.repositoryPath, this.signal)),
-          ...(await gitProtectionRoots(process.cwd(), this.signal)),
-        ],
+        protectedRoot: this.repositoryPath,
         failureMessage: "Could not access local deduplication state",
       };
     })();
@@ -234,7 +229,7 @@ export class LocalDeduplication {
               : `Local deduplication failed: ${String(code)}.`;
       throw new CodexSecurityError(message);
     }
-    return result;
+    return result as LocalReplies[Action];
   }
 }
 

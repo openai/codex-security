@@ -5,20 +5,24 @@ import { afterEach, describe, expect, test } from "bun:test";
 import Ajv from "ajv";
 import packagedSchema from "../schemas/project-config.schema.json" with { type: "json" };
 import {
+  loadProjectConfig,
   readProjectConfig,
+  resolveProjectConfig,
   resolveScanSettings,
 } from "../src/project-config.js";
 import {
   ProjectConfigInputSchema,
   type ProjectConfigInput,
 } from "../src/project-config-schema.js";
-import { mergedCodexConfig, type JsonValue } from "../src/config.js";
+import {
+  mergedCodexConfig,
+  resolveCodexProfile,
+  type JsonValue,
+} from "../src/config.js";
 import { ConfigurationError } from "../src/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("project-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "project-config-");
 
 test("the explicit time unit overrides both file units", () => {
   const directory = process.cwd();
@@ -74,6 +78,51 @@ test("the explicit time unit overrides both file units", () => {
 describe("project configuration input contract", () => {
   const validate = new Ajv({ strict: true }).compile(packagedSchema);
 
+  const settings = {
+    scope: { instructions: "Check workers.", exclude_paths: ["examples"] },
+    analyzers: { repository: {}, stacks: { input: "capture.json" } },
+    evidence_sources: [
+      { server: "inventory", instructions: "Check versions." },
+    ],
+  };
+
+  test.each(["validation", "exploitability"] as const)(
+    "loads %s as validation alongside the scan provider",
+    async (key) => {
+      const path = join(await temporaryDirectory(), "project.yaml");
+      const provider = { continuum: { environment_id: "env-1" } };
+      const input = { [key]: settings, scan: { validation: provider } };
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(ProjectConfigInputSchema.parse(input)).toEqual(input);
+      await writeFile(
+        path,
+        `${key}: ${JSON.stringify(settings)}\nscan:\n  validation: ${JSON.stringify(provider)}\n`,
+      );
+      for (const result of [
+        await loadProjectConfig(path),
+        resolveProjectConfig(input),
+      ]) {
+        expect(result.validation).toEqual(settings);
+        expect(result.validation?.scope).not.toBe(settings.scope);
+        expect(result.options.validationProvider).toEqual(provider);
+        if (key === "exploitability")
+          expect(result.exploitability).toEqual(settings);
+        else expect(result).not.toHaveProperty("exploitability");
+      }
+    },
+  );
+
+  test("rejects conflicting investigation keys before resolving either block", async () => {
+    const input = { validation: {}, exploitability: settings };
+    expect(validate(input)).toBe(false);
+    expect(ProjectConfigInputSchema.safeParse(input).success).toBe(false);
+    const conflict = /Combine validation and exploitability/;
+    expect(() => resolveProjectConfig(input)).toThrow(conflict);
+    const path = join(await temporaryDirectory(), "project.json");
+    await writeFile(path, JSON.stringify(input));
+    await expect(loadProjectConfig(path)).rejects.toThrow(conflict);
+  });
+
   test("the editor and SDK accept literal values and defer active-mode combinations until resolution", () => {
     for (const input of [
       {},
@@ -124,6 +173,12 @@ describe("project configuration input contract", () => {
       { limits: { maxCostUsdPerScan: 5 } },
       { limits: { max_cost_usd_per_scan: 0 } },
       { codex: { model: 42 } },
+      { validation: { sources: [{ function: "handle" }] } },
+      { validation: { sinks: [{ function: "decode" }] } },
+      { validation: { provider: "continuum" } },
+      { validation: { analyzers: {} } },
+      { validation: { evidence_sources: [{ server: "inventory" }] } },
+      { validation: { scope: { exclude_paths: "examples" } } },
       { exploitability: { sources: [{ function: "handle" }] } },
       { exploitability: { sinks: [{ function: "decode" }] } },
       { scan: { knowledgeBase: [] } },
@@ -576,4 +631,56 @@ describe("project configuration resolution", () => {
       );
     },
   );
+});
+
+test("provider settings and their sources use the same precedence", () => {
+  const directory = process.cwd();
+  const defaults = { name: "Sample", request_max_retries: 3 };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { "model_providers.sample": defaults } } },
+    {
+      codexOverrides: {
+        model_providers: { sample: { request_max_retries: 1 } },
+      },
+    },
+    directory,
+  );
+  expect(result.config.codexOverrides).toEqual({
+    model_providers: { sample: { name: "Sample", request_max_retries: 1 } },
+  });
+  expect(result.sources).toMatchObject({
+    "codex.model_providers.sample.name": "project",
+    "codex.model_providers.sample.request_max_retries": "cli",
+  });
+  expect(defaults.request_max_retries).toBe(3);
+});
+
+test("a CLI profile table can replace a project scalar before validation", () => {
+  const directory = process.cwd();
+  const profile = { model: "sample-model" };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { profiles: { review: "old" } } } },
+    { codexOverrides: { profiles: { review: profile } } },
+    directory,
+  );
+  expect(result.config.codexOverrides["profiles"]).toEqual({ review: profile });
+});
+
+test("ambient sign-in settings cannot select an inactive project credential helper", async () => {
+  const directory = await temporaryDirectory();
+  await writeFile(join(directory, "config.toml"), 'profile = "helper"\n');
+  const codex = {
+    profiles: {
+      helper: { "model_providers.openrouter.auth.command": "sample-helper" },
+    },
+  };
+  const { config } = resolveScanSettings(
+    { directory, input: { codex } },
+    { codexOverrides: { model_provider: "openrouter" } },
+    directory,
+  );
+  const settings = resolveCodexProfile(
+    await mergedCodexConfig(config, directory),
+  );
+  expect(settings).not.toHaveProperty("model_providers.openrouter.auth");
 });
