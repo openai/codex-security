@@ -23,7 +23,7 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { storedReviews } from "./support/workflow-fixture.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -31,8 +31,7 @@ import { workflowFixture } from "./support/workflow-fixture.js";
 const fixture = fileURLToPath(
   new URL("fixtures/codex-review.mjs", import.meta.url),
 );
-const { temporaryDirectory, cleanup } = createApiTestFixtures("codex-review-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "codex-review-");
 const apiKey = "synthetic-review-key";
 const same = { decision: "SAME" };
 const distinct = { decision: "DISTINCT" };

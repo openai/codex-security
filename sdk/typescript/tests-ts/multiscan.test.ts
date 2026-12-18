@@ -12,6 +12,7 @@ import {
 import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { workflowDigest } from "../src/finding-workflow.js";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
@@ -1152,6 +1153,12 @@ second,${source.path},${source.revision}
       standard: null,
     });
     await expect(run()).rejects.toThrow("manifest does not match");
+    const unbound = await read();
+    const invalid = JSON.parse(unbound);
+    invalid.knowledgeBaseDigests.standard = 42;
+    await writeFile(manifest, JSON.stringify(invalid));
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    await writeFile(manifest, unbound);
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
@@ -1395,7 +1402,6 @@ second,${source.path},${source.revision}
           );
           return new TestClient(config, {
             prepareRuntime: async () => preparedRuntime(home),
-            resolvePluginPython: async () => "/managed/python",
             repositoryRevision: async () => paths.source.revision,
             runWorkbench: async (_, args, input) => {
               if (args[0] === "register-cli-scan")
@@ -1441,7 +1447,7 @@ second,${source.path},${source.revision}
     expect(manifest).not.toContain(model.contents);
   });
 
-  test("binds selected runtime paths and mode settings before creating a client for a pending task", async () => {
+  test("binds the plugin and mode settings before creating a client for a pending task", async () => {
     const paths = await twoModes();
     const pending = join(paths.output, "artifacts", "deep", "attempt-1");
     const run = mock<SecurityClient["run"]>(async (checkout, scan = {}) => {
@@ -1474,12 +1480,10 @@ second,${source.path},${source.revision}
     const receipts = await readFile(initial.resultsPath);
     const recoverScan = mock((dir: string) => completedScan(dir));
     const resume = { ...configured, workers: 3, maxAttempts: 4, recoverScan };
-    for (const key of ["pythonPath", "pluginPath"]) {
-      for (const value of [undefined, join(paths.root, "different")])
-        await expect(
-          runMultiscan({ ...resume, config: { ...config, [key]: value } }),
-        ).rejects.toThrow("manifest does not match");
-    }
+    for (const pluginPath of [undefined, join(paths.root, "different")])
+      await expect(
+        runMultiscan({ ...resume, config: { ...config, pluginPath } }),
+      ).rejects.toThrow("manifest does not match");
     await expect(
       runMultiscan({ ...resume, scanOptionsByMode: undefined }),
     ).rejects.toThrow("manifest does not match");
@@ -1496,14 +1500,14 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
     expect(await readFile(initial.resultsPath)).toEqual(receipts);
     const reordered = {
-      ...config,
+      pluginPath: config.pluginPath,
       codexOverrides: { features: { example: true }, model: "model" },
     };
     expect(await runMultiscan({ ...resume, config: reordered })).toMatchObject({
       completed: 2,
       skipped: 1,
     });
-    expect(createSecurity).toHaveBeenLastCalledWith(config);
+    expect(createSecurity).toHaveBeenLastCalledWith(reordered);
     expect(recoverScan.mock.calls.map(([dir]) => dir)).toEqual([pending]);
     expect(run).toHaveBeenCalledTimes(2);
     expect(await readFile(join(pending, "checkpoint"), "utf8")).toBe(
@@ -1512,7 +1516,7 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
-  test("a saved default configuration distinguishes omitted values from explicit runtime paths", async () => {
+  test("ignores the retired interpreter when resuming a default configuration", async () => {
     const { paths } = await repositoryFixture("default");
     const configured = options(paths, client(completeRun));
     await runMultiscan(configured);
@@ -1521,7 +1525,6 @@ second,${source.path},${source.revision}
     expect(JSON.parse(before)).not.toHaveProperty("configurationDigest");
     for (const config of [
       { pluginPath: "plugin" },
-      { pythonPath: "python" },
       { codexOverrides: { model: "other" } },
     ])
       await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
@@ -1530,10 +1533,47 @@ second,${source.path},${source.revision}
     expect(
       await runMultiscan({
         ...configured,
-        config: { pluginPath: undefined, pythonPath: undefined },
+        config: { pluginPath: undefined, pythonPath: "ignored" },
       }),
     ).toMatchObject({ skipped: 1 });
     expect(await readFile(manifest, "utf8")).toBe(before);
+  });
+
+  test("upgrades legacy interpreter bindings only after verifying the full configuration", async () => {
+    const { paths } = await repositoryFixture("legacy");
+    const codexOverrides = { model: "selected" };
+    const configured = options(paths, client(completeRun), {
+      config: { codexOverrides },
+    });
+    await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const current = await readFile(manifest, "utf8");
+    const pythonPath = "/previous/interpreter";
+    const legacy = JSON.stringify({
+      ...JSON.parse(current),
+      configurationDigest: workflowDigest({
+        codex: codexOverrides,
+        pythonPath,
+      }),
+    });
+    await writeFile(manifest, legacy);
+    for (const config of [
+      { codexOverrides, pythonPath: "another" },
+      { codexOverrides: { model: "different" }, pythonPath },
+    ]) {
+      await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
+        "manifest does not match",
+      );
+      expect(await readFile(manifest, "utf8")).toBe(legacy);
+    }
+    expect(
+      await runMultiscan({
+        ...configured,
+        config: { codexOverrides, pythonPath },
+      }),
+    ).toMatchObject({ skipped: 1 });
+    expect(await readFile(manifest, "utf8")).toBe(current);
+    expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
   });
 
   test("rejects malformed inventory and unsafe paths before creating a campaign", async () => {

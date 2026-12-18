@@ -2,7 +2,7 @@
 
 ## Install dependencies
 
-Use [the repository’s pinned pnpm version](../../package.json) and [CI’s Bun version](../../.bun-version). From the repository root, enter the SDK directory and install both packages:
+Use [the repository’s pinned pnpm version](../../package.json) and [CI’s Bun version](../../.bun-version). From the repository root, install the SDK and MCP app dependencies:
 
 ```sh
 cd sdk/typescript
@@ -10,7 +10,7 @@ pnpm install --frozen-lockfile
 pnpm --dir ../../plugins/codex-security/mcp-app install --frozen-lockfile
 ```
 
-The commands below run from `sdk/typescript` unless a different directory is named. The SDK’s `test`, `test:ci`, `test:mcp` and `prepack` scripts all build the bundled plugin.
+Run the commands below from `sdk/typescript` unless another directory is named. The SDK’s `test`, `test:ci`, `test:mcp`, and `prepack` scripts all build the bundled plugin.
 
 ## Run the CLI from your checkout
 
@@ -85,7 +85,7 @@ the ignored `_bundled_plugin` runtime payload from `plugins/codex-security/plugi
 `prepack`, including the MCP runtime built from `mcp-app`; do not edit generated
 files there. Run `pnpm run build:plugin` when you need to inspect the staged
 payload locally. Rebuilding replaces the entire generated directory, including
-any numbered Brotli parts from earlier builds. Each MCP entrypoint now loads
+any numbered Brotli parts from earlier builds. Each MCP entrypoint loads
 its matching `.mjs.br` file.
 `pnpm run check:plugin-source` fails if any file beneath `_bundled_plugin` is
 tracked by Git. Required CI runs the same check before installing dependencies.
@@ -114,20 +114,9 @@ The local test commands pass a 30-second per-test timeout explicitly. Windows
 CI and the Windows runner diagnostics allow 120 seconds for slower native
 credential and document checks. `test:ci` writes `reports/junit.xml` and
 `coverage/lcov.info`. Coverage measures loaded
-JavaScript and TypeScript, not the Python helpers or child processes. It is
-diagnostic for now. Use several successful CI runs to establish a baseline
+JavaScript and TypeScript in the test process. It excludes child processes.
+Use coverage diagnostically. Establish a baseline from several successful CI runs
 before proposing a coverage floor.
-
-## Python test dependencies
-
-Use Python 3.10 or later. From the repository root, install the Python test and lint dependencies with:
-
-```sh
-python -m pip install --disable-pip-version-check --no-input -r plugins/codex-security/requirements-test.txt
-```
-
-Tests load the plugin scripts from source; the repository does not need an installed Python distribution.
-The requirements file is the single list of pinned Python test dependencies. Ruff and pytest settings remain in `plugins/codex-security/pyproject.toml`; the Ruff dependency and its `required-version` setting must agree.
 
 ## Writing tests
 
@@ -153,13 +142,11 @@ The requirements file is the single list of pinned Python test dependencies. Ruf
 - Test workflow retry, resume, and checkpoint permutations with the existing
   injected workbench dependency. `scriptedWorkbench` rejects unexpected
   requests; `checkpointWorkbench` stores review results without reproducing the
-  Python workflow engine. Keep real workbench calls in the focused workflow
+  workflow engine. Keep real workbench calls in the focused workflow
   integration file for process termination, migration, and source snapshots.
-- Test Python database behavior by calling the production functions in pytest.
-  The `workbench_db` fixture copies a migrated, empty schema into a fresh
-  in-memory SQLite database for each test, with foreign keys enabled. Use
-  file-backed databases for migrations, reopening, locking, and crash recovery;
-  an in-memory database cannot exercise those boundaries.
+- Exercise database behavior with the TypeScript workbench and SQLite.
+  Use file-backed databases for migrations, reopening, locking, and crash
+  recovery. Use an isolated directory for each test.
 - Restore spies, timers, and environment changes. Tests that change the process
   cwd or install persistent ESM module mocks use `runTestInSubprocess`.
   Per-file Bun isolation does not isolate process-wide state inside one file.
@@ -207,10 +194,7 @@ Bun suite. MCP CI assigns files by measured duration and starts the longest
 files first, using two isolated Node test processes per job. From
 `plugins/codex-security/mcp-app`, replay shard 1
 with `node --experimental-strip-types ../../../sdk/typescript/scripts/run-mcp-test-shard.mts 1 2`.
-Local and release `test:mcp` commands run the full suite. Python tests run
-separately and use four
-isolated pytest-xdist workers with work stealing; worker crashes fail the run
-without automatic restarts.
+Local and release `test:mcp` commands run the full suite.
 
 `scripts/run-ci-tests.mts` discovers every shared test file and balances whole
 files using the platform's recorded durations in `scripts/test-timings.json`.
@@ -232,11 +216,9 @@ platforms retain their hints. Review and commit the generated snapshot. Keep run
 timeouts, seeds, and platform-specific checks unchanged when comparing scheduling
 changes; compare complete JUnit inventories and outcomes as well as wall time.
 
-Every Bun lane uploads JUnit; Linux lanes also upload LCOV per shard. Python
-reports include case durations, and the MCP runner can upload its JUnit report.
-Coverage is diagnostic and split across shards, not a combined percentage.
-Failed tests and missing package artifacts block CI; failed diagnostic uploads
-do not. Use `python -m pytest -n 0` to reproduce Python failures serially.
+Every Bun lane uploads JUnit. Linux lanes also upload LCOV per shard.
+The MCP runner can upload its JUnit report. Coverage is diagnostic and split
+across shards. Failed tests and missing packages block CI.
 
 Each week `test-quality` runs the mutation trial on Linux. On Linux, macOS, and
 Windows it runs the test files that import the shared property options, using
@@ -251,7 +233,7 @@ For a scheduling comparison, run [test-quality](../../.github/workflows/test-qua
 Use the same Bun version, seed, timeouts and coverage settings across layouts. Run the full local suite separately to exercise cross-file ordering. Qualify changes to Bun or its execution mode separately, including how test failures propagate and whether JUnit and coverage finish writing.
 
 Keep the machine-policy test serial. Do not replace the full required suite
-with `--changed`: Python files, schemas, fixtures, and workflows loaded at
+with `--changed`: helper files, schemas, fixtures, and workflows loaded at
 runtime are not necessarily part of Bun's import graph.
 
 ## Mutation testing

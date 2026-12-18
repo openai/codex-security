@@ -52,6 +52,17 @@ export function invokedWithNpx(
   );
 }
 
+function npmConfig(environment: NodeJS.ProcessEnv, setting: string) {
+  const key = `npm_config_${setting}`;
+  return (
+    environment[key] ??
+    environment[key.toUpperCase()] ??
+    Object.entries(environment).findLast(
+      ([name, value]) => value !== undefined && name.toLowerCase() === key,
+    )?.[1]
+  );
+}
+
 function resolveUpdate(
   environment: NodeJS.ProcessEnv = process.env,
   entrypoint: string = fileURLToPath(import.meta.url),
@@ -71,7 +82,8 @@ function resolveUpdate(
   }
   if (path.includes("/.install/node_modules/")) {
     return {
-      command: "download and extract the latest Codex Security release",
+      command:
+        "download and extract the latest Codex Security CLI archive (npm-vX.Y.Z)",
     } as const;
   }
 
@@ -144,7 +156,7 @@ function resolveUpdate(
         ? packageManager.split("@")[0]
         : undefined) ??
       locks.find(([file]) => existsSync(join(directory, file)))?.[1] ??
-      environment["npm_config_user_agent"]?.toLowerCase().split("/")[0];
+      npmConfig(environment, "user_agent")?.toLowerCase().split("/")[0];
     manager = managers.find((name) => name === selected);
   }
   manager ??= "npm";
@@ -309,12 +321,7 @@ export async function checkForUpdate({
   try {
     const registry =
       environment["CODEX_SECURITY_NPM_REGISTRY"] ??
-      environment["npm_config_registry"] ??
-      environment["NPM_CONFIG_REGISTRY"] ??
-      Object.entries(environment).findLast(
-        ([key, value]) =>
-          value !== undefined && key.toLowerCase() === "npm_config_registry",
-      )?.[1] ??
+      npmConfig(environment, "registry") ??
       PUBLIC_REGISTRY;
     const timeout = AbortSignal.timeout(3_000);
     const response = await fetchLatest(

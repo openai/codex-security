@@ -7,6 +7,8 @@ description: Use only when the user explicitly asks to fix and verify a validate
 
 Before choosing paths or saving retained output, read `../../references/artifact-storage.md` and follow its storage policy.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Objective
 
 Turn a current security finding into a minimal, validated code change. If the code is already safe, prove that and report that no change was needed.

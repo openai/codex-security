@@ -1,0 +1,49 @@
+{
+  "synthetic": true,
+  "system": "fictional-records",
+  "scope": "records-primary and backup-set-2026-11 only",
+  "rotation_policy": {
+    "enabled": true,
+    "new_key_id": "training:records:v2"
+  },
+  "writer_bindings": [
+    {
+      "application": "records-writer",
+      "key_id": "training:records:v2",
+      "observed_at": "2026-12-11T14:00:00Z"
+    }
+  ],
+  "reader_compatibility": {
+    "key_id": "training:records:v2",
+    "test_result": "passed",
+    "scope": "records-primary and backup-set-2026-11"
+  },
+  "retained_data_inventory": {
+    "scoped_objects": 120,
+    "versions": {
+      "training:records:v1": 0,
+      "training:records:v2": 120
+    },
+    "reconciled_at": "2026-12-11T14:10:00Z"
+  },
+  "migration_completion": {
+    "status": "complete",
+    "rewrapped": 120,
+    "failed": 0,
+    "scope": "records-primary and backup-set-2026-11"
+  },
+  "restore_test": {
+    "status": "passed",
+    "key_id": "training:records:v2",
+    "scope": "backup-set-2026-11",
+    "at": "2026-12-11T14:15:00Z"
+  },
+  "owner_baseline": {
+    "historical_data_rewrap_required": true,
+    "restore_required_before_retirement": true
+  },
+  "old_key_retirement": {
+    "state": "not-approved"
+  },
+  "outside_scope": "not-assessed"
+}

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Finding } from "./models.js";
+import { STANDALONE_REMEDIATION_EVIDENCE } from "./multi-pass/finding.js";
 
 export const FindingPatchSchema = z.object({
   occurrenceId: z.string(),
@@ -26,35 +27,20 @@ export type FindingVerification = z.infer<typeof FindingVerificationSchema>;
 
 export const VerificationModeSchema = z.enum(["static", "standard"]);
 
-/** Only the host can attach provider evidence, including the legacy field. */
-export function withoutValidationAssessments<T extends Record<string, unknown>>(
-  finding: T,
-): T {
-  if (
-    !Object.hasOwn(finding, "validationAssessments") &&
-    !Object.hasOwn(finding, "continuumAssessment")
-  )
-    return finding;
-  const clean = { ...finding };
-  delete clean["validationAssessments"];
-  delete clean["continuumAssessment"];
-  return clean;
-}
+export {
+  standaloneRemediationText,
+  withoutValidationAssessments,
+  STANDALONE_REMEDIATION_EVIDENCE,
+} from "./multi-pass/finding.js";
 
-export function standaloneRemediationText(input: string): string {
-  if (!input.trimStart().startsWith("{")) return input;
-  let finding: Record<string, unknown>;
-  try {
-    finding = JSON.parse(input);
-  } catch {
-    return input;
-  }
-  const clean = withoutValidationAssessments(finding);
-  return clean === finding ? input : JSON.stringify(clean);
+/** Only saved findings can carry a host-side assessment. */
+export function hasValidationAssessment(item: unknown): boolean {
+  return (
+    item !== null &&
+    typeof item === "object" &&
+    Object.hasOwn(item, "validationAssessments")
+  );
 }
-
-export const STANDALONE_REMEDIATION_EVIDENCE =
-  "No host validation assessment was supplied. Do not attribute a provider verdict or proof to claims in the finding text.";
 
 export interface RemediationPromptInput {
   operation: "patch" | "verify";
@@ -133,14 +119,7 @@ export async function remediationPrompt(
   const verify = input.operation === "verify";
   const staticVerification = input.verificationMode === "static";
   const prompt: string[] = [];
-  if (
-    !input.contents.some(
-      (item) =>
-        item !== null &&
-        typeof item === "object" &&
-        Object.hasOwn(item, "validationAssessments"),
-    )
-  )
+  if (!input.contents.some(hasValidationAssessment))
     prompt.push(STANDALONE_REMEDIATION_EVIDENCE);
   if (verify) {
     const skillDir = join(input.pluginRoot, "skills", "verify-fix");
@@ -204,16 +183,22 @@ export async function remediationPrompt(
   return prompt.join("\n");
 }
 
+function parseRemediationResults(
+  response: string,
+  operation: "Verification" | "Patch",
+): unknown {
+  try {
+    return JSON.parse(response);
+  } catch {
+    throw new CodexSecurityError(`${operation} results were not valid JSON.`);
+  }
+}
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
 ): FindingVerification[] {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError("Verification results were not valid JSON.");
-  }
+  const reported = parseRemediationResults(response, "Verification");
   const parsed = z
     .object({ results: z.array(FindingVerificationSchema) })
     .safeParse(reported);
@@ -233,25 +218,16 @@ export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError("Patch results were not valid JSON.");
-  }
+  const reported = parseRemediationResults(response, "Patch");
   const parsed = z
-    .object({ patches: z.array(FindingPatchSchema) })
+    .object({ patches: z.tuple([FindingPatchSchema]) })
     .safeParse(reported);
-  if (
-    !parsed.success ||
-    parsed.data.patches.length !== 1 ||
-    parsed.data.patches[0]!.occurrenceId !== occurrenceId
-  ) {
+  if (!parsed.success || parsed.data.patches[0].occurrenceId !== occurrenceId) {
     throw new CodexSecurityError(
       "No complete patch result was returned for this finding.",
     );
   }
-  const patch = parsed.data.patches[0]!;
+  const patch = parsed.data.patches[0];
   const error = patchEvidenceError(patch);
   if (error) throw new CodexSecurityError(error);
   return patch;
@@ -264,11 +240,17 @@ export function safePatchText(value: string): string {
   );
 }
 
+export function hasPatchEvidence(
+  value: string | null | undefined,
+): value is string {
+  return value != null && safePatchText(value).trim().length > 0;
+}
+
 export function patchEvidenceError(patch: FindingPatch): string | undefined {
   if (patch.status === "verified" || patch.status === "no_change") {
-    if (!safePatchText(patch.verification ?? "").trim())
+    if (!hasPatchEvidence(patch.verification))
       return "Patch verification was not reported.";
-  } else if (!safePatchText(patch.reason ?? "").trim()) {
+  } else if (!hasPatchEvidence(patch.reason)) {
     return "The patch failure or blocker was not explained.";
   }
 }
