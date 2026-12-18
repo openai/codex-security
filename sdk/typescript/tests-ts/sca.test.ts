@@ -3798,6 +3798,7 @@ test.each([false, true])(
     const serialized = await readFile(checkpointPath, "utf8");
     const checkpoint: ScaResult = JSON.parse(serialized);
     expect(checkpoint.model.costPending).toBe(true);
+    expect(checkpoint.model.costUsd).toBeNull();
     expect(f.turns).toHaveLength(budgeted ? 2 : 3);
     if (budgeted) {
       expect(checkpoint.model.cost?.inputTokens).toBe(1000);

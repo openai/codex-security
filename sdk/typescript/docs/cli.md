@@ -4330,9 +4330,11 @@ Retained triage ranks apply within each single-match result; they do not form a
 priority queue across the scan. The recorded skill digest includes the triage
 skill, output schema, and required local assessment references.
 The cost limit applies to the cumulative short-context estimate, including
-previous attempts when continuing. `model.cost` retains the full token counts
-and available cost range; `model.costUsd` remains the short-context baseline for
-compatibility. Unknown context can make the range higher than that baseline.
+previous attempts when continuing. `model.cost` retains measured token counts
+and the available cost range. `model.costUsd` gives the short-context baseline.
+If a turn lacks verified usage, the measured subtotal can remain in `model.cost`
+while `model.costPending` is true and `model.costUsd` is null. Unknown context
+can make the range higher than the baseline.
 The limit is an
 interruption threshold, not a pre-request billing ceiling; in-flight work can
 exceed it. If source files

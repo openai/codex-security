@@ -1597,6 +1597,7 @@ export class CodexSecurity {
             budgetController.abort(checkpointBudget.signal.reason);
           checkpointBudget = undefined;
         };
+        let unverifiedTurn = false;
         const reportCost = (
           currentCost: Readonly<ScanCost>,
           complete = true,
@@ -1606,7 +1607,9 @@ export class CodexSecurity {
             previousCost === null
               ? currentCost
               : addScanCosts(previousCost, currentCost);
-          result!.model.costUsd = complete ? cost.estimatedUsd : null;
+          // Later receipts can cover a new thread without covering an interrupted turn.
+          result!.model.costUsd =
+            complete && !unverifiedTurn ? cost.estimatedUsd : null;
           if (complete) result!.model.cost = cost;
           else delete result!.model.cost;
           if (
@@ -1633,7 +1636,6 @@ export class CodexSecurity {
           return { cost: null };
         };
         let attemptedTurn = false;
-        let unverifiedTurn = false;
         const verifyCost = (cost: Readonly<ScanCost> | null): void => {
           if (!attemptedTurn) return;
           result!.model.costPending =
@@ -1658,7 +1660,7 @@ export class CodexSecurity {
           maxCostUsd: options.maxCostUsd,
           onCost: (cost, complete) => {
             reportCost(cost, complete);
-            if (complete && !previousUsageUnknown)
+            if (complete && !previousUsageUnknown && !unverifiedTurn)
               onCost?.(
                 structuredClone(result!.model.cost!),
                 options.maxCostUsd,
