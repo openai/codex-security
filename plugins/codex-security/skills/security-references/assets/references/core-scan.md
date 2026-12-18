@@ -2,7 +2,7 @@
 
 Find real vulnerabilities in the authorized source. Start at an exposed entry point or a sensitive operation, trace who controls the data, and check whether the expected control holds. When mapping the attack surface, look for rules in configuration or metadata that the platform enforces directly. Start investigations at those rules even if no application code references them.
 
-Include any caller-supplied rendered investigation time allowance unchanged among the allowed inputs to every baseline auditor, architecture reviewer, focused investigator, and required follow-up. Do not initialize or reset an allowance here.
+Send the Secrets Exposed In Source guidance below to every baseline auditor and focused investigator. Include any caller-supplied rendered investigation time allowance unchanged among the allowed inputs to every baseline auditor, architecture reviewer, focused investigator, and required follow-up. Do not initialize or reset an allowance here.
 
 ## Core Workflow
 
@@ -27,9 +27,15 @@ For each starting scope and deeper directory under review, resolve inherited pol
 
 ## Secrets Exposed In Source
 
-Review embedded credentials and private keys in code, configuration, documentation, tests, examples, and inactive code. A source reader obtaining a credential with authority beyond reading the source is a disclosure path; the containing code need not execute or accept attacker input.
+Review embedded credentials and private keys in code, configuration, documentation, tests, examples, and inactive code. Follow the supplied source inventory. When enumerating an in-scope directory yourself, include hidden files and respect ignore rules and scan exclusions (for example, `rg --files --hidden -g '!.git'`). A source reader obtaining a credential with authority beyond reading the source is a disclosure path; the containing code need not execute or accept attacker input.
 
-Establish purpose from format and usage. Distinguish credential material from public keys, certificates, identifiers, secret-store references, and demonstrable dummy values. An opaque string is not sufficient evidence, and a test filename is not sufficient counterevidence. State source access as a prerequisite without inventing public access, live validity, or privileges. Unknown validity or rotation limits confidence and impact claims. Never use discovered credentials or contact services to validate them. Retain the source location, credential type, relevant context, and uncertainty.
+Report supported exposures by default. If the applicable `SECURITY.md` excludes standalone findings for known-format API keys or tokens, suppress the individual token candidate with the policy reason and keep its file covered for other findings. Continue to assess hardcoded passwords, custom credentials, and distinct bugs such as sending a server token to a browser. For a runtime leak, tell the developer how to stop it. If past exposure is unknown, ask the owner to check deployments and rotate any values that reached callers. Explicit scan instructions override the repository’s reporting preference.
+
+Establish purpose from format and usage. Distinguish credential material from public keys, certificates, identifiers, secret-store references, an issuer's documented sample values, and demonstrable dummy values. An opaque string is not sufficient evidence, and a test filename is not sufficient counterevidence. State source access as a prerequisite without inventing public access, live validity, or privileges. Unknown validity or rotation limits confidence and impact claims. Never use discovered credentials or contact services to validate them. Apply the scan’s severity rubric to the additional capability the evidence demonstrates for a source reader. When privileges are unknown, say what evidence would change the rating. Token format and unchecked validity alone cannot establish severity.
+
+If the caller supplies dated evidence from the issuer or owner that establishes the specific credential’s status, include that status, source, and date in the finding’s `summary`. Otherwise state “Validity unchecked” in the summary.
+
+In `codeEvidence`, copy the complete, verbatim source lines at each cited location. Prefer a consumer line when it proves the finding. If the assignment is needed, include the entire line without truncating the literal or inserting ellipses. Follow `finding-detail-fields.md` for the separate source cleanup and owner retirement steps. If misuse is suspected, recommend immediate revocation. Ask the owner to review access logs from the earliest plausible exposure through retirement.
 
 ## Finding Severity
 
