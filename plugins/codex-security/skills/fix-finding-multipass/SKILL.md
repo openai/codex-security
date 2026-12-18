@@ -1,6 +1,6 @@
 ---
 name: fix-finding-multipass
-description: Use Fix Security Finding (Multipass) only when explicitly requested to propose, independently review and refine a fix for one security finding without changing the user's checkout.
+description: Propose and refine a fix with multiple iterative turns. Use only when explicitly requested for one security finding. Return an independently reviewed diff without changing the user's checkout.
 ---
 
 # Fix Security Finding (Multipass)
