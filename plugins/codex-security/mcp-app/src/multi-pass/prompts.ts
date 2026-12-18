@@ -14,10 +14,39 @@ export const reviewerRole = z.enum([
   "behavior",
   "maintainability",
 ]);
+function readFlow(name: "latest" | "graph"): unknown {
+  return parse(
+    readFileSync(new URL("flows/" + name + ".yaml", assets), "utf8"),
+  );
+}
+const finish = z.enum(["reassess", "select"]);
+const next = z.enum(["refine", "restart", "select"]);
+const routes = z.strictObject({
+  on_limit: finish,
+  on_target: finish,
+  on_selected: next,
+  on_rejected: next,
+});
+
+const graph = z
+  .strictObject({
+    version: z.literal(1),
+    serial: routes,
+    // A batch has no single proposal to reassess or refine after rejection.
+    parallel: routes.extend({
+      on_limit: z.literal("select"),
+      on_target: z.literal("select"),
+      on_rejected: z.enum(["restart", "select"]),
+    }),
+  })
+  .parse(readFlow("graph"));
+
 const score = z.number().min(0).max(10);
 const agent = z.strictObject({
   history: z.literal(true),
   prompt_file: z.string(),
+  // The shared flow also configures a host with per-agent budgets.
+  juice: z.int().positive().optional(),
 });
 const config = z
   .strictObject({
@@ -39,9 +68,17 @@ const config = z
       use_container: z.literal(true),
       scoring_rubric_file: z.string(),
     }),
+    // The CLI runs repair only. Never load the comparison prompts.
+    upstream_comparison: agent
+      .extend({
+        two_phase: z.literal(true),
+        comparison_prompt_file: z.string(),
+        scoring_rubric_file: z.string(),
+      })
+      .optional(),
   })
   .refine((c) => c.iter_stop_thresh >= c.accept_thresh)
-  .parse(parse(readFileSync(new URL("flows/latest.yaml", assets), "utf8")));
+  .parse(readFlow("latest"));
 
 const history = prompt("runtime/history.txt");
 const evidence = prompt("runtime/evidence.txt");
@@ -50,10 +87,11 @@ function instructions(
   spec: { prompt_file: string; history: boolean },
   runtime: string,
 ) {
-  // The CLI passes the report as execution context, including for large inputs.
+  // Adapt host-specific I/O when assembling the prompt.
+  // Preserve the shared repair instructions and scoring rubric on disk.
   const instructions = prompt(spec.prompt_file)
     .replace(
-      "write the PR description to\nthe supplied output path",
+      /write the PR description to\r?\nthe supplied output path/u,
       "return the PR description in pr_desc_md",
     )
     .replace(
@@ -75,6 +113,8 @@ const reviews = z
   );
 
 export const flow = {
+  graph,
+  reviewers: config.reviewers.map(({ id }) => id),
   maxRounds: config.max_rounds,
   acceptThreshold: config.accept_thresh,
   stopThreshold: config.iter_stop_thresh,

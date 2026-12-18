@@ -1,5 +1,3 @@
-import { asRecord, isRecord } from "./record.js";
-
 export type ComparisonFinding = { occurrenceId: string } & Record<
   string,
   unknown
@@ -72,21 +70,27 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
 
 export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const rootCause = finding["rootCause"] ?? finding["root_cause"];
-  const attackPath = asRecord(finding["attackPath"]);
+  const attackPath = record(finding["attackPath"]);
   const dataFlow =
     attackPath?.["dataFlow"] ??
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
+    ? finding["locations"].flatMap((value) => {
+        const location = record(value);
+        return location === undefined ? [] : [location];
+      })
     : [];
-  const isFallback = (role: unknown) =>
-    role === "expected_control" || role === "concrete_implementation";
   let controls = locations.filter(
     (location) => location["role"] === "root_control",
   );
-  if (controls.length === 0)
-    controls = locations.filter((location) => isFallback(location["role"]));
+  if (controls.length === 0) {
+    controls = locations.filter((location) =>
+      ["expected_control", "concrete_implementation"].includes(
+        String(location["role"]),
+      ),
+    );
+  }
   if (controls.length === 0) controls = locations.slice(0, 1);
 
   return {
@@ -100,7 +104,7 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
       rootCause:
         (typeof rootCause === "string"
           ? rootCause
-          : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
+          : record(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
       locations: controls.map((location) =>
         pick(location, ["path", "startLine", "endLine", "role"]),
@@ -118,23 +122,31 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   };
 }
 
-function pick(value: unknown, fields: readonly string[]) {
-  if (typeof value === "string") return value;
-  if (isRecord(value)) return present(value, fields);
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
-function present(value: Record<string, unknown>, fields?: readonly string[]) {
-  const entries = fields
-    ? fields.map((key): [string, unknown] => [key, value[key]])
-    : Object.entries(value);
+function pick(value: unknown, fields: readonly string[]): unknown {
+  if (typeof value === "string") return value;
+  const object = record(value);
+  return object === undefined
+    ? undefined
+    : present(
+        Object.fromEntries(fields.map((field) => [field, object[field]])),
+      );
+}
+
+function present(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
-    entries.filter(
+    Object.entries(value).filter(
       ([, item]) =>
         item !== undefined &&
         item !== null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
-        (!isRecord(item) || Object.keys(item).length > 0),
+        (record(item) === undefined || Object.keys(item as object).length > 0),
     ),
   );
 }

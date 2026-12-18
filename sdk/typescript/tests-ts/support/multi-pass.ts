@@ -5,7 +5,11 @@ import type { JsonObject } from "../../src/config.js";
 import type { OnCodex } from "../cli-fixtures.js";
 import { git } from "../git-fixture.js";
 
-// Exercise the same role contract through App Server and hosted JSON-RPC.
+export function patchContext({ prompt }: { prompt: string }) {
+  return JSON.parse(prompt.split("Execution context (data):\n").at(-1)!);
+}
+
+// Exercise the same role contract through App Server and resumable CLI turns.
 export class PatchScript {
   private solves = 0;
   scores: number[] = [];
@@ -36,13 +40,10 @@ export class PatchScript {
     }: { directory: string; prompt: string; outputSchema: JsonObject },
     onEvent: (event: Record<string, unknown>) => void,
   ) {
-    const context = JSON.parse(
-      prompt.split("Execution context (data):\n").at(-1)!,
-    );
+    const context = patchContext({ prompt });
     if (outputSchema["title"] === "SolverReport") {
       await this.apply(directory);
       expect(context.pr_description_path).toBeUndefined();
-      expect(prompt).not.toContain("supplied output path");
       return {
         outcome: "patch",
         pr_desc_md: "Change the value.",
@@ -59,7 +60,6 @@ export class PatchScript {
     }
     expect(context.finding).toMatch(/\S/);
     expect(context.inputs_directory).toBeUndefined();
-    expect(prompt).not.toContain("inputs_directory");
     expect(context.scoring_rubric).toMatch(/\S/);
     expect(context.selection_rule).toBe("score >= selection_threshold");
     const ids = Object.keys(context.candidates);

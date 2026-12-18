@@ -8,6 +8,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rm,
   stat,
   symlink,
   writeFile,
@@ -541,22 +542,28 @@ test.each(["edit", "missing check", "failed command"] as const)(
   },
 );
 
-test("already_fixed applies only to the checkout the solver inspected", async () => {
-  const f = await fixture();
-  const { exitCode, result } = await f.cli(checkExisting, {
-    async runCodex(args, output) {
-      if (output!.appServer!.patchSchema!["title"] !== "SolverReport")
-        return f.codex(args, output);
-      await writeFile(join(f.repository, "value"), "changed while checking");
-      return reportFixed(output!);
-    },
-  });
-  expect(exitCode).toBe(2);
-  expect(result.error.message).toContain("checkout changed");
-  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
-    "changed while checking",
-  );
-});
+test.each([
+  ["one finding", checkExisting],
+  ["a batch", [...checkExisting, "Other path"]],
+] as const)(
+  "%s cannot report already_fixed after a working tree change",
+  async (_, args) => {
+    const f = await fixture();
+    const { exitCode, result } = await f.cli([...args], {
+      async runCodex(args, output) {
+        if (output!.appServer!.patchSchema!["title"] !== "SolverReport")
+          return f.codex(args, output);
+        await writeFile(join(f.repository, "value"), "changed while checking");
+        return reportFixed(output!);
+      },
+    });
+    expect(exitCode).toBe(2);
+    expect(result.error.message).toContain("checkout changed");
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+      "changed while checking",
+    );
+  },
+);
 
 async function addSubmodule(repository: string) {
   const dependency = join(repository, "dependency");
@@ -827,16 +834,20 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   ).toContain("+fix 1");
 });
 
-test("reviewers and judges reconstruct candidates and reuse only the read-only baseline across rounds", async () => {
+test("three checkouts cover five rounds, including refinement, rejection and judging", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, ".gitignore"), "scratch.tmp\n");
   git(f.repository, "add", ".gitignore");
   git(f.repository, "commit", "-qm", "Ignore solver scratch files");
-  f.script.scores = [8, 9];
+  f.script.scores = [8, 6, 7, 6, 6];
   const solved = new Map<string, string>();
   const reviewed: string[] = [];
   const judged: string[] = [];
-  const bases: string[] = [];
+  const physical = new Map<string, string>();
+  const reviewSessions = new Set<unknown>();
+  const starts: string[] = [];
+  const selected: string[] = [];
+  let rounds = 0;
   async function identity(repo: string) {
     const { dev, ino } = await stat(repo, { bigint: true });
     return `${dev}:${ino}`;
@@ -846,24 +857,33 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
     expect(git(repo, "show", ":value")).toBe(value.trim());
     expect(existsSync(join(repo, "scratch.tmp"))).toBe(false);
     expect(existsSync(join(repo, ".git", "solver-only"))).toBe(false);
+    expect(await identity(repo)).toBe(physical.get(value)!);
     return value;
   }
   const { exitCode, stderr } = await f.cli(
-    [finding, "--candidates", "2", "--max-rounds", "2"],
+    [finding, "--candidates", "3", "--max-rounds", "5"],
     {
       async runCodex(args, output) {
         const { directory, patchSchema, prompt } = output!.appServer!;
         const role = patchSchema!["title"];
         if (role === "SolverReport") {
+          if (rounds) {
+            const before = await readFile(join(directory, "value"), "utf8");
+            starts.push(before);
+            if (before !== "base\n")
+              expect(await identity(directory)).toBe(physical.get(before)!);
+          }
           const status = await f.codex(args, output);
           const value = await readFile(join(directory, "value"), "utf8");
           solved.set(value, directory);
+          physical.set(value, await identity(directory));
           await writeFile(join(directory, "scratch.tmp"), "ignored");
           await writeFile(join(directory, ".git", "solver-only"), "private");
           await writeFile(join(dirname(directory), "notes"), "solver only");
           return status;
         }
         if (role === "ReviewResult") {
+          reviewSessions.add(output!.appServer!);
           for (const file of ["notes", "round_1.json"])
             expect(existsSync(join(dirname(directory), file))).toBe(false);
           const value = await candidate(directory);
@@ -873,15 +893,25 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
           const context = JSON.parse(
             prompt.split("Execution context (data):\n").at(-1)!,
           );
-          if (!bases.length) expect(new Set(solved.values()).size).toBe(2);
+          if (!rounds) expect(new Set(physical.values()).size).toBe(3);
+          expect(
+            new Set(physical.values()).has(
+              await identity(context.repository_root),
+            ),
+          ).toBe(true);
           for (const path of solved.values())
             expect(existsSync(dirname(path))).toBe(false);
-          bases.push(await identity(context.repository_root));
-          expect(
-            await readFile(join(context.repository_root, "value"), "utf8"),
-          ).toBe("base\n");
+          expect(git(context.repository_root, "show", "HEAD:value")).toBe(
+            "base",
+          );
           const ids = Object.keys(context.candidates);
-          expect(ids).toHaveLength(bases.length === 1 ? 2 : 1);
+          expect(ids).toHaveLength(rounds++ === 0 ? 3 : 1);
+          selected.push(
+            await readFile(
+              join(context.candidates[ids.at(-1)!].repository_root, "value"),
+              "utf8",
+            ),
+          );
           for (const id of ids) {
             const repo = context.candidates[id].repository_root;
             expect(repo).toStartWith(directory + sep);
@@ -896,11 +926,16 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
   );
   expect(exitCode, stderr).toBe(0);
   const values = [...solved.keys()].sort();
-  expect(values).toHaveLength(3);
+  expect(values).toHaveLength(7);
   expect(reviewed.sort()).toEqual(values.flatMap((v) => [v, v, v]));
   expect(judged.sort()).toEqual(values);
-  expect(bases).toHaveLength(2);
-  expect(bases[1]).toBe(bases[0]);
+  expect(rounds).toBe(5);
+  expect(new Set(physical.values()).size).toBe(3);
+  expect(reviewSessions.size).toBe(21);
+  expect(starts).toEqual([selected[0]!, "base\n", selected[2]!, "base\n"]);
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+    selected[0]!,
+  );
   await f.state();
 });
 
@@ -935,7 +970,9 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
   expect(exitCode).toBe(130);
   expect(result.applied).toBe(false);
   expect(paths).toHaveLength(6);
-  expect(new Set(paths).size).toBe(6);
+  expect(new Set(paths).size).toBe(2);
+  for (const repo of new Set(paths))
+    expect(paths.filter((p) => p === repo)).toHaveLength(3);
   for (const path of paths) expect(existsSync(path)).toBe(false);
   expect((await f.state()).status).toBe("running");
 });
@@ -1032,7 +1069,54 @@ test("automatic solver model selection stays local to one turn", async () => {
   expect(exitCode, stderr).toBe(0);
 });
 
-test.each(["HEAD", "working tree"])(
+test("one local finding reviews three HEAD candidates without scanning the working tree", async () => {
+  const f = await fixture();
+  const repo = f.repository;
+  const added = " [new file]";
+  await writeFile(join(repo, "obsolete"), "remove me\n");
+  git(repo, "add", "obsolete");
+  git(repo, "commit", "-qm", "Track obsolete file");
+  const head = git(repo, "rev-parse", "HEAD");
+  const index = await readFile(join(repo, ".git", "index"));
+  const apply = f.script.apply.bind(f.script);
+  f.script.apply = async (directory) => {
+    expect(git(directory, "rev-parse", "HEAD")).toBe(head);
+    await apply(directory);
+    await rm(join(directory, "obsolete"));
+    await writeFile(
+      join(directory, added),
+      await readFile(join(directory, "value")),
+    );
+  };
+  const { exitCode, result, stderr } = await f.cli(
+    [finding, "--candidates=3", "--max-rounds=5"],
+    {
+      async runRepositoryCommand(command, args, cwd, options) {
+        if (command === "git" && cwd === repo) {
+          expect(args).not.toContain("--others");
+          expect(args).not.toContain("--update");
+          expect(args).not.toContain("--all");
+        }
+        return runRepositoryCommand(command, args, cwd, options);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(0);
+  expect(f.turns).toHaveLength(13); // Three solvers, nine reviews, one judge.
+  expect(result.files).toEqual([added, "obsolete", "value"]);
+  const saved = await f.state();
+  const winner = saved.rounds[0].attempts.find(
+    (a: { candidate: { patch_id: string } }) =>
+      a.candidate.patch_id === saved.accepted_patch_id,
+  );
+  const value = await readFile(join(repo, "value"), "utf8");
+  expect(winner.candidate.output.patch).toContain("+" + value);
+  expect(await readFile(join(repo, added), "utf8")).toBe(value);
+  expect(existsSync(join(repo, "obsolete"))).toBe(false);
+  expect(await readFile(join(repo, ".git", "index"))).toEqual(index);
+});
+
+test.each(["HEAD", "touched file"])(
   "changes to the %s during review prevent application",
   async (change) => {
     const f = await fixture();
@@ -1043,14 +1127,16 @@ test.each(["HEAD", "working tree"])(
         ) {
           if (change === "HEAD")
             git(f.repository, "commit", "--allow-empty", "-m", "Other work");
-          else await writeFile(join(f.repository, "new"), "later edit");
+          else await writeFile(join(f.repository, "value"), "later edit");
         }
         return f.codex(args, output);
       },
     });
     expect(result.error.message).toContain("checkout changed");
     expect(result.applied).toBe(false);
-    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("base\n");
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+      change === "HEAD" ? "base\n" : "later edit",
+    );
   },
 );
 
@@ -1166,7 +1252,7 @@ test("an ignored checkout symlink cannot redirect the accepted patch", async () 
   expect(stderr).toContain("symbolic link");
 });
 
-test("private multi-pass snapshots preserve literal untracked names and local excludes", async () => {
+test("multi-pass batch snapshots preserve literal untracked names and local excludes", async () => {
   const f = await fixture();
   await mkdir(join(f.repository, ".git", "info"), { recursive: true });
   await writeFile(
@@ -1181,7 +1267,12 @@ test("private multi-pass snapshots preserve literal untracked names and local ex
     expect(await readFile(join(directory, " [test]"), "utf8")).toBe("keep\n");
     await apply(directory);
   };
-  const { exitCode, stderr } = await f.cli(serial);
+  const { exitCode, stderr } = await f.cli([...checkExisting, "Other path"], {
+    async runCodex(args, output) {
+      if (f.turns.length === 1) return reportFixed(output!);
+      return f.codex(args, output);
+    },
+  });
   expect(exitCode, stderr).toBe(0);
   expect(await readFile(join(f.repository, "local-only"), "utf8")).toBe(
     "private\n",
@@ -1203,17 +1294,30 @@ test("cancellation during apply still reports the changed files", async () => {
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
 });
 
-test.each([false, true])(
-  "post-apply drift preserves the mutation in JSON (full %p)",
-  async (full) => {
+test.each(["added", "deleted", "modified"] as const)(
+  "post-apply drift on the %s file preserves the mutation in JSON",
+  async (kind) => {
     const f = await fixture();
+    const full = kind === "deleted";
+    const path = kind === "modified" ? "value" : "extra";
+    if (kind === "deleted") {
+      await writeFile(join(f.repository, path), "obsolete\n");
+      git(f.repository, "add", path);
+      git(f.repository, "commit", "-qm", "Track extra file");
+    }
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      await apply(directory);
+      if (kind === "added") await writeFile(join(directory, path), "new\n");
+      if (kind === "deleted") await rm(join(directory, path));
+    };
     const { exitCode, result } = await f.cli(
       [...serial, "--assess-patch-risk", ...(full ? ["--full-output"] : [])],
       {
         async runRepositoryCommand(cmd, args, cwd, options) {
           const response = await runRepositoryCommand(cmd, args, cwd, options);
           if (args[0] === "apply" && !args.includes("--cached"))
-            await writeFile(join(cwd, "outside"), "separate change\n");
+            await writeFile(join(cwd, path), "separate change\n");
           return response;
         },
       },
@@ -1227,7 +1331,9 @@ test.each([false, true])(
       applied: true,
       files: [],
     });
-    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+    expect(await readFile(join(f.repository, path), "utf8")).toBe(
+      "separate change\n",
+    );
     expect(f.turns).toHaveLength(5);
   },
 );
@@ -1559,3 +1665,32 @@ test("resume after an interrupted commit refuses a branch moved locally", async 
   expect(resumed.result.error.message).toContain("branch has changed");
   expect(git(f.repository, "ls-remote", "origin")).toBe("");
 });
+
+test.each([true, false])(
+  "mixed first-round reports follow the judge verdict (%p) and replay without turns",
+  async (confirmed) => {
+    const f = await fixture();
+    f.script.scores = [6, 6, 6];
+    f.script.confirmExistingFix = confirmed;
+    let solvers = 0;
+    const runCodex: Run = async (args, output) => {
+      if (
+        output!.appServer!.patchSchema!["title"] === "SolverReport" &&
+        ++solvers === 1
+      )
+        return reportFixed(output!);
+      return f.codex(args, output);
+    };
+    const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
+    const first = await run();
+    expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
+    expect(first.result.patches[0]).toMatchObject(
+      confirmed
+        ? { status: "already_fixed", rounds: 1 }
+        : { status: "failed", rounds: 3 },
+    );
+    expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+    expect((await run()).result).toEqual(first.result);
+    expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+  },
+);
