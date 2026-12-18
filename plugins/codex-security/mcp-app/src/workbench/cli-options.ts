@@ -231,7 +231,7 @@ const definitions = {
   ),
   "list-global-findings": command(
     "",
-    "occurrence-id query severity status target-id repository offset limit",
+    "query severity status target-id repository offset limit",
     { choices: findingFilters, exclusive: [["target-id repository", false]] },
   ),
   "list-repositories": command("", "query sort target-id status offset limit", {

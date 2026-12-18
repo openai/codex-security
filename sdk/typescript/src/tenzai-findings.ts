@@ -9,7 +9,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import { type ExternalImportTarget } from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
   normalizeScannerFindings,
@@ -22,8 +22,8 @@ import {
   text,
 } from "./scanner-import.js";
 import {
-  scannerRepositoryBinding,
   declaredScannerRepositoryUrl,
+  localScannerRepository,
 } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
@@ -170,12 +170,11 @@ function reportRows(input: unknown) {
 export async function readTenzaiFindings(
   path: string,
   sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "local",
 ): Promise<ExternalFindings> {
   const repositoryUrl = declaredScannerRepositoryUrl(
     sourceRepositoryUrl,
     "Tenzai",
-    target,
+    "local",
   );
   const rows = reportRows(await readScannerJson(path)).map((row) =>
     record(row, "Tenzai finding"),
@@ -218,7 +217,7 @@ export async function readTenzaiFindings(
       };
     },
     findingId,
-    target,
+    "local",
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
 }
@@ -228,47 +227,35 @@ export function tenzaiSourceRepository(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
-  target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
-  const { report } = input;
-  // Stored selections retain the verified Git remote as provenance, without
-  // the report envelope. Native Test rows do not identify a repository.
-  if (
-    report
-      ? report["format"] !== tenzaiReportFormat
-      : target === "local" || !references.length
-  )
+  if (input.report?.["format"] !== tenzaiReportFormat)
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  const binding = scannerRepositoryBinding(
-    declared ??
-      (target === "cloud"
-        ? (report?.["repositoryUrl"] ?? references[0]?.url)
-        : undefined),
-    "Tenzai",
-    target,
+  const { source, check } = localScannerRepository(
+    declared,
     references,
+    "Tenzai",
   );
-  binding.validateReport(input);
-  const rows = input.findings.map(({ source_finding_id, evidence }) => {
+  check(input.report["repositoryUrl"]);
+  for (const { source_finding_id, evidence } of input.findings) {
+    validateExternalEvidence(evidence, "local");
+    if (evidence.details?.repository?.url !== undefined)
+      check(evidence.details.repository.url);
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
       findingId(finding) !== source_finding_id.toLowerCase() ||
+      !sameTenzaiId(finding["testId"], input.report["testId"]) ||
       (evidence.source_scan_id != null &&
         !sameTenzaiId(evidence.source_scan_id, finding["testId"])) ||
-      (report &&
-        (!sameTenzaiId(finding["testId"], report["testId"]) ||
-          (finding["appId"] != null &&
-            !sameTenzaiId(finding["appId"], report["appId"]))))
+      (finding["appId"] != null &&
+        !sameTenzaiId(finding["appId"], input.report["appId"]))
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",
       );
-    return finding;
-  });
-  testScope(rows);
-  return binding.source;
+  }
+  return source;
 }

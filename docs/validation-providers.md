@@ -180,7 +180,7 @@ codex-security import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-
 
 Bulk import stores one record per issue ARN. To list contributors, set
 `issue_arn` to that ARN, `import_json` to the saved output of
-`findings import --format json`, and `assessment` to
+`publish findings --to local --format json`, and `assessment` to
 `validation.json` or saved validation output.
 
 ```sh

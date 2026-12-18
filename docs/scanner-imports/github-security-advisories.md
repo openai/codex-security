@@ -59,7 +59,7 @@ out=$(mktemp -d) &&
 ### Preview the report
 
 ```sh
-cs findings import "$report" \
+codex-security publish findings "$report" --to local --repository . \
   --provider github --source-key "$source_key" --dry-run --format json
 ```
 
@@ -68,7 +68,7 @@ cs findings import "$report" \
 Check the GHSA IDs and whether each advisory came from the repository or the
 global database. Repository disclosures must match a comparable local Git
 remote when available, or the selected Cloud repository. If the preview
-matches, [save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
+matches, [save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

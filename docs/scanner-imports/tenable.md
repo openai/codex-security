@@ -1,8 +1,8 @@
-# Import Tenable One code repository findings
+# Import Tenable One code repository findings locally
 
-Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and, for local imports, use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
+Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
 
-Import Tenable findings locally or publish them to a connected Cloud repository that supports Tenable.
+Tenable findings can only be imported into the local workbench; Cloud publication is not supported.
 
 ## Export the selection
 
@@ -49,8 +49,8 @@ Pass additional finding chunks after `--findings`. To retain file locations, add
 Use the [installed CLI](../../README.md#quick-start) to preview the selection for the local checkout. Choose a stable tenant alias and keep it with the asset UUID in `--source-key` on repeat imports.
 
 ```sh
-codex-security findings import "$reports/selection.json" --provider tenable \
-  --repository "$checkout" --source-repository-url "$repository_url" \
+codex-security publish findings "$reports/selection.json" --provider tenable \
+  --to local --repository "$checkout" --source-repository-url "$repository_url" \
   --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
 ```
 
@@ -64,17 +64,3 @@ Remove `--dry-run` and confirm to save. Run
 the exact Tenable finding ID and its initial `not_assessed` Codex assessment.
 Reusing the source key updates changed evidence and preserves the version of
 an identical finding.
-
-## Preview in Cloud
-
-Use the same asset, verified clone URL and source key. Cloud checks that the
-asset's repository matches the connected destination.
-
-```sh
-codex-security findings upload "$reports/selection.json" --provider tenable \
-  --repository "$repository_url" --source-repository-url "$repository_url" \
-  --source-key "TENANT_ALIAS/$asset_id" --dry-run --format json
-```
-
-Check the destination, findings and exclusions. If the account supports this
-import, [confirm and verify the upload](README.md#save-or-publish-and-verify).

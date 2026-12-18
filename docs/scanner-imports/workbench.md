@@ -25,8 +25,8 @@ Codex checks for Trivy, runs it in the selected directory and imports its native
 ```sh
 reports=$(mktemp -d)
 trivy fs --scanners vuln --format json --output "$reports/trivy.json" .
-cs findings import "$reports/trivy.json" --provider trivy --source-key acme/payments/fs \
-  --repository . --trivy-scan-root . --dry-run --format json
+cs publish findings "$reports/trivy.json" --provider trivy --source-key acme/payments/fs \
+  --repository . --trivy-scan-root . --to local --dry-run --format json
 ```
 
 > Run Semgrep with `./rules.yml` and import the matches.
@@ -73,8 +73,8 @@ For a saved export, say which checkout and report to use. For an upstream read, 
 | “Import completed Checkmarx scan S for payments.”                        | Exports Checkmarx One JSON with `cx results show`, or reads the self-managed CxSAST scan’s XML.                                   | The retained scan ID is S and the result’s ordered path nodes match the export. [Checkmarx](checkmarx.md)                      |
 | “Get Endor Findings A and B from this project and namespace.”            | Filters `endorctl api list --resource Finding` to the project, scan context and requested UUIDs.                                  | The preview contains both requested finding UUIDs once. [Endor Labs](endor.md)                                                 |
 | “Import Veracode STATIC policy flaws for application A.”                 | Reads the application’s Findings API pages for `scan_type=STATIC`, retaining pagination and application links.                    | A flaw on the last page retains its native `issue_id` and application URL. [Veracode](veracode.md)                             |
-| “Import Tenable findings A and B from this Code Repository asset.”       | Uses the Inventory export or existing CSVs, selects the asset and finding UUIDs, and checks the Git remote before saving locally. | Only A and B belong to the import. Check the connected repository before publishing. [Tenable One](tenable.md)                 |
-| “Import these Tenzai Test findings for this checkout.”                   | Reads the per-Test JSON export, retains native evidence and checks the declared source repository against a Git fetch remote.     | Select one Test's findings for this repository. Check the Cloud repository before uploading. [Tenzai](tenzai.md)               |
+| “Import Tenable findings A and B from this Code Repository asset.”       | Uses the Inventory export or existing CSVs, selects the asset and finding UUIDs, and checks the Git remote before saving locally. | Only A and B belong to the import. Cloud preview identifies Tenable as local-only. [Tenable One](tenable.md)                   |
+| “Import these Tenzai Test findings for this checkout.”                   | Reads the per-Test JSON export, retains native evidence and checks the declared source repository against a Git fetch remote.     | Select one Test's findings for this repository. Tenzai imports are local-only. [Tenzai](tenzai.md)                             |
 | “Import this ModelScan report for this checkout.”                        | Reads the saved report and resolves model paths against the checkout with the matching Git fetch remote.                          | Each finding names an existing model file. ModelScan imports are local-only. [ModelScan](modelscan.md)                         |
 
 For a fresh scan, check the manifest path and installed version for Trivy, or the rule ID and source line for Semgrep. A CI artifact reports the line recorded at scan time, which may differ from the current checkout.
@@ -83,28 +83,11 @@ For a fresh scan, check the manifest path and installed version for Trivy, or th
 
 > Import this AcmeScanner JSON for acme/payments. Use its occurrence keys and show me any rows you skip.
 
-Codex can inspect sample records and write a parser for a format without a built-in reader. Review its preview for stable occurrence IDs, evidence, and excluded rows. Custom providers support local imports only.
+Codex can inspect sample records and write a parser for a format without a built-in reader. Review its preview for stable occurrence IDs, evidence, and excluded rows. Tenable and custom provider names can be used for local imports.
 
 The parser returns `{ read, findings, excluded }`, with a string `source_finding_id` and evidence for each finding. Codex passes that result to `prepareNormalizedLocalImport(data, { provider, sourceKey, repository, sourceRepositoryUrl })`, reviews `.preview`, and calls `.import()` to save it. A nonempty import records its members, including findings already stored at the same version. See the [SDK import contract](../../sdk/typescript/docs/sdk.md#import-external-findings).
 
 ## Publish in a later session
-
-To publish a whole import from the terminal, run these commands in the original
-checkout. Replace `IMPORT_ID` with the ID for the source and timestamp you want,
-and use your connected Cloud repository URL or ID.
-
-```sh
-cs findings imports --format json
-cs findings upload --import-id IMPORT_ID \
-  --repository https://github.com/example/project --dry-run --format json
-```
-
-Review the account, repository, evidence and exclusions. Remove `--dry-run`
-and confirm to upload. You can delete the vendor export after saving it
-locally. If a later import changes a selected finding, the old batch stops
-before uploading. Select a current batch and review it again.
-
-For a subset or multiple sources, ask Codex to select exact finding versions.
 
 > Publish the high-severity findings from my Trivy and Semgrep imports for acme/payments to its connected Cloud repository.
 
@@ -124,7 +107,7 @@ flowchart LR
 
 You can confirm the displayed groups together. Codex retains each approved group’s `.selection` and `.reviewId` and calls `group.publish(savedReviewId)`. If a later group is interrupted, it reopens that group and resumes the existing submission. Completed groups keep their receipts. A changed selection or destination requires reviewing the new preview.
 
-To preview an existing report for upload from the terminal, run `cs findings upload FILE --provider PROVIDER --source-key KEY --repository CLOUD_REPO --dry-run` with the report's scanner options. Remove `--dry-run` and confirm to publish. For a Codex Security CSV or JSON export of a completed scan, `cs scan import FILE` saves it in scan history. [CLI input choices](README.md#choose-your-input)
+To preview an existing report for upload from the terminal, run `cs publish findings FILE --provider PROVIDER --source-key KEY --repository CLOUD_REPO --to cloud --dry-run` with the report's scanner options. Remove `--dry-run` and confirm to publish. For a Codex Security CSV or JSON export of a completed scan, `cs scan import FILE` saves it in scan history. [CLI input choices](README.md#choose-your-input)
 
 ## For contributors: test the import workflow
 
@@ -149,5 +132,5 @@ For each Cloud-supported reader, compare the native report preview from `prepare
 
 ```sh
 node --experimental-strip-types --test evals/workflow-routing/test_*.mts
-(cd sdk/typescript && bun test --timeout 60000 tests-ts/cli-help.test.ts tests-ts/cli-external-imports.test.ts tests-ts/cli-local-import.test.ts tests-ts/cli-stored-import.test.ts)
+(cd sdk/typescript && bun test --timeout 60000 tests-ts/cli-help.test.ts tests-ts/cli-external-imports.test.ts tests-ts/cli-local-import.test.ts)
 ```

@@ -40,14 +40,14 @@ credential-free HTTP(S) URL. Use a stable source key for the organization,
 project and branch.
 
 ```sh
-cs findings import "$semgrep_report" \
+codex-security publish findings "$semgrep_report" --to local --repository . \
   --provider semgrep --source-repository-url https://github.com/example/project \
   --source-key example/project/main --dry-run --format json
 ```
 
 Check the findings, exclusions and source URL. If the preview has no accepted
 findings, verify the URL against the checkout's Git remote yourself. Keep the
-same URL and key when you [save locally or upload to Cloud](README.md#save-or-publish-and-verify).
+same URL and key when you [save locally or publish to Cloud](README.md#save-or-publish-and-verify).
 
 ## Evidence and identity
 
@@ -83,7 +83,7 @@ repository references in the third argument's `sourceRepositories`. Use
 Use Semgrep’s hosted AppSec Platform MCP (beta) at `semgrep.dev` to import
 existing rule-based Code (SAST) findings. You can save the same capture to a
 local workbench. Workspaces with Semgrep import enabled in Codex Security
-Uploads go to a private findings inbox or a connected repository, depending on your account.
+Cloud can also publish to a private findings inbox or a connected repository.
 
 ### Connect and capture
 
@@ -229,12 +229,13 @@ await writeFile("guardian.json", JSON.stringify(capture), {
 Preview the selected findings for the intended destination.
 
 ```sh
-cs findings import /path/to/private/guardian.json --provider semgrep \
-  --repository /path/to/project --source-key example/project/topic --dry-run --format json
+codex-security publish findings /path/to/private/guardian.json --provider semgrep \
+  --to local --repository /path/to/project --source-key example/project/topic --dry-run --format json
 ```
 
-For Cloud, use `cs findings upload` with the same file, provider and source key.
-Set `--repository` to the verified Cloud repository URL or ID. After reviewing the destination,
+For Cloud, replace `--to local --repository /path/to/project` with
+`--to cloud --repository https://github.com/example/project`, using the URL
+or Cloud ID of the repository you verified. After reviewing the destination,
 findings and exclusions, repeat without `--dry-run` and confirm. Keep the
 same capture and source key for a retry.
 
@@ -294,14 +295,14 @@ await writeFile("selected.json", JSON.stringify(selected), {
 From the directory that contains `selected.json`, preview the saved selection for the local checkout.
 
 ```sh
-cs findings import selected.json --provider semgrep \
+codex-security publish findings selected.json --to local --provider semgrep \
   --repository /path/to/project --source-key example/project/release/platform --dry-run --format json
 ```
 
 For Cloud, preview the same file and source key against the connected repository.
 
 ```sh
-cs findings upload selected.json --provider semgrep \
+codex-security publish findings selected.json --to cloud --provider semgrep \
   --repository https://github.com/example/project --source-key example/project/release/platform --dry-run --format json
 ```
 
@@ -425,14 +426,14 @@ leaves earlier exports available for replay.
 report=$(mktemp ./semgrep-backlog.XXXXXX) &&
   codex-security import semgrep example/project --deployment example \
     --ref refs/heads/topic --semgrep-product sast --format json > "$report" &&
-  cs findings import "$report" --repository /path/to/project \
+  codex-security publish findings "$report" --to local --repository /path/to/project \
     --provider semgrep --source-key example/project/topic --dry-run --format json
 ```
 
 To preview this saved backlog in Cloud, keep its source key and choose the authorized repository.
 
 ```sh
-cs findings upload "$report" --provider semgrep \
+codex-security publish findings "$report" --to cloud --provider semgrep \
   --repository https://github.com/example/project --source-key example/project/topic --dry-run --format json
 ```
 
@@ -485,7 +486,7 @@ See the [Semgrep Findings API](https://docs.semgrep.dev/api-reference/v1/finding
 
 For an older `semgrep-platform-findings/v1` export, rerun `cs import semgrep`
 with the selected deployment, project, product and ref to collect a current export.
-Check its IDs and scope before saving or uploading it.
+Check its IDs and scope before saving or publishing it.
 
 ## Replay saved Platform findings
 

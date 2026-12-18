@@ -1,12 +1,11 @@
 # Import ArmorCode findings
 
 Import a saved response from ArmorCode's `POST /api/findings` endpoint into the
-local workbench or a Cloud destination that supports ArmorCode.
-The response can use the API's `data.findings` envelope or an
+local workbench. The response can use the API's `data.findings` envelope or an
 exported report's top-level `findings` array. Each finding needs a stable string
 or safe-integer ID (`source_finding_id`, `findingId`, `id`, or `finding_id`) and a
 title (`title`, `name`, or `findingName`). Reuse the source key for repeat imports
-from the same organization and finding selection.
+from the same organization and finding selection. Cloud publication is unverified.
 
 Choose SAST findings for one repository in ArmorCode. Set `ARMORCODE_QUERY` to
 the path of the JSON request body for that selection. Severity and status
@@ -25,8 +24,8 @@ curl --fail-with-body -X POST "https://$HOST_URL/api/findings" \
 Preview the same file against the selected checkout.
 
 ```sh
-codex-security findings import "$report_dir/armorcode-findings.json" \
-  --repository . --provider armorcode \
+codex-security publish findings "$report_dir/armorcode-findings.json" \
+  --to local --repository . --provider armorcode \
   --source-key ORG_ID/APP_ID --dry-run --format json
 ```
 
@@ -61,20 +60,3 @@ Review the preview's findings, exclusions, repository and source key. Remove
 `codex-security findings imported . --format json` to read them back.
 Records omitted from a later import remain stored. For an export with other
 field names, map the fields in a parser and use the normalized import API.
-
-## Publish to Cloud
-
-The command below previews the upload without publishing any findings.
-
-Set `repository_url` to the connected repository’s verified HTTPS clone URL and
-use the same source key you reviewed locally.
-
-```sh
-repository_url=https://github.com/example/project
-codex-security findings upload "$report_dir/armorcode-findings.json" \
-  --repository "$repository_url" --provider armorcode \
-  --source-repository-url "$repository_url" --source-key ORG_ID/APP_ID \
-  --dry-run --format json
-```
-
-Review the destination, findings and exclusions. [Publish and verify the reviewed selection](README.md#save-or-publish-and-verify).

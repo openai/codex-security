@@ -15,8 +15,7 @@ import { writeJson } from "./json.js";
 import { scopedTemporaryDirectory } from "./temporary-directories.js";
 
 type Source = {
-  provider:
-    keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike" | "tenable" | "tenzai";
+  provider: keyof typeof LOCAL_ONLY_PROVIDERS;
   sourceKey: string;
   sourceRepositoryUrl: string;
 };
@@ -35,7 +34,7 @@ export function fileReader(
   };
 }
 
-export async function localPreview(
+export async function localOnlyPreview(
   {
     file,
     repository,
@@ -47,9 +46,10 @@ export async function localPreview(
   const cli = createCliTest(main);
   const code = await cli.runCli(
     [
+      "publish",
       "findings",
-      "import",
       file,
+      "--to=local",
       "--dry-run",
       "--format=json",
       `--provider=${provider}`,
@@ -69,15 +69,6 @@ export async function localPreview(
   });
   expect(preview.findings).toHaveLength(1);
 
-  return preview;
-}
-
-export async function localOnlyPreview(
-  fixture: Awaited<ReturnType<typeof localReportFixture>>,
-  source: Source & { provider: keyof typeof LOCAL_ONLY_PROVIDERS },
-) {
-  const preview = await localPreview(fixture, source);
-  const { file, repository, environment } = fixture;
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");
   });

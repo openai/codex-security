@@ -6176,15 +6176,16 @@ export async function* findingPages(
 
 export async function listRepositoryFindings(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
-  target: string | { repository: string; occurrenceId?: string },
+  target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
   const findings: JsonObject[] = [];
-  const selector = typeof target === "string" ? { targetId: target } : target;
-  const args = workbenchArgs("list-global-findings", {
-    ...selector,
-    status: status === "open" ? status : undefined,
-  });
+  const selector =
+    typeof target === "string"
+      ? ["--target-id", target]
+      : ["--repository", target.repository];
+  const args = ["list-global-findings", ...selector];
+  if (status === "open") args.push("--status", "open");
   for await (const page of findingPages(workbench, args)) {
     if (!page) return undefined;
     findings.push(...page);

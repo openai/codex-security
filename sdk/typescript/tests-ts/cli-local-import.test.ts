@@ -72,9 +72,11 @@ async function fixture(provider = "wiz", destination = "local") {
     cloudFetch: rejecting("Unexpected Cloud request"),
   };
   const command = [
+    "publish",
     "findings",
-    destination === "local" ? "import" : "upload",
     "selected.json",
+    "--to",
+    destination,
     "--repository",
     destination === "local" ? "example project" : "example/project",
     "--provider",
@@ -198,10 +200,6 @@ test("a local preview, declined confirmation or excluded batch does not open the
   await f.write([f.record]);
   const preview = await f.run([...f.command, "--dry-run", "--json"]);
   expect(preview.stderr).toBe("");
-  const legacy = ["publish", "findings", ...f.command.slice(2), "--to=local"];
-  expect(await f.json([...legacy, "--dry-run"])).toEqual(
-    JSON.parse(preview.stdout),
-  );
   expect(JSON.parse(preview.stdout)).toMatchObject({
     dryRun: true,
     repository: f.repository,
@@ -273,7 +271,7 @@ test("a partial local import stores only accepted findings and updates their exi
   const repeated = await f.run(command, 0, true);
   expect(repeated.stdout).toContain("Created: 0  Updated: 0  Unchanged: 1");
   expect(repeated.stdout).toContain(
-    `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings list '${f.repository}'`,
+    `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings imported '${f.repository}'`,
   );
   await f.write([{ ...f.record, vendorSeverity: "CRITICAL" }]);
   expect((await f.json(command)).counts).toEqual({
@@ -379,7 +377,7 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   expect(stdout).not.toContain("Additional scanner detail");
   expect(stdout).toContain("Scanner: OpenGrep");
   expect(stdout).toContain(
-    `Source: semgrep (tenant-example/findings)  Vendor ID: ${findings[0].sourceFindingId}`,
+    `Source: semgrep (tenant-example/findings)  Finding ID: ${findings[0].sourceFindingId}`,
   );
 });
 
@@ -429,18 +427,17 @@ test("the terminal groups imported packages only when their primary advisory is 
   expect(grouped).toContain(`${id} · 3 package findings`);
   expect(grouped).toContain(`${ghsa} · 2 package findings`);
   expect(grouped).toContain("Source: trivy");
-  expect(grouped).toContain("Local ID: ext_");
   expect(grouped).toContain(
     "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
   );
   expect(grouped).toContain(
     "Package: other\n  Next: Identify the consuming repository and build input.\n  Once confirmed: Investigate exposure",
   );
-  expect(grouped).toContain("Vendor ID: reordered");
-  expect(grouped).toContain("Vendor ID: single-id");
-  expect(other).toContain("Vendor ID: omitted-primary");
-  expect(other).toContain("Vendor ID: ambiguous");
-  expect(other).toContain("Vendor ID: conflict");
+  expect(grouped).toContain("Finding ID: reordered");
+  expect(grouped).toContain("Finding ID: single-id");
+  expect(other).toContain("Finding ID: omitted-primary");
+  expect(other).toContain("Finding ID: ambiguous");
+  expect(other).toContain("Finding ID: conflict");
   expect(other).not.toContain("Once confirmed:");
   const saved = await f.json(readback);
   expect(saved.findings).toHaveLength(findings.length + 1);
@@ -494,7 +491,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const { stdout } = await f.run(readback, 0, true);
   expect(stdout).toContain("[high] Dependency issue");
   expect(stdout).toContain(
-    "Source: wiz (tenant-example/findings)  Vendor ID: 42\n  Package: example-package  Affected: <2.0.0\n  Reference: " +
+    "Source: wiz (tenant-example/findings)  Finding ID: 42\n  Package: example-package  Affected: <2.0.0\n  Reference: " +
       reference,
   );
   expect(stdout).not.toContain("File: " + reference);

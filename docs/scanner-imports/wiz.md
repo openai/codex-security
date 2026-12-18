@@ -25,8 +25,8 @@ finding family across exports and project filters.
 
 ```sh
 report=../reports/wiz-packages.json
-cs findings import "$report" \
-  --provider wiz \
+codex-security publish findings "$report" \
+  --to local --repository . --provider wiz \
   --source-key TENANT_ID/vulnerability-finding --dry-run --format json
 ```
 

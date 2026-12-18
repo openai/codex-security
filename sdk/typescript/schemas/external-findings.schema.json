@@ -391,10 +391,7 @@
             "continuum",
             "checkmarx",
             "trivy",
-            "armorcode",
-            "crowdstrike",
-            "tenable",
-            "tenzai"
+            "armorcode"
           ],
           "title": "Provider",
           "type": "string"
