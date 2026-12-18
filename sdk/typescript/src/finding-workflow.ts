@@ -7,7 +7,11 @@ import {
   type ScanMetadata,
 } from "./workflow-receipts.js";
 import { isWithin } from "./trusted-executable.js";
-import type { JsonObject } from "./config.js";
+import type { CodexSecurityConfig, JsonObject } from "./config.js";
+import { resolve } from "node:path";
+import { resolveTargetPath } from "./targets.js";
+import type { ScanOptions } from "./api.js";
+import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
 import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
@@ -16,6 +20,7 @@ import type { FindingSearchScope } from "./finding-retrieval.js";
 import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
+  expandHome,
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
@@ -59,6 +64,59 @@ export function scanArtifactDigest({
   review,
 }: ScanArtifacts): string {
   return workflowDigest({ manifest, findings, review });
+}
+
+// Workflow bindings hash the caller's prepared options, including its resolved output path.
+function workflowOptions(options: ScanOptions) {
+  return {
+    ...options,
+    target: options.target ?? "repository",
+    mode: options.mode ?? DEFAULT_SCAN_MODE,
+    workflowId: undefined,
+    severityRubric: undefined,
+    rubricPath: undefined,
+    signal: undefined,
+    auth: undefined,
+    archiveExisting: undefined,
+  };
+}
+
+/** Registered scans identify prepared knowledge by staged names and text. */
+export function scanRequestDigest(
+  config: CodexSecurityConfig,
+  options: ScanOptions,
+  repository?: string,
+  legacyTelemetryContext?: ScanOptions["telemetryContext"],
+): string {
+  // The retired interpreter no longer selects a runtime or changes the scan.
+  const { pythonPath: _, ...current } = config;
+  const prepared = workflowOptions(options);
+  const documents = options.knowledgeBaseSnapshot?.documents;
+  return workflowDigest({
+    config: current,
+    options: {
+      ...prepared,
+      telemetryContext: legacyTelemetryContext,
+      target:
+        repository !== undefined && Array.isArray(options.target)
+          ? {
+              paths: options.target.map((path) =>
+                resolveTargetPath(expandHome(path), repository),
+              ),
+            }
+          : prepared.target,
+      ...(documents === undefined
+        ? {}
+        : {
+            knowledgeBasePaths: undefined,
+            knowledgeBaseSnapshot: { documents },
+          }),
+      outputDir:
+        options.outputDir === undefined
+          ? undefined
+          : resolve(expandHome(options.outputDir)),
+    },
+  });
 }
 
 export function workflowDestination(url: string): string {
@@ -109,6 +167,33 @@ export class FindingWorkflow {
 
   bind(binding: WorkflowBinding): Promise<WorkflowState> {
     return this.command("bind", { binding });
+  }
+
+  async bindScan(
+    repositoryPath: string,
+    config: CodexSecurityConfig,
+    options: ScanOptions,
+  ): Promise<WorkflowState> {
+    // Only reuse an older binding when this request reproduces its original digest.
+    const { pythonPath, ...current } = config;
+    const request = workflowOptions(options);
+    const saved =
+      (pythonPath !== undefined || options.knowledgeBaseSnapshot) &&
+      (await this.get())?.scanRequestDigest;
+    const digest =
+      saved &&
+      (saved === workflowDigest({ config, options: request }) ||
+        (options.knowledgeBaseSnapshot &&
+          saved ===
+            scanRequestDigest(
+              config,
+              options,
+              undefined,
+              options.telemetryContext,
+            )))
+        ? saved
+        : workflowDigest({ config: current, options: request });
+    return this.bind({ repositoryPath, scanRequestDigest: digest });
   }
 
   begin(stage: WorkflowStage): Promise<WorkflowState> {

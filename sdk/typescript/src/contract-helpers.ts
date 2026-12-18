@@ -29,6 +29,7 @@ export interface ContractHelpers {
       pluginRoot?: string;
       expectedScanId?: string;
       expectedManifestDigest?: string;
+      validateRecoveryCoverage?: boolean;
       signal?: AbortSignal;
       profile?: "threat-model";
     },
