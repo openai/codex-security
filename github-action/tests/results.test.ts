@@ -313,6 +313,14 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
+test('artifact staging uses the validated SARIF bytes even when the file is replaced', async t => {
+  const {value, analyze} = await fixture(t);
+  const result = await analyze();
+  const validated = await readFile(value.sarifPath);
+  await writeFile(value.sarifPath, 'replacement from a different scan');
+  assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), validated);
+});
+
 test('SARIF preparation never rewrites linked report files', async t => {
   const {root, value, analyze} = await fixture(t);
   const path = value.sarifPath;
