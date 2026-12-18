@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
@@ -53,6 +54,7 @@ function fixture(t, child) {
   writeFileSync(join(repo, ".env"), "secret");
   return {
     dir,
+    revision,
     git,
     run: () =>
       proposePatch({ dir, repo, revision, finding: "Review app" }, cli),
@@ -83,18 +85,29 @@ test("proposal uses the pinned commit, excludes local secrets and includes new f
     import { existsSync, readFileSync, writeFileSync } from 'node:fs';
     assert.equal(process.env.SPLUNK_TOKEN, undefined);
     assert.equal(existsSync('.env'), false);
-    assert.equal(process.argv[2], 'patch');
     assert.equal(readFileSync(process.argv[3], 'utf8'), 'Review app');
-    assert.deepEqual(process.argv.slice(4), ['--verification-mode','static','--json']);
+    assert.deepEqual(process.argv.slice(4), ['--verification-mode','standard','--json']);
+    if (process.argv[2] === 'verify-fix') {
+      assert.equal(readFileSync('app', 'utf8'), 'new');
+      assert.equal(readFileSync('test', 'utf8'), 'regression');
+      console.log(JSON.stringify({repository:process.cwd(),results:[{id:"finding-1",status:"fixed",evidence:"Synthetic regression check."}]}));
+      process.exit(0);
+    }
+    assert.equal(process.argv[2], 'patch');
     assert.equal(readFileSync('app', 'utf8'), 'old');
     writeFileSync('app','new');
     writeFileSync('test','regression');
     console.log(JSON.stringify({applied:true,files:['test','app']}));
   `,
   );
-  const { files, path } = await f.run();
+  const { files, path, verification } = await f.run();
   assert.deepEqual(files, ["app", "test"]);
   const diff = readFileSync(path, "utf8");
+  const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  assert.equal(verification.revision, f.revision);
+  assert.equal(verification.diffSha256, hash(diff));
+  assert.equal(verification.findingSha256, hash("Review app"));
+  assert.equal(verification.evidence, "Synthetic regression check.");
   assert.match(diff, /-old/);
   assert.match(diff, /\+regression/);
   f.check();
@@ -126,19 +139,54 @@ for (const [name, reply, failure] of [
   });
 }
 
+for (const [name, change] of [
+  ["missing evidence", "item.evidence = '  '"],
+  ["inconclusive result", "item.status = 'inconclusive'"],
+  ["another finding", "item.id = 'finding-2'"],
+  ["another checkout", "report.repository = '../checkout'"],
+  ["candidate edits", "writeFileSync('app', 'reverted')"],
+  ["modified finding", "writeFileSync(process.argv[3], 'Something else')"],
+]) {
+  test(`verification rejects ${name}`, async (t) => {
+    const f = fixture(
+      t,
+      `
+      import { writeFileSync } from 'node:fs';
+      if (process.argv[2] === 'patch') {
+        writeFileSync('app','new');
+        console.log(JSON.stringify({applied:true, files:['app']}));
+      } else {
+        const item = {id:'finding-1',status:'fixed',evidence:'Synthetic check'};
+        const report = {repository:process.cwd(),results:[item]};
+        ${change}
+        console.log(JSON.stringify(report));
+      }
+    `,
+    );
+    await assert.rejects(
+      f.run(),
+      /did not establish|Candidate or finding changed/,
+    );
+    assert.deepEqual(readdirSync(f.dir), []);
+    f.check();
+  });
+}
+
 // Exercise the built CLI and its real JSON contract. Only the Codex
 // app-server is replaced with the SDK's offline test double.
 const sdk = new URL("../../sdk/typescript/", import.meta.url);
 const proxy = new URL("tests-ts/fixtures/skill-provider-auth.mjs", sdk).href;
 const cli = new URL("dist/cli.js", sdk).href;
-for (const mode of ["success", "auth", "sandbox"]) {
+for (const mode of ["success", "auth", "sandbox", "unchecked"]) {
   test(
     `cs patch with a synthetic provider: ${mode}`,
     { skip: process.platform === "win32" },
     async (t) => {
       const backend = `#!/usr/bin/env node
       process.env.SYNTHETIC_PROVIDER_LOG = process.cwd() + '/../log';
-      process.env.SYNTHETIC_PATCH_FILE = process.cwd() + '/app';
+      if (process.cwd().endsWith('/candidate')) {
+        if ('${mode}' !== 'unchecked') process.env.SYNTHETIC_SKILL_COMMAND='verify-fix';
+      } else process.env.SYNTHETIC_PATCH_FILE = process.cwd() + '/app';
       if ('${mode}' === 'auth') process.env.SYNTHETIC_REJECT_REQUEST = 'turn/start';
       if ('${mode}' === 'sandbox') process.env.SYNTHETIC_PREFLIGHT_RESPONSE =
         JSON.stringify({ result: { exitCode: 1, stderr: 'SYNTHETIC_SECRET' } });
@@ -156,7 +204,7 @@ for (const mode of ["success", "auth", "sandbox"]) {
         CODEX_HOME: resolve('../home'),
         CODEX_SECURITY_STATE_DIR: resolve('../state'),
       });
-      mkdirSync(process.env.CODEX_HOME);
+      mkdirSync(process.env.CODEX_HOME,{recursive:true});
       writeFileSync(process.env.CODEX_CLI_PATH, ${JSON.stringify(backend)}, {mode: 0o700});
       globalThis.fetch = async () => { throw new Error('Network disabled'); };
       const { runCli } = await import(${JSON.stringify(cli)});
@@ -164,13 +212,19 @@ for (const mode of ["success", "auth", "sandbox"]) {
     `,
       );
       if (mode === "success") {
-        const { path } = await f.run();
+        const { path, verification } = await f.run();
+        assert.equal(verification.status, "fixed");
+        assert.equal(verification.evidence, "Synthetic verification");
         assert.match(readFileSync(path, "utf8"), /\+fixed/);
       } else {
         await assert.rejects(f.run(), (error) => {
           assert.match(
             error.message,
-            mode === "auth" ? /cs login/ : /SANDBOX_UNAVAILABLE/,
+            {
+              auth: /cs login/,
+              sandbox: /SANDBOX_UNAVAILABLE/,
+              unchecked: /cs verify-fix failed/,
+            }[mode],
           );
           assert.doesNotMatch(error.message, /SYNTHETIC_SECRET/);
           return true;

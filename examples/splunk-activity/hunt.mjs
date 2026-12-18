@@ -3,14 +3,17 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   check,
+  matchesFinding,
+  checkPreview,
+  sha256,
   requirePinned,
 } from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 export { combine } from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { dependencyRecordHash } from "../../sdk/typescript/dist/validation/attempt-store.js";
+import { selectedReceiptValue } from "../../sdk/typescript/dist/validation/evidence.js";
 import { modelEvidence, configureCase, summary } from "./case.mjs";
-import { plan } from "./evidence.mjs";
 import { proposePatch } from "./propose.mjs";
 
 const cli = fileURLToPath(
@@ -20,8 +23,8 @@ const usage = `node examples/splunk-activity/hunt.mjs CVE-ID --repo DIR --invent
     (--export FILE | --profile FILE) [--review] [--propose]
 
 A live search requires interactive approval. --review sends code and case evidence
-to the configured model. --propose also runs cs patch in a separate checkout.`;
-const read = (path) => JSON.parse(readFileSync(path, "utf8"));
+to the configured model. --propose runs cs patch and cs verify-fix in separate
+checkouts with runtime checks enabled. Only use with a trusted repository.`;
 const actionable = (verdict) =>
   ["exploitable", "potentially_exploitable"].includes(verdict);
 
@@ -33,7 +36,7 @@ export function patchFinding(report, e) {
   if (
     report.status !== "complete" ||
     report.subject.id !== cve ||
-    report.target.sha !== target.revision ||
+    report.target?.sha !== target.revision ||
     v?.status !== "complete" ||
     v.result?.review.status !== "approved" ||
     !actionable(v.result.verdict)
@@ -41,6 +44,7 @@ export function patchFinding(report, e) {
     return;
   const receipts = v.analyses.find((a) => a.analyzer === "repository")?.evidence
     ?.receipts;
+  const snapshot = modelEvidence(e);
   function citesCase(c) {
     if (c.kind !== "receipt" || !receipts?.[c.receiptId]) return false;
     const { sha256: id, ...r } = receipts[c.receiptId];
@@ -48,7 +52,9 @@ export function patchFinding(report, e) {
       r.server !== "splunk_case" ||
       r.tool !== "check_activity" ||
       r.hostStatus ||
+      !r.result ||
       r.result.isError ||
+      r.result.is_error ||
       r.arguments?.cve !== cve ||
       id !== c.receiptId ||
       dependencyRecordHash(r) !== id ||
@@ -57,39 +63,21 @@ export function patchFinding(report, e) {
       return false;
     const hunt = (r.result.structuredContent ?? r.result.structured_content)
       ?.hunt;
-    return isDeepStrictEqual(hunt, modelEvidence(e));
+    if (!isDeepStrictEqual(hunt, snapshot)) return false;
+    // The repository analyzer retains the original even if the reviewer
+    // selected just one field. Only credit the evidence they selected.
+    if (c.selection === undefined) return true;
+    try {
+      const selected = selectedReceiptValue(r, c.selection);
+      return isDeepStrictEqual(selected?.hunt ?? selected, snapshot);
+    } catch {
+      return false;
+    }
   }
   for (const index of v.result.findingRefs) {
     const f = v.findings[index];
-    const p = f.place;
-    if (
-      f.analyzer !== "repository" ||
-      f.component !== target.package ||
-      !actionable(f.verdict) ||
-      f.version !== target.version ||
-      p?.artifact !== target.digest ||
-      p.revision !== target.revision ||
-      p.workload !== target.service ||
-      p.environment !== target.environment
-    )
-      continue;
-    const site = f.proof?.sink?.callSite;
-    if (
-      !site ||
-      (cve === plan.case &&
-        target.package === "lodash" &&
-        !/(^|\.)defaultsDeep$/.test(f.proof.sink.function)) ||
-      (site.commit && site.commit !== target.revision) ||
-      !f.decidingEvidence.some(
-        (c) =>
-          c.kind === "source" &&
-          c.commit === target.revision &&
-          c.path === site.path &&
-          c.startLine <= site.line &&
-          site.line <= c.endLine,
-      )
-    )
-      continue;
+    if (f?.analyzer !== "repository" || !matchesFinding(f, e)) continue;
+    const site = f.proof.sink.callSite;
     if (!f.decidingEvidence.some(citesCase)) continue;
     return `# ${cve} in ${target.package} ${target.version}
 
@@ -128,9 +116,21 @@ async function main() {
   const { dir, evidence, action, state } = await check(cve, o);
   const target = evidence.target;
   configureCase(dir, evidence);
-  console.log(`Activity: ${evidence.activity}. Exploit outcome unknown.
-Coverage: ${evidence.search.coverage}.
-${action}
+  const evidenceSha256 = sha256(JSON.stringify(evidence, null, 2) + "\n");
+  const { search, counts, matches } = evidence;
+  const rows = ({ observed, expected }) =>
+    `${observed ?? "unread"}/${expected ?? "unknown"}`;
+  console.log(`\n${cve}   ${target.service} / ${target.asset}   ${target.package} ${target.version}   ${target.revision.slice(0, 12)}
+Job: ${search.job ?? "none"}   ${search.status}${evidence.synthetic ? "   (synthetic events)" : ""}
+Coverage: ${search.coverage}. WAF ${rows(search.rows.waf)}, handler ${rows(search.rows.handler)} returned/expected.
+Activity: ${evidence.activity}. Exploit outcome unknown.
+Requests: ${counts.reached} reached target, ${counts.blocked} blocked, ${counts.excluded} other build, ${counts.unresolved} unresolved.`);
+  const hit = matches.find((m) => m.status === "reached");
+  if (hit)
+    console.log(
+      `Example: ${hit.request}  ${hit.refs.join(" + ")}  ${hit.handlerTime}`,
+    );
+  console.log(`\n${action}
 Case directory    ${dir}
 Open index.html to inspect requests and build attribution.`);
   for (const warning of evidence.search.warnings) console.warn(warning);
@@ -160,7 +160,8 @@ Open index.html to inspect requests and build attribution.`);
       ],
       { cwd: repo, stdio: "inherit" },
     );
-    const report = read(path);
+    const reportBytes = readFileSync(path);
+    const report = JSON.parse(reportBytes);
     requirePinned(repo, target.revision);
     const result = report.vulnerabilities.find((v) => v.id === cve)?.result;
     if (!result || report.target.sha !== target.revision)
@@ -180,14 +181,29 @@ Open index.html to inspect requests and build attribution.`);
     writeFileSync(join(dir, "finding.md"), finding);
     if (!o.propose) return;
     state.patch = "No proposal produced. Check cs patch diagnostics.";
-    const { path: diff } = await proposePatch({
+    const { path: diff, verification } = await proposePatch({
       dir,
       repo,
       revision: target.revision,
       finding,
     });
     state.patch =
-      "Preview ready. Static checks only. Run regression tests before applying.";
+      "Preview withheld. Check the verification record and file digests.";
+    const binding = {
+      ...verification,
+      evidenceSha256,
+      reportSha256: sha256(reportBytes),
+    };
+    const digest = checkPreview(dir, repo, binding);
+    writeFileSync(
+      join(dir, "verification.json"),
+      JSON.stringify(binding, null, 2) + "\n",
+      { flag: "wx" },
+    );
+    state.diffSha256 = digest;
+    state.patch =
+      "cs verify-fix assessed the local candidate as fixed. Check the tests and limits in verification.json. No change deployed.";
+    console.log("Local verification: fixed. Patch SHA-256", digest);
     console.log("Proposed patch", diff);
   } finally {
     summary(dir, evidence, state);

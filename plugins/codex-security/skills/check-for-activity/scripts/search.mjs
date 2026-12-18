@@ -1,29 +1,28 @@
 import { request } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { plan as defaults } from "./evidence.mjs";
+import {
+  plan as defaults,
+  validateScope,
+  projectEvent,
+  rejectedKeys,
+} from "./evidence.mjs";
 
 const fields =
   "event_epoch service environment route signal_source ref request_id rule action asset digest";
 const id = (x) =>
   typeof x === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(x);
 
-function epoch(utc) {
-  const ms = Date.parse(utc);
+export function prepareSearch(profile, scope) {
+  const { start, end } = validateScope(scope);
   if (
-    !Number.isFinite(ms) ||
-    ms < 0 ||
-    ![utc, String(utc).replace(/Z$/, ".000Z")].includes(
-      new Date(ms).toISOString(),
+    Object.keys(profile).some(
+      (key) => !["origin", "index", "sourcetype", "detector"].includes(key),
     )
   )
-    throw new Error("Use absolute ISO UTC times.");
-  return ms / 1000;
-}
-
-export function prepareSearch(profile, scope) {
+    throw new Error("Unsupported Splunk profile field.");
   const { origin, index, sourcetype, detector = defaults.detector } = profile;
-  const { service, environment, route, earliest, latestExclusive } = scope;
+  const { service, environment, route } = scope;
   const url = URL.parse(origin);
   if (
     url?.protocol !== "https:" ||
@@ -32,17 +31,9 @@ export function prepareSearch(profile, scope) {
     throw new Error(
       "Specify a canonical HTTPS origin without credentials or a path.",
     );
-  if (
-    ![index, sourcetype, service, environment, detector].every(id) ||
-    typeof route !== "string" ||
-    !/^[A-Z]+ \/[a-zA-Z0-9_.:/-]*$/.test(route)
-  )
-    throw new Error(
-      "Expected literal Splunk selectors and a method/path route.",
-    );
-  const earliest_time = epoch(earliest);
-  const latest_time = epoch(latestExclusive);
-  if (latest_time <= earliest_time || latest_time - earliest_time > 86400)
+  if (![index, sourcetype, detector].every(id))
+    throw new Error("Expected literal Splunk selectors.");
+  if (start < 0 || end - start > 86400000)
     throw new Error("Choose a positive search window of at most 24 hours.");
   return {
     origin: url.origin,
@@ -53,8 +44,8 @@ export function prepareSearch(profile, scope) {
       `((signal_source="waf" rule="${detector}") OR signal_source="handler")`,
       `| eval event_epoch=_time | fields ${fields} | fields - _*`,
     ].join(" "),
-    earliest_time,
-    latest_time,
+    earliest_time: start / 1000,
+    latest_time: end / 1000,
     max_count: 1000,
     max_time: 30,
   };
@@ -70,51 +61,16 @@ const countOf = (x) =>
     ? Number(x)
     : NaN;
 
-function project(row, scope, plan) {
-  const {
-    service,
-    environment,
-    route,
-    event_epoch,
-    ref,
-    request_id,
-    signal_source: source,
-  } = row ?? {};
-  const time = ["number", "string"].includes(typeof event_epoch)
-    ? Number(event_epoch)
-    : NaN;
-  if (
-    service !== scope.service ||
-    environment !== scope.environment ||
-    route !== scope.route ||
-    !id(ref) ||
-    !id(request_id) ||
-    !/^\d+(\.\d+)?$/.test(String(event_epoch)) ||
-    !(time >= plan.earliest_time && time < plan.latest_time)
-  )
-    return;
-  const event = {
-    service,
-    environment,
-    route,
-    ref,
-    request_id,
-    source,
-    _time: new Date(time * 1000).toISOString(),
-  };
-  if (
-    source === "waf" &&
-    row.rule === plan.detector &&
-    ["allowed", "blocked"].includes(row.action)
-  )
-    return { ...event, rule: row.rule, action: row.action };
-  if (
-    source === "handler" &&
-    id(row.asset) &&
-    typeof row.digest === "string" &&
-    /^sha256:[a-f0-9]{64}$/.test(row.digest)
-  )
-    return { ...event, asset: row.asset, digest: row.digest };
+// Splunk returns decimal seconds. Keep the fraction out of floating-point
+// arithmetic so two event timestamps cannot collapse to the same millisecond.
+function eventTime(epoch) {
+  if (typeof epoch !== "string" && !Number.isSafeInteger(epoch)) return;
+  const parts = /^(\d+)(?:\.(\d{1,9}))?$/.exec(String(epoch));
+  if (!parts) return;
+  const [, seconds, fraction = ""] = parts;
+  const date = new Date(Number(seconds) * 1000);
+  if (!Number.isFinite(date.valueOf())) return;
+  return date.toISOString().replace("000Z", fraction.padEnd(3, "0") + "Z");
 }
 
 // The caller supplies the token from its environment after reviewing prepareSearch.
@@ -126,6 +82,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
   const signal = AbortSignal.timeout(45000);
   const warnings = new Set();
   const results = [];
+  const rejectedRows = [];
   let job = null;
   let notChecked = false;
   const deniedSources = [];
@@ -239,9 +196,20 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
       )
         throw new Incomplete("Invalid Splunk result page.");
       for (const row of page.results) {
-        const event = project(row, scope, plan);
+        const event = projectEvent(
+          {
+            ...row,
+            source: row?.signal_source,
+            _time: eventTime(row?.event_epoch),
+          },
+          scope,
+          plan.detector,
+        );
         if (event) results.push(event);
-        else warnings.add("Skipped invalid or out-of-scope results.");
+        else {
+          rejectedRows.push(rejectedKeys(row));
+          warnings.add("Skipped invalid or out-of-scope results.");
+        }
       }
       if (page.results.length < count)
         throw new Incomplete("Incomplete Splunk result page.");
@@ -267,6 +235,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
     notChecked,
     job,
     results,
+    ...(rejectedRows.length && { rejectedRows }),
     complete: warnings.size === 0,
     warnings: [...warnings],
   };

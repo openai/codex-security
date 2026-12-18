@@ -81,10 +81,12 @@ node examples/splunk-activity/hunt.mjs CVE-2019-10744 \
   the pinned commit. This requires public advisory lookup and a configured
   model provider. Source excerpts and case evidence can reach the provider.
 - **Patch preview.** Add `--review --propose` to authorize `cs patch` in a
-  separate checkout. The reviewer must select an actionable finding that
-  cites the same snapshot and call site on the target build. Otherwise the
-  workflow withholds the patch. Review `proposal.diff`, run regression tests
-  and check deployment separately. The prototype never publishes a PR.
+  separate checkout and a read-only `cs verify-fix` in another. Standard
+  verification allows runtime checks. Use trusted repos only. The reviewer
+  must cite the whole hunt and exact call site for this build and window.
+  The verifier must return `fixed` with evidence for an unchanged candidate.
+  Inspect `verification.json` and the digest of `proposal.diff`. Confirm
+  which tests ran. Check rollout separately. The prototype never publishes a PR.
 
 ## Inspect the evidence from Codex
 

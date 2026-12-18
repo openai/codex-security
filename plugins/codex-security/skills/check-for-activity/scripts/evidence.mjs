@@ -41,6 +41,28 @@ function utc(value) {
   return time;
 }
 
+export function validateScope(scope) {
+  const keys = [
+    "service",
+    "environment",
+    "route",
+    "earliest",
+    "latestExclusive",
+  ];
+  if (Object.keys(scope).some((key) => !keys.includes(key)))
+    throw new Error(
+      "Unsupported scope restriction. Use a dedicated source for this scope.",
+    );
+  const { service, environment, route, earliest, latestExclusive } = scope;
+  check(service, id, "service");
+  check(environment, id, "environment");
+  check(route, /^[A-Z]+ \/[a-zA-Z0-9_.:/-]*$/, "route");
+  const start = utc(earliest);
+  const end = utc(latestExclusive);
+  if (start >= end) throw new Error("Invalid search window");
+  return { start, end };
+}
+
 // Other advisories require an independent assessment of version and reachability.
 function affectedVersion(cve, component, version) {
   if (cve !== plan.case || component !== "lodash") return null;
@@ -69,13 +91,7 @@ export function validateInventory({
     throw new Error("Supply an approved detector and package for this CVE.");
   check(rule.detector, id, "detector");
   check(rule.package, /^@?[a-zA-Z0-9_][a-zA-Z0-9_.:/+-]*$/, "package");
-  const { service, environment, route, earliest, latestExclusive } = scope;
-  check(service, id, "service");
-  check(environment, id, "environment");
-  check(route, /^[A-Z]+ \/[a-zA-Z0-9_.:/-]*$/, "route");
-  const start = utc(earliest);
-  const end = utc(latestExclusive);
-  if (start >= end) throw new Error("Invalid search window");
+  const { start, end } = validateScope(scope);
   if (!Array.isArray(sources) || sources.some((s) => !channels.includes(s)))
     throw new Error("Expected attested sources");
   const expected = {};
@@ -107,7 +123,7 @@ export function validateInventory({
     cve,
     synthetic: synthetic === true,
     rule: { detector: rule.detector, package: rule.package },
-    scope: { service, environment, route, earliest, latestExclusive },
+    scope: { ...scope },
     sources,
     expectedRows: expected,
     deployments: builds,
@@ -115,79 +131,129 @@ export function validateInventory({
   };
 }
 
-// Request IDs must come from the trusted edge. Ignore payloads, deduplicate
-// identical records, and retain conflicts so neither copy can prove access.
-function groupEvents(results, scope, detector) {
+// Normalize precision for exact ordering and deduplication. Deployment and
+// window boundaries have millisecond precision, but events may be finer.
+function orderTime(value) {
+  if (typeof value !== "string") return;
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(
+    value,
+  );
+  if (!parts) return;
+  const [, second, fraction = ""] = parts;
+  const time = Date.parse(second + "Z");
+  if (
+    !Number.isFinite(time) ||
+    new Date(time).toISOString() !== second + ".000Z"
+  )
+    return;
+  return second + "." + fraction.padEnd(9, "0") + "Z";
+}
+
+const validId = (x) => typeof x === "string" && id.test(x);
+
+// A rejected row may dispute another record. Preserve only opaque join keys.
+export function rejectedKeys(row) {
+  // A multivalue join field can implicate more than the other ID suggests.
+  if (Array.isArray(row?.ref) || Array.isArray(row?.request_id))
+    return { ref: null, request_id: null };
+  return {
+    ref: validId(row?.ref) ? row.ref : null,
+    request_id: validId(row?.request_id) ? row.request_id : null,
+  };
+}
+
+export function projectEvent(row, scope, detector) {
+  const {
+    service,
+    environment,
+    route,
+    ref,
+    source,
+    request_id,
+    _time,
+    rule,
+    action,
+    asset,
+    digest,
+  } = row ?? {};
+  const stamp = orderTime(_time);
+  if (
+    service !== scope.service ||
+    environment !== scope.environment ||
+    route !== scope.route ||
+    !validId(ref) ||
+    !validId(request_id) ||
+    !stamp ||
+    stamp < orderTime(scope.earliest) ||
+    stamp >= orderTime(scope.latestExclusive)
+  )
+    return;
+  const common = {
+    service,
+    environment,
+    route,
+    ref,
+    source,
+    request_id,
+    _time,
+  };
+  if (
+    source === "waf" &&
+    rule === detector &&
+    ["allowed", "blocked"].includes(action)
+  )
+    return { ...common, rule, action };
+  if (
+    source === "handler" &&
+    validId(asset) &&
+    typeof digest === "string" &&
+    digestPattern.test(digest)
+  )
+    return { ...common, asset, digest };
+}
+
+function groupEvents({ results, rejectedRows = [] }, scope, detector) {
+  if (!Array.isArray(rejectedRows))
+    throw new Error("Expected rejectedRows array.");
+  const rejected = rejectedRows.map(rejectedKeys);
   const groups = new Map();
   const refs = new Map();
   const conflicts = new Set();
-  const start = utc(scope.earliest);
-  const end = utc(scope.latestExclusive);
-  let rejected = 0;
   for (const row of results) {
-    const {
-      service,
-      environment,
-      route,
-      ref,
-      source,
-      request_id,
-      _time,
-      rule,
-      action,
-      asset,
-      digest,
-    } = row;
-    if (![service, environment, route].every((x) => typeof x === "string" && x))
-      throw new Error("Missing event scope");
-    const time = utc(_time);
-    if (
-      service !== scope.service ||
-      environment !== scope.environment ||
-      route !== scope.route ||
-      time < start ||
-      time >= end
-    ) {
-      rejected++;
+    const event = projectEvent(row, scope, detector);
+    if (!event) {
+      rejected.push(rejectedKeys(row));
       continue;
     }
-    if (!channels.includes(source)) throw new Error("Invalid event source");
-    check(ref, id, "record ID");
-    check(request_id, id, "request ID");
-    if (source === "waf") check(rule, id, "WAF rule");
-    const valid =
-      source === "waf"
-        ? rule === detector && ["allowed", "blocked"].includes(action)
-        : typeof asset === "string" &&
-          id.test(asset) &&
-          typeof digest === "string" &&
-          digestPattern.test(digest);
-    if (!valid) rejected++;
-    const event = {
-      ref,
-      source,
-      request_id,
-      time,
-      rule,
-      action,
-      asset,
-      digest,
-    };
-    const key = JSON.stringify(event);
+    const { ref, source, request_id } = event;
+    const time = orderTime(event._time);
+    const key = JSON.stringify({ ...event, _time: time });
     if (refs.get(ref)?.key === key) continue;
     if (refs.has(ref)) conflicts.add(ref);
-    refs.set(ref, { key, source, valid });
+    refs.set(ref, { key, source });
     if (!groups.has(request_id)) groups.set(request_id, []);
-    groups.get(request_id).push({ ...event, _time });
+    groups.get(request_id).push({ ...event, time });
+  }
+  const disputed = new Set();
+  for (const { ref, request_id } of rejected) {
+    if (refs.has(ref)) conflicts.add(ref);
+    if (request_id) disputed.add(request_id);
+    else if (!refs.has(ref)) disputed.add(null); // Cannot isolate the conflict.
   }
   const observed = { waf: 0, handler: 0 };
-  for (const [ref, { source, valid }] of refs) {
-    if (valid && !conflicts.has(ref)) observed[source]++;
+  for (const [ref, { source }] of refs) {
+    if (!conflicts.has(ref)) observed[source]++;
   }
-  return { groups, conflicts, rejected, observed };
+  return { groups, conflicts, disputed, rejected: rejected.length, observed };
 }
 
-function classify(events, conflicts, { cve, deployments, rule }, target) {
+function classify(
+  events,
+  conflicts,
+  disputed,
+  { cve, deployments, rule },
+  target,
+) {
   const edge = events.find(
     (e) => e.source === "waf" && e.rule === rule.detector,
   );
@@ -200,6 +266,8 @@ function classify(events, conflicts, { cve, deployments, rule }, target) {
   };
   if (match.refs.some((ref) => conflicts.has(ref)))
     return { ...match, reason: "Conflicting records share a reference." };
+  if (disputed.has(null) || disputed.has(edge.request_id))
+    return { ...match, reason: "An invalid record may refer to this request." };
   if (edge.action === "blocked" && events.length === 1)
     return { ...match, status: "blocked" };
   const app = events.find((e) => e.source === "handler");
@@ -217,8 +285,8 @@ function classify(events, conflicts, { cve, deployments, rule }, target) {
   const builds = deployments.filter(
     (d) =>
       d.asset === app.asset &&
-      Date.parse(d.from) <= app.time &&
-      app.time < Date.parse(d.until),
+      orderTime(d.from) <= app.time &&
+      app.time < orderTime(d.until),
   );
   if (builds.length !== 1 || builds[0].digest !== app.digest)
     return {
@@ -237,6 +305,7 @@ function classify(events, conflicts, { cve, deployments, rule }, target) {
 export function correlate(inventory, response) {
   const checked = validateInventory(inventory);
   const { cve, scope, rule, deployments, targetDigest } = checked;
+  if (response.scope) validateScope(response.scope);
   if (
     (response.scope &&
       Object.keys(scope).some((k) => scope[k] !== response.scope[k])) ||
@@ -258,15 +327,15 @@ export function correlate(inventory, response) {
   )
     throw new Error("Invalid denied sources");
   if (job !== null || results.length) check(job, id, "search job ID");
-  const { groups, conflicts, rejected, observed } = groupEvents(
-    results,
+  const { groups, conflicts, disputed, rejected, observed } = groupEvents(
+    response,
     scope,
     rule.detector,
   );
   const counts = { reached: 0, blocked: 0, excluded: 0, unresolved: 0 };
   const matches = [];
   for (const events of groups.values()) {
-    const match = classify(events, conflicts, checked, target);
+    const match = classify(events, conflicts, disputed, checked, target);
     if (!match) continue;
     counts[match.status]++;
     matches.push(match);

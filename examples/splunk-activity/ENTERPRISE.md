@@ -16,6 +16,13 @@ IDs per source with counts from the original fixture. It detects a
 discrepancy without assuming its cause. Real deployments need
 [independent coverage checks](SEARCH.md#prepare-the-records).
 
+We also indexed a sixth event that reused a handler record ID and
+disputed r2's build. Splunk returned all six. The live reader rejected
+the malformed event but retained its conflict keys. The live result and
+the complete export both kept r1 and r3, marked r2 unresolved and
+reported partial coverage. The normal five-event lab below runs without
+this extra event. The automated reader tests cover the conflict.
+
 ## Start a disposable instance
 
 Use an unprivileged Linux x86-64 account and private local storage outside
@@ -98,12 +105,38 @@ These commands use the host's executor over JSON-RPC and require a separate
 read-only checkout for verification. They are distinct from unattended
 `--review --propose`, which requires provider credentials.
 
-In the trial, Codex used the pinned MCP response and a second CLI
-session imported the REST receipt. Both cited `app.cjs:4` at `f82e561` and
-assessed this build as potentially exploitable. The CLI labels imported
-receipts unverified. A separate Codex agent checked the full receipt and
-source before the hosted patch. The regression failed on Lodash 4.17.11.
-Both tests passed on 4.18.1. A separate read-only verifier checked the same
-diff and returned `fixed` for the local candidate. The unattended path
-withheld the patch when the model login failed. Production traffic, image
-contents and rollout remain untested.
+## What passed
+
+Codex queried the pinned case through MCP. The CLI session cited
+`app.cjs:4` at `f82e561` and assessed this build as potentially
+exploitable. A second agent reviewed the finding against the full hunt.
+The hosted patch upgraded the pin and added a regression. An independent
+read-only verifier matched the diff digest before and after testing.
+The regression failed on Lodash 4.17.11. Both tests passed on 4.18.1.
+Check the loaded version too. A failed dependency install can leave
+the old code on disk even when the manifest shows the new pin.
+
+Follow the [preview contract](../../plugins/codex-security/skills/check-for-activity/inputs.md)
+to attach the exact reviewed candidate. Local records cannot prove who
+wrote them. Keep them private and recheck the digest before applying.
+
+## Retry unattended review
+
+Before removing the lab, save only the normalized full-role export and
+inventory alongside a separate clean checkout. Set `EXPORT`,
+`INVENTORY` and `REPO` to their paths. Sign in to the model provider
+and allow public advisory lookup. Run only on trusted code with permission
+to send the case to the model and execute tests in disposable checkouts.
+
+```sh
+node examples/splunk-activity/hunt.mjs CVE-2019-10744 \
+  --repo "$REPO" --inventory "$INVENTORY" --export "$EXPORT" --review --propose
+```
+
+In the trial, the live search succeeded. A runtime ownership check
+blocked investigation in the lab sandbox. On retry with the saved
+export, the local model login had expired and the CLI withheld the
+patch. With scripted model responses and the same role's real export,
+the CLI completed validation, patching and verification. That replay
+tests the CLI handoffs only. Automated review with a live model,
+production traffic, image contents and rollout remain unverified.

@@ -31,7 +31,7 @@ Only the analyst removes --plan for dispatch. See [input formats](inputs.md). Th
 
 Check job status and per-source counts separately. Compare the distinct records returned to the independent counts in the inventory. A role filter can hide records from a completed job without an error. Missing or mismatched counts limit coverage. Ask the source owner to check role filters, ingestion and field extraction. Never copy counts from this job into the inventory to clear a gap. Report blocked reads as **Not checked**, gaps as **Partial**, and **No matches in scope** only for a completed search with coverage. Retain positives even when coverage is partial. Cite the job, event IDs, UTC window and missing sources. Do not lower urgency on silence. Name the next check that would resolve uncertainty.
 
-A WAF block shows targeting at the edge. A trusted request ID plus handler and deployment evidence can establish access to a specific build. Check ties, other builds and authorized tests. Neither event proves the payload reached the vulnerable operation. Escalate corroborated effects for incident response alongside remediation.
+A WAF block shows targeting at the edge. A trusted, unique request ID plus handler and deployment evidence can establish access to a specific build. Check ties, other builds and authorized tests. Neither event proves the payload reached the vulnerable operation. Escalate corroborated effects for incident response alongside remediation.
 
 ## Review the code and hand off a fix
 
@@ -42,8 +42,10 @@ A WAF block shows targeting at the edge. A trusted request ID plus handler and d
 
 ## Finish a hosted session
 
-Select the full `["hunt"]` record as a receipt citation. Quote values as returned by `read-evidence`. For observed deployments, cite the target and matching request in separate observations for running and access. The access quote must also identify the workload. Select the shortest contiguous excerpt that includes the matching request and service name. Without handler evidence, use configured deployment and leave access unresolved. Account for absent stack captures separately from log coverage.
+In the selected finding, cite the full `["hunt"]` record as deciding evidence. Include the exact call site and set `place.observationWindow` to `[<earliest>, <latestExclusive>)` using the case timestamps verbatim. Quote values as returned by `read-evidence`. For observed deployments, cite the target and matching request in separate observations for running and access. The access quote must also identify the workload. Select the shortest contiguous excerpt that includes the matching request and service name. Without handler evidence, use configured deployment and leave access unresolved. Account for absent stack captures separately from log coverage.
 
-Save the finalized `report` object without its wrapper as `report.json` in the private case directory. Put the review method, evidence limits and actual test results in `handoff.txt`. Include `proposal.diff` only after the separate review. Run `node "$CHECK" attach-session "$CASE"` to update the page. This step displays the files and checks for a matching receipt. It grants no approval.
+Save the finalized `report` object without its wrapper as `report.json` in the private case directory. Put the review method, evidence limits and actual test results in `handoff.txt`. Use `node "$CHECK" attach-session "$CASE"` for a report with no patch link.
+
+To include a preview, get the independent finding review and then an independent verification of the exact candidate. Save the diff as `proposal.diff`, collect the [local review and verification record](inputs.md#attaching-a-reviewed-preview) and run `node "$CHECK" attach-session "$CASE" --repo "$REPO"`. Report a missing review or failed test. Never supply another person's decision. No attachment grants approval to apply a patch.
 
 If the validation CLI is unavailable, use code review in Codex and return the cited assessment, independent review and any authorized preview separately. Leave the native verdict unassessed and say why.

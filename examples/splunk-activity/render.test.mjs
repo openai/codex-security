@@ -1,7 +1,18 @@
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attachSession } from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  createCheckout,
+  git,
+  manifest,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/sample.mjs";
+import {
+  attachSession,
+  observationWindow,
+  sha256,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { investigate } from "./evidence.mjs";
@@ -28,10 +39,10 @@ test("the brief distinguishes handler entry from outcome and links available cas
     "Investigate impact",
     'href="evidence.json"',
     'href="report.json"',
-    'href="proposal.diff"',
   ]) {
     assert.ok(page.includes(text), text);
   }
+  assert.doesNotMatch(page, /proposal\.diff/);
 });
 
 test("a gap stays visible and imported fields cannot inject markup or links", () => {
@@ -112,4 +123,223 @@ test("a successful search with hidden handlers shows the discrepancy", () => {
   assert.match(page, /Handler 0 \/ 2/);
   assert.match(page, /Blocked at edge/);
   assert.doesNotMatch(page, /No matches|Reached target|Complete for scope/);
+});
+
+function previewCase(t) {
+  const dir = mkdtempSync(join(tmpdir(), "activity-preview-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, "orders-api");
+  const revision = createCheckout(repo);
+  const e = investigate({ revision, scenario: "reached" });
+  const target = e.target;
+  const source = {
+    kind: "source",
+    commit: revision,
+    path: "app.cjs",
+    startLine: 3,
+    endLine: 4,
+  };
+  const selected = {
+    receiptId: sha256("receipt"),
+    originalPayloadSha256: sha256("original"),
+    selection: { textBlock: null, record: ["hunt"] },
+  };
+  const receipt = {
+    ...selected,
+    server: "splunk_case",
+    tool: "check_activity",
+    result: e,
+  };
+  const f = {
+    verdict: "potentially_exploitable",
+    component: target.package,
+    version: target.version,
+    place: {
+      artifact: target.digest,
+      workload: target.service,
+      environment: target.environment,
+      revision,
+      observationWindow: observationWindow(e),
+    },
+    proof: {
+      sink: {
+        function: "defaultsDeep",
+        callSite: { path: "app.cjs", line: 4, commit: revision },
+      },
+    },
+    decidingEvidence: [source, { kind: "receipt", ...selected }],
+  };
+  const report = {
+    status: "complete",
+    subject: { id: e.cve },
+    target: { sha: revision },
+    vulnerabilities: [
+      {
+        id: e.cve,
+        status: "complete",
+        findings: [f],
+        result: {
+          review: { status: "not_reviewed" },
+          verdict: f.verdict,
+          findingRefs: [0],
+        },
+        analyses: [{ evidence: { receipts: { example: receipt } } }],
+      },
+    ],
+  };
+  const diff = `diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -1 +1 @@
+-${manifest("4.17.11")}
++${manifest("4.18.1")}
+`;
+  const write = (name, data) => {
+    const bytes = typeof data === "string" ? data : JSON.stringify(data);
+    writeFileSync(join(dir, name), bytes);
+    return sha256(bytes);
+  };
+  const record = {
+    revision,
+    finding: 0,
+    evidenceSha256: write("evidence.json", e),
+    reportSha256: write("report.json", report),
+    diffSha256: write("proposal.diff", diff),
+    investigator: "analyst",
+    author: "patcher",
+    review: {
+      by: "reviewer",
+      status: "approved",
+      evidence: "Checked the call and target.",
+    },
+    verification: {
+      by: "reviewer",
+      status: "fixed",
+      evidence: "Regression passed. <script>",
+    },
+  };
+  write("preview.json", record);
+  return {
+    dir,
+    repo,
+    report,
+    record,
+    write,
+    diff,
+    page: () => readFileSync(join(dir, "index.html"), "utf8"),
+    attach: () => attachSession(dir, repo),
+  };
+}
+
+test("a byte-bound local attestation and operator-selected checkout link the exact preview", (t) => {
+  const { dir, repo, record, page } = previewCase(t);
+  const script = fileURLToPath(
+    new URL(
+      "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs",
+      import.meta.url,
+    ),
+  );
+  execFileSync(process.execPath, [
+    script,
+    "attach-session",
+    dir,
+    "--repo",
+    repo,
+  ]);
+  assert.match(page(), /href="proposal.diff"/);
+  assert.ok(page().includes(record.diffSha256));
+  assert.match(page(), /unauthenticated/);
+  assert.match(page(), /Regression passed\. &lt;script&gt;/);
+  assert.match(page(), /not_reviewed/);
+  assert.equal(git(repo, "status", "--porcelain"), "");
+  attachSession(dir);
+  assert.match(page(), /href="report.json"/);
+  assert.doesNotMatch(page(), /proposal.diff/);
+});
+
+test("notes and a patch alone cannot authorize a preview", (t) => {
+  const { dir, record, write, attach, page } = previewCase(t);
+  write("handoff.txt", "Approved and verified.");
+  rmSync(join(dir, "preview.json"));
+  assert.throws(attach, /preview.json/);
+  for (const change of [
+    (r) => delete r.review,
+    (r) => delete r.verification,
+    (r) => (r.review.by = r.investigator),
+    (r) => (r.review.by = r.author),
+    (r) => (r.verification.by = r.author.toUpperCase()),
+    (r) => (r.verification.status = "inconclusive"),
+    (r) => (r.review.evidence = " "),
+    (r) => (r.verification.evidence = ""),
+  ]) {
+    const r = structuredClone(record);
+    change(r);
+    write("preview.json", r);
+    assert.throws(attach, /separate finding review and fix verification/);
+    assert.match(page(), /href="report.json"/);
+    assert.doesNotMatch(page(), /proposal.diff/);
+  }
+});
+
+test("an applicable diff, intact bytes and a clean pinned tree are required at each attachment", (t) => {
+  const { dir, repo, record, write, diff, page, attach } = previewCase(t);
+  for (const name of ["proposal.diff", "report.json", "evidence.json"]) {
+    attach();
+    const saved = readFileSync(join(dir, name), "utf8");
+    write(name, saved + "\n");
+    assert.throws(attach, /does not match/);
+    assert.doesNotMatch(page(), /proposal.diff/);
+    write(name, saved);
+  }
+  attach();
+  write("orders-api/local", "change");
+  assert.throws(attach, /clean checkout/);
+  assert.doesNotMatch(page(), /proposal.diff/);
+  rmSync(join(repo, "local"));
+  attach();
+  record.diffSha256 = write(
+    "proposal.diff",
+    diff.replace("4.17.11", "4.17.10"),
+  );
+  write("preview.json", record);
+  assert.throws(attach, /apply/);
+  assert.doesNotMatch(page(), /proposal.diff/);
+  assert.equal(git(repo, "status", "--porcelain"), "");
+});
+
+test("the chosen finding itself must cite the exact build, call and hunt", (t) => {
+  const { report, record, write, page, attach } = previewCase(t);
+  for (const change of [
+    (v) => (v.result.findingRefs = []),
+    (v) => (v.findings[0].version = "4.18.1"),
+    (v) => (v.findings[0].place.artifact = "different image"),
+    (v) => (v.findings[0].place.observationWindow = "yesterday"),
+    (v) => (v.findings[0].proof.sink.callSite.line = 1),
+    (v) => (v.findings[0].verdict = "ruled_out"),
+    (v) => (v.findings[0].decidingEvidence[0].commit = "b".repeat(40)),
+    (v) => (v.findings[0].decidingEvidence[1].receiptId = sha256("other")),
+    (v) => (v.analyses[0].evidence.receipts.example.tool = "preview_hunt"),
+    (v) =>
+      (v.findings[0].decidingEvidence[1].selection = {
+        record: ["hunt", "target"],
+      }),
+  ]) {
+    const r = structuredClone(report);
+    change(r.vulnerabilities[0]);
+    record.reportSha256 = write("report.json", r);
+    write("preview.json", record);
+    assert.throws(attach, /actionable finding/);
+    assert.doesNotMatch(page(), /proposal.diff/);
+  }
+});
+
+test("invalidating the session also revokes previous links", (t) => {
+  const { dir, write, page, attach } = previewCase(t);
+  attach();
+  write("report.json", "{");
+  assert.throws(attach, /Invalid JSON/);
+  assert.doesNotMatch(page(), /proposal.diff|href="report.json"/);
+  rmSync(join(dir, "evidence.json"));
+  assert.throws(attach, /evidence.json/);
+  assert.doesNotMatch(page(), /proposal.diff|href="report.json"/);
 });

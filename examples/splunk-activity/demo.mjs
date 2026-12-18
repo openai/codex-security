@@ -198,7 +198,7 @@ Receipt     ${receipt.receiptId}`);
   ) {
     console.log("\n" + propose(dir, repo, evidence));
     patch =
-      "Preview ready. Scripted upgrade and regression test. Applicability checked.";
+      "Scripted proposal.diff only. Applicability checked. No independent verification.";
     console.log(
       "Saved proposal.diff and finding.md. Scripted patch passed git apply --check. No edits applied.",
     );

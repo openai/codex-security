@@ -50,7 +50,14 @@ the dataset. Establish the following contract with the telemetry owners.
 | WAF         | `signal_source=waf`, `rule=json-constructor-prototype-v1`, and final `action` of `allowed` or `blocked`. The example rule signals nested constructor/prototype keys in a JSON request. |
 | Application | `signal_source=handler` on actual route-handler entry, `asset`, and immutable image `digest` in lowercase SHA-256 format.                                                              |
 
-Use synchronized clocks. The adapter converts event times to UTC milliseconds.
+Use a tenant-scoped dataset and an edge-issued request ID unique throughout
+the search, including across replicas. Unknown profile and scope fields
+are rejected. A window can split an edge and handler pair. Search a
+wider interval near either boundary. Preserve `rejectedRows` in normalized
+exports so a malformed record cannot disappear and hide a conflict.
+Rerun older searches if a transformation discarded records.
+
+Use synchronized clocks. The adapter preserves decimal event times up to nanoseconds.
 Record and request IDs start with a letter, digit or underscore and may also
 contain dots, colons and hyphens. These same rules apply to assets, index,
 sourcetype, detector, service and environment. Routes have an uppercase method and a
@@ -163,5 +170,7 @@ repository finding with a matching tool receipt, source citation, deployment
 and dependency copy. A rejected review or missing citation stops the handoff.
 The separate checkout contains committed files and receives a code-only
 finding. This is not a security sandbox. Use trusted repositories only.
-The proposed patch uses static verification. Diff applicability alone cannot
-prove remediation.
+The unattended wrapper runs standard patching followed by a separate
+`cs verify-fix` on the exact candidate. Inspect the verifier's reasoning in
+`verification.json`. A model verdict alone cannot establish that a test ran.
+For hosted sessions, follow the [preview checks](../../plugins/codex-security/skills/check-for-activity/inputs.md#attaching-a-reviewed-preview).

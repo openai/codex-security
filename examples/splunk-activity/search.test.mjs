@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { fixtureInputs } from "./evidence.mjs";
+import { fixtureInputs, correlate } from "./evidence.mjs";
 import {
   prepareSearch,
   runSearch,
@@ -41,10 +41,15 @@ test("dispatch accepts only an HTTPS origin and bounded literal selectors", asyn
   assert.throws(() => prepareSearch({ ...profile, detector: "*" }, scope));
   for (const changed of [
     { route: "POST /*" },
+    { tenant: "east" },
     { earliest: "-1h" },
     { earliest: "2026-09-01T09:00:00Z" },
   ])
     assert.throws(() => prepareSearch(profile, { ...scope, ...changed }));
+  assert.throws(
+    () => prepareSearch({ ...profile, tenant: "east" }, scope),
+    /profile field/,
+  );
   await assert.rejects(runSearch(profile, scope, ""), /SPLUNK_TOKEN/);
 });
 
@@ -202,6 +207,63 @@ test("Splunk REST over verified loopback TLS", async (t) => {
     assert.equal(bad.complete, false);
     assert.deepEqual(bad.results, []);
   }
+
+  await t.test(
+    "a disputed handler record cannot prove access on either path",
+    async () => {
+      const { inventory, response } = fixtureInputs({
+        revision: "a".repeat(40),
+        scenario: "reached",
+      });
+      response.results.push({
+        ...response.results[2],
+        asset: "orders-b",
+        digest: undefined,
+        _raw: "DO_NOT_RETURN",
+      });
+      const projected = response.results.map(
+        ({ _time, source, ...fields }) => ({
+          ...fields,
+          signal_source: source,
+          event_epoch: String(Date.parse(_time) / 1000),
+        }),
+      );
+      const live = await run(job, done(6), page(projected));
+      assert.equal(live.complete, false);
+      assert.deepEqual(live.rejectedRows, [{ request_id: "r2", ref: "app-2" }]);
+      assert.doesNotMatch(JSON.stringify(live), /DO_NOT_RETURN/);
+      for (const result of [live, response]) {
+        const e = correlate(inventory, result);
+        assert.equal(e.search.coverage, "partial");
+        assert.equal(e.activity, "unknown");
+        assert.deepEqual(e.counts, {
+          blocked: 1,
+          excluded: 1,
+          reached: 0,
+          unresolved: 1,
+        });
+      }
+    },
+  );
+
+  await t.test(
+    "REST decimal fractions preserve ordering within one millisecond",
+    async () => {
+      const { inventory } = fixtureInputs({
+        revision: "a".repeat(40),
+        scenario: "reached",
+      });
+      inventory.expectedRows = { waf: 1, handler: 1 };
+      const events = [
+        { ...row, event_epoch: "1790847360.000900001" },
+        { ...handler, asset: "orders-a", event_epoch: "1790847360.000900000" },
+      ];
+      const live = await run(job, done(2), page(events));
+      assert.equal(live.complete, true);
+      assert.equal(live.results[0]._time, "2026-10-01T09:36:00.000900001Z");
+      assert.equal(correlate(inventory, live).activity, "unknown");
+    },
+  );
   const detector = "settings-keys-v2";
   reply = [job, done(1), page([{ ...row, rule: detector }])];
   const custom = await runSearch({ ...local, detector }, scope, "mock-token", {

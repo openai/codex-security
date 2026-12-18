@@ -71,7 +71,20 @@ a { color:#08615b; font-weight:650; text-underline-offset:3px }
 @media print { main { width:100%; margin:0; border:0 } header,header p,header strong { color:black; background:white } tr { break-inside:avoid } }
 `;
 
-export function render({ evidence, action, verdict, review, patch, report }) {
+export function render({
+  evidence,
+  action,
+  verdict,
+  review,
+  patch,
+  report,
+  diffSha256,
+  attestation,
+}) {
+  const preview =
+    report &&
+    typeof diffSha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(diffSha256);
   const { search, target, matches } = evidence;
   const { scope } = search;
   const sourceLabel =
@@ -144,12 +157,20 @@ export function render({ evidence, action, verdict, review, patch, report }) {
 </section>
 <section><h2>Code assessment</h2>
   <dl><dt>Verdict</dt><dd>${html(verdict)}</dd><dt>Review</dt><dd>${html(review)}</dd>
-  <dt>Patch</dt><dd>${html(patch)}</dd></dl>
+  <dt>Patch</dt><dd>${html(patch)}</dd>
+  ${
+    preview && attestation
+      ? `<dt>Finding ${html(attestation.finding)} reviewed by ${html(attestation.review.by)}</dt><dd>${html(attestation.review.evidence)}</dd>
+  <dt>Fix verified by ${html(attestation.verification.by)}</dt><dd>${html(attestation.verification.evidence)}</dd>`
+      : ""
+  }
+  ${preview ? `<dt>Patch SHA-256 at attachment</dt><dd><code>${html(diffSha256)}</code><small>Recheck the digest before using the file.</small></dd>` : ""}
+  </dl>
 </section>
 <nav aria-label="Case files">
   <a href="evidence.json">Activity evidence</a>
   ${report ? '<a href="report.json">Code report</a>' : ""}
-  ${patch.startsWith("Preview ready") ? '<a href="proposal.diff">Patch preview</a>' : ""}
+  ${preview ? '<a href="proposal.diff">Patch preview</a>' : ""}
 </nav>
 </main></body></html>`;
 }

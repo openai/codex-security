@@ -107,7 +107,7 @@ test("partial results preserve positive evidence without claiming complete cover
   const { inventory, response } = inputs();
   response.warnings = ["private"];
   response.results[1]._raw =
-    inventory.scope.body =
+    inventory.body =
     inventory.deployments[0].secret =
       "private";
   const result = correlate(inventory, response);
@@ -137,7 +137,10 @@ test("reject unanchored or unaffected targets and unsafe identifiers", () => {
     assert.throws(() => validateInventory(invalid));
   }
   response.results[1].request_id = "line\nbreak";
-  assert.throws(() => correlate(inventory, response), /request ID/);
+  const invalid = correlate(inventory, response);
+  assert.equal(invalid.activity, "unknown");
+  assert.equal(invalid.search.coverage, "partial");
+  assert.ok(!JSON.stringify(invalid).includes("line"));
   inventory.scope.service = 'app" OR *';
   assert.throws(() => validateInventory(inventory), /service/);
 });
@@ -259,4 +262,59 @@ test("selective loss remains visible even with duplicate rows and a positive mat
   });
   inventory.expectedRows.handler = -1;
   assert.throws(() => validateInventory(inventory), /expected row count/);
+});
+
+test("inventory and export reject unsupported scope restrictions", () => {
+  const { inventory, response } = inputs();
+  response.scope.tenant = "east";
+  assert.throws(() => correlate(inventory, response), /scope restriction/);
+  inventory.scope.tenant = "east";
+  assert.throws(() => validateInventory(inventory), /scope restriction/);
+});
+
+test("malformed duplicates dispute their request or reference, even when counts match", () => {
+  const { inventory, response } = inputs();
+  const app = response.results[2];
+  const invalid = { ...app, asset: "orders-b", digest: undefined };
+  for (const mutation of [
+    {},
+    { ref: undefined },
+    { request_id: undefined },
+    { request_id: "different" },
+    { ref: "app-3", request_id: ["r2", "r3"] },
+    { ref: ["app-2", "app-3"], request_id: "r3" },
+    { ref: "new", request_id: undefined },
+  ]) {
+    const e = correlate(inventory, {
+      ...response,
+      results: [{ ...invalid, ...mutation }, ...response.results],
+    });
+    assert.equal(e.search.coverage, "partial");
+    assert.equal(e.activity, "unknown");
+    assert.equal(
+      e.matches.find((m) => m.request === "r2").status,
+      "unresolved",
+    );
+  }
+  const other = { ...invalid, ref: "app-3", request_id: "r3" };
+  const e = correlate(inventory, {
+    ...response,
+    results: [...response.results, other],
+  });
+  assert.equal(e.activity, "reached");
+  assert.equal(e.matches.find((m) => m.request === "r3").status, "unresolved");
+  assert.equal(e.search.coverage, "partial");
+});
+
+test("event ordering preserves finer precision than deployment boundaries", () => {
+  const { inventory, response } = inputs();
+  const [, edge, app] = response.results;
+  edge._time = "2026-10-01T09:36:00.000900Z";
+  app._time = "2026-10-01T09:36:00.0001Z";
+  assert.equal(correlate(inventory, response).activity, "unknown");
+  inventory.deployments[0].until = "2026-10-01T09:36:00.001Z";
+  app._time = "2026-10-01T09:36:00.000999999Z";
+  assert.equal(correlate(inventory, response).activity, "reached");
+  app._time = "2026-10-01T09:36:00.001000000Z";
+  assert.equal(correlate(inventory, response).activity, "unknown");
 });

@@ -1,19 +1,20 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { render } from "./render.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   existsSync,
+  lstatSync,
   renameSync,
   readFileSync,
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { correlate, validateInventory } from "./evidence.mjs";
+import { correlate, plan, validateInventory } from "./evidence.mjs";
 import { prepareSearch, runSearch } from "./search.mjs";
 
 export const sha256 = (data) => createHash("sha256").update(data).digest("hex");
@@ -50,6 +51,12 @@ export function modelEvidence(evidence) {
   };
 }
 
+function publish(dir, page) {
+  const path = join(dir, randomUUID() + ".html");
+  writeFileSync(path, page, { flag: "wx", mode: 0o600 });
+  renameSync(path, join(dir, "index.html"));
+}
+
 export function summary(dir, evidence, state) {
   const action =
     (evidence.search.coverage === "not_checked"
@@ -63,36 +70,52 @@ export function summary(dir, evidence, state) {
     (evidence.matches.some((m) => m.status === "excluded" && m.affectedVersion)
       ? " Review the other affected build separately."
       : "");
-  writeFileSync(
-    join(dir, "index.html.new"),
-    render({ evidence, action, ...state }),
-    { flag: "wx" },
-  );
-  renameSync(join(dir, "index.html.new"), join(dir, "index.html"));
+  publish(dir, render({ evidence, action, ...state }));
   return action;
 }
 // JSON parser diagnostics can echo raw event payloads into a Codex session.
-function read(path) {
-  const input = readFileSync(path, "utf8");
+function parseJson(input) {
   try {
     return JSON.parse(input);
   } catch {
     throw new Error("Invalid JSON. Check the input file locally.");
   }
 }
+const read = (path) => parseJson(readFileSync(path, "utf8"));
+const gitOptions = (cwd) => ({
+  cwd,
+  env: {
+    PATH: process.env.PATH,
+    SYSTEMROOT: process.env.SYSTEMROOT,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_REPLACE_OBJECTS: "1",
+  },
+});
 const git = (cwd, ...args) =>
-  execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  execFileSync("git", args, { ...gitOptions(cwd), encoding: "utf8" }).trim();
 
 export function requirePinned(repo, revision) {
+  if (git(repo, "rev-parse", "--show-prefix"))
+    throw new Error("Select the checkout root.");
   if (
     git(repo, "rev-parse", "HEAD") !== revision ||
-    git(repo, "status", "--porcelain")
+    git(
+      repo,
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--ignore-submodules=none",
+    )
   )
     throw new Error("Use a clean checkout at the exact deployment revision.");
 }
 
 function outsideGit(dir) {
-  if (spawnSync("git", ["rev-parse", "--git-dir"], { cwd: dir }).status === 0)
+  if (
+    spawnSync("git", ["rev-parse", "--git-dir"], gitOptions(dir)).status === 0
+  )
     throw new Error(
       "Keep the Splunk profile and case directory outside Git worktrees.",
     );
@@ -124,20 +147,14 @@ async function collect(options, inventory, token) {
       "Search profile does not match the approved inventory rule.",
     );
   if (options.plan) return query;
-  console.error(
-    "Search plan",
-    JSON.stringify(
-      {
-        cve: inventory.cve,
-        scope: inventory.scope,
-        targetDigest: inventory.targetDigest,
-        expectedRows: inventory.expectedRows,
-        ...query,
-      },
-      null,
-      2,
-    ),
-  );
+  const { scope, expectedRows } = inventory;
+  console.error(`Search plan   ${inventory.cve}   ${scope.service} / ${scope.environment}
+Window        [${scope.earliest}, ${scope.latestExclusive})
+Target        ${inventory.targetDigest}
+Expected      WAF ${expectedRows.waf ?? "unknown"}, handler ${expectedRows.handler ?? "unknown"}
+Limits        ${query.max_count} records, ${query.max_time} seconds
+SPL           ${query.spl}
+`);
   if (!process.stdin.isTTY)
     throw new Error(
       "Open a terminal to approve the Splunk endpoint and search.",
@@ -182,8 +199,6 @@ export async function check(cve, options) {
   );
   if (options.repo) {
     const repo = realpathSync(options.repo);
-    if (git(repo, "rev-parse", "--show-prefix"))
-      throw new Error("Select the checkout root.");
     requirePinned(repo, target.revision);
   }
   if (!options.plan) outsideGit(tmpdir());
@@ -219,48 +234,195 @@ export async function check(cve, options) {
   return { dir, evidence, action, state };
 }
 
-// Display a completed hosted session without changing its review status or
-// authorizing a patch. A different hunt at the same commit is a different case.
-export function attachSession(dir) {
-  outsideGit(realpathSync(dir));
-  const e = read(join(dir, "evidence.json"));
-  const report = read(join(dir, "report.json"));
-  const v = report.vulnerabilities?.find((v) => v.id === e.cve);
-  const cites = v?.analyses?.some((a) =>
-    Object.values(a.evidence?.receipts ?? {}).some(
-      (r) =>
-        r.server === "splunk_case" &&
-        isDeepStrictEqual(r.selection?.record, ["hunt"]) &&
-        isDeepStrictEqual(r.result, modelEvidence(e)),
-    ),
+const interval = ({ search: { scope } }) =>
+  `[${scope.earliest}, ${scope.latestExclusive})`;
+export const observationWindow = (e) => "Historical hunt " + interval(e);
+const actionable = (verdict) =>
+  ["exploitable", "potentially_exploitable"].includes(verdict);
+
+// Both report formats require a deciding source span for this exact build.
+// The hosted and unattended analyzers represent receipt selections differently.
+export function matchesFinding(f, e) {
+  const t = e.target;
+  const p = f?.place;
+  const sink = f?.proof?.sink;
+  const site = sink?.callSite;
+  return (
+    actionable(f?.verdict) &&
+    f.component === t.package &&
+    f.version === t.version &&
+    p?.artifact === t.digest &&
+    p.revision === t.revision &&
+    p.workload === t.service &&
+    p.environment === t.environment &&
+    [interval(e), observationWindow(e)].includes(p.observationWindow) &&
+    (e.cve !== plan.case ||
+      t.package !== "lodash" ||
+      (t.affectedVersion !== false &&
+        /(^|\.)defaultsDeep$/.test(sink?.function))) &&
+    typeof site?.path === "string" &&
+    site.path.length > 0 &&
+    Number.isSafeInteger(site.line) &&
+    site.line > 0 &&
+    (site.commit == null || site.commit === t.revision) &&
+    f.decidingEvidence?.some(
+      (c) =>
+        c.kind === "source" &&
+        c.commit === t.revision &&
+        c.path === site.path &&
+        c.startLine <= site.line &&
+        site.line <= c.endLine,
+    ) === true
   );
+}
+
+function caseBytes(dir, name) {
+  const path = join(dir, name);
+  if (!lstatSync(path).isFile())
+    throw new Error("Expected a regular case file. Check " + name);
+  return readFileSync(path);
+}
+
+// The caller supplies digests of the reviewed inputs and verified patch.
+// Never use a checkout path or commands from those records.
+export function checkPreview(dir, repo, binding) {
+  repo = realpathSync(repo);
+  requirePinned(repo, binding.revision);
+  const diff = caseBytes(dir, "proposal.diff");
   if (
-    report.status !== "complete" ||
-    report.subject?.id !== e.cve ||
-    report.target?.sha !== e.target.revision ||
-    !cites ||
-    v.result?.review?.status !== "not_reviewed"
+    sha256(diff) !== binding.diffSha256 ||
+    sha256(caseBytes(dir, "evidence.json")) !== binding.evidenceSha256 ||
+    sha256(caseBytes(dir, "report.json")) !== binding.reportSha256
+  )
+    throw new Error("Preview does not match the reviewed and verified bytes.");
+  execFileSync("git", ["apply", "--check", "--index", "-"], {
+    ...gitOptions(repo),
+    input: diff,
+    stdio: "pipe",
+  });
+  return binding.diffSha256;
+}
+
+const nonempty = (s) => typeof s === "string" && s.trim().length > 0;
+const digest = (s) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+
+function validateAttestation(record, e, v, hunts) {
+  const { investigator, author, review, verification, finding } = record;
+  const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  if (
+    review?.status !== "approved" ||
+    verification?.status !== "fixed" ||
+    ![
+      investigator,
+      author,
+      review.by,
+      verification.by,
+      review.evidence,
+      verification.evidence,
+    ].every(nonempty) ||
+    same(review.by, investigator) ||
+    same(review.by, author) ||
+    same(verification.by, author)
   )
     throw new Error(
-      "Need a finalized session report citing this exact hunt, CVE and revision.",
+      "Need separate finding review and fix verification in preview.json.",
     );
-  const notes = join(dir, "handoff.txt");
-  summary(dir, e, {
-    verdict: v.result.verdict.replaceAll("_", " ") + " (repository assessment)",
-    review:
-      "Native session status is not_reviewed." +
-      (existsSync(notes)
-        ? " Investigator notes — " + readFileSync(notes, "utf8").trim()
-        : ""),
-    patch: existsSync(join(dir, "proposal.diff"))
-      ? "Preview ready for inspection. No change applied."
-      : "No preview attached.",
-    report: true,
-  });
+
+  const f = v.findings?.[finding];
+  if (
+    record.revision !== e.target.revision ||
+    v.status !== "complete" ||
+    !actionable(v.result.verdict) ||
+    !Number.isSafeInteger(finding) ||
+    !v.result.findingRefs?.includes(finding) ||
+    !matchesFinding(f, e) ||
+    !f.decidingEvidence.some(
+      (c) =>
+        c.kind === "receipt" &&
+        digest(c.receiptId) &&
+        digest(c.originalPayloadSha256) &&
+        hunts.some(
+          (r) =>
+            ["check_activity", "read_export", "search_job"].includes(r.tool) &&
+            c.receiptId === r.receiptId &&
+            c.originalPayloadSha256 === r.originalPayloadSha256 &&
+            isDeepStrictEqual(c.selection, r.selection),
+        ),
+    )
+  )
+    throw new Error(
+      "Need an actionable finding citing the pinned call site and exact hunt for this build.",
+    );
+}
+
+export function attachSession(dir, repo) {
+  outsideGit(realpathSync(dir));
+  // Invalidate the previous decision even if a case file was removed or malformed.
+  publish(
+    dir,
+    "<!doctype html><title>Session unavailable</title>Session unavailable. Check the case files and reattach.",
+  );
+  const evidence = caseBytes(dir, "evidence.json");
+  const e = parseJson(evidence);
+  const state = {
+    verdict: "Unassessed",
+    review: "Session unavailable",
+    patch: "No preview attached.",
+    report: false,
+  };
+  try {
+    const bytes = caseBytes(dir, "report.json");
+    const report = parseJson(bytes);
+    const v = report.vulnerabilities?.find((v) => v.id === e.cve);
+    const snapshot = modelEvidence(e);
+    const hunts = v?.analyses?.flatMap((a) =>
+      Object.values(a.evidence?.receipts ?? {}).filter(
+        (r) =>
+          r.server === "splunk_case" &&
+          isDeepStrictEqual(r.selection?.record, ["hunt"]) &&
+          isDeepStrictEqual(r.result, snapshot),
+      ),
+    );
+    if (
+      report.status !== "complete" ||
+      report.subject?.id !== e.cve ||
+      report.target?.sha !== e.target.revision ||
+      !hunts?.length ||
+      v.result?.review?.status !== "not_reviewed"
+    )
+      throw new Error(
+        "Need a finalized session report citing this exact hunt, CVE and revision.",
+      );
+    state.verdict =
+      v.result.verdict.replaceAll("_", " ") + " (repository assessment)";
+    state.review = "Native session status is not_reviewed.";
+    state.report = true;
+    if (existsSync(join(dir, "handoff.txt")))
+      state.review +=
+        " Investigator notes (unverified) — " +
+        caseBytes(dir, "handoff.txt").toString().trim();
+    if (repo === undefined) return;
+    const record = parseJson(caseBytes(dir, "preview.json"));
+    validateAttestation(record, e, v, hunts);
+    if (
+      sha256(bytes) !== record.reportSha256 ||
+      sha256(evidence) !== record.evidenceSha256
+    )
+      throw new Error(
+        "Preview does not match the reviewed report and evidence.",
+      );
+    state.diffSha256 = checkPreview(dir, repo, record);
+    state.patch =
+      "Preview applies to the pinned commit. No change applied. Local review and verification statements are unauthenticated.";
+    state.attestation = record;
+    return state.diffSha256;
+  } finally {
+    summary(dir, e, state);
+  }
 }
 
 const usage =
-  "node check.mjs CVE --inventory FILE (--export FILE | --profile FILE [--plan]) [--repo DIR]\nnode check.mjs attach-session CASE_DIR";
+  "node check.mjs CVE --inventory FILE (--export FILE | --profile FILE [--plan]) [--repo DIR]\nnode check.mjs attach-session CASE_DIR [--repo DIR]";
 if (import.meta.main) {
   try {
     const { positionals, values } = parseArgs({
@@ -278,9 +440,14 @@ if (import.meta.main) {
     else if (
       positionals[0] === "attach-session" &&
       positionals.length === 2 &&
-      !Object.keys(values).length
+      Object.keys(values).every((k) => k === "repo")
     ) {
-      attachSession(positionals[1]);
+      const hash = attachSession(positionals[1], values.repo);
+      if (hash)
+        console.log(
+          "Patch applies to the reviewed base. Local attestations only.\nSHA-256",
+          hash,
+        );
       console.log(join(positionals[1], "index.html"));
     } else {
       if (positionals.length !== 1) throw new Error(usage);
