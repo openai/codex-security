@@ -1,3 +1,4 @@
+import { listFindingUpdates } from "./finding-updates";
 import { startScan, type ScanStart } from "./scan-start";
 import { findingWorkflow } from "./finding-workflow";
 import { handoffCommand } from "./scan-handoff";
@@ -34,29 +35,22 @@ import {
 } from "./external-finding-publications";
 
 import { readSeverityClassification, severityCheckpoint } from "./severity";
-import {
-  listGlobalFindings,
-  listRepositories,
-  type GlobalFindings,
-  type RepositoryList,
-} from "./finding-index";
-import { listFindings, type FindingPageRequest } from "./finding-page";
+import { listGlobalFindings, listRepositories } from "./finding-index";
+import { listFindings } from "./finding-page";
 import { getScan, scanContextRequest } from "./scan-context";
 import {
   compareScans,
   listUnmatchedScanPairs,
   saveComparisonRequest,
   saveScanComparison,
-  type CompareRequest,
-  type MatchingPlan,
 } from "./scan-comparison";
 import { scanFeedback } from "./scan-feedback";
-import { listScans, type ScanList } from "./scan-list";
+import { listScans } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
 import { restoreArchive } from "./scan-archive";
 import { resumeCliScan } from "./scan-resume";
-import { registerCliScan, type Registration } from "./scan-registration";
+import { registerCliScan } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
 import type { Setup } from "./setup-inspection";
 import {
@@ -138,6 +132,10 @@ export async function dispatchWorkbench(
   if (isHandoffCommand(command)) return handoffCommand(path, command, payload);
   if (isFindingAction(command)) return findingAction(path, command, payload);
 
+  function withPath<T>(action: (path: string, request: T) => unknown) {
+    return action(path, payload as T);
+  }
+
   const metadata = payload as {
     scanId: string;
     name: string;
@@ -149,17 +147,17 @@ export async function dispatchWorkbench(
     return metadata.scanId;
   }
 
-  const run = <T>(
-    action: (db: DatabaseSync) => T,
+  function run<T, R>(
+    action: (db: DatabaseSync, request: T) => R,
     options: { deferred?: boolean } = {},
-  ) => withWorkbenchDatabase(path, options, action);
+  ) {
+    return withWorkbenchDatabase(path, options, (db) =>
+      action(db, payload as T),
+    );
+  }
   const deferred = { deferred: true };
   if (isCompletionCommand(command))
     return run((db) => completionCommand(db, stateDirectory, command, payload));
-
-  function runDeferred<T, R>(action: (db: DatabaseSync, request: T) => R) {
-    return run((db) => action(db, payload as T), deferred);
-  }
 
   function runTimestamped<T>(
     action: (db: DatabaseSync, request: T, time: string) => unknown,
@@ -167,33 +165,44 @@ export async function dispatchWorkbench(
     return run((db) => action(db, payload as T, new Date().toISOString()));
   }
 
+  // Keep commands that need additional authorization or input checks in the switch below.
+  const actions: Record<string, () => unknown> = {
+    "finding-issues": () => withPath(findingIssues),
+    "register-cli-scan": () => withPath(registerCliScan),
+    "list-unmatched-scan-pairs": () => withPath(listUnmatchedScanPairs),
+    "compare-scans": () => withPath(compareScans),
+    "export-findings": () => withPath(savedExport),
+    "list-global-findings": () => withPath(listGlobalFindings),
+    "list-repositories": () => withPath(listRepositories),
+    "list-scans": () => withPath(listScans),
+    "list-finding-updates": () => run(listFindingUpdates, deferred),
+    "check-finding-scope": () => run(checkFindingScope, deferred),
+    "finding-workflow-state": () => run(findingWorkflow, deferred),
+    "read-external-findings": () => run(listExternalFindings, deferred),
+    "list-external-imports": () => run(listExternalImports, deferred),
+    "list-external-finding-publications": () =>
+      run(listExternalFindingPublications, deferred),
+    "restore-cli-scan-archive": () => run(restoreArchive, deferred),
+    "local-dedupe": () => runTimestamped(localDedupe),
+    "store-external-findings": () => runTimestamped(storeExternalFindings),
+    "record-external-finding-publications": () =>
+      runTimestamped(recordExternalFindingPublications),
+    "severity-classification": () => runTimestamped(severityCheckpoint),
+  };
+  if (typeof command === "string" && Object.hasOwn(actions, command))
+    return actions[command]();
+
   switch (command) {
-    case "finding-issues":
-      return findingIssues(path, payload);
-    case "register-cli-scan":
-      return registerCliScan(path, payload as Registration);
     case "create-workspace":
     case "save-workspace":
     case "get-workspace":
       return workspaceCommand(path, command, payload as WorkspaceSetup);
-    case "list-unmatched-scan-pairs":
-      return listUnmatchedScanPairs(path, payload as MatchingPlan);
-    case "compare-scans":
-      return compareScans(path, payload as CompareRequest);
     case "save-scan-comparison": {
       const parsed = saveComparisonRequest.safeParse(payload);
       if (!parsed.success)
         throw new Error("Invalid save-scan-comparison request.");
       return saveScanComparison(path, parsed.data);
     }
-    case "export-findings":
-      return savedExport(path, payload);
-    case "list-global-findings":
-      return listGlobalFindings(path, payload as GlobalFindings);
-    case "list-repositories":
-      return listRepositories(path, payload as RepositoryList);
-    case "list-scans":
-      return listScans(path, payload as ScanList);
     case "read-severity-classification": {
       const id = scanId ?? metadata?.scanId;
       if (typeof id !== "string")
@@ -216,13 +225,11 @@ export async function dispatchWorkbench(
     }
     case "list-findings":
       requireScanId();
-      return listFindings(path, payload as FindingPageRequest);
+      return withPath(listFindings);
     case "get-scan-progress":
       return pollProgress(path, requireScanId());
     case "get-scan-feedback":
       return scanFeedback(path, requireScanId());
-    case "check-finding-scope":
-      return runDeferred(checkFindingScope);
     case "get-cli-scan-resume": {
       const id = requireScanId();
       return run(
@@ -240,28 +247,12 @@ export async function dispatchWorkbench(
         throw new Error("rename-scan requires payload.name.");
       return run((db) => renameScan(db, id, metadata.name));
     }
-    case "local-dedupe":
-      return runTimestamped(localDedupe);
-    case "store-external-findings":
-      return runTimestamped(storeExternalFindings);
-    case "finding-workflow-state":
-      return runDeferred(findingWorkflow);
     case "finding-workflow-review": {
       const request = payload as ReviewRequest;
-      return run((db) => workflowReview(db, request), {
+      return run(workflowReview, {
         deferred: request?.action !== "save-review",
       });
     }
-    case "read-external-findings":
-      return runDeferred(listExternalFindings);
-    case "list-external-imports":
-      return runDeferred(listExternalImports);
-    case "record-external-finding-publications":
-      return runTimestamped(recordExternalFindingPublications);
-    case "list-external-finding-publications":
-      return runDeferred(listExternalFindingPublications);
-    case "severity-classification":
-      return runTimestamped(severityCheckpoint);
     case "store-findings": {
       const { entries, repositoryId } =
         payload as FindingStoreCommands[typeof command]["input"];
@@ -316,16 +307,14 @@ export async function dispatchWorkbench(
         );
       return run((db) => listStoredFindings(db, page), deferred);
     }
-    case "restore-cli-scan-archive":
-      return runDeferred(restoreArchive);
     case "update-progress": {
-      const result = await runDeferred(updateProgress);
+      const result = await run(updateProgress, deferred);
       if ("readContext" in result && result.readContext)
         return getScan(path, { scanId: result.readContext });
       return result;
     }
     case "set-scan-thread":
-      return run((db) => bindScanThread(db, payload));
+      return run(bindScanThread);
     case "set-scan-cost-limit":
       return run((db) => setScanCostLimit(db, stateDirectory, payload));
     case "read-scan-usage":

@@ -30,6 +30,7 @@ import {
   trustedParentSandbox,
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
+import { importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -68,6 +69,9 @@ import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.t
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
+const { resolveDeepWorkerParentSandbox } = await importSource(
+  "src/deep-scan/parent-sandbox.ts",
+);
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const nativeLauncher = path.join(
   path.dirname(sdkRequire.resolve("@openai/codex/package.json")),
@@ -1297,21 +1301,40 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const files = explicit ? ["background jobs"] : [];
   const literal = '/repo/key"\\雪\u007f';
   const source = path.join(dir, "source [files]");
-  const parentSandbox = {
-    ...trustedParentSandboxWithDenials,
-    sourceReadRoot: source,
-    pluginReadRoot: explicit ? plugin : undefined,
-    literalFilesystemDenies: [
-      ...trustedParentSandboxWithDenials.literalFilesystemDenies,
-      deep,
-      home,
-      literal,
+  // Exercise permission inheritance through the child command on start and resume.
+  const { filesystemDenies, literalFilesystemDenies } =
+    trustedParentSandboxWithDenials;
+  const file_system = {
+    type: "restricted",
+    ...(explicit ? { globScanMaxDepth: 4 } : { glob_scan_max_depth: 3 }),
+    entries: [
+      { access: "read", path: { type: "special", value: { kind: "root" } } },
+      { access: "read", path: { type: "path", path: source } },
+      {
+        access: explicit ? "read" : "write",
+        path: { type: "path", path: plugin },
+      },
+      ...filesystemDenies.map((pattern) => ({
+        access: "deny",
+        path: { type: "glob_pattern", pattern },
+      })),
+      ...[...literalFilesystemDenies, deep, home, literal].map((path) => ({
+        access: "deny",
+        path: { type: "path", path },
+      })),
     ],
   };
+  const permissionProfile = { type: "managed", file_system };
+  const parentSandbox = resolveDeepWorkerParentSandbox(
+    { _meta: { "codex/sandbox-state-meta": { permissionProfile } } },
+    plugin,
+    source,
+  );
   const profile = {
     ...deniedWorkerPermissionProfile,
     filesystem: {
       ...deniedWorkerPermissionProfile.filesystem,
+      glob_scan_max_depth: explicit ? 4 : 3,
       [source]: { ".": "read" },
       [literal]: "deny",
       [deep]: { ".": "deny" },
@@ -1323,6 +1346,8 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     },
   };
   const git = workerGitEnvironment(dir);
+  if (!explicit)
+    git.PATH = path.dirname(process.execPath) + path.delimiter + git.PATH;
   const headerKey = "OPENROUTER_API_KEY";
   const credentials = {
     SYNTHETIC_GATEWAY_KEY: " private-input-key ",
@@ -1362,7 +1387,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     : undefined;
   const ambient = {
     ...git,
-    CODEX_CLI_PATH: process.execPath,
+    CODEX_CLI_PATH: explicit
+      ? process.execPath
+      : path.basename(process.execPath),
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
@@ -1492,7 +1519,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     },
   };
   const forbidden = {
-    approval_policy: "on-request",
+    approval_policy: explicit ? "on-request" : "on-failure",
     sandbox_mode: "danger-full-access",
     sandbox_workspace_write: { network_access: true },
     projects: { [root]: { trust_level: "trusted" } },
@@ -1594,7 +1621,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     );
     assert.ok(launch, "missing worker for " + mode);
     assert.equal(launch.command, path.toNamespacedPath(process.execPath));
-    assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+    assert.equal(launch.environment.CODEX_CLI_PATH, ambient.CODEX_CLI_PATH);
     assert.equal(
       launch.environment.SYNTHETIC_HEADER_VALUE,
       selectedEnv?.SYNTHETIC_HEADER_VALUE,
@@ -1607,6 +1634,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         l.environment.CODEX_SECURITY_CONFIG_PATH === config,
     );
     assert.ok(check, "missing preflight for " + mode);
+    assert.equal(check.command, path.toNamespacedPath(process.execPath));
     const preflight = await readJson(check.markerPath);
     const worker = await readJson(launch.markerPath);
     assert.equal(preflight.cwd, await realpath(dir));

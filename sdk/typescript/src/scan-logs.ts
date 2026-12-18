@@ -7,6 +7,8 @@ import {
   sessionLines,
 } from "./session-lines.js";
 import { asRecord, isRecord } from "./record.js";
+import { observedEventKey, readActivityPaths } from "./observed-activities.js";
+import { isSessionToolCall } from "./scan-activity.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import { z } from "zod";
@@ -259,6 +261,11 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
+  const { observedPaths, live } = await readActivityPaths(
+    homes,
+    options.scanId,
+    { includeLive: true },
+  );
   const events: Record<string, unknown>[] = [];
   const logStart =
     options.completedAt === null ||
@@ -268,6 +275,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
+    const { threadId } = session;
     let pendingTurn:
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
@@ -275,7 +283,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== session.threadId;
+        replaying = payload["id"] !== threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
       const timestamp = event["timestamp"];
@@ -332,18 +340,31 @@ export async function readScanLogs(options: ScanLogOptions) {
           pendingTurn.beforeScan = true;
         }
       }
-      events.push({ threadId: session.threadId, event });
+      let paths: string[] | undefined;
+      if (
+        observedPaths.size > 0 &&
+        event["type"] === "response_item" &&
+        isSessionToolCall(payload?.["type"])
+      ) {
+        const key = observedEventKey(threadId, event);
+        if (key) paths = observedPaths.get(key);
+      }
+      events.push({ threadId, event, ...(paths && { paths }) });
     }
   }
 
   return {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
-    sessions: sessions.map(({ threadId, parentThreadId, path }) => ({
-      threadId,
-      parentThreadId,
-      path,
-    })),
+    sessions: sessions.map(({ threadId, parentThreadId, path }) => {
+      const observed = live.get(threadId);
+      return {
+        threadId,
+        parentThreadId,
+        path,
+        ...(observed && { observedActivities: [...observed.values()] }),
+      };
+    }),
     events,
   };
 }

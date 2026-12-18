@@ -8,31 +8,14 @@ import { isRecord } from "../record.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
-const textColumns = [
-  "id",
-  "name",
-  "parent_scan_id",
-  "continuation_thread_id",
-  "target_id",
-  "target_path",
-  "target_revision",
-  "target_summary",
-  "mode",
-  "scope",
-  "scan_dir",
-  "model",
-  "reasoning_effort",
-  "status",
-  "phase",
-  "handoff_status",
-  "canceled_at",
-  "started_at",
-  "updated_at",
-  "completed_at",
-  "log_completed_at",
-  "cost_json",
-  "completion_warnings_json",
-]
+const textColumns = `
+  id name parent_scan_id continuation_thread_id target_id target_path target_revision
+  target_summary mode scope scan_dir model reasoning_effort status phase handoff_status
+  canceled_at started_at updated_at completed_at log_completed_at cost_json
+  completion_warnings_json
+`
+  .trim()
+  .split(/\s+/u)
   .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
   .join(", ");
 export const scanSummaryColumns = `${textColumns},

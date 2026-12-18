@@ -2,6 +2,7 @@ import { replaceableFailureKinds } from "../deep-scan/types.js";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
 
 type Rules = {
+  longRunning?: boolean;
   description?: string;
   choices?: Record<string, readonly string[]>;
   exclusive?: [string, boolean][];
@@ -13,6 +14,14 @@ function command(required = "", optional = "", rules: Rules = {}) {
   const words = (s: string) => (s ? s.split(" ") : []);
   const names = words(required);
   return { ...rules, required: names, options: [...names, ...words(optional)] };
+}
+
+function longCommand(...args: Parameters<typeof command>) {
+  return { ...command(...args), longRunning: true };
+}
+
+function inGroup<T extends object>(group: T) {
+  return (name: string): name is keyof T & string => Object.hasOwn(group, name);
 }
 
 const setup = {
@@ -31,11 +40,11 @@ const remediation = command("occurrence-id request-id action-token");
 const artifact = command("artifact-root artifact-path");
 
 const scanStarts = {
-  "start-scan": command(
+  "start-scan": longCommand(
     "workspace-id",
-    "workspace-version scan-root model reasoning-effort confirmed-concurrent-scan-id",
+    "workspace-version scan-root model reasoning-effort confirmed-concurrent-scan-id include-dependencies",
   ),
-  "start-prompt-only-scan": command(
+  "start-prompt-only-scan": longCommand(
     "thread-id target-path scope mode",
     "target-summary user-context user-context-stdin diff-target-kind diff-base-revision diff-head-revision diff-content-digest join-only validation-project-json scan-root model reasoning-effort",
     {
@@ -43,18 +52,14 @@ const scanStarts = {
       exclusive: [userContext],
     },
   ),
-  "start-headless-standard-scan": command(
+  "start-headless-standard-scan": longCommand(
     "thread-id target-path scope",
     "target-summary join-only validation-project-json user-context user-context-stdin scan-root model reasoning-effort",
     { exclusive: [userContext] },
   ),
 };
 export type ScanStartName = keyof typeof scanStarts;
-export function isScanStart(
-  command: string,
-): command is keyof typeof scanStarts {
-  return Object.hasOwn(scanStarts, command);
-}
+export const isScanStart = inGroup(scanStarts);
 
 const handoffs = {
   "update-scan-context": command(
@@ -62,7 +67,7 @@ const handoffs = {
     "user-context user-context-stdin max-time-minutes workspace-id thread-id claim-token",
     { exclusive: [userContext, ["workspace-id thread-id", true]] },
   ),
-  "prepare-scan-draft": command("scan-id model-thread-id"),
+  "prepare-scan-draft": longCommand("scan-id model-thread-id"),
   "mark-handoff-delivered": command(
     "scan-id claim-token",
     "thread-id return-context occurrence-id",
@@ -72,21 +77,21 @@ const handoffs = {
   "attach-scan-continuation-thread": command("scan-id claim-token thread-id"),
 };
 export type HandoffCommand = keyof typeof handoffs;
-export function isHandoffCommand(
-  command: string,
-): command is keyof typeof handoffs {
-  return Object.hasOwn(handoffs, command);
-}
+export const isHandoffCommand = inGroup(handoffs);
 
 const findingActions = {
-  "set-finding-triage": command("occurrence-id status", "close-reason note", {
-    choices: {
-      status: ["open", "closed"],
-      "close-reason": ["already_fixed", "wont_fix", "false_positive"],
+  "set-finding-triage": longCommand(
+    "occurrence-id status",
+    "close-reason note",
+    {
+      choices: {
+        status: ["open", "closed"],
+        "close-reason": ["already_fixed", "wont_fix", "false_positive"],
+      },
     },
-  }),
-  "request-finding-remediation": remediation,
-  "request-finding-remediation-action": command(
+  ),
+  "request-finding-remediation": { ...remediation, longRunning: true },
+  "request-finding-remediation-action": longCommand(
     "occurrence-id request-id expected-version action action-token",
     "",
     { choices: { action: ["apply", "verify"] } },
@@ -95,7 +100,7 @@ const findingActions = {
   "mark-finding-remediation-delivered": remediation,
   "release-finding-remediation-claim": remediation,
   "cancel-finding-remediation-request": remediation,
-  "set-finding-remediation": command(
+  "set-finding-remediation": longCommand(
     "occurrence-id request-id action-token expected-version state",
     "assigned-finding summary patch-stdin patch-path patch-digest base-revision verification-summary",
     {
@@ -105,11 +110,7 @@ const findingActions = {
     },
   ),
 };
-export function isFindingAction(
-  command: string,
-): command is keyof typeof findingActions {
-  return Object.hasOwn(findingActions, command);
-}
+export const isFindingAction = inGroup(findingActions);
 
 const definitions = {
   "resolve-scan-root": command("", "scan-root"),
@@ -118,31 +119,31 @@ const definitions = {
     "thread-id target-path target-title target-summary user-context user-context-stdin scope mode diff-target-kind diff-base-revision diff-head-revision diff-content-digest",
     { choices: setup, exclusive: [userContext] },
   ),
-  "get-workspace": command("workspace-id", "thread-id"),
+  "get-workspace": longCommand("workspace-id", "thread-id"),
   "inspect-target": command("target-path"),
-  "inspect-setup": command(
+  "inspect-setup": longCommand(
     "target-path scope mode",
     "deep-scan-project-json validation-project-json diff-target-kind diff-base-revision diff-head-revision diff-content-digest",
     { choices: setup },
   ),
-  "save-workspace": command(
+  "save-workspace": longCommand(
     "workspace-id target-path scope mode",
     "deep-scan-project-json validation-project-json target-summary user-context user-context-stdin diff-target-kind diff-base-revision diff-head-revision diff-content-digest",
     { choices: setup, exclusive: [userContext] },
   ),
   ...scanStarts,
-  "begin-deep-scan": command(
+  "begin-deep-scan": longCommand(
     "thread-id",
     "model-thread-id scan-id target-path scope user-context user-context-stdin scan-root claim-token model reasoning-effort service-tier available-parallelism deep-scan-project-json project-config-path confirmed-concurrent-scan-id join-only workflow-version",
     { exclusive: [["scan-id target-path", true], userContext] },
   ),
-  "get-deep-scan": command("scan-id thread-id"),
+  "get-deep-scan": longCommand("scan-id thread-id"),
   "acknowledge-deep-scan-result": command("scan-id"),
   "claim-deep-scan-coordinator": command(
     "scan-id thread-id",
     "claim-token coordinator-generation",
   ),
-  "upsert-deep-scan-worker": command(
+  "upsert-deep-scan-worker": longCommand(
     "scan-id worker-id kind status prompt-path artifact-dir",
     "result-manifest-path attempt sdk-thread-id error-message terminal-failure replaceable-failure-kind coordinator-generation",
     {
@@ -153,11 +154,11 @@ const definitions = {
       },
     },
   ),
-  "record-deep-scan-iteration": command(
+  "record-deep-scan-iteration": longCommand(
     "scan-id worker-id result-manifest-path input-worker-id no-new-streak consecutive-errors",
     "coordinator-generation",
   ),
-  "finish-deep-scan": command(
+  "finish-deep-scan": longCommand(
     "scan-id terminal-reason manifest-path",
     "staged-manifest-path omitted-worker-id coordinator-generation",
     { choices: { "terminal-reason": ["saturated", "capped"] } },
@@ -171,7 +172,7 @@ const definitions = {
     "scan-id message",
     "coordinator-generation",
   ),
-  "get-scan": command(
+  "get-scan": longCommand(
     "scan-id",
     "model-thread-id context-claim-token request-id action-token occurrence-id progress-only check-target include-coverage-details",
     { exclusive: [["occurrence-id progress-only", false]] },
@@ -239,7 +240,8 @@ const definitions = {
       status: ["scanned", "not_scanned", "open_findings"],
     },
   }),
-  "list-findings": command(
+  "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
+  "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",
     { choices: { sort: ["severity_asc", "severity_desc"], ...findingFilters } },
@@ -255,7 +257,7 @@ const definitions = {
     },
   ),
   "prepare-scan-completion": command("scan-id", "claim-token"),
-  "complete-scan": command(
+  "complete-scan": longCommand(
     "scan-id",
     "model-thread-id claim-token cost-json thread-id turn-id",
   ),
@@ -263,16 +265,16 @@ const definitions = {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },
   }),
   "complete-budget-exhausted-scan": command("scan-id cost-json", "message"),
-  "cancel-scan": command("scan-id", "thread-id cost-json"),
-  "fail-scan": command(
+  "cancel-scan": longCommand("scan-id", "thread-id cost-json"),
+  "fail-scan": longCommand(
     "scan-id message",
     "model-thread-id claim-token cost-json",
   ),
-  "preserve-scan-results": command(
+  "preserve-scan-results": longCommand(
     "scan-id",
     "thread-id claim-token coordinator-generation",
   ),
-  "recover-scan-results": command("scan-id", "", {
+  "recover-scan-results": longCommand("scan-id", "", {
     description:
       "Validate and republish retained checkpoints for a failed, non-canceled scan.",
   }),
@@ -287,13 +289,13 @@ const definitions = {
   "save-artifact": artifact,
   "read-artifact": artifact,
   ...findingActions,
-  "export-findings": command("scan-id", "artifact format validate-only", {
+  "export-findings": longCommand("scan-id", "artifact format validate-only", {
     choices: {
       artifact: ["findings", "threat-model"],
       format: ["csv", "json", "sarif", "md"],
     },
   }),
-  "finding-issues": command(),
+  "finding-issues": longCommand(),
   "database-info": command(),
   "finding-workflow": command(),
 };

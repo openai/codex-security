@@ -73,6 +73,7 @@ import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { ScanCostTracker, type ScanCost } from "../src/cost.js";
 import { resolveCodexCommand, runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
+import { readActivityPaths } from "../src/observed-activities.js";
 import { ScanProgressTracker } from "../src/scan-progress.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import * as providerProfiles from "../src/provider-profile.js";
@@ -461,11 +462,13 @@ describe("CodexSecurity orchestration", () => {
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
     ["nevre", "never", "never"],
-    ["nevre", undefined, "on-request"],
-    ["never", "nevre", "on-request"],
-    [Infinity, undefined, "on-request"],
+    ["untrusted", undefined, /Invalid approval_policy/],
+    ["on-failure", undefined, "on-request"],
+    ["nevre", undefined, /Invalid approval_policy/],
+    ["never", "nevre", /Invalid approval_policy=.*profile 'review'/],
+    [Infinity, undefined, /Invalid approval_policy/],
   ] as const)(
-    "preserves approvals from root %s and profile %s in the thread and recipe",
+    "resolves approvals from root %s and profile %s consistently",
     async (root, selected, expected) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
@@ -480,6 +483,13 @@ describe("CodexSecurity orchestration", () => {
       };
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
+      if (expected instanceof RegExp) {
+        for (const method of ["preflight", "run"] as const)
+          await expect(start.client[method](dirs.repository)).rejects.toThrow(
+            expected,
+          );
+        return;
+      }
       await start.client.preflight(dirs.repository, { onWarning });
       const preview = warnings.splice(0);
       const { thread, recipe, codex } = await start.run({ onWarning });
@@ -1168,6 +1178,98 @@ describe("CodexSecurity orchestration", () => {
       await expect(client.run(repository)).rejects.toThrow(
         "Standard handoff captured",
       );
+    },
+  );
+
+  test.each([
+    ["legacy", "standard", true],
+    ["legacy", "refs", false],
+    ["legacy", "deep", false],
+    ["current", "refs", true],
+    ["current", "deep", true],
+    ["unreadable", "refs", false],
+  ] as const)(
+    "negotiates live finding updates with the %s plugin for %s scans",
+    async (version, kind, supported) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const pluginRoot = await copyCredentialTestPlugin(root);
+      const manifestPath = join(pluginRoot, ".codex-plugin/plugin.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      manifest.codexSecurity.standardFindingUpdates = 1;
+      if (version === "legacy") delete manifest.codexSecurity.findingUpdates;
+      else manifest.codexSecurity.findingUpdates = 1;
+      await writeFile(
+        manifestPath,
+        version === "unreadable"
+          ? "invalid fixture JSON"
+          : JSON.stringify(manifest),
+      );
+      let target: ScanOptions["target"];
+      if (kind === "refs") {
+        await cp(
+          join(PLUGIN_ROOT, "skills/security-diff-scan"),
+          join(pluginRoot, "skills/security-diff-scan"),
+          { recursive: true },
+        );
+        initGit(repository);
+        target = DiffTarget.refs({ base: "HEAD", head: "HEAD" });
+      }
+      const onFindingUpdate =
+        mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
+      const onWarning = mock();
+      const reads: number[] = [];
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        prepareRuntime: async () => {
+          const runtime = preparedRuntime(codexHome);
+          runtime.plugin.pluginRoot = runtime.plugin.installedRoot = pluginRoot;
+          return runtime;
+        },
+        runWorkbench: async (_options, args, input) => {
+          if (args[0] !== "list-finding-updates")
+            return mockWorkbench(args, input);
+          const cursor = Number(args[args.indexOf("--after-cursor") + 1]);
+          reads.push(cursor);
+          return {
+            scanId: "scan_example_001",
+            hasMore: false,
+            nextCursor: 1,
+            updates:
+              cursor === 0
+                ? [
+                    {
+                      cursor: 1,
+                      kind: "reviewed",
+                      findingId: "reviewed-finding",
+                      title: "Reviewed finding",
+                      severity: "low",
+                      summary: "Reviewed",
+                      validation: "Source review",
+                      locations: [],
+                    },
+                  ]
+                : [],
+          };
+        },
+        createCodex: codexFactory(async () => {
+          expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
+          throw new Error("Synthetic scan ended");
+        }),
+      });
+      await expect(
+        client.run(repository, {
+          mode: kind === "deep" ? "deep" : "standard",
+          target,
+          onFindingUpdate,
+          onWarning,
+        }),
+      ).rejects.toThrow("Synthetic scan ended");
+      expect([...new Set(reads)]).toEqual(supported ? [0, 1] : []);
+      expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
+      if (version === "unreadable")
+        expect(onWarning).toHaveBeenCalledWith(
+          expect.stringContaining("Could not read live finding updates"),
+        );
     },
   );
 
@@ -2381,7 +2483,10 @@ await import(pathToFileURL(process.argv[1]));
       } else {
         expect(receipt).toBeDefined();
       }
-      yield* completedEvents();
+      yield { type: "thread.started", thread_id: "thread-1" };
+      const file = receipt ? "after.ts" : "before.ts";
+      yield completedCommand(`type "${join(root, "Repository", file)}"`, "");
+      yield completedTurn();
     });
     const gitBindings = new Set<string | undefined>();
     await using client = new TestClient(
@@ -2428,6 +2533,16 @@ await import(pathToFileURL(process.argv[1]));
       onScanStarted,
     });
     expect(result.threadId).toBe("thread-1");
+    if (process.platform === "win32") {
+      const { live } = await readActivityPaths(
+        [codexHome],
+        result.manifest.scan.id,
+        { includeLive: true },
+      );
+      expect(
+        [...live.get(result.threadId)!.values()].flatMap((a) => a.paths),
+      ).toEqual(["before.ts"]);
+    }
     expect(onScanStarted).toHaveBeenCalled();
     expect(
       onWarning.mock.calls.map(([text, details]) => [text, details]),
@@ -2815,6 +2930,7 @@ await import(pathToFileURL(process.argv[1]));
   test("keeps hosted executor progress authoritative", async () => {
     const { repository, codexHome, scanDir } = await scanDirectories();
     const updates: ScanProgress[] = [];
+    const findingReads: string[] = [];
     const savedProgress = Promise.withResolvers<JsonObject>();
     await using client = new TestClient(
       {
@@ -2826,6 +2942,7 @@ await import(pathToFileURL(process.argv[1]));
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input) => {
+          if (args[0] === "list-finding-updates") findingReads.push(args[0]);
           if (args[0] === "register-cli-scan") {
             return { ...mockScanRegistration(args, input), scopeFileCount: 8 };
           }
@@ -2866,8 +2983,10 @@ await import(pathToFileURL(process.argv[1]));
     await expect(
       client.run(repository, {
         onProgress: (progress) => updates.push(progress),
+        onFindingUpdate: mock(),
       }),
     ).rejects.toThrow("hosted execution failed");
+    expect(findingReads).toEqual([]);
     expect(
       updates.map(({ phase, filesCompleted }) => [phase, filesCompleted]),
     ).toEqual([

@@ -67,11 +67,17 @@ Reaching a configured scan cost limit is a stopped outcome, including when Deep 
 
 Optional `scan.warnings` records run-level diagnostics available when the bundle is first sealed. SARIF exports include these messages alongside deferred-task reasons in `toolExecutionNotifications`; warnings do not change `executionSuccessful`, which follows `scan.status`. Missing or empty warnings add no notifications. Existing sealed bundles remain unchanged, and export or publication warnings discovered afterward remain separate operation diagnostics.
 
+Standard and Deep scans can warn when an in-scope finding location or code evidence path is missing, or when a line range extends past the end of a source file. The workbench checks the selected findings before sealing when it can verify the original checkout. The findings stay in the report. Review the cited file and range before acting on a warning. An absence of warnings does not verify quoted text or establish that a finding is valid.
+
 ### Stopped Result Recovery
 
 To validate and republish retained checkpoints for a failed, non-canceled workbench scan, run the [`recover-scan-results` command](skill-runtime.md) with the affected scan ID.
 
 Recovery can add only checkpoints that pass the stopped-scan source-integrity checks. It is not available for running, completed, or canceled scans. After cancellation, the owning continuation may retry publication only from the source set frozen at cancellation through `preserve-scan-results`; it cannot admit later checkpoints.
+
+A Deep scan with a separate `coverage.json` can stop after its findings are prepared but before they appear in scan history. Keep the original scan directory and workbench database together. If a required file changed, restore its exact original bytes before retrying publication. A canceled scan can only republish the original selection.
+
+Older workbenches recorded the reviewed surface count without a manifest digest for this layout. For a still-running scan, the workbench records the digest on the first verified resume or when the scan stops. Changes made before that point cannot be distinguished from the original files if all checksums were replaced together. A previously canceled scan with no saved selection cannot acquire one later.
 
 ## Target Snapshots
 

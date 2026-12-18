@@ -6,6 +6,10 @@ import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
 import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import {
+  validateExternalEvidence,
+  type ExternalImportTarget,
+} from "./external-import-contract.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
@@ -278,6 +282,12 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
+/** A scanner may omit a line. An end line also needs a valid start. */
+export function locationLine(value: unknown, start: number | null = 1) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return start !== null && value >= start ? value : null;
+}
+
 /** Paths that cannot be attributed to a repository stay in original evidence. */
 export function relativePath(value: unknown): string | null {
   const path = text(value)?.replaceAll("\\", "/");
@@ -504,8 +514,7 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
   };
 }
 
-/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
-export function directSarifLocation(location: unknown, label: string) {
+export function physicalSarifLocation(location: unknown, label: string) {
   const physical = record(
     record(location, label)["physicalLocation"] ?? {},
     "Physical location",
@@ -514,6 +523,32 @@ export function directSarifLocation(location: unknown, label: string) {
     physical["artifactLocation"] ?? {},
     "Artifact location",
   );
+  return { physical, artifact };
+}
+
+export function directSarifArtifactPath(
+  { index, uri, uriBaseId }: SarifObject,
+  semgrepRun?: SarifObject,
+) {
+  if (index !== undefined) return null;
+  if (uriBaseId === undefined) {
+    const label = semgrepRun ? "Semgrep artifact URI" : "SARIF artifact URI";
+    return decodeURIComponent(requiredText(uri, label));
+  }
+
+  // Native Semgrep and OpenGrep emit literal paths under an implicit %SRCROOT%.
+  if (uriBaseId !== "%SRCROOT%" || !semgrepRun) return null;
+  const bases = record(
+    semgrepRun["originalUriBaseIds"] ?? {},
+    "SARIF URI bases",
+  );
+  if (bases[uriBaseId] !== undefined) return null;
+  return requiredText(uri, "Semgrep artifact URI");
+}
+
+/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
+export function directSarifLocation(location: unknown, label: string) {
+  const { physical, artifact } = physicalSarifLocation(location, label);
   if (artifact["index"] !== undefined || artifact["uriBaseId"] !== undefined)
     return;
   return { physical, uri: text(artifact["uri"]) };
@@ -685,12 +720,32 @@ export function appendFinding(
   }
 }
 
+/** Validate each scanner projection only after resolving ambiguous source identities. */
+export function normalizeScannerFindings<T>(
+  records: T[],
+  project: (
+    record: T,
+    id: string,
+  ) => Pick<ExternalFinding["evidence"], "title" | "severity">,
+  identify: (record: T) => string,
+  target: ExternalImportTarget,
+  options?: Pick<ExternalFindings, "report">,
+): ExternalFindings {
+  return normalizeRecords(
+    records,
+    (row, id) => validateExternalEvidence(project(row, id), target),
+    identify,
+    target,
+    options,
+  );
+}
+
 /** Exclude every colliding record: choosing the first could overwrite another occurrence. */
 export function normalizeRecords<T>(
   records: T[],
   projectEvidence: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
-  target: "local" | "cloud" = "cloud",
+  target: ExternalImportTarget = "cloud",
   options: Pick<ExternalFindings, "report"> = {},
 ): ExternalFindings {
   const result: ExternalFindings = {

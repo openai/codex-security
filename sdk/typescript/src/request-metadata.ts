@@ -12,6 +12,7 @@ interface RequestContextOptions {
   attemptId?: string;
   parentAttemptId?: string;
   mode?: ScanMode;
+  patchMode?: "standard" | "multi-pass";
   /** False when this caller leaves provider selection to native config layers. */
   providerResolved?: boolean;
 }
@@ -49,6 +50,9 @@ export function codexSecurityRequestContext(
     ...(context.mode === undefined
       ? {}
       : { codex_security_scan_mode: context.mode }),
+    ...(context.command === "patch"
+      ? { codex_security_patch_mode: context.patchMode ?? "standard" }
+      : {}),
   }) as Readonly<Record<string, string>>;
   return Object.freeze({
     metadata,
