@@ -28,7 +28,13 @@ async function fixture(environment?: NodeJS.ProcessEnv) {
     write: (report: unknown) => writeFile(file, JSON.stringify(report)),
     resolve: (provider: Input["provider"], options: Partial<Input> = {}) =>
       resolveScannerDefaults(
-        { file, checkout: local.repository, provider, ...options },
+        {
+          target: "local",
+          file,
+          checkout: local.repository,
+          provider,
+          ...options,
+        },
         { environment: local.environment },
       ),
   };
@@ -241,6 +247,7 @@ test("source mappings require explicit consent and protected user state", async 
     "--source-key",
   );
   const select = {
+    target: "local" as const,
     file: f.file,
     checkout: f.repository,
     provider: "wiz" as const,
