@@ -17,12 +17,12 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import type { WorkflowState } from "../src/finding-workflow.js";
 import { TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("telemetry-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "telemetry-");
 
 type Dependencies = Parameters<typeof TestClient.withDependencies>[0];
 function trackedClient(
@@ -65,6 +65,19 @@ test("journals early failures without copying target paths or diagnostic text", 
   expect(JSON.stringify(saved.events)).not.toContain(
     "missing-synthetic-repository",
   );
+});
+
+test("SDK patch receipts include the mode even when input validation fails", async () => {
+  const root = await temporaryDirectory();
+  await using client = trackedClient({ CODEX_SECURITY_STATE_DIR: root });
+  await expect(
+    client.patch({ repositoryPath: join(root, "missing"), finding: "issue" }),
+  ).rejects.toThrow();
+  const { events } = await readOperationTelemetry(root);
+  expect(events).toMatchObject([
+    { type: "attempt_started", command: "patch", mode: "standard" },
+    { type: "attempt_finished", command: "patch", mode: "standard" },
+  ]);
 });
 
 test.each(["scan", "validate", "policy"] as const)(
@@ -183,8 +196,12 @@ test.each([2, 0, undefined])(
           id: "synthetic-workflow",
           scanId: manifest.scan.id,
           scanDir,
-          stages: { scan: { status: "completed" } },
-        },
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "pending" },
+            dedupe: { status: "pending" },
+          },
+        } satisfies WorkflowState,
       }),
     });
 

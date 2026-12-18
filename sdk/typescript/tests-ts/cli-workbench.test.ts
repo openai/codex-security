@@ -233,6 +233,7 @@ describe("CLI workbench", () => {
 
   test.each([
     { args: [], count: "2", beforeId: "previous" },
+    { args: ["--skip-model"], count: "2", beforeId: "previous" },
     { args: ["baseline"], count: "1", beforeId: "baseline" },
   ])(
     "selects the latest completed scans in this repository for compare $args",
@@ -264,8 +265,9 @@ describe("CLI workbench", () => {
           beforeId,
           "--after-scan-id",
           "latest",
-          "--include-matching-inputs",
-          "if-missing",
+          ...(args[0] === "--skip-model"
+            ? []
+            : ["--include-matching-inputs", "if-missing"]),
         ],
       ]);
     },
@@ -530,6 +532,9 @@ describe("CLI workbench", () => {
   });
 
   test.each([
+    [["compare", "--skip-model", "--force"], "cannot be combined"],
+    [["compare", "--skip-model", "--model", "m"], "cannot be combined"],
+    [["compare", "--skip-model", "--effort", "high"], "cannot be combined"],
     [["match", "before"], "requires two scan identifiers"],
     [["match", "--all=false"], "requires two scan identifiers"],
     [["match", "--all", "before"], "does not accept scan identifiers"],
@@ -587,7 +592,7 @@ describe("CLI workbench", () => {
       const files = ["~/source.ts", "~name", "nested/~", "with space"];
       for (const file of files)
         await writeFile(join(repository, file), "synthetic source\n");
-      const paths = ["~", ...files, "."];
+      const paths: [string, ...string[]] = ["~", ...files, "."];
       const target = await normalizeTarget(
         repository,
         paths.map((path) => `./${path}`),
@@ -700,6 +705,43 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
+  test("a rerun rejects a malformed parent identifier before launching", async () => {
+    const onRun = mock();
+    expect(
+      await historyError(["scans", "rerun", "saved"], {
+        onWorkbench: () => ({ ...savedRecipe(), scanId: 42 }),
+        onRun,
+      }),
+    ).toContain("invalid scan rerun context");
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  const inconsistentTargets: Array<[JsonObject, string]> = [
+    [{ kind: "paths", paths: [] }, "invalid target"],
+    [{ kind: "repository", paths: ["src"] }, "invalid target"],
+    [{ kind: "refs", paths: ["src"], base: "HEAD~" }, "invalid target"],
+    [{ kind: "working_tree", paths: ["src"] }, "invalid target"],
+    [{ kind: "paths", paths: [""] }, "invalid paths"],
+    [{ kind: "refs", paths: [], base: 17 }, "invalid Git base"],
+    [
+      { kind: "refs", paths: [], base: "main", headRef: false },
+      "invalid Git head",
+    ],
+  ];
+  test.each(inconsistentTargets)(
+    "rejects inconsistent saved scopes before rerunning %j",
+    async (target, message) => {
+      const saved = savedRecipe({}, target);
+      const onRun = mock();
+      const error = await historyError(["scans", "rerun", saved.scanId], {
+        onRun,
+        onWorkbench: () => saved,
+      });
+      expect(error).toContain(message);
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
   test("reruns legacy targets with original names, refs before SHAs, and no approvals", async () => {
     const cases: Array<[JsonObject, ScanOptions["target"]]> = [
       [{ kind: "paths", paths: ["~\\source.ts"] }, ["./~\\source.ts"]],

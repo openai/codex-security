@@ -4,7 +4,9 @@ import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
 import {
+  draftApi,
   draftFixture,
   fixture,
   interruptDraftWrite,
@@ -67,7 +69,7 @@ function sameFindings(
 }
 
 // Publish the same revisions normally and with interrupted writes. A worker's
-// normal result passes through parent publication before Python finalization.
+// normal result passes through parent publication before finalization.
 async function revisions(t: TestContext, layout: "parent" | "worker") {
   const { normal, recovered, recover } = await recoveryPair(
     t,
@@ -902,7 +904,8 @@ test("worker binding keeps anonymous reports independent despite shared owner me
   for (const id of ["a", "b"]) {
     const w = await worker(recovered, id);
     await w.writeFindings([candidate("Review", "shared", "discovery")]);
-    rows.push(...(await saved(w)));
+    assert.equal((await saved(w))[0].provenance.workerId, "discovery");
+    rows.push(...(await fromWorker(w, id)));
     workers.push(savedWorker(w.root, id));
   }
   await normal.writeFindings(rows);
@@ -921,12 +924,18 @@ test("a bound worker revises its own owner alias on an authored report", async (
     await published.writeFindings([row]);
     await w.checkpoint(w.findingsDraft([row]));
   }
-  await normal.writeFindings(await saved(published));
+  const { input } = await draftApi.recoverSavedDraft(
+    { ...w.context, scanRoot: recovered.root },
+    [],
+  );
+  assert.equal(input.findings[0].provenance.workerId, "revised");
+  assert.deepEqual(input.findings, await saved(published));
+  await normal.writeFindings(await fromWorker(published));
   const [row] = sameFindings(
     await recover({ workers: [savedWorker(w.root)] }),
     1,
   );
-  assert.equal(row!.workerMetadata, "revised");
+  assert.equal(row!.workerMetadata, "reviewer");
 });
 
 test("enriching an unowned checkpoint with its local worker ID cannot join separate workers", async (t) => {
@@ -1413,4 +1422,224 @@ test("attempt order excludes a future-dated archive before comparing the current
   await dateDraftFiles(current.root, 100);
   await dateDraftFiles(archived.root, 300);
   await check("Parent");
+});
+
+const rejection = {
+  id: "review",
+  candidateId: "shared",
+  label: "Rejected candidate",
+  disposition: "rejected",
+  receiptRefs: [],
+};
+
+// Unlike a loose checkpoint, a selected checkpoint advances the worker head.
+function selectedCheckpoint(w: DraftFixture) {
+  return (input: ReturnType<typeof w.findingsDraft>) =>
+    draftApi.saveScanDraftCheckpoint(w.context, input);
+}
+
+for (const moved of [false, true])
+  test(`a partial worker revision respects the selected paths, moved=${moved}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    // Older workers received "." when the host selected multiple files.
+    (
+      normal.context.targetContract!.scope as Record<string, unknown>
+    ).requiredIncludePaths = ["src/example.py", "src/sibling.py"];
+    const w = await worker(recovered);
+    const first = assessment("high", "First");
+    const revision = {
+      ...first,
+      summary: "Revised",
+      locations: [
+        { path: moved ? "outside.py" : "src/example.py", startLine: 2 },
+      ],
+    };
+    const extra = candidate("Independent", "other");
+    const save = selectedCheckpoint(w);
+    await save(w.findingsDraft([first]));
+    await dateDraftFiles(w.root, 100);
+    await save(w.findingsDraft([revision, extra]));
+    const expected = moved ? first : revision;
+    await normal.writeFindings([expected, extra], { complete: true });
+    const result = await recover({ workers: [savedWorker(w.root)] });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Independent",
+      "Review",
+    ]);
+    const selected = result.recovered.find(
+      (row) => row.candidateId === "shared",
+    );
+    assert.equal(selected?.summary, expected.summary);
+    assert.deepEqual(selected?.locations, expected.locations);
+    if (moved) assert.match(String(result.warnings), /out-of-scope/);
+    else assert.deepEqual(result.warnings, []);
+  });
+
+for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
+  test(`a selected rejection needs its referenced receipt, receipt=${receipt}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(
+      recovered,
+      "artifacts/deep_discovery/reviewer/output",
+    );
+    w.context.scanRoot = recovered.root;
+    const extra = candidate("Independent", "other");
+    const succeeded = receipt === "deleted";
+    const save = succeeded ? w.write : selectedCheckpoint(w);
+    await save(w.findingsDraft([candidate("Reported")]));
+    await dateDraftFiles(w.root, 100);
+    const ref = "artifacts/review.txt";
+    const dir = receipt === "shared" ? recovered.root : w.root;
+    if (receipt !== "missing") {
+      await mkdir(path.join(dir, "artifacts"), { recursive: true });
+      await writeFile(path.join(dir, ref), "Verified rejection.");
+    }
+    // A surface ID alone cannot reject the candidate with that ID.
+    const surface =
+      receipt === "generic"
+        ? reviewSurface("shared", "General review", "rejected", [ref])
+        : { ...rejection, receiptRefs: [ref] };
+    await save({
+      ...w.draft({ surfaces: [surface] }, true),
+      findings: [extra],
+    });
+    if (succeeded) await rm(path.join(dir, ref));
+    await normal.writeFindings([extra], { complete: true });
+    const status = succeeded ? "succeeded" : "canceled";
+    const result = await recover({
+      workers: [savedWorker(w.root, "reviewer", status)],
+    });
+    const unavailable = receipt === "missing" || receipt === "deleted";
+    assert.deepEqual(
+      result.recovered.map((row) => row.title).sort(),
+      unavailable || receipt === "generic"
+        ? ["Independent", "Reported"]
+        : ["Independent"],
+    );
+    if (receipt === "generic") {
+      const rows = result.recoveredCoverage.surfaces as {
+        disposition: string;
+      }[];
+      assert.ok(rows.some((row) => row.disposition === "rejected"));
+    }
+    if (unavailable)
+      assert.match(String(result.warnings), /missing scan artifact/);
+    else assert.deepEqual(result.warnings, []);
+  });
+
+for (const reject of [true, false]) {
+  test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    const report = candidate("Accepted");
+    const extra = candidate("Independent", "other");
+    await w.writeFindings([report], { complete: true });
+    await dateDraftFiles(w.root, 100);
+    const surfaces = reject ? [rejection] : [];
+    await w.checkpoint({ ...w.draft({ surfaces }, true), findings: [extra] });
+    await normal.writeFindings([report, extra], { complete: true });
+    const results = await recover({
+      workers: [savedWorker(w.root, "reviewer", "succeeded")],
+    });
+    assert.deepEqual(results.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+    ]);
+  });
+}
+
+for (const interrupted of [false, true])
+  test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    await w.writeFindings([candidate("Rejected")]);
+    const reject = () => w.finishReview({ surfaces: [rejection] });
+    if (interrupted) await interruptDraftWrite(w.findingsPath, reject);
+    else await reject();
+    await dateDraftFiles(w.root, 100);
+    const extra = candidate("Independent", rejection.id);
+    await w.checkpoint(
+      w.findingsDraft([candidate("Rejected"), extra], { complete: true }),
+    );
+    await normal.writeFindings([extra], { complete: true });
+    const result = await recover({ workers: [savedWorker(w.root)] });
+    assert.deepEqual(
+      result.recovered.map((row) => [row.title, row.candidateId]),
+      [["Independent", rejection.id]],
+    );
+  });
+
+test("a selected report sharing a surface ID does not undo a loose rejection of another candidate", async (t) => {
+  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const w = await worker(recovered);
+  const report = candidate("Accepted", rejection.id);
+  await w.writeFindings([report], { complete: true });
+  await dateDraftFiles(w.root, 100);
+  await w.checkpoint(w.findingsDraft([candidate("Rejected")]));
+  await dateDraftFiles(w.root, 200, true);
+  await w.checkpoint(w.draft({ surfaces: [rejection] }, true));
+  await normal.writeFindings([report], { complete: true });
+  const result = await recover({ workers: [savedWorker(w.root)] });
+  assert.deepEqual(
+    result.recovered.map((row) => [row.title, row.candidateId]),
+    [["Accepted", rejection.id]],
+  );
+});
+
+test("a worker rejection only consumes evidence for its explicit candidate", async (t) => {
+  const w = await fixture(t, "worker");
+  await w.writeFindings([
+    candidate("Independent", rejection.id),
+    candidate("Rejected"),
+  ]);
+  await w.finishReview({ surfaces: [rejection] });
+  assert.deepEqual(
+    (await saved(w)).map((row) => row.title),
+    ["Independent"],
+  );
+  assert.equal((await w.read()).surfaces[0].finding.title, "Rejected");
+});
+
+test("a rejection cannot borrow deferred evidence from a candidate named after its surface", async (t) => {
+  const w = await fixture(t, "worker");
+  const pending = {
+    id: "pending",
+    candidateId: rejection.id,
+    reason: "Review remains.",
+    candidate: { title: "Independent" },
+  };
+  await w.writeReviewState({ deferred: [pending] });
+  await w.finishReview({ surfaces: [rejection] });
+  const review = await w.read();
+  assert.deepEqual(review.deferred, [pending]);
+  assert.equal(review.surfaces[0].candidate, undefined);
+});
+
+test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
+  const rows = [
+    undefined,
+    "saved",
+    undefined,
+    "saved-2",
+    "saved",
+    undefined,
+  ].map((instance) => ({
+    ruleId: "example",
+    title: "Example",
+    identity: { anchor: "anchor", ...(instance && { instance }) },
+    provenance: { workerId: "reviewer" },
+  }));
+  const snapshot = structuredClone(rows);
+  const result = draftApi.buildFindings(rows, "deep");
+  assert.deepEqual(rows, snapshot);
+  assert.deepEqual(
+    result.map((row: (typeof rows)[number]) => row.identity.instance),
+    [undefined, "saved", "saved-3", "saved-2", "saved-4", "saved-5"],
+  );
+  for (const index of [2, 4, 5])
+    assert.deepEqual(
+      result[index].provenance.preservedIdentity,
+      rows[index].identity,
+    );
+  assert.deepEqual(draftApi.buildFindings(rows, "standard"), snapshot);
 });

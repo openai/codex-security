@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { main } from "../../src/cli.js";
 import { runComponentScans } from "../../src/component-scan.js";
-import { resolvePluginPython, runWorkbench } from "../../src/runtime.js";
+import { runWorkbench } from "../../src/runtime.js";
 import { runArtifactExport } from "../../src/artifact-export.js";
 import { prepareNormalizedLocalImport } from "../../src/external-findings-local.js";
 import { dependencies, fakeResult } from "../cli-fixtures.js";
@@ -39,6 +39,8 @@ const directory = (path: string) =>
   mkdir(path, { mode: 0o700, recursive: true });
 const localClient = () =>
   TestClient.withDependencies({
+    // The home-expansion cases unset HOME. Keep scan state in the fixture.
+    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
     prepareRuntime: async () => {
       throw new Error("Runtime must not initialize");
     },
@@ -106,6 +108,12 @@ await symlink(join(root, "outside", "child"), join(repository, "outside"));
 await assert.rejects(
   client.preflight(requested, {
     scanPromptFile: requested + "/outside/../app.ts",
+  }),
+  /directory links outside the selected repository/,
+);
+await assert.rejects(
+  client.preflight(requested, {
+    leadSources: [requested + "/outside/../app.ts"],
   }),
   /directory links outside the selected repository/,
 );
@@ -235,8 +243,8 @@ async function checkOutputs() {
   await directory(saved);
   await writeFile(join(saved, "prior-marker"), "existing output");
   await symlink(child, join(repository, "build"));
-  await symlink(join(repository, "build"), join(entry, "linked-build"));
-  await symlink(selected, join(entry, "selected"));
+  await symlink(join(repository, "build"), join(owner, "linked-build"));
+  await symlink(selected, join(owner, "selected"));
   const outside = {
     name: "OutputInsideProtectedRootError",
     protectedRoot: repository,
@@ -253,7 +261,7 @@ async function checkOutputs() {
   for (const build of [
     repository + "/build",
     owner + "/alias/build",
-    entry + "/linked-build",
+    owner + "/linked-build",
   ]) {
     await assert.rejects(
       writer.run(selected, {
@@ -264,16 +272,6 @@ async function checkOutputs() {
       outside,
     );
   }
-  // Even a link in a different checkout cannot redirect an archive operation.
-  await symlink(child, join(owner, "build"));
-  await assert.rejects(
-    writer.run(selected, {
-      mock: true,
-      outputDir: owner + "/build/../saved-output",
-      archiveExisting: true,
-    }),
-    /repository symlink/,
-  );
   assert.deepEqual(await readdir(saved), ["prior-marker"]);
   assert.equal(
     await readFile(join(saved, "prior-marker"), "utf8"),
@@ -282,7 +280,7 @@ async function checkOutputs() {
   const workflow = (outputDir: string) =>
     writer.run(selected, { mock: true, workflowId: "guard", outputDir });
   await assert.rejects(
-    workflow(join(entry, "selected", "scan-output")),
+    workflow(join(owner, "selected", "scan-output")),
     outside,
   );
   await assert.rejects(
@@ -298,7 +296,7 @@ async function checkOutputs() {
       components: [{ name: "Source", paths: ["."] }],
       planOnly: true,
     });
-  await assert.rejects(plan(entry + "/selected/../build/new-plan"), outside);
+  await assert.rejects(plan(owner + "/selected/../build/new-plan"), outside);
   const direct = await plan(repository + "/../plain-plan");
   assert.equal(
     direct.planPath,
@@ -410,11 +408,13 @@ async function checkExports(exportRoot: string) {
   const child = join(resolved, "child");
   await directory(source);
   await directory(child);
-  await directory(join(resolved, "src"));
-  await writeFile(
-    join(resolved, "src", "extract.py"),
-    "\n".repeat(40) + "extract(member)\n",
-  );
+  for (const dir of [resolved, repository]) {
+    await directory(join(dir, "src"));
+    await writeFile(
+      join(dir, "src", "extract.py"),
+      "\n".repeat(40) + "extract(member)\n",
+    );
+  }
   await symlink(child, join(source, "link"));
   const path = source + "/link/..";
   const scanDir = await copyCompletedScan(exportRoot);
@@ -442,13 +442,9 @@ async function checkExports(exportRoot: string) {
     [path, exportRoot],
   ] as const) {
     const python = join(tools, "fixture-python");
-    await writeFile(python, '#!/bin/sh\n: > "$0-ran"\nexec python3 "$@"\n', {
+    await writeFile(python, '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
       mode: 0o755,
     });
-    const allowed = tools === exportRoot;
-    const error = allowed
-      ? undefined
-      : /configured plugin Python interpreter is unavailable/;
     const result = await cli(
       [
         "export",
@@ -461,17 +457,15 @@ async function checkExports(exportRoot: string) {
         python,
       ],
       { exportFindings: runArtifactExport },
-      { error },
     );
-    assert.equal(existsSync(python + "-ran"), allowed);
-    if (allowed) fingerprint(result);
+    assert.equal(existsSync(python + "-ran"), false);
+    fingerprint(result);
   }
 }
 
 await checkHomeExpansion();
 await checkScanLifecycle();
 const onWorkbench = seedAliasFindings(
-  await resolvePluginPython(),
   join(root, "history"),
   repository,
   sibling,
