@@ -13,6 +13,8 @@
     "    SELECT version, CASE",
     "        WHEN version = 83 AND name = 'stabilize macOS repository generations'",
     "            THEN 'UPDATE schema_migrations SET version = 91'",
+    "        WHEN version = 84 AND name = 'remember native dependency review opt-in'",
+    "            THEN 'UPDATE schema_migrations SET version = 86'",
     "        WHEN version IN (73, 80, 83) AND name = 'retain fixed revisions for finding triage decisions'",
     "            THEN 'UPDATE schema_migrations SET version = 89'",
     "        WHEN version IN (81, 84) AND name = 'keep triage revisions consistent with recorded decisions'",

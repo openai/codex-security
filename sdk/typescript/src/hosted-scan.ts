@@ -364,11 +364,7 @@ export async function runHostedScanInternal(
   );
   try {
     const { baseRevision, revision } = context;
-    let targetWarning: string | undefined;
     const result = await client.run(context.repository, {
-      onWarning(warning, details) {
-        if (details?.kind === "target_changed") targetWarning ??= warning;
-      },
       target: baseRevision
         ? DiffTarget.refs({ base: baseRevision, head: revision })
         : context.scope.paths[0] === "."
@@ -401,7 +397,6 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
-    if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {

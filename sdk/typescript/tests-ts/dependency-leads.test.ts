@@ -1,5 +1,12 @@
 import { expect, mock, test } from "bun:test";
-import { mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
@@ -11,6 +18,7 @@ import {
   resolveDependencies,
   type DependencyResolution,
 } from "../src/dependency-tools.js";
+import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
@@ -47,7 +55,7 @@ test("matches active OSV advisories at every severity for affected releases only
       },
     ],
   };
-  const { matches, alerts } = await matchDependencies(
+  const { matches, alerts, advisories } = await matchDependencies(
     [pin, { ...pin, version: "v2.0.0" }],
     new AbortController().signal,
     async () =>
@@ -63,6 +71,15 @@ test("matches active OSV advisories at every severity for affected releases only
   );
 
   expect(matches).toEqual([pin]);
+  expect(advisories.map(({ record }) => record.id).sort()).toEqual([
+    "GO-2099-1234",
+    "LOW",
+    "MODERATE",
+    "UNRATED",
+  ]);
+  for (const { entries } of advisories) {
+    expect(entries.flatMap((entry) => entry.pins)).toEqual([pin]);
+  }
   const source = "vendor/example.org/codec/codec.go";
   const results = alerts(new Map([[pin, source]]));
   expect(results.map((r) => r.ruleId).sort()).toEqual([
@@ -581,4 +598,80 @@ test("reads exact module cache releases, ignoring external projects and their lo
       expect(await owned("example.org/!codec@v2.0.0/lib/main.go")).toBeFalse();
     }
   }
+});
+
+test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
+  await using target = await scopedTemporaryDirectory("native-checkout-");
+  await using output = await scopedTemporaryDirectory("native-scan-");
+  const scan = {
+    includeDependencies: true,
+    mode: "standard",
+    scope: ".",
+    progress: { status: "running" },
+    scanDir: output.path,
+    targetPath: target.path,
+    contract: {
+      scope: {
+        requiredIncludePaths: ["."],
+        requiredExcludePaths: ["excluded"],
+        filePaths: [],
+      },
+    },
+  };
+  for (const [name, prefix] of [
+    ["codec", ""],
+    ["other", "excluded/"],
+  ] as const) {
+    await writeFixture(
+      target.path,
+      prefix + "node_modules/" + name + "/package.json",
+      JSON.stringify({ name, version: "1.0.0" }),
+    );
+  }
+  await writeJson(join(target.path, "package-lock.json"), {
+    packages: { "node_modules/missing": { version: "1.0.0" } },
+  });
+  const request = mock(async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: ["codec", "other", "missing"].map((name) => ({
+        package: { ecosystem: "npm", name },
+        versions: ["1.0.0"],
+      })),
+    }),
+  );
+  const signal = new AbortController().signal;
+  for (const patch of [
+    { mode: "deep" },
+    { scope: "subdir" },
+    { includeDependencies: false },
+  ]) {
+    await expect(
+      prepareDependencyReview({ ...scan, ...patch }, signal, request),
+    ).rejects.toThrow();
+  }
+  expect(request).not.toHaveBeenCalled();
+  await prepareDependencyReview(scan, signal, request);
+  await prepareDependencyReview(scan, signal, request);
+  expect(request).toHaveBeenCalledTimes(1);
+  const dir = join(output.path, "dependency-review");
+  expect(await readJson(join(dir, "index.json"))).toMatchObject({
+    versions: 2,
+    matched: 2,
+    missing: [expect.objectContaining({ name: "missing" })],
+    index: [{ key: "npm:codec", file: "1.jsonl", records: 1 }],
+  });
+  const row = JSON.parse(await readFile(join(dir, "1.jsonl"), "utf8"));
+  expect(row.entries[0].pins[0].locations).toEqual([
+    "node_modules/codec/package.json",
+  ]);
+  await using failed = await scopedTemporaryDirectory("native-failed-");
+  await prepareDependencyReview(
+    { ...scan, scanDir: failed.path },
+    signal,
+    async () => new Response(null, { status: 503 }),
+  );
+  expect(
+    await readJson(join(failed.path, "dependency-review", "index.json")),
+  ).toMatchObject({ error: expect.stringContaining("503") });
 });
