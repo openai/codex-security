@@ -142,6 +142,7 @@ const invocation = z
     inputBase64: z.base64().optional(),
     confirmOutput: z.boolean().optional(),
     streamFindingPages: z.boolean().optional(),
+    findingIdentifiers: z.array(z.string()).optional(),
     configuredState: z.string().optional(),
   })
   .refine(
@@ -282,7 +283,7 @@ export async function workbenchCli(
   )
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),
-      payload,
+      { ...payload, identifiers: request.findingIdentifiers },
       emitPage,
     );
   return dispatchWorkbench(command, stateDirectory, payload);
