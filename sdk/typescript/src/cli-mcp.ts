@@ -1,13 +1,19 @@
-import { isDeepStrictEqual } from "node:util";
-import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
-import { isConfigTable, parseCodexSettings } from "./config.js";
+import { editJsonServer, editMcpConfig } from "./cli-mcp-config.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
@@ -85,15 +91,20 @@ async function ampSettings(
   cliName: string,
   config: McpServerConfig,
 ) {
-  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
-  if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
+  const text = (await readSettings(path)) ?? "{}";
+  const settings: unknown = JSON.parse(text);
+  assertUniqueJsonKeys(text);
+  if (
+    !isRecord(settings) ||
+    (Object.hasOwn(settings, "amp.mcpServers") &&
+      !isRecord(settings["amp.mcpServers"]))
+  )
     throw new Error(`Invalid Amp settings in ${path}.`);
-  const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
-  settings["amp.mcpServers"] = {
-    ...servers,
-    [cliName]: config.url ? { url: config.url } : config,
-  };
-  return JSON.stringify(settings, null, 2) + "\n";
+  return editJsonServer(
+    text,
+    ["amp.mcpServers", cliName],
+    config.url ? { url: config.url } : config,
+  );
 }
 
 async function checkProjectConfig(root: string, file: string) {
@@ -116,50 +127,6 @@ async function checkProjectConfig(root: string, file: string) {
         `Project configuration must be a regular file with one link: ${path}`,
       );
   }
-}
-
-// Keep server preferences independent of the selected transport.
-async function registerCodexServer(
-  path: string,
-  name: string,
-  launcher: unknown,
-) {
-  const text = await readSettings(path);
-  const settings = parseCodexSettings(text ?? "");
-  const servers = settings["mcp_servers"] ?? {};
-  if (!isConfigTable(servers))
-    throw new Error(`Invalid Codex MCP settings in ${path}.`);
-  const previous = servers[name] ?? {};
-  if (!isConfigTable(previous) || !isRecord(launcher))
-    throw new Error(`Invalid Codex MCP server in ${path}.`);
-  // Codex infers the transport and allows an empty argument list to be omitted.
-  const transport = (server: Record<string, unknown>) => ({
-    type: server["type"] ?? (server["url"] ? "http" : "stdio"),
-    url: server["url"],
-    command: server["command"],
-    args: server["args"] ?? [],
-  });
-  if (isDeepStrictEqual(transport(previous), transport(launcher))) return;
-  const retained: Record<string, unknown> = {};
-  for (const key of [
-    "enabled",
-    "required",
-    "enabled_tools",
-    "disabled_tools",
-    "tools",
-    "default_tools_approval_mode",
-    "startup_timeout_sec",
-    "startup_timeout_ms",
-    "tool_timeout_sec",
-  ]) {
-    if (Object.hasOwn(previous, key)) retained[key] = previous[key];
-  }
-  const updated = {
-    ...settings,
-    mcp_servers: { ...servers, [name]: { ...retained, ...launcher } },
-  };
-  if (text === null) await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, stringify(updated), { mode: 0o600 });
 }
 
 export async function registerMcp(
@@ -231,21 +198,46 @@ export async function registerMcp(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
   }
+  // Prepare existing files before writing, including clients that share a file.
+  const staged = new Map<string, string>();
+  const edits = new Map<
+    AgentType,
+    { path: string; text: string; original: string | null }
+  >();
   for (const type of targets) {
     const agent = agents[type];
     if (!agent.supportedTransports.includes(config.type ?? "stdio"))
       throw new Error(
         `${agent.displayName} does not support this MCP transport.`,
       );
-    if (local) {
-      if (!agent.localConfigPath)
-        throw new Error(
-          `${agent.displayName} does not support project registration.`,
-        );
-      const path =
-        agent.resolveConfigPath?.(agent, { local, cwd }) ??
-        join(cwd, agent.localConfigPath);
-      await checkProjectConfig(cwd, path);
+    if (local && !agent.localConfigPath)
+      throw new Error(
+        `${agent.displayName} does not support project registration.`,
+      );
+    const path =
+      agent.resolveConfigPath?.(agent, { local, cwd }) ??
+      (local ? join(cwd, agent.localConfigPath!) : agent.configPath);
+    if (local) await checkProjectConfig(cwd, path);
+    const resolved = await realpath(path).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return path;
+      },
+    );
+    const original = staged.get(resolved) ?? (await readSettings(path));
+    if (type === "codex" || original !== null) {
+      const text = editMcpConfig(
+        original ?? "",
+        agent,
+        cliName,
+        config,
+        local,
+        path,
+      );
+      if (text !== undefined) {
+        staged.set(resolved, text);
+        edits.set(type, { path, text, original });
+      }
     }
   }
   const ampPath = join(ampDir, "settings.json");
@@ -254,19 +246,23 @@ export async function registerMcp(
     : undefined;
   const installed = [];
   for (const type of targets) {
-    const agent = agents[type];
-    if (type === "codex") {
-      await registerCodexServer(
-        local ? join(cwd, agent.localConfigPath!) : agent.configPath,
-        cliName,
-        agent.transformConfig(cliName, config),
-      );
-    } else {
-      const result = upsertServer(type, cliName, config, { local, cwd });
-      if (!result.success)
-        throw new Error(`${agent.displayName}: ${result.error}`);
+    const edit = edits.get(type);
+    if (edit) {
+      if (type === "fx") {
+        await chmod(dirname(edit.path), 0o700);
+        await chmod(edit.path, 0o600);
+      }
+      if (edit.original === null)
+        await mkdir(dirname(edit.path), { recursive: true });
+      if (edit.text !== edit.original)
+        await writeFile(edit.path, edit.text, { mode: 0o600 });
+      installed.push(agents[type].displayName);
+      continue;
     }
-    installed.push(agent.displayName);
+    const result = upsertServer(type, cliName, config, { local, cwd });
+    if (!result.success)
+      throw new Error(`${agents[type].displayName}: ${result.error}`);
+    installed.push(agents[type].displayName);
   }
   if (settings !== undefined) {
     await mkdir(ampDir, { recursive: true });
