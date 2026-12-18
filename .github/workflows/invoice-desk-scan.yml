@@ -19,7 +19,6 @@ permissions:
   contents: read
 
 env:
-  CODEX_SECURITY_VERSION: "0.1.30"
   INVOICE_DESK_MODEL: "gpt-5.6-sol"
   INVOICE_DESK_EFFORT: "high"
   INVOICE_DESK_MODE: "standard"
@@ -39,6 +38,7 @@ jobs:
     outputs:
       sha: ${{ steps.target.outputs.sha }}
       pr: ${{ steps.target.outputs.pr }}
+      version: ${{ steps.pin.outputs.version }}
       cache-hit: ${{ steps.cache.outputs.cache-hit }}
     steps:
       - name: Check out trusted workflow helpers
@@ -57,6 +57,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/invoice-desk-target.mjs
+      - name: Read the exact CLI version from the trusted release manifest
+        id: pin
+        run: |
+          version=$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' sdk/typescript/package.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "CODEX_SECURITY_VERSION=$version" >> "$GITHUB_ENV"
 
       # Populate only public package downloads, before any PR source or inference.
       - name: Restore CLI package download cache
@@ -99,6 +105,7 @@ jobs:
       contents: read
       pull-requests: read
     env:
+      CODEX_SECURITY_VERSION: ${{ needs.target.outputs.version }}
       SOURCE_SHA: ${{ needs.target.outputs.sha }}
       PR_NUMBER: ${{ needs.target.outputs.pr || '0' }}
 
@@ -110,10 +117,6 @@ jobs:
           path: trusted-workflow
           persist-credentials: false
       - *set-up-node-js
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - name: Restore CLI package download cache
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -121,6 +124,7 @@ jobs:
           path: ${{ runner.temp }}/invoice-desk-npm-cache/_cacache
           key: invoice-desk-npm-v1-${{ runner.os }}-${{ runner.arch }}-node24-cli${{ env.CODEX_SECURITY_VERSION }}
       - name: Install Codex Security outside the checkout
+        id: install
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
@@ -129,6 +133,14 @@ jobs:
             --ignore-scripts --no-audit --no-fund \
             --registry=https://registry.npmjs.org/ \
             "@openai/codex-security@$CODEX_SECURITY_VERSION"
+          if [[ -f "$RUNNER_TEMP/codex-security-cli/node_modules/@openai/codex-security/_bundled_plugin/scripts/workbench_db.py" ]]; then
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Python for older CLI releases
+        if: steps.install.outputs.legacy == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - name: Check out the exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -214,5 +226,4 @@ jobs:
             ${{ runner.temp }}/invoice-desk.sarif
             ${{ runner.temp }}/invoice-desk-scan/report.md
             ${{ runner.temp }}/invoice-desk-scan/scan-manifest.json
-            ${{ runner.temp }}/invoice-desk-scan/coverage.json
             ${{ runner.temp }}/invoice-desk-scan/findings.json

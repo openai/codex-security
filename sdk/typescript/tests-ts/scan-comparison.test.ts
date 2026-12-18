@@ -64,6 +64,11 @@ function selection<T extends JsonObject>(
   return { model_provider: id, model_providers: { [id]: definition } };
 }
 
+function writeConfig(home: string, config: JsonObject, profile?: string) {
+  const path = profile ? `${profile}.config.toml` : "config.toml";
+  return writeFile(join(home, path), stringify(config));
+}
+
 function comparisonOptions(
   home: string,
   codexOverrides: JsonObject = {},
@@ -185,11 +190,44 @@ function captureModel(home: string, ...responses: unknown[]) {
   return { launches, records, turn };
 }
 
+function comparisonWorkbench({
+  before,
+  after,
+  knownFindingGroups,
+}: ScanComparisonInput) {
+  const saved: ScanComparisonResult[] = [];
+  const workbench = mock(async (args: readonly string[], input?: string) => {
+    if (args[0] === "list-unmatched-scan-pairs") {
+      expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
+      return {
+        batches: [
+          {
+            afterScanId: "current",
+            afterFindings: after,
+            beforeScans: [{ scanId: "prior", findings: before }],
+            knownFindingGroups,
+          },
+        ],
+      };
+    }
+    expect(args.slice(0, 5)).toEqual([
+      "save-scan-comparison",
+      "--before-scan-id",
+      "prior",
+      "--after-scan-id",
+      "current",
+    ]);
+    saved.push(JSON.parse(input!));
+    return {};
+  });
+  return { saved, workbench };
+}
+
 async function complete(
   options: ReturnType<typeof comparisonOptions> &
     Pick<ScanComparisonOptions, "nativeProfile">,
 ) {
-  const saved: unknown[] = [];
+  const { saved, workbench } = comparisonWorkbench(pair);
   await matchCompletedScan({
     scanId: "current",
     repository: options.workingDirectory,
@@ -197,21 +235,7 @@ async function complete(
     previousFindings: pair.before,
     falsePositives: [],
     findings: pair.after,
-    async workbench(args, input) {
-      if (args[0] === "list-unmatched-scan-pairs")
-        return {
-          batches: [
-            {
-              afterScanId: "current",
-              afterFindings: pair.after,
-              beforeScans: [{ scanId: "prior", findings: pair.before }],
-            },
-          ],
-        };
-      expect(args[0]).toBe("save-scan-comparison");
-      saved.push(JSON.parse(input!));
-      return {};
-    },
+    workbench,
   });
   expect(saved).toEqual([noMatches]);
 }
@@ -225,7 +249,7 @@ describe("semantic scan comparison", () => {
         { role: "expected_control", path: "extract.py", startLine: 41 },
         { role: "concrete_implementation", path: "preview.py", startLine: 66 },
       ];
-      const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
+      const { codex, calls } = recordingCodex(noMatches);
       await matchScanFindingsInternal(
         {
           before: [
@@ -268,7 +292,7 @@ describe("semantic scan comparison", () => {
       base_url: "https://api.x.ai/v1",
       env_key: "GATEWAY_KEY",
     });
-    await writeFile(join(home, "config.toml"), stringify(settings));
+    await writeConfig(home, settings);
     const model = captureModel(home);
     const env = {
       GATEWAY_KEY: "synthetic-key",
@@ -314,17 +338,14 @@ describe("semantic scan comparison", () => {
           env_http_headers: { "X-Gateway-Key": "CODEX_API_KEY" },
         });
       await writeFile(join(repository, "source.ts"), "export {};\n");
-      await writeFile(
-        join(home, "config.toml"),
-        stringify({
-          ...(planning ? {} : gateway()),
-          responses_api_metadata: {
-            "team.tag": "from-home",
-            "overlap.tag": "home",
-            codex_security_surface: "old",
-          },
-        }),
-      );
+      await writeConfig(home, {
+        ...(planning ? {} : gateway()),
+        responses_api_metadata: {
+          "team.tag": "from-home",
+          "overlap.tag": "home",
+          codex_security_surface: "old",
+        },
+      });
       const options = comparisonOptions(
         home,
         {
@@ -341,12 +362,7 @@ describe("semantic scan comparison", () => {
           GATEWAY_KEY: "primary",
         },
       );
-      const model = captureModel(
-        home,
-        planning
-          ? { components: [{ name: "Source", paths: ["source.ts"] }] }
-          : noMatches,
-      );
+      const model = captureModel(home, planning ? sourcePlan : noMatches);
       if (planning) {
         await planComponents(repository, { ...options, surface: "cli" });
         await expect(
@@ -521,18 +537,15 @@ describe("semantic scan comparison", () => {
     async (existing) => {
       const home = await temporaryDirectory();
       const work = await temporaryDirectory();
-      await writeFile(
-        join(home, "config.toml"),
-        stringify({
-          default_permissions: existing,
-          permissions: {
-            [existing]: {
-              extends: ":read-only",
-              filesystem: { [work]: "write" },
-            },
+      await writeConfig(home, {
+        default_permissions: existing,
+        permissions: {
+          [existing]: {
+            extends: ":read-only",
+            filesystem: { [work]: "write" },
           },
-        }),
-      );
+        },
+      });
       const options = comparisonOptions(
         home,
         selection({
@@ -633,9 +646,9 @@ describe("semantic scan comparison", () => {
     const home = await temporaryDirectory();
     const repo = await temporaryDirectory();
     await writeFile(join(repo, "source.ts"), "export {};\n");
-    await writeFile(
-      join(home, "config.toml"),
-      stringify(selection({ ...provider, requires_openai_auth: true })),
+    await writeConfig(
+      home,
+      selection({ ...provider, requires_openai_auth: true }),
     );
     const project = "http://127.0.0.1:1/project";
     const options = {
@@ -681,10 +694,7 @@ describe("semantic scan comparison", () => {
       };
       const settings = { daybreak: true, features };
       const program = source === "toggle only" ? undefined : "daybreak_blue";
-      await writeFile(
-        join(home, "config.toml"),
-        stringify(source === "home" ? { features } : {}),
-      );
+      await writeConfig(home, source === "home" ? { features } : {});
       const config: JsonObject =
         source === "profile"
           ? {
@@ -741,7 +751,7 @@ describe("semantic scan comparison", () => {
       },
     });
     await writeFile(join(home, "config.toml"), contents);
-    await writeFile(join(home, "review.config.toml"), stringify(command));
+    await writeConfig(home, command, "review");
     const model = captureModel(home);
     // Both profile files must coexist before either child reads its credentials.
     const ready = Promise.withResolvers<void>();
@@ -817,14 +827,11 @@ describe("semantic scan comparison", () => {
       refresh_interval_ms: 1234,
     };
     const settings = selection({ ...provider, auth });
-    await writeFile(
-      join(home, "config.toml"),
-      stringify({
-        ...settings,
-        model_provider: "openai",
-        windows: { sandbox: "unelevated" },
-      }),
-    );
+    await writeConfig(home, {
+      ...settings,
+      model_provider: "openai",
+      windows: { sandbox: "unelevated" },
+    });
     const model = captureModel(home);
     await matchScanFindings(
       pair,
@@ -858,9 +865,9 @@ describe("semantic scan comparison", () => {
 
   test("an explicit account provider overrides ambient command auth and uses the primary key", async () => {
     const home = await temporaryDirectory();
-    await writeFile(
-      join(home, "config.toml"),
-      stringify(selection({ ...provider, auth: { command: "./helper" } })),
+    await writeConfig(
+      home,
+      selection({ ...provider, auth: { command: "./helper" } }),
     );
     const model = captureModel(home);
     await matchScanFindings(
@@ -900,7 +907,7 @@ describe("semantic scan comparison", () => {
   test("explicit account auth rejects ambient command credentials unless the caller selects them", async () => {
     const home = await temporaryDirectory();
     const settings = selection({ ...provider, auth: { command: "./helper" } });
-    await writeFile(join(home, "config.toml"), stringify(settings));
+    await writeConfig(home, settings);
     const model = captureModel(home);
     const match = (auth: "api-key" | "chatgpt", config: JsonObject) =>
       matchScanFindings(pair, {
@@ -931,20 +938,17 @@ describe("semantic scan comparison", () => {
   test("preflight uses the caller profile even when native Codex rejects a legacy home selector", async () => {
     const home = await temporaryDirectory();
     const settings = selection({ ...provider, auth: { command: "./helper" } });
-    await writeFile(
-      join(home, "config.toml"),
-      stringify({
-        profile: "ambient",
-        profiles: {
-          ambient: { model_provider: "other" },
-          caller: { model_provider: "other" },
-        },
-        model_providers: {
-          other: { ...provider, auth: { command: "./other" } },
-        },
-      }),
-    );
-    await writeFile(join(home, "caller.config.toml"), stringify(settings));
+    await writeConfig(home, {
+      profile: "ambient",
+      profiles: {
+        ambient: { model_provider: "other" },
+        caller: { model_provider: "other" },
+      },
+      model_providers: {
+        other: { ...provider, auth: { command: "./other" } },
+      },
+    });
+    await writeConfig(home, settings, "caller");
     const model = captureModel(home);
     for (const [id, config] of [
       ["example.provider", { profile: "caller" }],
@@ -1044,12 +1048,9 @@ describe("semantic scan comparison", () => {
     "matcher takes Windows sandbox settings from %s",
     async (_, homeConfig, overrides, sandbox) => {
       const home = await temporaryDirectory();
-      await writeFile(join(home, "config.toml"), stringify(homeConfig));
+      await writeConfig(home, homeConfig);
       if ("profile" in overrides && !("profiles" in overrides))
-        await writeFile(
-          join(home, "selected.config.toml"),
-          stringify(unelevated),
-        );
+        await writeConfig(home, unelevated, "selected");
       const model = captureModel(home);
       await matchScanFindings(
         pair,
@@ -1338,7 +1339,7 @@ describe("semantic scan comparison", () => {
   });
 
   test("uses the requested scan model and effort for component matching", async () => {
-    const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
+    const { codex, calls } = recordingCodex(noMatches);
     const input = {
       before: [finding("before")],
       after: [finding("after")],
@@ -1545,44 +1546,20 @@ describe("semantic scan comparison", () => {
   });
 
   async function automaticComparison(
-    { before, after, knownFindingGroups }: ScanComparisonInput,
+    comparison: ScanComparisonInput,
     response: ScanComparisonResult,
     history = {
-      previousFindings: before,
+      previousFindings: comparison.before,
       falsePositives: [] as { findingId: string; sourceScanId: string }[],
     },
   ) {
     const model = recordingCodex(response);
-    const saved: ScanComparisonResult[] = [];
-    const workbench = mock(async (args: readonly string[], input?: string) => {
-      if (args[0] === "list-unmatched-scan-pairs") {
-        expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
-        return {
-          batches: [
-            {
-              afterScanId: "current",
-              afterFindings: after,
-              beforeScans: [{ scanId: "prior", findings: before }],
-              knownFindingGroups,
-            },
-          ],
-        };
-      }
-      expect(args.slice(0, 5)).toEqual([
-        "save-scan-comparison",
-        "--before-scan-id",
-        "prior",
-        "--after-scan-id",
-        "current",
-      ]);
-      saved.push(JSON.parse(input!));
-      return {};
-    });
+    const { saved, workbench } = comparisonWorkbench(comparison);
     await matchCompletedScan({
       scanId: "current",
       repository: "/repository",
       ...history,
-      findings: after,
+      findings: comparison.after,
       workbench,
       matchFindings: (input, options) =>
         matchScanFindings(input, { ...options, codex: model.codex }),
@@ -1963,124 +1940,77 @@ describe("semantic scan comparison", () => {
     ).rejects.toThrow("invalid uncertain pair");
   });
 
-  test.each([
-    {
-      label: "missing arrays",
-      result: {},
-      error: "invalid match result",
+  const withMatches = (...matches: unknown[]) => ({ ...noMatches, matches });
+  const withRelated = (...related: unknown[]) => ({ ...noMatches, related });
+  const withUncertain = (...uncertain: unknown[]) => ({
+    ...noMatches,
+    uncertain,
+  });
+  const invalidResponses = {
+    "invalid match result": {
+      "missing arrays": {},
+      "unexpected result fields": { ...noMatches, unexpected: true },
+      "blank match reasons": withMatches({ ...match(), reason: " " }),
+      "malformed related pairs": withRelated({
+        ...uncertain(),
+        beforeOccurrenceId: 1,
+      }),
+      "low confidence": withMatches({ ...match(), confidence: "low" }),
+      "empty groups": withMatches(match([])),
     },
-    {
-      label: "unexpected result fields",
-      result: { matches: [], uncertain: [], unexpected: true },
-      error: "invalid match result",
+    "unknown before occurrence": {
+      "invented occurrences": withMatches(match(["invented"])),
     },
-    {
-      label: "blank match reasons",
-      result: { matches: [{ ...match(), reason: " " }], uncertain: [] },
-      error: "invalid match result",
+    "unknown after occurrence": {
+      "invented after occurrences": withMatches(
+        match(["before-1"], ["invented"]),
+      ),
     },
-    {
-      label: "malformed related pairs",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [{ ...uncertain(), beforeOccurrenceId: 1 }],
-      },
-      error: "invalid match result",
+    "after occurrence more than once": {
+      "repeated occurrences in one group": withMatches(
+        match(["before-1"], ["after-1", "after-1"]),
+      ),
     },
-    {
-      label: "low confidence",
-      result: { matches: [{ ...match(), confidence: "low" }], uncertain: [] },
-      error: "invalid match result",
+    "before occurrence more than once": {
+      "repeated occurrences across groups": withMatches(match(), match()),
     },
-    {
-      label: "empty groups",
-      result: { matches: [match([])], uncertain: [] },
-      error: "invalid match result",
-    },
-    {
-      label: "invented occurrences",
-      result: { matches: [match(["invented"])], uncertain: [] },
-      error: "unknown before occurrence",
-    },
-    {
-      label: "invented after occurrences",
-      result: { matches: [match(["before-1"], ["invented"])], uncertain: [] },
-      error: "unknown after occurrence",
-    },
-    {
-      label: "repeated occurrences in one group",
-      result: {
-        matches: [match(["before-1"], ["after-1", "after-1"])],
-        uncertain: [],
-      },
-      error: "after occurrence more than once",
-    },
-    {
-      label: "repeated occurrences across groups",
-      result: { matches: [match(), match()], uncertain: [] },
-      error: "before occurrence more than once",
-    },
-    {
-      label: "invented uncertain occurrences",
-      result: { matches: [], uncertain: [uncertain("invented")] },
-      error: "invalid uncertain pair",
-    },
-    {
-      label: "uncertainty already matched with confidence",
-      result: { matches: [match()], uncertain: [uncertain()] },
-      error: "invalid uncertain pair",
-    },
-    {
-      label: "duplicate uncertain pairs",
-      result: { matches: [], uncertain: [uncertain(), uncertain()] },
-      error: "duplicate uncertain pair",
-    },
-    {
-      label: "invented related occurrences",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [uncertain("invented")],
-      },
-      error: "invalid related pair",
-    },
-    {
-      label: "duplicate related pairs",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [uncertain(), uncertain()],
-      },
-      error: "invalid related pair",
-    },
-    {
-      label: "related pairs that contradict confirmed matches",
-      result: {
+    "invalid uncertain pair": {
+      "invented uncertain occurrences": withUncertain(uncertain("invented")),
+      "uncertainty already matched with confidence": {
+        ...noMatches,
         matches: [match()],
-        uncertain: [],
+        uncertain: [uncertain()],
+      },
+    },
+    "duplicate uncertain pair": {
+      "duplicate uncertain pairs": withUncertain(uncertain(), uncertain()),
+    },
+    "invalid related pair": {
+      "invented related occurrences": withRelated(uncertain("invented")),
+      "duplicate related pairs": withRelated(uncertain(), uncertain()),
+      "related pairs that contradict confirmed matches": {
+        ...noMatches,
+        matches: [match()],
         related: [uncertain()],
       },
-      error: "invalid related pair",
-    },
-    {
-      label: "related pairs that duplicate uncertainty",
-      result: {
-        matches: [],
+      "related pairs that duplicate uncertainty": {
+        ...noMatches,
         uncertain: [uncertain()],
         related: [uncertain()],
       },
-      error: "invalid related pair",
     },
-  ])("rejects $label", async ({ result, error }) => {
-    const { codex } = recordingCodex(result);
-    await expect(
-      matchScanFindings(
-        { before: [finding("before-1")], after: [finding("after-1")] },
-        { codex },
-      ),
-    ).rejects.toThrow(error);
-  });
+  };
+  for (const [error, cases] of Object.entries(invalidResponses))
+    for (const [label, result] of Object.entries(cases))
+      test(`rejects ${label}`, async () => {
+        const { codex } = recordingCodex(result);
+        await expect(
+          matchScanFindings(
+            { before: [finding("before-1")], after: [finding("after-1")] },
+            { codex },
+          ),
+        ).rejects.toThrow(error);
+      });
 });
 
 test("the planning catalog uses the selected model identity and excludes the checkout from PATH", async () => {

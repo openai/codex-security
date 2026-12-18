@@ -9,7 +9,7 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
-import { abortReason } from "./errors.js";
+import { throwIfAborted } from "./errors.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
   abortable,
@@ -205,7 +205,7 @@ export async function localFetchProtectionRoots(
   }
   const roots = await Promise.all(
     [...sources].map((source) =>
-      gitProtectionRoots(source, signal, markerPaths),
+      gitProtectionRoots(source, signal, false, markerPaths),
     ),
   );
   return [...new Set([...sources, ...roots.flat()])].map(pathBytes);
@@ -287,7 +287,7 @@ export async function commandGitProtectionRoots(
     signal,
     requestedPaths,
   );
-  if (signal?.aborted) throw abortReason(signal);
+  throwIfAborted(signal);
   if (cwd !== repository)
     roots.push(...(await localGitProtectionRoots(cwd, environment, signal)));
   return roots;

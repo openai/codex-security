@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { workflowDigest } from "./finding-workflow.js";
 import type { KnowledgeBaseSnapshot } from "./knowledge-base.js";
@@ -23,7 +22,7 @@ function textDigest(text: string): string {
 export function scanInputIdentity(
   prompt: string | undefined,
   knowledge?: KnowledgeBaseSnapshot,
-): JsonObject {
+) {
   return {
     scanPromptSha256: prompt?.trim() ? textDigest(prompt) : null,
     knowledgeBase:

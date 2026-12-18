@@ -40,6 +40,12 @@ const STRING_BYTE_LIMITS: Readonly<Record<string, number>> = {
   next: 4096,
 };
 
+// GitHub owner and repository names are ASCII. Unicode case folding would
+// equate unrelated paths such as /Kit and /kit. Hosts use normal URL casing.
+function githubCaseKey(value: string): string {
+  return value.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 /** Compare repository URLs without changing the retained vendor evidence.
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
@@ -53,7 +59,7 @@ export function repositoryUrlKey(value: string): string {
   const hostname = authority.replace(/:\d+$/u, "");
   const path =
     hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? parts[3]!.toLowerCase()
+      ? githubCaseKey(parts[3]!)
       : parts[3]!;
   return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
 }
@@ -61,7 +67,7 @@ export function repositoryUrlKey(value: string): string {
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
 // hosts. Match its case-insensitive URL identity without merging schemes or ports.
 export function cloudRepositoryUrlKey(value: string): string {
-  return repositoryUrlKey(value).toLowerCase();
+  return githubCaseKey(repositoryUrlKey(value));
 }
 
 // Cloud ImportModel applies these constraints to both requests and responses.
