@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { inspectPath } from "../src/exploitability/report/path.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import { inspectPath } from "../src/validation/report/path.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import {
   report,
   repositoryReport,

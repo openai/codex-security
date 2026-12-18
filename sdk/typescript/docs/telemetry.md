@@ -23,10 +23,14 @@ private profile for these helpers without changing authentication/state identity
 The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
-Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Wrapper operations and workers add
-opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
-labels. Hosted scan execution receives the same attribution in
+Request metadata includes the command, surface, package/plugin versions,
+provider family and scan mode when available. Patches add
+`codex_security_patch_mode` (`standard` or `multi-pass`). `scan --patch` keeps
+the scan mode and uses `standard` for patching.
+
+Use opaque operation, attempt and parent-attempt IDs to join records.
+Keep them out of metric labels.
+Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`. Provider selection and forwarding belong
 to the executor. Hosted receipts omit the provider family when it is unknown.
 Native analytics opt-out does not remove request attribution or configure an OTel
@@ -54,6 +58,9 @@ the invocation time. Inference preparation waits for initialization. CLI scans
 use this SDK path. Standalone CLI patch, validation, verification, and patch-risk
 assessment also record native invocation starts and outcomes. Mock scans and
 preflight-only calls are excluded.
+
+Patch receipts record `mode`. SDK patches use `standard`. In `multi-pass`,
+each role records its own start and outcome. Check `applied` for local edits.
 
 Policy generation notifies observers immediately but waits to persist its start
 until path validation establishes all protected Git stores. A policy attempt

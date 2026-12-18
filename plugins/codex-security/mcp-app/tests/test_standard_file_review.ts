@@ -164,6 +164,8 @@ test("directory receipts come from the same verified snapshot and respect metada
   );
   await assert.rejects(review(["src/.svn/entries"]));
   await rename(join(f.src, "b"), join(f.src, "d"));
+  // Even a previously reviewed file must still belong to the same snapshot.
+  await assert.rejects(review(["src/a"]), /registered directory snapshot/);
   await assert.rejects(review(["src/d"]), /registered directory snapshot/);
 });
 
