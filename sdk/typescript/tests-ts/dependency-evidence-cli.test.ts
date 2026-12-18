@@ -3,7 +3,7 @@ import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import {
   synthesisAnswer,
   checkReportSchema,
@@ -12,7 +12,6 @@ import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
   answer,
-  enabled,
   checkPackage,
   preparePackage,
   progressEvents,
@@ -36,7 +35,7 @@ test.each([
 ])("names the missing option in the nested command for %s", async (command) => {
   const { stdout, runCli } = createCliTest(main);
   const argv = command.split(" ");
-  expect(await runCli(argv, dependencies({ environment: enabled }))).toBe(2);
+  expect(await runCli(argv, dependencies())).toBe(2);
   expect(JSON.parse(stdout.text())).toMatchObject({
     error: {
       code: "VALIDATION_ERROR",
@@ -59,7 +58,6 @@ test("check rejects invalid analyzer options before launching an investigation",
   let launches = 0;
   const deps = dependencies({
     currentDirectory: repo.path,
-    environment: enabled,
     onCodex() {
       launches++;
       return 1;
@@ -165,7 +163,7 @@ test.each([
         async onCodex() {
           throw new Error("Unexpected investigator launch");
         },
-        environment: { CODEX_HOME: repo.path, ...enabled },
+        environment: { CODEX_HOME: repo.path },
       }),
     );
     expect(status, stderr.text()).toBe(2);
@@ -302,10 +300,7 @@ async function checkReviewed(source: "inline" | "native") {
     ],
     dependencies({
       currentDirectory: repo.path,
-      environment: {
-        CODEX_HOME: home.path,
-        ...enabled,
-      },
+      environment: { CODEX_HOME: home.path },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
         expect(args).toContain(
