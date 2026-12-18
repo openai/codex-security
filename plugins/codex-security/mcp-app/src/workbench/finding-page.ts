@@ -6,7 +6,7 @@ import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
-import { severityOrder, validPage } from "./finding-index";
+import { findingSearch, severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
@@ -234,13 +234,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
     }
     const query = caseFold(stripScanText(request.query ?? ""));
     if (query) {
-      database.function("finding_matches", { deterministic: true }, (value) => {
-        const folded = caseFold(decoder.decode(value as Uint8Array));
-        return Number(folded.includes(query));
-      });
-      filters.push(`(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
-        OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
-          AND finding_matches(CAST(l.relative_path AS BLOB))))`);
+      filters.push(findingSearch(database, decoder, query));
     }
     const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
       WHERE ${filters.join(" AND ")}`;

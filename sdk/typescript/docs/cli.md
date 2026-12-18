@@ -2392,6 +2392,13 @@ For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
 
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
+
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
@@ -3043,6 +3050,8 @@ By default, `findings list` returns all open findings for the repository.
 Use `--all-repositories` for all saved repositories or `--scan` with an ID
 or unique prefix for one run. Omit the repository argument with either option.
 Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
+Search matches every recorded source path on the displayed occurrence, even
+when the list shows a different path.
 Filtered lists and explicit scan or all-repository views return a page of 20
 by default. Use `--limit` for a smaller page and pass `nextOffset` to
 `--offset` to continue. Repository views return at most 20 groups per page.
