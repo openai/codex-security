@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 const cli = fileURLToPath(
   new URL("../../sdk/typescript/bin/codex-security.mjs", import.meta.url),
 );
-const catalog = fileURLToPath(new URL("./catalog", import.meta.url));
+const catalog = fileURLToPath(
+  new URL(
+    "../../plugins/codex-security/skills/check-for-activity/catalog",
+    import.meta.url,
+  ),
+);
 const cve = "CVE-2019-10744";
 export const sessionCommand = ["validate", "session"];
 

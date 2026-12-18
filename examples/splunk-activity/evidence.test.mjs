@@ -52,7 +52,7 @@ const inputs = () =>
 
 test("same detector works on another workload and separates another affected build", () => {
   const { inventory, response } = inputs();
-  inventory.scope.service = "billing";
+  inventory.scope.service = response.scope.service = "billing";
   for (const row of response.results) row.service = "billing";
   inventory.targetDigest =
     inventory.deployments[0].digest =
@@ -122,6 +122,11 @@ test("partial results preserve positive evidence without claiming complete cover
 
 test("reject unanchored or unaffected targets and unsafe identifiers", () => {
   const { inventory, response } = inputs();
+  assert.throws(
+    () =>
+      validateInventory({ ...inventory, synthetic: false, rule: undefined }),
+    /approved detector/,
+  );
   for (const change of [
     { version: "4.17.12" },
     { revision: "main" },
@@ -135,4 +140,88 @@ test("reject unanchored or unaffected targets and unsafe identifiers", () => {
   assert.throws(() => correlate(inventory, response), /request ID/);
   inventory.scope.service = 'app" OR *';
   assert.throws(() => validateInventory(inventory), /service/);
+});
+
+test("denied or unverified reads never become scoped negatives", () => {
+  const { inventory, response } = inputs();
+  const denied = { ...response, deniedSources: ["handler"] };
+  const hit = correlate(inventory, denied);
+  assert.equal(hit.search.coverage, "partial");
+  assert.equal(hit.activity, "reached");
+  assert.deepEqual(hit.search.sources, ["waf"]);
+  assert.deepEqual(hit.search.deniedSources, ["handler"]);
+  for (const [change, coverage] of [
+    [{ job: null }, "not_checked"],
+    [{ notChecked: true }, "not_checked"],
+    [{ deniedSources: ["waf", "handler"] }, "not_checked"],
+    [{ deniedSources: ["handler"] }, "partial"],
+    [{ detector: undefined }, "partial"],
+    [{ scope: undefined }, "partial"],
+    [{ complete: false }, "partial"],
+  ]) {
+    const e = correlate(inventory, { ...response, results: [], ...change });
+    assert.equal(e.search.coverage, coverage);
+    assert.equal(e.search.complete, false);
+    assert.equal(e.activity, "unknown");
+  }
+  assert.equal(run("quiet").search.coverage, "complete");
+});
+
+test("mismatched receipt or discarded search hits cannot establish absence", () => {
+  const { inventory, response } = inputs();
+  for (const change of [
+    { detector: "wrong" },
+    { scope: { ...inventory.scope, environment: "other" } },
+  ]) {
+    assert.throws(
+      () => correlate(inventory, { ...response, ...change }),
+      /does not match/,
+    );
+  }
+  for (const change of [
+    { service: "wrong" },
+    { rule: "wrong" },
+    { _time: inventory.scope.latestExclusive },
+  ]) {
+    const e = correlate(inventory, {
+      ...response,
+      results: [{ ...response.results[0], ...change }],
+    });
+    assert.equal(e.activity, "unknown");
+    assert.equal(e.search.coverage, "partial");
+  }
+});
+
+test("operator-supplied detectors identify candidate builds without inferring affected versions", () => {
+  const { inventory, response } = inputs();
+  inventory.cve = "CVE-2099-12345";
+  delete inventory.rule;
+  assert.throws(() => validateInventory(inventory), /approved detector/);
+  inventory.rule = { detector: "settings-v3", package: "@example/settings" };
+  inventory.deployments[0].version = "v5.8.1-rc.3+release";
+  response.detector = inventory.rule.detector;
+  for (const row of response.results)
+    if (row.source === "waf") row.rule = response.detector;
+  const result = correlate(inventory, response);
+  assert.equal(result.activity, "reached");
+  assert.equal(result.target.package, "@example/settings");
+  assert.equal(result.target.affectedVersion, null);
+  assert.equal(result.matches.at(-1).affectedVersion, null);
+  assert.equal(result.outcome, "unknown");
+  inventory.rule.detector = "*";
+  assert.throws(() => validateInventory(inventory), /detector/);
+});
+
+test("invalid dates fail closed and exact deployment end is excluded", () => {
+  const { inventory, response } = inputs();
+  inventory.deployments[0].until = response.results[2]._time;
+  assert.equal(correlate(inventory, response).activity, "unknown");
+  for (const date of [
+    "2026-02-30T09:00:00Z",
+    "2026-10-01T09:00:00",
+    "2026-10-01T24:00:00Z",
+  ]) {
+    inventory.scope.earliest = date;
+    assert.throws(() => validateInventory(inventory), /date|timestamp/);
+  }
 });

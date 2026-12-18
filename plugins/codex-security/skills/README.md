@@ -25,6 +25,7 @@ When your reader opens one skill at a time, [security-references](security-refer
 
 - [triage-finding](triage-finding/SKILL.md) checks a reported security finding against your code and security policy. Give it the alert or ticket.
 - [resolve-dependency-alert](resolve-dependency-alert/SKILL.md) traces what pulled a flagged package into your checkout or image and checks your upgrade options.
+- [check-for-activity](check-for-activity/SKILL.md) checks Splunk evidence for requests targeting an affected deployment. It reports what the logs show, what remains unknown and whether to expedite a fix.
 - [finding-discovery](finding-discovery/SKILL.md) looks for possible vulnerabilities in a path or diff and flags what still needs proof.
 - [validation](validation/SKILL.md) checks whether a suspected vulnerability is supported by code evidence or an authorized reproduction.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.

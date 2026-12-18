@@ -1,7 +1,8 @@
 import { request } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const detector = "json-constructor-prototype-v1";
+import { plan as defaults } from "./evidence.mjs";
+
 const fields =
   "event_epoch service environment route signal_source ref request_id rule action asset digest";
 const id = (x) =>
@@ -21,7 +22,7 @@ function epoch(utc) {
 }
 
 export function prepareSearch(profile, scope) {
-  const { origin, index, sourcetype } = profile;
+  const { origin, index, sourcetype, detector = defaults.detector } = profile;
   const { service, environment, route, earliest, latestExclusive } = scope;
   const url = URL.parse(origin);
   if (
@@ -32,7 +33,7 @@ export function prepareSearch(profile, scope) {
       "Specify a canonical HTTPS origin without credentials or a path.",
     );
   if (
-    ![index, sourcetype, service, environment].every(id) ||
+    ![index, sourcetype, service, environment, detector].every(id) ||
     typeof route !== "string" ||
     !/^[A-Z]+ \/[a-zA-Z0-9_.:/-]*$/.test(route)
   )
@@ -45,6 +46,7 @@ export function prepareSearch(profile, scope) {
     throw new Error("Choose a positive search window of at most 24 hours.");
   return {
     origin: url.origin,
+    detector,
     spl: [
       `search index="${index}" sourcetype="${sourcetype}"`,
       `service="${service}" environment="${environment}" route="${route}"`,
@@ -77,15 +79,17 @@ function project(row, scope, plan) {
     ref,
     request_id,
     signal_source: source,
-  } = row;
-  const time = Number(event_epoch);
+  } = row ?? {};
+  const time = ["number", "string"].includes(typeof event_epoch)
+    ? Number(event_epoch)
+    : NaN;
   if (
     service !== scope.service ||
     environment !== scope.environment ||
     route !== scope.route ||
     !id(ref) ||
     !id(request_id) ||
-    !["number", "string"].includes(typeof event_epoch) ||
+    !/^\d+(\.\d+)?$/.test(String(event_epoch)) ||
     !(time >= plan.earliest_time && time < plan.latest_time)
   )
     return;
@@ -100,7 +104,7 @@ function project(row, scope, plan) {
   };
   if (
     source === "waf" &&
-    row.rule === detector &&
+    row.rule === plan.detector &&
     ["allowed", "blocked"].includes(row.action)
   )
     return { ...event, rule: row.rule, action: row.action };
@@ -123,6 +127,8 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
   const warnings = new Set();
   const results = [];
   let job = null;
+  let notChecked = false;
+  const deniedSources = [];
 
   function checkMessages(obj) {
     if (obj.messages && Object.keys(obj.messages).length)
@@ -146,6 +152,8 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
       req.end(form ? new URLSearchParams(form).toString() : undefined);
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
+      if ([401, 403].includes(res.statusCode))
+        deniedSources.push("waf", "handler");
       res.destroy();
       throw new Incomplete(`Splunk returned HTTP ${res.statusCode}.`);
     }
@@ -163,7 +171,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
   }
 
   try {
-    const { origin, spl, ...limits } = plan;
+    const { origin, detector, spl, ...limits } = plan;
     const { sid } = await api("/services/search/jobs", {
       output_mode: "json",
       search: spl,
@@ -242,6 +250,7 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
     if (new Set(results.map((row) => row.ref)).size !== results.length)
       warnings.add("Duplicate event references.");
   } catch (error) {
+    notChecked = results.length === 0;
     warnings.add(
       error instanceof Incomplete
         ? error.message
@@ -250,7 +259,12 @@ export async function runSearch(profile, scope, token, { ca } = {}) {
           : "HTTPS request or JSON response failed.",
     );
   }
+  const { service, environment, route, earliest, latestExclusive } = scope;
   return {
+    scope: { service, environment, route, earliest, latestExclusive },
+    detector: plan.detector,
+    deniedSources,
+    notChecked,
     job,
     results,
     complete: warnings.size === 0,

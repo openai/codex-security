@@ -1,11 +1,31 @@
 # Did a flagged request reach the vulnerable build?
 
-This prototype investigates [CVE-2019-10744 in Lodash](https://github.com/advisories/GHSA-jf85-cpcp-j695).
-It links a WAF alert to a handler, image digest and Git commit. The case
-shows what changed the priority, what is still unknown and whether a patch
-is ready to review. It adds no public CLI command.
+The Codex Security skill joins a flagged request to a handler, image digest
+and commit. Existing validation and patch workflows handle code review and
+remediation. No new public CLI command is required.
 
-## Try it in two minutes
+## Start in Codex
+
+[Install the skill](../../docs/agent-workflows.md#check-for-activity-in-splunk)
+from this branch. Try this in a new chat.
+
+> $check-for-activity Try the sample. Compare reached and denied. Review
+> the affected build and, after a second review, propose and test a patch.
+
+The sample needs Node 24.2+ and Git. It creates a disposable repository
+with [CVE-2019-10744 in Lodash](https://github.com/advisories/GHSA-jf85-cpcp-j695).
+Inspect just the hunt without an agent or SDK with this command.
+
+```sh
+node plugins/codex-security/skills/check-for-activity/scripts/sample.mjs reached
+```
+
+Open index.html in the returned case directory. Repeat with `denied`
+(exit 2) or `quiet`. Only the completed quiet search can say there were
+no matches. Other CVEs need an approved detector and separate version
+assessment. See the [input contract](../../plugins/codex-security/skills/check-for-activity/inputs.md).
+
+## Replay a scripted CLI investigation
 
 Use Node 24.2+, Git and a built checkout of this branch. See
 [setup and tests](#setup-and-tests) for a fresh checkout.
@@ -85,10 +105,14 @@ pnpm --dir sdk/typescript run build
 node --test examples/splunk-activity/*.test.mjs
 ```
 
-In a separate replay check, the proposed regression test failed on 4.17.11
-and passed on 4.18.1. That reproduces the bug locally. It says nothing about
-whether a production request succeeded.
+A separate Codex investigation used a new synthetic billing service, the
+frozen advisory and hosted validation. A second agent independently reviewed
+the exposure. The investigator proposed an upgrade and three tests. In a
+clean clone, the security regression failed on 4.17.11. All tests passed
+on 4.18.1. The logs showed handler entry. Whether the request passed
+authentication or triggered the bug remained unknown. The native session
+report retained its `not_reviewed` status.
 
-The tests exercise real CLI, MCP and HTTPS boundaries with synthetic
-providers and events. A production Splunk tenant and a successful
-end-to-end authenticated model run remain unverified.
+The suite exercises real CLI, MCP and HTTPS boundaries with synthetic
+providers and events. A production Splunk tenant and the unattended
+`--review --propose` path with a live model provider remain unverified.

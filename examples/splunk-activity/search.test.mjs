@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { prepareSearch, runSearch } from "./search.mjs";
+import { fileURLToPath } from "node:url";
+import { fixtureInputs } from "./evidence.mjs";
+import {
+  prepareSearch,
+  runSearch,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/search.mjs";
 
 const profile = {
   origin: "https://search.example.org:8089",
@@ -33,6 +38,7 @@ test("dispatch accepts only an HTTPS origin and bounded literal selectors", asyn
     assert.throws(() => prepareSearch({ ...profile, origin }, scope));
   for (const index of ["*", "x | delete", "`macro`"])
     assert.throws(() => prepareSearch({ ...profile, index }, scope));
+  assert.throws(() => prepareSearch({ ...profile, detector: "*" }, scope));
   for (const changed of [
     { route: "POST /*" },
     { earliest: "-1h" },
@@ -81,6 +87,7 @@ test("Splunk REST over verified loopback TLS", async (t) => {
         auth: req.headers.authorization,
       });
       const response = reply.shift();
+      if (typeof response === "number") res.writeHead(response);
       if (response === "redirect")
         res.writeHead(307, { location: "/elsewhere" });
       res.end(JSON.stringify(response));
@@ -152,6 +159,8 @@ test("Splunk REST over verified loopback TLS", async (t) => {
   );
   assert.equal(response.complete, true, JSON.stringify(response.warnings));
   assert.equal(response.results.length, 101);
+  assert.deepEqual(response.scope, scope);
+  assert.equal(response.detector, row.rule);
   assert.equal(response.results.at(-1).source, "handler");
   assert.equal(response.results[0]._time, "2026-10-01T09:00:00.000Z");
   assert.doesNotMatch(
@@ -170,6 +179,8 @@ test("Splunk REST over verified loopback TLS", async (t) => {
   assert.equal((await run(job, done())).complete, true);
   for (const extra of [
     { dispatchState: "FAILED" },
+    { dispatchState: "SKIPPED" },
+    { isPartial: true },
     { isFinalized: true },
     { eventIsTruncated: "1" },
     { eventCount: 1 },
@@ -191,6 +202,20 @@ test("Splunk REST over verified loopback TLS", async (t) => {
     assert.equal(bad.complete, false);
     assert.deepEqual(bad.results, []);
   }
+  const detector = "settings-keys-v2";
+  reply = [job, done(1), page([{ ...row, rule: detector }])];
+  const custom = await runSearch({ ...local, detector }, scope, "mock-token", {
+    ca: cert,
+  });
+  assert.equal(custom.complete, true);
+  assert.equal(custom.results[0].rule, detector);
+  assert.equal(custom.detector, detector);
+  assert.ok(calls.at(-3).form.get("search").includes(detector));
+  for (const replies of [[403], [job, 401], [job, done(1), 403]]) {
+    const denied = await run(...replies);
+    assert.equal(denied.complete, false);
+    assert.deepEqual(denied.deniedSources, ["waf", "handler"]);
+  }
   const capped = await run(job, done(1000), page(batch), page([], 100));
   assert.equal(capped.complete, false);
   assert.equal(capped.results.length, 100);
@@ -200,4 +225,128 @@ test("Splunk REST over verified loopback TLS", async (t) => {
   const untrusted = await runSearch(local, scope, "mock-token");
   assert.equal(untrusted.complete, false);
   assert.equal(calls.length, 1);
+
+  await t.test(
+    "terminal approval and evidence coverage",
+    { skip: process.platform === "win32" },
+    async () => {
+      const { inventory } = fixtureInputs({
+        revision: "a".repeat(40),
+        scenario: "quiet",
+      });
+      writeFileSync(join(cwd, "inventory.json"), JSON.stringify(inventory));
+      const check = fileURLToPath(
+        new URL(
+          "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs",
+          import.meta.url,
+        ),
+      );
+      async function terminal(answer, responses) {
+        calls.length = 0;
+        reply = responses;
+        // Give readline a real terminal while keeping the JSON output separate.
+        const child = spawn(
+          "python3",
+          [
+            "-c",
+            `
+import os, sys
+master, slave = os.openpty()
+os.write(master, (sys.argv[1] + "\\n").encode())
+os.dup2(slave, 0)
+os.set_inheritable(master, True)
+os.execv(sys.argv[2], sys.argv[2:])
+`,
+            answer,
+            process.execPath,
+            check,
+            inventory.cve,
+            "--inventory",
+            "inventory.json",
+            "--profile",
+            "profile.json",
+          ],
+          {
+            cwd,
+            timeout: 5000,
+            env: {
+              ...process.env,
+              TMPDIR: cwd,
+              SPLUNK_TOKEN: "mock-token",
+              NODE_EXTRA_CA_CERTS: join(cwd, "cert.pem"),
+            },
+          },
+        );
+        let stdout = "",
+          stderr = "";
+        child.stdout.on("data", (chunk) => (stdout += chunk));
+        child.stderr.on("data", (chunk) => (stderr += chunk));
+        const [code, signal] = await once(child, "close");
+        assert.equal(signal, null, stderr);
+        assert.doesNotMatch(stdout + stderr, /mock-token|DO_NOT_RETURN/);
+        return { code, stdout, stderr };
+      }
+      writeFileSync(
+        join(cwd, "profile.json"),
+        JSON.stringify({ ...local, detector: "other-rule" }),
+      );
+      const mismatch = await terminal(local.origin, []);
+      assert.notEqual(mismatch.code, 0);
+      assert.equal(calls.length, 0);
+      writeFileSync(join(cwd, "profile.json"), JSON.stringify(local));
+      const declined = await terminal("no", []);
+      assert.notEqual(declined.code, 0);
+      assert.equal(calls.length, 0);
+      for (const [replies, coverage, activity] of [
+        [[403], "not_checked", "unknown"],
+        [
+          [job, done(0, { dispatchState: "USER_CANCEL" })],
+          "not_checked",
+          "unknown",
+        ],
+        [
+          [
+            job,
+            done(0, { messages: [{ type: "WARN", text: "DO_NOT_RETURN" }] }),
+          ],
+          "partial",
+          "unknown",
+        ],
+        [
+          [job, done(1), page([{ ...row, request_id: "" }])],
+          "partial",
+          "unknown",
+        ],
+        [
+          [
+            job,
+            done(2, { isFinalized: true }),
+            page([row, { ...handler, asset: "orders-a" }]),
+          ],
+          "partial",
+          "reached",
+        ],
+        [
+          [
+            job,
+            done(101),
+            page([{ ...handler, asset: "orders-a" }, ...batch.slice(1)]),
+            403,
+          ],
+          "partial",
+          "reached",
+        ],
+        [[job, done()], "complete", "no_match"],
+      ]) {
+        const { code, stdout, stderr } = await terminal(local.origin, replies);
+        assert.ok(stdout, stderr);
+        const { evidence } = JSON.parse(stdout);
+        assert.equal(evidence.search.coverage, coverage);
+        assert.equal(evidence.activity, activity);
+        assert.equal(evidence.outcome, "unknown");
+        assert.equal(code, coverage === "not_checked" ? 2 : 0);
+        assert.ok(calls.length);
+      }
+    },
+  );
 });

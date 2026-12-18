@@ -1,92 +1,27 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { createInterface } from "node:readline/promises";
+  check,
+  requirePinned,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
+export { combine } from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { dependencyRecordHash } from "../../sdk/typescript/dist/validation/attempt-store.js";
-import { modelEvidence, saveCase, sha256, summary } from "./case.mjs";
-import { correlate, plan, validateInventory } from "./evidence.mjs";
+import { modelEvidence, configureCase, summary } from "./case.mjs";
+import { plan } from "./evidence.mjs";
 import { proposePatch } from "./propose.mjs";
-import { prepareSearch, runSearch } from "./search.mjs";
 
 const cli = fileURLToPath(
   new URL("../../sdk/typescript/bin/codex-security.mjs", import.meta.url),
 );
-const usage = `node examples/splunk-activity/hunt.mjs CVE-2019-10744 --repo DIR --inventory FILE
+const usage = `node examples/splunk-activity/hunt.mjs CVE-ID --repo DIR --inventory FILE
     (--export FILE | --profile FILE) [--review] [--propose]
 
 A live search requires interactive approval. --review sends code and case evidence
 to the configured model. --propose also runs cs patch in a separate checkout.`;
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
-const git = (cwd, ...args) =>
-  execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-
-function requirePinned(repo, revision) {
-  if (
-    git(repo, "rev-parse", "HEAD") !== revision ||
-    git(repo, "status", "--porcelain")
-  )
-    throw new Error("Use a clean checkout at the exact deployment revision.");
-}
-
-function outsideGit(dir) {
-  if (spawnSync("git", ["rev-parse", "--git-dir"], { cwd: dir }).status === 0)
-    throw new Error(
-      "Keep the Splunk profile and case directory outside Git worktrees.",
-    );
-}
-
-export function combine(inventory, response) {
-  if (
-    !isDeepStrictEqual(inventory.scope, response.scope) ||
-    response.detector !== plan.detector
-  )
-    throw new Error(
-      "The export window, service, route or detector does not match this inventory.",
-    );
-  const evidence = correlate(inventory, response);
-  return {
-    ...evidence,
-    synthetic: response.synthetic === true || inventory.synthetic === true,
-  };
-}
-
-async function collect(options, inventory, token) {
-  if (options.export) return combine(inventory, read(options.export));
-  const path = realpathSync(options.profile);
-  outsideGit(dirname(path));
-  const profile = read(path);
-  const query = prepareSearch(profile, inventory.scope);
-  console.log("Search plan", JSON.stringify(query, null, 2));
-  if (!process.stdin.isTTY)
-    throw new Error(
-      "Open a terminal to approve the Splunk endpoint and search.",
-    );
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    if (
-      (await rl.question(
-        `Send the REST token and run this search? Type ${query.origin} to confirm > `,
-      )) !== query.origin
-    )
-      throw new Error("Search cancelled.");
-  } finally {
-    rl.close();
-  }
-  const response = await runSearch(profile, inventory.scope, token);
-  const e = correlate(inventory, response);
-  e.search.queryHash = sha256(JSON.stringify(query));
-  e.search.warnings.push(...response.warnings);
-  return { ...e, synthetic: inventory.synthetic === true };
-}
-
 const actionable = (verdict) =>
   ["exploitable", "potentially_exploitable"].includes(verdict);
 
@@ -129,7 +64,7 @@ export function patchFinding(report, e) {
     const p = f.place;
     if (
       f.analyzer !== "repository" ||
-      f.component !== "lodash" ||
+      f.component !== target.package ||
       !actionable(f.verdict) ||
       f.version !== target.version ||
       p?.artifact !== target.digest ||
@@ -141,7 +76,9 @@ export function patchFinding(report, e) {
     const site = f.proof?.sink?.callSite;
     if (
       !site ||
-      !/(^|\.)defaultsDeep$/.test(f.proof.sink.function) ||
+      (cve === plan.case &&
+        target.package === "lodash" &&
+        !/(^|\.)defaultsDeep$/.test(f.proof.sink.function)) ||
       (site.commit && site.commit !== target.revision) ||
       !f.decidingEvidence.some(
         (c) =>
@@ -154,10 +91,10 @@ export function patchFinding(report, e) {
     )
       continue;
     if (!f.decidingEvidence.some(citesCase)) continue;
-    return `# ${cve} in lodash ${target.version}
+    return `# ${cve} in ${target.package} ${target.version}
 
-Check the defaultsDeep call at ${JSON.stringify(site.path)}, line ${site.line}, commit ${target.revision}.
-Resolve the affected dependency copy. Prevent prototype pollution and preserve
+Check the affected call at ${JSON.stringify(site.path)}, line ${site.line}, commit ${target.revision}.
+Resolve the affected dependency copy. Prevent the advisory trigger and preserve
 expected behavior. Add a regression test. Check for an existing fix first.
 `;
   }
@@ -179,7 +116,6 @@ async function main() {
   if (o.help) return console.log(usage);
   if (
     positionals.length !== 1 ||
-    positionals[0] !== plan.case ||
     !o.repo ||
     !o.inventory ||
     Boolean(o.export) === Boolean(o.profile) ||
@@ -187,45 +123,19 @@ async function main() {
   )
     throw new Error(usage);
 
-  const token = process.env.SPLUNK_TOKEN;
-  for (const name of Object.keys(process.env))
-    if (/^(SPLUNK_|GIT_)/.test(name)) delete process.env[name];
-
-  const input = read(o.inventory);
-  const inventory = {
-    ...validateInventory(input),
-    synthetic: input.synthetic === true,
-  };
-  const target = inventory.deployments.find(
-    (d) => d.digest === inventory.targetDigest,
-  );
+  const cve = positionals[0];
   const repo = realpathSync(o.repo);
-  if (git(repo, "rev-parse", "--show-prefix"))
-    throw new Error("Select the checkout root.");
-  requirePinned(repo, target.revision);
-  outsideGit(tmpdir());
-  console.log(`${inventory.cve} | ${inventory.scope.service} / ${inventory.scope.environment} | ${inventory.scope.route}
-${inventory.scope.earliest} to ${inventory.scope.latestExclusive} (exclusive)
-${target.asset} | ${target.revision} | ${target.digest}`);
-  const evidence = await collect(o, inventory, token);
-  const dir = mkdtempSync(join(tmpdir(), "splunk-case-"));
-  saveCase(dir, evidence);
-  const state = {
-    verdict: "Unassessed",
-    review: "Not requested",
-    patch: "Not requested",
-    report: false,
-  };
+  const { dir, evidence, action, state } = await check(cve, o);
+  const target = evidence.target;
+  configureCase(dir, evidence);
   console.log(`Activity: ${evidence.activity}. Exploit outcome unknown.
-Coverage: ${evidence.search.complete ? "complete for scope" : "incomplete"}.
-${summary(dir, evidence, state)}
+Coverage: ${evidence.search.coverage}.
+${action}
 Case directory    ${dir}
 Open index.html to inspect requests and build attribution.`);
   for (const warning of evidence.search.warnings) console.warn(warning);
-  if (o.profile && !evidence.search.job)
-    throw new Error(
-      "No verified search job. Inspect the connection and retry.",
-    );
+  if (evidence.search.coverage === "not_checked")
+    throw new Error("Not checked. Inspect the connection and retry.");
   if (!o.review) return;
   try {
     requirePinned(repo, target.revision);
@@ -241,7 +151,7 @@ Open index.html to inspect requests and build attribution.`);
       [
         cli,
         "validate",
-        plan.case,
+        cve,
         "--config",
         join(dir, "project.json"),
         "--report-file",
@@ -251,9 +161,7 @@ Open index.html to inspect requests and build attribution.`);
     );
     const report = read(path);
     requirePinned(repo, target.revision);
-    const result = report.vulnerabilities.find(
-      (v) => v.id === plan.case,
-    )?.result;
+    const result = report.vulnerabilities.find((v) => v.id === cve)?.result;
     if (!result || report.target.sha !== target.revision)
       throw new Error("Incomplete or mismatched validation report.");
     state.report = true;

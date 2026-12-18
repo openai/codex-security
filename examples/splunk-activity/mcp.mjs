@@ -17,7 +17,6 @@ const bytes = readFileSync(file);
 if (sha256(bytes) !== expected)
   throw new Error("Case evidence changed. Run a new investigation.");
 const hunt = modelEvidence(JSON.parse(bytes));
-if (hunt.cve !== plan.case) throw new Error("Unsupported CVE");
 
 const server = new McpServer({
   name: "splunk-activity-demo",
@@ -37,7 +36,15 @@ server.registerTool(
   },
   () =>
     result({
-      ...plan,
+      ...(hunt.cve === plan.case && hunt.search.detector === plan.detector
+        ? plan
+        : {
+            case: hunt.cve,
+            detector: hunt.search.detector,
+            package: hunt.target.package,
+            hypothesis:
+              "Did a request flagged by this detector reach the selected build?",
+          }),
       scope: hunt.search.scope,
       synthetic: !!hunt.synthetic,
       revision: hunt.target.revision,
@@ -49,7 +56,7 @@ server.registerTool(
   {
     description:
       "Read the approved activity snapshot for this CVE. No live Splunk search runs.",
-    inputSchema: z.strictObject({ cve: z.literal(plan.case) }),
+    inputSchema: z.strictObject({ cve: z.literal(hunt.cve) }),
     annotations,
   },
   () => {

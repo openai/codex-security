@@ -1,6 +1,7 @@
 # Query a Splunk search head
 
-This optional adapter runs a fixed search for a single investigation of
+The [activity skill](../../plugins/codex-security/skills/check-for-activity/SKILL.md)
+runs a bounded search for one approved detector. This example investigates
 [CVE-2019-10744 in npm lodash](https://github.com/advisories/GHSA-jf85-cpcp-j695).
 It requires an operator-maintained dataset. The detector name is an example
 convention. Splunk does not supply this example's WAF or handler records.
@@ -13,9 +14,16 @@ Use a trusted local profile such as the following for `--profile`.
 {
   "origin": "https://search.example.org:8089",
   "index": "activity",
-  "sourcetype": "activity:events"
+  "sourcetype": "activity:events",
+  "detector": "json-constructor-prototype-v1"
 }
 ```
+
+Match the profile's literal `detector` to the inventory's `rule.detector`.
+The example defaults to `json-constructor-prototype-v1`. A different CVE
+requires a reviewed mapping of its trigger to a WAF rule, an inventory entry
+naming the detector and package, and a separate version assessment. Searching
+for a CVE number in log text cannot establish that the trigger occurred.
 
 Use the tenant's HTTPS REST origin. Confirm the hostname and port with the
 administrator before dispatch. **The selected host receives your bearer token.**
@@ -45,7 +53,7 @@ the dataset. Establish the following contract with the telemetry owners.
 Use synchronized clocks. The adapter converts event times to UTC milliseconds.
 Record and request IDs start with a letter, digit or underscore and may also
 contain dots, colons and hyphens. These same rules apply to assets, index,
-sourcetype, service and environment. Routes have an uppercase method and a
+sourcetype, detector, service and environment. Routes have an uppercase method and a
 literal path. The adapter maps `signal_source` to the investigation's `source`
 field and discards Splunk's native `source` and unrequested fields.
 
@@ -80,6 +88,11 @@ partial peer results, requests a 30-second execution limit and sets a 60-second
 inactivity timeout. It waits up to 45 seconds locally and fetches pages of
 100 records, at most 1,000 total. A response over 2 MiB fails.
 
+A denied REST call (HTTP 401 or 403) marks both sources denied because
+they share one search. Failure to run a job or retrieve any page is
+`not_checked`. Do not infer a denial from an empty result. Splunk role
+filters can silently exclude events even on a completed job.
+
 Reaching the cap, an early stop, diagnostics, inconsistent counts, missing
 pages or invalid records mark the search incomplete. Valid observations may
 survive an incomplete search. An empty incomplete search cannot support a
@@ -88,7 +101,8 @@ job IDs expire. For a busy route, rerun with narrower overlapping windows so
 that a request and its handler entry can occur together in at least one window.
 
 The [adapter tests](search.test.mjs) use Node 24, OpenSSL and a loopback HTTPS
-server. They exercise the REST protocol without executing SPL. Validate the
+server. On Unix they also use Python 3 to test terminal approval and failure
+reporting. They exercise the REST protocol without executing SPL. Validate the
 query and fields against known events in a test tenant before operational use.
 
 ## Inventory and offline results
@@ -97,14 +111,14 @@ Run the demo first to generate both JSON templates. Replace the synthetic
 values with approved inputs and remove the `synthetic` flag for real data.
 Use a trusted, clean repository root at the historical commit.
 
-- **inventory.json** supplies the CVE, target digest, scope, source
+- **inventory.json** supplies the CVE, approved rule (detector and package), target digest, scope, source
   attestations and deployments. Each deployment has an asset, image digest,
-  40-character Git revision, numeric Lodash version and UTC interval
+  40-character Git revision, dependency version and UTC interval
   (`from` inclusive, `until` exclusive). Exactly one deployment may have
-  the target digest. Its Lodash version must be below 4.17.12. Verify
+  the target digest. The built-in Lodash case requires a version below 4.17.12. For other CVEs, supply the mapped package and detector and validate the affected range independently. Verify
   backports and loaded copies separately.
 - **export.json** wraps normalized results with the identical scope, detector,
-  job ID, boolean `complete` and a `warnings` array. Use the example's
+  job ID, boolean `complete` and a `warnings` array. List inaccessible sources in `deniedSources`. Use the example's
   `source` and ISO UTC `_time` fields. A native CSV or arbitrary REST
   response needs this mapping. A partial export can still support individual
   positive observations.

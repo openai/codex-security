@@ -7,7 +7,6 @@ import { combine, patchFinding } from "./hunt.mjs";
 
 const options = { revision: "a".repeat(40), scenario: "reached" };
 const e = investigate(options);
-const { target: t } = e;
 
 test("an export for a different scope cannot assert coverage", () => {
   const { inventory, response } = fixtureInputs(options);
@@ -23,16 +22,17 @@ test("an export for a different scope cannot assert coverage", () => {
 });
 
 // Minimal approved report shape. A test double is never written as a review.
-function approved() {
+function approved(evidence = e) {
+  const t = evidence.target;
   const r = {
     server: "splunk_case",
     tool: "check_activity",
-    arguments: { cve: e.cve },
-    result: { structuredContent: { hunt: e } },
+    arguments: { cve: evidence.cve },
+    result: { structuredContent: { hunt: evidence } },
   };
   const id = dependencyRecordHash(r);
   const f = {
-    component: "lodash",
+    component: t.package,
     version: t.version,
     analyzer: "repository",
     verdict: "potentially_exploitable",
@@ -65,11 +65,11 @@ function approved() {
   };
   return {
     status: "complete",
-    subject: { id: e.cve },
+    subject: { id: evidence.cve },
     target: { sha: t.revision },
     vulnerabilities: [
       {
-        id: e.cve,
+        id: evidence.cve,
         status: "complete",
         findings: [f],
         result: {
@@ -121,4 +121,18 @@ test("a compact snapshot preserves counts and each outcome", () => {
   assert.equal(snapshot.sample.omitted, 11);
   assert.deepEqual(snapshot.counts, full.counts);
   assert.ok(snapshot.matches.some((m) => m.status === "reached"));
+});
+
+test("other mapped CVEs require a reviewed finding for their package", () => {
+  const custom = {
+    ...e,
+    cve: "CVE-2099-1234",
+    target: { ...e.target, package: "test-lib", affectedVersion: null },
+  };
+  const report = approved(custom);
+  const finding = report.vulnerabilities[0].findings[0];
+  finding.proof.sink.function = "parse";
+  assert.match(patchFinding(report, custom), /CVE-2099-1234 in test-lib/);
+  finding.component = "lodash";
+  assert.equal(patchFinding(report, custom), undefined);
 });

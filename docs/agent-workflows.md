@@ -55,6 +55,7 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
 | Review encryption and PQC readiness                     | Use [`$codex-security:encryption-pqc-audit`](../plugins/codex-security/skills/encryption-pqc-audit/SKILL.md) to save verified vulnerabilities in Findings and report PQC migration work separately.                                        | Use the interactive Codex CLI with the plugin enabled.                                                                |
 | Investigate a dependency alert                          | Give [`$resolve-dependency-alert`](../plugins/codex-security/skills/resolve-dependency-alert/SKILL.md) the alert and the checkout or image. It traces the dependency and proposes an upgrade or dismissal where the evidence supports one. | To retrieve a saved alert for that review, see below.                                                                 |
+| Check for exploitation attempts                         | Give [`$check-for-activity`](../plugins/codex-security/skills/check-for-activity/SKILL.md) a CVE, deployment inventory and approved Splunk evidence. It checks which requests reached an affected build.                                   | See [setup and scope](#check-for-activity-in-splunk).                                                                 |
 | Prepare a fix                                           | Ask [`$fix-finding`](../plugins/codex-security/skills/fix-finding/SKILL.md) to patch a specific finding in the affected repository.                                                                                                        | [`cs patch --scan SCAN_ID`](../sdk/typescript/docs/cli.md#patch-existing-findings)                                    |
 | Check an existing fix                                   | Give [`$verify-fix`](../plugins/codex-security/skills/verify-fix/SKILL.md) the finding and current checkout.                                                                                                                               | [`cs verify-fix --scan SCAN_ID`](../sdk/typescript/docs/cli.md#verify-fixes)                                          |
 | Track a validated finding                               | Give [`$track-findings`](../plugins/codex-security/skills/track-findings/SKILL.md) the finding and destination. See [plugin connectors](plugin-connectors.md).                                                                             | For completed scans, see [publishing to Linear](../sdk/typescript/docs/cli.md#publish-completed-scans-to-linear).     |
@@ -77,6 +78,39 @@ active Deep Scans and asks whether to run them concurrently.
 Existing root and component `SECURITY.md` files already guide scans. Use
 [policy generation](../sdk/typescript/docs/cli.md#generate-a-security-policy)
 to draft or update one.
+
+### Check for activity in Splunk
+
+The [check-for-activity skill](../plugins/codex-security/skills/check-for-activity/SKILL.md)
+compares activity during a specific time window with the builds in a deployment
+inventory. Supply an approved detector for the CVE and a normalized export, or
+preview the search before allowing live access. The helper includes a version
+check for CVE-2019-10744 in Lodash. For other CVEs, establish affected versions
+separately. See the [required inputs](../plugins/codex-security/skills/check-for-activity/inputs.md).
+
+To try it offline with Node.js and Git, ask `$check-for-activity Try the sample`.
+This uses a disposable checkout and synthetic events. It needs no Splunk account.
+
+> Use $check-for-activity to investigate CVE-2019-10744 using inventory.json
+> and the local Splunk export. Which requests reached the affected build? What
+> evidence would show whether they had an effect?
+
+A request reaching a handler can raise the urgency of a fix. Confirming an
+exploit requires evidence of its effect. Missing logs and empty searches leave
+the code finding open. Request a patch separately.
+
+If your installed plugin lacks this skill, you can copy just this skill from a
+trusted Codex Security checkout. From its root, run the following commands to
+install it for your user. They stop if the skill already exists.
+
+```sh
+dest="$HOME/.agents/skills/check-for-activity"
+mkdir -p "$HOME/.agents/skills" &&
+  mkdir "$dest" && cp -R plugins/codex-security/skills/check-for-activity/. "$dest/"
+```
+
+Start a new Codex chat and invoke `$check-for-activity`.
+`cs skills add` installs CLI guidance only.
 
 ### Review a skill before installation
 

@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import {
   appendFile,
   chmod,
@@ -138,6 +138,37 @@ describe("bundled plugin build", () => {
     const source = await readFile(join(plugin, path));
     expect(await readFile(join(PLUGIN_ROOT, path))).toEqual(source);
     expect(Buffer.from(defaultSeverityRubric)).toEqual(source);
+  });
+
+  test("the bundled activity skill can run outside the plugin", async () => {
+    const cwd = join(await temporaryDirectory(), "check-for-activity");
+    await cp(join(PLUGIN_ROOT, "skills/check-for-activity"), cwd, {
+      recursive: true,
+    });
+    for (const path of [
+      "SKILL.md",
+      "agents/openai.yaml",
+      "inputs.md",
+      "catalog/sinks.json",
+      "catalog/stacks.json",
+    ])
+      expect((await stat(join(cwd, path))).isFile()).toBe(true);
+    for (const [scenario, exit, activity, coverage] of [
+      ["reached", 0, "reached", "complete"],
+      ["denied", 2, "unknown", "not_checked"],
+    ] as const) {
+      const tmp = dirname(cwd);
+      const result = spawnSync("node", ["scripts/sample.mjs", scenario], {
+        cwd,
+        env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+        encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(exit);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        evidence: { synthetic: true, activity, search: { coverage } },
+        state: { patch: "Not requested" },
+      });
+    }
   });
 
   test("builds the MCP runtime from source without an npm launcher", async () => {

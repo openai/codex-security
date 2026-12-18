@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { attachSession } from "../../plugins/codex-security/skills/check-for-activity/scripts/check.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { investigate } from "./evidence.mjs";
-import { render } from "./render.mjs";
+import { render } from "../../plugins/codex-security/skills/check-for-activity/scripts/render.mjs";
 
 const caseData = (scenario) => ({
   evidence: investigate({ revision: "a".repeat(40), scenario }),
@@ -50,4 +54,51 @@ test("a gap stays visible and imported fields cannot inject markup or links", ()
   assert.match(page, /User-supplied evidence/);
   assert.match(page, /Target activity is unresolved/);
   assert.match(page, /Missing coverage for handler/);
+});
+
+test("a denied read has no clean-search headline", () => {
+  const page = render(caseData("denied"));
+  assert.match(page, /Activity was not checked/);
+  assert.match(page, /Insufficient evidence/);
+  assert.doesNotMatch(page, /No matches|No flagged requests/);
+});
+
+test("hosted handoff displays only a session for this exact snapshot", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "activity-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { evidence: e } = caseData("reached");
+  const receipt = {
+    server: "splunk_case",
+    selection: { record: ["hunt"] },
+    result: e,
+  };
+  const report = {
+    subject: { id: e.cve },
+    target: { sha: e.target.revision },
+    status: "complete",
+    vulnerabilities: [
+      {
+        id: e.cve,
+        result: {
+          review: { status: "not_reviewed" },
+          verdict: "potentially_exploitable",
+        },
+        analyses: [{ evidence: { receipts: { example: receipt } } }],
+      },
+    ],
+  };
+  const save = (file, data) =>
+    writeFileSync(join(dir, file), JSON.stringify(data));
+  save("report.json", report);
+  save("evidence.json", caseData("quiet").evidence);
+  assert.throws(() => attachSession(dir), /exact hunt/);
+  save("evidence.json", e);
+  writeFileSync(join(dir, "handoff.txt"), "Agent reviewed separately <script>");
+  attachSession(dir);
+  const page = readFileSync(join(dir, "index.html"), "utf8");
+  assert.match(page, /not_reviewed/);
+  assert.match(page, /reviewed separately &lt;script&gt;/);
+  assert.match(page, /href="report.json"/);
+  assert.doesNotMatch(page, /proposal.diff/);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "report.json"))), report);
 });

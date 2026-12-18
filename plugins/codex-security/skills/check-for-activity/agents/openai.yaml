@@ -1,0 +1,4 @@
+interface:
+  display_name: "Check for activity"
+  short_description: "Trace a flagged request to a build and review patch priority"
+  default_prompt: "Use $check-for-activity to check this CVE against the selected service and time window. Show search coverage, build attribution, code evidence and the recommended action before changing code."

@@ -1,27 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import {
+  createCheckout,
+  git,
+  manifest,
+} from "../../plugins/codex-security/skills/check-for-activity/scripts/sample.mjs";
 import { next, saveCase, summary } from "./case.mjs";
 import { fixtureInputs, investigate, plan } from "./evidence.mjs";
 import { sessionCommand, validateCase } from "./session.mjs";
 
-const app = `const { defaultsDeep } = require('lodash');
-
-exports.settings = function settings(req) {
-  return defaultsDeep({}, req.body, { theme: 'light' });
-};
-`;
-const manifest = (version) =>
-  JSON.stringify({
-    name: "orders-api",
-    private: true,
-    dependencies: { lodash: version },
-  });
 const regression = `const assert = require('node:assert/strict');
 const { settings } = require('./app.cjs');
 
@@ -29,39 +21,6 @@ assert.equal(settings({ body: {} }).theme, 'light');
 assert.equal(settings({ body: { theme: 'dark' } }).theme, 'dark');
 settings({ body: { constructor: { prototype: { settingsMarker: true } } } });
 assert.equal(Object.hasOwn(Object.prototype, 'settingsMarker'), false);`;
-
-function git(repo, ...args) {
-  return execFileSync("git", args, {
-    cwd: repo,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_AUTHOR_DATE: "2026-09-30T12:00:00Z",
-      GIT_COMMITTER_DATE: "2026-09-30T12:00:00Z",
-    },
-  }).trim();
-}
-
-function createCheckout(repo) {
-  mkdirSync(repo);
-  writeFileSync(join(repo, "app.cjs"), app);
-  writeFileSync(join(repo, "package.json"), manifest("4.17.11") + "\n");
-  git(repo, "init", "-q", "--template=", "--object-format=sha1");
-  git(repo, "add", "app.cjs", "package.json");
-  git(
-    repo,
-    "-c",
-    "user.name=Example",
-    "-c",
-    "user.email=example@example.invalid",
-    "commit",
-    "-qm",
-    "Synthetic settings handler",
-  );
-  return git(repo, "rev-parse", "HEAD");
-}
 
 function propose(dir, repo, e) {
   const lines = regression.split("\n");

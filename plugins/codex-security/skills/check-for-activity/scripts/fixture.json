@@ -81,6 +81,17 @@
     "quiet": {
       "sources": ["waf", "handler"],
       "refs": []
+    },
+    "denied": {
+      "sources": [],
+      "refs": [],
+      "rejection": {
+        "job": null,
+        "httpStatus": 403,
+        "complete": false,
+        "deniedSources": ["waf", "handler"],
+        "warnings": ["Synthetic HTTP 403 before search dispatch."]
+      }
     }
   }
 }

@@ -9,11 +9,11 @@ const html = (value) =>
 const titles = new Map([
   ["reached", "A flagged request reached the target handler"],
   ["blocked", "The edge blocked flagged traffic"],
-  ["no_match", "No match on the target in this window"],
+  ["no_match", "No matches in scope on this build"],
   ["unknown", "Target activity is unresolved"],
 ]);
 
-function row(match) {
+function row(match, packageName) {
   const build = match.build;
   let status;
   switch (match.status) {
@@ -32,7 +32,7 @@ function row(match) {
   return `<tr>
     <th scope="row">${html(match.request)}<small>${html(match.time)}</small></th>
     <td>${status}${match.reason ? `<small>${html(match.reason)}</small>` : ""}</td>
-    <td>${build ? `${html(build.asset)}<small>lodash ${html(build.version)}</small>` : "Unattributed"}</td>
+    <td>${build ? `${html(build.asset)}<small>${html(packageName)} ${html(build.version)}</small>` : "Unattributed"}</td>
     <td>${html(match.refs.join(", "))}</td>
   </tr>`;
 }
@@ -74,7 +74,10 @@ a { color:#08615b; font-weight:650; text-underline-offset:3px }
 export function render({ evidence, action, verdict, review, patch, report }) {
   const { search, target, matches } = evidence;
   const { scope } = search;
-  const title = titles.get(evidence.activity) ?? titles.get("unknown");
+  const title =
+    search.coverage === "not_checked"
+      ? "Activity was not checked"
+      : (titles.get(evidence.activity) ?? titles.get("unknown"));
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -88,21 +91,22 @@ export function render({ evidence, action, verdict, review, patch, report }) {
     <span>${evidence.synthetic ? "Simulated evidence" : "User-supplied evidence"}</span></div>
   <p><b>${html(evidence.cve)}</b> &nbsp;·&nbsp; ${html(target.service)} / ${html(target.environment)}</p>
   <h1>${title}</h1>
-  <strong>Exploit outcome unknown.</strong> These events do not show whether prototype pollution occurred.
+  <strong>Exploit outcome unknown.</strong> Handler entry alone does not establish that the vulnerable operation ran.
 </header>
 <section class="action"><h2>Recommended action</h2><p>${html(action)}</p></section>
 <section class="grid">
   <div><h2>Target build</h2>
-    <p><b>${html(target.asset)}</b> · lodash ${html(target.version)}</p>
+    <p><b>${html(target.asset)}</b> · ${html(target.package)} ${html(target.version)}</p>
     <dl><dt>Commit</dt><dd><code>${html(target.revision)}</code></dd>
     <dt>Image digest</dt><dd><code>${html(target.digest)}</code></dd>
     <dt>Deployment interval</dt><dd>${html(target.from)} to ${html(target.until)} (exclusive)</dd></dl>
   </div>
   <div><h2>Search coverage</h2>
-    <p><b>${search.complete ? "Complete for scope" : "Incomplete"}</b> · ${html(scope.route)}</p>
+    <p><b>${search.coverage === "not_checked" ? "Not checked" : search.complete ? "Complete for scope" : "Partial"}</b> · ${html(scope.route)}</p>
     <dl><dt>Search window</dt><dd>${html(scope.earliest)} to ${html(scope.latestExclusive)} (exclusive)</dd>
     <dt>Sources with reported coverage</dt><dd>${html(search.sources.join(", ") || "None")}
     ${search.missing.length ? `<small>Missing coverage for ${html(search.missing.join(", "))}.</small>` : ""}</dd>
+    ${search.deniedSources.length ? `<dt>Not checked (access denied)</dt><dd>${html(search.deniedSources.join(", "))}</dd>` : ""}
     <dt>Detector and search job</dt><dd><code>${html(search.detector)}</code>
     <small>${html(search.job ?? "No job ID")} · ${html(search.status)}</small></dd></dl>
     ${search.warnings.map((w) => `<p>${html(w)}</p>`).join("")}
@@ -113,8 +117,10 @@ export function render({ evidence, action, verdict, review, patch, report }) {
     matches.length
       ? `<div class="scroll" tabindex="0" role="region" aria-labelledby="requests">
   <table aria-labelledby="requests"><thead><tr><th>Request and edge time</th><th>Activity</th><th>Handler build</th><th>Record IDs</th></tr></thead>
-  <tbody>${matches.map(row).join("")}</tbody></table></div>`
-      : "<p>No flagged requests in the returned records.</p>"
+  <tbody>${matches.map((m) => row(m, target.package)).join("")}</tbody></table></div>`
+      : search.complete
+        ? "<p>No flagged requests in the returned records.</p>"
+        : "<p>Insufficient evidence to determine activity.</p>"
   }
 </section>
 <section><h2>Code assessment</h2>
