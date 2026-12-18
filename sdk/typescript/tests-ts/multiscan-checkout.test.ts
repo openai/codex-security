@@ -430,7 +430,6 @@ describe("multiscan", () => {
   };
   test.each([
     ["incomplete", undefined],
-    ["null", null],
     ["legacy live PID", { pid: process.pid }],
     [
       "reused PID",
@@ -459,6 +458,36 @@ describe("multiscan", () => {
       ).toEqual([]);
     },
   );
+
+  test("never reclaims a linked lock or unrelated lock contents", async () => {
+    const { paths } = await repositoryFixture("unrelated");
+    const lock = join(paths.output, ".lock");
+    const other = join(paths.root, "private");
+    await mkdir(paths.output);
+    await mkdir(other);
+    await writeFile(
+      join(other, "owner.json"),
+      JSON.stringify({ pid: deadPid }),
+    );
+    const claim = join(other, ".recovering");
+    await writeFile(claim, "keep");
+    await expire(claim);
+    await linkDirectory(other, lock);
+    const configured = options(paths, client(completeRun));
+    await expect(runMultiscan(configured)).rejects.toThrow();
+    expect(await readFile(claim, "utf8")).toBe("keep");
+    await rm(lock);
+    await mkdir(lock);
+    for (const name of ["note", "owner.json", ".recovering"]) {
+      const path = join(lock, name);
+      await writeFile(path, "null");
+      await expire(path);
+      await expire(lock);
+      await expect(runMultiscan(configured)).rejects.toThrow();
+      expect(await readFile(path, "utf8")).toBe("null");
+      await rm(path);
+    }
+  });
 
   test("reclaims an interrupted lock recovery after expiry", async () => {
     const { paths } = await repositoryFixture("interrupted");

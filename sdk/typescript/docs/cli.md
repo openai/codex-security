@@ -2228,7 +2228,9 @@ codex-security bulk-scan repositories.csv \
 
 Stop a stalled supervisor before retrying. After a crash, its lease can take
 up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
-they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
+they respect the same lock. If an old `.lock` contains unrecognized files,
+inspect it and move it aside only after confirming no supervisor is active.
+Keep `.supervisor/lock.sqlite3` on a filesystem
 that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
 With `--max-total-cost`, the command shows the pending repository count and the
@@ -2247,14 +2249,15 @@ Recovery uses the campaign’s `--plugin-path` selection when
 looking up saved scans and retrieving Deep Scan sessions. The selected plugin
 also validates sealed scans whose receipts have yet to be recorded.
 
-Recovery requires a matching campaign manifest. It skips completed results
-(including saved results with legacy coverage notes) and repositories never started. For each latest
-failed or interrupted attempt:
+Recovery requires a matching campaign manifest. It skips verified completed results
+(including saved results with legacy coverage notes) and repositories never started.
+For each latest failed or interrupted attempt:
 
 - A sealed scan is recorded in `results.jsonl` without scanning again. If
   the workbench reports completion but the scan lacks a regular `report.md`
   file, recovery reports a failure for that attempt. Restore the report and
-  retry recovery, or run without `--recover` to start a new attempt.
+  retry recovery. If the original request is verified, running without
+  `--recover` starts a new attempt and may incur charges.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
   workers, artifacts, settings, and accumulated cost. The start message shows
   the effective limit after applying both the saved limit and the new budget share.
