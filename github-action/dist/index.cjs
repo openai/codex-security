@@ -100261,6 +100261,14 @@ function originMatches(url2, repository, serverUrl) {
     return false;
   }
 }
+async function checkoutOriginsMatch(repository, event) {
+  const raw = await git(repository, ["config", "--no-includes", "--null", "--get-all", "remote.origin.url"]);
+  const configured = raw.slice(0, -1).split("\0");
+  const reset = configured.lastIndexOf("");
+  const active = configured.slice(reset + 1);
+  if (!active.length || !active.every((url2) => originMatches(url2, event.repository, event.serverUrl))) return false;
+  return reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === active.join("\n") + "\n";
+}
 async function resolveTarget(inputs, event) {
   const pr = validateEvent(event);
   const path6 = await (0, import_promises.realpath)(inputs.repository, { encoding: "buffer" });
@@ -100271,11 +100279,7 @@ async function resolveTarget(inputs, event) {
   const configKeys = (await git(repository, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
   if (configKeys.some((key) => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error("The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.");
-  const configured = (await git(repository, ["config", "--no-includes", "--null", "--get-all", "remote.origin.url"])).slice(0, -1).split("\0");
-  const reset = configured.lastIndexOf("");
-  const origins = configured.slice(reset + 1);
-  const validReset = reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === origins.join("\n") + "\n";
-  if (!validReset || !origins.length || !origins.every((url2) => originMatches(url2, event.repository, event.serverUrl)))
+  if (!await checkoutOriginsMatch(repository, event))
     throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
   const scannedSha = await commit(repository, "HEAD");
   if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");

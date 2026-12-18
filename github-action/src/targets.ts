@@ -111,6 +111,19 @@ export function originMatches(url: string, repository: string, serverUrl: string
   } catch { return false; }
 }
 
+async function checkoutOriginsMatch(repository: string, event: EventContext): Promise<boolean> {
+  // Git fetch uses the first URL, while config --get returns the last.
+  // Read NUL-delimited values so a newline inside one URL cannot split it in two.
+  const raw = await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url']);
+  const configured = raw.slice(0, -1).split('\0');
+  const reset = configured.lastIndexOf('');
+  const active = configured.slice(reset + 1);
+  if (!active.length || !active.every(url => originMatches(url, event.repository, event.serverUrl))) return false;
+
+  // Older Git versions retain URLs before an empty entry.
+  return reset < 0 || await git(repository, ['remote', 'get-url', '--all', 'origin']) === active.join('\n') + '\n';
+}
+
 export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
   const pr = validateEvent(event);
   const path = await realpath(inputs.repository, {encoding: 'buffer'});
@@ -123,13 +136,7 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));
   if (configKeys.some(key => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error('The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.');
-  // Git fetch uses the first URL; config --get returns only the last one.
-  const configured = (await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url'])).slice(0, -1).split('\0');
-  const reset = configured.lastIndexOf('');
-  const origins = configured.slice(reset + 1);
-  // Older Git versions keep earlier URLs after an empty entry. Check which URLs Git will use.
-  const validReset = reset < 0 || await git(repository, ['remote', 'get-url', '--all', 'origin']) === origins.join('\n') + '\n';
-  if (!validReset || !origins.length || !origins.every(url => originMatches(url, event.repository, event.serverUrl)))
+  if (!await checkoutOriginsMatch(repository, event))
     throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
   const scannedSha = await commit(repository, 'HEAD');
   if (pr && scannedSha !== pr.head) throw new Error('PR scans must check out github.event.pull_request.head.sha, not the merge commit.');

@@ -109,6 +109,12 @@ test('every origin URL must identify the same repository', async t => {
     assert.equal((await target()).scannedSha, f.base);
   else await assert.rejects(target(), /origin does not match/);
 });
+test('a newline in a single fetch URL cannot masquerade as two matching origins', async t => {
+  const f = await fixture(t);
+  const url = 'https://github.com/example/repo.git';
+  f.run('config', 'remote.origin.url', `${url}\n${url}`);
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /origin does not match/);
+});
 test('checkout roots follow filesystem paths and retain trailing spaces', async t => {
   const f = await fixture(t);
   const workspace = await testDirectory(t);
