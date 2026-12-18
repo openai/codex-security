@@ -34,6 +34,7 @@ import {
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
+import { registerExampleAudit } from "./src/server/example-audit-tool.js";
 import { AsyncLock } from "./src/async-lock.js";
 import {
   DeepScanCoordinatorRegistry,
@@ -1820,6 +1821,15 @@ export function createCodexSecurityServer(): McpServer {
   );
 
   registerFindingIssueTools(server, runWorkbench);
+  const boardHost = {
+    pluginRoot: PLUGIN_ROOT,
+    hostSignal: deepScanHost.signal,
+    modelSettings: (extra: unknown) => ({
+      ...codexModelSettingsFromExtra(extra),
+      parentTurn: codexParentTurnFromExtra(extra),
+    }),
+  };
+  registerExampleAudit(server, boardHost);
   registerCompactArtifactTools(server, {
     runWorkbench,
     threadIdFromExtra,

@@ -310,7 +310,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends tini bubblewrap
-          install -D ../../../sdk/typescript/_bundled_plugin/mcp/kanban.cjs .preview/mcp/kanban.cjs
+          install -D -t .preview/mcp ../../../sdk/typescript/_bundled_plugin/mcp/{kanban,intent-audit}.cjs
           node --experimental-strip-types --test --test-concurrency=2 "tests/kanban/*.test.ts"
       - name: Upload MCP test reports
         if: always()

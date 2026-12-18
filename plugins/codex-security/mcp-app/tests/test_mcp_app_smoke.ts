@@ -329,6 +329,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       startStandard,
       updateContext,
       startDeep,
+      "run_codex_security_example_audit",
       cancelScan,
       updateProgress,
       completeScan,

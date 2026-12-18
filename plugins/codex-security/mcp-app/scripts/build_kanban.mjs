@@ -21,6 +21,7 @@ export async function buildKanban(output = join(root, ".preview", "mcp")) {
   await mkdir(library, { recursive: true });
   await bundle(library, "index", "index.mjs", "esm");
   await declarations(library);
+  await bundle(output, "intent-audit/offline-main", "intent-audit.cjs");
   return bundle(output, "main", "kanban.cjs");
 }
 
