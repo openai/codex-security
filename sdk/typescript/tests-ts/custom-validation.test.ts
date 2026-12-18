@@ -55,7 +55,6 @@ import {
 } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
-import { useTestPython } from "./support/python.js";
 import {
   completedEvents,
   completedTurn,
@@ -196,14 +195,6 @@ function result(
   };
 }
 
-const testPython = useTestPython(false);
-function requirePython() {
-  const python = testPython();
-  if (!python)
-    throw new Error("Python is required for custom validation tests.");
-  return python;
-}
-
 async function fixture(count = 1, artifacts?: null | []) {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
@@ -224,15 +215,7 @@ async function fixture(count = 1, artifacts?: null | []) {
     scanId,
     findings,
     pluginRoot: PLUGIN_ROOT,
-    writer: await prepareScanArtifactRestorer(
-      {
-        python: requirePython(),
-        pluginRoot: PLUGIN_ROOT,
-        environment: process.env,
-      },
-      scanDir,
-      "publish",
-    ),
+    writer: await prepareScanArtifactRestorer(scanDir),
     prompt: "Run the selected fixture workflow.",
     signal: new AbortController().signal,
   };
@@ -651,23 +634,27 @@ describe("custom validation", () => {
     });
   });
 
-  test("a failed validation cannot restore drafts into a replacement scan root", async () => {
-    const f = await fixture();
-    await expect(
-      runCustomValidation({
-        ...f,
-        run: async () => {
-          await rename(f.scanDir, f.scanDir + ".held");
-          await mkdir(f.scanDir, { mode: 0o700 });
-          throw new Error("Validation failed.");
-        },
-      }),
-    ).rejects.toThrow("inside the scan directory");
-    expect(await readdir(f.scanDir)).toEqual([]);
-    expect(await json(join(f.scanDir + ".held", "findings.json"))).toEqual(
-      f.findings,
-    );
-  });
+  test.each(["successful", "failed"])(
+    "a %s validation cannot write drafts into a replacement scan root",
+    async (outcome) => {
+      const f = await fixture();
+      await expect(
+        runCustomValidation({
+          ...f,
+          run: async () => {
+            await rename(f.scanDir, f.scanDir + ".held");
+            await mkdir(f.scanDir, { mode: 0o700 });
+            if (outcome === "failed") throw new Error("Validation failed.");
+            return JSON.stringify(result("reportable"));
+          },
+        }),
+      ).rejects.toThrow("inside the scan directory");
+      expect(await readdir(f.scanDir)).toEqual([]);
+      expect(await json(join(f.scanDir + ".held", "findings.json"))).toEqual(
+        f.findings,
+      );
+    },
+  );
 
   function assertDiscovery(prompt: string) {
     expect(prompt).toContain("custom_pending");
@@ -703,7 +690,6 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = requirePython();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -730,7 +716,6 @@ describe("custom validation", () => {
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
         {
-          python,
           pluginRoot: PLUGIN_ROOT,
           environment: {
             PATH: process.env["PATH"],
@@ -767,7 +752,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python,
         prepareScanArtifactRestorer,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({

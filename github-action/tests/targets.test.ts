@@ -4,10 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
-import { resolveTarget, validateEvent, originMatches, git, gitEnvironment, type EventContext } from '../src/targets.ts';
+import { resolveTarget, validateEvent, originMatches, git, gitEnvironment } from '../src/targets.ts';
 import { initGitFixture, testDirectory, preserveEnvironment } from './fixtures.ts';
 
-function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = head): EventContext {
+function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = head) {
   const repository = 'example/repo';
   const pr = eventName === 'pull_request';
   return {
@@ -59,9 +59,9 @@ test('PR target resolves merge base and preserves exact upload head identity', a
   const updatedBase=await f.change('SECURITY.md','Updated policy.\n');
   f.run('checkout','--detach',head);
   const event=f.event(head);
-  event.payload.pull_request.base.sha=updatedBase;
+  event.payload.pull_request!.base.sha=updatedBase;
   const target=await resolveTarget(f.inputs(),event);
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,head);
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
@@ -118,7 +118,7 @@ test('manual diff scans resolve an explicit base against the checked-out head', 
   f.run('tag','scan-base');
   const head=await f.change();
   const target=await resolveTarget(f.inputs({scope:'diff','diff-base':'scan-base'}),f.event(head,'workflow_dispatch'));
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  assert.equal(target.diffBase,f.base);
   assert.equal(target.scannedSha,head); assert.equal(target.emptyDiff,false);
 });
 test('large diffs are nonempty without collecting every changed pathname', async t => {
@@ -133,10 +133,10 @@ test('large diffs are nonempty without collecting every changed pathname', async
   const head = f.run('commit-tree', f.run('rev-parse', `${f.base}^{tree}`), '-p', base, '-m', 'Synthetic large diff head');
   f.run('reset', '--hard', head);
   const event = f.event(head);
-  event.payload.pull_request.base.sha = base;
+  event.payload.pull_request!.base.sha = base;
   const target = await resolveTarget(f.inputs(), event);
   assert.equal(target.diffBase, base);
-  assert.equal(target.diffHead, head);
+  assert.equal(target.scannedSha, head);
   assert.equal(target.emptyDiff, false);
 });
 test('a changed submodule commit is nonempty even when Git ignores the submodule', async t => {
@@ -150,7 +150,7 @@ test('a changed submodule commit is nonempty even when Git ignores the submodule
   f.run('update-index', '--cacheinfo', `160000,${base},lib`);
   f.run('commit', '-m', 'Update submodule');
   const event = f.event(f.run('rev-parse', 'HEAD'));
-  event.payload.pull_request.base.sha = base;
+  event.payload.pull_request!.base.sha = base;
   assert.equal((await resolveTarget(f.inputs(), event)).emptyDiff, false);
 });
 test('scan paths must stay inside the checkout without traversing symlinks', async t => {
@@ -176,7 +176,7 @@ test('wrong checkout, local changes, missing diff base and option revisions are 
 });
 test('forks and privileged events fail eligibility',()=>{
   const event=eventContext();
-  event.payload.pull_request.head.repo.full_name='fork/repo'; assert.throws(()=>validateEvent(event),/Fork PR/);
+  event.payload.pull_request!.head.repo.full_name='fork/repo'; assert.throws(()=>validateEvent(event),/Fork PR/);
   for(const eventName of ['pull_request_target','workflow_run','merge_group']) assert.throws(()=>validateEvent({...event,eventName}),/Unsupported event/);
 });
 test('enterprise checkouts reject persisted credentials without revealing their values', async t => {
@@ -238,4 +238,12 @@ test('selected paths require literal filesystem entries without glob expansion',
   assert.equal(target.scannedSha, head);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository', paths:'src/[sl]/page.tsx'}), event), /ENOENT/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository', paths:'src/*.ts'}), event), /ENOENT/);
+});
+
+test('pull request context requires immutable string revisions and a positive number', () => {
+  const event = eventContext();
+  const pr = event.payload.pull_request!;
+  assert.deepEqual(validateEvent(event), {head: event.sha, base: event.sha, number: 7});
+  for (const fields of [{number: 0}, {head: {...pr.head, sha: [event.sha]}}])
+    assert.throws(() => validateEvent({...event, payload: {pull_request: {...pr, ...fields}}}), /immutable revisions/);
 });

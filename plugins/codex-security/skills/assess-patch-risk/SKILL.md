@@ -7,6 +7,8 @@ description: "Assess an immutable patch artifact's program impact, regression ri
 
 Before choosing paths or saving retained output, read `../../references/artifact-storage.md` and follow its storage policy.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 Explain what can change if the patch merges and whether the available evidence supports merging it. Keep these concepts separate:
 
 - **impact if wrong**: the consequence and blast radius of a regression;
