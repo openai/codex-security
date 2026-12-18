@@ -2168,7 +2168,15 @@ ${verify}`,
         root,
         {
           github: { token: "fixture-token" },
-          needs: { release: { outputs: { version: "0.1.2" } } },
+          needs: {
+            release: { outputs: { version: "0.1.2" } },
+            "action-verify": {
+              outputs: {
+                "verified-attempt": "1",
+                "distribution-digest": "a".repeat(64),
+              },
+            },
+          },
         },
         {
           GITHUB_REPOSITORY: releaseRepository,

@@ -65,14 +65,20 @@ function jobStatus(jobs, run) {
 }
 
 function actionStatus(jobs, run) {
-  const verifier = jobs.find((job) => job.name === "verify matching Action");
-  if (
-    verifier?.conclusion &&
-    !["success", "skipped"].includes(verifier.conclusion)
-  )
-    return status(verifier);
+  const prerequisites = jobs.filter(
+    (job) =>
+      job.name === "verify matching Action" ||
+      job.name === "independently rebuild matching Action",
+  );
+  const blocker =
+    prerequisites.find(
+      (job) =>
+        job.conclusion && !["success", "skipped"].includes(job.conclusion),
+    ) ?? prerequisites.find((job) => job.status !== "completed");
+  if (blocker) return status(blocker);
   const publisher = jobs.find((job) => job.name === "publish matching Action");
   if (publisher) return status(publisher);
+  const verifier = jobs.find((job) => job.name === "verify matching Action");
   if (verifier?.conclusion === "success")
     return run.status === "completed" ? "Not reached" : "Waiting to publish";
   return status(verifier);
