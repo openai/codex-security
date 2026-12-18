@@ -4,8 +4,8 @@ import type { ExternalFindings } from "./external-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { isRecord } from "./record.js";
-import { isSafeNonNegativeInteger } from "./value.js";
 import {
+  locationLine,
   normalizeRecords,
   record,
   repositoryFilePath,
@@ -48,10 +48,9 @@ function armorCodeLocation(value: unknown) {
   const source =
     armorCodeFile(path) ?? armorCodeFile(filePath) ?? armorCodeFile(file);
   if (!source) return [];
-  const number = [line, startLine, lineNumber].find(
-    (n): n is number => isSafeNonNegativeInteger(n) && n > 0,
-  );
-  return [{ path: source, line: number ?? null }];
+  const number =
+    locationLine(line) ?? locationLine(startLine) ?? locationLine(lineNumber);
+  return [{ path: source, line: number }];
 }
 
 function armorCodeLocations(finding: ArmorCodeFinding) {

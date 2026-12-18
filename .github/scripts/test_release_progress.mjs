@@ -274,6 +274,26 @@ test("keeps the published container result on a historical failed release", () =
   }
 });
 
+test("reports an independent Action rebuild failure or running state before a skipped publisher", () => {
+  for (const [conclusion, expected] of [
+    ["failure", "Failed"],
+    [null, "Running"],
+  ]) {
+    const body = renderProgress(
+      { "node-github-release": run(3, "node-github-release") },
+      {
+        "node-github-release": [
+          job("verify matching Action"),
+          job("independently rebuild matching Action", conclusion),
+          job("publish matching Action", "skipped"),
+        ],
+      },
+      false,
+    );
+    assert.match(body, new RegExp(`GitHub Action \\| ${expected}`, "u"));
+  }
+});
+
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
   f.setRun(2, "node-release").path += "@npm-v99.1.2";
@@ -349,7 +369,11 @@ test("keeps one bot comment across CI, verification and approval, preserving hum
   assert.match(f.body(), /Release verification \| Passed/u);
   assert.match(f.body(), /npm deployment \| Waiting for npm approval/u);
   assert.match(f.body(), /see what the waiting job will do/u);
-  f.jobs(2, [job("verify"), job("Publish npm and container images", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Verify existing npm release", "skipped"),
+    job("Publish npm and container images", null),
+  ]);
   assert.equal((await f.update(2)).action, "updated");
   assert.match(
     f.body(),
@@ -372,7 +396,11 @@ test("keeps one bot comment across CI, verification and approval, preserving hum
 test("tracks approval and completion of existing npm release verification", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { status: "waiting" });
-  f.jobs(2, [job("verify"), job("Verify existing npm release", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", null),
+  ]);
   f.approval(2, "npm");
   await f.update(2);
   assert.match(
@@ -512,10 +540,12 @@ test("reports cancelled verification shards even when the overall run fails", as
   f.jobs(2, [
     job("verify"),
     job("release tests / 2", "cancelled"),
-    job("publish", "skipped"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", "skipped"),
   ]);
   await f.update(2);
   assert.match(f.body(), /Release verification \| Cancelled/u);
+  assert.match(f.body(), /npm deployment \| Skipped/u);
   assert.match(f.body(), /npm release status \| Failed/u);
 });
 

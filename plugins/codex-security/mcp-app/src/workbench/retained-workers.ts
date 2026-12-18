@@ -70,13 +70,15 @@ export function unchangedSelection(
     const dir = String(scan.scan_dir),
       id = String(scan.id);
     const frozen = frozenSelection(dir, id, sources, heads);
-    if (preserve) return true;
+    // A verified external aggregate is already the coordinator's selection.
+    // Live workers cannot contribute further results to it.
+    if (preserve || retained.sealedAggregate) return true;
 
     // Sealing a Deep aggregate fixes the chosen projection and input.
     // Older batches on disk are not new work to recover.
     if (scan.mode === "deep" && heads["."] && scan.finalized_review_json) {
       const review = JSON.parse(String(scan.finalized_review_json));
-      const head = frozen("").head;
+      const head = frozen.draftFor("").head;
       if (
         head &&
         review.checkpoint === head.checkpoint &&
@@ -297,6 +299,7 @@ export function captureWorkers(
       documents,
       structuredClone(observed.drafts),
       binding.scope.excludePaths as string[],
+      deadline,
     )
   )
     return;

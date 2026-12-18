@@ -1295,90 +1295,70 @@ export function resolveCodexPath(
   originalCwd: string = process.cwd(),
 ): string {
   const searchPath = searchPathForPlatform(env, platform);
+  const windows = platform === "win32";
+  const absolute = (path: string) =>
+    absoluteCodexPath(path, platform, originalCwd);
+  const variable = (name: string) => environmentVariable(env, name, platform);
+
+  function search(name: string) {
+    const filename =
+      windows && !name.toLowerCase().endsWith(".exe") ? `${name}.exe` : name;
+    for (const directory of searchPath?.split(delimiter) ?? []) {
+      if (!windows) {
+        const candidate = `${absoluteCodexPath(directory, process.platform, originalCwd)}${sep}${filename}`;
+        if (isExecutableFile(candidate)) return candidate;
+        continue;
+      }
+      const root = resolve(originalCwd, directory);
+      const direct = join(root, filename);
+      if (!isWindowsAppsPath(direct) && existsSync(direct)) return direct;
+      // Only the default Codex names may fall back to a package in this PATH entry.
+      if (name === "codex" || name === "codex.exe") {
+        const binary = resolveWindowsPackageBinary(
+          join(root, "node_modules", "@openai", "codex"),
+          architecture,
+        );
+        if (binary && !isWindowsAppsPath(binary)) return binary;
+      }
+    }
+  }
+
   const configured = configuredExecutableValue(
-    environmentVariable(env, "CODEX_CLI_PATH", platform),
+    variable("CODEX_CLI_PATH"),
     platform,
-    (value) =>
-      isExecutableFile(absoluteCodexPath(value, platform, originalCwd)),
+    (value) => isExecutableFile(absolute(value)),
   );
-  if (configured && (platform !== "win32" || !isWindowsAppsPath(configured))) {
+  if (configured && (!windows || !isWindowsAppsPath(configured))) {
     if (isBareCommandName(configured)) {
-      const executableName =
-        platform === "win32" && !configured.toLowerCase().endsWith(".exe")
-          ? `${configured}.exe`
-          : configured;
-      const fromSearchPath =
-        platform === "win32"
-          ? configured === "codex" || configured === "codex.exe"
-            ? resolveWindowsCodexFromSearchPath(
-                searchPath,
-                architecture,
-                originalCwd,
-              )
-            : resolveWindowsDirectFromSearchPath(
-                searchPath,
-                executableName,
-                originalCwd,
-              )
-          : resolveFromSearchPath(searchPath, executableName, originalCwd);
-      if (fromSearchPath) return fromSearchPath;
+      const found = search(configured);
+      if (found) return found;
     }
-    const configuredPath = absoluteCodexPath(configured, platform, originalCwd);
-    if (platform === "win32") {
-      // Match Node's spawn lookup before binding the actual file's identity.
-      const suffixBase = configuredPath.endsWith(".")
-        ? configuredPath
-        : `${configuredPath}.`;
-      const hasExtension = /\.[^.]+$/u.test(win32.basename(configuredPath));
-      const candidates = [
-        ...(hasExtension ? [configuredPath] : []),
-        `${suffixBase}com`,
-        `${suffixBase}exe`,
-      ];
-      return candidates.find(isExecutableFile) ?? configuredPath;
-    }
-    return configuredPath;
+    const path = absolute(configured);
+    if (!windows) return path;
+    // Match Node's spawn lookup before binding the actual file's identity.
+    const base = path.endsWith(".") ? path : `${path}.`;
+    const candidates = [
+      ...(/\.[^.]+$/u.test(win32.basename(path)) ? [path] : []),
+      `${base}com`,
+      `${base}exe`,
+    ];
+    return candidates.find(isExecutableFile) ?? path;
   }
 
-  if (platform !== "win32") {
-    return (
-      resolveFromSearchPath(searchPath, "codex", originalCwd) ??
-      resolve(originalCwd, "codex")
-    );
+  if (!windows) return search("codex") ?? resolve(originalCwd, "codex");
+
+  const managed = variable("CODEX_MANAGED_PACKAGE_ROOT")?.trim();
+  if (managed) {
+    const binary = resolveWindowsPackageBinary(absolute(managed), architecture);
+    if (binary && !isWindowsAppsPath(binary)) return binary;
   }
 
-  const managedPackageRoot = environmentVariable(
-    env,
-    "CODEX_MANAGED_PACKAGE_ROOT",
-    platform,
-  )?.trim();
-  if (managedPackageRoot) {
-    const managedBinary = resolveWindowsPackageBinary(
-      absoluteCodexPath(managedPackageRoot, platform, originalCwd),
-      architecture,
-    );
-    if (managedBinary && !isWindowsAppsPath(managedBinary))
-      return managedBinary;
-  }
-
-  const pathBinary = resolveWindowsCodexFromSearchPath(
-    searchPath,
-    architecture,
-    originalCwd,
-  );
-  if (pathBinary) return pathBinary;
-
-  const localAppData = environmentVariable(
-    env,
-    "LOCALAPPDATA",
-    platform,
-  )?.trim();
+  const found = search("codex");
+  if (found) return found;
+  const local = variable("LOCALAPPDATA")?.trim();
   return (
-    resolveWindowsCachedBinary(
-      localAppData
-        ? absoluteCodexPath(localAppData, platform, originalCwd)
-        : undefined,
-    ) ?? resolve(originalCwd, "codex.exe")
+    resolveWindowsCachedBinary(local ? absolute(local) : undefined) ??
+    resolve(originalCwd, "codex.exe")
   );
 }
 
@@ -1406,54 +1386,6 @@ function isBareCommandName(value: string): boolean {
   return (
     !value.includes("/") && !value.includes("\\") && !/^[A-Za-z]:/.test(value)
   );
-}
-
-function resolveFromSearchPath(
-  searchPath: string | undefined,
-  executableName: string,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const candidate = `${absoluteCodexPath(directory, process.platform, originalCwd)}${sep}${executableName}`;
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-function resolveWindowsDirectFromSearchPath(
-  searchPath: string | undefined,
-  executableName: string,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const candidate = join(resolve(originalCwd, directory), executableName);
-    if (!isWindowsAppsPath(candidate) && existsSync(candidate))
-      return candidate;
-  }
-  return undefined;
-}
-
-function resolveWindowsCodexFromSearchPath(
-  searchPath: string | undefined,
-  architecture: NodeJS.Architecture,
-  originalCwd: string,
-): string | undefined {
-  for (const directory of searchPath?.split(delimiter) ?? []) {
-    const absoluteDirectory = resolve(originalCwd, directory);
-    const directBinary = join(absoluteDirectory, "codex.exe");
-    if (!isWindowsAppsPath(directBinary) && existsSync(directBinary))
-      return directBinary;
-
-    const packageRoot = join(
-      absoluteDirectory,
-      "node_modules",
-      "@openai",
-      "codex",
-    );
-    const nativeBinary = resolveWindowsPackageBinary(packageRoot, architecture);
-    if (nativeBinary && !isWindowsAppsPath(nativeBinary)) return nativeBinary;
-  }
-  return undefined;
 }
 
 function isWindowsAppsPath(candidate: string): boolean {

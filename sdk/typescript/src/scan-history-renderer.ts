@@ -44,6 +44,7 @@ const historyViews = {
     scans: z.array(z.looseObject({ progress, targetPath: z.string() })),
   }),
   findings: z.looseObject({ findings: historyFindings }),
+  finding: z.object({ finding: findingView }),
   compare: z.looseObject({
     findings: historyFindings,
     repository: z.string().nullish(),
@@ -165,7 +166,11 @@ export function renderScanHistory(
   const labels: Record<HistoryCommand, string> = {
     list: "SCAN HISTORY",
     show: "SCAN DETAILS",
-    findings: "REPOSITORY FINDINGS",
+    findings:
+      typeof asRecord(reply)?.["scanId"] === "string"
+        ? "SCAN FINDINGS"
+        : "REPOSITORY FINDINGS",
+    finding: "FINDING DETAILS",
     compare: "SCAN COMPARISON",
     "match-all": "MATCH RESULTS",
   };
@@ -313,7 +318,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${quantity(scans.length, "scan")}${latest === undefined ? "" : `  ${accent("·")}  latest: ${quantity(latest, "finding")}`}`,
+      `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -369,21 +374,49 @@ export function renderScanHistory(
         }
       }
     }
+  } else if (command === "finding") {
+    const { finding: entry } = historyViews[command].parse(reply);
+    field("SCAN", clean(entry["scanId"]));
+    field("REPOSITORY", clean(entry["targetPath"]));
+    field("OCCURRENCE", clean(entry["occurrenceId"]));
+    finding(entry);
+    const triage = asRecord(entry["triage"]);
+    field(
+      "STATUS",
+      [triage?.["status"], triage?.["closeReason"]]
+        .filter(Boolean)
+        .map(clean)
+        .join(separator),
+    );
+    for (const [label, value] of [
+      ["DECISION", triage?.["note"]],
+      ["SUMMARY", entry["summary"]],
+      ["REMEDIATION", entry["remediation"]],
+    ] as const)
+      if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
   } else if (command === "findings") {
     const result = historyViews[command].parse(reply);
     const findings = result.findings;
-    const repository = clean(result["repository"]);
+    const repository = result["repository"] ? clean(result["repository"]) : "";
+    const scan = result["scanId"];
+    const paged = typeof result["limit"] === "number";
     if (options.missingRepositoryHistory) {
       lines.push(`  No saved scan for ${repository}`);
     } else {
       lines.push(
-        `  ${strong(basename(repository))}  ${accent("·")}  ${quantity(findings.length, "open finding")}`,
+        `  ${strong(scan ? clean(scan) : repository ? basename(repository) : "All repositories")}${separator}${quantity(findings.length, paged ? "finding" : "open finding")}`,
       );
     }
     for (const entry of findings) {
+      const status = asRecord(entry["triage"])?.["status"] ?? entry["status"];
+      const group = scan
+        ? ""
+        : entry["confirmedInLatestScan"]
+          ? "Seen this scan"
+          : "Not confirmed in latest scan";
       lines.push(
         "",
-        `  ${strong(entry["confirmedInLatestScan"] ? "Seen this scan" : "Not confirmed in latest scan")}`,
+        `  ${strong([group, paged && status, !scan && !repository && entry["targetPath"]].filter(Boolean).map(clean).join(separator))}`,
       );
       finding(entry);
       if (typeof entry["occurrenceId"] === "string")
@@ -391,6 +424,11 @@ export function renderScanHistory(
           `              ${dim("Occurrence")} ${clean(entry["occurrenceId"])}`,
         );
     }
+    if (typeof result["nextOffset"] === "number")
+      lines.push(
+        "",
+        `  For more findings, repeat with --offset ${result["nextOffset"]}.`,
+      );
   } else if (command === "show") {
     const result = historyViews[command].parse(reply);
     const status = clean(result.progress.status);
@@ -401,17 +439,14 @@ export function renderScanHistory(
     for (const [label, time] of savedScanTimestamps(result))
       field(label.toUpperCase(), clean(time));
     const canonicalCoverage = result.coverage;
-    if (canonicalCoverage) {
-      wrap(
-        formatCoverageScopeParts(canonicalCoverage),
-        11,
-        `  ${strong("SCOPE")}  `,
-      );
-    }
+    const message = (label: string, value: string | readonly string[]) =>
+      wrap(value, 11, `  ${label}  `);
+    if (canonicalCoverage)
+      message(strong("SCOPE"), formatCoverageScopeParts(canonicalCoverage));
     if (result.failureMessage)
-      wrap(result.failureMessage, 11, `  ${paint("ERROR", 31)}  `);
+      message(paint("ERROR", 31), result.failureMessage);
     for (const warning of result.warnings ?? [])
-      wrap(warning, 11, `  ${paint("WARNING", 33)}  `);
+      message(paint("WARNING", 33), warning);
     if (result["parentScanId"])
       field("PARENT SCAN", shortId(result["parentScanId"]));
     const { severityCounts, recipe } = result;
@@ -483,14 +518,15 @@ export function renderScanHistory(
         recipe.knowledgeBasePaths.map((path) => dim(clean(path))).join(", "),
       );
     if (recipe?.leadSources) {
+      const { leadWorkers, onLeadResolutionFailure, leadsSha256 } = recipe;
       field("SCAN INPUTS", dim(recipe.leadSources.map(clean).join(", ")));
-      lines.push(`    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`);
-      if (recipe["onLeadResolutionFailure"] !== undefined)
+      lines.push(`    Lead reviewer limit: ${clean(leadWorkers)}`);
+      if (onLeadResolutionFailure !== undefined)
         lines.push(
-          `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
+          `    Missing dependency source: ${clean(onLeadResolutionFailure)}`,
         );
-      if (recipe["leadsSha256"] !== undefined)
-        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
+      if (leadsSha256 !== undefined)
+        lines.push(`    sha256:${clean(leadsSha256)}`);
     }
     const inputs = recipe?.scanInputs;
     if (inputs) {
