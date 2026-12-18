@@ -1168,8 +1168,10 @@ Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
 
 Import creates a completed scan in local history and retains the file under
 `artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
-The original IDs remain in `extensions.import`. Referenced writeup paths are
-metadata only.
+The original IDs remain in `extensions.import`. SARIF exports include the
+original JSON rule ID in each result's `properties.sourceRuleId`. The stored
+rule ID and fingerprints stay unchanged. CSV has no source rule ID.
+Referenced writeup paths are metadata only.
 
 Import runs no security analysis and needs no model calls or authentication.
 `--dry-run` validates without saving. `--output-dir` and `--archive-existing`
