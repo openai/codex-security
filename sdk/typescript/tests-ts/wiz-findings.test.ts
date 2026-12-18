@@ -1109,3 +1109,15 @@ test.each([
   const nodes = [inventoryNode(platform, url), inventoryNode(platform)];
   expect(() => parse(sastInventory(sast, nodes))).toThrow("conflicting URLs");
 });
+
+test("an impossible calendar date names the Wiz timestamp field", () => {
+  const leapDay = { ...secret, lastUpdatedAt: "2024-02-29T23:30:00-01:00" };
+  expect(
+    parse(envelope("secretInstances", [leapDay])).findings[0]?.evidence
+      .source_updated_at,
+  ).toBe(Date.parse("2024-03-01T00:30:00Z") / 1000);
+  const impossible = { ...secret, lastUpdatedAt: "2026-02-30T10:00:00.987Z" };
+  expect(
+    parse(envelope("secretInstances", [impossible])).excluded[0]?.reason,
+  ).toContain("lastUpdatedAt");
+});

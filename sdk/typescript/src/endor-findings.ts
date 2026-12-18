@@ -20,6 +20,7 @@ import {
   directSarifLocation,
   readSarifResults,
   resolveSarifResult,
+  calendarTimestampSeconds,
   text,
 } from "./scanner-import.js";
 
@@ -235,7 +236,9 @@ export function normalizeEndorObjects(
             )["sha"],
           ),
           source_updated_at:
-            updated === null ? null : Math.floor(Date.parse(updated) / 1000),
+            updated === null
+              ? null
+              : Math.floor(calendarTimestampSeconds(updated)),
           advisory_ids: requiredIds,
           packages: requiredPackages,
           locations,
