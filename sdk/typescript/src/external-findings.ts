@@ -40,6 +40,51 @@ export interface ExternalFindings {
   }[];
 }
 
+export function requireIdentity(
+  value: unknown,
+  field: string,
+): asserts value is string {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0"))
+    throw new CodexSecurityError(
+      `${field} must be nonempty and contain no NUL characters.`,
+    );
+  if (!value.isWellFormed())
+    throw new CodexSecurityError(`${field} must contain valid Unicode.`);
+}
+
+export function validateSourceRecords(
+  { read, findings, excluded }: ExternalFindings,
+  mode: "reader" | "custom",
+) {
+  // A reader can group traces or return a subset of the records it read.
+  const selected = findings.length + excluded.length;
+  if (
+    !Number.isSafeInteger(read) ||
+    (mode === "reader" ? read < selected : read !== selected)
+  )
+    throw new CodexSecurityError(
+      "Every source record must be accounted for by a finding or exclusion.",
+    );
+  const positions = new Set<number>();
+  for (const { position, source_finding_id, reason } of excluded) {
+    if (
+      !Number.isSafeInteger(position) ||
+      position < 1 ||
+      position > read ||
+      positions.has(position)
+    )
+      throw new CodexSecurityError(
+        "An excluded position must be unique and within the reported record count.",
+      );
+    positions.add(position);
+    if (mode === "custom") {
+      requireIdentity(reason, "Exclusion reason");
+      if (source_finding_id !== null)
+        requireIdentity(source_finding_id, "Excluded source finding id");
+    }
+  }
+}
+
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;
 }
@@ -55,7 +100,10 @@ export function externalImportDisposition(
   return input.read === input.excluded.length ? "excluded" : "failed";
 }
 
-/** No findings can be imported. The selection retains every reader exclusion and diagnostic. */
+/**
+ * A publication has no usable findings, or a local reader selection failed.
+ * Inspect `selection` for exclusions and scanner diagnostics.
+ */
 export class NoPublishableFindingsError extends CodexSecurityError {
   readonly summary: string;
 
@@ -221,15 +269,37 @@ export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
   };
 }
 
+type ImportOptions<P extends string> = Omit<
+  LocalExternalImportOptions,
+  "provider"
+> & { provider: P };
+type ReaderOptions<P extends string> = ImportOptions<P> &
+  (
+    | {
+        provider: "trivy";
+        sourceRepositoryUrl?: never;
+        inspectorProjectMap?: never;
+      }
+    | { provider: "inspector"; trivyScanRoot?: never }
+    | {
+        provider: Exclude<P, "trivy" | "inspector">;
+        trivyScanRoot?: never;
+        inspectorProjectMap?: never;
+      }
+  );
+
 /** Capture the caller's import settings before reading an export or resolving its destination. */
-export function snapshotImportOptions<P extends string>({
+export function snapshotImportOptions<P extends string>(
+  options: ImportOptions<P>,
+): ReaderOptions<P>;
+export function snapshotImportOptions({
   repository,
   provider,
   sourceKey,
   sourceRepositoryUrl,
   trivyScanRoot,
   inspectorProjectMap,
-}: Omit<LocalExternalImportOptions, "provider"> & { provider: P }) {
+}: ImportOptions<string>) {
   if (provider === "trivy" && sourceRepositoryUrl !== undefined)
     throw new CodexSecurityError(
       "Trivy reads repository provenance from the report; do not supply --source-repository-url.",
@@ -242,12 +312,13 @@ export function snapshotImportOptions<P extends string>({
     throw new CodexSecurityError(
       "An Inspector project map requires the inspector provider.",
     );
-  return {
-    repository,
-    provider,
-    sourceKey,
-    sourceRepositoryUrl,
-    trivyScanRoot,
-    inspectorProjectMap: inspectorProjectMap && new Map(inspectorProjectMap),
-  };
+  const source = { repository, provider, sourceKey };
+  if (provider === "trivy") return { ...source, trivyScanRoot };
+  if (provider === "inspector" && inspectorProjectMap)
+    return {
+      ...source,
+      sourceRepositoryUrl,
+      inspectorProjectMap: new Map(inspectorProjectMap),
+    };
+  return { ...source, sourceRepositoryUrl };
 }

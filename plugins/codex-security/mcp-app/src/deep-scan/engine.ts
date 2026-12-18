@@ -1,8 +1,10 @@
-import { join } from "node:path";
-import { createScanArtifactContext } from "../artifact-context.js";
+import {
+  createScanArtifactContext,
+  type RunArtifactWorkbench,
+} from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
-import { runPythonWithInput } from "../python_command.js";
-import { workbenchArgs } from "../workbench-arguments.js";
+import { inheritedToolPaths } from "../helpers/inventory-git.js";
+import { runHelperWithInput } from "../run-helper.js";
 import { CodexSdkWorkerExecutor } from "./executor.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
 import type { DeepScanParentTurn } from "./permission-profile-preflight.js";
@@ -19,9 +21,8 @@ export function startDeepScanEngine(options: {
   run: DeepScanRunState;
   store: WorkbenchDeepScanStore;
   registry: DeepScanCoordinatorRegistry;
-  runWorkbench: Parameters<typeof createScanArtifactContext>[1];
+  runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
-  pythonCommand: string;
   parentSandbox: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
   threadId: string;
@@ -53,7 +54,6 @@ export function startDeepScanEngine(options: {
           includePaths: run.includePaths,
           excludePaths: run.excludePaths,
           filePaths: run.filePaths,
-          pythonCommand: options.pythonCommand,
         },
       }),
       pluginRoot,
@@ -61,15 +61,13 @@ export function startDeepScanEngine(options: {
       onStart: options.onStart,
       handoffClaimToken,
       threadId,
-      checkFreshTarget: (state, signal) =>
-        checkFreshTarget(state, signal, options.pythonCommand, pluginRoot),
+      checkFreshTarget,
       onComplete: async (draft, signal, publication) => {
         const context = await createScanArtifactContext(
           run.scanId,
           runWorkbench,
           {
             requireRunning: true,
-            requireClaim: true,
             handoffClaimToken,
             pluginRoot,
           },
@@ -86,14 +84,12 @@ export function startDeepScanEngine(options: {
         );
       },
       onStopped: async (stopped) => {
-        await runWorkbench(
-          workbenchArgs("preserve-scan-results", {
-            scanId: stopped.scanId,
-            threadId,
-            claimToken: handoffClaimToken,
-            coordinatorGeneration: stopped.coordinatorGeneration,
-          }),
-        );
+        await options.store.preserveResults({
+          scanId: stopped.scanId,
+          threadId,
+          claimToken: handoffClaimToken,
+          coordinatorGeneration: stopped.coordinatorGeneration,
+        });
       },
     },
   });
@@ -102,27 +98,37 @@ export function startDeepScanEngine(options: {
 export async function checkFreshTarget(
   run: DeepScanRunState,
   signal: AbortSignal,
-  pythonCommand: string,
-  pluginRoot: string,
+  workbenchDatabasePath?: string,
 ): Promise<void> {
   if (signal.aborted) return;
+  const input = JSON.stringify({
+    targetPath: run.targetPath,
+    includePaths: run.includePaths ?? [run.scope],
+    filePaths: run.filePaths ?? [],
+    excludePaths: run.excludePaths,
+    workbenchDatabasePath,
+  });
+  const label = "Deep Scan target check";
   try {
-    await runPythonWithInput(
-      pythonCommand,
-      [
-        "-I",
-        "-X",
-        "utf8",
-        join(pluginRoot, "scripts", "check_deep_scan_target.py"),
-      ],
-      JSON.stringify({
-        targetPath: run.targetPath,
-        includePaths: run.includePaths ?? [run.scope],
-        filePaths: run.filePaths ?? [],
-      }),
-      "Deep Scan target check",
+    // A filesystem call can stall on an unavailable mount. Keep the check killable.
+    const result = await runHelperWithInput(
+      process.execPath,
+      [__filename, "--check-deep-scan-target"],
+      input,
+      label,
       signal,
+      // Match inventory's Git settings and loader paths without Node startup overrides.
+      inheritedToolPaths([
+        "USERPROFILE",
+        "SystemRoot",
+        "ProgramFiles",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        "CODEX_SECURITY_GIT",
+      ]),
     );
+    if (result !== "ok" && !signal.aborted)
+      throw new Error("Missing Deep Scan target check result.");
   } catch (error) {
     // Cancellation and elapsed discovery budgets are finalized by the coordinator.
     if (!signal.aborted) throw error;

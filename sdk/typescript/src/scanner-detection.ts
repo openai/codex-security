@@ -34,6 +34,11 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
     if (format === continuumIssueFormat) candidates.add("continuum");
     if (format === tenableReportFormat) candidates.add("tenable");
     if (
+      text(asRecord(doc["summary"])?.["modelscan_version"]) &&
+      Array.isArray(doc["issues"])
+    )
+      candidates.add("modelscan");
+    if (
       format === "sonar-issues/v1" ||
       (Array.isArray(doc["issues"]) &&
         asRecord(doc["paging"])?.["pageIndex"] !== undefined)
