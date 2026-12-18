@@ -1917,6 +1917,28 @@ async function testWorkerRuntimeSettings() {
     }
     launches.length = 0;
     await scans[1].compare(launches);
+
+    // Fail after the profile has been written, before the worker starts.
+    const spawn = childProcess.spawn;
+    let temporaryProfile: string | undefined;
+    childProcess.spawn = ((
+      command: string,
+      args: readonly string[],
+      options: SpawnOptions,
+    ) => {
+      if (args[0] !== "exec") return spawn(command, args, options);
+      const profile = args[args.indexOf("--profile") + 1];
+      assert.match(profile, /^codex_security_/);
+      temporaryProfile = path.join(
+        options.env!.CODEX_HOME!,
+        profile + ".config.toml",
+      );
+      throw new Error("synthetic worker launch failure");
+    }) as typeof childProcess.spawn;
+    syncBuiltinESMExports();
+    await assert.rejects(scans[1].run(true), /synthetic worker launch failure/);
+    assert.ok(temporaryProfile);
+    await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
   } finally {
     childProcess.spawn = original;
     syncBuiltinESMExports();
