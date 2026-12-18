@@ -3029,6 +3029,8 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
+      const pendingBudgetStop =
+        resumeRegistration?.["pendingBudgetStop"] === true;
       if (options.resumeScanId !== undefined) {
         const savedRecipe = registration["recipe"];
         if (
@@ -3069,7 +3071,8 @@ export class CodexSecurity {
         const savedInputs = savedRecipe["scanInputs"];
         if (
           mode === "deep" &&
-          registration["sealedProducerVersion"] === undefined
+          registration["sealedProducerVersion"] === undefined &&
+          !pendingBudgetStop
         )
           await validateDeepModelFileInputs(
             savedInputs,
@@ -3318,7 +3321,7 @@ export class CodexSecurity {
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
-      if (resumeRegistration?.["pendingBudgetStop"] === true) {
+      if (pendingBudgetStop) {
         // The workbench already bound the stop to its original cost. Finish
         // publication before another turn or a new usage reading can intervene.
         const completion = await workbench(

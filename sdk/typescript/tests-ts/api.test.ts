@@ -7167,6 +7167,7 @@ await import(pathToFileURL(process.argv[1]));
       const routed = mock(rejecting("restored model input reached routing"));
       const commands: string[] = [];
       let recipe: JsonObject = {};
+      let pendingBudgetStop = false;
       await using client = new TestClient(
         { codexOverrides: { [setting]: path } },
         {
@@ -7186,9 +7187,12 @@ await import(pathToFileURL(process.argv[1]));
                 threadId,
                 targetId: "target_sha256_example",
                 targetRevision: "deadbeef",
+                pendingBudgetStop,
                 recipe,
                 contract: { target: { allowedKinds: ["git_revision"] } },
               };
+            if (args[0] === "complete-scan")
+              return { scan: { cost: { estimatedUsd: 2 } } };
             return mockWorkbench(args, input);
           },
         },
@@ -7230,6 +7234,14 @@ await import(pathToFileURL(process.argv[1]));
       await expect(resume()).rejects.toThrow(
         "restored model input reached routing",
       );
+      expect(routed).toHaveBeenCalledTimes(1);
+
+      // A retained budget stop publishes the original cost without a new turn.
+      pendingBudgetStop = true;
+      recipe["maxCostUsd"] = 1;
+      await rm(path);
+      await expect(resume()).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+      expect(commands).toContain("complete-scan");
       expect(routed).toHaveBeenCalledTimes(1);
     },
   );
