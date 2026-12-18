@@ -193,6 +193,8 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { detectScannerProvider } from "./scanner-detection.js";
+import { withScannerInput } from "./scanner-import.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -212,6 +214,7 @@ import { prepareSonarImport } from "./sonar-import.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  type ExternalFindingsReader,
   requireCloudReader,
 } from "./external-findings-read.js";
 import {
@@ -1765,6 +1768,7 @@ interface SkillAppServer {
 }
 
 interface SkillCommandOutput {
+  readonly onFailure?: (message: string) => void;
   readonly signal?: AbortSignal;
   readonly responseSchema?: ValidateFunction;
   readonly directory?: string;
@@ -1801,6 +1805,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
+  readonly onFailure?: (message: string) => void;
   patchProgress?: ReturnType<typeof findingProgress>;
   patchRole?: PatchRole;
   skillOverrides?: JsonObject;
@@ -2315,6 +2320,7 @@ async function runCodexSkillProcess(
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
+    let checkPatchAccount = false;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
@@ -2449,6 +2455,10 @@ async function runCodexSkillProcess(
           output.auth,
           provider,
         );
+        checkPatchAccount =
+          authentication.method === "stored_credentials" &&
+          output.appServer?.threadSource ===
+            CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
           const controller = new AbortController();
           const signal = output.signal ?? controller.signal;
@@ -2752,6 +2762,7 @@ async function runCodexSkillProcess(
                   : {
                       ...output.appServer,
                       apiKey,
+                      checkPatchAccount,
                       modelProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
@@ -2810,29 +2821,37 @@ async function runCodexSkillProcess(
           status = 1;
         }
         if (output === undefined || isInterruptedExit(status)) return status;
+        const fail = async (code: number, message: string): Promise<number> => {
+          const account = events?.accountDiagnostic;
+          if (account && !message.includes(account)) message += `\n${account}`;
+          if (output.onFailure) output.onFailure(message);
+          else
+            await writeCliOutput(
+              output.stderr,
+              `codex-security: ${diagnosticLines(message)}\n`,
+            );
+          return code;
+        };
         if (status !== 0) {
-          const failure = skillCommandFailure(
-            output.command,
+          return await fail(
             status,
-            events?.error ?? diagnostic,
-            authentication,
+            skillCommandFailure(
+              output.command,
+              status,
+              events?.error ?? diagnostic,
+              authentication,
+            ),
           );
-          await writeCliOutput(
-            output.stderr,
-            `codex-security: ${diagnosticLines(failure)}\n`,
-          );
-          return status;
         }
         if (
           (output.appServer !== undefined && events?.completed !== true) ||
           events?.message === undefined ||
           events.message.trim().length === 0
         ) {
-          await writeCliOutput(
-            output.stderr,
-            `codex-security: Codex did not return a completed ${output.command} response.\n`,
+          return await fail(
+            2,
+            `Codex did not return a completed ${output.command} response.`,
           );
-          return 2;
         }
         let message = events.message.trimEnd();
         if (output.responseSchema !== undefined) {
@@ -4818,7 +4837,6 @@ export async function main(
           options: {
             to: true,
             repository: true,
-            provider: true,
             sourceKey: true,
           },
           suffix: "[options]",
@@ -4837,7 +4855,7 @@ export async function main(
         },
       ],
       hint:
-        "Select a scanner with --provider and reuse --source-key for later imports from that source. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
+        "Provide --source-key for every report. Omit --provider for automatic detection or select a reader explicitly for ambiguous formats. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
         "For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed @openai/codex-security package.\n\n" +
         "Supported formats, repository setup, and export examples:\n" +
         "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
@@ -4859,8 +4877,9 @@ export async function main(
         ),
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
+          .optional()
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4931,10 +4950,13 @@ export async function main(
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, signal);
           };
-          const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider === "opengrep")
+          const showScannerReport = (
+            preview: ExternalFindings,
+            provider: ExternalFindingsReader,
+          ) => {
+            if (provider === "opengrep")
               writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
-            else if (options.provider === "modelscan") {
+            else if (provider === "modelscan") {
               const skipped = preview.report?.["total_skipped"];
               if (typeof skipped === "number" && skipped > 0)
                 writeDiagnostic(
@@ -4973,42 +4995,69 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          let selectedProvider = options.provider;
           try {
             const { inspectorProjectArn, ...readerOptions } = options;
-            let inspectorProjectMap: Map<string, string> | undefined;
-            if (inspectorProjectArn !== undefined) {
-              if (options.provider !== "inspector")
-                throw new CodexSecurityError(
-                  "--inspector-project-arn requires --provider inspector.",
-                );
-              const url = validateInspectorProjectMapping(
-                inspectorProjectArn,
-                options.sourceRepositoryUrl,
-              );
-              inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
-            }
             const directory = dependencies.currentDirectory();
             const report = resolveInputPath(args.file, directory);
             const repository =
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const publicationOptions = {
-              ...readerOptions,
-              repository,
-              inspectorProjectMap,
+            const prepare = async (provider: ExternalFindingsReader) => {
+              selectedProvider = provider;
+              let inspectorProjectMap: Map<string, string> | undefined;
+              if (inspectorProjectArn !== undefined) {
+                if (provider !== "inspector")
+                  throw new CodexSecurityError(
+                    "--inspector-project-arn requires --provider inspector.",
+                  );
+                const url = validateInspectorProjectMapping(
+                  inspectorProjectArn,
+                  options.sourceRepositoryUrl,
+                );
+                inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
+              }
+              const publicationOptions = {
+                ...readerOptions,
+                provider,
+                repository,
+                inspectorProjectMap,
+              };
+              if (options.to === "local") {
+                const prepared = await (
+                  dependencies.prepareLocalExternalImport ??
+                  prepareLocalExternalImport
+                )(report, publicationOptions, {
+                  environment: dependencies.environment,
+                  signal,
+                });
+                return { to: "local" as const, provider, prepared };
+              }
+              requireCloudReader(publicationOptions);
+              const prepared = await prepareExternalPublication(
+                report,
+                publicationOptions,
+                {
+                  environment: dependencies.environment,
+                  fetch: dependencies.cloudFetch,
+                  signal,
+                  onProgress,
+                },
+              );
+              return { to: "cloud" as const, provider, prepared };
             };
-            if (options.to === "local") {
-              const prepared = await (
-                dependencies.prepareLocalExternalImport ??
-                prepareLocalExternalImport
-              )(report, publicationOptions, {
-                environment: dependencies.environment,
-                signal,
-              });
+            const selected =
+              options.provider === undefined
+                ? await withScannerInput(report, async () =>
+                    prepare(await detectScannerProvider(report, signal)),
+                  )
+                : await prepare(options.provider);
+            if (selected.to === "local") {
+              const { prepared } = selected;
               const { preview } = prepared;
               const showPreview = () => {
-                showScannerReport(preview);
+                showScannerReport(preview, selected.provider);
                 writeDiagnostic(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
@@ -5047,20 +5096,10 @@ export async function main(
               else if (!structured) writeDiagnostic(summary);
               return { ...result };
             }
-            requireCloudReader(publicationOptions);
-            const prepared = await prepareExternalPublication(
-              report,
-              publicationOptions,
-              {
-                environment: dependencies.environment,
-                fetch: dependencies.cloudFetch,
-                signal,
-                onProgress,
-              },
-            );
+            const { prepared } = selected;
             const { preview } = prepared;
             const showPreview = () => {
-              showScannerReport(preview);
+              showScannerReport(preview, selected.provider);
               writeDiagnostic(
                 `Cloud API: ${diagnosticValue(preview.cloudApiUrl)}\nAccount: ${diagnosticValue(preview.accountId)}\nDestination: ${diagnosticValue(preview.destination.url)} (${diagnosticValue(preview.destination.id)})\n${preview.privateImport ? `Visibility: Private inbox\nReport: ${preview.privateImport.format} (${preview.privateImport.bytes} bytes)\nReport SHA-256: ${preview.privateImport.sha256}${preview.privateImport.retryOfJobId ? `\nPrior private job: ${diagnosticValue(preview.privateImport.retryOfJobId)}` : ""}` : `Environment: ${[...new Set(preview.requests.map((request) => request.repository.environment_id))].map(diagnosticValue).join(", ")}`}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}${preview.resumed ? "\nResuming the saved submission." : ""}\n`,
               );
@@ -5128,6 +5167,7 @@ export async function main(
             const selection = noFindings?.selection;
             if (
               selection &&
+              selectedProvider !== undefined &&
               externalImportDisposition(selection) === "empty" &&
               !signal.aborted
             ) {
@@ -5142,7 +5182,7 @@ export async function main(
                 ready: 0,
                 repository: options.repository,
                 source: {
-                  provider: EXTERNAL_FINDINGS_PROVIDERS[options.provider],
+                  provider: EXTERNAL_FINDINGS_PROVIDERS[selectedProvider],
                   source_key: options.sourceKey,
                 },
                 ...(options.dryRun ? { dryRun: true } : {}),
@@ -8431,6 +8471,7 @@ export async function main(
           };
           const patches: FindingPatch[] = [];
           let report: ReturnType<typeof captureOutput> | undefined;
+          let workerFailure: string | undefined;
           if (selected) {
             patchResult = { scanId: selected.scanId, repository, patches };
             exitCode = await runFindingPatches(
@@ -8450,7 +8491,13 @@ export async function main(
               report.stream,
               errorOutput,
               dependencies,
-              { ...skillOptions, environment },
+              {
+                ...skillOptions,
+                environment,
+                onFailure: (message) => {
+                  workerFailure = message;
+                },
+              },
             );
             if (!structuredOutput)
               await writeCliOutput(
@@ -8481,7 +8528,8 @@ export async function main(
             const message = selected
               ? `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
               : exitCode !== 0
-                ? `Patch command exited with status ${exitCode}.`
+                ? (workerFailure ??
+                  `Patch command exited with status ${exitCode}.`)
                 : "No patch was applied; 0 files changed.";
             throw new PatchCommandError(
               exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
@@ -11495,6 +11543,7 @@ async function runFindingPatches(
     );
     progress.startPatch(finding, patches.length);
     const patchErrors = progress.errorStream();
+    let workerFailure: string | undefined;
     let status: number;
     let changes: Set<string> | { before: string; after: string };
     try {
@@ -11508,6 +11557,9 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
+          onFailure: (message) => {
+            workerFailure = message;
+          },
           directory: repository,
           findings: [finding],
           patchProgress: progress,
@@ -11549,7 +11601,9 @@ async function runFindingPatches(
     });
     let patch: FindingPatch;
     if (status !== 0) {
-      patch = failed(`Patch command exited with status ${status}.`);
+      patch = failed(
+        workerFailure ?? `Patch command exited with status ${status}.`,
+      );
     } else {
       try {
         const reported = JSON.parse(response.text()) as { patches?: unknown };
@@ -12784,6 +12838,7 @@ async function runSkill(
         ...launchFlags(),
       ],
       {
+        onFailure: options.onFailure,
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         telemetryMode: patchMode,
@@ -12838,8 +12893,8 @@ async function runSkill(
   }
 }
 
-// Both patch model selection and Daybreak fallback can request an authenticated
-// catalog. Check the effective route, even when a project disables Daybreak.
+// Validate effective routes before account or catalog requests, even when
+// a project disables Daybreak.
 function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
   const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
   const routes = {
@@ -12901,6 +12956,7 @@ export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
+    readonly checkPatchAccount?: boolean;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -12913,6 +12969,7 @@ export async function readSkillCommandOutput(
   error?: string;
   completed?: boolean;
   sandboxUnavailable?: boolean;
+  accountDiagnostic?: string;
 }> {
   let message: string | undefined;
   let error: string | undefined;
@@ -12920,6 +12977,7 @@ export async function readSkillCommandOutput(
   let turnId: string | undefined;
   let completed = false;
   let sandboxUnavailable = false;
+  let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
   let model: string;
   let provider: string;
@@ -13089,8 +13147,20 @@ export async function readSkillCommandOutput(
           return fail(
             "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
           );
+        if (appServer.checkPatchAccount)
+          return sendRequest("patch-account", "account/read", {
+            refreshToken: false,
+          });
         if (appServer.apiKey !== undefined) return login(appServer.apiKey);
       }
+    } else if (value["id"] === "patch-account") {
+      if (result?.["requiresOpenaiAuth"] === true && result["account"] === null)
+        return fail(
+          `Codex could not use the stored sign-in. ${PATCH_SIGN_IN_RECOVERY}`,
+        );
+      // Routing can fail independently of the worker's selected provider.
+      accountDiagnostic = (value["error"] as { message: string } | undefined)
+        ?.message;
     }
     if (!coordinator && appServer.sandbox !== "read-only") {
       if (
@@ -13161,16 +13231,13 @@ export async function readSkillCommandOutput(
         } catch {}
       }
       if (value["id"] !== undefined) {
+        const readingAccount = value["id"] === "patch-account";
+        const rpcError = value["error"] as { message: string } | undefined;
         if (value["id"] === daybreakRequest?.id) {
           const pending = daybreakRequest;
           daybreakRequest = undefined;
-          if (value["error"] !== undefined) {
-            pending.reject(
-              new Error((value["error"] as { message: string }).message),
-            );
-          } else {
-            pending.resolve(value["result"] as JsonObject);
-          }
+          if (rpcError) pending.reject(new Error(rpcError.message));
+          else pending.resolve(value["result"] as JsonObject);
           continue;
         }
         if (typeof value["method"] === "string") {
@@ -13178,10 +13245,12 @@ export async function readSkillCommandOutput(
             id: value["id"] as string | number,
             error: { code: -32601, message: "Unsupported client request" },
           });
-        } else if (value["error"] !== undefined) {
-          const failure = (value["error"] as { message: string }).message;
+        } else if (
+          rpcError &&
+          (!readingAccount || isStoredSignInFailure(rpcError.message))
+        ) {
           sandboxUnavailable = value["id"] === 5;
-          fail(failure);
+          fail(rpcError.message);
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
@@ -13206,7 +13275,11 @@ export async function readSkillCommandOutput(
             includeLayers:
               Boolean(coordinator) || appServer.sandbox === "read-only",
           });
-        } else if (value["id"] === 4 || value["id"] === "patch-login") {
+        } else if (
+          value["id"] === 4 ||
+          value["id"] === "patch-login" ||
+          readingAccount
+        ) {
           configureThread(value);
         } else if (value["id"] === 2) {
           await appServer.onThreadStarted?.();
@@ -13357,7 +13430,21 @@ export async function readSkillCommandOutput(
     ...(error === undefined ? {} : { error }),
     ...(appServer === undefined ? {} : { completed }),
     ...(sandboxUnavailable ? { sandboxUnavailable } : {}),
+    ...(accountDiagnostic === undefined ? {} : { accountDiagnostic }),
   };
+}
+
+const PATCH_SIGN_IN_RECOVERY =
+  "Run codex-security login, then retry the same patch command from the selected checkout.";
+const NATIVE_REFRESH_RECOVERY =
+  /\b(?:your access token could not be refreshed because you have since logged out or signed in to another account\. Please sign in again\.|your authentication session could not be refreshed automatically\. Please log out and sign in again\.)/iu;
+const NATIVE_REFRESH_FAILURE =
+  /\byour access token could not be refreshed(?: because your refresh token (has expired|was already used|was revoked))?\. Please log out and sign in again\./iu;
+
+function isStoredSignInFailure(detail: string): boolean {
+  return (
+    NATIVE_REFRESH_RECOVERY.test(detail) || NATIVE_REFRESH_FAILURE.test(detail)
+  );
 }
 
 export function skillCommandFailure(
@@ -13389,6 +13476,12 @@ export function skillCommandFailure(
   const classification = classifyConnectionFailure(classificationDetail);
   let advice: string | undefined;
   if (
+    command === "patch" &&
+    authentication?.method === "stored_credentials" &&
+    isStoredSignInFailure(diagnosticDetail)
+  ) {
+    advice = PATCH_SIGN_IN_RECOVERY;
+  } else if (
     classification === "unauthorized" ||
     /\bauthorizationrequired\b/iu.test(classificationDetail)
   ) {
@@ -15086,17 +15179,13 @@ function scanFailureMessage(
     }
   }
   const message = errorMessage(error);
-  const nativeRefreshRecovery = message.match(
-    /\b(?:your access token could not be refreshed because you have since logged out or signed in to another account\. Please sign in again\.|your authentication session could not be refreshed automatically\. Please log out and sign in again\.)/iu,
-  )?.[0];
+  const nativeRefreshRecovery = message.match(NATIVE_REFRESH_RECOVERY)?.[0];
   if (nativeRefreshRecovery !== undefined)
     return error instanceof IncompleteScanError
       ? diagnosticValue(error)
       : nativeRefreshRecovery;
   const detail = `${diagnosticValue(error)}\n`;
-  const refreshFailure = message.match(
-    /\byour access token could not be refreshed(?: because your refresh token (has expired|was already used|was revoked))?\. Please log out and sign in again\./iu,
-  );
+  const refreshFailure = message.match(NATIVE_REFRESH_FAILURE);
   if (refreshFailure) {
     const recovery =
       refreshFailure[1]?.toLowerCase() === "was already used"

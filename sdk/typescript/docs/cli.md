@@ -2364,8 +2364,15 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
-The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
+takes a checkout path. Supply a stable `--source-key` on every run. Choose a
+different key when you use the same export path for another asset. The CLI
+does not remember keys by filename.
+
+Omit `--provider` to detect the reader from the report contents. Detection and
+validation use the same bytes, including for gzip reports. Use `--provider` for
+unknown or ambiguous formats. Native Semgrep and OpenGrep JSON require an
+explicit reader because their formats overlap and their finding IDs differ.
+`--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
 and branch in the source key.
@@ -3220,7 +3227,10 @@ New records save the authentication mode, explicit safety
 identifier, and post-scan prompt; older records cannot reconstruct missing values.
 A failed connection leaves the scan available for another resume attempt.
 Compatible scans can resume after plugin updates; sealed results keep their
-original producer version. Unsupported artifacts are rejected without rewriting them.
+original producer version. When available, `scan.producer.instructionDigests`
+in the manifest records the bundles selected at registration and by Deep workers
+that started, including replacement workers on resume. Unsupported artifacts
+are rejected without rewriting them.
 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
@@ -3638,6 +3648,13 @@ codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
+
+When the selected provider requires stored OpenAI credentials, the patch worker
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
+If the session expires, run `codex-security login` and retry the same patch
+command from that checkout. Failed patches include the worker's diagnostic
+when available.
 
 `patch --scan latest` and `verify-fix --scan latest` use the repository's latest
 completed scan across linked worktrees. `scans show latest` prefers the current
