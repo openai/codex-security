@@ -1,5 +1,5 @@
-import { prepareDependencyReport } from "../../src/exploitability/report/model.js";
-import { summarizeDependencyReport } from "../../src/exploitability/report/text.js";
+import { prepareDependencyReport } from "../../src/validation/report/model.js";
+import { summarizeDependencyReport } from "../../src/validation/report/text.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { main } from "../../src/cli.js";
 import { dependencies } from "../cli-fixtures.js";
