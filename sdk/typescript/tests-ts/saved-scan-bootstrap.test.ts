@@ -1308,9 +1308,13 @@ test("latest keeps literal SCP paths separate from escaped SSH paths", async () 
   setOrigin(f.repository, "ssh://example.test/team%2Frepo.git");
   setOrigin(clone, "git@example.test:team%2Frepo.git");
   const [local, other] = await f.complete([f.repository, clone]);
-  expect(await f.select("latest")).toBe(local!.scanId);
+  const state = join(f.root, "history-before-upgrade");
+  await createLegacyWorkbench(state, 87, f.databasePath);
+  const latest = () =>
+    f.select("latest", f.repository, { CODEX_SECURITY_STATE_DIR: state });
+  expect(await latest()).toBe(local!.scanId);
   setOrigin(clone, "git@example.test:team/repo.git");
-  expect(await f.select("latest")).toBe(other!.scanId);
+  expect(await latest()).toBe(other!.scanId);
 });
 
 test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
