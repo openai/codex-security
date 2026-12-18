@@ -6,14 +6,13 @@ import { ScanInterruptedError } from "../src/errors.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import {
-  codexFactory,
+  codexWithStream,
   completedEvents,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test("rejects an unrepresentable deadline before scan setup", async () => {
   const maxTimeMinutes = 1e12;
@@ -56,19 +55,21 @@ async function fixture(onTurn?: (options: TurnOptions) => void) {
       if (args[0] === "register-cli-scan") {
         recipes.push(JSON.parse(input!).recipe);
       }
-      if (args[0] === "get-scan-feedback") clock.time += 60_000;
       return mockWorkbench(args, input);
     },
-    createCodex: codexFactory(async (prompt: string, options: TurnOptions) => {
-      prompts.push(prompt);
-      onTurn?.(options);
-      await copyCompletedScan(root);
-      async function* events(): AsyncGenerator<ThreadEvent> {
-        yield { type: "error", message: "Reconnecting... 1/5" };
-        yield* completedEvents();
-      }
-      return { events: events() };
-    }),
+    createCodex: () => {
+      clock.time += 60_000;
+      return codexWithStream(async (prompt: string, options: TurnOptions) => {
+        prompts.push(prompt);
+        onTurn?.(options);
+        await copyCompletedScan(root);
+        async function* events(): AsyncGenerator<ThreadEvent> {
+          yield { type: "error", message: "Reconnecting... 1/5" };
+          yield* completedEvents();
+        }
+        return { events: events() };
+      });
+    },
   });
   return { client, repository, clock, prompts, commands, recipes };
 }

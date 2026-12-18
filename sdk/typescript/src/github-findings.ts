@@ -1,7 +1,8 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { isProxy } from "node:util/types";
-import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
+import validSemver from "semver/functions/valid.js";
+import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
@@ -167,14 +168,9 @@ function advisorySourceId(
 function advisorySource(record: Record<string, unknown>) {
   const name = repositoryName(record["repository"]);
   const advisory = asRecord(record["advisory"]);
-  const id = text(record["ghsaId"]);
+  const id = record["ghsaId"];
   const selection = record["selection"];
-  if (
-    !advisory ||
-    !id ||
-    !GHSA_ID.test(id) ||
-    text(advisory["ghsa_id"])?.toUpperCase() !== id.toUpperCase()
-  )
+  if (!advisory || !isGhsaId(id) || !isGhsaId(advisory["ghsa_id"], id))
     throw new Error(
       "Expected a GitHub advisory import with matching GHSA IDs.",
     );
@@ -202,6 +198,13 @@ function advisorySource(record: Record<string, unknown>) {
     );
   const repository = { url: `${origin}/${name}`, name };
   return { advisory, id, selection, url, host, repository } as const;
+}
+
+/** GitHub allows free text. Split only unambiguous lists of exact SemVer fixes. */
+function fixedVersions(value: string): string[] {
+  if (!value.includes(",")) return [value];
+  const versions = value.split(",").map((version) => version.trim());
+  return versions.every((version) => validSemver(version)) ? versions : [value];
 }
 
 function advisoryFinding(record: Record<string, unknown>): {
@@ -239,7 +242,7 @@ function advisoryFinding(record: Record<string, unknown>): {
         vulnerable_version_range: text(
           vulnerability?.["vulnerable_version_range"],
         ),
-        fixed_versions: fixedVersion ? [fixedVersion] : [],
+        fixed_versions: fixedVersion ? fixedVersions(fixedVersion) : [],
       },
     ];
   });

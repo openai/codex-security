@@ -19,7 +19,7 @@ import {
   processTrace,
 } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
+import { traceDirectories } from "./support/dependency-trace.ts";
 
 const native = { skip: !(await available("opengrep")) && "opengrep required" };
 const hasRg = await available("rg");
@@ -147,7 +147,7 @@ test(
       );
       assert(
         result.next.every(
-          (scope) => scope.kind === "source_batch" && scope.files!.length <= 16,
+          (scope) => scope.kind === "source_batch" && scope.files.length <= 16,
         ),
       );
     };
@@ -178,10 +178,11 @@ test("collection completes beyond 256 batches and projection preserves the full 
             scope.path === "." ? files : files.slice(0, 1),
           ),
         };
+      assert.equal(scope.kind, "source_batch");
       return {
         complete: true,
         next: [],
-        evidence: scope.files!.map((source) => ({
+        evidence: scope.files.map((source) => ({
           source,
           line: 2,
           step: {
@@ -190,7 +191,7 @@ test("collection completes beyond 256 batches and projection preserves the full 
             calleeText: "decode",
           },
         })),
-        textMatches: scope.files!.map((source) => ({
+        textMatches: scope.files.map((source) => ({
           source,
           line: 1,
           text: "image_lib",
@@ -220,23 +221,16 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   const tools = await dirs.create("trace-filename-tool-");
   const linked = await dirs.create("trace-linked-tool-");
   const inheritedPath = join(tools, "inherited-path");
-  const prefix = "component-".repeat(20);
-  const files = [`${prefix}/${prefix}/first.py`, `${prefix}/${prefix}/last.py`];
-  for (const file of files)
-    await writeSources(root, { [file]: "image_lib.decode()" });
   await writeFile(join(root, "rg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   await symlink(join(root, "rg"), join(linked, "rg"));
   await writeFile(
     join(tools, "rg"),
-    `#!${process.execPath}
-process.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(inheritedPath)}, process.env.PATH);
-if (process.argv.includes("--files")) {
-  const [first, last] = ${JSON.stringify(files.map((file) => join(root, file)))};
-  process.stdout.write((first + "\\0").repeat(7999) + last + "\\0");
-} else {
-  process.stdout.write(process.argv.filter(arg => arg.startsWith("/dev/fd/")).join("\\0") + "\\0");
-}
-`,
+    `#!${process.execPath}\n` +
+      `process.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(inheritedPath)}, process.env.PATH);\n` +
+      "const root = process.argv.at(-1);\n" +
+      'const prefix = "component-".repeat(20);\n' +
+      'const files = Array.from({length:8000},(_,i)=>root+"/"+prefix+"/"+prefix+"/consumer-"+i+".py");\n' +
+      'process.stdout.write(files.join("\\0")+"\\0");\n',
     { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
@@ -260,10 +254,9 @@ if (process.argv.includes("--files")) {
   assert.equal(inherited[0], tools);
   assert.ok(!inherited.includes(root));
   assert.ok(!inherited.includes(linked));
-  assert.deepEqual(
-    result.next.flatMap((scope) => scope.files),
-    files,
-  );
+  const files = result.next.flatMap(({ files = [] }) => files);
+  assert.equal(files.length, 8000);
+  assert.ok(files.at(-1)?.endsWith("consumer-999.py"));
 });
 
 async function descriptorLauncherFixture(
@@ -406,7 +399,7 @@ test("mixed exact scopes separate language batches and route manifests directly"
   const files = ["a.py", "a.js", "package.json", "b.py", "a.py", "README.md"];
   const groups = (scope: TraceScope) =>
     sourceFileScopes(scope, files)
-      .map((s) => (s.kind === "source_batch" ? s.files! : s.path))
+      .map((s) => (s.kind === "source_batch" ? s.files : s.path))
       .sort();
   assert.deepEqual(groups(imageSearch()), [
     ["README.md"],

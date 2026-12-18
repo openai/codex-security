@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import type { openScanReadRoot } from "../scan-read-root.ts";
 import { lstat, realpath } from "node:fs/promises";
 import { join, posix, relative } from "node:path";
 import { safeRelativePath } from "../contract-values.js";
@@ -33,23 +31,13 @@ function productionDiscoveryExclusion(file: string): string | undefined {
  * retain a location that this declaration would otherwise omit. */
 export async function createDiscoveryScope(
   root: string,
-  readRoot: ReturnType<typeof openScanReadRoot>,
   excludedPaths: readonly string[],
   productionDiscovery = false,
 ) {
-  function readResolvedFile(path: string) {
-    const file = readRoot.openFile(safeRelativePath(path, "Discovery policy"));
-    if (!file) throw new Error("Missing discovery policy.");
-    try {
-      return readFileSync(file.fd);
-    } finally {
-      file.close();
-    }
-  }
   const paths = [
     ...new Set(
       excludedPaths.map((path) =>
-        safeRelativePath(path, "Exploitability scope exclusion"),
+        safeRelativePath(path, "Validation scope exclusion"),
       ),
     ),
   ];
@@ -62,7 +50,6 @@ export async function createDiscoveryScope(
         if (!info.isFile() && !info.isDirectory()) return;
         const policy = resolveSecurityMd(root, path, undefined, {
           requireResolvedLinks: true,
-          readResolvedFile,
         });
         return { path, directory: info.isDirectory(), policy };
       } catch {
@@ -91,7 +78,6 @@ export async function createDiscoveryScope(
           try {
             value = resolveSecurityMd(root, directory, undefined, {
               requireResolvedLinks: true,
-              readResolvedFile,
             });
           } catch {
             // An unresolved policy cannot narrow discovery.

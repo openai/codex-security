@@ -9,6 +9,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -183,11 +184,11 @@ export function storeExternalFindings(
         `SELECT id, source_finding_id FROM external_source_reports
          WHERE repository = ? AND provider = ? AND source_key = ?`,
       );
-      for (const row of existing.iterate(
+      for (const row of iterateRows(existing, [
         input.repository,
         input.provider,
         input.sourceKey,
-      )) {
+      ])) {
         const key = String(row.source_finding_id).toLowerCase();
         if (!sourceIds.has(key)) continue;
         if (storedIds.has(key))

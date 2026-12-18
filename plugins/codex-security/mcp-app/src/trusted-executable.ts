@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface TrustedExecutable {
   executable: string;
@@ -12,10 +12,11 @@ export type TraceTool = "git" | "opengrep" | "rg";
 export async function resolveTrustedExecutable(
   name: TraceTool,
   environment: Readonly<Record<string, string | undefined>>,
-  canonicalRoot: string,
+  protectedRoot: string,
 ): Promise<TrustedExecutable | null> {
-  // The provider pins this canonical checkout when the session opens.
-  // Re-resolving it would let a replacement change the PATH exclusion.
+  const root = await realpath(protectedRoot).catch(() =>
+    resolve(protectedRoot),
+  );
   const windows = process.platform === "win32";
   const searchPath =
     environment["PATH"] ??
@@ -29,7 +30,7 @@ export async function resolveTrustedExecutable(
     }
     if (entry.length === 0) continue;
     const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isWithin(canonicalRoot, canonical)) continue;
+    if (canonical === null || isWithin(root, canonical)) continue;
     if (!entries.includes(canonical)) entries.push(canonical);
   }
 
@@ -43,7 +44,7 @@ export async function resolveTrustedExecutable(
       const path = join(entry, name + suffix);
       const canonical = await realpath(path).catch(() => null);
       if (canonical === null) continue;
-      if (isWithin(canonicalRoot, canonical)) {
+      if (isWithin(root, canonical)) {
         unsafeEntries.add(entry);
         continue;
       }
@@ -71,11 +72,14 @@ export async function resolveTrustedExecutable(
   return { executable, environment: sanitizedEnvironment };
 }
 
+/** @internal A different volume produces an absolute path. The root itself is "". */
+export function relativeWithin(root: string, candidate: string) {
+  const path = relative(root, candidate);
+  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+    return path;
+}
+
 /** @internal */
 export function isWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return (
-    path === "" ||
-    (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-  );
+  return relativeWithin(root, candidate) !== undefined;
 }
