@@ -479,10 +479,10 @@ export function PatchTui({
     );
   }, [findings, selected, preset]);
 
-  function complete(selection: PatchSelection | null) {
+  function complete(selection: PatchSelection | null, error?: Error) {
     finished.current = true;
     onComplete(selection);
-    exit();
+    exit(error);
   }
 
   function handleKey(input: string, key: Key) {
@@ -576,7 +576,11 @@ export function PatchTui({
 
   useInput((input, key) => {
     if (finished.current || key.eventType === "release") return;
-    if (key.ctrl && input === "c") return complete(null);
+    if (key.ctrl && input === "c") {
+      const error = new Error("Patch review canceled by Ctrl-C.");
+      error.name = "ExitPromptError";
+      return complete(null, error);
+    }
     if (key.ctrl || key.meta || key.super || key.hyper) return;
     if (key.shift && !key.tab && latest.current.draft === null) return;
     if (input.length <= 1) return handleKey(input, key);
@@ -750,7 +754,7 @@ export function PatchTui({
       {draft !== null ? (
         <>
           <Text wrap="truncate-end">Enter save · Esc cancel</Text>
-          <Text wrap="truncate-end">Ctrl+C skip</Text>
+          <Text wrap="truncate-end">Ctrl+C interrupt</Text>
         </>
       ) : compact ? (
         <>
