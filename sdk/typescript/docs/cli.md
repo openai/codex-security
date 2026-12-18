@@ -3193,7 +3193,15 @@ checkout identity. If the workbench cannot verify an older scan, use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard scan continues in its original Codex session with
+and accumulated cost. Before continuing model work, the CLI and SDK check the
+paths and contents of the files selected by `model_instructions_file`,
+`experimental_compact_prompt_file` and `model_catalog_json` for a Deep Scan.
+Selecting a different path requires a new scan even if the file has identical
+contents. To resume, restore the original setting and bytes. Older scans
+check only the inputs they recorded. Reading a sealed result or finishing a
+recorded budget stop requires no new model turn or input check.
+
+A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
