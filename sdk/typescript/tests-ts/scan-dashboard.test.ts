@@ -1422,6 +1422,7 @@ test("unrenderable tool arguments leave later session details visible", () => {
   toolOutput(t.dashboard, "Following reply");
   t.send("d");
   expect(t.frame()).toContain("tool lookup: arguments unavailable");
+  expect(t.frame()).not.toContain("stack exhausted");
   expect(t.frame()).toContain('tool lookup: {"path":"src/main.ts"}');
   expect(t.frame()).toContain("Following reply");
 

@@ -9,7 +9,6 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
-import { errorMessage } from "./errors.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -1397,9 +1396,9 @@ function detailsDescription(
           ? arguments_
           : JSON.stringify(arguments_);
       return `tool ${name}: ${text}`;
-    } catch (error) {
+    } catch {
       // Parsed session JSON can nest more deeply than JSON.stringify accepts.
-      return `tool ${name}: arguments unavailable (${errorMessage(error)})`;
+      return `tool ${name}: arguments unavailable`;
     }
   }
   return itemType.replaceAll("_", " ");
