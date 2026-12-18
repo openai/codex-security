@@ -55,7 +55,15 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
     );
     assert.match(resume, /Never start a replacement scan/);
     assert.match(resume, /rejected.*stop/);
-    assert.match(resume, /Completed: return the saved results and stop/);
+    assert.match(
+      resume,
+      /Completed: for Deep, workbench-backed Diff or explicitly requested Standard results.*get_codex_security_completed_scan\(\{ scanId, handoffClaimToken\? \}\).*supplemental `validation`/,
+    );
+    assert.match(
+      resume,
+      /validation\.retryable.*true.*user explicitly requests.*complete_codex_security_scan.*same identity/,
+    );
+    assert.match(resume, /Leave SDK completion to the SDK/);
     assert.match(resume, /bound mode.*saved phase/);
     assert.match(resume, /Cancel only on explicit user request/);
     assert.doesNotMatch(resume, /start_codex_security_/);
@@ -78,7 +86,7 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
       "record_codex_security_scan_draft",
       "complete_codex_security_scan",
     ])
-      assert.equal(text.includes(tool), topic !== "deep-scan", tool);
+      assert.equal(launch.includes(tool), topic !== "deep-scan", tool);
     const args = surface ? [reader, topic, surface] : [reader, topic];
     assert.equal(
       execFileSync(process.execPath, args, { encoding: "utf8" }),

@@ -2,7 +2,7 @@
 
 With a supplied `scanId`, first call `get_codex_security_scan_context` with that ID and the issued `handoffClaimToken` when present. Never start a replacement scan. If context is missing or rejected, report the problem and stop.
 
-- Completed: return the saved results and stop.
+- Completed: for Deep, workbench-backed Diff or explicitly requested Standard results, first call `get_codex_security_completed_scan({ scanId, handoffClaimToken? })`. Return the saved results including any supplemental `validation`. Only if `validation.retryable` is true and the user explicitly requests validation resumption, call `complete_codex_security_scan` with the same identity. Leave SDK completion to the SDK. Stop without restarting the scan.
 - Running: use the skill for the bound mode and resume the saved phase with the same identity, configuration, target and scope. For Deep, rejoin the coordinator by ID in the owning thread.
 - For a terminal failure or cancellation, report the saved outcome and stop. Cancel only on explicit user request.
 
