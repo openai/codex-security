@@ -1,3 +1,4 @@
+import "./upstream/test-compare-times.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -546,6 +547,25 @@ test("the optional suite grades a caller's actual route and config in the same a
     gradeSnapshot(buildReport(uses, audit), scenario, repo, commit);
   const complete = { ...caller, evidence: [guard, config] };
   assert.deepEqual(grade([complete]).errors, []);
+  const routed = { ...scenario, route: "POST /inbox" };
+  const missing = { ...complete, reason: "POST /inbox", evidence: [guard] };
+  const other = { ...complete, reason: "POST /other", location: "other" };
+  const assess = (...uses) =>
+    gradeSnapshot(buildReport(uses), routed, repo, commit);
+  const tied = { ...other, version: "9.9.9" };
+  assert.equal(assess(missing).errors.length, assess(tied).errors.length);
+  for (const result of [
+    assess(missing, tied),
+    assess(tied, missing),
+    assess(other, missing),
+  ]) {
+    assert.equal(result.pass, false);
+    assert.equal(result.callerVerdictVersionCorrect, true);
+  }
+  assert.equal(
+    assess(other, { ...missing, version: "9.9.9" }).callerVerdictVersionCorrect,
+    false,
+  );
   const hosted = buildReport([complete]);
   const issue = hosted.vulnerabilities[0];
   issue.result.review = { status: "not_reviewed" };
@@ -592,12 +612,120 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.match(split.errors.join(" "), /citation missing/);
 });
 
-test("the skill and standalone adapter use the same 23 blind questions and verify exact source lines", async () => {
+for (const [suite, count] of [
+  ["thumbor", 4],
+  ["zulip", 3],
+]) {
+  const { cases } = await import("./upstream/cases.mjs");
+  const suiteCases = cases.filter((c) => c.suite === suite);
+  test(`${suite} questions share one pinned application`, async () => {
+    const { questions } = await import("./upstream/skill-questions.mjs");
+    const first = suiteCases[0];
+    assert.equal(new Set(suiteCases.map((c) => c.route)).size, count);
+    for (const c of suiteCases) {
+      assert.equal(c.repository, first.repository);
+      assert.equal(c.revision, first.revision);
+      assert.deepEqual(c.stage, first.stage);
+      assert(questions.get(c.id).includes(c.route));
+      assert(!JSON.stringify(c.stage).includes(c.route));
+    }
+  });
+
+  test(
+    `${suite} grades reject a sibling caller even on the same source and verdict`,
+    {
+      skip:
+        !process.env.UPSTREAM_EVAL_CACHE &&
+        "set UPSTREAM_EVAL_CACHE to the verified upstream cache",
+    },
+    async () => {
+      const { runBaseline } = await import("./upstream/skill-baseline.mjs");
+      const { materialize } = await import("./upstream/assets.mts");
+      const repo = await materialize(
+        process.env.UPSTREAM_EVAL_CACHE,
+        join(root, suite),
+        suiteCases[0],
+      );
+      const sha = commitFixture(repo);
+      // Quote actual lines from the pinned source. A correct label alone must not
+      // rescue an answer that traces the other request with that same label.
+      const answers = new Map(
+        suiteCases.map((c) => {
+          const evidence = c.evidenceGroups.map(
+            ([{ path, contains, line }]) => {
+              const source = git(repo, "show", sha + ":" + path);
+              const offset = source.indexOf(contains);
+              assert.notEqual(offset, -1, path + ": " + contains);
+              const startLine =
+                line ?? source.slice(0, offset).split("\n").length;
+              const endLine = startLine + contains.split("\n").length - 1;
+              return {
+                path,
+                startLine,
+                endLine,
+                code: source
+                  .split("\n")
+                  .slice(startLine - 1, endLine)
+                  .join("\n"),
+              };
+            },
+          );
+          return [
+            c.id,
+            {
+              verdict:
+                c.verdict === "potentially_exploitable"
+                  ? "exploitable"
+                  : c.verdict,
+              dependency_version: c.version,
+              reason: c.route,
+              evidence,
+            },
+          ];
+        }),
+      );
+      for (const c of suiteCases) {
+        const own = answers.get(c.id);
+        const sibling =
+          suiteCases.find((s) => s.id !== c.id && s.verdict === c.verdict) ??
+          suiteCases.find((s) => s.id !== c.id);
+        const other = answers.get(sibling.id);
+        const grade = async (answer) =>
+          (await runBaseline(async () => ({ answer }), c, repo, sha)).grade;
+        const valid = await grade(own);
+        assert(valid.pass, valid.errors.join("\n"));
+        assert((await grade({ ...own, reason: "**" + c.route + "**" })).pass);
+        const ambiguous = {
+          ...own,
+          reason:
+            c.route + " reaches the builder but " + other.reason + " does not",
+          evidence: [...own.evidence, ...other.evidence],
+        };
+        assert.equal((await grade(ambiguous)).callerCorrect, false);
+        const wrongCaller = await grade({ ...own, reason: other.reason });
+        assert(!wrongCaller.pass && wrongCaller.verdictCorrect);
+        assert(!wrongCaller.callerCorrect && wrongCaller.evidenceCorrect);
+        assert(
+          wrongCaller.errors.includes("Wrong or missing caller in conclusion"),
+        );
+        assert(!(await grade({ ...own, reason: c.route + ".bak" })).pass);
+        const wrongPath = await grade({ ...own, evidence: other.evidence });
+        assert(
+          !wrongPath.pass &&
+            wrongPath.verdictCorrect &&
+            !wrongPath.evidenceCorrect,
+        );
+      }
+    },
+  );
+}
+
+test("the skill and standalone adapter use the same 30 blind questions and verify exact source lines", async () => {
   const { runAdapter } = await import("./upstream/adapter.mjs");
   const { runBaseline } = await import("./upstream/skill-baseline.mjs");
   const { questions } = await import("./upstream/skill-questions.mjs");
   const { cases } = await import("./upstream/cases.mjs");
-  assert.equal(questions.size, 23);
+  assert.equal(questions.size, 30);
   assert.deepEqual([...questions.keys()].sort(), cases.map((c) => c.id).sort());
   const repo = join(root, "skill-baseline");
   await mkdir(repo);
