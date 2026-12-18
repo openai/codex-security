@@ -61,20 +61,26 @@ export const copyCompletedScanFixture = (
 
 export async function copyCompletedScan(
   root: string,
-  mode: "standard" | "deep" = "standard",
+  mode: "standard" | "deep" | "refs" = "standard",
 ): Promise<string> {
   const scanDir = join(root, "scan");
   await copyCompletedScanFixture(scanDir);
   await chmod(scanDir, 0o700);
   await writeFile(join(scanDir, "report.md"), "# Scan report\n");
-  if (mode === "deep") {
+  if (mode !== "standard") {
     const coveragePath = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(coveragePath, "utf8"));
-    coverage.mode = "deep_repository";
+    coverage.mode = mode === "deep" ? "deep_repository" : "branch_diff";
     const coverageBytes = JSON.stringify(coverage);
     await writeFile(coveragePath, coverageBytes);
     const manifestPath = join(scanDir, "scan-manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    if (mode === "refs")
+      Object.assign(manifest.scan.target, {
+        kind: "git_diff",
+        baseRevision: "HEAD",
+        headRevision: "HEAD",
+      });
     const artifact = manifest.scan.artifacts.find(
       (entry: { path: string }) => entry.path === "coverage.json",
     );

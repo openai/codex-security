@@ -1185,91 +1185,128 @@ describe("CodexSecurity orchestration", () => {
     ["legacy", "standard", true],
     ["legacy", "refs", false],
     ["legacy", "deep", false],
+    ["absent", "standard", false],
+    ["absent", "refs", false],
+    ["absent", "deep", false],
+    ["future", "standard", false],
+    ["future", "refs", false],
+    ["future", "deep", false],
+    ["current", "standard", true],
+    ["reversioned", "standard", true],
+    ["renamed", "standard", true],
     ["current", "refs", true],
     ["current", "deep", true],
     ["unreadable", "refs", false],
   ] as const)(
     "negotiates live finding updates with the %s plugin for %s scans",
     async (version, kind, supported) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const pluginRoot = await copyCredentialTestPlugin(root);
-      const manifestPath = join(pluginRoot, ".codex-plugin/plugin.json");
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-      manifest.codexSecurity.standardFindingUpdates = 1;
-      if (version === "legacy") delete manifest.codexSecurity.findingUpdates;
-      else manifest.codexSecurity.findingUpdates = 1;
-      await writeFile(
-        manifestPath,
-        version === "unreadable"
-          ? "invalid fixture JSON"
-          : JSON.stringify(manifest),
-      );
-      let target: ScanOptions["target"];
-      if (kind === "refs") {
-        await cp(
-          join(PLUGIN_ROOT, "skills/security-diff-scan"),
-          join(pluginRoot, "skills/security-diff-scan"),
-          { recursive: true },
+      async function run(subscribe: boolean) {
+        const { root, repository, codexHome, scanDir } =
+          await scanDirectories();
+        const pluginRoot = await copyCredentialTestPlugin(root);
+        await cp(join(PLUGIN_ROOT, "schemas"), join(pluginRoot, "schemas"), {
+          recursive: true,
+        });
+        const manifestPath = join(pluginRoot, ".codex-plugin/plugin.json");
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+        delete manifest.codexSecurity.standardFindingUpdates;
+        if (version === "legacy")
+          manifest.codexSecurity.standardFindingUpdates = 1;
+        if (version === "reversioned") manifest.version = "0.0.1";
+        if (version === "renamed")
+          manifest.interface = { displayName: "Example" };
+        if (version === "legacy" || version === "absent")
+          delete manifest.codexSecurity.findingUpdates;
+        else
+          manifest.codexSecurity.findingUpdates = version === "future" ? 2 : 1;
+        await writeFile(
+          manifestPath,
+          version === "unreadable"
+            ? "invalid fixture JSON"
+            : JSON.stringify(manifest),
         );
-        initGit(repository);
-        target = DiffTarget.refs({ base: "HEAD", head: "HEAD" });
-      }
-      const onFindingUpdate =
-        mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
-      const onWarning = mock();
-      const reads: number[] = [];
-      await using client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        prepareRuntime: async () => {
-          const runtime = preparedRuntime(codexHome);
-          runtime.plugin.pluginRoot = runtime.plugin.installedRoot = pluginRoot;
-          return runtime;
-        },
-        runWorkbench: async (_options, args, input) => {
-          if (args[0] !== "list-finding-updates")
-            return mockWorkbench(args, input);
-          const cursor = Number(args[args.indexOf("--after-cursor") + 1]);
-          reads.push(cursor);
-          return {
-            scanId: "scan_example_001",
-            hasMore: false,
-            nextCursor: 1,
-            updates:
-              cursor === 0
-                ? [
-                    {
-                      cursor: 1,
-                      kind: "reviewed",
-                      findingId: "reviewed-finding",
-                      title: "Reviewed finding",
-                      severity: "low",
-                      summary: "Reviewed",
-                      validation: "Source review",
-                      locations: [],
-                    },
-                  ]
-                : [],
-          };
-        },
-        createCodex: codexFactory(async () => {
-          expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
-          throw new Error("Synthetic scan ended");
-        }),
-      });
-      await expect(
-        client.run(repository, {
+        let target: ScanOptions["target"];
+        if (kind === "refs") {
+          await cp(
+            join(PLUGIN_ROOT, "skills/security-diff-scan"),
+            join(pluginRoot, "skills/security-diff-scan"),
+            { recursive: true },
+          );
+          initGit(repository);
+          target = DiffTarget.refs({ base: "HEAD", head: "HEAD" });
+        }
+        const onFindingUpdate =
+          mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
+        const onWarning = mock();
+        const reads: number[] = [];
+        await using client = TestClient.withDependencies({
+          ...scanRuntimeDependencies(codexHome, scanDir),
+          prepareRuntime: async () => {
+            const runtime = preparedRuntime(codexHome);
+            runtime.plugin.pluginRoot = runtime.plugin.installedRoot =
+              pluginRoot;
+            return runtime;
+          },
+          runWorkbench: async (_options, args, input) => {
+            if (args[0] !== "list-finding-updates")
+              return mockWorkbench(args, input);
+            const cursor = Number(args[args.indexOf("--after-cursor") + 1]);
+            reads.push(cursor);
+            return {
+              scanId: "scan_example_001",
+              hasMore: false,
+              nextCursor: 1,
+              updates:
+                cursor === 0
+                  ? [
+                      {
+                        cursor: 1,
+                        kind: "reviewed",
+                        findingId: "reviewed-finding",
+                        title: "Reviewed finding",
+                        severity: "low",
+                        summary: "Reviewed",
+                        validation: "Source review",
+                        locations: [],
+                      },
+                    ]
+                  : [],
+            };
+          },
+          createCodex: codexFactory(async () => {
+            expect(onFindingUpdate).toHaveBeenCalledTimes(
+              subscribe && supported ? 1 : 0,
+            );
+            await copyCompletedScan(root, kind);
+            return { events: completedEvents() };
+          }),
+        });
+        const result = await client.run(repository, {
           mode: kind === "deep" ? "deep" : "standard",
           target,
-          onFindingUpdate,
+          ...(subscribe ? { onFindingUpdate } : {}),
           onWarning,
-        }),
-      ).rejects.toThrow("Synthetic scan ended");
-      expect([...new Set(reads)]).toEqual(supported ? [0, 1] : []);
-      expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
-      if (version === "unreadable")
-        expect(onWarning).toHaveBeenCalledWith(
-          expect.stringContaining("Could not read live finding updates"),
+        });
+        const streams = subscribe && supported;
+        expect([...new Set(reads)]).toEqual(streams ? [0, 1] : []);
+        expect(onFindingUpdate).toHaveBeenCalledTimes(streams ? 1 : 0);
+        expect(onWarning).toHaveBeenCalledTimes(
+          subscribe && !supported ? 1 : 0,
         );
+        if (subscribe && !supported)
+          expect(onWarning).toHaveBeenCalledWith(
+            expect.stringContaining(
+              version === "unreadable"
+                ? "Could not read live finding updates"
+                : "Live finding updates are unavailable",
+            ),
+          );
+        return {
+          findings: result.findings,
+          report: await readFile(result.reportPath, "utf8"),
+        };
+      }
+      expect(await run(true)).toEqual(await run(false));
     },
   );
 

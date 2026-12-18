@@ -539,6 +539,12 @@ await security.run(repository, {
 });
 ```
 
+When you supply `onFindingUpdate`, the SDK checks the plugin’s declared
+capabilities for the scan mode. Version 1 of `findingUpdates` supports all
+three modes. Version 1 of `standardFindingUpdates` supports only Standard.
+If no compatible feed is available, the SDK calls `onWarning` once if provided,
+skips polling, and returns final results as usual when the scan completes.
+
 Standard and Diff publish accepted review checkpoints. Deep publishes the
 coordinator's merged findings after a batch of completed passes. Resuming a
 scan can replay earlier events. Use `(scanId, cursor)` to recognize a

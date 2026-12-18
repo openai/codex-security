@@ -7249,6 +7249,19 @@ function observeSettledScan(
   }
 }
 
+// The legacy feed covers Standard only. Plugin branding and release versions
+// do not describe the wire protocol.
+function supportsFindingUpdates(
+  capabilities: Record<string, unknown> | undefined,
+  skillName: string,
+) {
+  return (
+    capabilities?.["findingUpdates"] === 1 ||
+    (skillName === "security-scan" &&
+      capabilities?.["standardFindingUpdates"] === 1)
+  );
+}
+
 async function findingUpdatesForScan(
   scan: RegisteredScan,
   workbench: typeof runWorkbench,
@@ -7260,20 +7273,20 @@ async function findingUpdatesForScan(
   const warn = notifyObserver(options, "onWarning");
   const onError = (error: unknown) =>
     warn(`Could not read live finding updates: ${errorMessage(error)}`);
-  capabilities ??= await pluginCapabilities(scan.options.pluginRoot).catch(
-    (error: unknown) => {
-      onError(error);
-      return undefined;
-    },
-  );
-  if (
-    capabilities?.["findingUpdates"] !== 1 &&
-    !(
-      skillName === "security-scan" &&
-      capabilities?.["standardFindingUpdates"] === 1
-    )
-  )
+  try {
+    capabilities ??= await pluginCapabilities(scan.options.pluginRoot);
+  } catch (error) {
+    warn(
+      `Could not read live finding updates: ${errorMessage(error)}. The scan will continue and return final results on completion.`,
+    );
     return;
+  }
+  if (!supportsFindingUpdates(capabilities, skillName)) {
+    warn(
+      "Live finding updates are unavailable for this plugin and scan mode. The scan will return final results on completion.",
+    );
+    return;
+  }
   return new FindingUpdateTracker({
     scanId: scan.id,
     read: (afterCursor, signal) =>
