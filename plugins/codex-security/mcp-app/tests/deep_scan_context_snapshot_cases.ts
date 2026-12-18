@@ -30,7 +30,7 @@ if (args.includes('app-server')) {
   const resume = args.indexOf('resume');
   const turn = resume === -1 ? "fresh" : "resumed";
   const settings = readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8');
-  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args[resume + 1];
+  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args.at(-1);
   writeFileSync(path.join(root, "..", turn + '.json'), JSON.stringify({stdin, args, settings, scanId}));
   console.log(JSON.stringify({type: 'thread.started', thread_id: scanId}));
   if (resume !== -1) writeFileSync(path.join(root, 'result.json'), JSON.stringify({

@@ -182,7 +182,7 @@ function nativeArguments(options, thread, id, turn, schemaPath) {
   else if (thread.webSearchEnabled !== undefined)
     config("web_search", thread.webSearchEnabled ? "live" : "disabled");
   if (thread.approvalPolicy) config("approval_policy", thread.approvalPolicy);
-  if (id) args.push("resume", id);
+  if (id) args.push("resume", "--", id);
   return args;
 }
 
