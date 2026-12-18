@@ -53,12 +53,12 @@ try {
     for (const path of [bin, join(runtime, 'tmp'), paths.codexHome, paths.stateDirectory]) {
       await mkdir(path, {recursive: true, mode: 0o700});
     }
-    const probe = join(bin, 'python3');
+    const probe = join(bin, 'probe.mjs');
     await writeFile(probe, probeSource, {mode: 0o700});
     await symlink(node, join(bin, 'node'));
     const output = join(runtime, 'reports');
     const log = join(runtime, 'canary.jsonl');
-    const args = ['--import', pathToFileURL(probe).href, cli, ...scanArguments(inputs, {repository}, output), '--mock'];
+    const args = ['--import', pathToFileURL(probe).href, cli, ...scanArguments(inputs, {repository, scannedSha:sha}, output), '--mock'];
     const env = {
       ...runtimeEnvironment(paths, isolated ? undefined : credentials),
       CANARY_CLI: cli, CANARY_OUTSIDE: outside, CANARY_SOURCE: source,

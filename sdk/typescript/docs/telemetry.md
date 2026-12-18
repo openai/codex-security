@@ -1,8 +1,8 @@
 # Telemetry and measurement
 
-Codex Security keeps model-request attribution, native analytics, local usage
-accounting, and host-owned telemetry export separate. It does not configure a new
-remote collector.
+Codex Security keeps model-request attribution, native analytics, and local usage
+accounting separate. Your host controls telemetry export; Codex Security does not
+configure a remote collector.
 
 ## Controls and collection
 
@@ -23,10 +23,14 @@ private profile for these helpers without changing authentication/state identity
 The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
-Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Wrapper operations and workers add
-opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
-labels. Hosted scan execution receives the same attribution in
+Request metadata includes the command, surface, package/plugin versions,
+provider family and scan mode when available. Patches add
+`codex_security_patch_mode` (`standard` or `multi-pass`). `scan --patch` keeps
+the scan mode and uses `standard` for patching.
+
+Use opaque operation, attempt and parent-attempt IDs to join records.
+Keep them out of metric labels.
+Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`. Provider selection and forwarding belong
 to the executor. Hosted receipts omit the provider family when it is unknown.
 Native analytics opt-out does not remove request attribution or configure an OTel
@@ -36,30 +40,35 @@ The [hosted remediation executor](./hosted-remediation.md) owns request
 attribution, durable attempt tracking, and usage reporting for
 `runHostedRemediation`.
 
-Local operational receipts are saved under `telemetry/` in the existing Codex
-Security state directory. These are local history, not an analytics upload.
-Removing that directory removes these receipts and their resume bindings.
-Receipts are never written inside the protected repository; a journal failure
-remains observable and does not override the main operation.
-Retention and remote deletion in a host's collector remain the host's
-responsibility. Existing scan output, diagnostics, and explicit feedback retain
-their existing behavior.
+Local operation receipts are saved under `telemetry/` in the Codex Security
+state directory; they are not uploaded as analytics. Deleting `telemetry/`
+removes the receipts and their resume bindings. Receipts are never written
+inside the protected repository. A journal failure produces a warning without
+overriding the main operation.
+
+The host controls retention and deletion in its remote collector. Scan output,
+diagnostics, and explicit feedback keep their existing behavior.
 
 ## Operation receipts
 
-SDK `run`, `patch`, `validate`, and `generatePolicy` capture an `attempt_started`
-receipt at invocation and one `attempt_finished` receipt on settlement. Local
-initialization can delay start delivery; its occurrence time remains the original
-invocation time. Inference preparation waits for that initialization.
-CLI scans use the SDK path. Standalone CLI patch, validation, verification, and
-patch-risk assessment also record native invocation starts and outcomes. Mock
-scans and preflight-only calls are excluded. Policy generation emits its start to
-observers immediately and buffers disk persistence until policy path validation
-establishes all protected Git stores. Policy attempts rejected before that point
-are observable only through `onTelemetry`; they do not create local state.
-Finding workflows likewise defer persistence until explicit and saved artifact
-paths have been protected. Their journal cannot write into either artifact tree,
-including when the selected artifact directory occupies the journal path.
+SDK `run`, `patch`, `validate`, and `generatePolicy` capture one `attempt_started`
+receipt at invocation and one `attempt_finished` when the operation settles.
+Initialization may delay delivery of the start receipt, but its timestamp remains
+the invocation time. Inference preparation waits for initialization. CLI scans
+use this SDK path. Standalone CLI patch, validation, verification, and patch-risk
+assessment also record native invocation starts and outcomes. Mock scans and
+preflight-only calls are excluded.
+
+Patch receipts record `mode`. SDK patches use `standard`. In `multi-pass`,
+each role records its own start and outcome. Check `applied` for local edits.
+
+Policy generation notifies observers immediately but waits to persist its start
+until path validation establishes all protected Git stores. A policy attempt
+rejected before that point is visible only through `onTelemetry` and creates no
+local state. Finding workflows also wait until explicit and saved artifact paths
+are protected. Their journal cannot write into either artifact tree, including
+when the selected artifact directory occupies the journal path.
+
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
 resume status. Terminal receipts add duration, outcome, a bounded failure category,
@@ -166,8 +175,9 @@ The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 `unavailable`. An incompletely measured thread can contribute to both thread
 counts. An interrupted turn can leave usage partial even with zero missing
 threads. Its `turn_interrupted` warning persists after later successful turns.
-Complete coverage means all discovered threads are accounted for;
-descendants absent from native metadata and worker receipts cannot be detected.
+Complete coverage accounts for every discovered thread. Descendants
+absent from native metadata and worker receipts remain undetected.
+
 A newly discovered worker can change complete usage to partial. The
 dashboard updates the qualifier and clears unavailable values. If coverage
 remains partial, the CLI scan summary labels the observed token count and
@@ -195,7 +205,9 @@ the parent thread alone cannot establish the total. Check `onMeasurement`
 for any observed subtotal.
 
 When available, `coverageScope` identifies every discovered thread and worker
-attempt, including missing measurements. Saved reconciliation clears a known gap
+attempt, including missing measurements. If the workbench cannot list a Deep
+Scan's worker receipts, a single `worker-receipts` entry marks the gap until a
+later observation identifies worker attempts. Saved reconciliation clears a known gap
 only when newer complete evidence covers that entire scope. A newer observation
 that does not encompass the retained scope leaves the maximum reported subtotal
 partial, even when both observations individually report complete. The
@@ -222,14 +234,18 @@ Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.
 
-Both live and saved collectors read plain and compressed rollouts. Deep workers
-persist a receipt per attempt before validating their output, including failed
-and canceled attempts. These receipts live under
+Both live and saved collectors read plain and compressed rollouts. For each
+local scan, the SDK records each independent session's thread ID, role and
+latest cumulative usage. This lets a resumed scan check its spending limit
+before starting another turn and lets `scans logs` include independent sessions
+such as custom validation. Deep workers also persist a receipt per attempt
+before validating their output, including failed and canceled attempts.
+These receipts live under
 `codex-home/worker-usage/<scanId>/` in the host's Codex Security state directory,
 with the scan and worker permission profiles protecting the host-managed store.
 Collectors bind receipts to the selected scan and attempt; model-authored scan
 artifacts cannot introduce usage totals or authorize reading another session.
-Worker receipts remain local runtime state, subject to the host's retention and
+Receipts remain local runtime state, subject to the host's retention and
 deletion policy. A comparison succeeds when its response reader accepts the
 output. An uncertain decision can be valid. Rejected responses retain their
 usage, and discovery can continue with separate findings and a limitation.

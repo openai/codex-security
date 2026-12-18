@@ -146,7 +146,7 @@ test(
       );
       assert(
         result.next.every(
-          (scope) => scope.kind === "source_batch" && scope.files!.length <= 16,
+          (scope) => scope.kind === "source_batch" && scope.files.length <= 16,
         ),
       );
     };
@@ -177,10 +177,11 @@ test("collection completes beyond 256 batches and projection preserves the full 
             scope.path === "." ? files : files.slice(0, 1),
           ),
         };
+      assert.equal(scope.kind, "source_batch");
       return {
         complete: true,
         next: [],
-        evidence: scope.files!.map((source) => ({
+        evidence: scope.files.map((source) => ({
           source,
           line: 2,
           step: {
@@ -189,7 +190,7 @@ test("collection completes beyond 256 batches and projection preserves the full 
             calleeText: "decode",
           },
         })),
-        textMatches: scope.files!.map((source) => ({
+        textMatches: scope.files.map((source) => ({
           source,
           line: 1,
           text: "image_lib",
@@ -396,7 +397,7 @@ test("mixed exact scopes separate language batches and route manifests directly"
   const files = ["a.py", "a.js", "package.json", "b.py", "a.py", "README.md"];
   const groups = (scope: TraceScope) =>
     sourceFileScopes(scope, files)
-      .map((s) => (s.kind === "source_batch" ? s.files! : s.path))
+      .map((s) => (s.kind === "source_batch" ? s.files : s.path))
       .sort();
   assert.deepEqual(groups(imageSearch()), [
     ["README.md"],

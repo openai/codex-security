@@ -10,12 +10,12 @@ import {
   rm,
   stat,
   symlink,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as policyDiff from "../src/security-policy-diff.js";
 import {
   inspectSecurityPolicySources,
   readSecurityPolicy,
@@ -23,7 +23,6 @@ import {
   securityPolicyDiff,
   securityPolicyProtectedRoots,
 } from "../src/security-policy.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { preparePersistentOutputRoot } from "../src/runtime.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
@@ -175,15 +174,9 @@ const maskTest =
 test(maskTest, async () => {
   if (runTestInSubprocess(import.meta.path, maskTest)) return;
   const f = await fixture();
-  const pluginRoot = join(f.root, "plugin");
-  await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-  await mkdir(join(pluginRoot, "scripts", "__pycache__"), {
-    recursive: true,
-    mode: 0o700,
-  });
   const previous = process.umask(0o600);
   try {
-    await f.generate({ pluginRoot });
+    await f.generate();
   } finally {
     process.umask(previous);
   }
@@ -768,14 +761,16 @@ test.each([false, true])(
   "a failed final save leaves a provisional model and honors cancellation (cancel=%s)",
   async (cancel) => {
     const f = await fixture();
-    const pluginRoot = join(f.root, "plugin");
-    await symlink(PLUGIN_ROOT, pluginRoot, dirLink);
+    const saved = join(f.outputDir, "provisional.md");
     const controller = new AbortController();
     const reason = new Error("cancel final save");
     const generation = f.generate({
-      pluginRoot,
       run: async (stage) => {
-        if (stage === "policy") await unlink(pluginRoot);
+        if (stage === "policy") {
+          // The final projection must refuse to publish through a link.
+          await rename(projection(f), saved);
+          await symlink(saved, projection(f), "file");
+        }
         return stageResult(stage);
       },
       signal: controller.signal,
@@ -897,25 +892,17 @@ test("preview distinguishes an empty existing file, awaits legacy resolvers and 
   const f = await fixture();
   await policy(f.repository, "");
   const draft = await f.generate();
-  expect(
-    await securityPolicyDiff(draft, async () => "missing-python"),
-  ).toStartWith("--- a/SECURITY.md\n+++ b/SECURITY.md\n");
+  expect(await securityPolicyDiff(draft, async () => "unused")).toStartWith(
+    "--- a/SECURITY.md\n+++ b/SECURITY.md\n",
+  );
   const reason = new Error("stop");
   await expect(
     securityPolicyDiff(draft, async () => {
       throw reason;
     }),
   ).rejects.toBe(reason);
-  const controller = new AbortController();
   await expect(
-    securityPolicyDiff(
-      draft,
-      async () => {
-        controller.abort(reason);
-        return "missing-python";
-      },
-      controller.signal,
-    ),
+    securityPolicyDiff(draft, undefined, AbortSignal.abort(reason)),
   ).rejects.toBe(reason);
 });
 
@@ -992,19 +979,24 @@ test("unchanged previews verify the target and every ancestor before returning a
   await expect(preview()).rejects.toThrow(inheritedChanged);
 });
 
-test("preview detects target and inherited changes during legacy resolution", async () => {
+test("preview rechecks target and inherited policies after computing the diff", async () => {
   const f = await fixture();
   const component = join(f.repository, "component");
   await mkdir(component);
   const draft = await f.generate({ path: "component" });
-  for (const directory of [component, f.repository]) {
-    await expect(
-      securityPolicyDiff(draft, async () => {
+  const compute = policyDiff.securityPolicyUnifiedDiff;
+  const preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
+  try {
+    for (const directory of [component, f.repository]) {
+      preview.mockImplementationOnce(async (...args) => {
         await policy(directory, "concurrent");
-        return "missing-python";
-      }),
-    ).rejects.toThrow(changed);
-    await rm(guidance(directory));
+        return compute(...args);
+      });
+      await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
+      await rm(guidance(directory));
+    }
+  } finally {
+    preview.mockRestore();
   }
 });
 
