@@ -3058,7 +3058,7 @@ await import(pathToFileURL(process.argv[1]));
         client.run(repository, {
           onProgress: (progress) => {
             updates.push(structuredClone(progress));
-            if (progress.reviewItems !== undefined) {
+            if (progress.reviewItems) {
               progress.reviewItems.completed = 0;
               throw new Error("presenter failed");
             }

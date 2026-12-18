@@ -2702,9 +2702,7 @@ export class CodexSecurity {
               ? ("validation" as const)
               : latestPhase,
           filesTotal,
-          ...(reviewItems === undefined
-            ? {}
-            : { reviewItems: { ...reviewItems } }),
+          ...(reviewItems && { reviewItems: { ...reviewItems } }),
         };
         const key = progressKey(update);
         if (lastProgress === key) return;
