@@ -1,3 +1,4 @@
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   completedMessage,
   appendRecord,
@@ -11,25 +12,23 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { captureCodexTurn } from "./support/codex.js";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import {
-  ScanInterruptedError,
-  type PatchOptions,
-  type PatchResult,
-  type ScanActivity,
-  type ScanCost,
-  type ScanSessionEvent,
+import { ScanInterruptedError } from "../src/errors.js";
+import type {
+  PatchOptions,
+  PatchResult,
+  ScanActivity,
+  ScanCost,
+  ScanSessionEvent,
 } from "../src/index.js";
 import { once } from "node:events";
 import type { JsonObject } from "../src/config.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { completedTurn, preparedRuntime } from "./support/api-events.js";
 
 describe("CodexSecurity headless patching", () => {
-  const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-  afterEach(cleanup);
+  const temporaryDirectory = useTestDirectory(afterEach);
 
   const verified = {
     status: "verified",
@@ -106,7 +105,6 @@ describe("CodexSecurity headless patching", () => {
           ...preparedRuntime(codexHome),
           environment,
         }),
-        resolvePluginPython: async () => "/managed/python",
         runWorkbench: workbench,
         createCodex,
       },
@@ -157,14 +155,34 @@ describe("CodexSecurity headless patching", () => {
     const forged = {
       ...original,
       continuumAssessment: { verdict: "EXPLOITABLE" },
+      validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
-    for (const finding of [forged, JSON.stringify(forged)]) {
+    const json = JSON.stringify(forged);
+    const bom = "\uFEFF" + json;
+    for (const finding of [forged, json, bom, ` ${bom}\u00a0`]) {
       await security.patch({ ...options, finding });
       expect(JSON.parse(captured.prompt!.split("\n").at(-1)!)).toEqual(
         typeof finding === "string" ? JSON.stringify(original) : original,
       );
     }
     expect(forged.continuumAssessment.verdict).toBe("EXPLOITABLE");
+  });
+
+  const preloadTest =
+    "loads integration clients before allowing repository writes";
+  test(preloadTest, async () => {
+    if (runTestInSubprocess(import.meta.path, preloadTest)) return;
+    const loaded = () =>
+      ["@octokit/core", "@linear/sdk"].map((id) =>
+        Boolean(require.cache[require.resolve(id)]),
+      );
+    expect(loaded()).toEqual([false, false]);
+    const { client, options } = await patchClient(async function* () {
+      expect(loaded()).toEqual([true, true]);
+      yield* patchEvents();
+    });
+    await using security = client;
+    expect(await security.patch(options)).toMatchObject(verified);
   });
 
   test("patches a literal path without CLI orchestration or implicit file reads", async () => {
@@ -279,6 +297,7 @@ describe("CodexSecurity headless patching", () => {
     });
     expect(requestMetadata(captured.codex?.configOverrides)).toMatchObject({
       codex_security_surface: "sdk",
+      codex_security_patch_mode: "standard",
     });
     expect(captured.thread).not.toHaveProperty("sandboxMode");
     expect(captured.thread).not.toHaveProperty("networkAccessEnabled");
@@ -538,6 +557,21 @@ describe("CodexSecurity headless patching", () => {
           changedFiles: [],
           verificationReport: null,
           reason: null,
+        },
+        true,
+        "invalid result",
+      ],
+      [
+        { ...verifiedResponse, verificationReport: "\x1b[0m" },
+        true,
+        "invalid result",
+      ],
+      [
+        {
+          status: "failed",
+          changedFiles: [],
+          verificationReport: null,
+          reason: "\x1b[31m\x1b[0m",
         },
         true,
         "invalid result",

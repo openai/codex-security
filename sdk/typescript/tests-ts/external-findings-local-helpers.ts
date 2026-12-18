@@ -1,4 +1,6 @@
-import { expect } from "bun:test";
+import * as fs from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { expect, spyOn } from "bun:test";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -67,7 +69,8 @@ export async function localFindingsFixture(options: Checkout = {}) {
   };
 }
 
-type ImportOverrides = {
+type Overrides = {
+  signal?: AbortSignal;
   repository?: string;
   sourceRepositoryUrl?: string;
   sourceRepositories?: readonly ExternalSourceRepository[];
@@ -91,20 +94,20 @@ export async function localReportFixture(
     file,
     sourceKey: source.sourceKey,
     writeJson: (report: unknown) => writeFile(file, JSON.stringify(report)),
-    prepare: ({ sourceRepositories, ...overrides }: ImportOverrides = {}) =>
+    prepare: ({ sourceRepositories, signal, ...rest }: Overrides = {}) =>
       prepareLocalExternalImport(
         file,
-        { ...options, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...options, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     prepareNormalized: (
       input: ExternalFindings,
-      { sourceRepositories, ...overrides }: ImportOverrides = {},
+      { sourceRepositories, signal, ...rest }: Overrides = {},
     ) =>
       prepareNormalizedLocalImport(
         input,
-        { ...normalizedOptions, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...normalizedOptions, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     read: () => listLocalExternalFindings(options, dependencies),
   };
@@ -170,4 +173,44 @@ export async function updateStoredFinding(
   expect(updated.assessment).toEqual({ state: "not_assessed" });
   expect(updated.evidence).toEqual(prepared.preview.findings[0]!.evidence);
   return updated;
+}
+
+/** Hold a real filesystem result until the caller has received its abort reason. */
+export async function expectLookupCancellation(
+  method: "realpath" | "lstat" | "stat" | "readFile",
+  path: string,
+  controller: AbortController,
+  operation: () => Promise<unknown>,
+  lateFailure?: Error,
+) {
+  const reached = Promise.withResolvers<string>();
+  const released = Promise.withResolvers<void>();
+  const original = fs[method];
+  using _lookup = spyOn(fs, method).mockImplementation(((
+    ...args: unknown[]
+  ) => {
+    const lookup: Promise<unknown> = Reflect.apply(original, fs, args);
+    if (args[0] !== path) return lookup;
+    return lookup.finally(async () => {
+      reached.resolve(path);
+      await released.promise;
+      if (lateFailure) throw lateFailure;
+    });
+  }) as typeof original);
+  const pending = operation().then(
+    () => "completed",
+    (error: unknown) => error,
+  );
+  try {
+    expect(await Promise.race([reached.promise, pending])).toBe(path);
+    const reason = new Error(`Cancelled during ${method}(${path})`);
+    controller.abort(reason);
+    expect(await Promise.race([pending, setImmediate("still pending")])).toBe(
+      reason,
+    );
+  } finally {
+    released.resolve();
+    await pending;
+    await setImmediate();
+  }
 }

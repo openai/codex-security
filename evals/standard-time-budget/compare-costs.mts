@@ -1,7 +1,8 @@
+import { readUsage } from "./usage.mts";
 import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
 import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
+import { isValidAttempt } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
 interface Prices {
@@ -24,13 +25,8 @@ function dollars(value: number) {
 
 function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   const missing = { usd: null, incomplete: true };
-  if (!usage || typeof usage !== "object") return missing;
-  const sample = usage as Record<string, unknown>;
-  const partial =
-    sample.coverage === "partial" || sample.coverage === "unavailable";
-  const raw = partial ? sample.knownUsage : sample;
-  if (!raw || typeof raw !== "object") return missing;
-  const counters = raw as Record<string, unknown>;
+  const { partial, counters } = readUsage(usage);
+  if (!counters) return missing;
   const { input_tokens, cached_input_tokens, output_tokens } = counters;
   const missingReads = cached_input_tokens == null;
   const writeRate = rates.cacheWrite ?? rates.input;
@@ -104,17 +100,11 @@ export function compareCosts(
     output: dollars(usdPerMillion.output),
   };
   const keys = new Set<string>();
-  for (const { pair, variant, status } of attempts) {
-    if (
-      !Number.isSafeInteger(pair) ||
-      pair < 1 ||
-      (experiment !== undefined && pair > experiment.pairs) ||
-      (variant !== "baseline" && variant !== "time-aware") ||
-      (status !== "completed" && status !== "failed")
-    ) {
+  for (const attempt of attempts) {
+    if (!isValidAttempt(attempt, experiment?.pairs)) {
       throw new Error("Invalid attempt in runs.json");
     }
-    const key = `pair-${pair}-${variant}`;
+    const key = `pair-${attempt.pair}-${attempt.variant}`;
     if (keys.has(key)) throw new Error(`Duplicate attempt: ${key}`);
     keys.add(key);
   }
@@ -170,10 +160,7 @@ export function compareCosts(
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.filename === process.argv[1]) {
   if (process.argv.length !== 4 && process.argv.length !== 5)
     throw new Error(
       "Usage: compare-costs.mts runs.json prices.json [experiment.json]",

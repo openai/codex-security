@@ -107,7 +107,7 @@ describe("built candidate normalizer", () => {
         `
 const fs = require("node:fs");
 fs.renameSync = () => { throw new Error("Synthetic output rename failed"); };
-fs.unlinkSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
+fs.rmSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
 require("node:module").syncBuiltinESMExports();
 `,
       );
@@ -305,12 +305,12 @@ require("node:module").syncBuiltinESMExports();
       [Buffer.alloc(0), 0],
     ] as const) {
       write(join(f.repo, "app/routes.py"), contents);
-      if (count > 0)
-        expect(
-          run(f, [[candidate([location("app/routes.py", count)])]]),
-        ).toMatchObject({ status: 0 });
+      const lastAnchor = count === 0 ? 1 : count;
+      expect(
+        run(f, [[candidate([location("app/routes.py", lastAnchor)])]]),
+      ).toMatchObject({ status: 0 });
       const result = run(f, [
-        [candidate([location("app/routes.py", count + 1)])],
+        [candidate([location("app/routes.py", lastAnchor + 1)])],
       ]);
       expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain(`exceeds app/routes.py:${count}`);

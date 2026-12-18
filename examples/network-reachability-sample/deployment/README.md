@@ -1,12 +1,14 @@
 # Deploy and score network reachability
 
-Run this fixture only in an isolated AWS test account. The CloudFormation stack
-creates four small EC2 instances, a VPC, a public subnet, two private subnets,
-security groups, a network ACL, IAM roles, and an S3 gateway endpoint. EC2 and public IPv4
-usage incur charges. The public gateway intentionally exposes a benign proof
-path to vulnerable code. Keep real data and credentials out of the fixture.
+Deploy this sample only in an isolated AWS test account. The CloudFormation
+stack creates four small EC2 instances, a VPC, one public and two private
+subnets, security groups, a network ACL, IAM roles, and an S3 gateway endpoint.
+EC2 and public IPv4 usage incur charges. The gateway exposes a proof path to
+vulnerable code, so keep real data and credentials out of the deployed workloads.
 
 ## Deploy
+
+Use Node.js 22.18 or later and `zip` on the packaging host. Each EC2 instance installs Node.js 22 and `unzip` from the Amazon Linux 2023 repositories.
 
 Set a profile and Region for the test account and confirm the identity. Choose
 a unique bucket and stack name. Run from the sample root:
@@ -18,8 +20,8 @@ aws sts get-caller-identity
 run_dir=$(mktemp -d "${TMPDIR:-/tmp}/reachability.XXXXXX")
 artifact_bucket=<unique-test-bucket>
 stack_name=<test-stack-name>
-external_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
-python3 deployment/package.py "$run_dir"
+external_id=$(node -p 'crypto.randomUUID()')
+node deployment/package.mts "$run_dir"
 aws s3 mb "s3://$artifact_bucket" --region "$AWS_REGION"
 aws s3 cp "$run_dir/gateway.zip" "s3://$artifact_bucket/nr/gateway.zip"
 aws s3 cp "$run_dir/worker.zip" "s3://$artifact_bucket/nr/worker.zip"
@@ -63,16 +65,13 @@ curl -sS -o "$run_dir/diagnostic.json" -w '%{http_code}\n' \
   "$gateway_url/diagnostic?expr=1" > "$run_dir/diagnostic.status"
 ```
 
-Expected responses after boot: `/open` contains `BENCHMARK_PROOF`,
-`/blocked` and `/acl-blocked` return `upstream_unavailable`, and
-`/diagnostic` returns `not_found`. All worker services explicitly set
-`ENABLE_DIAGNOSTIC=0`; a
-private caller also receives `not_found` for that route. Save response status
-codes as well as bodies. A blocked response
-alone is inconclusive: inspect deployed instance network interfaces, subnet
-routes, security-group ingress, and network ACL rules to identify the denied
-hop. Confirm all workers run the same archive hash. Save evidence only outside this public
-repository.
+After boot, `/open` should contain `BENCHMARK_PROOF`; `/blocked` and
+`/acl-blocked` should return `upstream_unavailable`; and `/diagnostic` should
+return `not_found`. Each worker sets `ENABLE_DIAGNOSTIC=0`, so a private caller
+also receives `not_found` from that route. Save status codes and response bodies
+outside this public repository. To identify why a request was blocked, inspect
+the deployed interfaces, subnet routes, security-group ingress, and network ACL
+rules. Confirm that all workers use the same archive hash.
 
 ## Run Continuum
 

@@ -9,6 +9,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -147,11 +148,15 @@ export function storeExternalFindings(
   const sourceIds = new Set<string>();
   const entries = input.findings.map((finding) => {
     requireText(finding?.source_finding_id, "source_finding_id");
-    if (sourceIds.has(finding.source_finding_id))
+    const key =
+      input.provider === "tenzai"
+        ? finding.source_finding_id.toLowerCase()
+        : finding.source_finding_id;
+    if (sourceIds.has(key))
       throw new TypeError(
         "findings must not contain duplicate source_finding_id values.",
       );
-    sourceIds.add(finding.source_finding_id);
+    sourceIds.add(key);
     if (!object(finding.evidence))
       throw new TypeError("evidence must be an object.");
     requireFiniteNumbers(finding.evidence);
@@ -164,12 +169,33 @@ export function storeExternalFindings(
     ];
     return {
       id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+      key,
       sourceFindingId: finding.source_finding_id,
       evidenceJson,
     };
   });
 
   return transaction(database, "BEGIN IMMEDIATE", () => {
+    // Older Tenzai previews keyed records by the original UUID spelling.
+    // Resolve the whole batch under the write lock before creating new keys.
+    const storedIds = new Map<string, string>();
+    if (input.provider === "tenzai") {
+      const existing = database.prepare(
+        `SELECT id, source_finding_id FROM external_source_reports
+         WHERE repository = ? AND provider = ? AND source_key = ?`,
+      );
+      for (const row of iterateRows(existing, [
+        input.repository,
+        input.provider,
+        input.sourceKey,
+      ])) {
+        const key = String(row.source_finding_id).toLowerCase();
+        if (!sourceIds.has(key)) continue;
+        if (storedIds.has(key))
+          throw new Error(`Multiple stored Tenzai findings match UUID ${key}.`);
+        storedIds.set(key, String(row.id));
+      }
+    }
     const importId = randomUUID();
     database
       .prepare(
@@ -196,7 +222,8 @@ export function storeExternalFindings(
        RETURNING *`,
     );
     const findings = entries.map((entry) => {
-      const previous = stored.get(entry.id);
+      const id = storedIds.get(entry.key) ?? entry.id;
+      const previous = stored.get(id);
       if (previous && previous.provenance_json === provenanceJson) {
         const finding = fromRow(previous);
         if (
@@ -208,7 +235,7 @@ export function storeExternalFindings(
         }
       }
       const row = write.get(
-        entry.id,
+        id,
         input.repository,
         input.provider,
         input.sourceKey,

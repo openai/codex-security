@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "./value.js";
-import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
-import { isRecord } from "./record.js";
+import { isLinearIssueIdentifier, linearIssuePath } from "./linear.js";
+import { asRecord, isRecord } from "./record.js";
 import type { PlannedLinearIssue } from "./publication.js";
 
 export const MISSING_PUBLICATION_IDENTIFIER_ERROR =
@@ -54,7 +54,7 @@ export function collectPublicationEvents(
   );
 
   function matchIssue(actual: unknown) {
-    const description = isRecord(actual) ? actual["description"] : undefined;
+    const description = asRecord(actual)?.["description"];
     if (typeof description !== "string") return undefined;
     const exact = (byDescription.get(description) ?? []).filter((issue) =>
       isDeepStrictEqual(actual, issue.arguments),
@@ -139,19 +139,19 @@ export function resolveClaims(
     (identifier !== undefined && identifier === entityIds[0])
   )
     return conflicting;
-  const canonicalUrls = new Set<string>();
+  const absent = { state: "absent" as const, claims: retained };
+  let first: ReturnType<typeof linearIssuePath>;
   for (const value of urls) {
     const reference = linearIssueReferenceFromUrl(value);
-    if (reference && identifier && reference.id !== identifier)
+    if (!reference) return urls.length > 1 ? conflicting : absent;
+    if (
+      (identifier && reference.id !== identifier) ||
+      (first && !isDeepStrictEqual(first, reference))
+    )
       return conflicting;
-    canonicalUrls.add(
-      reference === undefined
-        ? `raw:\0${value}`
-        : `linear:\0${reference.workspace}\0${reference.id}`,
-    );
+    first ??= reference;
   }
-  if (canonicalUrls.size > 1) return conflicting;
-  if (!identifier) return { state: "absent", claims: retained };
+  if (!identifier || !isLinearIssueIdentifier(identifier)) return absent;
   const url = urls.find((value) => /^https:\/\//iu.test(value)) ?? urls[0];
   return {
     state: "resolved",
@@ -172,30 +172,27 @@ function isLinearCreateCall(item: unknown): item is Record<string, unknown> {
 }
 
 function* collectPublicationClaims(value: unknown) {
-  const pending = isRecord(value) ? [value] : [];
+  const pending: unknown[] = [value];
   while (pending.length > 0) {
-    const candidate = pending.pop()!;
+    const candidate = pending.pop();
+    if (!isRecord(candidate)) continue;
     yield* directPublicationClaims(candidate);
 
-    const data = candidate["data"];
     const nested: unknown[] = [
       candidate["structured_content"],
       candidate["structuredContent"],
       candidate["issue"],
-      isRecord(data) ? data["issue"] : undefined,
+      asRecord(candidate["data"])?.["issue"],
     ];
     if (Array.isArray(candidate["content"])) {
       for (const content of candidate["content"]) {
-        if (!isRecord(content) || typeof content["text"] !== "string") {
-          continue;
-        }
-        const parsed = parseJson(() => content["text"] as string);
+        const text = asRecord(content)?.["text"];
+        if (typeof text !== "string") continue;
+        const parsed = parseJson(() => text);
         if (isRecord(parsed)) nested.push(parsed);
       }
     }
-    for (const child of nested.reverse()) {
-      if (isRecord(child)) pending.push(child);
-    }
+    for (const child of nested.reverse()) pending.push(child);
   }
 }
 
@@ -237,19 +234,14 @@ function isCanonicalUuid(value: string): boolean {
   );
 }
 
-function linearIssueReferenceFromUrl(
-  value: string,
-): { id: string; workspace: string } | undefined {
-  // Recognize every scheme linearIssueReference parses, so a plain HTTP URL
-  // still resolves to the issue it names instead of an unrecognized claim.
-  try {
-    const reference = linearIssueReference(value);
-    return reference.workspace === undefined
-      ? undefined
-      : { id: reference.id, workspace: reference.workspace };
-  } catch {
+export function linearIssueReferenceFromUrl(value: string) {
+  if (!/^https?:\/\//iu.test(value)) return undefined;
+  const url = URL.parse(value);
+  if (!url || url.username || url.password) return undefined;
+  // Publication also accepts app subdomains displayed by the CLI.
+  if (url.hostname !== "linear.app" && !url.hostname.endsWith(".linear.app"))
     return undefined;
-  }
+  return linearIssuePath(url);
 }
 
 export function publicationClaimAliases(

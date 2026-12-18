@@ -1,20 +1,25 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  affectedByOsvEntry,
+  groupOsvAliases,
+  sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
-} from "../src/exploitability/advisory.js";
+} from "../src/validation/advisory.js";
+import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
   resolveSink,
-} from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
   parseDependencyPackage,
-} from "../src/exploitability/package.js";
-import { versionTools } from "../src/exploitability/version-tools.js";
+} from "../src/validation/package.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
+import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
 const id = "SAMPLE-1";
@@ -42,6 +47,18 @@ const record = {
     },
   ],
 };
+
+test("late OSV bridges preserve group order and the latest record per ID", () => {
+  const first = { id: "Z", aliases: ["Y"] };
+  const other = { id: "M" };
+  const second = { id: "A", aliases: ["B"] };
+  const bridge = { id: "C", aliases: ["B", "Y", "B"] };
+  const revised = { id: "Z", summary: "Revision" };
+  expect(groupOsvAliases([first, other, second, bridge, revised])).toEqual([
+    { ids: ["A", "B", "C", "Y", "Z"], advisories: [second, bridge, revised] },
+    { ids: ["M"], advisories: [other] },
+  ]);
+});
 
 test("CVE aliases freeze the original advisory text and disjoint version events", async () => {
   const fetcher = async (url: string) =>
@@ -71,13 +88,25 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
     affected: record.affected,
   });
   expect(advisories[0]).not.toHaveProperty("vulnerableFunctions");
-  expect(
-    effectiveSinks({
+  const catalog = (detail: unknown) =>
+    sinkCatalogSchema.parse({
       format: "codex-security.sinks/v2",
       cve,
-      advisoryDetails: advisories,
-    }),
-  ).toEqual([]);
+      advisoryDetails: [detail],
+    });
+  const current = advisories[0]!;
+  expect(effectiveSinks(catalog(current))).toEqual([]);
+
+  // Earlier v2 catalogs hashed the advisory including any function hints.
+  const legacy = { ...current, vulnerableFunctions: ["decode"] };
+  for (const detail of [current, legacy]) {
+    const sha256 = dependencyRecordHash(detail);
+    expect(catalog({ ...detail, sha256 }).advisoryDetails).toEqual(advisories);
+  }
+  expect(() => catalog(legacy)).toThrow();
+  expect(() =>
+    catalog({ ...legacy, sha256: dependencyRecordHash(current) }),
+  ).toThrow(/SHA-256 mismatch/);
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
@@ -263,38 +292,78 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
 
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
   const pkg = parseDependencyPackage("npm:sample-codec");
-  const pages: (string | undefined)[] = [];
+  const query = { package: { ecosystem: "npm", name: "sample-codec" } };
+  const pages = [
+    {
+      vulns: [
+        { id: "SAMPLE-3", aliases: ["CVE-2099-0002"] },
+        { id: "SAMPLE-2", aliases: ["unpublished"] },
+        record,
+        { id: cve, aliases: [id] },
+        { id: "SAMPLE-4", aliases: ["A-private"] },
+      ],
+      next_page_token: "more",
+    },
+    {
+      vulns: [
+        { id: "bridge", aliases: ["unpublished", cve] },
+        { id, summary: "Revised" },
+        {
+          id: "withdrawn",
+          aliases: ["SAMPLE-2", "SAMPLE-3"],
+          withdrawn: record.modified,
+        },
+      ],
+    },
+  ];
+  const requests: unknown[] = [];
   const result = await lookupPackageAdvisories(
     pkg,
     undefined,
-    async (_url, init) => {
-      const request = JSON.parse(String(init.body));
-      expect(request.package).toEqual(pkg);
-      pages.push(request.page_token);
-      return request.page_token
-        ? Response.json({
-            vulns: [
-              { ...record, id: cve, aliases: [id] },
-              { ...record, id: "SAMPLE-2", aliases: [] },
-              { ...record, id: "withdrawn", withdrawn: "2020-04-01" },
-            ],
-          })
-        : Response.json({ vulns: [record], next_page_token: "more" });
+    async (url, init) => {
+      expect(url).toBe("https://api.osv.dev/v1/query");
+      expect(init.method).toBe("POST");
+      expect(new Headers(init.headers).get("content-type")).toBe(
+        "application/json",
+      );
+      requests.push(JSON.parse(String(init.body)));
+      return Response.json(pages.shift());
     },
   );
-  expect(pages).toEqual([undefined, "more"]);
+  expect(requests).toEqual([query, { ...query, page_token: "more" }]);
   expect(
     result.map(({ id, advisories }) => [id, advisories.map((a) => a.id)]),
   ).toEqual([
-    [cve, [cve, id]],
-    ["SAMPLE-2", ["SAMPLE-2"]],
+    [cve, [cve, id, "SAMPLE-2", "bridge"]],
+    ["CVE-2099-0002", ["SAMPLE-3"]],
+    ["SAMPLE-4", ["SAMPLE-4"]],
   ]);
+  expect(result[0]!.advisories.find((a) => a.id === id)?.summary).toBe(
+    "Revised",
+  );
   expect(() => parseDependencyPackage("npm:sample-codec@1.0.0")).toThrow(
     "unversioned",
   );
 });
 
+test("package lookup rejects a token cycle before issuing the same query twice", async () => {
+  const tokens = ["a", "b", "a"];
+  const queries: (string | undefined)[] = [];
+  await expect(
+    lookupPackageAdvisories(
+      parseDependencyPackage("Maven:tools:codec"),
+      undefined,
+      async (_url, init) => {
+        queries.push(JSON.parse(String(init.body)).page_token);
+        return Response.json({ next_page_token: tokens.shift() });
+      },
+    ),
+  ).rejects.toThrow("OSV repeated a page token for Maven:tools:codec");
+  expect(queries).toEqual([undefined, "a", "b"]);
+});
+
 test("frozen advisories match Python distribution aliases only in their ecosystem", () => {
+  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
   const advisories = [
     {
       id,
@@ -304,6 +373,8 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
           versions: ["1.0"],
         },
+        { package: pkg, versions: ["1.1"] },
+        { package: { ecosystem: "npm", name: "sample.codec" } },
         {
           package: { ecosystem: "npm", name: "sample-codec" },
           versions: ["2.0"],
@@ -311,8 +382,13 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       ],
     },
   ];
-  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
+  expect(issueScopes(advisories, "a".repeat(40))).toMatchObject([
+    { id: "1.1", ecosystem: "PyPI", component: "Sample.._Codec" },
+    { id: "2.1", ecosystem: "npm", component: "sample.codec" },
+    { id: "3.1", ecosystem: "npm", component: "sample-codec" },
+  ]);
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.1", advisories)).toBe(true);
   expect(affectedByFrozenVersion(pkg, "2.0", advisories)).toBe(false);
   expect(
     affectedByFrozenVersion(
@@ -321,6 +397,36 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       advisories,
     ),
   ).toBeUndefined();
+});
+
+test("npm version lists and ranges agree with or without a leading v", () => {
+  const range = {
+    type: "SEMVER",
+    events: [{ introduced: "1.2.3" }, { last_affected: "1.2.3" }],
+  };
+  for (const version of ["1.2.3", "v1.2.3", "1.2.4"]) {
+    const match = version !== "1.2.4";
+    expect(affectedByOsvEntry("npm", version, { ranges: [range] })).toBe(match);
+    for (const listed of ["1.2.3", "v1.2.3"])
+      expect(affectedByOsvEntry("npm", version, { versions: [listed] })).toBe(
+        match,
+      );
+  }
+});
+
+test("compares numeric Maven releases and ordered prereleases conservatively", () => {
+  const affected = (version: string, fixed: string) =>
+    affectedByOsvEntry("Maven", version, {
+      ranges: [
+        { type: "ECOSYSTEM", events: [{ introduced: "1.0-beta2" }, { fixed }] },
+      ],
+    });
+  expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
+  expect(affected("1.0-M2", "1.0-M10")).toBe(true);
+  expect(affected("1.0-rc1", "1")).toBe(true);
+  expect(affected("1.10.0", "1.9.3")).toBe(false);
+  expect(affected("1.1", "1.1.0")).toBe(false);
+  expect(affected("1.0.1-VENDOR", "1.2.0")).toBeUndefined();
 });
 
 test("a frozen PyPI version list only excludes releases it can compare", () => {

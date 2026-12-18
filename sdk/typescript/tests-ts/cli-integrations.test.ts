@@ -8,8 +8,9 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -19,12 +20,15 @@ const cliTestTimeoutMs = Number(
 );
 setDefaultTimeout(cliTestTimeoutMs);
 
+const cli = join(import.meta.dir, "../src/cli.ts");
+const defaultLauncher = { command: process.execPath, args: [cli, "--mcp"] };
+
 function runFrom(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
-  return runCommand(
-    process.execPath,
-    [join(import.meta.dir, "../src/cli.ts"), ...args],
-    { env, cwd, timeout: cliTestTimeoutMs },
-  );
+  return runCommand(process.execPath, [cli, ...args], {
+    env,
+    cwd,
+    timeout: cliTestTimeoutMs,
+  });
 }
 
 async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
@@ -133,11 +137,47 @@ describe("integration command dispatch", () => {
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
-    ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["bash", "cs exploitability check --format ht", undefined, ""],
+    ["bash", "cs expl", undefined, ""],
+    ["fish", "cs validate s", undefined, "session\t"],
+    ["bash", "cs validate session init --format=h", undefined, ""],
     ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
     ["bash", "cs info --format=ya", undefined, "--format=yaml"],
     ["bash", "cs scan --mode =", 3, "standard\vdeep"],
     ["bash", "cs info --format = ya", 4, "yaml"],
+    ["bash", "cs --token-limit = 50 scan --format m", undefined, ""],
+    ["bash", "cs --token-limit = 50 validate --format h", undefined, "html"],
+    ["bash", "cs --format = h --token-limit = 50 validate", 3, "html"],
+    ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
+    ["bash", "cs scan --format=m", undefined, ""],
+    ["bash", "cs scan --schema --format m", undefined, "md"],
+    ["bash", "cs scan --format m -- --schema", 3, ""],
+    ["bash", "cs scans rerun --format m", undefined, ""],
+    ["bash", "cs scans --format m resume", 3, ""],
+    ["bash", "cs scan -- --format=j", undefined, ""],
+    [
+      "bash",
+      "cs validate --filter-output check session init --format h",
+      undefined,
+      "",
+    ],
+    [
+      "bash",
+      "cs validate session finalize --format=h",
+      undefined,
+      "--format=html",
+    ],
+    ["bash", "cs --format m scan .", 2, ""],
+    ["bash", "cs --format h validate", 2, "html"],
+    ["bash", "cs validate --format j --scan saved", 3, "json\vjsonl"],
+    ["bash", "cs validate --format j -- --scan", 3, "json\vjsonl"],
+    ["bash", "cs validate --format ht", undefined, "html"],
+    ["bash", "cs validate --scan saved --format ht", undefined, ""],
+    ["bash", "cs logout --format j", undefined, ""],
+    ["bash", "cs login --format=js", undefined, ""],
+    ["bash", "cs login status --format j", undefined, "json\vjsonl"],
+    ["bash", "cs validate --format js", undefined, "json\vjsonl"],
+    ["bash", "cs validate --scan saved --format js", undefined, "json\vjsonl"],
     ["bash", "cs --unknown = sk", 3, ""],
     ["nushell", "cs --unknown=sk", undefined, "[]"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
@@ -152,7 +192,6 @@ describe("integration command dispatch", () => {
         COMPLETE: shell,
         _COMPLETE_INDEX: index?.toString(),
         PATH: join(temp.path, "no-package-runners"),
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
@@ -171,6 +210,29 @@ describe("integration command dispatch", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("#compdef codex-security");
     expect(result.stdout).toContain("#compdef cs");
+    expect(result.stdout).toContain("_files");
+  });
+
+  test("generated completion scripts preserve file fallback", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-fallback-");
+    const { run } = await isolatedCli(temp.path);
+    const fish = await run("completions", "fish");
+    expect(fish.stdout).toContain("--command cs");
+    expect(fish.stdout).not.toContain("--exclusive");
+    expect((await run("completions", "nushell")).stdout).toContain(
+      "is-empty) { null }",
+    );
+    expect((await run("completions", "zsh")).stdout).toContain("_files");
+  });
+
+  test("manifest examples keep the policy command copyable and label scan summaries", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-examples-");
+    const { run } = await isolatedCli(temp.path);
+    const result = await run("--llms-full");
+    expect(result.stdout).toMatch(
+      /policy \. --output-dir \.\.\/policy-draft --json[ \t]*$/mu,
+    );
+    expect(result.stdout).toContain("> ../scan-result.json");
   });
 
   test("the command manifest includes integration leaves without installing them", async () => {
@@ -178,19 +240,18 @@ describe("integration command dispatch", () => {
       "cli-integration-discovery-",
     );
     const { home, project, run } = await isolatedCli(temp.path);
-    const manifest = await run("--llms", "--json");
+    const manifest = await run("--llms-full", "--json");
     expect(manifest.status).toBe(0);
-    const commands = JSON.parse(manifest.stdout).commands.map(
-      (entry: { name: string }) => entry.name,
+    const { commands } = JSON.parse(manifest.stdout);
+    for (const name of ["completions", "mcp add", "skills add", "skills list"])
+      expect(commands).toContainEqual(expect.objectContaining({ name }));
+    const doctor = await run("mcp", "doctor", "--schema", "--json");
+    expect(doctor.status).toBe(0);
+    const schema = JSON.parse(doctor.stdout);
+    expect(schema.options.properties).toEqual({});
+    expect(commands).toContainEqual(
+      expect.objectContaining({ name: "mcp doctor", schema }),
     );
-    for (const command of [
-      "completions",
-      "mcp add",
-      "mcp doctor",
-      "skills add",
-      "skills list",
-    ])
-      expect(commands).toContain(command);
     expect(await readdir(home)).toEqual([]);
     expect(await readdir(project)).toEqual([]);
   });
@@ -213,15 +274,12 @@ describe("integration command dispatch", () => {
     expect(local.status).toBe(0);
     expect(JSON.parse(local.stdout)).toMatchObject({
       agents: ["Cursor"],
-      command: "npx --yes @openai/codex-security --mcp",
+      command: expect.stringMatching(/ --mcp$/u),
     });
     const projectConfig = JSON.parse(
       await readFile(join(project, ".cursor", "mcp.json"), "utf8"),
     );
-    expect(projectConfig.mcpServers["codex-security"]).toMatchObject({
-      command: "npx",
-      args: ["--yes", "@openai/codex-security", "--mcp"],
-    });
+    expect(projectConfig.mcpServers["codex-security"]).toEqual(defaultLauncher);
     expect(await readdir(home)).toEqual([]);
     const global = await run(
       "mcp",
@@ -245,6 +303,38 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+  });
+
+  test("refreshes a user registration and starts the same CLI in another directory", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-mcp-refresh-");
+    const { env, run } = await isolatedCli(temp.path, {
+      PATH: join(temp.path, "no-executables"),
+    });
+    await mkdir(env.CODEX_HOME);
+    const file = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      file,
+      `[mcp_servers.codex-security]
+command = "npx"
+args = ["--yes", "@openai/codex-security", "--mcp"]
+`,
+    );
+    const result = await run("mcp", "add", "--agent=codex", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    const config = Bun.TOML.parse(await readFile(file, "utf8")) as {
+      mcp_servers: { "codex-security": typeof defaultLauncher };
+    };
+    const launcher = config.mcp_servers["codex-security"];
+    expect(launcher).toEqual(defaultLauncher);
+    const client = await startMcpClient(
+      { ...launcher, cwd: temp.path, env: env as Record<string, string> },
+      "cli-registration-test",
+    );
+    try {
+      expect(client.getServerVersion()?.name).toBe("codex-security");
+    } finally {
+      await client.close();
+    }
   });
 
   test("empty scopes require explicit targets and --all registers compatible project clients", async () => {
@@ -299,8 +389,9 @@ describe("integration command dispatch", () => {
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const existingExecutable = join(temp.path, "server with spaces");
-    await writeFile(existingExecutable, "", { mode: 0o700 });
+    const filename = "server with spaces.exe";
+    await mkdir("server");
+    await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
@@ -326,9 +417,16 @@ describe("integration command dispatch", () => {
           args: [String.raw`C:\tools\server.js`, "--label=two words", "--mcp"],
         },
       ],
+      ...[
+        resolve(filename),
+        "." + sep + filename,
+        join("..", basename(process.cwd()), filename),
+      ].map(
+        (command) => [[`--command=${command}`], { command, args: [] }] as const,
+      ),
       [
-        [`--command=${existingExecutable}`],
-        { command: existingExecutable, args: [] },
+        [`--command=.\\"${filename}" --mcp`],
+        { command: `.\\${filename}`, args: ["--mcp"] },
       ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
@@ -367,6 +465,114 @@ describe("integration command dispatch", () => {
     expect((await register()).status).toBe(2);
     expect(await readFile(external, "utf8")).toBe("{}");
   });
+
+  test.each([
+    ["amp", '{"label":"café"}', "UTF-8"],
+    ["codex", 'label = "café"', "UTF-8"],
+    ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
+    ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
+  ])(
+    "%s refuses to overwrite invalid settings (%s)",
+    async (agent, text, message) => {
+      await using temp = await scopedTemporaryDirectory("mcp-invalid-");
+      const { env, run } = await isolatedCli(temp.path);
+      const config =
+        agent === "amp"
+          ? join(env.HOME, ".config", "amp", "settings.json")
+          : join(env.CODEX_HOME, "config.toml");
+      await mkdir(dirname(config), { recursive: true });
+      const original = Buffer.from(text, "latin1");
+      await writeFile(config, original);
+      const result = await run("mcp", "add", "--agent=" + agent);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain(message);
+      expect(await readFile(config)).toEqual(original);
+    },
+  );
+
+  test("initial Codex registration preserves mixed TOML arrays in other servers", async () => {
+    await using temp = await scopedTemporaryDirectory("mcp-register-");
+    const { env, run } = await isolatedCli(temp.path);
+    await mkdir(env.CODEX_HOME);
+    const config = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      config,
+      `[mcp_servers.other]
+command = "other"
+env_vars = ["ONE", { name = "TWO", source = "local" }]
+`,
+    );
+    const result = await run("mcp", "add", "--agent=codex", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
+      mcp_servers: {
+        "codex-security": defaultLauncher,
+        other: {
+          command: "other",
+          env_vars: ["ONE", { name: "TWO", source: "local" }],
+        },
+      },
+    });
+  });
+
+  test("Codex registration retains server preferences across launcher updates", async () => {
+    await using temp = await scopedTemporaryDirectory("mcp-policy-");
+    const { env, run } = await isolatedCli(temp.path);
+    await mkdir(env.CODEX_HOME);
+    const config = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      config,
+      `[mcp_servers.codex-security]
+command = "example-server"
+env = { MODE = "example" }
+enabled = false
+disabled_tools = ["info"]
+[mcp_servers.other]
+command = "other"
+`,
+    );
+    const result = await run("mcp", "add", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
+      mcp_servers: {
+        "codex-security": {
+          ...defaultLauncher,
+          enabled: false,
+          disabled_tools: ["info"],
+        },
+        other: { command: "other" },
+      },
+    });
+    const unchanged = "# user notes\n" + (await readFile(config, "utf8"));
+    await writeFile(config, unchanged);
+    expect((await run("mcp", "add", "--agent=codex", "--json")).status).toBe(0);
+    expect(await readFile(config, "utf8")).toBe(unchanged);
+  });
+
+  test.each([
+    ["sample-server", 'command = "sample-server"\nenv = { MODE = "test" }'],
+    ["https://mcp.example.invalid", 'url = "https://mcp.example.invalid"'],
+  ])(
+    "Codex keeps the existing config for %s with implicit launcher defaults",
+    async (command, settings) => {
+      await using temp = await scopedTemporaryDirectory("mcp-defaults-");
+      const { env, run } = await isolatedCli(temp.path);
+      await mkdir(env.CODEX_HOME);
+      const path = join(env.CODEX_HOME, "config.toml");
+      const original = `# Server settings\n[mcp_servers.codex-security]\n${settings}\n`;
+      await writeFile(path, original);
+      const result = await run(
+        "mcp",
+        "add",
+        "--agent=codex",
+        "--command",
+        command,
+        "--json",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(await readFile(path, "utf8")).toBe(original);
+    },
+  );
 
   const grouping = "lists installed guidance at the selected grouping depth";
   test(grouping, async () => {

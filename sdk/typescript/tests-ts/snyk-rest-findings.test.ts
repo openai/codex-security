@@ -85,7 +85,11 @@ test("Snyk Code retries the scoped cursor and stores active source locations", a
     remote: options.sourceRepositoryUrl,
   });
   await f.writeJson(report);
-  await (await f.prepare()).import();
+  await (
+    await f.prepare({
+      sourceRepositoryUrl: "git@github.com:example/repository.git",
+    })
+  ).import();
   const [stored] = await f.read();
   // Logical ID emitted by the original v2 collector fixture in #2168.
   expect(stored!.sourceFindingId).toBe(

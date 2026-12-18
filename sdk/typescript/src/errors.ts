@@ -12,6 +12,11 @@ export function abortReason(signal: AbortSignal): unknown {
   );
 }
 
+/** @internal */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
 /** Base error for Codex Security SDK failures. */
 export class CodexSecurityError extends Error {
   public constructor(message: string, options?: ErrorOptions) {
@@ -48,7 +53,8 @@ export class ConfigurationError extends CodexSecurityError {}
 export class AuthenticationRequiredError extends CodexSecurityError {}
 export class PluginBootstrapError extends CodexSecurityError {}
 export class LocalPluginBootstrapError extends PluginBootstrapError {}
-export class PluginPythonUnavailableError extends PluginBootstrapError {}
+/** @deprecated Only thrown by resolvePluginPython. */
+export class PluginPythonUnavailableError extends LocalPluginBootstrapError {}
 export class SandboxUnavailableError extends CodexSecurityError {}
 export class InvalidTargetError extends CodexSecurityError {}
 export class OutputDirectoryError extends CodexSecurityError {}
@@ -101,6 +107,8 @@ export class ScanInterruptedError extends CodexSecurityError {
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
+  /** @internal Whether the final usage confirms this estimate. */
+  public readonly costComplete: boolean;
 
   public constructor(
     maxCostUsd: number,
@@ -114,5 +122,6 @@ export class ScanCostLimitExceededError extends ScanInterruptedError {
     );
     this.maxCostUsd = maxCostUsd;
     this.cost = cost;
+    this.costComplete = complete;
   }
 }

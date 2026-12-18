@@ -1,6 +1,6 @@
 # Core Security Scan
 
-Find real vulnerabilities in the authorized source. Start at an exposed entry point or a sensitive operation, trace who controls the data, and check whether the expected control holds. Use the actual code to decide which leads to pursue.
+Find real vulnerabilities in the authorized source. Start at an exposed entry point or a sensitive operation, trace who controls the data, and check whether the expected control holds. When mapping the attack surface, look for rules in configuration or metadata that the platform enforces directly. Start investigations at those rules even if no application code references them.
 
 Include any caller-supplied rendered investigation time allowance unchanged among the allowed inputs to every baseline auditor, architecture reviewer, focused investigator, and required follow-up. Do not initialize or reset an allowance here.
 

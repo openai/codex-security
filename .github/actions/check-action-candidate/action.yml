@@ -22,3 +22,4 @@ runs:
         npm install --prefix "$consumer" --ignore-scripts --include=optional --no-audit --no-fund ./dist/*.tgz
         version="$(node -p 'require("./sdk/typescript/package.json").version')"
         npm --prefix github-action run test:cli -- "$consumer/node_modules/@openai/codex-security" "$version"
+        node github-action/scripts/scanner-canary.mjs "$consumer/node_modules"

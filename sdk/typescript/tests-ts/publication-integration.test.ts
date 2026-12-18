@@ -30,7 +30,7 @@ import {
   type PublishScanResult,
 } from "../src/publish.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
-import { execNodePython } from "./support/python-probe.js";
+import { execFileSync } from "node:child_process";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
@@ -601,6 +601,8 @@ describe("database-backed Linear publication integration", () => {
     const result = JSON.parse(stdout.text()) as PublishScanResult;
     expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
     expect(result.warnings?.[0]).toContain(message);
+    expect(result.warnings?.[1]).toContain("SEC-801");
+    expect(stderr.text()).toContain("Verify these issue keys in Linear");
     expect(stderr.text()).toContain("do not retry publication");
     expect(storedPublications(completed)).toMatchObject([
       { external_id: "SEC-801", project_id: OPTIONS.projectId },
@@ -608,7 +610,13 @@ describe("database-backed Linear publication integration", () => {
     expect(await Bun.file(receiptPath(completed)).exists()).toBe(false);
     completed.environment["CODEX_SECURITY_LINEAR_PROJECT"] =
       "  project-example  ";
-    expect(await run("--skip-existing")).toBe(0);
+    const retry = connectedCli(completed, {
+      runCodex: throwing("Unexpected retry"),
+    });
+    expect(await retry.run("--skip-existing")).toBe(0);
+    expect(JSON.parse(retry.stdout.text()).warnings).toEqual([
+      expect.stringContaining("SEC-801"),
+    ]);
     expect(calls).toBe(1);
   });
 
@@ -625,7 +633,12 @@ describe("database-backed Linear publication integration", () => {
       occurrenceId: first.occurrenceId,
       issueIdentifier: "SEC-500",
     };
-    await recordPublishedIssues(prepared, [existing], completed.environment);
+    await recordPublishedIssues(
+      prepared,
+      [existing],
+      completed.environment,
+      new Set([existing.issueIdentifier]),
+    );
     const before = storedPublications(completed);
     let handoffFile = "",
       handoffLine = "",
@@ -661,6 +674,7 @@ describe("database-backed Linear publication integration", () => {
       indeterminate: true,
       created: [],
       skipped: [existing],
+      warnings: expect.arrayContaining([expect.stringContaining("SEC-500")]),
       failed: [
         {
           findingId: pending.findingId,
@@ -699,18 +713,11 @@ describe("database-backed Linear publication integration", () => {
           publisherPid = await readPid(worker.parentPath);
         }
         expect(publisherPid).toBeGreaterThan(1);
-        const groups = execNodePython(
-          completed.python,
-          [
-            "-c",
-            "import os, sys\nfor pid in sys.argv[1:]:\n    print(os.getpgid(int(pid)))",
-            String(process.pid),
-            String(publisherPid),
-          ],
-          completed.environment,
-        )
-          .trim()
-          .split(/\s+/u);
+        const groups = [process.pid, publisherPid].map((pid) =>
+          execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], {
+            encoding: "utf8",
+          }).trim(),
+        );
         expect(groups).toHaveLength(2);
         expect(new Set(groups).size).toBe(1);
         forceTerminatePublicationProcesses({

@@ -31,7 +31,7 @@ import {
   csvRow,
   writeCloudLogin,
 } from "./support/cloud-publication.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
 import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
@@ -42,11 +42,11 @@ const receipt = {
   findingCount: 1,
 };
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "cloud-saved-scans-",
   false,
 );
-afterEach(cleanup);
 
 function cloud(...args: string[]) {
   return ["publish", "scan", "--to", "cloud", ...args];
@@ -721,6 +721,41 @@ describe("publish scan to Cloud", () => {
     expect(stdout).toBe("");
     expect(stderr).toMatch(/terminated.*accepted.*check.*retry/i);
   });
+
+  test.each([
+    ["request", "SIGINT", 130],
+    ["receipt", "SIGTERM", 143],
+  ] as const)(
+    "identifies the submitted CSV after cancellation during the %s",
+    async (stage, signal, expectedCode) => {
+      const { root, deps, run, interrupt } = await signedIn();
+      const csv = join(root, "findings.csv");
+      await writeFile(csv, `${csvHeader}\n${csvRow}`);
+      const send = mock(async (_url: string, request: RequestInit) => {
+        const cancel = async (): Promise<never> => {
+          await writeFile(csv, "changed after submission");
+          interrupt(signal);
+          request.signal!.throwIfAborted();
+          throw new Error("Request still active");
+        };
+        if (stage === "request") return cancel();
+        const response = accepted("accepted");
+        response.json = cancel;
+        return response;
+      });
+      deps.cloudFetch = send;
+      const { code, stdout, stderr } = await run("--csv", csv);
+      expect(code).toBe(expectedCode);
+      expect(send).toHaveBeenCalledTimes(1);
+      const { scan } = JSON.parse(send.mock.calls[0]![1].body as string);
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(/accepted.*check.*retry/i);
+      expect(stderr).toContain(`CSV scan ${scan.id}.`);
+      expect(stderr).toContain(
+        `unchanged CSV and Codex Security ${scan.producer.version}.`,
+      );
+    },
+  );
 
   test.each(["CSV read", "scan preview"])(
     "cancels a %s before an upload",

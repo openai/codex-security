@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
@@ -34,7 +33,7 @@ test("selects the latest start in this repository to the microsecond, unless a p
   await using root = await scopedTemporaryDirectory("feedback-history-");
   const repository = join(root.path, "repository");
   const state = join(root.path, "state");
-  const workbench = workbenchCommand(await resolvePluginPython(), state);
+  const workbench = workbenchCommand(state);
   async function register(
     name: string,
     target: string,
@@ -200,4 +199,12 @@ test("reports lookup and upload errors without a receipt", async () => {
   const failed = await run(reason, deps);
   expect(failed).toMatchObject({ code: 2, stdout: "" });
   expect(failed.stderr).toContain("Upload failed");
+});
+
+test("feedback respects an explicit cancellation of log uploads", async () => {
+  for (const cancel of ["--no-include-logs", "--include-logs=false"]) {
+    const result = await run([...reason, "--include-logs", cancel]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).includedLogs).toBe(false);
+  }
 });

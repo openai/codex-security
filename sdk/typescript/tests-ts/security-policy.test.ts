@@ -10,12 +10,12 @@ import {
   rm,
   stat,
   symlink,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as policyDiff from "../src/security-policy-diff.js";
 import {
   inspectSecurityPolicySources,
   readSecurityPolicy,
@@ -23,7 +23,6 @@ import {
   securityPolicyDiff,
   securityPolicyProtectedRoots,
 } from "../src/security-policy.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { preparePersistentOutputRoot } from "../src/runtime.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
@@ -175,15 +174,9 @@ const maskTest =
 test(maskTest, async () => {
   if (runTestInSubprocess(import.meta.path, maskTest)) return;
   const f = await fixture();
-  const pluginRoot = join(f.root, "plugin");
-  await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-  await mkdir(join(pluginRoot, "scripts", "__pycache__"), {
-    recursive: true,
-    mode: 0o700,
-  });
   const previous = process.umask(0o600);
   try {
-    await f.generate({ pluginRoot });
+    await f.generate();
   } finally {
     process.umask(previous);
   }
@@ -301,20 +294,26 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     await policy(path);
     metadata.push(path);
   }
-  for (const [file, contents] of [
+  for (const [file, contents, alias] of [
     ["HEAD", "application header"],
+    ["header", "linked application header", "HEAD"],
     ["config", "[app]\nname = example\n"],
+    ["app.config", "[app]\nname = example\n", "config"],
   ] as const) {
     const dir = join(f.repository, "source-" + file);
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
+    if (alias) await symlink(join(dir, file), join(dir, alias), "file");
+    if ((alias ?? file) === "HEAD") await mkdir(join(dir, "commondir"));
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
   expect(inventory.policyPaths).toEqual([
     "source-HEAD/objects/SECURITY.md",
+    "source-app.config/objects/SECURITY.md",
     "source-config/objects/SECURITY.md",
+    "source-header/objects/SECURITY.md",
   ]);
   expect(inventory.gitMetadataPaths).toEqual(expect.arrayContaining(metadata));
   expect(await readFile(join(f.repository, "malformed/config"), "utf8")).toBe(
@@ -333,6 +332,10 @@ test("copied worktree metadata protects its common directory and alternate objec
   const f = await fixture();
   const linked = createPolicyWorktree(f.repository, f.root);
   const archived = join(f.repository, "archived-admin");
+  await writeFile(
+    join(f.repository, ".gitignore"),
+    "/archived-admin/\n/shared-data/\n",
+  );
   const common = join(f.repository, "shared-data");
   const store = join(f.repository, "cache");
   await cp(join(f.repository, ".git"), common, { recursive: true });
@@ -348,6 +351,29 @@ test("copied worktree metadata protects its common directory and alternate objec
     expect.arrayContaining([archived, common, store]),
   );
 });
+
+test.each(["commondir", "config", "objects/info/alternates", "objects/info"])(
+  "policy discovery refuses linked Git metadata at %s",
+  async (name) => {
+    const { repository } = await fixture();
+    init(repository);
+    const archived = join(repository, "archived");
+    init(repository, "--bare", archived);
+    const pointer = join(archived, name);
+    const target = join(archived, "original");
+    if (name === "objects/info" || name === "config")
+      await rename(pointer, target);
+    else await writeFile(target, "objects\n");
+    await symlink(target, pointer, name === "objects/info" ? dirLink : "file");
+    const check = () =>
+      expect(inspect(repository)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    if (name === "commondir") await check();
+    await rm(join(archived, "HEAD"));
+    await check();
+  },
+);
 
 test("bare and headless metadata protect relocated primary and alternate stores", async () => {
   const f = await fixture();
@@ -487,6 +513,24 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "reports a non-UTF-8 directory name during policy discovery",
+  async () => {
+    const f = await fixture();
+    init(f.repository);
+    const raw = Buffer.concat([
+      Buffer.from(join(f.repository, "dependency-")),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    try {
+      await expect(inspect(f.repository)).rejects.toThrow("valid UTF-8");
+    } finally {
+      await rm(raw, { recursive: true });
+    }
+  },
+);
+
 test("leaves Git-ignored dependencies out of the policy inventory", async () => {
   const f = await fixture();
   policyGit(f.repository, "init", "--quiet");
@@ -497,7 +541,9 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   await writeFile(join(f.repository, "SECURITY.md"), POLICY);
   for (const directory of [
     "node_modules/dependency",
+    "node_modules/dependency/nested",
     "node_modules/tracked",
+    "node_modules/tracked/nested",
     ".venv/src/dependency",
     "services/api",
   ]) {
@@ -512,6 +558,7 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   expect(inventory.policyPaths).toEqual([
     "SECURITY.md",
     "node_modules/tracked/SECURITY.md",
+    "node_modules/tracked/nested/SECURITY.md",
     "services/api/SECURITY.md",
   ]);
   const selectedDependency = await inspectSecurityPolicySources(
@@ -576,6 +623,57 @@ test("rejects files, outside paths, and outside directory links", async () => {
   await expect(
     resolveSecurityPolicyTarget(f.repository, "external"),
   ).rejects.toThrow("outside the repository");
+});
+
+test.each(["service/jobs", ".github"])(
+  "a change to %s guidance prevents draft completion",
+  async (directory) => {
+    const f = await fixture();
+    const nested = join(f.repository, directory);
+    await mkdir(join(f.repository, "service"));
+    await mkdir(nested);
+    await policy(nested, "Internal jobs only");
+    await expect(
+      f.generate({
+        path: "service",
+        run: async (stage, prompt) => {
+          if (stage === "architecture") {
+            expect(prompt).toContain("Internal jobs only");
+            await policy(nested, "External jobs allowed");
+          }
+          return stageResult(stage);
+        },
+      }),
+    ).rejects.toThrow("changed after");
+    expect(await policyCheckpoint(f)).toMatchObject({
+      status: "threat_model_ready",
+    });
+    expect(await readFile(guidance(nested), "utf8")).toBe(
+      "External jobs allowed",
+    );
+  },
+);
+
+test("a blocked final policy retains its reason and review notes with the partial draft", async () => {
+  const f = await fixture();
+  await expect(
+    f.generate({
+      run: async (stage) => ({
+        ...stageResult(stage),
+        blockedReason:
+          stage === "policy" ? "Missing interface definition" : null,
+      }),
+    }),
+  ).rejects.toThrow("Missing interface definition");
+  expect(await readFile(guidance(f.outputDir), "utf8")).toBe(POLICY);
+  expect(await policyCheckpoint(f)).toMatchObject({
+    status: "blocked",
+    reviewNotes: expect.arrayContaining([
+      ...stageResult("architecture").questions,
+      ...stageResult("policy").reviewNotes,
+      expect.stringContaining("Missing interface definition"),
+    ]),
+  });
 });
 
 test("an interrupted model stage preserves only completed evidence", async () => {
@@ -663,14 +761,16 @@ test.each([false, true])(
   "a failed final save leaves a provisional model and honors cancellation (cancel=%s)",
   async (cancel) => {
     const f = await fixture();
-    const pluginRoot = join(f.root, "plugin");
-    await symlink(PLUGIN_ROOT, pluginRoot, dirLink);
+    const saved = join(f.outputDir, "provisional.md");
     const controller = new AbortController();
     const reason = new Error("cancel final save");
     const generation = f.generate({
-      pluginRoot,
       run: async (stage) => {
-        if (stage === "policy") await unlink(pluginRoot);
+        if (stage === "policy") {
+          // The final projection must refuse to publish through a link.
+          await rename(projection(f), saved);
+          await symlink(saved, projection(f), "file");
+        }
         return stageResult(stage);
       },
       signal: controller.signal,
@@ -792,25 +892,17 @@ test("preview distinguishes an empty existing file, awaits legacy resolvers and 
   const f = await fixture();
   await policy(f.repository, "");
   const draft = await f.generate();
-  expect(
-    await securityPolicyDiff(draft, async () => "missing-python"),
-  ).toStartWith("--- a/SECURITY.md\n+++ b/SECURITY.md\n");
+  expect(await securityPolicyDiff(draft, async () => "unused")).toStartWith(
+    "--- a/SECURITY.md\n+++ b/SECURITY.md\n",
+  );
   const reason = new Error("stop");
   await expect(
     securityPolicyDiff(draft, async () => {
       throw reason;
     }),
   ).rejects.toBe(reason);
-  const controller = new AbortController();
   await expect(
-    securityPolicyDiff(
-      draft,
-      async () => {
-        controller.abort(reason);
-        return "missing-python";
-      },
-      controller.signal,
-    ),
+    securityPolicyDiff(draft, undefined, AbortSignal.abort(reason)),
   ).rejects.toBe(reason);
 });
 
@@ -887,19 +979,24 @@ test("unchanged previews verify the target and every ancestor before returning a
   await expect(preview()).rejects.toThrow(inheritedChanged);
 });
 
-test("preview detects target and inherited changes during legacy resolution", async () => {
+test("preview rechecks target and inherited policies after computing the diff", async () => {
   const f = await fixture();
   const component = join(f.repository, "component");
   await mkdir(component);
   const draft = await f.generate({ path: "component" });
-  for (const directory of [component, f.repository]) {
-    await expect(
-      securityPolicyDiff(draft, async () => {
+  const compute = policyDiff.securityPolicyUnifiedDiff;
+  const preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
+  try {
+    for (const directory of [component, f.repository]) {
+      preview.mockImplementationOnce(async (...args) => {
         await policy(directory, "concurrent");
-        return "missing-python";
-      }),
-    ).rejects.toThrow(changed);
-    await rm(guidance(directory));
+        return compute(...args);
+      });
+      await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
+      await rm(guidance(directory));
+    }
+  } finally {
+    preview.mockRestore();
   }
 });
 

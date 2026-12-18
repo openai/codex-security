@@ -12,9 +12,11 @@ import {
 import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { workflowDigest } from "../src/finding-workflow.js";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
@@ -57,6 +59,45 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("an incompatible budget leaves the campaign free to retry", async () => {
+    const { paths } = await repositoryFixture("source", "repo");
+    const run = mock(completeRun);
+    const config = options(paths, client(run), { maxTotalCostUsd: 2 });
+    await expect(
+      runMultiscan({ ...config, postScanPrompt: "Prepare a follow-up" }),
+    ).rejects.toThrow("post-scan prompt");
+    expect(run).not.toHaveBeenCalled();
+    await expect(
+      access(join(paths.output, "manifest.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await runMultiscan(config)).completed).toBe(1);
+  });
+
+  testPosix(
+    "follows the physical parent of an output alias on run and resume",
+    async () => {
+      const { paths, source } = await repositoryFixture("dir/repo", "repo");
+      await symlink(source.path, join(paths.root, "alias"));
+      const run = mock(completeRun);
+      const config = options(paths, client(run), {
+        outputDir: `${paths.root}/alias/../campaign`,
+      });
+      const { resultsPath } = await runMultiscan(config);
+      const expected = join(paths.root, "dir", "campaign", "results.jsonl");
+      expect(resultsPath).toBe(expected);
+      const replay = await runMultiscan({
+        ...config,
+        outputDir: `${paths.root}/alias/missing/../../campaign`,
+      });
+      expect(replay).toMatchObject({ completed: 1, skipped: 1 });
+      expect(run).toHaveBeenCalledTimes(1);
+      await expect(access(join(paths.root, "campaign"))).rejects.toHaveProperty(
+        "code",
+        "ENOENT",
+      );
+    },
+  );
+
   test("divides an invocation budget across pending repositories and retries", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
@@ -96,7 +137,10 @@ second,${source.path},${source.revision}
     expect(limits).toEqual([2, 2, 2, 2]);
   });
 
-  test("charges observed overruns before dispatching queued repository attempts", async () => {
+  test.each([
+    { total: 6, charges: [5, 2], expected: [2, 1] },
+    { total: 0.05, charges: [0.02, 0.03], expected: [0.05 / 3, 0.05 / 3] },
+  ])("charges overruns (%p)", async ({ total, charges, expected }) => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
     const rows = ["first", "second", "third"].map(
@@ -112,7 +156,7 @@ second,${source.path},${source.revision}
         paths,
         client(async (_repo, scan = {}) => {
           limits.push(scan.maxCostUsd!);
-          const estimatedUsd = limits.length === 1 ? 5 : 2;
+          const estimatedUsd = charges[limits.length - 1]!;
           throw new ScanCostLimitExceededError(
             scan.maxCostUsd!,
             {
@@ -126,10 +170,10 @@ second,${source.path},${source.revision}
             scan.outputDir!,
           );
         }),
-        { workers: 1, maxAttempts: 1, maxTotalCostUsd: 6 },
+        { workers: 1, maxAttempts: 1, maxTotalCostUsd: total },
       ),
     );
-    expect(limits).toEqual([2, 1]);
+    expect(limits).toEqual([...expected]);
     expect(summary).toMatchObject({ failed: 2, deferred: 1 });
     expect(
       (await results(summary.resultsPath)).map((row) => row["id"]),
@@ -152,7 +196,7 @@ second,${source.path},${source.revision}
       ),
     );
     expect(plans).toEqual([{ repositories: 2, attempts: 2, shareUsd: 3 }]);
-    expect(limits).toEqual([2, 1, 3, 3]);
+    expect(limits).toEqual([...expected, 3, 3]);
     expect(recovered).toMatchObject({
       completed: 2,
       skipped: 1,
@@ -580,7 +624,7 @@ second,${source.path},${source.revision}
     const source = await repository(paths.root, "comma, quoted");
     await writeFile(
       paths.input,
-      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Focus on authentication, authorization.","contains ""quotes"""\r\n\r\n`,
+      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Review café, keep \uFFFD.","contains ""quotes"""\r\n\r\n`,
     );
 
     const summary = await runMultiscan(
@@ -590,7 +634,7 @@ second,${source.path},${source.revision}
           expect(scanOptions.target).toEqual([join(repository, "src")]);
           expect(scanOptions.mode).toBe("deep");
           expect(scanOptions.scanPrompt).toBe(
-            "Review boundaries.\n\nFocus on authentication, authorization.",
+            "Review boundaries.\n\nReview café, keep \uFFFD.",
           );
           expect(scanOptions.postScanPrompt).toBe("Draft confirmed fixes.");
           expect(scanOptions.maxCostUsd).toBe(12.5);
@@ -617,15 +661,16 @@ second,${source.path},${source.revision}
       scanPrompt: "Review boundaries.",
       postScanPrompt: "Draft confirmed fixes.",
       maxCostUsd: 12.5,
-      tasks: [
-        { id: "payments", prompt: "Focus on authentication, authorization." },
-      ],
+      tasks: [{ id: "payments", prompt: "Review café, keep \uFFFD." }],
     });
   });
 
   test.each([
     ["unpriced failure", "failed", "synthetic-unpriced-model"],
     ["cancellation", "canceled", "synthetic-unpriced-model"],
+    ["deadline", "failed", "synthetic-unpriced-model"],
+    ["late cancel", "completed", "synthetic-unpriced-model"],
+    ["failure then cancel", "failed", "synthetic-unpriced-model"],
     ["partial failure", "failed", "gpt-5.6-sol"],
     ["budget stop", "failed", "gpt-5.6-sol"],
     ["complete failure", "failed", "gpt-5.6-sol"],
@@ -635,10 +680,19 @@ second,${source.path},${source.revision}
     async (scenario, outcome, model) => {
       const { paths } = await repositoryFixture("bulk-usage");
       const controller = new AbortController();
+      const reason =
+        scenario === "deadline"
+          ? new DOMException("Timed out", "TimeoutError")
+          : new Error("Synthetic cancellation");
       const measurement = measurementFromUsage(
         { input_tokens: 100, output_tokens: 5, cache_write_input_tokens: 0 },
         model,
       );
+      const aborted =
+        scenario === "cancellation" ||
+        scenario === "deadline" ||
+        scenario === "failure then cancel" ||
+        scenario === "late cancel";
       const complete = scenario === "complete failure";
       if (!complete) {
         measurement.coverage = "partial";
@@ -649,12 +703,26 @@ second,${source.path},${source.revision}
           paths,
           client(async (_repository, scan = {}) => {
             scan.onMeasurement?.(measurement);
+            if (scenario === "late cancel") {
+              const result = await completedScan(scan.outputDir!);
+              controller.abort(reason);
+              return result;
+            }
+            if (scenario === "failure then cancel") {
+              const journal = new OperationTelemetry({
+                command: "scan",
+                surface: "cli",
+                directory: paths.root,
+                onEvent: scan.onTelemetry,
+              });
+              await journal.start();
+              await journal.finish("failed");
+            }
             if (outcome === "completed")
               return Object.assign(await completedScan(scan.outputDir!), {
                 cost: measurement.cost,
               });
-            if (outcome === "canceled")
-              controller.abort(new Error("Synthetic cancellation"));
+            if (aborted) controller.abort(reason);
             if (scenario === "budget stop")
               throw new ScanCostLimitExceededError(
                 0.00001,
@@ -666,8 +734,7 @@ second,${source.path},${source.revision}
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (outcome === "canceled")
-        await expect(run).rejects.toThrow("Synthetic cancellation");
+      if (aborted) await expect(run).rejects.toBe(reason);
       else await run;
       const [receipt] = await results(join(paths.output, "results.jsonl"));
       expect(receipt).toMatchObject({
@@ -680,6 +747,39 @@ second,${source.path},${source.revision}
       );
     },
   );
+
+  test("charges an unconfirmed stop estimate without presenting it as a final cost", async () => {
+    const paths = await twoModes();
+    const measurement = (tokens: number) =>
+      measurementFromUsage(
+        { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
+        "gpt-5.6-sol",
+      );
+    const stop = measurement(2_000).cost!;
+    const final = measurement(1_000);
+    const summary = await runMultiscan(
+      options(
+        paths,
+        client(async (_repo, scan = {}) => {
+          scan.onMeasurement?.(final);
+          throw new ScanCostLimitExceededError(
+            scan.maxCostUsd!,
+            stop,
+            scan.outputDir!,
+            false,
+          );
+        }),
+        { maxAttempts: 1, maxTotalCostUsd: stop.estimatedUsd },
+      ),
+    );
+    expect(summary).toMatchObject({ failed: 1, deferred: 1 });
+    const [receipt] = await results(summary.resultsPath);
+    expect(receipt).toMatchObject({
+      measurement: final,
+      error: expect.stringContaining("partial, total unknown"),
+    });
+    expect(receipt).not.toHaveProperty("cost");
+  });
 
   test("records an exhausted repository budget without retrying the scan", async () => {
     const { paths } = await repositoryFixture("over-budget");
@@ -708,12 +808,62 @@ second,${source.path},${source.revision}
     ]);
   });
 
+  async function scanWithReview(
+    outputDir: string,
+    deferredCount?: number,
+    receiptCount?: number,
+  ) {
+    const result = await completedScan(outputDir);
+    const path = join(outputDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    delete manifest.scan.coverageRef;
+    manifest.scan.artifacts = manifest.scan.artifacts.filter(
+      (artifact: { path: string }) => artifact.path !== "coverage.json",
+    );
+    manifest.scan.mode = JSON.parse(
+      await readFile(join(outputDir, "coverage.json"), "utf8"),
+    ).mode;
+    manifest.scan.review = { excludedPaths: [], deferredCount };
+    await writeFile(path, JSON.stringify(manifest));
+    result.review["deferredCount"] = receiptCount;
+    return result;
+  }
+
+  test.each([
+    [undefined, 3],
+    [0, 3],
+    [5, 3],
+    [5, 0],
+    [3, undefined],
+  ] as const)(
+    "replays deferred work with receipt count %s and report count %s",
+    async (count, reportCount) => {
+      const { paths } = await repositoryFixture("older");
+      const run = mock<SecurityClient["run"]>((_, scan = {}) =>
+        scanWithReview(scan.outputDir!, reportCount, count),
+      );
+      const config = options(paths, client(run));
+      const first = await runMultiscan(config);
+      const ledger = await readFile(first.resultsPath, "utf8");
+      expect(JSON.parse(ledger).deferredCount).toBe(count);
+      const onProgress = mock(() => {});
+      const reused = await runMultiscan({ ...config, onProgress });
+      expect(reused).toMatchObject({ completed: 1, skipped: 1 });
+      if (reportCount === 0) expect(onProgress).not.toHaveBeenCalled();
+      else
+        expect(onProgress).toHaveBeenCalledWith(
+          expect.objectContaining({ status: "completed", deferredCount: 3 }),
+        );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
+    },
+  );
+
   test("shows deferred review work on completed and reused bulk scans", async () => {
     const paths = await twoModes();
     const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
-      const result = await completedScan(scan.outputDir!);
-      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
-      return result;
+      const count = scan.mode === "deep" ? 2 : 0;
+      return scanWithReview(scan.outputDir!, count, count);
     });
     const deps = dependencies({ currentDirectory: paths.root });
     const args = [
@@ -820,6 +970,12 @@ second,${source.path},${source.revision}
       ["completed", warnings[0]],
       ["completed", warnings[1]],
     ]);
+    const [receipt] = await results(initial.resultsPath);
+    await writeFile(
+      initial.resultsPath,
+      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n",
+    );
+    expect((await runMultiscan(configured)).warnings).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -997,9 +1153,24 @@ second,${source.path},${source.revision}
       standard: null,
     });
     await expect(run()).rejects.toThrow("manifest does not match");
+    const unbound = await read();
+    const invalid = JSON.parse(unbound);
+    invalid.knowledgeBaseDigests.standard = 42;
+    await writeFile(manifest, JSON.stringify(invalid));
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    await writeFile(manifest, unbound);
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const original = await readFile(ledger);
+    await filesystem.appendFile(
+      ledger,
+      '{"id":"repo","attempt":1,"status":"pending"}\n',
+    );
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":2:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, original);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {
@@ -1231,7 +1402,6 @@ second,${source.path},${source.revision}
           );
           return new TestClient(config, {
             prepareRuntime: async () => preparedRuntime(home),
-            resolvePluginPython: async () => "/managed/python",
             repositoryRevision: async () => paths.source.revision,
             runWorkbench: async (_, args, input) => {
               if (args[0] === "register-cli-scan")
@@ -1277,7 +1447,7 @@ second,${source.path},${source.revision}
     expect(manifest).not.toContain(model.contents);
   });
 
-  test("binds selected runtime paths and mode settings before creating a client for a pending task", async () => {
+  test("binds the plugin and mode settings before creating a client for a pending task", async () => {
     const paths = await twoModes();
     const pending = join(paths.output, "artifacts", "deep", "attempt-1");
     const run = mock<SecurityClient["run"]>(async (checkout, scan = {}) => {
@@ -1310,12 +1480,10 @@ second,${source.path},${source.revision}
     const receipts = await readFile(initial.resultsPath);
     const recoverScan = mock((dir: string) => completedScan(dir));
     const resume = { ...configured, workers: 3, maxAttempts: 4, recoverScan };
-    for (const key of ["pythonPath", "pluginPath"]) {
-      for (const value of [undefined, join(paths.root, "different")])
-        await expect(
-          runMultiscan({ ...resume, config: { ...config, [key]: value } }),
-        ).rejects.toThrow("manifest does not match");
-    }
+    for (const pluginPath of [undefined, join(paths.root, "different")])
+      await expect(
+        runMultiscan({ ...resume, config: { ...config, pluginPath } }),
+      ).rejects.toThrow("manifest does not match");
     await expect(
       runMultiscan({ ...resume, scanOptionsByMode: undefined }),
     ).rejects.toThrow("manifest does not match");
@@ -1332,14 +1500,14 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
     expect(await readFile(initial.resultsPath)).toEqual(receipts);
     const reordered = {
-      ...config,
+      pluginPath: config.pluginPath,
       codexOverrides: { features: { example: true }, model: "model" },
     };
     expect(await runMultiscan({ ...resume, config: reordered })).toMatchObject({
       completed: 2,
       skipped: 1,
     });
-    expect(createSecurity).toHaveBeenLastCalledWith(config);
+    expect(createSecurity).toHaveBeenLastCalledWith(reordered);
     expect(recoverScan.mock.calls.map(([dir]) => dir)).toEqual([pending]);
     expect(run).toHaveBeenCalledTimes(2);
     expect(await readFile(join(pending, "checkpoint"), "utf8")).toBe(
@@ -1348,7 +1516,7 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
-  test("a saved default configuration distinguishes omitted values from explicit runtime paths", async () => {
+  test("ignores the retired interpreter when resuming a default configuration", async () => {
     const { paths } = await repositoryFixture("default");
     const configured = options(paths, client(completeRun));
     await runMultiscan(configured);
@@ -1357,7 +1525,6 @@ second,${source.path},${source.revision}
     expect(JSON.parse(before)).not.toHaveProperty("configurationDigest");
     for (const config of [
       { pluginPath: "plugin" },
-      { pythonPath: "python" },
       { codexOverrides: { model: "other" } },
     ])
       await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
@@ -1366,10 +1533,47 @@ second,${source.path},${source.revision}
     expect(
       await runMultiscan({
         ...configured,
-        config: { pluginPath: undefined, pythonPath: undefined },
+        config: { pluginPath: undefined, pythonPath: "ignored" },
       }),
     ).toMatchObject({ skipped: 1 });
     expect(await readFile(manifest, "utf8")).toBe(before);
+  });
+
+  test("upgrades legacy interpreter bindings only after verifying the full configuration", async () => {
+    const { paths } = await repositoryFixture("legacy");
+    const codexOverrides = { model: "selected" };
+    const configured = options(paths, client(completeRun), {
+      config: { codexOverrides },
+    });
+    await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const current = await readFile(manifest, "utf8");
+    const pythonPath = "/previous/interpreter";
+    const legacy = JSON.stringify({
+      ...JSON.parse(current),
+      configurationDigest: workflowDigest({
+        codex: codexOverrides,
+        pythonPath,
+      }),
+    });
+    await writeFile(manifest, legacy);
+    for (const config of [
+      { codexOverrides, pythonPath: "another" },
+      { codexOverrides: { model: "different" }, pythonPath },
+    ]) {
+      await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
+        "manifest does not match",
+      );
+      expect(await readFile(manifest, "utf8")).toBe(legacy);
+    }
+    expect(
+      await runMultiscan({
+        ...configured,
+        config: { codexOverrides, pythonPath },
+      }),
+    ).toMatchObject({ skipped: 1 });
+    expect(await readFile(manifest, "utf8")).toBe(current);
+    expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
   });
 
   test("rejects malformed inventory and unsafe paths before creating a campaign", async () => {
@@ -1379,10 +1583,11 @@ second,${source.path},${source.revision}
     const header = "id,repository,revision,scope\n";
     const sha = "a".repeat(40);
     const row = (name: string) => name + ",repo," + sha + ",";
-    const reject = async (text: string, match: string) => {
+    const reject = async (text: string | Buffer, match: string) => {
       await writeFile(paths.input, text);
       await expect(runMultiscan(configured)).rejects.toThrow(match);
     };
+    await reject(Buffer.from(header + row("id") + "café", "latin1"), "UTF-8");
     await reject(header + 'id,"unterminated', "could not be parsed");
     await reject(
       "id,repository,revision,id\n" + row("repo"),

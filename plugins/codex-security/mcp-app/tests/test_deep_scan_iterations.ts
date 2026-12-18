@@ -1,4 +1,3 @@
-import { readdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -8,18 +7,27 @@ import type { ScanUnion } from "../src/deep-scan/artifact-validation.js";
 import {
   captureDrafts,
   coordinatorFixture,
+  fakeComparison,
   promptContext,
   runCoordinator,
   standardScanDraft,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
+import {
+  workerReceipts,
+  workerUsage,
+} from "./deep_scan_worker_usage_assertions.ts";
 
 const { recordCodexSecurityWorkerScanDraft } = await importSource(
   "src/artifact-scan-draft.ts",
 );
-const { parseScanUnion, persistedScanUnion, scanUnionToDraft } =
-  await importSource("src/deep-scan/artifact-validation.ts");
+const {
+  allocatePublicationIdentities,
+  parseScanUnion,
+  persistedScanUnion,
+  scanUnionToDraft,
+} = await importSource("src/deep-scan/artifact-validation.ts");
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
 after(() => temporaryDirectories.cleanup());
 
@@ -131,6 +139,7 @@ async function merge(
 ): Promise<number[]> {
   const inputs = Object.entries(workers).map(([id, findings]) => ({
     id,
+    attempt: 1,
     resultPath: join("/tmp", id, "result.json"),
     result: {
       ...standardScanDraft(result.scanId, undefined, id),
@@ -146,7 +155,7 @@ async function merge(
     result,
     inputs,
     "/tmp",
-    compare(model),
+    fakeComparison(compare(model)),
     (error: unknown) => {
       if (error !== tooLarge && error !== unavailable) throw error;
     },
@@ -232,7 +241,7 @@ test("the next batch sees committed root locations, and reordered copies of a me
   assert.equal(drafts[0].reviewState.reviews.length, 3);
 });
 
-test("only dispatched comparisons create worker usage receipts", async () => {
+test("only dispatched comparisons create receipts and rejected reports retain usage", async () => {
   // Three reports exceed the native input limit. Any pair fits in Unicode characters.
   const reports = ["A", "B", "C"].map((title) => ({
     ...base,
@@ -246,9 +255,12 @@ test("only dispatched comparisons create worker usage receipts", async () => {
     fixture,
     store,
     {
-      async compareFindings(prompt) {
+      async compareFindings(prompt, _cwd, _signal, _schema, telemetry) {
         const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
         pairs.push(rows.map(({ title }) => title).sort());
+        await telemetry?.onUsage?.(workerUsage(1));
+        if (pairs.length === 3)
+          return JSON.stringify({ uncertain: [77], defects: [] });
         return JSON.stringify(uncertain(rows));
       },
       async run(request) {
@@ -278,7 +290,19 @@ test("only dispatched comparisons create worker usage receipts", async () => {
   ]);
   assert.equal(drafts[0].findings.length, 3);
   // One discovery and three pairwise comparisons.
-  assert.equal((await readdir(terminal.workerUsageDirectory!)).length, 4);
+  const receipts = await workerReceipts(terminal.workerUsageDirectory!);
+  assert.equal(receipts.length, 4);
+  const comparisons = receipts.filter((r) => r.kind === "compare");
+  assert.deepEqual(comparisons.map((r) => r.outcome).sort(), [
+    "failed",
+    "succeeded",
+    "succeeded",
+  ]);
+  assert.ok(comparisons.every((r) => r.usage?.total_tokens === 12));
+  assert.match(
+    drafts[0].scope?.limitations?.join(" ") ?? "",
+    /Invalid Deep Scan report ID/,
+  );
 });
 
 test("anchors distinguish findings from one worker while allowing other workers to use different names for the same issue", async () => {
@@ -323,15 +347,24 @@ test("an instance named only in one description distinguishes reports with diffe
     title: "Iterator entries skipped",
     identity: { anchor: "walk", instance: "non-enumerated-entries" },
   };
-  const packet = {
-    ...base,
-    title: "Packet bytes pass through unchanged",
-    identity: { anchor: "dispatch", instance: "packet" },
-  };
-  assert.deepEqual(
-    await merge(empty(), { one: [entries], two: [packet] }),
-    [1, 1],
-  );
+  for (const [instance, title, added] of [
+    ["packet", "Packet bytes pass through unchanged", 1],
+    ["raw-packet", "Raw-packet bytes pass through unchanged", 1],
+    ["raw.packet/id", "Leaks raw.packet/id.", 1],
+    ["raw-packet", "Input is raw. Packet leaks", 0],
+    ["raw-packet", "Draw-packet or raw-packets", 0],
+  ] as const) {
+    const packet = {
+      ...base,
+      title,
+      identity: { anchor: "dispatch", instance },
+    };
+    assert.deepEqual(
+      await merge(empty(), { one: [entries], two: [packet] }),
+      [1, added],
+      title,
+    );
+  }
 });
 
 const site = (path: string, role = "sink") => ({ path, startLine: 1, role });
@@ -925,3 +958,27 @@ for (const partial of [0, 1]) {
     );
   });
 }
+
+test("a legacy finding keeps its published identity after adoption and a collision", async () => {
+  const first = {
+    ...lookup,
+    title: "First",
+    identity: undefined,
+    provenance: { ...lookup.provenance, candidateId: "shared" },
+  };
+  const result = parseScanUnion({ scanId: randomUUID(), findings: [first] });
+  allocatePublicationIdentities(result.findings);
+  await merge(
+    result,
+    { w2: [first, { ...first, title: "Second" }] },
+    { grade: uncertain },
+  );
+  allocatePublicationIdentities(result.findings);
+  const restored = restore(result);
+  assert.ok(restored.findings.every((f: Finding) => !f.identity));
+  allocatePublicationIdentities(restored.findings);
+  assert.deepEqual(
+    scanUnionToDraft(restored).findings.map((f: Finding) => f.identity),
+    [{ anchor: "shared" }, { anchor: "shared", instance: "second" }],
+  );
+});

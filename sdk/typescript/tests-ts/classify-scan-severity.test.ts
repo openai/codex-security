@@ -33,7 +33,7 @@ import {
   type PrepareScanPublicationOptions,
 } from "../src/publication.js";
 import { publishScanInternal } from "../src/publish.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import {
   completeFixtureScans,
@@ -94,13 +94,13 @@ async function fixture(scanId?: string, sharedEnvironment?: NodeJS.ProcessEnv) {
         environment,
         ...options,
       }),
-    readClassification: (id: string, env = environment) =>
+    readClassification: (id: string) =>
       readScanSeverityClassification(
         scanDirectory,
         id,
         findings,
         undefined,
-        env,
+        environment,
       ),
   };
 }
@@ -121,8 +121,7 @@ async function savedFixture() {
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
   };
-  const python = await resolvePluginPython({ environment });
-  const workbench = { environment, python, pluginRoot: PLUGIN_ROOT };
+  const workbench = { environment, pluginRoot: PLUGIN_ROOT };
   const registered = await runWorkbench(
     workbench,
     scanRegistrationArguments(repository, scanDirectory),
@@ -141,7 +140,7 @@ async function savedFixture() {
   delete manifest.scan.target.revision;
   await writeJson(path, manifest);
   await runWorkbench(workbench, ["complete-scan", "--scan-id", scanId]);
-  return { ...artifacts, environment, repository, caller, python };
+  return { ...artifacts, environment, repository, caller };
 }
 
 function assessment(finding: Finding, excluded = false) {
@@ -161,46 +160,32 @@ function classifier(finding: Finding, excluded = false) {
   return jsonCodex(() => assessment(finding, excluded));
 }
 
-test("classifies and reads a saved scan with an embedded NUL in its ID without Python", async () => {
+test("classifies and reads a saved scan with an embedded NUL in its ID", async () => {
   const prefix = await fixture("imported");
-  const { environment, root, scanId, classify, readClassification } =
-    await fixture("imported\0scan", prefix.environment);
-  const withoutPython = {
-    ...environment,
-    PATH: dirname(Bun.which("node")!),
-    PYTHON: join(root, "missing-python"),
-  };
+  prefix.environment["PATH"] = dirname(Bun.which("node")!);
+  const { scanId, classify, readClassification } = await fixture(
+    "imported\0scan",
+    prefix.environment,
+  );
   const { scanId: classifiedScanId, ...classification } = await classify({
-    environment: withoutPython,
     codex: recordingClassifier().codex,
   });
   expect(classifiedScanId).toBe(scanId);
-  expect(await readClassification(scanId, withoutPython)).toEqual(
-    classification,
-  );
-  expect(
-    await prefix.readClassification("imported", withoutPython),
-  ).toBeUndefined();
+  expect(await readClassification(scanId)).toEqual(classification);
+  expect(await prefix.readClassification("imported")).toBeUndefined();
 });
 
 test("latest chooses the newest registered scan in the selected checkout while exact and prefix retain the earlier findings", async () => {
-  const {
-    scanId,
-    scanDirectory,
-    repository,
-    caller,
-    environment,
-    python,
-    rubricPath,
-  } = await savedFixture();
+  const { scanId, scanDirectory, repository, caller, environment, rubricPath } =
+    await savedFixture();
   const root = await temporaryDirectory();
-  const entries = await registerFixtureScans(python, environment, [
+  const entries = await registerFixtureScans(environment, [
     { target: repository, scanDir: join(root, "latest") },
     { target: caller, scanDir: join(root, "foreign") },
   ]);
   for (const { scanId, scanDir } of entries)
     await copyRegisteredDraft(scanDir, scanId);
-  await completeFixtureScans(python, environment, entries);
+  await completeFixtureScans(environment, entries);
   const latest = entries[0]!;
   for (const [selector, id, dir, cwd] of [
     [scanId, scanId, scanDirectory, caller],
@@ -211,7 +196,7 @@ test("latest chooses the newest registered scan in the selected checkout while e
     const result = await classifyScanSeverityInternal(
       selector,
       {
-        environment: { ...environment, PYTHON: python },
+        environment,
         rubricPath,
         codex: recordingClassifier().codex,
       },
@@ -304,43 +289,6 @@ await classifyScanDirectorySeverity(${JSON.stringify(scanDirectory)}, { environm
   await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-test.skipIf(process.platform === "win32")(
-  "saved severity lookup from the CLI rejects a linked target Python before probing",
-  async () => {
-    const f = await savedFixture();
-    const marker = join(f.root, "python-probed");
-    const executable = join(f.repository, "python3");
-    await writeFile(
-      executable,
-      `#!/bin/sh\nprintf probed > '${marker.replaceAll("'", "'\\''")}'\nprintf "codex-security-python-ok\\n"\n`,
-      { mode: 0o700 },
-    );
-    const python = join(f.root, "linked-python");
-    await symlink(executable, python);
-    const environment = { ...f.environment, PYTHON: python };
-    const cli = new URL("../src/cli.ts", import.meta.url);
-    const result = spawnSync(
-      process.execPath,
-      [
-        "--eval",
-        `const { main } = await import(${JSON.stringify(cli.href)});
-process.exitCode = await main(["classify-severity", "--scan", ${JSON.stringify(f.scanId.slice(0, 8))}, "--json"]);`,
-      ],
-      { cwd: f.caller, encoding: "utf8", env: environment },
-    );
-    await expect(readFile(marker)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    expect(result.status, result.stderr).toBe(2);
-    expect(result.stderr).toContain(
-      "PYTHON interpreter is unavailable or unusable",
-    );
-    await expect(
-      readFile(join(f.scanDirectory, "severity-classification.json")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-  },
-);
-
 test("resolves latest and permits a missing checkout when assessing a saved scan", async () => {
   const f = await savedFixture();
   const options = {
@@ -375,7 +323,6 @@ test("saved severity protects repository and caller tools across concurrent look
       const untrusted = await placeUntrustedNode(f[location], marker);
       const environment = Object.freeze({
         ...f.environment,
-        PYTHON: f.python,
         ...untrusted,
       });
       const result = await classifyScanSeverityInternal(
@@ -468,7 +415,16 @@ test("checkpoints each finding, resumes missing work, and reprocesses only the s
   control.failOn = findings[0]!.findingId;
   control.failOnRun = 2;
   await expect(classify(selected)).rejects.toThrow("Interrupted model call");
-  expect(assessmentRows()).toEqual(revisedRows);
+  // A failed forced vote retains the previous decision for inspection but
+  // invalidates its scan-local run count for retry.
+  expect(assessmentRows()).toEqual(
+    revisedRows.map((row) =>
+      row["finding_id"] === findings[0]!.findingId
+        ? { ...row, classification_runs: null }
+        : row,
+    ),
+  );
+  await expect(preparePublication()).rejects.toThrow("incomplete");
 });
 
 test("concurrent assessments of recurring findings stay associated with their own scans", async () => {
@@ -493,9 +449,7 @@ test("concurrent assessments of recurring findings stay associated with their ow
     [second, secondResult],
   ] as const) {
     const { scanId, ...classification } = result;
-    expect(await scan.readClassification(scanId, first.environment)).toEqual(
-      classification,
-    );
+    expect(await scan.readClassification(scanId)).toEqual(classification);
   }
   expect(
     (await first.preparePublication()).issues.map((issue) => issue.priority),
@@ -898,4 +852,78 @@ test("a late review cannot replace a saved assessment of changed evidence", asyn
   const retry = recordingClassifier();
   await classify({ ...options, codex: retry.codex });
   expect(retry.calls).toEqual([]);
+});
+
+test.each([0, 1])(
+  "a late refresh cannot replace a newer review selecting finding %i",
+  async (selection) => {
+    const { findings, classify, scanDirectory, preparePublication } =
+      await fixture();
+    const first = findings[0]!;
+    const selected = findings[selection]!;
+    const options = { classificationRuns: 1, reprocess: true };
+    const late = codexWithRun(async () => {
+      await classify({
+        ...options,
+        findingIds: [selected.findingId],
+        codex: classifier(selected),
+      });
+      return { finalResponse: JSON.stringify(assessment(first, true)) };
+    });
+    await expect(
+      classify({ ...options, findingIds: [first.findingId], codex: late }),
+    ).rejects.toThrow("superseded");
+    const saved = await readJson(
+      join(scanDirectory, "severity-classification.json"),
+    );
+    expect(saved).toMatchObject({
+      assessments: [{ findingId: selected.findingId, decision: "assessed" }],
+    });
+    expect((await preparePublication()).issues).toMatchObject([
+      { findingId: selected.findingId, priority: 3 },
+    ]);
+  },
+);
+
+test("retrying an interrupted reprocess keeps only refreshed assessments", async () => {
+  const { classify, readClassification, scanId, findings } = await fixture();
+  const { codex, control, calls } = recordingClassifier();
+  const options = { codex, classificationRuns: 1 };
+  await classify(options);
+  calls.length = 0;
+  control.excluded = true;
+  control.failOn = findings[1]!.findingId;
+  await expect(classify({ ...options, reprocess: true })).rejects.toThrow(
+    "Interrupted model call",
+  );
+  await expect(readClassification(scanId)).rejects.toThrow("incomplete");
+  calls.length = 0;
+  control.failOn = "";
+  const { assessments } = await classify(options);
+  expect(calls).toEqual([findings[1]!.findingId]);
+  expect(assessments.map(({ decision }) => decision)).toEqual([
+    "excluded",
+    "excluded",
+  ]);
+  expect((await readClassification(scanId))!.assessments).toEqual(assessments);
+});
+
+test("retrying a failed result write needs no new model calls", async () => {
+  const { classify, readClassification, scanId, scanDirectory } =
+    await fixture();
+  const { codex, calls } = recordingClassifier();
+  const options = { codex, classificationRuns: 1 };
+  const path = join(scanDirectory, "severity-classification.json");
+  await mkdir(path);
+  await expect(classify(options)).rejects.toThrow();
+  expect(calls).toHaveLength(2);
+  await expect(readClassification(scanId)).rejects.toThrow("incomplete");
+  calls.length = 0;
+  await rm(path, { recursive: true });
+  const result = await classify(options);
+  expect(calls).toHaveLength(0);
+  expect(await readJson(path)).toEqual(result);
+  expect((await readClassification(scanId))!.assessments).toEqual(
+    result.assessments,
+  );
 });

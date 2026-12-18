@@ -31,16 +31,10 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { rejecting } from "./support/errors.js";
-import { useTestPython } from "./support/python.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const pythonExecutable = useTestPython();
-
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "file-profile-replay-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "file-profile-replay-");
 
 async function scanDirectories() {
   const root = await temporaryDirectory();
@@ -88,7 +82,9 @@ test.each([
   ["canceled before launch", "available", false, "interrupted"],
   ["rejected endpoint", "available", false, /scan not found/i],
   ["lost reply", "available", true, lostReply],
+  ["lost reply", "empty", true, lostReply],
   ["lost reply", "unavailable", true, lostReply],
+  ["lost reply", "malformed", true, lostReply],
   ["canceled after commit", "available", true, "interrupted"],
   ["canceled after commit", "unavailable", true, "interrupted"],
   ["model failure", "available", true, stopped],
@@ -129,8 +125,7 @@ test.each([
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENROUTER_API_KEY: "synthetic-api-key",
     };
-    const python = pythonExecutable()!;
-    const workbench = workbenchCommand(python, () => environment);
+    const workbench = workbenchCommand(environment);
     const controller = new AbortController();
     let submitted!: JsonObject;
     let privatePath!: string;
@@ -145,12 +140,16 @@ test.each([
       },
       {
         environment,
-        resolvePluginPython: async () => python,
         prepareRuntime: async () => preparedRuntime(runtimeHome),
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {
-          if (receiptLookup === "unavailable" && args[0] === "list-scans")
-            throw new Error("Synthetic unavailable registration receipt");
+          if (args[0] === "list-scans") {
+            if (receiptLookup === "empty") return { scans: [] };
+            if (receiptLookup === "malformed")
+              return { scans: [{ scanId: 42, recipeAvailable: false }] };
+            if (receiptLookup === "unavailable")
+              throw new Error("Synthetic unavailable registration receipt");
+          }
           if (args[0] !== "register-cli-scan")
             return runWorkbench(options, args, input);
           submitted = JSON.parse(input!).recipe;
@@ -167,6 +166,12 @@ test.each([
               "00000000-0000-4000-8000-000000000001",
             ];
           if (boundary === "canceled before launch") controller.abort();
+          // Older workbenches assign their own IDs and require a history lookup.
+          if (receiptLookup === "unavailable" || receiptLookup === "malformed")
+            input = JSON.stringify({
+              ...JSON.parse(input!),
+              scanId: undefined,
+            });
           const result = await runWorkbench(options, args, input);
           if (boundary === "lost reply") throw new Error(lostReply);
           if (boundary === "canceled after commit") {
@@ -225,6 +230,7 @@ test.each([
   async (command, skills) => {
     const { root, repository, home, runtimeHome, scanDir } =
       await scanDirectories();
+    await writeFile(join(root, "caller-catalog.json"), '{"models":[]}');
     const profilePath = join(home, "review.config.toml");
     const ambientAuth = {
       cli_auth_credentials_store: "file",
@@ -241,6 +247,7 @@ test.each([
           }
         : {};
     const fileProfile = (version: string) => ({
+      approval_policy: "on-request",
       openai_base_url: `https://${version}.example.test/v1`,
       model: version === "first" ? "initial-model" : "updated-model",
       model_reasoning_effort: version === "first" ? "low" : "high",
@@ -265,6 +272,7 @@ test.each([
     const explicit: JsonObject = {
       ...authOverrides,
       profile: "review",
+      " approval_policy ": "never",
       analytics: { enabled: false },
       shell_environment_policy: {
         inherit: "none",
@@ -305,7 +313,7 @@ test.each([
     const runtime = preparedRuntime(runtimeHome);
     runtime.plugin.installedRoot = join(alias, "plugin");
     async function start(overrides: JsonObject, output: string) {
-      let recipe: JsonObject | undefined;
+      let registration: { recipe: JsonObject } | undefined;
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
         {
@@ -314,7 +322,7 @@ test.each([
           prepareRuntime: async () => runtime,
           runWorkbench: async (_runtime, args, input) => {
             if (args[0] === "register-cli-scan")
-              recipe = JSON.parse(input!).recipe;
+              registration = JSON.parse(input!);
             return mockWorkbench(args, input);
           },
           createCodex: codexFactory(rejecting(stopped)),
@@ -323,11 +331,12 @@ test.each([
       await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
         stopped,
       );
-      expect(recipe).toBeDefined();
-      return recipe!;
+      expect(registration?.recipe).toBeDefined();
+      return registration!;
     }
 
-    const recipe = await start(explicit, scanDir);
+    const first = await start(explicit, scanDir);
+    const { recipe } = first;
     await writeFile(profilePath, stringify(fileProfile("reloaded")));
     const overrides = await replayOverrides(
       command,
@@ -341,7 +350,12 @@ test.each([
     );
     const secondDir = join(root, "second-scan");
     await mkdir(secondDir, { mode: 0o700 });
-    await start(overrides, secondDir);
+    const second = await start(overrides, secondDir);
+    expect(second.recipe["config"]).toMatchObject({ approval_policy: "never" });
+    expect([first, second]).toMatchObject([
+      { model: "initial-model", reasoningEffort: "low" },
+      { model: "updated-model", reasoningEffort: "high" },
+    ]);
     const restored = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
       "worker_runtime"
     ] as JsonObject;
@@ -400,6 +414,7 @@ test.each([
       `${profile["name"]}.config.json`,
     );
     const saved = JSON.parse(await readFile(privatePath, "utf8"));
+    expect(saved).not.toHaveProperty(" approval_policy ");
     expect(saved["openai_base_url"]).toBe(explicitEndpoint);
     expect(saved).not.toHaveProperty("model_catalog_json");
     expect(saved).not.toHaveProperty("features.shell_tool");
@@ -410,6 +425,38 @@ test.each([
     expect(explicit["model_catalog_json"]).toBe("../caller-catalog.json");
   },
 );
+
+test("older private snapshots can repeat the saved policy but cannot change it", async () => {
+  const home = await temporaryDirectory();
+  const key = "\u0085approval_policy ";
+  const headers = { [key]: "literal" };
+  const saved = await createProviderProfile(
+    home,
+    { [key]: "never", model_providers: { test: { http_headers: headers } } },
+    { replay: true },
+  );
+  const restore = (policy: string) =>
+    restoreProviderProfile(
+      { approval_policy: policy },
+      { name: saved.name, home: "ambient" },
+      { CODEX_HOME: home },
+    );
+  expect(await restore("never")).toEqual({
+    approval_policy: "never",
+    model_providers: { test: { http_headers: headers } },
+  });
+  await expect(restore("on-request")).rejects.toThrow(/approval_policy/);
+  await writeFile(saved.path, JSON.stringify({ [key]: "nevre" }));
+  await expect(restore("on-request")).rejects.toThrow(/approval_policy/);
+  await writeFile(saved.path, JSON.stringify({ [key]: "on-failure" }));
+  expect(await restore("on-request")).toEqual({
+    approval_policy: "on-request",
+  });
+  await writeFile(saved.path, JSON.stringify({ approval_policy: null }));
+  expect(await restore("on-request")).toEqual({
+    approval_policy: "on-request",
+  });
+});
 
 test("private replay preserves explicit clears over projected defaults and empty provider semantics", async () => {
   const home = await temporaryDirectory();

@@ -10,11 +10,10 @@ import {
   completedEvents,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const completion = {
   threadId: "completion-thread",
@@ -222,8 +221,10 @@ test.each([
         return mockWorkbench(args, input);
       },
     });
+    let totalTokens: number | undefined;
     const pending = client.run(repository, {
       mode: "deep",
+      onMeasurement: ({ usage }) => (totalTokens = usage?.total_tokens),
       ...(scenario === "resumed"
         ? { resumeScanId: "scan_example_001", outputDir: scanDir }
         : {}),
@@ -247,6 +248,7 @@ test.each([
         message: originalFailure.message,
       });
     }
+    if (status === "completed") expect(totalTokens).toBe(13);
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );

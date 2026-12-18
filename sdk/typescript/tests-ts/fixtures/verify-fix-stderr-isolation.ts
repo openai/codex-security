@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { closeSync, readFileSync } from "node:fs";
+import { closeSync, readFileSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { main, runCodexSkillCommand } from "../../src/cli.js";
 import {
@@ -12,14 +12,36 @@ import {
 
 const [, mode, ...flags] = process.argv;
 const reader = Number(readFileSync(0, "utf8"));
-assert.equal(!!process.stderr.isTTY, mode !== "pipe");
+const terminal = mode === "full" || mode === "resize";
+assert.equal(!!process.stderr.isTTY, terminal);
+if (mode === "device")
+  assert.throws(() => writeSync(2, "x"), { code: "ENOSPC" });
+if (mode === "full" || mode === "full-pipe") {
+  // Use the Node stream handle here. Calling variadic fcntl through a
+  // fixed-arity FFI binding leaves the descriptor blocking on Apple silicon.
+  const { _handle } = process.stderr as typeof process.stderr & {
+    _handle: { setBlocking(blocking: boolean): number };
+  };
+  assert.equal(_handle.setBlocking(false), 0);
+  try {
+    const data = Buffer.alloc(4096, "x");
+    assert.throws(
+      () => {
+        for (;;) writeSync(2, data);
+      },
+      { code: "EAGAIN" },
+    );
+  } finally {
+    assert.equal(_handle.setBlocking(true), 0);
+  }
+}
 const result = fakeResult(["high", "high"]);
 for (const [i, finding] of result.findings.findings.entries()) {
   finding.occurrenceId = `occ_${i}`;
   finding.findingId = `csf_${i}`;
   finding.title = "x".repeat(i === 0 ? 1 << 20 : 30);
 }
-let disconnect = mode !== "full";
+let disconnect = mode === "pipe" || mode === "resize";
 let checkedUpdate = false;
 
 async function resize() {
@@ -89,7 +111,9 @@ async function verify(second: OnCodex, flags: string[]) {
   assert.equal(process.listenerCount("SIGINT"), 0);
   assert.equal(process.listenerCount("SIGTERM"), 0);
   assert.equal(process.stderr.listenerCount("error"), 0);
-  assert.equal(process.stderr.bytesWritten, 0);
+  // Node's synchronous device stream has no bytesWritten counter.
+  if (mode === "device") assert.equal(process.stderr.errored, null);
+  else assert.equal(process.stderr.bytesWritten, 0);
   return status;
 }
 
@@ -121,7 +145,7 @@ setInterval(() => {}, 1000);
 const pending = setInterval(() => {}, 30_000);
 try {
   assert.equal(await verify(answer("occ_1", "Verified second."), flags), 0);
-  if (mode !== "pipe") assert(checkedUpdate);
+  if (terminal) assert(checkedUpdate);
   assert.equal(
     await verify(
       (_args, output) => {

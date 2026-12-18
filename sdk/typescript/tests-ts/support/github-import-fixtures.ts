@@ -21,6 +21,13 @@ export function githubClient(respond: (url: URL) => Response) {
   });
 }
 
+export function secondaryRateLimit(headers?: Record<string, string>) {
+  return Response.json(
+    { message: "You have exceeded a secondary rate limit." },
+    { status: 403, headers },
+  );
+}
+
 export function importedAlert(
   ref = "refs/heads/main",
   host = "github.com",

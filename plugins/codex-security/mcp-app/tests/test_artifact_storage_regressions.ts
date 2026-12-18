@@ -1,21 +1,186 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import syncFs, { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
 import { applicationRoot } from "./build-server.ts";
 import { importSource } from "./import-module.ts";
-import { fixturePython } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+
+function importStorage(pluginRoot = "") {
+  return importSource("src/artifact-storage.ts", {
+    define: {
+      __dirname: JSON.stringify(applicationRoot),
+      "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(pluginRoot),
+    },
+  });
+}
 
 const {
   readCodexSecurityArtifact: read,
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
-} = await importSource("src/artifact-storage.ts");
+} = await importStorage();
+
+test(
+  "Linux scan storage refuses unbound paths without procfs",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
+    const exists = syncFs.existsSync;
+    const mock = t.mock.method(syncFs, "existsSync", (name: syncFs.PathLike) =>
+      name === "/proc/self/fd" ? false : exists(name),
+    );
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => openArtifactRoot("."), /requires \/proc\/self\/fd/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
+  "publication, rollback and recovery stay in the opened scan directory",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    // Exercise the cwd-based publisher on both POSIX CI platforms.
+    const {
+      openArtifactRoot,
+      openScanReadRoot,
+      ScanOutputChanged,
+      restoreScanArtifact,
+      scanRestorationIdentity,
+    } = await importSource("src/scan-read-root.ts", {
+      define: { "process.platform": JSON.stringify("darwin") },
+    });
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("publication-");
+    const outside = await dirs.create("other-directory-");
+    const parent = path.join(root, "artifacts");
+    const reader = openArtifactRoot(root);
+    t.after(() => reader.close());
+    const name = "artifacts/-note";
+    const bytes = Buffer.from([0, 255, 1]);
+    const save = () =>
+      reader.publishFile(name, bytes, false, undefined, "parent");
+    const identity = scanRestorationIdentity(root);
+    const restore = () => restoreScanArtifact(identity, name, bytes);
+    const backup = "artifacts/backup";
+    const rename = () => reader.renameFile(name, backup);
+    const remove = () => reader.publishFile(name, null);
+    save();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    rename();
+    await restore();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    remove();
+    assert.equal(syncFs.existsSync(path.join(root, name)), false);
+    const modified = 1_700_000_000_000_000_000n;
+    reader.publishFile(name, Buffer.from("changed"), true, modified);
+    const info = await fs.stat(path.join(root, name), { bigint: true });
+    assert.equal(info.mtimeNs, modified);
+    assert.equal(info.mode & 0o777n, 0o600n);
+    assert.throws(
+      () => reader.renameFile(name, "other/backup"),
+      /destination directory/,
+    );
+    const versions = new Map([
+      [name, info],
+      [backup, reader.statFile(backup)],
+    ]);
+    const tracked = openScanReadRoot(root, true, versions);
+    t.after(() => tracked.close());
+    const source = reader.openFile(name);
+    try {
+      tracked.publishFile(backup, source);
+    } finally {
+      source.close();
+    }
+    tracked.verifyOutputs();
+    assert.equal(await fs.readFile(path.join(root, backup), "utf8"), "changed");
+    tracked.publishFile(backup, null);
+    tracked.verifyOutputs();
+    // An output created after the read must not be overwritten or removed.
+    await fs.writeFile(path.join(root, backup), bytes);
+    assert.throws(
+      () => tracked.publishFile(backup, Buffer.alloc(1024 * 1024)),
+      ScanOutputChanged,
+    );
+    assert.throws(() => tracked.publishFile(backup, null), ScanOutputChanged);
+
+    await fs.rename(parent, parent + ".old");
+    await fs.symlink(outside, parent);
+    assert.throws(save, /non-symlink/);
+    await fs.unlink(parent);
+    await fs.rename(parent + ".old", parent);
+
+    const spawn = childProcess.spawnSync;
+    const mock = t.mock.method(
+      childProcess,
+      "spawnSync",
+      (...args: Parameters<typeof spawn>) => {
+        syncFs.renameSync(root, root + ".old");
+        syncFs.symlinkSync(outside, root);
+        try {
+          return spawn(...args);
+        } finally {
+          syncFs.unlinkSync(root);
+          syncFs.renameSync(root + ".old", root);
+        }
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      for (const action of [save, remove, rename])
+        assert.throws(action, /Scan path changed/);
+      await assert.rejects(restore, /Scan path changed/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await fs.readdir(outside), []);
+  },
+);
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
+
+test(
+  "a bundled read propagates an I/O failure after opening a document whose name is reused",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("saved-document-");
+    const input = {
+      storage: "persistent",
+      path: "threatmodel.md",
+      encoding: "utf8",
+    };
+    const name = path.join(root, input.path);
+    await fs.writeFile(name, "original");
+    await fs.writeFile(name + ".next", "replacement");
+    const failure = new Error("read failed");
+    const mock = t.mock.method(
+      syncFs,
+      "read",
+      (...args: Parameters<typeof syncFs.read>) => {
+        syncFs.renameSync(name + ".next", name);
+        const done = args.at(-1) as (error: Error) => void;
+        setImmediate(() => done(failure));
+      },
+    );
+    await assert.rejects(read({ root }, input, noWorkbench), failure);
+    mock.mock.restore();
+    const result = await read({ root }, input, noWorkbench);
+    assert.equal(result.content, "replacement");
+  },
+);
 
 test("scan writes reject unsafe names and host-owned documents before dispatch", async () => {
   const context = { scanId: "scan" };
@@ -51,6 +216,36 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
     await assert.rejects(write(name), /canonical artifacts/, name);
 });
 
+test("a separately selected workbench resolves canonical standalone targets", async (t) => {
+  const root = await fs.realpath(applicationRoot);
+  const dirs = createTemporaryDirectories(true);
+  t.after(() => dirs.cleanup());
+  const alternate = await dirs.create("alternate-workbench-");
+  const child = path.join(alternate, "child");
+  await fs.symlink(root, child, "junction");
+  const throughParent = child + path.sep + "..";
+  const redirected = path.dirname(root);
+  const redirect = async () => ({ targetPath: redirected });
+  async function loadResolver(plugin: string) {
+    const { standaloneArtifactContext: select } = await importStorage(plugin);
+    return async (target = root) =>
+      (await select(target, redirect, false, root, "temporary")).repoRoot;
+  }
+
+  for (const plugin of [alternate, throughParent]) {
+    const inspect = await loadResolver(plugin);
+    assert.equal(await inspect(), redirected);
+  }
+  const alias = path.join(alternate, "selected");
+  await fs.symlink(redirected, alias, "junction");
+  const inspect = await loadResolver(alias);
+  assert.equal(await inspect(), root);
+  assert.equal(await inspect(throughParent), redirected);
+  await fs.unlink(alias);
+  await fs.symlink(root, alias, "junction");
+  assert.equal(await inspect(), redirected);
+});
+
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
@@ -58,15 +253,11 @@ test("a repository can store persistent artifacts in a sibling, including one sh
   const repo = path.join(root, "repository");
   await fs.mkdir(repo);
   const context = (target: string, scanRoot: string, storage = "persistent") =>
-    standaloneArtifactContext(
-      target,
-      async () => ({ targetPath: target }),
-      true,
-      scanRoot,
-      storage,
-    );
+    standaloneArtifactContext(target, noWorkbench, true, scanRoot, storage);
   const sibling = repo + "-scans";
   const result = await context(repo, sibling);
+  for (const spelling of [repo + path.sep, repo + path.sep + "." + path.sep])
+    assert.deepEqual(await context(spelling, sibling), result);
   assert.equal(path.dirname(path.dirname(result.root)), sibling);
   const filesystemRoot = path.parse(repo).root;
   const nested = path.join(repo, "scans");
@@ -76,7 +267,12 @@ test("a repository can store persistent artifacts in a sibling, including one sh
     [repo, nested],
   ])
     await assert.rejects(context(target, dir), /must be outside the target/);
-  const temporary = await context(filesystemRoot, nested, "temporary");
+  const contained = await context(filesystemRoot, nested, "temporary");
+  await assert.rejects(
+    save(contained, { storage: "temporary" }, noWorkbench),
+    /must be outside the target/,
+  );
+  const temporary = await context(repo, nested, "temporary");
   const scratch = await save(temporary, { storage: "temporary" }, noWorkbench);
   dirs.track(scratch.directory);
   assert.deepEqual(await fs.readdir(repo), []);
@@ -88,7 +284,10 @@ test(
   async (t) => {
     const dirs = createTemporaryDirectories(true);
     t.after(() => dirs.cleanup());
-    const context = { root: await dirs.create("storage-owner-") };
+    const context = {
+      root: await dirs.create("storage-owner-"),
+      repoRoot: await dirs.create("storage-repo-"),
+    };
     const otherUid = process.geteuid!() + 1;
     t.mock.method(
       process as typeof process & { getuid: () => number },
@@ -133,31 +332,29 @@ test(
   },
 );
 
+// Exercise the external workbench's own file operations in the swap tests.
+const externalStorage = await importStorage(applicationRoot);
 const replaceOnOpen = `
-import os, runpy, sys
-from pathlib import Path
-
-replacement, parent, outside, marker = sys.argv[1:5]
-parent, outside = Path(parent), Path(outside)
-sys.argv = sys.argv[5:]
-sys.path.insert(0, str(Path(sys.argv[0]).parent))
-import finalize_scan_contract as finalizer
-
-original_open = finalizer._open_scan_local_directory
-def open_then_replace(root_fd, parts, **options):
-    handle = original_open(root_fd, parts, **options)
-    if parts == ("artifacts", "nested"):
-        if replacement == "file":
-            (parent / "proof.bin").unlink()
-            (parent / "proof.bin").symlink_to(outside / "proof.bin")
-        else:
-            parent.rename(parent.with_name("moved"))
-            parent.symlink_to(outside)
-        Path(marker).touch()
-    return handle
-
-finalizer._open_scan_local_directory = open_then_replace
-runpy.run_path(sys.argv[0], run_name="__main__")
+import fs from "node:fs";
+import path from "node:path";
+import {syncBuiltinESMExports} from "node:module";
+const {parent,outside,marker,replacement}=process.env;
+const open=fs.openSync;
+fs.openSync=(file,...options)=>{
+  const fd=open(file,...options);
+  if(!fs.existsSync(marker)&&String(file).endsWith("/nested")&&fs.realpathSync(file)===parent){
+    if(replacement==="file"){
+      fs.unlinkSync(path.join(parent,"proof.bin"));
+      fs.symlinkSync(path.join(outside,"proof.bin"),path.join(parent,"proof.bin"));
+    }else{
+      fs.renameSync(parent,path.join(path.dirname(parent),"moved"));
+      fs.symlinkSync(outside,parent);
+    }
+    fs.writeFileSync(marker,"");
+  }
+  return fd;
+};
+syncBuiltinESMExports();
 `;
 
 for (const [operation, storage, replacement] of [
@@ -171,8 +368,12 @@ for (const [operation, storage, replacement] of [
     async (t) => {
       const dirs = createTemporaryDirectories(true);
       t.after(() => dirs.cleanup());
+      const {
+        readCodexSecurityArtifact: read,
+        saveCodexSecurityArtifact: save,
+      } = externalStorage;
       const root = await dirs.create("storage-swap-");
-      const context = { root };
+      const context = { root, repoRoot: await dirs.create("storage-repo-") };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };
       const { directory } = await save(context, { storage }, noWorkbench);
       if (storage === "temporary") dirs.track(directory);
@@ -184,25 +385,27 @@ for (const [operation, storage, replacement] of [
       await fs.writeFile(sourcePath, "original");
       await fs.writeFile(path.join(outside, "proof.bin"), "outside");
       function workbench(args: string[], input?: Buffer) {
-        const script = path.join(applicationRoot, "../scripts/workbench_db.py");
         return JSON.parse(
           execFileSync(
-            fixturePython,
+            process.execPath,
             [
-              "-c",
-              replaceOnOpen,
-              replacement,
-              parent,
-              outside,
-              marker,
-              script,
+              "--import",
+              "data:text/javascript," + encodeURIComponent(replaceOnOpen),
+              workbenchPath,
               ...args,
             ],
             {
               encoding: "utf8",
               input,
               stdio: "pipe",
-              env: { ...process.env, CODEX_SECURITY_STATE_DIR: root },
+              env: {
+                ...process.env,
+                CODEX_SECURITY_STATE_DIR: root,
+                replacement,
+                parent,
+                outside,
+                marker,
+              },
             },
           ),
         );
@@ -211,7 +414,7 @@ for (const [operation, storage, replacement] of [
         case "read":
           await assert.rejects(
             read(context, { ...artifact, encoding: "utf8" }, workbench),
-            /expected a (?:regular|file inside)/,
+            /expected a (?:regular|file inside)/i,
           );
           break;
         case "import": {

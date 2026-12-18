@@ -17,12 +17,11 @@ function launchChrome(executable, profile) {
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--window-size=1440,1000', 'about:blank',
   ], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
-  const events = new EventEmitter(), pending = new Map();
+  const events = new EventEmitter();
   let id = 0, buffer = '', stderr = '', failure;
   child.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
   function fail(error) {
     failure = error;
-    for (const request of pending.values()) request.reject(error);
     events.emit('failure', error);
   }
   child.on('error', fail);
@@ -34,42 +33,35 @@ function launchChrome(executable, profile) {
     while ((boundary = buffer.indexOf('\0')) !== -1) {
       const message = JSON.parse(buffer.slice(0, boundary));
       buffer = buffer.slice(boundary + 1);
-      if (message.id) {
-        const request = pending.get(message.id);
-        if (message.error) request?.reject(new Error(JSON.stringify(message.error)));
-        else request?.resolve(message.result);
-      } else if (message.method === 'Runtime.exceptionThrown') {
+      if (message.id) events.emit(String(message.id), message);
+      else if (message.method === 'Runtime.exceptionThrown') {
         fail(new Error(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text));
       } else events.emit(message.method, message.params);
     }
   });
+  async function wait(key, timeout, predicate = () => true) {
+    if (failure) throw failure;
+    const {promise, resolve, reject} = Promise.withResolvers();
+    const listener = value => { if (predicate(value)) resolve(value); };
+    events.on(key, listener).on('failure', reject);
+    const timer = setTimeout(() => reject(new Error(timeout())), 15_000);
+    try { return await promise; } finally {
+      clearTimeout(timer);
+      events.off(key, listener).off('failure', reject);
+    }
+  }
   return {
     async send(method, params = {}, sessionId) {
       if (failure) throw failure;
       const requestId = ++id;
-      let timer;
-      try {
-        return await new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`CDP timeout: ${method}\n${stderr}`)), 15_000);
-          pending.set(requestId, {resolve, reject});
-          child.stdio[3].write(JSON.stringify({id: requestId, method, params, sessionId}) + '\0');
-        });
-      } finally { clearTimeout(timer); pending.delete(requestId); }
+      // Pipe replies arrive on a later turn. A synchronous write error needs no listener.
+      child.stdio[3].write(JSON.stringify({id: requestId, method, params, sessionId}) + '\0');
+      const {error, result} = await wait(String(requestId), () => `CDP timeout: ${method}\n${stderr}`);
+      if (error) throw new Error(JSON.stringify(error));
+      return result;
     },
-    async event(method, predicate = () => true) {
-      if (failure) throw failure;
-      let listener, rejectListener, timer;
-      try {
-        return await new Promise((resolve, reject) => {
-          listener = value => { if (predicate(value)) resolve(value); };
-          rejectListener = reject;
-          events.on(method, listener).on('failure', rejectListener);
-          timer = setTimeout(() => reject(new Error(`No ${method} event from Chromium`)), 15_000);
-        });
-      } finally {
-        clearTimeout(timer);
-        events.off(method, listener).off('failure', rejectListener);
-      }
+    event(method, predicate) {
+      return wait(method, () => `No ${method} event from Chromium`, predicate);
     },
     async close() {
       if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -90,7 +82,9 @@ test('inspector keyboard navigation preserves the selected route and detection b
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     await rm(work, {recursive: true, force: true});
   });
-  const htmlPath = buildExplorer(work, fixture(), process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
+  const input = fixture();
+  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4);
+  const htmlPath = buildExplorer(work, input, process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
   const downloadPath = join(work, 'downloads');
   await mkdir(downloadPath);
   const html = await readFile(htmlPath);
@@ -113,8 +107,8 @@ test('inspector keyboard navigation preserves the selected route and detection b
     return result.value;
   };
   const loaded = chrome.event('Page.loadEventFired');
-  await send('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/explorer.html`});
-  await loaded;
+  const url = `http://127.0.0.1:${server.address().port}/explorer.html`;
+  await Promise.all([loaded, send('Page.navigate', {url})]);
   await evaluate('document.fonts.ready.then(() => true)');
   async function node(selector) {
     const {root} = await send('DOM.getDocument');
@@ -135,15 +129,38 @@ test('inspector keyboard navigation preserves the selected route and detection b
   const visibleFocus = () => evaluate(`(() => {
     const el = document.activeElement, box = el.getBoundingClientRect();
     const center = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-    return el.contains(center) ? el.id || el.dataset.node : null;
+    return el.contains(center) ? el.id || el.dataset.node || el.dataset.control || el.dataset.step : null;
   })()`);
   await evaluate('document.querySelector("[data-node=gateway]").focus()');
   await press('Enter');
   assert.equal(await visibleFocus(), 'close-inspector');
   await press(' ');
   assert.equal(await visibleFocus(), 'gateway');
-  await send('Emulation.clearDeviceMetricsOverride');
   await click('[data-scenario="H1"]');
+  assert.equal(await evaluate(`['.workspace', '.rail button.active', '.detail-panel'].every(selector => {
+    const element = document.querySelector(selector);
+    return element.scrollWidth <= element.clientWidth;
+  })`), true);
+  await evaluate('document.querySelector("#next").focus()');
+  await press(' ');
+  assert.equal(await evaluate('document.activeElement.dataset.step'), '0');
+  assert.equal(await visibleFocus(), '0');
+  await evaluate('document.querySelector("#full").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'next');
+  await click('[data-panel="controls"]');
+  await evaluate('document.querySelector("#next").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'full');
+  await press(' ');
+  for (const panel of ['trace', 'map']) {
+    await evaluate(`document.querySelector('#${panel} [data-control-inspect="filter"]').focus()`);
+    await press(panel === 'trace' ? ' ' : 'Enter');
+    assert.equal(await visibleFocus(), 'filter');
+    assert.equal(await evaluate('document.activeElement.ariaPressed'), 'true');
+    await click('[data-panel="path"]');
+  }
+  await send('Emulation.clearDeviceMetricsOverride');
   await node('#route-select');
   await evaluate(`(() => {
     const select = document.querySelector('#route-select');

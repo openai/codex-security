@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { StoreCommand } from "./finding-store.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   semgrepPlatformFindingBinding,
@@ -27,6 +28,8 @@ import {
 import { CodexSecurityError } from "./errors.js";
 import {
   externalImportDisposition,
+  requireIdentity,
+  validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
   reportForJson,
@@ -49,22 +52,14 @@ import type {
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  fileSourceDeclaration,
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
+  localOnlyReaders,
+  isLocalOnly,
+  type LocalFindingProvider,
 } from "./external-findings-read.js";
-import {
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import {
-  crowdstrikeCheckout,
-  crowdstrikeReportFormat,
-} from "./crowdstrike-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -90,7 +85,7 @@ import { continuumReportRepositories } from "./continuum-findings.js";
 import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -139,7 +134,7 @@ export interface ExternalFindingProvenance {
   inspectorProjectMap?: [string, string][];
 }
 
-export type LocalExternalFindingSelection = { repository: string } & (
+type LocalFindingPins =
   | {
       importId: string;
       findings?: never;
@@ -149,8 +144,11 @@ export type LocalExternalFindingSelection = { repository: string } & (
   | {
       findings: readonly Pick<StoredExternalFinding, "id" | "version">[];
       importId?: never;
-    }
-);
+    };
+
+export type LocalExternalFindingSelection = {
+  repository: string;
+} & LocalFindingPins;
 
 export interface SelectedLocalExternalFindings extends Omit<
   ExternalFindings,
@@ -233,27 +231,19 @@ export interface PreparedLocalExternalImport {
   import(): Promise<LocalExternalImportResult>;
 }
 
-function requireIdentity(
-  value: unknown,
-  field: string,
-): asserts value is string {
-  if (typeof value !== "string" || !value.trim() || value.includes("\0"))
-    throw new CodexSecurityError(
-      `${field} must be nonempty and contain no NUL characters.`,
-    );
-  if (!value.isWellFormed())
-    throw new CodexSecurityError(`${field} must contain valid Unicode.`);
-}
-
-function validateFindingIds(current: ExternalFindings) {
+function validateLocalFindings(current: ExternalFindings, selected?: string) {
+  const formats = new Set([current.report?.["format"]]);
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    if (identities.has(finding.source_finding_id))
+    // Older Tenzai previews preserve the original UUID spelling.
+    const id = finding.source_finding_id;
+    const key = selected === "tenzai" ? id.toLowerCase() : id;
+    if (identities.has(key))
       throw new CodexSecurityError(
-        `Duplicate source finding id ${JSON.stringify(finding.source_finding_id)}.`,
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
       );
-    identities.add(finding.source_finding_id);
+    identities.add(key);
     if (!isRecord(finding.evidence))
       throw new CodexSecurityError("Imported evidence must be an object.");
     if (
@@ -263,7 +253,15 @@ function validateFindingIds(current: ExternalFindings) {
       throw new CodexSecurityError(
         "Imported evidence requires a title and severity.",
       );
+    formats.add(finding.evidence.source_data?.["format"]);
   }
+  for (const { provider, name, format } of localOnlyReaders)
+    if (selected !== provider && formats.has(format))
+      throw new CodexSecurityError(
+        provider === "modelscan"
+          ? "ModelScan evidence requires the native JSON report to verify model paths."
+          : `Retained ${name} evidence requires the ${provider} provider.`,
+      );
 }
 
 function checkStoredNumber(value: number): void {
@@ -513,16 +511,10 @@ export function boundSonarWorktree(
   return enclosingGitWorktreeRoot(repository, signal, {
     requireIfPresent: true,
     readGit: (directory, args) =>
-      gitOutput(
-        directory,
-        args,
-        signal,
-        undefined,
-        undefined,
-        "utf8",
+      gitOutput(directory, args, signal, {
         protectedRoots,
-        environment,
-      ),
+        sourceEnvironment: environment,
+      }),
   });
 }
 
@@ -584,6 +576,10 @@ type CheckoutOptions = {
   signal?: AbortSignal;
 };
 
+function canonicalCallerDirectory(signal?: AbortSignal) {
+  return abortable(() => canonicalConfigPath(process.cwd()), signal);
+}
+
 /** @internal Effective fetch URLs from the selected, protected checkout. */
 export async function configuredFetchRemotes(
   repository: string,
@@ -594,9 +590,7 @@ export async function configuredFetchRemotes(
   const gitProtectedRoots = [...protectedRoot];
   // The Sonar caller includes the discovered Git roots for both checkouts.
   if (provider !== "sonar")
-    gitProtectedRoots.push(
-      await abortable(() => canonicalConfigPath(process.cwd()), signal),
-    );
+    gitProtectedRoots.push(await canonicalCallerDirectory(signal));
   if (
     provider === "sonar" &&
     !(await boundSonarWorktree(
@@ -610,16 +604,11 @@ export async function configuredFetchRemotes(
   const readGit = (args: readonly string[]) =>
     abortable(
       () =>
-        gitOutput(
-          repository,
-          args,
-          signal,
-          { LC_ALL: "C" },
-          undefined,
-          "utf8",
-          gitProtectedRoots,
-          environment,
-        ),
+        gitOutput(repository, args, signal, {
+          overrides: { LC_ALL: "C" },
+          protectedRoots: gitProtectedRoots,
+          sourceEnvironment: environment,
+        }),
       signal,
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
@@ -643,19 +632,19 @@ export async function configuredFetchRemotes(
   return remotes;
 }
 
-async function hostedCheckoutRemotes(
+async function inspectHostedCheckout(
   repository: string,
-  protectedRoots: readonly string[],
-  environment: WorkbenchCommandOptions["environment"],
-  signal?: AbortSignal,
+  { protectedRoot, environment, signal }: CheckoutOptions,
 ) {
-  if (!(await hasGitMetadata(repository, signal))) return undefined;
-  return readHostedGitRemotes(
+  if (!(await hasGitMetadata(repository, signal)))
+    return { hasMetadata: false };
+  const remotes = await readHostedGitRemotes(
     repository,
-    [...protectedRoots, await canonicalConfigPath(process.cwd())],
+    [...protectedRoot, await canonicalCallerDirectory(signal)],
     environment,
     signal,
   );
+  return { hasMetadata: true, remotes };
 }
 
 /** @internal Check imported source claims against the selected checkout. */
@@ -685,12 +674,7 @@ export async function requireMatchingRepository(
     );
   let allSourcesMatched = true;
   if (hosted.length) {
-    const remotes = await hostedCheckoutRemotes(
-      repository,
-      options.protectedRoot,
-      options.environment,
-      options.signal,
-    );
+    const { remotes } = await inspectHostedCheckout(repository, options);
     allSourcesMatched = remotes !== undefined;
     if (remotes) {
       for (const source of hosted) {
@@ -752,10 +736,10 @@ export async function requireMatchingRepository(
 }
 
 /** @internal Resolve and protect the local checkout and workbench state directory. */
-async function localContext(
+async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
   dependencies: LocalExternalImportDependencies,
-  mode: "import" | "read" = "import",
+  mode: Mode,
 ) {
   dependencies.signal?.throwIfAborted();
   const environment = workbenchEnvironment(
@@ -782,41 +766,65 @@ async function localContext(
           () => canonicalConfigPath(lexicalPath),
           dependencies.signal,
         );
-  const protectedRoot = [
-    ...new Set([
-      repository,
-      ...(mode === "read" ? [lexicalRepository] : []),
-      ...(await abortable(
-        () =>
-          commandGitProtectionRoots(path, environment, dependencies.signal, {
-            requestedPaths: [lexicalPath, lexicalRepository],
-          }),
-        dependencies.signal,
-      )),
-    ]),
-  ];
-  requireOutputOutsideRepositories(
-    protectedRoot,
-    await abortable(
+  async function protect(paths: readonly string[]) {
+    const roots = [...new Set(paths)];
+    const state = await abortable(
       () => canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
       dependencies.signal,
-    ),
-    "runtime",
+    );
+    requireOutputOutsideRepositories(roots, state, "runtime");
+    return roots;
+  }
+  const gitRoots = await abortable(
+    () =>
+      commandGitProtectionRoots(path, environment, dependencies.signal, {
+        requestedPaths: [lexicalPath, lexicalRepository],
+      }),
+    dependencies.signal,
   );
-  return {
+  const protectedRoot = await protect([
     repository,
-    selectedPath: path,
-    options: {
-      pluginRoot: await abortable(
-        () => bundledPluginRoot(),
-        dependencies.signal,
-      ),
-      environment,
-      protectedRoot,
-      signal: dependencies.signal,
-      failureMessage: "Could not access imported local findings",
-    },
+    ...(mode === "read" ? [lexicalRepository] : []),
+    ...gitRoots,
+  ]);
+  const options = {
+    pluginRoot: await abortable(() => bundledPluginRoot(), dependencies.signal),
+    environment,
+    protectedRoot,
+    signal: dependencies.signal,
+    failureMessage: "Could not access imported local findings",
   };
+  // Capture bytes now. Recheck the working directory when a deferred import actually runs.
+  function prepare<
+    K extends (Mode extends "import"
+      ? "store-external-findings"
+      : Exclude<keyof LocalFindingCommands, "store-external-findings">),
+    Input extends LocalFindingCommands[K]["input"],
+  >(command: K, input: Input) {
+    const payload = JSON.stringify({ repository, ...input });
+    return async () => {
+      const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+      signal?.throwIfAborted();
+      let roots = protectedRoot;
+      if (mode === "import") {
+        const current = await abortable(
+          () => localGitProtectionRoots(process.cwd(), environment, signal),
+          signal,
+        );
+        roots = await protect([...roots, ...current]);
+      }
+      const result = await abortable(() => {
+        signal?.throwIfAborted();
+        return execute(
+          { ...options, protectedRoot: roots },
+          [command],
+          payload,
+        );
+      }, signal);
+      return result as LocalFindingCommands<Input>[K]["output"];
+    };
+  }
+  return { repository, selectedPath: path, options, prepare };
 }
 
 /** Prepare scanner evidence without writing state or performing a security assessment. */
@@ -831,7 +839,8 @@ export async function prepareNormalizedLocalImport(
   const reader = EXTERNAL_FINDINGS_READERS.find(
     (name) => name === settings.provider,
   );
-  if (reader)
+  // Existing custom parsers may also use the modelscan name.
+  if (reader && reader !== "modelscan")
     return prepareLocalImport(
       input,
       { ...settings, provider: EXTERNAL_FINDINGS_PROVIDERS[reader] },
@@ -844,29 +853,10 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
-  validateFindingIds(current);
+  validateLocalFindings(current);
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
-  if (current.read !== current.findings.length + current.excluded.length)
-    throw new CodexSecurityError(
-      "Every source record must be accounted for by a finding or exclusion.",
-    );
-  const positions = new Set<number>();
-  for (const { position, source_finding_id, reason } of current.excluded) {
-    if (
-      !Number.isSafeInteger(position) ||
-      position < 1 ||
-      position > current.read ||
-      positions.has(position)
-    )
-      throw new CodexSecurityError(
-        "An excluded position must be unique and within the reported record count.",
-      );
-    positions.add(position);
-    requireIdentity(reason, "Exclusion reason");
-    if (source_finding_id !== null)
-      requireIdentity(source_finding_id, "Excluded source finding id");
-  }
+  validateSourceRecords(current, "custom");
 
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
@@ -882,7 +872,11 @@ export async function prepareNormalizedLocalImport(
     platform,
   }));
   const [source] = sources;
-  const context = await localContext(settings.repository, dependencies);
+  const context = await localContext(
+    settings.repository,
+    dependencies,
+    "import",
+  );
   let matched = false;
   if (source) {
     if (
@@ -892,11 +886,9 @@ export async function prepareNormalizedLocalImport(
       throw new CodexSecurityError(
         "The findings declare conflicting source repositories.",
       );
-    const remotes = await hostedCheckoutRemotes(
+    const { remotes } = await inspectHostedCheckout(
       context.repository,
-      context.options.protectedRoot,
-      context.options.environment,
-      signal,
+      context.options,
     );
     matched =
       remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
@@ -917,14 +909,9 @@ export async function prepareNormalizedLocalImport(
         `Imported repository ${JSON.stringify(source.url)} does not match a configured fetch remote of ${context.repository}.`,
       );
   }
-  return preparedLocalStorage(
-    current,
-    settings,
-    context,
-    dependencies,
-    matched,
-    { sourceRepositories: sources },
-  );
+  return preparedLocalStorage(current, settings, context, matched, {
+    sourceRepositories: sources,
+  });
 }
 
 // A scanner can repeat the same repository reference for every finding in a run.
@@ -944,13 +931,7 @@ export function distinctSourceRepositories(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions &
-    (
-      | { provider: "tenable" }
-      | { provider: "crowdstrike" }
-      | { provider: "tenzai" }
-      | { provider: Provider }
-    ),
+  options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -960,40 +941,23 @@ export async function prepareLocalImport(
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
   const parsedSources = distinctSourceRepositories(parsedInput ?? []);
-  // File readers interpret their source option while parsing. For normalized
-  // input the caller declares one repository for the whole selection.
+  const { provider, sourceRepositoryUrl } = options;
+  // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
-    parsedInput === undefined && options.sourceRepositoryUrl !== undefined
-      ? declaredScannerRepositoryUrl(
-          options.sourceRepositoryUrl,
-          options.provider,
-          "local",
-        )
-      : undefined;
+    sourceRepositoryUrl !== undefined &&
+    (parsedInput === undefined ||
+      (provider === "snyk" && !input.snykRestContext))
+      ? declaredScannerRepositoryUrl(sourceRepositoryUrl, provider, "local")
+      : fileSourceDeclaration(provider, sourceRepositoryUrl, "local");
   const current = snapshotNormalizedFindings(
     input,
     checkStoredNumber,
     "local",
     options.provider,
   );
-  for (const [provider, format] of [
-    ["tenable", tenableReportFormat],
-    ["crowdstrike", crowdstrikeReportFormat],
-    ["tenzai", tenzaiReportFormat],
-  ] as const)
-    if (
-      options.provider !== provider &&
-      (current.report?.["format"] === format ||
-        current.findings.some(
-          (row) => row.evidence?.source_data?.["format"] === format,
-        ))
-    )
-      throw new CodexSecurityError(
-        `Retained ${LOCAL_ONLY_PROVIDERS[provider]} evidence requires the ${provider} provider.`,
-      );
+  validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
-  validateFindingIds(current);
   for (const finding of current.findings) {
     checkRetainedTrivyProvider(options.provider, finding, "local");
     if (options.provider !== "github") continue;
@@ -1013,84 +977,62 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
-  const context = await localContext(options.repository, dependencies);
-  // Neither report records the checkout, so check the operator's URL against its remotes.
-  const requireFetchRemote = async (
-    source: ExternalSourceRepository,
-    provider: keyof typeof LOCAL_ONLY_PROVIDERS,
-  ) => {
-    const remotes = await hostedCheckoutRemotes(
+  if (parsedInput === undefined) validateSourceRecords(current, "reader");
+  const context = await localContext(
+    options.repository,
+    dependencies,
+    "import",
+  );
+  const references = [...readerSources, ...parsedSources];
+  if (isLocalOnly(provider)) {
+    const local = LOCAL_ONLY_PROVIDERS[provider];
+    const source = await local.checkout(
+      current,
+      options.sourceRepositoryUrl,
+      references,
       context.repository,
-      context.options.protectedRoot,
-      context.options.environment,
       dependencies.signal,
     );
-    if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
-      throw new CodexSecurityError(
-        `${LOCAL_ONLY_PROVIDERS[provider]}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+    let bound = false;
+    if (source) {
+      const { hasMetadata, remotes } = await inspectHostedCheckout(
+        context.repository,
+        context.options,
       );
-  };
-  if (options.provider === "tenable") {
-    const source = tenableSourceRepository(
-      current,
-      options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
-    );
-    await requireFetchRemote(source, "tenable");
-    return preparedLocalStorage(current, options, context, dependencies, true, {
-      sourceRepositories: [source],
-    });
-  }
-  if (options.provider === "tenzai") {
-    const source = tenzaiSourceRepository(
-      current,
-      options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
-    );
-    await requireFetchRemote(source, "tenzai");
-    return preparedLocalStorage(current, options, context, dependencies, true, {
-      sourceRepositories: [source],
-    });
-  }
-  if (options.provider === "crowdstrike") {
-    const source = await crowdstrikeCheckout(
-      current,
-      options.sourceRepositoryUrl,
-      [...readerSources, ...parsedSources],
-      context.repository,
-    );
-    // FCS scans plain directories; only a Git checkout has remotes to compare.
-    const bound =
-      source !== undefined &&
-      (await hasGitMetadata(context.repository, dependencies.signal));
-    if (bound) await requireFetchRemote(source, "crowdstrike");
+      bound =
+        remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
+        false;
+      // FCS verifies individual file hashes and can scan a plain directory.
+      if (!bound && (hasMetadata || provider !== "crowdstrike"))
+        throw new CodexSecurityError(
+          `${local.name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+        );
+    }
     return preparedLocalStorage(
       current,
       options,
       context,
-      dependencies,
       bound,
       source ? { sourceRepositories: [source] } : {},
     );
   }
   const { repository, options: workbenchOptions } = context;
   const sources = new Map<string, ExternalSourceRepository>();
-  const references = [...readerSources, ...parsedSources];
   const inspector = inspectorReportRepository(
-    options.provider,
+    provider,
     current.findings,
     "local",
     options.inspectorProjectMap,
   );
   const checkmarx = checkmarxSelection(
-    options.provider,
+    provider,
     current.findings,
     current.report,
     "local",
   );
   const projected = current.findings.filter(
     (finding) =>
-      (options.provider !== "blackduck" &&
+      (provider !== "blackduck" &&
         projectedBlackDuckRepositoryUrl(finding, "local")) ||
       checkmarx.projections.has(finding),
   );
@@ -1099,19 +1041,16 @@ export async function prepareLocalImport(
     (mixed || normalizedSource ? current.findings : projected)
       .filter(
         ({ evidence }) =>
-          options.provider !== "endor" ||
+          provider !== "endor" ||
           isRecord(evidence.source_data?.["runContext"]),
       )
       .map(
         (finding) =>
-          [
-            finding,
-            localFindingRepositories(options.provider, finding),
-          ] as const,
+          [finding, localFindingRepositories(provider, finding)] as const,
       ),
   );
   const scoped = localRepositoryResolver(
-    options.provider,
+    provider,
     options.inspectorProjectMap
       ? []
       : [
@@ -1124,17 +1063,12 @@ export async function prepareLocalImport(
   const { platformFor, identify } = scoped;
   // A hint from an independent reader applies across projected rows. A native
   // GitHub asset in one row only identifies the platform of that row's claims.
-  const reader = localRepositoryResolver(options.provider, readerSources, true);
-  const nativeGitHub = localRepositoryResolver(
-    options.provider,
-    [],
-    true,
-    "github",
-  );
+  const reader = localRepositoryResolver(provider, readerSources, true);
+  const nativeGitHub = localRepositoryResolver(provider, [], true, "github");
   const sameRepositories = (urls: Iterable<string>) =>
     sameScannerRepositories(Array.from(urls, identify));
   const bound = blackDuckReportRepositories(
-    options.provider,
+    provider,
     current.findings,
     "local",
     sameRepositories,
@@ -1145,7 +1079,7 @@ export async function prepareLocalImport(
     continuumReportRepositories,
   ]) {
     for (const source of repositories(
-      options.provider,
+      provider,
       current.findings,
       "local",
       sameRepositories,
@@ -1158,12 +1092,12 @@ export async function prepareLocalImport(
   const hostedSources = new Map<string, ExternalSourceRepository>();
   const semgrepReportScope = semgrepPlatformReportScope(
     current,
-    options.provider,
+    provider,
     readerSources,
   );
   const semgrepPlatformRepositoryUrl = semgrepReportScope?.url;
   function addSemgrepSource(url: string) {
-    if (options.provider !== "semgrep")
+    if (provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Semgrep Platform findings.",
       );
@@ -1179,7 +1113,7 @@ export async function prepareLocalImport(
     hostedSources.set(source.url, source);
   }
   function addGuardianSource(value: unknown) {
-    if (options.provider !== "semgrep")
+    if (provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
       );
@@ -1198,11 +1132,9 @@ export async function prepareLocalImport(
     addSemgrepSource(semgrepPlatformRepositoryUrl);
   const known = new Set<string>(parsedSources.map(({ url }) => url));
   const hasPlatformEvidence =
-    options.provider === "semgrep" &&
+    provider === "semgrep" &&
     (semgrepReportScope !== undefined ||
-      current.findings.some((row) =>
-        isSemgrepPlatformEvidence(row, options.provider),
-      ));
+      current.findings.some((row) => isSemgrepPlatformEvidence(row, provider)));
   let hasOrdinaryRows = false;
   let ordinaryRowNeedsReferences = false;
   for (const finding of current.findings) {
@@ -1210,14 +1142,13 @@ export async function prepareLocalImport(
       bound.get(finding.source_finding_id) ?? checkmarxRepository(finding);
     const native = nativeSources.get(finding) ?? [];
     const sarif =
-      hasPlatformEvidence ||
-      (normalizedSource && options.provider === "semgrep")
+      hasPlatformEvidence || (normalizedSource && provider === "semgrep")
         ? semgrepSarifRepositories(finding)
         : [];
     if (normalizedSource) for (const source of sarif) known.add(source.url);
     const semgrep = semgrepPlatformFindingBinding(
       finding,
-      options.provider,
+      provider,
       readerSources,
       semgrepReportScope,
       [retained, ...native, ...sarif],
@@ -1228,11 +1159,11 @@ export async function prepareLocalImport(
       if (semgrep.migration) Object.assign(finding.evidence, semgrep.migration);
     }
     const { evidence } = finding;
-    if (options.provider === "armorcode") {
-      const nativeUrl = armorCodeRepositoryUrl(evidence.source_data, "local");
-      if (nativeUrl) sources.set(nativeUrl, { url: nativeUrl });
+    if (provider === "armorcode") {
+      for (const url of armorCodeRepositoryUrls(evidence.source_data, "local"))
+        sources.set(url, { url });
     }
-    if (options.provider === "github") {
+    if (provider === "github") {
       const source = retainedGitHubRepository(
         finding,
         (url) => identify(url).key,
@@ -1288,7 +1219,7 @@ export async function prepareLocalImport(
         ...(url ? [url] : []),
       ];
       const rowResolver =
-        options.provider !== "wiz"
+        provider !== "wiz"
           ? scoped
           : native.some((source) => source.platform === "github")
             ? nativeGitHub
@@ -1318,7 +1249,7 @@ export async function prepareLocalImport(
   const ordinaryReferences = new Set<ExternalSourceRepository>();
   if (hostedReferences.size) {
     const { identify: ordinaryIdentity } = localRepositoryResolver(
-      options.provider,
+      provider,
       [...sources.values(), ...references],
       false,
     );
@@ -1380,7 +1311,7 @@ export async function prepareLocalImport(
         );
     }
   }
-  if (strictSources.size && options.provider !== "blackduck") {
+  if (strictSources.size && provider !== "blackduck") {
     const keys = new Set(
       Array.from(strictSources.keys(), (url) => identify(url).key),
     );
@@ -1394,19 +1325,12 @@ export async function prepareLocalImport(
       }
   }
   if (inspector) {
-    const platform =
-      inspector.platform === "github" ? "github" : options.provider;
-    const native = remoteRepository(
-      inspector.url,
-      options.provider,
-      true,
-      platform,
-    );
+    const platform = inspector.platform === "github" ? "github" : provider;
+    const native = remoteRepository(inspector.url, provider, true, platform);
     for (const url of sources.keys()) {
       if (
         !native ||
-        remoteRepository(url, options.provider, true, platform)?.key !==
-          native.key
+        remoteRepository(url, provider, true, platform)?.key !== native.key
       )
         throw new CodexSecurityError(
           `Imported repository ${JSON.stringify(url)} does not match the retained Inspector repository ${JSON.stringify(inspector.url)}.`,
@@ -1451,7 +1375,7 @@ export async function prepareLocalImport(
       strictSources.set(reportUrl, platformFor(source));
   }
   if (
-    ((options.provider === "checkmarx" || reportUrl) &&
+    ((provider === "checkmarx" || reportUrl) &&
       !sameRepositories(sources.keys())) ||
     (reportUrl &&
       hosted.some((source) => !semgrepReferenceMatches(source, reportUrl)))
@@ -1459,7 +1383,7 @@ export async function prepareLocalImport(
     throw new Error(
       "The retained Checkmarx report repository does not match the finding repository.",
     );
-  if (options.provider === "armorcode") {
+  if (provider === "armorcode") {
     if (options.sourceRepositoryUrl !== undefined) {
       const url = declaredScannerRepositoryUrl(
         options.sourceRepositoryUrl,
@@ -1474,13 +1398,13 @@ export async function prepareLocalImport(
       );
   }
   const sonarSources = sonarRepositoryUrls(
-    options.provider,
+    provider,
     current.findings,
     current.report,
     "local",
   );
   const manualSource =
-    options.provider === "sonar" && options.sourceRepositoryUrl
+    provider === "sonar" && options.sourceRepositoryUrl
       ? declaredScannerRepositoryUrl(
           options.sourceRepositoryUrl,
           "Sonar",
@@ -1497,7 +1421,7 @@ export async function prepareLocalImport(
         : "The retained Sonar repository does not match the other source repository claims.",
     );
   if (
-    options.provider === "blackduck" &&
+    provider === "blackduck" &&
     current.findings.length &&
     sources.size > 1 &&
     !sameScannerRepositories(Array.from(sources.keys(), identify))
@@ -1512,7 +1436,7 @@ export async function prepareLocalImport(
     });
   const snyk = snykRestImportRepository(
     current,
-    options.provider,
+    provider,
     [
       ...sources.keys(),
       ...(options.sourceRepositoryUrl === undefined
@@ -1528,7 +1452,7 @@ export async function prepareLocalImport(
     // Preserve reader display fields while validating their complete native evidence.
     for (const { evidence } of current.findings)
       validateExternalEvidence(structuredClone(evidence), "local");
-  } else if (options.provider === "snyk" && current.sourceRepositoryUrl) {
+  } else if (provider === "snyk" && current.sourceRepositoryUrl) {
     const declared = { url: current.sourceRepositoryUrl };
     const native = current.findings.flatMap((finding) =>
       localFindingRepositories("snyk", finding),
@@ -1556,20 +1480,20 @@ export async function prepareLocalImport(
   const ordinarySources = [...sources.values()];
   // A reader can identify the VCS for both a hosted project and an ordinary row.
   const { platformFor: loosePlatformFor } = localRepositoryResolver(
-    options.provider,
+    provider,
     [...ordinarySources, ...hostedReferences],
     false,
   );
   const selected = manualSource ? new URL(manualSource) : undefined;
   const matchesRepositoryRemote =
-    options.provider === "trivy"
+    provider === "trivy"
       ? await matchTrivyCheckout(
           repository,
           current,
           references,
           workbenchOptions,
         )
-      : await requireMatchingRepository(repository, options.provider, {
+      : await requireMatchingRepository(repository, provider, {
           ...workbenchOptions,
           signal: dependencies.signal,
           sources: ordinarySources,
@@ -1588,7 +1512,7 @@ export async function prepareLocalImport(
   let storedSources = [...references, ...ordinarySources, ...hosted];
   const [project] = hosted;
   if (
-    options.provider === "semgrep" &&
+    provider === "semgrep" &&
     !hasOrdinaryRows &&
     !ordinarySources.length &&
     hosted.length === 1 &&
@@ -1627,7 +1551,6 @@ export async function prepareLocalImport(
     current,
     options,
     context,
-    dependencies,
     matchesRepositoryRemote,
     {
       sourceRepositories: distinctSourceRepositories(storedSources),
@@ -1644,20 +1567,19 @@ function preparedLocalStorage(
   { provider, sourceKey }: NormalizedLocalImportOptions,
   {
     repository,
-    options: workbenchOptions,
-  }: Awaited<ReturnType<typeof localContext>>,
-  dependencies: LocalExternalImportDependencies,
+    options: { signal },
+    prepare,
+  }: Awaited<ReturnType<typeof localContext<"import">>>,
   matchesRepositoryRemote: boolean,
   provenance: ExternalFindingProvenance,
 ): PreparedLocalExternalImport {
-  dependencies.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   const preview = {
     ...cloneImportPreview(current),
     repository,
     source: { provider, source_key: sourceKey },
   };
-  const payload = JSON.stringify({
-    repository,
+  const store = prepare("store-external-findings", {
     provider,
     sourceKey,
     read: current.read,
@@ -1673,7 +1595,7 @@ function preparedLocalStorage(
     matchesRepositoryRemote,
     preview,
     async import() {
-      dependencies.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       const disposition = externalImportDisposition(current);
       if (disposition === "failed")
         throw new NoPublishableFindingsError(cloneImportPreview(current));
@@ -1693,45 +1615,8 @@ function preparedLocalStorage(
           counts: { created: 0, updated: 0, unchanged: 0 },
         };
       }
-      const protectedRoot = [
-        ...new Set([
-          ...workbenchOptions.protectedRoot,
-          ...(await abortable(
-            () =>
-              localGitProtectionRoots(
-                process.cwd(),
-                workbenchOptions.environment,
-                dependencies.signal,
-              ),
-            dependencies.signal,
-          )),
-        ]),
-      ];
-      requireOutputOutsideRepositories(
-        protectedRoot,
-        await abortable(
-          () =>
-            canonicalizeModelSafePath(
-              workbenchOptions.environment.CODEX_SECURITY_STATE_DIR,
-            ),
-          dependencies.signal,
-        ),
-        "runtime",
-      );
-      const result = await abortable(() => {
-        dependencies.signal?.throwIfAborted();
-        return (dependencies.runWorkbench ?? runWorkbench)(
-          { ...workbenchOptions, protectedRoot },
-          ["store-external-findings"],
-          payload,
-        );
-      }, dependencies.signal);
-      return {
-        ...summary,
-        importId: result["importId"] as string,
-        findings: result["findings"] as unknown as StoredExternalFinding[],
-        counts: result["counts"] as LocalExternalImportResult["counts"],
-      };
+      const { importId, findings, counts } = await store();
+      return { ...summary, importId, findings, counts };
     },
   };
 }
@@ -1749,17 +1634,16 @@ export async function readLocalExternalFindings(
   dependencies: LocalExternalImportDependencies,
 ) {
   dependencies.signal?.throwIfAborted();
-  if (selection.id !== undefined) requireIdentity(selection.id, "Finding id");
-  const { selectedPath, result } = await runLocalFindingWorkbench(
+  const { id } = selection;
+  if (id !== undefined) requireIdentity(id, "Finding id");
+  const { selectedPath, prepare } = await localContext(
     selection.repository,
-    "read-external-findings",
-    { id: selection.id },
     dependencies,
+    "read",
   );
-  return {
-    repository: selectedPath,
-    findings: result["findings"] as unknown as StoredExternalFinding[],
-  };
+  const read = prepare("read-external-findings", { id });
+  const { findings } = await read();
+  return { repository: selectedPath, findings };
 }
 
 /** Read the precise versions selected by the caller or captured by an earlier import. */
@@ -1768,19 +1652,18 @@ export async function selectLocalExternalFindings(
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<SelectedLocalExternalFindings> {
   const { repository, importId, findings } = selection;
-  if ((importId === undefined) === (findings === undefined))
+  let pins: LocalFindingPins;
+  if (importId !== undefined && findings === undefined)
+    pins = { importId, ifCurrent: selection.ifCurrent };
+  else if (findings !== undefined && importId === undefined)
+    pins = { findings: findings.map(({ id, version }) => ({ id, version })) };
+  else
     throw new CodexSecurityError(
       "Select one import ID or a list of versioned findings.",
     );
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "read-external-findings",
-    importId !== undefined
-      ? { importId, ifCurrent: selection.ifCurrent }
-      : { findings: findings!.map(({ id, version }) => ({ id, version })) },
-    dependencies,
-  );
-  return result as unknown as SelectedLocalExternalFindings;
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const read = prepare("read-external-findings", pins);
+  return read();
 }
 
 /** List this checkout's nonempty imports, most recent first. */
@@ -1788,30 +1671,20 @@ export async function listLocalExternalImports(
   { repository }: { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredExternalImport[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-imports",
-    {},
-    dependencies,
-  );
-  return result["imports"] as unknown as StoredExternalImport[];
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const list = prepare("list-external-imports", {});
+  return (await list()).imports;
 }
 
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
 export async function recordExternalFindingPublications(
-  input: CloudFindingDestination & {
-    repository: string;
-    entries: LocalFindingReceipt[];
-  },
+  input: PublicationReceipts & { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<void> {
   const { repository, ...receipt } = input;
-  await runLocalFindingWorkbench(
-    repository,
-    "record-external-finding-publications",
-    receipt,
-    dependencies,
-  );
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const record = prepare("record-external-finding-publications", receipt);
+  await record();
 }
 
 /** Read the destination and receipt for each acknowledged finding version. */
@@ -1819,34 +1692,45 @@ export async function listLocalFindingPublications(
   { repository, id }: { repository: string; id?: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredFindingPublication[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-finding-publications",
-    { id },
-    dependencies,
-  );
-  return result["publications"] as unknown as StoredFindingPublication[];
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const list = prepare("list-external-finding-publications", { id });
+  return (await list()).publications;
 }
 
-/** @internal Run a command against the workbench for the selected checkout. */
-async function runLocalFindingWorkbench(
-  path: string,
-  command: string,
-  selection: Record<string, unknown>,
-  dependencies: LocalExternalImportDependencies,
-) {
-  const { repository, selectedPath, options } = await localContext(
-    path,
-    dependencies,
-    "read",
-  );
-  const result = await abortable(() => {
-    dependencies.signal?.throwIfAborted();
-    return (dependencies.runWorkbench ?? runWorkbench)(
-      options,
-      [command],
-      JSON.stringify({ repository, ...selection }),
-    );
-  }, dependencies.signal);
-  return { selectedPath, result };
-}
+type PublicationReceipts = CloudFindingDestination & {
+  entries: LocalFindingReceipt[];
+};
+
+// Only pinned reads include the selection summary and any stored reader provenance.
+type FindingRows = { findings: Omit<StoredExternalFinding, "provenance">[] };
+type FindingRead =
+  | { id?: string; importId?: never; findings?: never }
+  | (LocalFindingPins & { id?: never });
+
+type LocalFindingCommands<Selection = FindingRead> = {
+  "read-external-findings": StoreCommand<
+    FindingRead,
+    Selection extends LocalFindingPins
+      ? SelectedLocalExternalFindings
+      : FindingRows
+  >;
+  "store-external-findings": StoreCommand<
+    ExternalFindings &
+      Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
+        provenance: ExternalFindingProvenance;
+      },
+    FindingRows & Pick<LocalExternalImportResult, "importId" | "counts">
+  >;
+  "list-external-imports": StoreCommand<
+    Record<string, never>,
+    { imports: StoredExternalImport[] }
+  >;
+  "record-external-finding-publications": StoreCommand<
+    PublicationReceipts,
+    { recorded: number }
+  >;
+  "list-external-finding-publications": StoreCommand<
+    { id?: string },
+    { publications: StoredFindingPublication[] }
+  >;
+};

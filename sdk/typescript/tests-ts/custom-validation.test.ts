@@ -635,8 +635,6 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -663,7 +661,6 @@ describe("custom validation", () => {
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
         {
-          python: python!,
           pluginRoot: PLUGIN_ROOT,
           environment: {
             PATH: process.env["PATH"],
@@ -700,7 +697,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {
@@ -1075,6 +1071,18 @@ describe("custom validation", () => {
       "must not be empty",
     );
     await client.close();
+  });
+
+  test("custom discovery records the digest of the workflow it reads", async () => {
+    const { sourceDigests } = await customDiscoveryPrompt(
+      PLUGIN_ROOT,
+      "security-scan",
+      true,
+    );
+    const source = "references/core-scan.md";
+    expect(sourceDigests[source]).toBe(
+      sha256(await readFile(join(PLUGIN_ROOT, source))),
+    );
   });
 
   test("a changed diff workflow requires a compatible SDK", async () => {

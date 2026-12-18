@@ -17,6 +17,7 @@ const configPath = join(process.env.CODEX_HOME, "config.toml");
 record({
   args: process.argv.slice(2),
   home: process.env.CODEX_HOME,
+  searchPath: process.env.PATH,
   credentialNames: Object.keys(process.env).filter((name) =>
     /^(OPENAI|CODEX)_API_KEY$/iu.test(name),
   ),
@@ -37,6 +38,7 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
   const events =
     process.env.SYNTHETIC_TURN_EVENTS &&
     JSON.parse(process.env.SYNTHETIC_TURN_EVENTS);
+  const errors = JSON.parse(process.env.SYNTHETIC_AUTH_ERRORS ?? "{}");
   let pending;
   for await (const line of createInterface({ input: process.stdin })) {
     let request = JSON.parse(line);
@@ -77,12 +79,21 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
       request = pending;
       pending = undefined;
     }
-    if (request.method === "initialize") {
+    const message = errors[request.method];
+    if (message) {
+      send({ id: request.id, error: { code: -32000, message } });
+    } else if (request.method === "account/read") {
+      const account = message === null ? null : { type: "apiKey" };
+      send({ id: request.id, result: { requiresOpenaiAuth: true, account } });
+    } else if (request.method === "initialize") {
       send({ id: request.id, result: {} });
     } else if (request.method === "account/login/start") {
       send({ id: request.id, result: { type: "apiKey" } });
     } else if (request.method === "config/read") {
-      send({ id: request.id, result: { layers: [] } });
+      const result = process.env.SYNTHETIC_CONFIG_RESPONSE
+        ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
+        : { config: {}, layers: [] };
+      send({ id: request.id, result });
     } else if (request.method === "experimentalFeature/list") {
       send({
         id: request.id,
@@ -95,6 +106,9 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         },
       });
     } else if (request.method === "thread/start") {
+      if (process.env.SYNTHETIC_EXIT_AT_THREAD !== undefined) {
+        process.exit(Number(process.env.SYNTHETIC_EXIT_AT_THREAD));
+      }
       send({
         id: request.id,
         result: {

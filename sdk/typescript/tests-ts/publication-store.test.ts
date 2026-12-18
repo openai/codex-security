@@ -21,7 +21,8 @@ import { prepareScanPublication } from "../src/publication.js";
 import type { PublishedScanIssue } from "../src/publish.js";
 import * as runtime from "../src/runtime.js";
 import type { FindingsDocument } from "../src/models.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { nodeCommand, runCommand } from "./support/shell.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { sha256 } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import {
@@ -30,7 +31,7 @@ import {
   seedPublicationScan,
 } from "./support/publication-history.js";
 import { reseal } from "./support/sealed-scan.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
 const scanId = "22222222-2222-4222-8222-222222222222";
 const options = {
@@ -38,9 +39,7 @@ const options = {
   teamId: "team-example",
   projectId: "project-example",
 } as const;
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("publication-store-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "publication-store-");
 
 async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
   const history = await publicationHistory(
@@ -112,6 +111,31 @@ test("inspection reads uncheckpointed receipts from native paths without tempora
   }
 });
 
+test("inspection rejects unusable issue identities from earlier publications", async () => {
+  const f = await fixture();
+  const issue = f.issue(0);
+  issue.url = "https://app.linear.app/example/issue/EXAMPLE-1";
+  await f.record([issue]);
+  expect(await f.inspect()).toEqual([issue]);
+  for (const [identifier, url] of [
+    ["not-an-issue", null],
+    [issue.issueIdentifier, "invalid:untrusted"],
+    [issue.issueIdentifier, "https://example.invalid/example/issue/EXAMPLE-1"],
+    [issue.issueIdentifier, "https://linear.app/example/issue/invalid"],
+    [issue.issueIdentifier, "https://app.linear.app/example/issue/EXAMPLE-2"],
+    [issue.issueIdentifier, "https://linear.app/example/issue/EXAMPLE-2"],
+  ] as const) {
+    f.sql(
+      "UPDATE finding_issue_receipts SET external_id = ?, external_url = ?",
+      identifier,
+      url,
+    );
+    await expect(f.inspect()).rejects.toThrow(
+      "invalid persisted Linear publication records",
+    );
+  }
+});
+
 test("resealing a finding cannot replace the manifest recorded at scan completion", async () => {
   const f = await fixture();
   const digest =
@@ -142,13 +166,10 @@ async function emptyDatabase() {
   return f;
 }
 
-test("inspection cancellation reaches interpreter discovery and the workbench", async () => {
+test("inspection cancellation reaches the workbench", async () => {
   const f = await emptyDatabase();
   const controller = new AbortController();
   const reason = new Error("Canceled during inspection");
-  using python = spyOn(runtime, "resolvePluginPython").mockResolvedValue(
-    "unused",
-  );
   using _workbench = spyOn(runtime, "runWorkbench").mockImplementation(
     async ({ signal }) => {
       controller.abort(reason);
@@ -159,7 +180,7 @@ test("inspection cancellation reaches interpreter discovery and the workbench", 
   await expect(
     inspectPublicationStore(f.publication, f.environment, controller.signal),
   ).rejects.toBe(reason);
-  expect(python.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
+  expect(_workbench.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
 });
 
 test("the workbench must acknowledge the selected occurrence, destination and accepted issue", async () => {
@@ -173,10 +194,6 @@ test("the workbench must acknowledge the selected occurrence, destination and ac
     findingCount: 1,
     receipts: [receipt],
   };
-  using _runtime = spyOn(runtime, "resolveWorkbenchRuntime").mockResolvedValue([
-    "unused",
-    PLUGIN_ROOT,
-  ]);
   using workbench = spyOn(runtime, "runWorkbench");
   const invalid = "invalid persisted Linear publication records";
   for (const patch of [
@@ -419,6 +436,13 @@ test("a partial selection still requires every sealed occurrence in local histor
   expect(f.sql("SELECT external_id FROM finding_issue_receipts")).toEqual([
     { external_id: first.issueIdentifier },
   ]);
+  // A damaged index can repeat one occurrence in place of its missing sibling.
+  f.sql("ALTER TABLE finding_occurrences RENAME TO remaining");
+  f.sql(`CREATE TABLE finding_occurrences AS
+    SELECT * FROM remaining UNION ALL SELECT * FROM remaining`);
+  await expect(f.inspect(selected)).rejects.toThrow(
+    "do not exactly match local",
+  );
 });
 
 test("a conflicting second issue rolls back the first accepted receipt", async () => {
@@ -436,3 +460,75 @@ test("a conflicting second issue rolls back the first accepted receipt", async (
   ).rejects.toThrow("already associated with another finding");
   expect(await f.inspect()).toEqual([]);
 });
+
+test.skipIf(process.platform !== "linux")(
+  "bundled Node publishes only matching history and reads older Linear receipts",
+  async () => {
+    const f = await fixture({ databaseVersion: 47 });
+    const old = f.issue(0);
+    const issue = f.issue(1);
+    f.sql(
+      `INSERT INTO finding_publications
+      (scan_id,finding_id,occurrence_id,destination_type,team_id,project_id,external_id,external_url,created_at)
+      VALUES (?, ?, ?, 'linear', ?, ?, ?, ?, '2026-08-01T00:00:00Z')`,
+      scanId,
+      old.findingId,
+      old.occurrenceId,
+      options.teamId,
+      options.projectId,
+      old.issueIdentifier,
+      old.url!,
+    );
+    const module = await buildNodeModule("src/publication-store.ts");
+    const node = nodeCommand().command;
+    const run = async (checks: string) => {
+      const result = await runCommand(
+        node,
+        [
+          "--input-type=module",
+          "-e",
+          `
+        import { strict as assert } from 'node:assert';
+        import { inspectPublicationStore, preparePublicationStore, recordPublishedIssues } from ${JSON.stringify(module)};
+        const { publication, old, issue } = ${JSON.stringify({ publication: f.publication, old, issue })};
+        const inspect = (selected = publication) => inspectPublicationStore(selected, process.env);
+        const record = (issues, keys) => recordPublishedIssues(publication, issues, process.env, keys);
+        ${checks}
+      `,
+        ],
+        {
+          timeout: 120_000,
+          env: { ...f.environment, PATH: "" },
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+    };
+    const before = await readFile(f.databasePath);
+    await run("assert.deepEqual(await inspect(), [old]);");
+    expect(await readFile(f.databasePath)).toEqual(before);
+    await run(`
+      await preparePublicationStore(publication, process.env);
+      await assert.rejects(record([issue, {...issue, issueIdentifier: old.issueIdentifier}]), /already associated/);
+      assert.deepEqual(await inspect(), [old]);
+      assert.deepEqual(await record([issue], new Set([issue.issueIdentifier])), [issue]);
+      assert.deepEqual(await record([issue]), [issue]);
+      assert.deepEqual(await inspect(), [old,issue]);
+    `);
+    expect(await f.inspect()).toEqual([old, issue]);
+    expect(
+      f.sql("SELECT handoff_only FROM finding_issue_receipts ORDER BY id"),
+    ).toEqual([{ handoff_only: 0 }, { handoff_only: 0 }]);
+    f.sql("UPDATE scans SET seal_manifest_digest = 'changed'");
+    await run(
+      "await assert.rejects(record([issue]), /manifest changed after completion/);",
+    );
+    f.sql(
+      "UPDATE scans SET seal_manifest_digest = ?",
+      "sha256:" +
+        sha256(await readFile(join(f.scanDirectory, "scan-manifest.json"))),
+    );
+    f.sql("DELETE FROM finding_occurrences WHERE id=?", issue.occurrenceId);
+    await run(`await assert.rejects(inspect({...publication,issues:publication.issues.slice(0,1)}),
+      /do not exactly match local Codex Security scan history/);`);
+  },
+);

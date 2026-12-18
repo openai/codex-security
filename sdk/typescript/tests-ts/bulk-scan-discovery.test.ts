@@ -1,4 +1,12 @@
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterEach, describe, expect, mock, test } from "bun:test";
@@ -23,9 +31,7 @@ function page(names: string[], next: string | null = null) {
     nodes: names.map((nameWithOwner) => ({
       nameWithOwner,
       pushedAt: "2026-07-20T00:00:00Z",
-      defaultBranchRef: { target: { oid: REVISION } } as {
-        target: { oid: string };
-      } | null,
+      defaultBranchRef: { target: { oid: REVISION } },
     })),
     pageInfo: { hasNextPage: next !== null, endCursor: next },
   };
@@ -36,7 +42,8 @@ function wizard(root: string, firstPage = page(["personal/one"])) {
     Response.json([{ login: "acme" }]),
   );
   const repositories = mock(
-    (_query: string, _owner: string, _cursor: string | null) => firstPage,
+    (_query: string, _owner: string, _cursor: string | null): unknown =>
+      firstPage,
   );
   const createGitHub = mock(
     async (_host: string) =>
@@ -115,7 +122,7 @@ function wizard(root: string, firstPage = page(["personal/one"])) {
 }
 
 describe("bulk scan repository discovery", () => {
-  test("queries owned active repositories of all visibilities and stops after the cutoff page", async () => {
+  test("lists each active owned repository once across pages up to the cutoff", async () => {
     const root = await temporaryDirectory();
     const {
       dependencies,
@@ -136,13 +143,20 @@ describe("bulk scan repository discovery", () => {
         : Response.json([{ login: "team" }]),
     );
     choices.push("team");
-    const first = page(["team/empty", "team/one"], "next-repositories");
-    first.nodes[0]!.defaultBranchRef = null;
-    const second = page(["team/two", "team/old"], "too-old");
-    second.nodes[0]!.pushedAt = "2026-04-23T12:00:00Z";
-    second.nodes[1]!.pushedAt = "2026-04-23T11:59:59Z";
+    const first = page(["team/one"], "next-repositories");
+    const node = first.nodes[0]!;
+    const sparse = [
+      null,
+      { ...node, defaultBranchRef: null },
+      { ...node, nameWithOwner: "team/undated", pushedAt: null },
+      { ...node, defaultBranchRef: { target: null } },
+    ];
+    const second = page(["team/ONE", "team/two", "team/old"], "too-old");
+    second.nodes[0]!.defaultBranchRef.target.oid = "b".repeat(40);
+    second.nodes[1]!.pushedAt = "2026-04-23T12:00:00Z";
+    second.nodes[2]!.pushedAt = "2026-04-23T11:59:59Z";
     repositories
-      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => ({ ...first, nodes: [...sparse, node] }))
       .mockImplementationOnce(() => second);
     dependencies.githubHost = "github.acme.example";
     const result = await runBulkScanWizard(dependencies);
@@ -169,13 +183,22 @@ describe("bulk scan repository discovery", () => {
       githubHost: "github.acme.example",
     });
     const csv = await readFile(result!.inputPath, "utf8");
-    expect(csv).toContain(
+    expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
-    );
-    expect(csv).toContain("team--two");
-    expect(csv).not.toContain("empty");
-    expect(csv).not.toContain("old");
+      `team--two,https://github.acme.example/team/two.git,${REVISION}`,
+    ]);
     expect(messages.join("")).toContain("Found 2 repositories");
+  });
+
+  test("rejects an absent repository list before writing a partial inventory", async () => {
+    const root = await temporaryDirectory();
+    const { dependencies, repositories } = wizard(root);
+    repositories.mockReturnValueOnce(page(["acme/one"], "next"));
+    repositories.mockReturnValueOnce({ ...page([]), nodes: null });
+    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+      "GitHub could not list repositories",
+    );
+    expect(await readdir(root)).toEqual([]);
   });
 
   test("queries the personal account directly when it has no organizations", async () => {
@@ -274,20 +297,66 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
-  test("rejects an existing scan without replacing its inventory", async () => {
-    const root = await temporaryDirectory();
-    const output = join(root, "existing-results");
-    const inventory = join(output, "repositories.csv");
-    await mkdir(output);
-    await writeFile(inventory, "do not overwrite\n");
-    const { dependencies, prompt } = wizard(root);
-    prompt.input = async () => "./existing-results";
+  test.each(["repositories.csv", "manifest.json", "results.jsonl"])(
+    "rejects an existing scan containing %s",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const output = join(root, "existing-results");
+      const inventory = join(output, name);
+      await mkdir(output);
+      await writeFile(inventory, "do not overwrite\n");
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => "./existing-results";
 
-    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
-      "already contains a repository list or scan",
-    );
-    expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
-  });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "already contains a repository list or scan",
+      );
+      expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "writes the inventory under the physical parent of an output alias",
+    async () => {
+      const root = await realpath(await temporaryDirectory());
+      const parent = join(root, "physical");
+      await mkdir(join(parent, "child"), { recursive: true });
+      await symlink(join(parent, "child"), join(root, "alias"));
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => "alias/../campaign";
+      const result = await runBulkScanWizard(dependencies);
+      expect(result?.inputPath).toBe(
+        join(parent, "campaign", "repositories.csv"),
+      );
+      expect(await readFile(result!.inputPath, "utf8")).toContain(REVISION);
+      await expect(lstat(join(root, "campaign"))).rejects.toHaveProperty(
+        "code",
+        "ENOENT",
+      );
+    },
+  );
+
+  test.each([
+    ["missing", [null]],
+    ["empty", [""]],
+    ["cyclic", ["first", "second", "first"]],
+  ] as const)(
+    "stops before writing an inventory when the repository cursor is %s",
+    async (_, cursors) => {
+      const root = await temporaryDirectory();
+      const { dependencies, repositories } = wizard(root);
+      for (const endCursor of cursors)
+        repositories.mockReturnValueOnce({
+          ...page(["acme/one"]),
+          pageInfo: { hasNextPage: true, endCursor },
+        });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "GitHub returned invalid repository pagination",
+      );
+      expect(repositories).toHaveBeenCalledTimes(cursors.length);
+      expect(await readdir(root)).toEqual([]);
+    },
+  );
 
   test("requires an interactive terminal and honors cancellation", async () => {
     const root = await temporaryDirectory();

@@ -12,6 +12,8 @@ import {
   unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import hostedContract from "../schemas/hosted-scan-v2.fixture.json" with { type: "json" };
@@ -33,6 +35,7 @@ import {
 import * as hostedScan from "../src/hosted-scan.js";
 import * as ownerSuggestions from "../src/suggest-owners.js";
 import {
+  ScanExecutionError,
   ScanExecutionEventSchema,
   ScanExecutionResultSchema,
   type ScanExecutionEvent,
@@ -47,23 +50,19 @@ import {
   sdkNodeSearchPath,
 } from "../src/runtime.js";
 import { readSavedScanLifecycle } from "../src/saved-scan-bootstrap.js";
-import { useTestPython } from "./support/python.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
-  createApiTestFixtures,
+  useTestDirectory,
   removeTemporaryDirectory,
 } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
-import { nodeCommand, writeSource } from "./support/shell.js";
+import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
-const pythonExecutable = useTestPython();
-
 const { severityRubric } = hostedContract.run.params;
-const { cleanup, temporaryDirectory } = createApiTestFixtures("hosted-scan-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "hosted-scan-");
 
 test("a canceled owner stage preserves the sealed base scan", async () => {
   const controller = new AbortController();
@@ -196,11 +195,80 @@ function draftExecutor(
   };
 }
 
+test.skipIf(process.platform !== "linux")(
+  "the bundled Node host can seal and reopen a fresh scan without Python",
+  async () => {
+    const input = await fixture();
+    const home = await temporaryDirectory();
+    await symlink("/usr/bin/git", join(home, "git"));
+    const entry = await buildNodeModule("src/hosted-scan-protocol.ts");
+    const program = `import { runHostedScanProtocol } from ${JSON.stringify(pathToFileURL(entry).href)};
+process.exitCode = await runHostedScanProtocol(process.stdin, process.stdout);`;
+    const env = { HOME: home, PATH: home, TMPDIR: process.env["TMPDIR"] };
+    const node = nodeCommand().command;
+    const { messages, code, stderr } = await runHostCli(
+      node,
+      ["--input-type=module", "--eval", program],
+      { id: "run", method: "run", params: input },
+      async (message, send) => {
+        if (message.method !== "execution.run") return;
+        expect(message.params.runtime.environment.PYTHON).toBeUndefined();
+        await writeDraft(message.params);
+        send({ id: message.id, result: receipt(message.params) });
+      },
+      { env },
+    );
+    expect(code, stderr || JSON.stringify(messages.at(-1))).toBe(0);
+    const { status, scanId } = messages.at(-1).result;
+    expect(status).toBe("completed");
+    const lookup = await buildNodeModule("src/saved-scan-bootstrap.ts");
+    const reopen = `import { savedScanWorkbench } from ${JSON.stringify(pathToFileURL(lookup).href)};
+const [pluginRoot, currentDirectory, scanId] = process.argv.slice(1);
+const run = await savedScanWorkbench(scanId, { environment: process.env, pluginRoot, currentDirectory });
+console.log((await run(["get-scan", "--scan-id", scanId])).scan.scanId);`;
+    const saved = await runCommand(
+      node,
+      [
+        "--input-type=module",
+        "--eval",
+        reopen,
+        PLUGIN_ROOT,
+        input.repository,
+        scanId,
+      ],
+      {
+        env: { ...env, CODEX_SECURITY_STATE_DIR: input.stateDirectory },
+        timeout: 30000,
+      },
+    );
+    expect(saved.status, saved.stderr).toBe(0);
+    expect(saved.stdout.trim()).toBe(scanId);
+  },
+  90000,
+);
+
 function noExecution() {
   return { run: mock(rejecting("must not execute")) };
 }
 
 const cleanupFailureMessage = "Synthetic hosted cleanup failed";
+
+function abortOnFailedLifecycle(controller: AbortController) {
+  const run = CodexSecurity.prototype.run;
+  return spyOn(CodexSecurity.prototype, "run").mockImplementation(function (
+    this: CodexSecurity,
+    repository,
+    options,
+  ) {
+    return run.call(this, repository, {
+      ...options,
+      onLifecycle(scan) {
+        // Simulate a hosted wrapper that never receives the terminal lifecycle.
+        if (scan.status === "failed") controller.abort();
+      },
+    });
+  });
+}
 
 function failHostedCleanup() {
   const close = CodexSecurity.prototype.close;
@@ -291,6 +359,11 @@ const sealedScopes = [
       "service-b",
       "~",
     ],
+  },
+  {
+    name: "a folder and a file in that folder",
+    paths: ["service-a", "service-a/index.ts"],
+    files: [],
   },
   ...(process.platform === "win32"
     ? []
@@ -485,7 +558,7 @@ test("hosted execution preserves inspected runtime tool paths", async () => {
         : await sdkNodeSearchPath([input.repository]),
     );
     expect(isAbsolute(environment["CODEX_SECURITY_GIT"] ?? "")).toBe(true);
-    expect(isAbsolute(environment["PYTHON"] ?? "")).toBe(true);
+    expect(environment["CODEX_SECURITY_PYTHON_COMMAND"]).toBeUndefined();
   } finally {
     if (previousPath === undefined) delete process.env["PATH"];
     else process.env["PATH"] = previousPath;
@@ -495,7 +568,9 @@ test("hosted execution preserves inspected runtime tool paths", async () => {
 test("cancellation before or during checkout verification precedes invalid targets, after input validation", async () => {
   const params = await fixture();
   const executor = noExecution();
-  const reason = new Error("Host canceled preparation");
+  const reason = new ScanExecutionError(
+    receipt({ requestId: "prior" }, { status: "acceptance_unknown" }),
+  );
   const signal = AbortSignal.abort(reason);
   for (const [path, during] of [
     ["missing", true],
@@ -516,6 +591,16 @@ test("cancellation before or during checkout verification precedes invalid targe
       name: "InvalidTargetError",
     });
   }
+  const timeout = new DOMException("Checkout deadline expired", "TimeoutError");
+  expect(
+    await runHostedScan(params, {
+      executor,
+      signal: AbortSignal.abort(timeout),
+    }),
+  ).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining(timeout.message),
+  });
   await expect(
     runHostedScan({ ...params, revision: "invalid" }, { executor, signal }),
   ).rejects.toMatchObject({ name: "ZodError" });
@@ -563,6 +648,7 @@ test("the protocol rejects the entire selection with a typed reason before execu
     ["scope_syntax", [...syntax, "../escape"]],
     ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
+    ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
@@ -582,7 +668,10 @@ test.each(["missing", "invalid"] as const)(
   "a completed model turn with %s artifacts fails the scan",
   async (artifacts) => {
     const usage = { input_tokens: 123, output_tokens: 7 };
+    const controller = new AbortController();
+    using _cancel = abortOnFailedLifecycle(controller);
     const result = await runHostedScan(await fixture(), {
+      signal: controller.signal,
       executor: {
         async run(request) {
           if (artifacts === "invalid") {
@@ -597,7 +686,11 @@ test.each(["missing", "invalid"] as const)(
         },
       },
     });
-    expect(result.status).toBe("failed");
+    expect(controller.signal.aborted).toBe(true);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: expect.not.stringContaining("scan was interrupted"),
+    });
     expect(result.artifacts).toEqual([]);
     expect(result.execution).toMatchObject({
       status: "completed",
@@ -622,25 +715,47 @@ test("sealed review with follow-up diagnostics remains completed", async () => {
   );
 });
 
-test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
+test.each([
+  "scan-manifest.json",
+  "findings.json",
+  "artifacts/evidence.txt",
+  "checkpoint",
+])(
   "changed bytes in %s cannot produce a completed hosted receipt",
-  async (path) => {
+  async (artifact) => {
+    let path: string = artifact;
+    const controller = new AbortController();
     const original = CodexSecurity.prototype.run;
     using _swap = spyOn(CodexSecurity.prototype, "run").mockImplementation(
       async function (this: CodexSecurity, ...args) {
         const validated = await original.apply(this, args);
-        await appendFile(join(validated.scanDir, path), "\n");
+        if (artifact === "checkpoint") {
+          path = Object.keys(
+            validated.manifest.scan["preservedSources"] ?? {},
+          ).find((name) => name.startsWith("checkpoints/"))!;
+          const file = join(validated.scanDir, path);
+          const draft = await readJson<Record<string, unknown>>(file);
+          await writeJson(file, {
+            ...draft,
+            scanId: "22222222-2222-4222-8222-222222222222",
+          });
+        } else await appendFile(join(validated.scanDir, path), "\n");
+        // The first seal mismatch should surface before a later file is read.
+        if (path === "artifacts/evidence.txt")
+          await unlink(join(validated.scanDir, "report.md"));
+        if (path === "findings.json") controller.abort();
         return validated;
       },
     );
     const result = await runHostedScan(await fixture(), {
+      signal: controller.signal,
       executor: {
         async run(request) {
           const evidence = "artifacts/evidence.txt";
           writeSource(
             request.runtime.outputDirectory,
             evidence,
-            "scan evidence",
+            "scan evidence".repeat(8192),
           );
           await writeDraft(request, [evidence]);
           return receipt(request);
@@ -684,10 +799,13 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string) {
+    draft(threadId?: string, parentThreadId?: string) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
-        _meta: { "openai/threadId": threadId },
+        _meta: {
+          "openai/threadId": threadId,
+          "x-codex-turn-metadata": { parent_thread_id: parentThreadId },
+        },
         arguments: {
           scanId,
           findings: [],
@@ -717,16 +835,13 @@ test.each([false, true])(
         async run(request) {
           if (prebound) {
             const { pluginRoot, environment } = request.runtime;
-            await runWorkbench(
-              { pluginRoot, environment, python: pythonExecutable()! },
-              [
-                "set-scan-thread",
-                "--scan-id",
-                request.scanId,
-                "--thread-id",
-                owner,
-              ],
-            );
+            await runWorkbench({ pluginRoot, environment }, [
+              "set-scan-thread",
+              "--scan-id",
+              request.scanId,
+              "--thread-id",
+              owner,
+            ]);
           } else {
             await using unrelated = await hostedDraftTool(request, {
               CODEX_SECURITY_SCAN_ID: "other-scan",
@@ -737,6 +852,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
+            expect(await tool.draft("subagent", owner)).toMatchObject({
+              isError: true,
+            });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -754,7 +872,10 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(owner);
+          const saved = await tool.draft(
+            owner,
+            prebound ? "supervisor" : undefined,
+          );
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
@@ -856,6 +977,63 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
   ).rejects.toMatchObject({ reason: "scope_syntax" });
   expect(rejected.run).not.toHaveBeenCalled();
 });
+
+test("a path only present on disk cannot enter the frozen scope", async () => {
+  const input = await fixture();
+  const path = "service-a/local.ts";
+  await appendFile(join(input.repository, path), "untracked");
+  expect(
+    await protocolError({ ...input, scope: { paths: ["service-a", path] } }),
+  ).toMatchObject({
+    data: { reason: "scope_missing" },
+  });
+});
+
+test("hosted scans preserve a worktree prepared before execution", async () => {
+  const input = await fixture();
+  await appendFile(join(input.repository, "yarn.lock"), "# setup\n");
+  const result = await runHostedScan(input, { executor: draftExecutor() });
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  const manifest = await readJson(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(manifest).toMatchObject({
+    scan: {
+      target: {
+        kind: "git_worktree",
+        revision: input.revision,
+        snapshotDigest: expect.any(String),
+      },
+    },
+  });
+});
+
+test.each(["repository", "prepared path", "diff"])(
+  "a tracked edit at unchanged HEAD blocks only a committed diff (%s)",
+  async (checkout) => {
+    const input = await fixture();
+    if (checkout === "prepared path")
+      await appendFile(join(input.repository, "service-a/index.ts"), "setup");
+    else delete input.scope;
+    if (checkout === "diff") {
+      input.baseRevision = input.revision;
+      git(input.repository, "commit", "--allow-empty", "-qm", "next");
+      input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    const result = await runHostedScan(input, {
+      executor: draftExecutor(() =>
+        appendFile(join(input.repository, "service-a/index.ts"), "changed"),
+      ),
+    });
+    if (checkout === "diff") {
+      expect(result.status).toBe("failed");
+      expect(result.artifacts).toEqual([]);
+    } else {
+      expect(result.status, JSON.stringify(result)).toBe("completed");
+      expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
+    }
+  },
+);
 
 test("a changed checkout cannot produce accepted completed output", async () => {
   const input = await fixture();
@@ -1035,6 +1213,14 @@ test.each(["paths", "diff", "cancel"])(
           for (const event of [
             progressEvent,
             reviewProgressEvent,
+            {
+              type: "progress",
+              progress: {
+                phase: "discovery",
+                filesCompleted: 3,
+                filesTotal: 2,
+              },
+            },
             { invalid: true },
           ])
             send({
@@ -1110,7 +1296,11 @@ test.each(["paths", "diff", "cancel"])(
     expect(
       messages
         .filter((message) => message.method === "scan.progress")
-        .some((message) => message.params.event.invalid),
+        .some(
+          ({ params: { event } }) =>
+            event.invalid ||
+            event.progress?.filesCompleted > event.progress?.filesTotal,
+        ),
     ).toBe(false);
     if (cancel) {
       expect(response.result).not.toHaveProperty("severityRubric");
@@ -1182,6 +1372,23 @@ test("empty or root-mixed explicit scopes fail instead of broadening", () => {
     "\uE000",
     "\u{10000}",
   ]);
+});
+
+test("the retained receipt is independent of the executor’s mutable reply", async () => {
+  const input = await fixture();
+  const reply = receipt({ requestId: "pending" });
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        await writeDraft(request);
+        reply.requestId = request.requestId;
+        return reply;
+      },
+    },
+  });
+  expect(result.status).toBe("completed");
+  reply.sessionId = "changed";
+  expect(result.execution?.sessionId).toBe("host-session");
 });
 
 test("standalone SDK forwards progress, isolates observer errors and defaults to full scan", async () => {
@@ -1317,7 +1524,12 @@ test.each([
       scanId,
       status: scanStatus === "canceled" ? "canceled" : "failed",
     });
-    expect(await telemetry(input)).toMatchObject({
+    const finished = await telemetry(input);
+    expect(run.mock.calls[0]![0].runtime.requestMetadata).not.toHaveProperty(
+      "codex_security_provider",
+    );
+    expect(finished).not.toHaveProperty("providerFamily");
+    expect(finished).toMatchObject({
       outcome: scanStatus === "acceptance_unknown" ? "unresolved" : scanStatus,
       failureCategory: scanStatus === "canceled" ? "canceled" : "execution",
       measurement: {
@@ -1331,6 +1543,13 @@ test.each([
 test("failed hosted config preparation removes its temporary runtime home", async () => {
   const input = await fixture();
   const executor = noExecution();
+  const controller = new AbortController();
+  const run = CodexSecurity.prototype.run;
+  using _cancel = spyOn(CodexSecurity.prototype, "run").mockImplementation(
+    function (this: CodexSecurity, ...args) {
+      return run.apply(this, args).finally(() => controller.abort());
+    },
+  );
   let runtimeHome: string | undefined;
   const writeConfig = spyOn(config, "writeCodexConfig").mockImplementation(
     async (path) => {
@@ -1339,7 +1558,10 @@ test("failed hosted config preparation removes its temporary runtime home", asyn
     },
   );
   try {
-    const result = await runHostedScan(input, { executor });
+    const result = await runHostedScan(input, {
+      executor,
+      signal: controller.signal,
+    });
     expect(result).toMatchObject({
       status: "failed",
       error: "Synthetic hosted config preparation failed",
@@ -1446,7 +1668,6 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
 async function hostedHistory(input: HostedScanInput, scanId: string) {
   return runWorkbench(
     {
-      python: pythonExecutable()!,
       pluginRoot: PLUGIN_ROOT,
       environment: {
         PATH: process.env["PATH"],
@@ -1499,19 +1720,31 @@ test.each([false, true])(
   },
 );
 
+test("an executor failure preserves a cancellation committed by the workbench", async () => {
+  const input = await fixture();
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        const { pluginRoot, environment } = request.runtime;
+        await runWorkbench({ pluginRoot, environment }, [
+          "cancel-scan",
+          "--scan-id",
+          request.scanId,
+        ]);
+        return receipt(request, { status: "failed" });
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "canceled",
+    execution: { status: "failed" },
+  });
+});
+
 test("a late cancel preserves a previously committed hosted failure", async () => {
   const input = await fixture();
   const controller = new AbortController();
-  const run = CodexSecurity.prototype.run;
-  using _cancel = spyOn(CodexSecurity.prototype, "run").mockImplementation(
-    async function (this: CodexSecurity, ...args) {
-      try {
-        return await run.apply(this, args);
-      } finally {
-        controller.abort();
-      }
-    },
-  );
+  using _cancel = abortOnFailedLifecycle(controller);
   const result = await runHostedScan(input, {
     signal: controller.signal,
     executor: {
@@ -1523,6 +1756,11 @@ test("a late cancel preserves a previously committed hosted failure", async () =
     status: "failed",
     execution: { status: "failed", message: "Recorded failure" },
   });
+  expect(controller.signal.aborted).toBe(true);
+  expect(await telemetry(input)).toMatchObject({
+    outcome: "failed",
+    failureCategory: "execution",
+  });
   const history = await hostedHistory(input, result.scanId!);
   expect(history["scan"]).toMatchObject({
     scanId: result.scanId,
@@ -1531,17 +1769,22 @@ test("a late cancel preserves a previously committed hosted failure", async () =
 });
 
 test.each([
-  { status: "completed" as const, sessionId: "known-session" },
-  { status: "failed" as const, sessionId: undefined },
+  { status: "completed" as const, sessionId: "known-session", mutate: false },
+  { status: "failed" as const, sessionId: undefined, mutate: false },
+  { status: "completed" as const, sessionId: "known-session", mutate: true },
 ])(
-  "$status mismatched execution receipts are retained without accounting or retry",
-  async ({ status, sessionId }) => {
+  "$status mismatched execution receipts (mutate request: $mutate) are retained without accounting or retry",
+  async ({ status, sessionId, mutate }) => {
     const input = await fixture();
     const usage = { input_tokens: 9, output_tokens: 1 };
     const executor = {
-      run: mock(async () =>
-        receipt({ requestId: "other-request" }, { status, sessionId, usage }),
-      ),
+      run: mock(async (request: ScanExecutionRequest) => {
+        if (mutate) request.requestId = "other-request";
+        return receipt(
+          { requestId: "other-request" },
+          { status, sessionId, usage },
+        );
+      }),
     };
     const result = await runHostedScan(input, { executor });
     expect(executor.run).toHaveBeenCalledTimes(1);
@@ -1718,15 +1961,11 @@ test("standalone SDK rejects local scan options and configuration before dispatc
 });
 
 test("ordinary SDK rejects the removed hosted option instead of using local inference", async () => {
-  const client = new CodexSecurity();
-  try {
-    await expect(
-      client.run("unused-repository", {
-        // @ts-expect-error Legacy JavaScript callers must fail before local inference.
-        hosted: {},
-      }),
-    ).rejects.toThrow("Use runHostedScan with an executor");
-  } finally {
-    await client.close();
-  }
+  await using client = new CodexSecurity();
+  await expect(
+    client.run("unused-repository", {
+      // @ts-expect-error Legacy JavaScript callers must fail before local inference.
+      hosted: {},
+    }),
+  ).rejects.toThrow("Use runHostedScan with an executor");
 });

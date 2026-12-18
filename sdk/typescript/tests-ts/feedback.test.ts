@@ -14,11 +14,10 @@ import {
 } from "../src/version.js";
 import { throwing } from "./support/errors.js";
 import { feedbackServer } from "./support/feedback-server.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSessionEvents } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("feedback-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "feedback-");
 
 const cutoff = "2026-08-21T12:02:00Z";
 const scan = {
@@ -231,6 +230,32 @@ test.each([
   },
 );
 
+test("preserves a final diagnostic after the reply stream closes early", async () => {
+  const { options } = await setup();
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null,
+    signalCode: null,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill: () => {
+      child.stderr.destroy();
+      child.emit("close", 1, null);
+      return true;
+    },
+  });
+  child.stdin.once("data", () => {
+    child.stdout.end();
+    setImmediate(() => child.stderr.end(diagnostic));
+  });
+  await expect(
+    sendFeedback(
+      options,
+      () => child as unknown as ChildProcessWithoutNullStreams,
+    ),
+  ).rejects.toMatchObject({ message: diagnostic });
+});
+
 for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
   test(`stdin failure case ${index + 1} preserves ${stderr ? "stderr through cleanup" : "the transport error without stderr"}`, async () => {
     const context = await setup();
@@ -239,6 +264,8 @@ for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
     const split = bytes.indexOf(0xc3) + 1;
     let closed = false;
     const child = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      signalCode: null,
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
@@ -317,4 +344,23 @@ test("canceling an upload closes the active server and deletes its attached logs
   );
   await expect(pending).rejects.toBe(reason);
   expect((await receipt()).logs).toHaveLength(1);
+});
+
+test("feedback checks the same mixed-case home as login and rejects invalid preferences", async () => {
+  const { environment, options } = await setup();
+  const { CODEX_HOME, ...rest } = environment;
+  await mkdir(CODEX_HOME);
+  const send = () =>
+    sendFeedback(
+      { ...options, environment: { ...rest, Codex_Home: CODEX_HOME } },
+      throwing("Must not start Codex"),
+    );
+  await writeFile(join(CODEX_HOME, "config.toml"), "feedback.enabled=false");
+  await expect(send()).rejects.toThrow("disabled by configuration");
+  await writeFile(join(CODEX_HOME, "config.toml"), 'feedback.enabled="false"');
+  await expect(send()).rejects.toThrow("must be a boolean");
+  for (const config of ["feedback = false", "feedback = 2026-01-01"]) {
+    await writeFile(join(CODEX_HOME, "config.toml"), config);
+    await expect(send()).rejects.toThrow("feedback.enabled = false");
+  }
 });

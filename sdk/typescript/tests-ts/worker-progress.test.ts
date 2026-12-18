@@ -1,8 +1,56 @@
 import { expect, test } from "bun:test";
+import { ScanExecutionEventSchema } from "../src/scan-executor.js";
 import {
+  formatScanProgressCount,
+  scanPhaseLabel,
+  scanPhaseSchema,
+  type ScanProgress,
   scanProgressUpdatesFromEvent,
   workerStatusFromEvent,
 } from "../src/worker-progress.js";
+
+test("each scan and worker phase has a visible progress label", () => {
+  for (const phase of [
+    ...scanPhaseSchema.options,
+    "ranking",
+    "file_review",
+  ] as const) {
+    expect(scanPhaseLabel(phase)).toMatch(/\S/u);
+  }
+});
+
+test("file counts stay visible until there are review items", () => {
+  const progress: ScanProgress = {
+    phase: "discovery",
+    filesCompleted: 0,
+    filesTotal: 1_234,
+  };
+  expect(formatScanProgressCount(progress, "phase")).toBe(
+    "1,234 files inventoried",
+  );
+  progress.reviewItems = { completed: 0, total: 0 };
+  progress.filesTotal = 0;
+  expect(formatScanProgressCount(progress, "component")).toBe("0 files");
+  progress.filesTotal = 1;
+  expect(formatScanProgressCount(progress, "phase")).toBe("1 file inventoried");
+  expect(formatScanProgressCount(progress, "status")).toBe("File inventory: 1");
+  expect(formatScanProgressCount(progress, "component")).toBe("—/1 files");
+  progress.filesCompleted = 1;
+  expect(formatScanProgressCount(progress, "status")).toBe("Files: 1/1");
+});
+
+test("pending reviews take precedence over completed files", () => {
+  const progress = {
+    phase: "validation" as const,
+    filesCompleted: 10,
+    filesTotal: 10,
+    reviewItems: { completed: 0, total: 3 },
+  };
+  expect(formatScanProgressCount(progress, "status")).toBe("Reviews: 0/3");
+  expect(formatScanProgressCount(progress, "phase")).toBe("0/3 reviews");
+  progress.reviewItems.completed = 2;
+  expect(formatScanProgressCount(progress, "component")).toBe("2/3 reviews");
+});
 
 function message(text: string) {
   return { type: "item.completed", item: { type: "agent_message", text } };
@@ -48,6 +96,31 @@ test("ignores incomplete and unrelated events", () => {
   }
 });
 
+test.each([
+  [0, 0, true],
+  [2, 2, true],
+  [-1, 2, false],
+  [3, 2, false],
+] as const)(
+  "checks %i of %i files in local and hosted progress",
+  (filesCompleted, filesTotal, valid) => {
+    const files: ScanProgress = {
+      phase: "discovery",
+      filesCompleted,
+      filesTotal,
+    };
+    const progress = { ...files, reviewItems: { completed: 1, total: 2 } };
+    const marker = message(
+      `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
+    );
+    expect(scanProgressUpdatesFromEvent(marker)).toEqual(valid ? [files] : []);
+    expect(
+      ScanExecutionEventSchema.safeParse({ type: "progress", progress })
+        .success,
+    ).toBe(valid);
+  },
+);
+
 test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
   const event = command(
     [
@@ -55,8 +128,8 @@ test("reports valid progress in order through mixed command output, ignoring dis
       "--- server.py ---",
       progress(3),
       dispatch(1),
-      progress(2),
-    ].join("\n"),
+      `50%\r   \r${progress(2)}`,
+    ].join("\r\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
@@ -104,7 +177,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("reports only the live progress and dispatch after a tilde-fenced example", () => {
+test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
       "~~~text",
@@ -112,6 +185,7 @@ test("reports only the live progress and dispatch after a tilde-fenced example",
       progress(1),
       dispatch(1),
       "~~~",
+      "```example with `ticks```",
       progress(2),
       dispatch(2),
     ].join("\n"),

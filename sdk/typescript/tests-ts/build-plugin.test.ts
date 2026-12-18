@@ -14,8 +14,8 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, delimiter, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { build } from "esbuild";
@@ -24,11 +24,13 @@ import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
 import { assertGeneratedPluginUntracked } from "../scripts/check-plugin-source.mjs";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readJson } from "./support/json.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
-const sdk = fileURLToPath(new URL("../", import.meta.url));
-const plugin = fileURLToPath(
-  new URL("../../../plugins/codex-security/", import.meta.url),
+const sdk = resolve(import.meta.dirname, "..");
+const plugin = resolve(sdk, "../../plugins/codex-security");
+const { shippedExact } = await readJson<{ shippedExact: string[] }>(
+  join(plugin, "plugin-files.json"),
 );
 const manifest = ".codex-plugin/plugin.json";
 const temporaryDirectories = createTemporaryDirectories(false);
@@ -56,8 +58,8 @@ async function writeFixture(
   path: string,
   contents: string,
 ): Promise<void> {
-  const destination = join(root, ...path.split("/"));
-  await mkdir(join(destination, ".."), { recursive: true });
+  const destination = join(root, path);
+  await mkdir(dirname(destination), { recursive: true });
   await writeFile(destination, contents);
 }
 
@@ -88,13 +90,6 @@ function writeContract(source: string, shippedExact: string[]) {
   );
 }
 
-async function shippedFiles(): Promise<string[]> {
-  const contract = JSON.parse(
-    await readFile(join(plugin, "plugin-files.json"), "utf8"),
-  );
-  return contract.shippedExact;
-}
-
 async function files(root: string, prefix = ""): Promise<string[]> {
   const entries = await readdir(join(root, prefix), { withFileTypes: true });
   const paths = await Promise.all(
@@ -109,7 +104,7 @@ async function files(root: string, prefix = ""): Promise<string[]> {
 async function snapshot(root: string) {
   return Promise.all(
     (await files(root)).map(async (path) => {
-      const file = join(root, ...path.split("/"));
+      const file = join(root, path);
       return {
         contents: await readFile(file),
         mode: (await stat(file)).mode & 0o777,
@@ -122,19 +117,16 @@ async function snapshot(root: string) {
 afterEach(temporaryDirectories.cleanup);
 
 describe("bundled plugin build", () => {
-  test("ships Cloud, Python, schema and compatibility files with their source bytes", async () => {
-    const paths = (await shippedFiles()).filter(
-      (path) =>
-        (path.startsWith("scripts/") && path.endsWith(".py")) ||
-        path.startsWith("schemas/") ||
-        path.startsWith("examples/legacy-completed-scan/"),
+  test("ships every copied plugin file with its source bytes", async () => {
+    expect(shippedExact).toEqual(
+      expect.arrayContaining([
+        ".app.json",
+        "skills/cloud-findings/SKILL.md",
+        "skills/cloud-findings/agents/openai.yaml",
+      ]),
     );
-    for (const path of [
-      ".app.json",
-      "skills/cloud-findings/SKILL.md",
-      "skills/cloud-findings/agents/openai.yaml",
-      ...paths,
-    ]) {
+    for (const path of [manifest, ...shippedExact]) {
+      if (path.startsWith("mcp/") || path.startsWith("sdk/")) continue;
       expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(
         await readFile(join(plugin, path)),
       );
@@ -172,11 +164,11 @@ describe("bundled plugin build", () => {
     );
 
     await copyPaths(plugin, source, [
+      "references/deep-scan",
       "mcp-app",
       "schemas",
       "shared",
       "plugin-files.json",
-      "scripts/reserved_artifact_paths.json",
       "scripts/codex_profile.mjs",
       "scripts/codex_profile.d.mts",
       "scripts/codex_session.mjs",
@@ -253,7 +245,7 @@ describe("bundled plugin build", () => {
       ).toBe("build");
     }
     expect(await files(destination)).toEqual(
-      (await shippedFiles())
+      shippedExact
         .filter((path) => path.startsWith("mcp/"))
         .map((path) => path.slice(4))
         .sort(),
@@ -376,7 +368,6 @@ describe("bundled plugin build", () => {
       const root = await temporaryDirectory();
       const source = join(root, "source");
       const destination = join(root, "_bundled_plugin");
-      const manifest = ".codex-plugin/plugin.json";
       await writeFixture(source, manifest, "new");
       await writeFixture(destination, manifest, "previous");
       await writeFixture(
@@ -384,8 +375,9 @@ describe("bundled plugin build", () => {
         "contract.json",
         JSON.stringify({ externalOwnedExact: [manifest], shippedExact: [] }),
       );
-      const fixture = fileURLToPath(
-        new URL("./fixtures/locked-bundle-build.mjs", import.meta.url),
+      const fixture = join(
+        import.meta.dirname,
+        "fixtures/locked-bundle-build.mjs",
       );
       const { stdout } = await execFileAsync("node", [fixture, root, lock]);
       const outcome = JSON.parse(stdout);
@@ -545,7 +537,7 @@ await mkdir(output, { recursive: true });
 await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
 `,
     );
-    await writeFixture(source, "tests/plugin.test.py", "assert True\n");
+    await writeFixture(source, "tests/plugin.test.mjs", "export {}\n");
     await writeFixture(source, "sdk/typescript/owned-by-sdk.txt", "sdk\n");
     await writeFixture(destination, "stale.txt", "stale\n");
     await writeContract(source, [
@@ -587,11 +579,13 @@ await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
     const contractPath = join(source, "plugin-files.json");
 
     await writeFixture(source, manifest, "{}\n");
-    await writeContract(source, ["scripts/missing.py"]);
+    await writeContract(source, ["scripts/missing.mjs"]);
 
     await expect(
       buildBundledPlugin({ contractPath, destination, source }),
-    ).rejects.toThrow("Canonical plugin source is missing scripts/missing.py.");
+    ).rejects.toThrow(
+      "Canonical plugin source is missing scripts/missing.mjs.",
+    );
   });
 });
 

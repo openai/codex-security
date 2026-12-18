@@ -17,12 +17,12 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import type { WorkflowState } from "../src/finding-workflow.js";
 import { TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("telemetry-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "telemetry-");
 
 type Dependencies = Parameters<typeof TestClient.withDependencies>[0];
 function trackedClient(
@@ -65,6 +65,19 @@ test("journals early failures without copying target paths or diagnostic text", 
   expect(JSON.stringify(saved.events)).not.toContain(
     "missing-synthetic-repository",
   );
+});
+
+test("SDK patch receipts include the mode even when input validation fails", async () => {
+  const root = await temporaryDirectory();
+  await using client = trackedClient({ CODEX_SECURITY_STATE_DIR: root });
+  await expect(
+    client.patch({ repositoryPath: join(root, "missing"), finding: "issue" }),
+  ).rejects.toThrow();
+  const { events } = await readOperationTelemetry(root);
+  expect(events).toMatchObject([
+    { type: "attempt_started", command: "patch", mode: "standard" },
+    { type: "attempt_finished", command: "patch", mode: "standard" },
+  ]);
 });
 
 test.each(["scan", "validate", "policy"] as const)(
@@ -183,8 +196,12 @@ test.each([2, 0, undefined])(
           id: "synthetic-workflow",
           scanId: manifest.scan.id,
           scanDir,
-          stages: { scan: { status: "completed" } },
-        },
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "pending" },
+            dedupe: { status: "pending" },
+          },
+        } satisfies WorkflowState,
       }),
     });
 
@@ -261,6 +278,14 @@ test.each(["saved", "requested"])(
       reusedResult: true,
       collection: { persisted: 0, writeFailures: 1 },
     });
+    expect(summarizeOperationTelemetry(observed)).toMatchObject({
+      operations: 0,
+      successfulOperations: 0,
+      attempts: 1,
+      reusedAttempts: 1,
+      outcomes: { completed: 1 },
+      durationMs: [observed[1]!.durationMs],
+    });
     expect(warnings).toHaveLength(1);
   },
 );
@@ -277,8 +302,14 @@ test("reports corrupt records, including an interrupted final write, while retai
     { schemaVersion: 2 },
     { operationId: undefined },
     { usageScopeId: undefined },
+    { attemptId: "" },
+    { type: "attempt_started" },
     { outcome: "unknown" },
     { outcome: undefined },
+    { reusedResult: "false" },
+    { resumed: "false" },
+    { durationMs: "five" },
+    { durationMs: -1 },
     { measurement: { coverage: "unknown" } },
   ];
   const lines = invalid.map((patch) =>
@@ -315,6 +346,44 @@ test.each([{}, { estimatedUsd: -1 }])(
       pricedAttempts: 0,
       observedCostUsd: 0,
       totalEstimatedCostUsd: null,
+    });
+  },
+);
+
+test.each(["operationId", "usageScopeId"] as const)(
+  "an incomplete resume binding preserves its %s",
+  async (field) => {
+    const directory = await temporaryDirectory();
+    const options = { directory, ...journalOptions };
+    const first = new OperationTelemetry({
+      ...options,
+      context: { operationId: "" },
+    });
+    await first.start();
+    await first.bindScan("scan");
+    await first.finish("failed");
+    const store = join(directory, "telemetry");
+    const binding = (await readdir(store)).find((name) =>
+      name.endsWith(".binding.json"),
+    )!;
+    const value = field === "operationId" ? first.operationId : first.attemptId;
+    await writeFile(join(store, binding), JSON.stringify({ [field]: value }));
+    const resumed = new OperationTelemetry({
+      ...options,
+      resumeScanId: "scan",
+    });
+    await resumed.start();
+    await resumed.bindScan("scan");
+    await resumed.finish("completed");
+    const { events, parseFailures } = await readOperationTelemetry(directory);
+    expect(parseFailures).toBe(0);
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+    expect(events.find((event) => event.resumed)).toMatchObject({
+      [field]: value,
+      collection: { writeFailures: 1 },
     });
   },
 );
@@ -641,7 +710,41 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       summarizeOperationTelemetry([
         { ...terminal, measurement: { ...measurement(3), usage } },
       ]),
-    ).toMatchObject({ observedTokens: 0, totalTokens: null });
+    ).toMatchObject({
+      observedTokens: 0,
+      totalTokens: null,
+      observedCostUsd: 3,
+      totalEstimatedCostUsd: null,
+    });
+  }
+  const unlinked = { ...unpriced, resumed: true, measurement: measurement(5) };
+  const later = { ...unlinked, attemptId: "later", eventId: "later" };
+  const linkedIds = [
+    terminal,
+    unlinked,
+    { ...later, operationId: "replacement" },
+    ...["replacement", "third"].map((id) => ({
+      ...unlinked,
+      attemptId: id,
+      eventId: id,
+      operationId: id,
+      usageScopeId: "other",
+    })),
+  ];
+  for (const events of [linkedIds, [...linkedIds].reverse()]) {
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+  }
+  for (const resumes of [[later, unlinked], [later]]) {
+    expect(summarizeOperationTelemetry([terminal, ...resumes])).toMatchObject({
+      pricedAttempts: resumes.length + 1,
+      observedTokens: 3,
+      totalTokens: null,
+      observedCostUsd: 3,
+      totalEstimatedCostUsd: null,
+    });
   }
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({

@@ -9,15 +9,15 @@ import type {
   ScanManifest,
 } from "../src/models.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal, writePublicationFindings } from "./support/sealed-scan.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-publication-",
   false,
 );
-afterEach(cleanup);
 
 const scanId = "scan_example_001";
 const uploadedAt = "2026-06-01T10:30:00Z";
@@ -142,6 +142,41 @@ test("prepares a traceable Linear issue only from the selected sealed scan", asy
   await writeJson(path, findings);
   await expect(prepare(scanId)).rejects.toThrow(/sealed artifact changed/i);
 });
+
+test("a Linear issue explains a chain that corroborates the published finding", async () => {
+  const lead = { report: "alerts.sarif", run: 0, result: 0 };
+  const chain = {
+    ...lead,
+    cveIds: ["CVE-2099-1000", "CVE-2099-2000"],
+    chain: [{ ...lead, result: 1 }],
+    chainDescription: "The leaked key signs the archive manifest.",
+  };
+  const description = await describeFinding({
+    provenance: { source: "local_plugin", corroboratingLeads: [chain] },
+  });
+  expect(description).toContain("CVE-2099-1000 → CVE-2099-2000");
+  expect(description).toContain("The leaked key signs the archive manifest.");
+});
+
+test.each(["CVE-2099-2000", "unsafe-extract"])(
+  "Linear preserves the application step leading to %s in an older scan",
+  async (ruleId) => {
+    const lead = { report: "audit.sarif", run: 0, result: 0 };
+    const description = await describeFinding({
+      provenance: {
+        source: "local_plugin",
+        lead: {
+          ...lead,
+          ruleId: "upload[0]",
+          chain: [{ ...lead, result: 1, ruleId }],
+          summary: "The importer reads the overwritten file.",
+        },
+      },
+    });
+    expect(description).toContain("upload\\[0\\] → " + ruleId);
+    expect(description).toContain("The importer reads the overwritten file.");
+  },
+);
 
 test("puts actionable evidence ahead of scan metadata and shows each limitation once", async () => {
   const unrun = "No runtime reproduction was run.";

@@ -1,5 +1,19 @@
+import {
+  observedEventKey,
+  saveLiveActivityPaths,
+  saveObservedActivity,
+} from "../src/observed-activities.js";
 import { writeJsonLines } from "./support/json.js";
-import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -10,14 +24,10 @@ import {
   readSavedScanLogs,
   readScanLogs,
 } from "../src/scan-logs.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { legacyMessage, parentMetadata } from "./support/usage-rollout.js";
 
-const { temporaryDirectory: temporaryHome, cleanup } = createApiTestFixtures(
-  "codex-security-scan-logs-",
-);
-
-afterEach(cleanup);
+const temporaryHome = useTestDirectory(afterEach, "codex-security-scan-logs-");
 
 function parentScan() {
   return {
@@ -99,6 +109,147 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
+  const observation = (threadId: string, event = call) => ({
+    eventKey: observedEventKey(threadId, event)!,
+    paths: ["Src/A.ts"],
+  });
+
+  test("replays repeated SDK item IDs in capture order within each scan and thread", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [], { parent: "parent" });
+    const activity = (path: string) => ({
+      id: "item_0",
+      kind: "tool" as const,
+      status: "running" as const,
+      paths: [path],
+    });
+    const save = (
+      occurrence: string,
+      path: string,
+      scan = "scan-1",
+      thread = "parent",
+    ) => saveLiveActivityPaths(home, scan, thread, activity(path), occurrence);
+    await Promise.all([
+      save("run:4", "A.ts"),
+      save("run:4", "A.ts"),
+      save("run:4", "other.ts", "scan-2"),
+      save("run:4", "worker.ts", "scan-1", "worker"),
+    ]);
+    await save("run:4", "retry.ts");
+    await save("run:15", "B.ts");
+    await save("resume:1", "C.ts");
+    const logs = await readParentLogs(home);
+    expect(
+      logs.sessions.map((s) => [s.threadId, s.observedActivities]),
+    ).toEqual([
+      ["parent", [activity("A.ts"), activity("B.ts"), activity("C.ts")]],
+      ["worker", [activity("worker.ts")]],
+    ]);
+    expect(logs.events).toContainEqual({ threadId: "parent", event: call });
+    const second = await readScanLogs({
+      codexHome: home,
+      scanId: "scan-2",
+      threadId: "parent",
+    });
+    expect(second.sessions[0]?.observedActivities).toEqual([
+      activity("other.ts"),
+    ]);
+  });
+
+  test("keeps a deeply nested native event readable when a path receipt exists", async () => {
+    const home = await temporaryHome();
+    const path = await writeSession(home, "parent", [call]);
+    await saveObservedActivity(home, "scan-1", observation("parent"));
+    const nested =
+      '\n{"type":"response_item","payload":{"type":"function_call","arguments":' +
+      "[".repeat(20_000) +
+      "0" +
+      "]".repeat(20_000) +
+      "}}\n";
+    await appendFile(path, nested);
+    const result = await readParentLogs(home);
+    expect(result.events).toHaveLength(3);
+    expect(result.events[1]?.["paths"]).toEqual(["Src/A.ts"]);
+    expect(result.events[2]?.["paths"]).toBeUndefined();
+  });
+
+  test.each(["directory", "journal"])(
+    "ignores a linked activity-path %s and preserves the raw log",
+    async (kind) => {
+      const home = await temporaryHome();
+      const redirected = await temporaryHome();
+      const directory = join(home, "activity-paths");
+      if (kind === "journal") await mkdir(directory);
+      await symlink(
+        redirected,
+        kind === "directory"
+          ? directory
+          : join(directory, "observations.sqlite3-journal"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await writeSession(home, "parent", [call]);
+      await saveObservedActivity(home, "scan-1", observation("parent"));
+      expect(await readdir(redirected)).toEqual([]);
+      if (kind === "journal")
+        expect(await readdir(directory)).toEqual([
+          "observations.sqlite3-journal",
+        ]);
+      const logs = await readParentLogs(home);
+      expect(logs.events.at(-1)).toEqual({ threadId: "parent", event: call });
+    },
+  );
+
+  test("attaches worker paths only to the original scan, thread and in-scope call", async () => {
+    const home = await temporaryHome();
+    const other = await temporaryHome();
+    const previous = { ...call, timestamp: before };
+    const repeated = { ...call, timestamp: start };
+    const changed = commandEvent(
+      'type "c:/WORK/repo/Src/B.ts"',
+      "call-1",
+      during,
+    );
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [previous, repeated, call, changed], {
+      parent: "parent",
+    });
+    const record = observation("worker");
+    await Promise.all([
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(home, "scan-1", observation("worker", previous)),
+    ]);
+    await saveObservedActivity(other, "scan-1", {
+      ...record,
+      paths: ["retry.ts"],
+    });
+    const read = (scanId: string) =>
+      readSavedScanLogs(
+        {
+          ...parentScan(),
+          scanId,
+          lifecycle: { startedAt: start },
+          progress: completion,
+          logCompletedAt: finish,
+        },
+        [home, other],
+      );
+    const logs = await read("scan-1");
+    expect(logs.events).toEqual([
+      expect.objectContaining({ threadId: "parent" }),
+      { threadId: "parent", event: call },
+      expect.objectContaining({ threadId: "worker" }),
+      { threadId: "worker", event: repeated },
+      { threadId: "worker", event: call, paths: ["Src/A.ts"] },
+      { threadId: "worker", event: changed },
+    ]);
+    expect(
+      (await read("scan-2")).events.every((row) => !("paths" in row)),
+    ).toBe(true);
+  });
+
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
@@ -343,17 +494,54 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
+  test("omits messages outside the scan when turn starts are missing", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", "scan", during),
+      commandEvent("scan", "in-scope", during),
+      { ...legacyMessage("final report"), timestamp: later },
+      taskEvent("task_complete", "scan", later),
+    ];
+    await writeSession(home, "parent", [
+      commandEvent("earlier", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      ...scan,
+      { ...legacyMessage("follow-up"), timestamp: later },
+      taskEvent("task_complete", "next", later),
+    ]);
+    const logs = await readSavedScanLogs(
+      {
+        ...parentScan(),
+        lifecycle: { startedAt: start },
+        progress: completion,
+        logCompletedAt: finish,
+      },
+      home,
+    );
+    expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
+  });
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
     const earlier = [
-      taskEvent("task_started", "earlier", before),
+      taskEvent("task_started", "undated"),
+      legacyMessage("unrelated prompt"),
+      taskEvent("task_started", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "earlier"),
+      legacyMessage("finished before the scan"),
       taskEvent("task_complete", "earlier", before),
+      taskEvent("task_started", "aborted", "invalid"),
+      taskEvent("turn_aborted", "aborted", before),
       taskEvent("task_started", "interrupted", before),
       legacyMessage("previous prompt"),
+      taskEvent("task_started", "another"),
+      legacyMessage("undated interruption"),
     ];
     const finishing = [
-      taskEvent("task_started", "launching", before),
+      taskEvent("task_started", "launching"),
+      { ...legacyMessage("scan prompt"), timestamp: before },
       taskEvent("task_complete", "launching", during),
       taskEvent("task_started", "missing"),
       taskEvent("task_started", "invalid", "invalid"),
@@ -419,6 +607,80 @@ describe("saved scan logs", () => {
       home,
     );
     expect(parentEvents(invalid)).toEqual(history);
+  });
+
+  test.each([start, during])(
+    "drops an interrupted prior turn when the scan turn starts at %s",
+    async (launch) => {
+      const home = await temporaryHome();
+      const scanTurn = [
+        taskEvent("task_started", "scan", launch),
+        legacyMessage("scan prompt"),
+      ];
+      await writeSession(home, "parent", [
+        taskEvent("task_started", "earlier", before),
+        legacyMessage("earlier prompt"),
+        ...scanTurn,
+      ]);
+      for (const status of ["running", "complete"]) {
+        const logs = await readSavedScanLogs(
+          {
+            ...parentScan(),
+            lifecycle: { startedAt: start },
+            progress: { status },
+            logCompletedAt: finish,
+          },
+          home,
+        );
+        expect(logs.events.slice(1).map((row) => row["event"])).toEqual(
+          scanTurn,
+        );
+      }
+    },
+  );
+
+  test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:00:00.900500Z";
+    const earlier = "2026-08-11T12:00:00.900400Z";
+    const finalWorkerStart = "2026-08-11T12:03:00.123700Z";
+    const scanTurn = [
+      taskEvent("task_started", "scan", startedAt),
+      taskEvent("task_complete", "scan", during),
+    ];
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", earlier),
+      ...scanTurn,
+    ]);
+    await writeSession(home, "earlier", [], { cwd, timestamp: earlier });
+    await writeSession(home, "first", [], { cwd, timestamp: startedAt });
+    await writeSession(home, "last", [], { cwd, timestamp: finalWorkerStart });
+    await writeSession(home, "later", [], { cwd, timestamp: finish });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt },
+      mode: "deep",
+      scanDir: home,
+      progress: { status: "complete", updatedAt: finish },
+    };
+    const sealed = await readSavedScanLogs(
+      { ...scan, logCompletedAt: finish },
+      home,
+    );
+    expect(
+      sealed.events
+        .filter((item) => item["threadId"] === "parent")
+        .slice(1)
+        .map((item) => item["event"]),
+    ).toEqual(scanTurn);
+    expect(ids(sealed)).toEqual(["first", "last", "parent"]);
+    expect(ids(await readSavedScanLogs(scan, home))).toEqual([
+      "first",
+      "last",
+      "parent",
+    ]);
   });
 
   test("excludes inherited turns until the worker reaches its own starting second", async () => {

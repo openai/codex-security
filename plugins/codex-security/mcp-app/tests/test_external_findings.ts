@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { migrationsThrough } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as External from "../src/workbench/external-findings.ts";
@@ -122,6 +121,46 @@ test("external imports preserve incomplete evidence without creating assessed fi
       database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
       0,
     );
+});
+
+test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs", (t) => {
+  const database = open(t);
+  const uuid = "a0000000-0000-4000-8000-000000000002";
+  const input = {
+    ...batch(),
+    provider: "tenzai",
+    findings: [{ source_finding_id: uuid, evidence: {} }],
+  };
+  const variants = [
+    ...input.findings,
+    { source_finding_id: uuid.toUpperCase(), evidence: {} },
+  ];
+  // Recreate two historical keys written before UUID normalization.
+  const legacy = { ...input, provider: "legacy", findings: variants };
+  assert.equal(
+    storeExternalFindings(database, legacy, created).counts.created,
+    2,
+  );
+  database.exec("UPDATE external_source_reports SET provider = 'tenzai'");
+  const other = { ...input, sourceKey: "other" };
+  assert.equal(
+    storeExternalFindings(database, other, created).counts.created,
+    1,
+  );
+  assert.throws(
+    () => storeExternalFindings(database, input, updated),
+    /Multiple stored Tenzai/,
+  );
+  assert.throws(
+    () =>
+      storeExternalFindings(
+        database,
+        { ...other, findings: variants },
+        updated,
+      ),
+    /duplicate source_finding_id/,
+  );
+  assert.equal(listExternalImports(database, { repository }).imports.length, 2);
 });
 
 test("mixed imports retain unchanged evidence bytes, update once and replay in caller order", (t) => {
@@ -374,36 +413,15 @@ test("receipt links retain the actually published revision and replay idempotent
   assert.deepEqual(read(join(repository, "other")), []);
 });
 
-test("a Python database at the preceding schema upgrades in Node and remains readable in Python", async () => {
+test("external evidence survives an upgrade from the preceding schema and a fresh connection", async () => {
   const directory = await temporary.create("external-migration-");
   const path = join(directory, "workbench.sqlite3");
-  function python(body: string) {
-    return execFileSync(
-      process.env.PYTHON ?? "python",
-      [
-        "-I",
-        "-B",
-        "-X",
-        "utf8",
-        "-c",
-        `
-import json,sqlite3,sys
-sys.path.insert(0,sys.argv[1])
-import workbench_db
-db=sqlite3.connect(sys.argv[2])
-db.row_factory=sqlite3.Row
-${body}
-db.commit()
-`,
-        fileURLToPath(new URL("../../scripts/", import.meta.url)),
-        path,
-      ],
-      { encoding: "utf8" },
-    );
+  const legacy = new DatabaseSync(path);
+  try {
+    applyMigrations(legacy, migrationsThrough(52));
+  } finally {
+    legacy.close();
   }
-  python(
-    "workbench_db.MIGRATIONS=workbench_db.MIGRATIONS[:52]\nworkbench_db.apply_migrations(db)",
-  );
   const database = new DatabaseSync(path);
   try {
     applyMigrations(database);
@@ -411,13 +429,23 @@ db.commit()
   } finally {
     database.close();
   }
-  const evidence = python(`
-workbench_db.apply_migrations(db)
-print(json.dumps([[row["source_finding_id"],json.loads(row["evidence_json"])]
-  for row in db.execute("SELECT * FROM external_source_reports ORDER BY source_finding_id")]))
-`);
+  const reader = new DatabaseSync(path, { readOnly: true });
+  let evidence;
+  try {
+    evidence = reader
+      .prepare(
+        "SELECT source_finding_id,evidence_json FROM external_source_reports ORDER BY source_finding_id",
+      )
+      .all()
+      .map((row) => [
+        row.source_finding_id,
+        JSON.parse(String(row.evidence_json)),
+      ]);
+  } finally {
+    reader.close();
+  }
   assert.deepEqual(
-    JSON.parse(evidence),
+    evidence,
     batch().findings.map(({ source_finding_id, evidence }) => [
       source_finding_id,
       evidence,
