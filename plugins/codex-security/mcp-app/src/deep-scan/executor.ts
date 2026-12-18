@@ -64,6 +64,8 @@ import type {
   CodexWorkerExecutor,
   CodexWorkerRequest,
   CodexWorkerResult,
+  StructuredReviewExecutor,
+  StructuredReviewRequest,
   WorkerTelemetryOptions,
   DeepScanConfig,
 } from "./types.js";
@@ -108,7 +110,9 @@ interface CodexSdkWorkerRuntimeSettings {
   cyberAccessProgram?: CyberAccessProgram;
 }
 
-export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
+export class CodexSdkWorkerExecutor
+  implements CodexWorkerExecutor, StructuredReviewExecutor
+{
   private runtimeSettings?: Promise<CodexSdkWorkerRuntimeSettings>;
   // Each live coordinator keeps the executable selected for its first worker.
   private codexExecutable?: {
@@ -184,6 +188,14 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     return result;
   }
 
+  isNonRetryable(error: unknown) {
+    return error instanceof DeepScanNonRetryableError;
+  }
+
+  review(request: StructuredReviewRequest & WorkerTelemetryOptions) {
+    return this.runTurn({ ...request, kind: "review" });
+  }
+
   async compareFindings(
     prompt: string,
     workingDirectory: string,
@@ -248,13 +260,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private async runTurn(
     request:
       | CodexWorkerRequest
-      | (WorkerTelemetryOptions & {
-          kind: "compare";
-          prompt: string;
-          workingDirectory: string;
-          signal: AbortSignal;
-          schema: Record<string, unknown>;
-        }),
+      | (StructuredReviewRequest &
+          WorkerTelemetryOptions & { kind: "compare" | "review" }),
   ) {
     const discovery = request.kind === "discovery" ? request : undefined;
     const includePaths = this.modelSettings.artifactContext?.includePaths;
@@ -365,7 +372,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
-          codex_security_scan_mode: "deep",
+          ...(request.kind !== "review" && {
+            codex_security_scan_mode: "deep",
+          }),
           ...(pluginVersion === undefined
             ? {}
             : {
@@ -404,13 +413,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 ...workerFeatures,
                 apps: false,
                 plugins: false,
-                shell_tool: false,
+                // Reviewers inspect source with the host's sandboxed shell.
+                // Comparisons use only the findings supplied in their prompt.
+                ...(request.kind === "compare" && {
+                  shell_tool: false,
+                  unified_exec: false,
+                }),
                 view_image: false,
                 image_generation: false,
                 goals: false,
                 request_permissions_tool: false,
                 computer_use: false,
-                unified_exec: false,
                 code_mode: false,
                 code_mode_only: false,
                 js_repl: false,
@@ -535,9 +548,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       }
       const prompt =
-        request.kind === "compare"
-          ? request.prompt
-          : await fs.readFile(request.promptPath, "utf8");
+        request.kind === "discovery"
+          ? await fs.readFile(request.promptPath, "utf8")
+          : request.prompt;
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
@@ -606,7 +619,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         const startedAt = Math.floor(Date.now() / 1000);
         const { events } = await thread.runStreamed(input, {
           signal: controller.signal,
-          ...(request.kind === "compare" && { outputSchema: request.schema }),
+          ...(request.kind !== "discovery" && { outputSchema: request.schema }),
           cyberAccessProgram:
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });

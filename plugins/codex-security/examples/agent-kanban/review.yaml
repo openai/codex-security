@@ -1,0 +1,9 @@
+name: Check one note read
+stages:
+  - name: Review
+    prompt: |
+      Read the assignment. Write your verdict, exact calls, returned values
+      and control in review.md. Publish with
+      ./kanban agent finish --stage Done --report review.md
+  - name: Done
+    final: true

@@ -304,6 +304,14 @@ jobs:
         run: >-
           node --experimental-strip-types ../../../sdk/typescript/scripts/run-mcp-test-shard.mts
           ${{ matrix.shard }} ${{ strategy.job-total }}
+      - name: Test packaged agent board and workers
+        if: matrix.shard == 1
+        working-directory: plugins/codex-security/mcp-app
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tini bubblewrap
+          install -D ../../../sdk/typescript/_bundled_plugin/mcp/kanban.cjs .preview/mcp/kanban.cjs
+          node --experimental-strip-types --test --test-concurrency=2 "tests/kanban/*.test.ts"
       - name: Upload MCP test reports
         if: always()
         continue-on-error: true

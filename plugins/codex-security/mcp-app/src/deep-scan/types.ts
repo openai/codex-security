@@ -96,6 +96,11 @@ export interface CodexWorkerResult {
   draftCall?: "unobserved" | "in_progress" | "failed" | "completed";
 }
 
+export type {
+  StructuredReviewExecutor,
+  StructuredReviewRequest,
+} from "../kanban/review-executor.ts";
+
 /** SDK failure diagnostics retained alongside artifact-validation failures. */
 export interface CodexWorkerDiagnostic {
   code:

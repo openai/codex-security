@@ -23,6 +23,10 @@
     }
   },
   "exports": {
+    "./kanban": {
+      "types": "./_bundled_plugin/mcp/kanban/index.d.mts",
+      "default": "./_bundled_plugin/mcp/kanban/index.mjs"
+    },
     "./server": {
       "types": "./dist/server/api.d.ts",
       "import": "./dist/server/api.js",

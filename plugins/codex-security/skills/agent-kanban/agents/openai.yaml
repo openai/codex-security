@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Kanban"
+  short_description: "Coordinate agents in your own board workflow"
+  default_prompt: "Use $agent-kanban to set up my workflow and coordinate agents on a shared board."
