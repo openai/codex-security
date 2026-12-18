@@ -13,7 +13,10 @@ import {
   type ExternalFindingsReaderOptions,
 } from "./external-findings-read.js";
 import type { ExternalFinding } from "./external-findings.js";
-import { repositoryUrlKey } from "./external-import-contract.js";
+import {
+  type ExternalImportTarget,
+  repositoryUrlKey,
+} from "./external-import-contract.js";
 import { readTrustedStateFile, writeAtomicJson } from "./publication-state.js";
 import { asRecord, isRecord } from "./record.js";
 import {
@@ -39,6 +42,7 @@ import { trivyRemoteKey, trivyReportRemotes } from "./trivy-findings.js";
 import { retainedTrivyReport } from "./trivy-import.js";
 
 interface Selection extends ExternalFindingsReaderOptions {
+  target: ExternalImportTarget;
   file: string;
   /** Canonical path of the snapshot, or null for an unnamed stream. */
   sourcePath?: string | null;
@@ -164,7 +168,7 @@ async function reportKey(selection: Selection): Promise<string | undefined> {
   const { findings: parsed } = await readExternalFindings(
     file,
     selection,
-    "local",
+    selection.target,
   );
   const { report, findings } = parsed;
   switch (provider) {
