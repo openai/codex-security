@@ -424,6 +424,11 @@ const findingTriageSchema = {
   closeReason: z
     .enum(["already_fixed", "wont_fix", "false_positive"])
     .optional(),
+  fixedRevision: revision
+    .optional()
+    .describe(
+      "Full Git commit ID where this fix was verified. Use only with already_fixed and explain the verification in note.",
+    ),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
   status: z.enum(["open", "closed"]),

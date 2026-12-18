@@ -142,7 +142,9 @@ A Deep parent retains the configured paths and notes from accepted reviews. Work
 
 For file-authored drafts, put `reviewState` inside `scan` in the unsealed manifest. Finalization preserves recovery details in checkpoints and replaces the draft state with the small `scan.review` summary. For tool-authored drafts, pass `reviewState` to `record_codex_security_scan_draft`.
 
-Comparison uses the later scan's execution status, configured scope and additional exclusions before classifying an absent finding as resolved.
+A reviewer can close an occurrence with `set_codex_security_finding_triage` using `closeReason: "already_fixed"`. To record a verified fix, include the full 40- or 64-digit hexadecimal commit ID in `fixedRevision` and describe the verification in `note`. Reopening clears the current revision and preserves the recorded decision.
+
+A comparison reports an absent finding as `resolved` only when every earlier occurrence has verification for the exact commit scanned. The later scan must have covered every location in the committed tree, with no affected review deferred. A deferred task without paths can affect any finding. Comparisons use the registration's frozen diff inventory and the final review tied to the sealed manifest. Older decisions and scans without this evidence remain readable.
 
 ### Scan modes and inventory
 

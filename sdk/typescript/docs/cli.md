@@ -3246,8 +3246,12 @@ If another process saves a pair while `scans match --all` runs without `--force`
 the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
-does not verify remediation. A finding is resolved only after it was explicitly
-closed as already fixed. Excluded paths and uncertain matches remain unknown.
+does not verify remediation. For `resolved`, every earlier occurrence must have
+an already-fixed decision with a verification note for the exact Git commit
+scanned. The sealed review must cover all affected locations in that commit.
+Excluded paths and uncertain matches remain `unknown`. Deferred work, a dirty
+snapshot, missing Git objects or older records without verification evidence
+leave an otherwise covered absence `not_observed`.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
