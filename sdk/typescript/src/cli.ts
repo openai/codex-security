@@ -2455,7 +2455,7 @@ async function runCodexSkillProcess(
         checkPatchAccount =
           authentication.method === "stored_credentials" &&
           output.appServer?.threadSource ===
-          CODEX_SECURITY_THREAD_SOURCES.remediation;
+            CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
           const controller = new AbortController();
           const signal = output.signal ?? controller.signal;
