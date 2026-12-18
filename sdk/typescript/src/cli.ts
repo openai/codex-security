@@ -193,6 +193,8 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { detectScannerProvider } from "./scanner-detection.js";
+import { withScannerInput } from "./scanner-import.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -212,6 +214,7 @@ import { prepareSonarImport } from "./sonar-import.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  type ExternalFindingsReader,
   requireCloudReader,
 } from "./external-findings-read.js";
 import {
@@ -4834,7 +4837,6 @@ export async function main(
           options: {
             to: true,
             repository: true,
-            provider: true,
             sourceKey: true,
           },
           suffix: "[options]",
@@ -4853,7 +4855,7 @@ export async function main(
         },
       ],
       hint:
-        "Select a scanner with --provider and reuse --source-key for later imports from that source. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
+        "Provide --source-key for every report. Omit --provider for automatic detection or select a reader explicitly for ambiguous formats. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
         "For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed @openai/codex-security package.\n\n" +
         "Supported formats, repository setup, and export examples:\n" +
         "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
@@ -4875,8 +4877,9 @@ export async function main(
         ),
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
+          .optional()
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4947,10 +4950,13 @@ export async function main(
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
             return prompt.confirm(`${action}?`, false, signal);
           };
-          const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider === "opengrep")
+          const showScannerReport = (
+            preview: ExternalFindings,
+            provider: ExternalFindingsReader,
+          ) => {
+            if (provider === "opengrep")
               writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
-            else if (options.provider === "modelscan") {
+            else if (provider === "modelscan") {
               const skipped = preview.report?.["total_skipped"];
               if (typeof skipped === "number" && skipped > 0)
                 writeDiagnostic(
@@ -4989,42 +4995,69 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          let selectedProvider = options.provider;
           try {
             const { inspectorProjectArn, ...readerOptions } = options;
-            let inspectorProjectMap: Map<string, string> | undefined;
-            if (inspectorProjectArn !== undefined) {
-              if (options.provider !== "inspector")
-                throw new CodexSecurityError(
-                  "--inspector-project-arn requires --provider inspector.",
-                );
-              const url = validateInspectorProjectMapping(
-                inspectorProjectArn,
-                options.sourceRepositoryUrl,
-              );
-              inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
-            }
             const directory = dependencies.currentDirectory();
             const report = resolveInputPath(args.file, directory);
             const repository =
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const publicationOptions = {
-              ...readerOptions,
-              repository,
-              inspectorProjectMap,
+            const prepare = async (provider: ExternalFindingsReader) => {
+              selectedProvider = provider;
+              let inspectorProjectMap: Map<string, string> | undefined;
+              if (inspectorProjectArn !== undefined) {
+                if (provider !== "inspector")
+                  throw new CodexSecurityError(
+                    "--inspector-project-arn requires --provider inspector.",
+                  );
+                const url = validateInspectorProjectMapping(
+                  inspectorProjectArn,
+                  options.sourceRepositoryUrl,
+                );
+                inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
+              }
+              const publicationOptions = {
+                ...readerOptions,
+                provider,
+                repository,
+                inspectorProjectMap,
+              };
+              if (options.to === "local") {
+                const prepared = await (
+                  dependencies.prepareLocalExternalImport ??
+                  prepareLocalExternalImport
+                )(report, publicationOptions, {
+                  environment: dependencies.environment,
+                  signal,
+                });
+                return { to: "local" as const, provider, prepared };
+              }
+              requireCloudReader(publicationOptions);
+              const prepared = await prepareExternalPublication(
+                report,
+                publicationOptions,
+                {
+                  environment: dependencies.environment,
+                  fetch: dependencies.cloudFetch,
+                  signal,
+                  onProgress,
+                },
+              );
+              return { to: "cloud" as const, provider, prepared };
             };
-            if (options.to === "local") {
-              const prepared = await (
-                dependencies.prepareLocalExternalImport ??
-                prepareLocalExternalImport
-              )(report, publicationOptions, {
-                environment: dependencies.environment,
-                signal,
-              });
+            const selected =
+              options.provider === undefined
+                ? await withScannerInput(report, async () =>
+                    prepare(await detectScannerProvider(report, signal)),
+                  )
+                : await prepare(options.provider);
+            if (selected.to === "local") {
+              const { prepared } = selected;
               const { preview } = prepared;
               const showPreview = () => {
-                showScannerReport(preview);
+                showScannerReport(preview, selected.provider);
                 writeDiagnostic(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
@@ -5063,20 +5096,10 @@ export async function main(
               else if (!structured) writeDiagnostic(summary);
               return { ...result };
             }
-            requireCloudReader(publicationOptions);
-            const prepared = await prepareExternalPublication(
-              report,
-              publicationOptions,
-              {
-                environment: dependencies.environment,
-                fetch: dependencies.cloudFetch,
-                signal,
-                onProgress,
-              },
-            );
+            const { prepared } = selected;
             const { preview } = prepared;
             const showPreview = () => {
-              showScannerReport(preview);
+              showScannerReport(preview, selected.provider);
               writeDiagnostic(
                 `Cloud API: ${diagnosticValue(preview.cloudApiUrl)}\nAccount: ${diagnosticValue(preview.accountId)}\nDestination: ${diagnosticValue(preview.destination.url)} (${diagnosticValue(preview.destination.id)})\n${preview.privateImport ? `Visibility: Private inbox\nReport: ${preview.privateImport.format} (${preview.privateImport.bytes} bytes)\nReport SHA-256: ${preview.privateImport.sha256}${preview.privateImport.retryOfJobId ? `\nPrior private job: ${diagnosticValue(preview.privateImport.retryOfJobId)}` : ""}` : `Environment: ${[...new Set(preview.requests.map((request) => request.repository.environment_id))].map(diagnosticValue).join(", ")}`}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}${preview.resumed ? "\nResuming the saved submission." : ""}\n`,
               );
@@ -5144,6 +5167,7 @@ export async function main(
             const selection = noFindings?.selection;
             if (
               selection &&
+              selectedProvider !== undefined &&
               externalImportDisposition(selection) === "empty" &&
               !signal.aborted
             ) {
@@ -5158,7 +5182,7 @@ export async function main(
                 ready: 0,
                 repository: options.repository,
                 source: {
-                  provider: EXTERNAL_FINDINGS_PROVIDERS[options.provider],
+                  provider: EXTERNAL_FINDINGS_PROVIDERS[selectedProvider],
                   source_key: options.sourceKey,
                 },
                 ...(options.dryRun ? { dryRun: true } : {}),
