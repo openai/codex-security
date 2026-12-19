@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
   openSync,
+  readSync,
   readdirSync,
   readlinkSync,
 } from "node:fs";
@@ -38,12 +39,17 @@ export class UnreadableLocalFile extends Error {
   }
 }
 
-function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
+function fieldHeader(label: string, size: number) {
   // v1 uses a 32-bit label length and a 64-bit byte count, in network order.
   const header = Buffer.alloc(12 + label.length);
   header.writeUInt32BE(label.length);
   header.write(label, 4);
-  header.writeBigUInt64BE(BigInt(Buffer.byteLength(value)), 4 + label.length);
+  header.writeBigUInt64BE(BigInt(size), 4 + label.length);
+  return header;
+}
+
+function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
+  const header = fieldHeader(label, Buffer.byteLength(value));
   if (Array.isArray(hash)) hash.push(header, Buffer.from(value));
   else hash.update(header).update(value);
 }
@@ -369,6 +375,7 @@ export function checkoutGit(
   args: string[],
   env?: NodeJS.ProcessEnv,
   input?: Buffer,
+  output?: number,
 ) {
   const environment = {
     ...offlineGitEnvironment(),
@@ -388,13 +395,13 @@ export function checkoutGit(
           ? "/proc/self/fd/3"
           : "/dev/fd/3",
     );
-    const run = (argv: string[], data?: Buffer) =>
+    const run = (argv: string[], data?: Buffer, stdout?: number) =>
       spawnSync(git, [...base, ...argv], {
         env: environment,
         maxBuffer: Infinity,
         stdio: [
           data ? "pipe" : "ignore",
-          "pipe",
+          stdout ?? "pipe",
           data ? "pipe" : "ignore",
           ...(fd === undefined ? [] : [fd]),
         ],
@@ -406,25 +413,54 @@ export function checkoutGit(
       if (cfg.status !== 0) return cfg;
       args = config.command(cfg.stdout);
     }
-    return run(args, input);
+    return run(args, input, output);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-function trackedHash(diff: Buffer, stable: boolean) {
-  // Drop Git's optional function label, never a source line or hunk coordinate.
-  // Use a byte-preserving encoding for non-UTF-8 changes.
-  if (stable && diff.includes("\n@@ ")) {
-    diff = Buffer.from(
-      diff.toString("latin1").replace(/(\n@@ [^\n]*? @@)[^\n]*/g, "$1"),
-      "latin1",
-    );
+function trackedHash(fd: number, stable: boolean, hash?: Hash) {
+  const raw = createHash("sha256");
+  const normalize = stable && hash !== undefined;
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  function* chunks(record?: Hash) {
+    let offset = 0;
+    for (;;) {
+      let n = 0;
+      while (n < buffer.length) {
+        const read = readSync(fd, buffer, n, buffer.length - n, offset + n);
+        if (!read) break;
+        n += read;
+      }
+      if (!n) break;
+      let part = buffer.subarray(0, n);
+      // Start the next read at the last newline, so Git's short hunk
+      // headers stay intact. Long source lines can span any number of reads.
+      if (normalize && n === buffer.length) {
+        const last = part.lastIndexOf(10);
+        if (last > 0) part = part.subarray(0, last);
+      }
+      offset += part.length;
+      record?.update(part);
+      // Drop the optional function label without decoding non-UTF-8 changes.
+      if (normalize && part.includes("\n@@ ")) {
+        part = Buffer.from(
+          part.toString("latin1").replace(/(\n@@ [^\n]*? @@)[^\n]*/g, "$1"),
+          "latin1",
+        );
+      }
+      yield part;
+    }
   }
-  const hash = createHash("sha256");
-  field(hash, "format", format);
-  field(hash, "tracked-diff", diff);
-  return hash;
+  // v1 puts the normalized byte count before the patch. Read the same
+  // output twice, retaining a raw digest for the checkout change check.
+  let size = 0;
+  for (const part of chunks(raw)) size += part.length;
+  if (hash) {
+    hash.update(fieldHeader("tracked-diff", size));
+    for (const part of chunks()) hash.update(part);
+  }
+  return raw.digest("hex");
 }
 
 function invalidComponent(name: string) {
@@ -599,8 +635,8 @@ export async function worktreeContentDigest(
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
-  const run = (args: string[], env?: NodeJS.ProcessEnv) =>
-    checkoutGit(git, root, args, { ...replay, ...env });
+  const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
+    checkoutGit(git, root, args, { ...replay, ...env }, undefined, output);
   // A replay contains only files already checked in the original worktree.
   if (!replay) checkSubmodules(git, root, pathspec);
   const drivers = run(
@@ -618,7 +654,7 @@ export async function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  function trackedDiff(stable: boolean) {
+  function trackedDiff(stable: boolean, hash?: Hash) {
     const config = stable
       ? [
           "-c",
@@ -643,21 +679,19 @@ export async function worktreeContentDigest(
           "--submodule=short",
         ]
       : [];
-    const temporary =
-      stable && (process.platform === "win32" || driverNames.length > 0)
-        ? mkdtempSync(join(resolve(tmpdir()), "codex-security-diff-"))
-        : undefined;
+    const temporary = mkdtempSync(
+      join(resolve(tmpdir()), "codex-security-diff-"),
+    );
+    let output;
     try {
-      // Override diff.orderFile with an empty file. Git for Windows rejects
-      // Node's null device path. Keep the usual POSIX path when no scratch
-      // directory is needed for driver configuration.
+      // Override diff.orderFile with an empty file on every platform.
       if (stable) {
-        const order = temporary ? join(temporary, "order") : "/dev/null";
-        if (temporary) writeFileSync(order, "", { mode: 0o600, flag: "wx" });
+        const order = join(temporary, "order");
+        writeFileSync(order, "", { mode: 0o600, flag: "wx" });
         display.push("-O", order);
       }
       // A private include avoids argv size limits and preserves driver-name bytes.
-      if (temporary && driverNames.length) {
+      if (stable && driverNames.length) {
         const file = join(temporary, "drivers");
         const text = driverNames
           .map((key) => {
@@ -671,7 +705,8 @@ export async function worktreeContentDigest(
         });
         config.push("-c", "include.path=" + file);
       }
-      return run(
+      output = openSync(join(temporary, "patch"), "wx+", 0o600);
+      const diff = run(
         [
           ...config,
           "--no-literal-pathspecs",
@@ -687,26 +722,28 @@ export async function worktreeContentDigest(
           ...paths,
         ],
         stable ? { GIT_DIFF_OPTS: "" } : undefined,
+        output,
       );
+      if (diff.status === 0) return trackedHash(output, stable, hash);
     } finally {
-      if (temporary) rmSync(temporary, { recursive: true, force: true });
+      if (output !== undefined) closeSync(output);
+      rmSync(temporary, { recursive: true, force: true });
     }
   }
   async function calculate(
     stable: boolean,
     order?: "path",
   ): Promise<string | undefined> {
-    const diff = trackedDiff(stable);
-    if (diff.status !== 0) return;
+    const hash = createHash("sha256");
+    field(hash, "format", format);
+    const diff = trackedDiff(stable, hash);
+    if (!diff) return;
     const names = untrackedNames(git, root, paths, replay);
     if (!names) return;
-    const hash = trackedHash(diff.stdout, stable);
     if (!(await appendUntracked(hash, root, names, git, copy, order))) return;
     // HEAD can stay put while reading untracked files yields to other writers.
-    const latest = trackedDiff(stable);
     if (
-      latest.status !== 0 ||
-      !latest.stdout.equals(diff.stdout) ||
+      trackedDiff(stable) !== diff ||
       !isDeepStrictEqual(untrackedNames(git, root, paths, replay), names)
     )
       return;
