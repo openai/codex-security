@@ -132,6 +132,22 @@ test("a build declares one package per explicit installing stage and consuming f
   assert.deepEqual(installLines("r"), []);
 });
 
+test("a digest-pinned dockerfile:1 syntax directive keeps the recipe", () => {
+  const digest = `sha256:${"a".repeat(64)}`;
+  const installLines = (header: string) =>
+    dependencyEvidence(
+      `${header}\nFROM debian\nRUN apt-get install -y ffmpeg`,
+      "Dockerfile",
+      "ffmpeg",
+    ).map((fact) => fact.line);
+  assert.deepEqual(installLines(`# syntax=docker/dockerfile:1@${digest}`), [3]);
+  assert.deepEqual(
+    installLines(`# syntax=docker/dockerfile:1.7@${digest}`),
+    [3],
+  );
+  assert.deepEqual(installLines(`# syntax=example/frontend@${digest}`), []);
+});
+
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
   for (const directive of [
     "# RUN apt-get install ffmpeg",
