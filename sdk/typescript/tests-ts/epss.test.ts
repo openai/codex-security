@@ -19,6 +19,10 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
         "CVE-2099-1000,0,0",
         "CVE-2099-1001,2.1e-3,0.4",
         "CVE-2099-1002,,0.7",
+        // Malformed rows must not overwrite valid scores for the same CVE.
+        "CVE-2099-1000,0,1,0.7",
+        "CVE-2099-1001,0x1,0.9",
+        "CVE-2099-1001,0.2,0x1",
         "CVE-2099-9999,0.9,0.99",
       ].join("\r\n");
       return new Response(gzipSync(csv));
