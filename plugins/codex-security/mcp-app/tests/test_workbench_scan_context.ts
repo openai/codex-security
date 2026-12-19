@@ -21,6 +21,16 @@ test(
         ),
       /scan not found/,
     );
+    assert.throws(
+      () =>
+        bundledWorkbench(
+          state,
+          "list-findings",
+          { scanId: "deadbeef" },
+          { stdio: "pipe" },
+        ),
+      /scan not found/,
+    );
     assert.equal(existsSync(state), false);
     const { deepScan } = await command("begin-deep-scan", request);
     const id: string = deepScan.scanId;
