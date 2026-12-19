@@ -132,6 +132,26 @@ test("a build declares one package per explicit installing stage and consuming f
   assert.deepEqual(installLines("r"), []);
 });
 
+test("apt install declarations accept leading operand-free options", () => {
+  for (const [command, expected] of [
+    ["apt-get install --yes ffmpeg", [2]],
+    ["apt-get install -y --no-install-recommends ffmpeg", [2]],
+    ["apt-get install --no-install-recommends -y ffmpeg", [2]],
+    ["apt-get install -t bookworm ffmpeg", []],
+    ["apt-get install -o Debug::pkgProblemResolver=yes ffmpeg", []],
+  ] as const) {
+    assert.deepEqual(
+      dependencyEvidence(
+        `FROM debian\nRUN ${command}`,
+        "Dockerfile",
+        "ffmpeg",
+      ).map((fact) => fact.line),
+      expected,
+      command,
+    );
+  }
+});
+
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
   for (const directive of [
     "# RUN apt-get install ffmpeg",
