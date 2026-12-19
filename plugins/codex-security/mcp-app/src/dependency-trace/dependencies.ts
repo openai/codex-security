@@ -98,7 +98,10 @@ function installsPackage(command: string[], packageName: string) {
   const apt = manager === "apt-get" && action === "install";
   const apk = manager === "apk" && action === "add";
   if (!apt && !apk) return false;
-  if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
+  const leadingOptions = apt
+    ? ["-y", "--yes", "--assume-yes", "--no-install-recommends"]
+    : ["--no-cache"];
+  while (operands[0] && leadingOptions.includes(operands[0])) operands.shift();
   const literal = apt ? aptName : apkName;
   return (
     operands.includes(packageName) &&
