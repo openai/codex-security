@@ -9,6 +9,7 @@ import {
   rename,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -432,6 +433,38 @@ linuxTest(
     assert.equal(existsSync(join(targetPath, "filter.result")), false);
   },
 );
+
+linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
+  const { git, targetPath, commit } = await createRepositoryHistory(t);
+  const file = join(targetPath, "asset.bin");
+  const data = Buffer.from([0, 1, 2]);
+  await writeFile(
+    file,
+    `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize 3\n`,
+  );
+  git("add", "asset.bin");
+  commit("-qm", "pointer");
+  await writeFile(
+    join(targetPath, ".git/info/attributes"),
+    "*.bin filter=lfs -text\n",
+  );
+  git("config", "filter.lfs.clean", "git-lfs clean -- %f");
+  git("config", "filter.lfs.process", "git-lfs filter-process");
+  git("config", "filter.lfs.required", "true");
+  const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
+  await writeFile(file, data);
+  await utimes(file, 1, 1);
+  const before = await digest();
+  assert.ok(before);
+  await writeFile(file, Buffer.from([0, 1, 3]));
+  const after = await digest();
+  assert.ok(after);
+  assert.notEqual(after, before);
+
+  git("config", "filter.lfs.process", "echo called > filter.result");
+  assert.equal(await digest(), undefined);
+  assert.equal(existsSync(join(targetPath, "filter.result")), false);
+});
 
 function addedFile(name: string, line = "new") {
   return `--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${line}\n`;
