@@ -20,6 +20,15 @@ import {
 } from "./html.ts";
 import { relationships } from "./relationships.ts";
 
+function holdNotice({ ticket, hold_diagnostic: diagnostic }: Detail) {
+  if (!diagnostic)
+    return markup`<p class="notice attention">${ticket.hold}</p>`;
+  return markup`<aside class="notice attention hold-diagnostic" aria-label="Provider diagnostic">
+    <strong>${diagnostic.remediation}</strong>
+    <blockquote>${diagnostic.message}</blockquote>
+  </aside>`;
+}
+
 function overview(b: Board, t: Ticket, prefix: string, latest?: Report) {
   const recorded = latest?.revision === t.revision;
   const facts = {
@@ -172,7 +181,7 @@ export function ticket(s: Session, b: Board, id: string, url: URL) {
         : t.closed
           ? markup`<p class="notice closed-notice">This ticket and its published reports are permanently closed.</p>`
           : t.hold
-            ? markup`<p class="notice attention">${t.hold}</p>`
+            ? holdNotice(d)
             : t.claim_id &&
               markup`<p class="notice">Stopping revokes this attempt and holds the ticket. Process termination may take longer.</p>`
     }

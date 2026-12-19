@@ -73,6 +73,7 @@ export interface Activity {
 
 export interface Detail {
   ticket: Ticket;
+  hold_diagnostic?: { message: string; remediation: string };
   children?: string[];
   dependents?: string[];
   links?: Link[];

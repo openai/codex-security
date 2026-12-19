@@ -44,7 +44,7 @@ If the provider declines a review, Run returns a tool error. Show the user the d
 | What you see | How to continue |
 | --- | --- |
 | Pending tickets after a budget stop | Run another batch on the same board. |
-| Needs attention | Read the ticket’s Activity. After fixing the cause, resume the ticket at its current revision using the [operator guide](../../../references/agent-kanban.md#run-command-workers). |
+| Needs attention | Check the notice at the top of the ticket. Operators can also read Activity. After fixing the cause, resume the ticket at its current revision using the [operator guide](../../../references/agent-kanban.md#run-command-workers). |
 | A candidate in Deferred | Read its explanation of the missing evidence. If the worker couldn’t see the caller, include that component in a new plan. The old board retains the original decision. |
 | A file in Deferred | The worker reported a partial review. A new run can revisit it. Resuming the old board preserves that report and continues its other tickets. |
 | A path in Unsupported | Check the recorded reason. Additional workers cannot resolve an inaccessible Git object. |

@@ -16,6 +16,7 @@ import {
   publicTicket,
 } from "./store-model.ts";
 import { getLease, inactive, boardProtected } from "./store-claims.ts";
+import { holdDiagnostic } from "./hold-diagnostic.ts";
 import {
   all,
   bad,
@@ -208,6 +209,8 @@ export function detail(
     : currentState(db, t);
   const d: Detail = { ticket: restricted ? filterPublicRefs(db, t) : t };
   if (q.offset < 0) throw bad("negative offset");
+  if (!q.revision && t.hold === "Needs attention")
+    d.hold_diagnostic = holdDiagnostic(db, t.id);
   switch (q.detail_part) {
     case "ticket":
       return d;

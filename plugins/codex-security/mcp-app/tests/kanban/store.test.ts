@@ -21,6 +21,7 @@ import {
   type Proposal,
   type Request,
 } from "../../src/kanban/types.ts";
+import { cyberRefusal } from "./fixtures/cyber-refusal.ts";
 
 const definition: Board = {
   name: "Audit",
@@ -438,6 +439,77 @@ test("failed targeted resumes leave held revisions intact; stopped attempts cann
     () => s.dispatch("finish", { ...attempt(c), text: "stale", stage: "Done" }),
     status(409, stopped.revision, "stopped"),
   );
+});
+
+test("a cyber refusal explains the current hold across restart and edit until review resumes", (t) => {
+  const f = fixture(t);
+  let s = f.store;
+  const b = board(s);
+  const q = { ...b, ticket_id: seed(s, b).id };
+  const diagnostic = () => s.dispatch("viewer-show", q).hold_diagnostic;
+  s.dispatch("fail", {
+    ...attempt(take(s, b)),
+    kind: "review",
+    text: cyberRefusal.message,
+  });
+  s = f.reopen();
+  const held = s.dispatch("viewer-show", { ...q, detail_part: "ticket" });
+  assert.equal(held.ticket.hold, "Needs attention");
+  assert.equal(held.ticket.reports, undefined);
+  assert.equal(held.activity, undefined);
+  assert.deepEqual(held.hold_diagnostic, cyberRefusal);
+  assert.equal(
+    s.dispatch("viewer-show", { ...q, revision: 1 }).hold_diagnostic,
+    undefined,
+  );
+  const edited = s.dispatch("edit", {
+    ...q,
+    expected: held.ticket.revision,
+    request_id: newId(),
+    ticket: proposal("renamed"),
+  });
+  assert.deepEqual(diagnostic(), cyberRefusal);
+
+  const retry = take(s, b, { ...q, expected: edited.revision });
+  assert.equal(diagnostic(), undefined);
+  s.dispatch("fail", {
+    ...attempt(retry),
+    kind: "review",
+    text: "Authentication required.",
+  });
+  assert.equal(
+    diagnostic(),
+    undefined,
+    "an earlier refusal does not explain a new hold",
+  );
+});
+
+test("workers cannot publish private logs or relabel a failure through activity", (t) => {
+  const { store: s } = fixture(t);
+  let now = Date.now() * 1000;
+  s.now = () => now;
+  const b = board(s);
+  for (const [kind, text] of [
+    ["review", "Review blocked by content policy."],
+    ["review", "Worker log quotes " + cyberRefusal.message],
+    ["review", cyberRefusal.message + "\nPrivate stage instructions."],
+    ["verifier", cyberRefusal.message],
+  ]) {
+    const q = { ...b, ticket_id: seed(s, b).id };
+    const c = take(s, b, q);
+    s.dispatch("fail", { ...attempt(c), kind, text });
+    assert.equal(s.dispatch("show", q).activity?.[0].text, text);
+    now++;
+    s.dispatch("activity", {
+      ...attempt(c),
+      kind: "failed-review",
+      text: cyberRefusal.message,
+    });
+    const viewer = s.dispatch("viewer-show", q);
+    assert.equal(viewer.ticket.hold, "Needs attention");
+    assert.equal(viewer.hold_diagnostic, undefined, text);
+    assert.ok(!JSON.stringify(viewer).includes(text));
+  }
 });
 
 test("a claim pins instructions; a changed destination role or late privacy switch is rejected", (t) => {

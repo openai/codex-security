@@ -81,7 +81,7 @@ board_cli worker --board "$board_id" --slots 2 --workdir "$HOME/kanban-worker"
 | --- | --- |
 | **Waiting** | Open **Relationships** and follow the open prerequisite. |
 | **Claimed** with no visible progress | Check **Worker activity** for the last event and lease renewal. Use `--stall-timeout` if you want silence to trigger a retry. |
-| **Needs attention** or **Stopped** | Read **Activity**, fix the cause, then run `resume --board ID --ticket ID --expected REV`. |
+| **Needs attention** or **Stopped** | Check the notice at the top of the ticket. For a recognized cyber refusal, even read-only viewers can see the provider’s message and the recommendation to use a cyber model. Operators can check **Activity** for details. Once you’ve addressed the cause, run `resume --board ID --ticket ID --expected REV`. |
 | A worker host went away | Start a replacement. After the 90-second lease expires, eligible tickets can resume from the last publication. Unpublished drafts are lost. |
 | A write lost its reply | Repeat it with the original `--request-id` and unchanged inputs. For `rpc`, preserve the exact request bytes. |
 

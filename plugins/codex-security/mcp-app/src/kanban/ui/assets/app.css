@@ -487,6 +487,16 @@ html[data-sidebar] .sidebar-toggle[hidden] {
   border-color: #ead9ab;
   color: var(--amber);
 }
+.hold-diagnostic {
+  display: block;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.hold-diagnostic blockquote {
+  margin: 6px 0 0;
+  max-width: 75ch;
+  line-height: 1.5;
+}
 .notice.success {
   background: #eaf5e6;
   border-color: #c7dfbd;

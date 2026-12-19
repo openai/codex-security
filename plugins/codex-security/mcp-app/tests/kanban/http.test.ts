@@ -11,6 +11,7 @@ import { Shares } from "../../src/kanban/share.ts";
 import { startStandalone } from "../../src/kanban/standalone.ts";
 import { Store } from "../../src/kanban/store.ts";
 import { newId } from "../../src/kanban/types.ts";
+import { cyberRefusal } from "./fixtures/cyber-refusal.ts";
 
 const listen = "127.0.0.1:0";
 const board = {
@@ -315,6 +316,69 @@ test("board links issue separate read-only cookies and list only unlocked boards
   assert.match(both, /Library/);
   assert.equal((await exchange("/api/create", "{}")).status, 405);
   assert.throws(() => new Shares("http://board.example", key), /HTTPS/);
+
+  await t.test(
+    "readers can see why a review stopped while worker activity stays private",
+    async () => {
+      const ticket = {
+        stage: "Review",
+        title: "route.ts",
+        assignment: "Review the route.",
+      };
+      const { id } = store.dispatch("create", {
+        board_id: a,
+        request_id: newId(),
+        ticket,
+      });
+      const q = { board_id: a, ticket_id: id };
+      const c = store.dispatch("claim", {
+        ...q,
+        worker: "reviewer",
+        isolated: true,
+      });
+      const attempt = { ...q, claim_id: c.id };
+      const event = newId();
+      store.dispatch("activity", {
+        ...attempt,
+        request_id: event,
+        kind: "settings",
+        text: "Private worker prompt",
+      });
+      store.dispatch("fail", {
+        ...attempt,
+        request_id: newId(),
+        kind: "review",
+        text: cyberRefusal.message,
+      });
+
+      const read = (query = "") =>
+        get("/boards/" + a + "/tickets/" + id + query, cookieA);
+      const html = await (await read("?tab=overview")).text();
+      assert.match(html, /class="[^"]*hold-diagnostic/);
+      assert.ok(
+        html.includes("<strong>" + cyberRefusal.remediation + "</strong>"),
+      );
+      assert.ok(
+        html.includes("<blockquote>" + cyberRefusal.message + "</blockquote>"),
+      );
+      assert.doesNotMatch(
+        html,
+        /Private worker prompt|data-tab="activity"|data-mutation=/,
+      );
+      assert.equal((await read("?tab=activity")).status, 404);
+      assert.equal((await read("?tab=activity&event=" + event)).status, 404);
+
+      store.dispatch("edit", {
+        ...q,
+        request_id: newId(),
+        expected: 2,
+        ticket: { ...ticket, stage: "Blind" },
+      });
+      assert.equal((await read()).status, 404);
+      assert.equal((await read("?revision=2")).status, 404);
+      assert.deepEqual(store.dispatch("show", q).hold_diagnostic, cyberRefusal);
+    },
+  );
 });
 
 test("client never forwards credentials on redirect or replaces a destination with corrupt bytes", async (t) => {
