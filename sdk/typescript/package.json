@@ -109,7 +109,7 @@
     "@octokit/core": "7.0.8",
     "@openai/codex": "0.178.0",
     "@openai/codex-sdk": "0.178.0",
-    "add-mcp": "2.6.1",
+    "add-mcp": "2.8.0",
     "ajv": "8.20.0",
     "fflate": "0.8.4",
     "incur": "0.11.0",
@@ -131,7 +131,7 @@
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@types/papaparse": "5.5.2",
     "@types/prismjs": "1.26.6",
     "@types/react": "19.3.3",
