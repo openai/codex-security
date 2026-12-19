@@ -1,5 +1,6 @@
 import { findingsWithinScope } from "../artifact-scan-draft";
 import { hash } from "node:crypto";
+import { workerDigests } from "./instruction-digest";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -110,6 +111,13 @@ export function workbenchCompletionBinding(
       : undefined;
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
+  // A pre-existing seal without measurements must remain byte-for-byte intact.
+  // A supplied list is checked against these measurements by verifyBinding.
+  const workers = JSON.parse(String(scan.worker_digests ?? "[]")) as string[];
+  const measured =
+    typeof scan.instruction_digest === "string" &&
+    (!sealed ||
+      (isRecord(sealed.producer) && "instructionDigests" in sealed.producer));
   if (!version)
     throw new Error(
       "plugin.json: expected a nonempty Codex Security plugin version.",
@@ -120,6 +128,9 @@ export function workbenchCompletionBinding(
     completedAt: sealed ? sealed.completedAt : completedAt,
     producer: {
       name: "codex-security-plugin",
+      ...(measured && {
+        instructionDigests: [...new Set([scan.instruction_digest, ...workers])],
+      }),
       version: isRecord(sealed?.producer) ? sealed.producer.version : version,
     },
     target,
@@ -223,12 +234,12 @@ export function publishedManifestDigest(
 }
 
 const fields = selectRow(`
-  id workspace_id status started_at completed_at canceled_at mode launch_kind scope
+  id workspace_id status started_at completed_at canceled_at mode launch_kind scope include_dependencies
   diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
   target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
   repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
   cost_json completion_warnings_json seal_manifest_digest failure_message finalized_review_json
-  retained_source_digests_json retained_checkpoint_heads_json
+  retained_source_digests_json retained_checkpoint_heads_json instruction_digest
 `);
 
 export function completionScan(
@@ -239,7 +250,10 @@ export function completionScan(
     .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  return parseJson(String(row.data)) as CompletionScan;
+  const scan = parseJson(String(row.data)) as CompletionScan;
+  if (scan.mode === "deep" && scan.instruction_digest)
+    scan.worker_digests = workerDigests(database, id);
+  return scan;
 }
 
 const artifacts = {

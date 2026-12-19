@@ -42,7 +42,7 @@ const artifact = command("artifact-root artifact-path");
 const scanStarts = {
   "start-scan": longCommand(
     "workspace-id",
-    "workspace-version scan-root model reasoning-effort confirmed-concurrent-scan-id",
+    "workspace-version scan-root model reasoning-effort confirmed-concurrent-scan-id include-dependencies",
   ),
   "start-prompt-only-scan": longCommand(
     "thread-id target-path scope mode",
@@ -241,6 +241,7 @@ const definitions = {
     },
   }),
   "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
+  "get-finding": longCommand("occurrence-id"),
   "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",

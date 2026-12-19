@@ -17,11 +17,13 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { exportScanArtifact } from "./src/artifact-export.js";
+export { chainReferences } from "./src/lead-citations.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
 export { preserveProfilePaths } from "./src/helpers/helper-files.js";
 export { rolloutLines } from "./src/workbench/rollout-files.js";
 export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
+export { chainMarkdown } from "./src/report-leads.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,

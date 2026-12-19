@@ -150,6 +150,13 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
@@ -202,6 +209,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `dependencySources`                         | External directories to read for matching locked releases.                     |
 | `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
@@ -555,6 +563,13 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+On a local Windows drive, `onActivity` can report a repository-relative path
+when the tool spells the checkout directory with different casing. The SDK
+compares the directories' filesystem identities on the scan host and preserves
+the spelling of the relative filename. A different checkout, an inaccessible
+directory, or a case difference in a UNC share or directory yields no path for
+that operand.
 
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
@@ -1091,15 +1106,24 @@ Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
 Local tools running under the same account are trusted.
 
+If the installed security plugin is inside the protected Codex credential home,
+scans disable its cached skills and load the workflows from a readable copy.
+Codex resolves skill path aliases and reports malformed skill settings.
+
 The scan profile allows reads across the local filesystem and writes to workspace
 roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
-If you select a Codex profile, its explicit `approval_policy` takes precedence
-over the root setting.
-Local scans default to `on-request`. If the effective policy is set to anything
-other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
-warn on stderr about the fallback. The SDK reports it through `onWarning`.
+A selected inline profile's `approval_policy` overrides the root setting.
+Root overrides replace the whole file profile policy, including granular flags.
+Local scans default to `on-request`. Preflight and launch check only the
+effective policy. Duplicate keys, the retired `untrusted` value, and unknown
+`granular` keys are errors.
+For `on-failure` or a valid granular table, scans use `on-request` and warn
+via `onWarning` or CLI stderr, even in a dry run.
+Resume and rerun keep the original scan's effective policy when reloading a
+file profile. If a saved scan contains conflicting policies, start a new scan
+with an explicit `approval_policy`.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize

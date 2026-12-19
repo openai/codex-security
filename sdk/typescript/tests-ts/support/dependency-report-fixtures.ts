@@ -1,3 +1,5 @@
+import { prepareDependencyReport } from "../../src/validation/report/model.js";
+import { summarizeDependencyReport } from "../../src/validation/report/text.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { main } from "../../src/cli.js";
 import { dependencies } from "../cli-fixtures.js";
@@ -8,12 +10,12 @@ import {
   assembleExploitabilityReport,
   completedVulnerability,
   type AnalyzerBatch,
-} from "../../src/exploitability/check-output.js";
-import type { ExploitabilityAnalysis } from "../../src/exploitability/report/schema.js";
+} from "../../src/validation/check-output.js";
+import type { ExploitabilityAnalysis } from "../../src/validation/report/schema.js";
 import type {
   DependencyReviewReference,
   ReviewedDependencyUse,
-} from "../../src/exploitability/reachability.js";
+} from "../../src/validation/reachability.js";
 type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
 type DependencyCoverageDisposition = Coverage["dispositions"][number];
 type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
@@ -328,9 +330,7 @@ export async function checkReportSchema(report: unknown) {
   expect(
     await runCli(
       ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
+      dependencies(),
     ),
     stderr.text(),
   ).toBe(0);
@@ -339,4 +339,8 @@ export async function checkReportSchema(report: unknown) {
     validateFormats: false,
   }).compile(JSON.parse(stdout.text()).output);
   expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
+}
+
+export function terminalSummary(report: unknown) {
+  return summarizeDependencyReport(prepareDependencyReport(report));
 }

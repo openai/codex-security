@@ -48,6 +48,23 @@ function memory(t: TestContext, version?: number) {
   return database;
 }
 
+test("adding instruction measurements preserves existing scan and worker previews", (t) => {
+  const db = memory(t, 91);
+  db.exec("ALTER TABLE scans ADD COLUMN instruction_digest TEXT;");
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db, 92);
+  for (const table of ["scans", "deep_scan_workers"])
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM pragma_table_info(?) WHERE name='instruction_digest'",
+        )
+        .get(table)!.n,
+      1,
+    );
+});
+
 function schema(database: DatabaseSync) {
   return database
     .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
@@ -1300,6 +1317,20 @@ test("Node installs additive evidence columns without overwriting partially reco
       .get()?.dflt_value,
     "0",
   );
+});
+
+test("dependency review previews preserve the opt-in without skipping the macOS backfill", (t) => {
+  const database = memory(t, 83);
+  insertScan(database);
+  database.exec(`
+    ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));
+    UPDATE scans SET include_dependencies = 1;
+    INSERT INTO schema_migrations VALUES (84, 'remember native dependency review opt-in', 'preview');
+  `);
+  applyMigrations(database);
+  assertMigrationNames(database, 84, 85, 86);
+  assert.equal(migrationRecord(database, 86)?.applied_at, "preview");
+  assertRow(database, "scans", { include_dependencies: 1 });
 });
 
 test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {
