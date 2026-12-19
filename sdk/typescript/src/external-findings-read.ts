@@ -42,6 +42,7 @@ import {
   readSemgrepReport,
 } from "./semgrep-findings.js";
 import { semgrepPlatformReportRepository } from "./semgrep-platform-findings.js";
+import { grypeReportFormat, readGrypeFindings } from "./grype-findings.js";
 import { normalizeTrivyFindings } from "./trivy-findings.js";
 import { readOpenGrepFindings } from "./opengrep-findings.js";
 import {
@@ -82,6 +83,17 @@ export const LOCAL_ONLY_PROVIDERS = {
     read: (path: string, url = "", local?: LocalReaderContext) =>
       readTenableFindings(path, url, local?.references),
     checkout: tenableSourceRepository,
+  },
+  grype: {
+    name: "Grype",
+    format: grypeReportFormat,
+    read(path: string, url?: string) {
+      if (url !== undefined)
+        throw new CodexSecurityError(
+          "Grype reports record no source repository. Omit --source-repository-url.",
+        );
+      return readGrypeFindings(path);
+    },
   },
   crowdstrike: {
     name: "CrowdStrike",
@@ -125,6 +137,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   sonar: "sonar",
   continuum: "continuum",
   checkmarx: "checkmarx",
+  grype: "grype",
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",

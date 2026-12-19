@@ -4987,7 +4987,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike and Grype require --to local.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4996,7 +4996,7 @@ export async function main(
         trivyScanRoot:
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
         sourceKey: optionValue("--source-key").describe(
-          "Stable namespace for the vendor tenant and findings; does not select a project.",
+          "Stable namespace for the vendor tenant and findings. It does not select a project. Use a distinct key per Grype image and branch.",
         ),
         dryRun: optInFlag(
           "Read and preview the destination and findings without storing them.",
