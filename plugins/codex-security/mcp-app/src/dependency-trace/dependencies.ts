@@ -100,9 +100,12 @@ function installsPackage(command: string[], packageName: string) {
   if (!apt && !apk) return false;
   if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
   const literal = apt ? aptName : apkName;
+  // Both managers select a version with name=version without renaming it.
+  const names = operands.map((operand) =>
+    operand.replace(/=[A-Za-z0-9][A-Za-z0-9.+~:_*-]*$/u, ""),
+  );
   return (
-    operands.includes(packageName) &&
-    operands.every((name) => literal.test(name))
+    names.includes(packageName) && names.every((name) => literal.test(name))
   );
 }
 

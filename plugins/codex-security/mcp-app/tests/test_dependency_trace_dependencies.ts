@@ -132,6 +132,26 @@ test("a build declares one package per explicit installing stage and consuming f
   assert.deepEqual(installLines("r"), []);
 });
 
+test("pinned package versions still declare the package", () => {
+  const installLines = (recipe: string) =>
+    dependencyEvidence(recipe, "Dockerfile", "ffmpeg").map((fact) => fact.line);
+  for (const install of [
+    "apt-get install -y ffmpeg=7:5.1.6-0+deb12u1",
+    "apt-get install -y curl=7.88.1-10 ffmpeg",
+    "apt-get install -y ffmpeg=7:5.1.*",
+  ])
+    assert.deepEqual(installLines(`FROM debian\nRUN ${install}`), [2]);
+  assert.deepEqual(
+    installLines("FROM alpine\nRUN apk add --no-cache ffmpeg=6.1.1-r0"),
+    [2],
+  );
+  for (const install of ["ffmpeg=$V", "ffmpeg=", "ffmpeg-"])
+    assert.deepEqual(
+      installLines(`FROM debian\nRUN apt-get install ${install}`),
+      [],
+    );
+});
+
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
   for (const directive of [
     "# RUN apt-get install ffmpeg",
