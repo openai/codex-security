@@ -33,10 +33,11 @@ export function packageRelease(
 function distribution(text: string): PackagePin[] {
   // Core metadata uses email headers. The description can contain examples.
   const headers = text
-    .split(/\r?\n\r?\n/u, 1)[0]!
-    .replace(/\r?\n[ \t]+/gu, " ");
-  const name = /^Name:(.*)$/imu.exec(headers)?.[1]?.trim();
-  const version = /^Version:(.*)$/imu.exec(headers)?.[1]?.trim();
+    .replace(/\r\n?/gu, "\n")
+    .split("\n\n", 1)[0]!
+    .replace(/\n[ \t]+/gu, " ");
+  const name = /(?:^|\n)Name:([^\n]*)/iu.exec(headers)?.[1]?.trim();
+  const version = /(?:^|\n)Version:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   return packageRelease("PyPI", { name, version });
 }
 
