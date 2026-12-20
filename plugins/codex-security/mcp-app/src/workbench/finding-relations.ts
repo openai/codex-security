@@ -1,5 +1,5 @@
 import { confirmedOccurrences } from "./comparison-history";
-import { leadFlag } from "./finding-groups";
+import { leadFlag, preservedLeadIds } from "./finding-groups";
 import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -105,12 +105,14 @@ export function findingRelations(
         scanId,
         sharedReason,
       ]);
+  const peers = new Set<string>();
   let lead = false;
   for (const row of rows) {
     const [selected, timestamp, link, isLead] = JSON.parse(
       String(row.item),
     ) as [string, string | null, Link, number | null];
     if (isLead) lead = true;
+    peers.add(link.findingId);
     const owner = link.scanId;
     // A NULL timestamp also signals a link with inconsistent scan ownership.
     if (timestamp === null || (owner === scanId && timestamp !== startedAt))
@@ -128,9 +130,13 @@ export function findingRelations(
 
   // A stable ID can bridge distinct callers. Restrict the displayed
   // relations to the same occurrence component as the comparison.
+  const originals =
+    !proposed && starts.size > 1
+      ? preservedLeadIds(database, [...starts.keys()], peers)
+      : [];
   const aliases =
-    !proposed && lead
-      ? confirmedOccurrences(database, occurrenceIds)
+    !proposed && (lead || originals.length)
+      ? confirmedOccurrences(database, occurrenceIds, originals)
       : undefined;
   for (const [id, group] of groups) {
     if (aliases) {

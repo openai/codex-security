@@ -2,7 +2,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { FindingAliases, leadFlag, matchedOccurrences } from "./finding-groups";
+import {
+  FindingAliases,
+  leadFlag,
+  leadSources,
+  matchedOccurrences,
+  preservedLeadIds,
+} from "./finding-groups";
 import {
   matchingInput,
   occurrences,
@@ -105,6 +111,10 @@ function matchingHistory(
   const order = new Map(selected.map((scan, index) => [scan.id, index]));
   const timeline: [string, string, number | null][][] = [];
   const leadIds = new Set<string>();
+  for (const { scanId, finding } of preservedLeadIds(database, [
+    ...order.keys(),
+  ]))
+    (timeline[order.get(scanId)!] ??= []).push([finding, finding, 1]);
   const rows = iterateRows(
     database.prepare(
       `
@@ -161,7 +171,7 @@ export function matchingInputs(
   const history = scans(
     database,
     `status='complete' AND (
-    EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id=scans.id)
+    (${leadSources}) OR EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id=scans.id)
     OR EXISTS (SELECT 1 FROM scan_comparisons c JOIN scan_comparison_matches USING (before_scan_id,after_scan_id)
       WHERE c.after_scan_id=scans.id))`,
     [],

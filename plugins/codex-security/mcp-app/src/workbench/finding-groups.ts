@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { deriveFindingIdentity } from "../contract-values";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { scanStartKey } from "./scan-summary";
@@ -87,7 +88,13 @@ function matchedFindings(
     for (const row of iterateRows(matches, index.values))
       yield JSON.parse(String(row.pair)) as [string, string];
   }
-  const aliases = occurrenceAliases(database, entries, pairs());
+  const generations = new Map<string, string>();
+  for (const entry of entries.values())
+    if (entry.lead) generations.set(entry.scanId, entry.generation);
+  const originals = preservedLeadIds(database, [...generations.keys()]).map(
+    (row) => ({ ...row, generation: generations.get(row.scanId)! }),
+  );
+  const aliases = occurrenceAliases(database, entries, pairs(), originals);
   return (id: string) => JSON.stringify(aliases.root(id));
 }
 
@@ -102,9 +109,10 @@ export function occurrenceAliases(
   database: DatabaseSync,
   entries: ReadonlyMap<string, SiteIdentity>,
   pairs: Iterable<[string, string]>,
+  originals: Pick<SiteIdentity, "generation" | "finding">[] = [],
 ) {
   const aliases = new FindingAliases();
-  const identity = (entry: SiteIdentity) =>
+  const identity = (entry: Pick<SiteIdentity, "generation" | "finding">) =>
     JSON.stringify([entry.generation, entry.finding]);
   const identities = new FindingAliases();
   for (const [a, b] of pairs) {
@@ -113,7 +121,7 @@ export function occurrenceAliases(
   }
   // Follow saved identities transitively. A later Standard reviewer may
   // reuse an ID several aliases removed from the original lead.
-  const leads = new Set<string>();
+  const leads = new Set(originals.map((row) => identities.root(identity(row))));
   for (const entry of entries.values())
     if (entry.lead) leads.add(identities.root(identity(entry)));
   // A lead and a Standard finding can reuse an ID for different callers.
@@ -195,6 +203,48 @@ export const leadFlag = `CASE WHEN json_valid(s.recipe_json) THEN
           THEN json_type(o.details_json, '$.provenance.lead') = 'object'
         END
       END`;
+
+// A lead gets a site-specific instance. Standard can still reuse the
+// original ID before any comparison connects it to the lead.
+export const leadSources = `CASE WHEN json_valid(recipe_json)
+  THEN json_array_length(recipe_json, '$.leadSources') END`;
+
+export function preservedLeadIds(
+  database: DatabaseSync,
+  scanIds: string[],
+  peerIds?: Set<string>,
+) {
+  const originals: { scanId: string; finding: string }[] = [];
+  if (!scanIds.length) return originals;
+  const selected = "id IN (SELECT value FROM json_each(?))";
+  // A preview or pair can omit the lead scan. Only examine peer anchors
+  // on these targets. A site-specific instance preserves the anchor.
+  const scope = peerIds
+    ? `s.target_id IN (SELECT target_id FROM scans WHERE ${selected})
+       AND (f.rule_id, f.identity_anchor) IN
+         (SELECT rule_id,identity_anchor FROM findings WHERE ${selected})`
+    : `s.${selected}`;
+  const rows = database.prepare(`
+    SELECT json_array(s.id,s.target_id,f.rule_id,
+      json_extract(o.details_json,'$.provenance.preservedIdentity')) AS item
+    FROM scans s CROSS JOIN finding_occurrences o ON o.scan_id=s.id
+    JOIN findings f ON f.id=o.finding_id
+    WHERE ${scope} AND (${leadSources}) AND (${leadFlag})`);
+  const values = [JSON.stringify(scanIds)];
+  if (peerIds) values.push(JSON.stringify([...peerIds]));
+  for (const row of iterateRows(rows, values)) {
+    const [scanId, targetId, ruleId, original] = JSON.parse(String(row.item));
+    if (!targetId || !ruleId || !original?.anchor) continue;
+    const { findingId } = deriveFindingIdentity(
+      scanId,
+      targetId,
+      ruleId,
+      original,
+    );
+    originals.push({ scanId, finding: findingId });
+  }
+  return originals;
+}
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const index = indexedScans(scope);

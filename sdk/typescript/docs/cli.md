@@ -3283,7 +3283,8 @@ Without a saved match, a changed ID can make one issue appear as both `new` and
 `not_observed`. A reused ID can make distinct issues look `persisting`.
 When a lead or a confirmed match to a lead shares an ID with another caller,
 matching also considers the reported root controls, or all source locations
-if none are labeled as controls. Separate confirmed matches take precedence
+if none are labeled as controls. This also applies to the original ID a lead
+retains before any confirmed match. Separate confirmed matches take precedence
 when callers exchange lines. The reviewer can see more prior
 locations, and a moved caller or changed ID may need another model comparison.
 To revisit previously saved matches, use `--force`.

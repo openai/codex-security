@@ -1049,3 +1049,70 @@ test("lead identity follows indirect matches before inferring caller links", asy
   const same = occurrenceAliases(db, entries, [["alias", "caller"]]);
   assert.equal(same.root("caller"), same.root("other"));
 });
+
+test("an unreviewed lead sibling cannot inherit a different caller's dismissal", async (t) => {
+  const { deriveFindingIdentity } = await importSource(
+    "src/contract-values.ts",
+  );
+  const { db, occurrence, findings } = await history(t, "all");
+  const ruleId = "rule";
+  const identity = { anchor: "image decoder" };
+  const shared = deriveFindingIdentity(
+    ids[0],
+    "target0",
+    ruleId,
+    identity,
+  ).findingId;
+  db.exec(`DELETE FROM finding_occurrences;
+    UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}'`);
+  occurrence(ids[0], "avatars", shared);
+  occurrence(ids[0], "lead", "receipts");
+  occurrence(ids[1], "next", shared);
+  db.prepare("UPDATE findings SET identity_anchor=? WHERE id IN (?,?)").run(
+    identity.anchor,
+    shared,
+    "receipts",
+  );
+  db.exec(`UPDATE finding_locations SET relative_path='avatars.ts' WHERE occurrence_id='avatars';
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+      VALUES('avatars','closed','false_positive','Public images','2026-01-01T00:00:00Z')`);
+  db.prepare(
+    "UPDATE finding_occurrences SET details_json=? WHERE id='lead'",
+  ).run(
+    JSON.stringify({
+      ruleId,
+      provenance: { lead: { ruleId }, preservedIdentity: identity },
+    }),
+  );
+  const page = await findings({ status: "open" });
+  assert.ok(
+    page.findings.some(
+      (row: { occurrenceId: string }) => row.occurrenceId === "next",
+    ),
+  );
+  const { findingRelations } = await importSource(
+    "src/workbench/finding-relations.ts",
+  );
+  const preview = findingRelations(db, ids[1], now, ["next"])!.get("next");
+  assert.equal(preview.matches, undefined);
+
+  // Later Standard scans may omit the corroborating lead entirely.
+  db.prepare("UPDATE scans SET recipe_json='{}' WHERE id != ?").run(ids[0]);
+  occurrence(ids[2], "return", shared);
+  db.exec(
+    `UPDATE finding_locations SET relative_path='avatars.ts' WHERE occurrence_id='return'`,
+  );
+  const aliases = comparison.confirmedOccurrences(db, ["next", "return"]);
+  assert.notEqual(aliases.root("next"), aliases.root("return"));
+  const { matchingInputs } = await importSource(
+    "src/workbench/comparison-plan.ts",
+  );
+  const pair = matchingInputs(
+    db,
+    comparison.selectedScan(db, ids[1]),
+    comparison.selectedScan(db, ids[2]),
+    [],
+    [],
+  );
+  assert.deepEqual(pair.knownLeadIds, [shared]);
+});

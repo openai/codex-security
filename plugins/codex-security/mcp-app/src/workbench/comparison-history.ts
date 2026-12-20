@@ -19,6 +19,7 @@ import { databaseDecoder } from "./database";
 import {
   leadFlag,
   occurrenceAliases,
+  preservedLeadIds,
   type SiteIdentity,
 } from "./finding-groups";
 import { completionKey, scanStartKey } from "./scan-summary";
@@ -223,7 +224,11 @@ export function matchingInput(row: Occurrence): Record<string, unknown> {
 
 // Traverse only reachable stable finding IDs. UNION terminates cycles and
 // follows links supplied by other occurrences of the same stable finding.
-export function confirmedOccurrences(database: DatabaseSync, ids: string[]) {
+export function confirmedOccurrences(
+  database: DatabaseSync,
+  ids: string[],
+  originals?: ReturnType<typeof preservedLeadIds>,
+) {
   // Check scan ownership after locating the edge. Looking up by scan ID
   // here would visit every match of a large scan once per occurrence.
   const edges = `
@@ -256,5 +261,11 @@ export function confirmedOccurrences(database: DatabaseSync, ids: string[]) {
     entries.set(id, { id, scanId, finding, lead });
     for (const other of links) pairs.push([id, other]);
   }
-  return occurrenceAliases(database, entries, pairs);
+  if (!originals)
+    originals = preservedLeadIds(
+      database,
+      [...new Set(entries.values().map(({ scanId }) => scanId))],
+      new Set(entries.values().map(({ finding }) => finding)),
+    );
+  return occurrenceAliases(database, entries, pairs, originals);
 }

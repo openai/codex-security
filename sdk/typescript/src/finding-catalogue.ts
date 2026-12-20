@@ -19,6 +19,17 @@ export function findingHistory(
   );
   const root = (id: string) => roots.get(id) ?? id;
   const leads = new Set(leadIds.map(root));
+  const originalIds = new Set<string>();
+  const identityKey = (finding: ComparisonFinding, identity: unknown) => {
+    const value = record(identity);
+    return value?.["anchor"]
+      ? JSON.stringify([
+          finding["ruleId"],
+          value["anchor"],
+          value["instance"] ?? "",
+        ])
+      : undefined;
+  };
   const byId = new Map<string, { issue: string; finding: ComparisonFinding }>();
   for (const side of [before, after]) {
     for (const finding of side) {
@@ -26,9 +37,29 @@ export function findingHistory(
       if (id === undefined) continue;
       const issue = root(id);
       byId.set(finding.occurrenceId, { issue, finding });
-      if (record(record(finding["provenance"])?.["lead"])) leads.add(issue);
+      const provenance = record(finding["provenance"]);
+      if (record(provenance?.["lead"])) {
+        leads.add(issue);
+        const key = identityKey(finding, provenance?.["preservedIdentity"]);
+        if (key) originalIds.add(key);
+      }
     }
   }
+
+  // Standard can reuse a lead's original identity even before a saved match.
+  if (originalIds.size)
+    for (const { issue, finding } of byId.values()) {
+      const key = identityKey(finding, finding["identity"]);
+      if (key && originalIds.has(key)) leads.add(issue);
+    }
+
+  // Cross-component comparison uses unique occurrence IDs as finding IDs.
+  // Its saved groups are explicit matches, with no reused ID to disambiguate.
+  if (
+    leads.size &&
+    byId.entries().every(([id, row]) => findingIdentity(row.finding) === id)
+  )
+    leads.clear();
 
   // A saved alias group may already span callers. If several of its
   // IDs are present, a matching site alone cannot select the right one.
