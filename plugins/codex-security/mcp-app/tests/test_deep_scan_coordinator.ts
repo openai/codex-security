@@ -15,7 +15,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   mkdir,
   readFile,
@@ -727,13 +727,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
     "checkpoint-candidate",
     "saved",
   );
+  let checkpoint = "";
   const originalRun = executor.run.bind(executor);
   executor.run = async (request) => {
     const result = await originalRun(request);
     await request.onUsage!(workerUsage(1), "synthetic-turn");
     const checkpointDir = path.join(request.workingDirectory, "checkpoints");
     await mkdir(checkpointDir, { recursive: true });
-    await writeJson(path.join(checkpointDir, "saved.json"), saved);
+    const draft = await readJson(request.workingDirectory, "result.json");
+    checkpoint = hash("sha256", JSON.stringify(draft)) + ".json";
+    await writeJson(path.join(checkpointDir, checkpoint), saved);
     coordinator.cancel("fixture canceled before host validation");
     return result;
   };
@@ -760,7 +763,7 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
       code: "ENOENT",
     },
   );
-  assert.deepEqual(await readJson(checkpointDir, "saved.json"), saved);
+  assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
 async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {

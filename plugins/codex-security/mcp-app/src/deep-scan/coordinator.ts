@@ -283,11 +283,29 @@ export class DeepScanCoordinator {
             this.cancel(reason);
           } catch (error) {
             let parentStopped = false;
-            if (this.state.status === "succeeded") {
+            const { threadId, store } = this.options;
+            if (
+              this.state.status === "succeeded" ||
+              (this.canceled && threadId)
+            ) {
               try {
-                parentStopped = ["complete", "failed"].includes(
-                  (await readParentState()).status ?? "",
-                );
+                const { status } = await readParentState();
+                // Another process can seal the parent before our finish
+                // response arrives, even if that response is lost.
+                if (status === "complete" && this.canceled && threadId) {
+                  const saved = await store.get(this.state.scanId, threadId);
+                  if (
+                    saved.status === "succeeded" &&
+                    saved.coordinatorGeneration ===
+                      this.state.coordinatorGeneration
+                  ) {
+                    this.state = saved;
+                    this.canceled = false;
+                  }
+                }
+                parentStopped =
+                  this.state.status === "succeeded" &&
+                  (status === "complete" || status === "failed");
               } catch {
                 // Preserve the cancellation diagnostic if reconciliation fails.
               }
