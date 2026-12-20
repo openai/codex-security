@@ -1103,19 +1103,18 @@ export async function recoverSavedDraft(
       };
     }
   }
-  let accepted =
+  const accepted =
     head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
       ? head.input
       : previous.input;
   if (context.layout === "worker" && accepted && accepted !== input)
-    preserveWorkerDecisions(accepted, saved);
+    preserveWorkerDecisions([accepted], saved);
   // A retry can archive an interrupted write before its checkpoint head
   // advances. Apply the same selection rule within each archived attempt.
-  const archived = observation.archived
-    ? [observation.archived, ...archives]
-    : archives;
-  const archivedReview = preserveArchivedDecisions(archived);
-  if (observation.archived) accepted = archivedReview;
+  const { archived } = observation;
+  const archivedReview = preserveArchivedDecisions(
+    archived ? [archived, ...archives] : archives,
+  );
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1124,7 +1123,9 @@ export async function recoverSavedDraft(
   );
   const modelSource = selectObservationModel(result, observation);
   if (context.layout === "worker" && input.complete !== false) {
-    const review = structuredClone(accepted ?? input);
+    const review = structuredClone(
+      (archived ? archivedReview : accepted) ?? input,
+    );
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return {
       ...selected,
@@ -1140,12 +1141,11 @@ function preserveArchivedDecisions(
   archived: ArchivedDraft[],
   retry?: ArtifactContext,
 ) {
-  let first: CanonicalDraft | undefined;
+  let newestReview: CanonicalDraft | undefined;
   for (const attempt of Map.groupBy(archived, (row) => row.attempt).values()) {
     const selected = attempt.findIndex((row) => row.head || row.result);
     if (selected <= 0) continue;
-    const accepted = attempt[selected].input;
-    if (attempt[0] === archived[0]) first = accepted;
+    if (attempt[0] === archived[0]) newestReview = attempt[selected].input;
     const pending = attempt.slice(0, selected);
     for (const { input } of pending) delete input.reviewState.resolvedDeferred;
     // Recovery already checked receipts. A live retry must verify them
@@ -1153,38 +1153,36 @@ function preserveArchivedDecisions(
     const root = retry && openScanReadRoot(workerPaths(retry).scanRoot);
     try {
       preserveWorkerDecisions(
-        accepted,
+        attempt.slice(selected).map((row) => row.input),
         retry ? pending : attempt,
-        attempt.slice(selected + 1),
         root && receiptChecker(root),
       );
     } finally {
       root?.close();
     }
   }
-  return first;
+  return newestReview;
 }
 
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
 function preserveWorkerDecisions(
-  accepted: CanonicalDraft,
+  selected: CanonicalDraft[],
   saved: SavedScanDraft[],
-  previous: SavedScanDraft[] = [],
   checkReceipt?: ReturnType<typeof receiptChecker>,
 ) {
   // Partial drafts can omit earlier decisions. Read the newest decision
   // for each candidate, stopping at the last complete selection.
-  const reported = new Set<string>();
-  const rejected = new Set<string>();
-  for (const draft of [accepted, ...previous.map((row) => row.input)]) {
+  const decisions = new Map<string, "reported" | "rejected">();
+  const reported = (id: string) => decisions.get(id) === "reported";
+  for (const draft of selected) {
     for (const item of draft.findings) {
       const id = findingCandidateId(item);
-      if (id && !rejected.has(id)) reported.add(id);
+      if (id && !decisions.has(id)) decisions.set(id, "reported");
     }
     for (const surface of draft.reviewState.surfaces) {
-      if (!candidateDisposition(surface) || reported.has(surface.candidateId))
+      if (!candidateDisposition(surface) || reported(surface.candidateId))
         continue;
       if (checkReceipt) {
         try {
@@ -1193,19 +1191,22 @@ function preserveWorkerDecisions(
           continue;
         }
       }
-      rejected.add(surface.candidateId);
+      decisions.set(surface.candidateId, "rejected");
     }
     if (draft.complete !== false) break;
   }
+  const hasRejections = decisions
+    .values()
+    .some((value) => value === "rejected");
   for (const { input } of saved) {
-    if (input === accepted) continue;
-    if (rejected.size)
+    if (input === selected[0]) continue;
+    if (hasRejections)
       input.findings = input.findings.filter((row) => {
         const id = findingCandidateId(row);
-        return !id || !rejected.has(id);
+        return !id || decisions.get(id) !== "rejected";
       });
     for (const surface of input.reviewState.surfaces)
-      if (candidateDisposition(surface) && reported.has(surface.candidateId))
+      if (candidateDisposition(surface) && reported(surface.candidateId))
         surface.disposition = "needs_follow_up";
   }
 }
@@ -1270,7 +1271,7 @@ async function readDraftSources(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ) {
   const previous = recovering
     ? undefined
@@ -1286,13 +1287,12 @@ async function readDraftSources(
       "current",
       scanDraftCheckpointName(input),
     ));
-  let archived = savedArchives ?? [];
-  if (!savedArchives && context.layout === "worker") {
-    const attempts = await readArchivedWorkerCheckpoints(context);
-    // Receipt-backed rejections must pass recovery checks before removing reports.
-    preserveArchivedDecisions(attempts, context);
-    archived = attempts;
-  }
+  const archived =
+    context.layout === "worker"
+      ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
+      : [];
+  if (!savedArchives && archived.length)
+    preserveArchivedDecisions(archived, context);
   if (previous?.input)
     current.unshift({ input: previous.input, modifiedMs: previous.modifiedMs });
   current.sort(
@@ -1307,7 +1307,7 @@ async function preserveScanDraft(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ): Promise<PreservedDraft> {
   requireFiniteNumbers(input);
   if (context.layout === "worker") validateWorkerReport(input);
