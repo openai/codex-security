@@ -1,7 +1,11 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { recoverThreatModel, workerReceiptClaim } from "../artifact-scan-draft";
+import {
+  recoverThreatModel,
+  scanDraftCheckpointName,
+  workerReceiptClaim,
+} from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -165,6 +169,17 @@ export function selectWorkerCheckpoint(
     const saved = read(dir, path + "/checkpoints/" + file);
     if (!saved) return;
     const { data, ...entry } = saved;
+    // An interrupted checkpoint has not yet been selected. Verify the
+    // writer's compact JSON name or the raw byte digest used by legacy drafts.
+    if (
+      deadline &&
+      file !== name &&
+      head &&
+      BigInt(entry.observedAtNs) > BigInt(head.observedAtNs) &&
+      scanDraftCheckpointName(entry.value) !== file &&
+      hash("sha256", data) + ".json" !== file
+    )
+      return;
     if (
       claim &&
       ((claim.name === file && data.toString() === claim.contents) ||
@@ -256,7 +271,9 @@ export function selectWorkerCheckpoint(
         ...checkpoint,
         observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
       });
-    if (result) priorDrafts.push(result);
+    // Replaying a copy of the selected head can erase later pending work.
+    if (result && (stale || !priorDrafts.some((item) => item.pending)))
+      priorDrafts.push(result);
     if (
       priorDrafts.length > 1 ||
       (current.value.complete !== undefined &&

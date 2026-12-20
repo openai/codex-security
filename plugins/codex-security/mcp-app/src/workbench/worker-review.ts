@@ -1,8 +1,14 @@
 import { basename, dirname } from "node:path";
+import { surfaceDispositionSchema } from "../artifact-contracts";
 import { recordReceiptPath } from "../coverage-publication";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
+
+const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
+export function invalidDisposition(row: Record<string, unknown>) {
+  return !dispositions.has(row.disposition);
+}
 
 // Current receipts can refer to either the worker's private output or a
 // shared file rooted in the scan. Preserve an explicitly shared reference
@@ -14,6 +20,7 @@ export function prepareWorkerReview(
   review: Record<string, unknown>,
   warnings: string[],
   unsealedPaths: Map<string, string> | undefined,
+  deadline: boolean,
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
@@ -37,6 +44,21 @@ export function prepareWorkerReview(
       if (typeof row.id === "string") {
         if (ids.has(row.id)) return;
         ids.add(row.id);
+      }
+      // Worker drafts can attach partial or complete proof to pending and
+      // closed candidates. Keep it in the worker files, out of parent rows.
+      if (
+        deadline &&
+        (key === "deferred" || (key === "surfaces" && row.candidateId))
+      ) {
+        delete row.candidate;
+        delete row.finding;
+      }
+      if (deadline && key === "surfaces" && invalidDisposition(row)) {
+        warnings.push(
+          `Could not verify a worker review disposition in ${path}.`,
+        );
+        row.disposition = "needs_follow_up";
       }
       const inherited =
         isRecord(row.provenance) &&

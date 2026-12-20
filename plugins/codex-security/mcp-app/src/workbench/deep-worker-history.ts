@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { surfaceDispositionSchema } from "../artifact-contracts";
+import { invalidDisposition } from "./worker-review";
 import {
   assignSurfaceIds,
   closesCandidate,
@@ -10,7 +10,6 @@ import { isRecord } from "../record";
 import { retainedFinding } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
-const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
 function validFinding(finding: Fields) {
   try {
@@ -69,7 +68,7 @@ export function deadlineHistory(
 export function readWorkerDraft(
   payload: Fields,
   history: ReturnType<typeof deadlineHistory> | undefined,
-  prepare: (review: Fields, paths?: Map<string, string>) => Fields | undefined,
+  prepare: (review: Fields, superseded?: boolean) => Fields | undefined,
   deadline = false,
 ) {
   if (!history) {
@@ -144,6 +143,8 @@ export function readWorkerDraft(
     if (complete)
       for (const row of rows(review.resolvedDeferred)) {
         const index = deferred.findIndex((item) => sameTask(item, row));
+        // Closing a candidate task requires a finding or verified decision.
+        if (deferred[index]?.candidateId) continue;
         if (index >= 0) deferred.splice(index, 1);
         if (!resolvedDeferred.some((item) => sameTask(item, row)))
           resolvedDeferred.push(row);
@@ -177,10 +178,16 @@ export function readWorkerDraft(
   // Apply findings in chronological order. A later report can reopen a
   // candidate, and a rejected surface with a missing receipt cannot close it.
   let findings: Fields[] = [];
-  const closed = history.some((item) => item.pending)
-    ? new Set<unknown>()
-    : undefined;
-  for (const { complete, pending, findings: reported, updates } of history) {
+  const closed = new Set<unknown>();
+  const settled = new Set<unknown>();
+  const tasks = new Set(deferred.map((row) => row.candidateId).filter(Boolean));
+  for (const {
+    complete,
+    pending,
+    findings: reported,
+    updates,
+    review,
+  } of history) {
     const current = rows(reported);
     if (
       complete &&
@@ -192,9 +199,7 @@ export function readWorkerDraft(
       // rejection still needs to pass the receipt check below.
       const retained = new Set(
         updates
-          .filter(
-            (row) => closesCandidate(row) || !dispositions.has(row.disposition),
-          )
+          .filter((row) => closesCandidate(row) || invalidDisposition(row))
           .map((row) => row.candidateId),
       );
       retained.delete(undefined);
@@ -205,31 +210,36 @@ export function readWorkerDraft(
     // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
       const candidate = findingCandidateId(row);
-      if (pending && closed?.has(candidate)) continue;
-      closed?.delete(candidate);
+      if (pending && closed.has(candidate)) continue;
+      closed.delete(candidate);
+      if (!pending && tasks.has(candidate) && validFinding(row))
+        settled.add(candidate);
       const finding = retainedFinding(row, "");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }
-    if (pending) continue;
     for (const row of updates) {
-      if (!row.candidateId || !closesCandidate(row)) continue;
+      if (pending || !row.candidateId || !closesCandidate(row)) continue;
       const remaining = findings.filter(
         (item) => findingCandidateId(item) !== row.candidateId,
       );
-      if (remaining.length === findings.length && !closed) continue;
       const i = surfaces.indexOf(row);
       // A superseded rejection must stand on its own receipts without
       // reserving any paths in the projected review.
       const checked =
         i >= 0
           ? verified[i]
-          : rows(prepare({ surfaces: [row] }, new Map())?.surfaces)[0];
+          : rows(prepare({ surfaces: [row] }, true)?.surfaces)[0];
       if (checked && closesCandidate(checked)) {
-        closed?.add(row.candidateId);
+        closed.add(row.candidateId);
+        settled.add(row.candidateId);
         findings = remaining;
       }
     }
+    for (const row of rows(review.deferred)) settled.delete(row.candidateId);
   }
+  prepared.deferred = rows(prepared.deferred).filter(
+    (row) => !settled.has(row.candidateId),
+  );
   return { findings, complete: history.at(-1)!.complete, review: prepared };
 }

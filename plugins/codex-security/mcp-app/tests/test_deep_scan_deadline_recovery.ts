@@ -62,6 +62,13 @@ test("deadline checkpoints accept omitted bound paths but reject conflicting sco
   assert.ok(!matches({ limitations: ["Different"] }));
 });
 
+function candidate(candidateId: string) {
+  return {
+    ...finding(candidateId, "fixture.py"),
+    provenance: { source: "local_plugin", candidateId },
+  };
+}
+
 async function fixture(t: TestContext, reduced = true) {
   const run = await createDeepScan(t);
   const { scanId, scanDir, state, db } = run;
@@ -696,7 +703,7 @@ test(
   },
 );
 
-for (const [reason, correction, reduced, complete = false] of [
+for (const [reason, correction, reduced, terminal = false] of [
   ["a conflicting shared receipt", { receiptRefs: ["artifacts/A.txt"] }, false],
   ["an invalid disposition", { disposition: ["rejected"] }, false],
   ["an invalid disposition", { disposition: ["rejected"] }, false, true],
@@ -707,12 +714,18 @@ for (const [reason, correction, reduced, complete = false] of [
     true,
   ],
   [
+    "a conflicting shared receipt after reduction",
+    { receiptRefs: ["artifacts/A.txt"] },
+    true,
+    true,
+  ],
+  ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
+  [
     "a missing receipt",
     { receiptRefs: ["artifacts/missing.txt"] },
     false,
     true,
   ],
-  ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
   [
     "a missing receipt after reduction",
     { receiptRefs: ["artifacts/missing.txt"] },
@@ -720,7 +733,7 @@ for (const [reason, correction, reduced, complete = false] of [
   ],
 ] as const) {
   test(
-    `A ${complete ? "terminal" : "partial"} rejection with ${reason} cannot erase a checkpoint finding`,
+    `A ${terminal ? "terminal" : "partial"} rejection with ${reason} cannot erase a checkpoint finding`,
     linux,
     async (t) => {
       const f = await fixture(t, reduced);
@@ -744,13 +757,16 @@ for (const [reason, correction, reduced, complete = false] of [
           provenance: { source: "local_plugin", candidateId },
         },
       ]);
-      await w.result(complete, [], {
+      const decision = {
         surfaces: [
           { ...apiSurface("rejected", []), candidateId, ...correction },
         ],
         deferred: [],
         explicitExclusions: [],
-      });
+      };
+      if (reason.startsWith("a conflicting shared receipt"))
+        await w.checkpoint([], decision);
+      await w.result(terminal, [], decision);
       const { findings, review, warnings } = await f.finish();
       assert.equal(review.surfaces.at(-1).disposition, "needs_follow_up");
       assert.ok(warnings.some((text) => /disposition|receipt/.test(text)));
@@ -761,6 +777,70 @@ for (const [reason, correction, reduced, complete = false] of [
     },
   );
 }
+
+test(
+  "a deadline verifies worker rejections before replacing earlier findings",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("source");
+    const { recordCodexSecurityWorkerScanDraft } = await importPluginSource(
+      "src/artifact-scan-draft.ts",
+    );
+    const context = {
+      layout: "worker",
+      root: w.output,
+      repoRoot: f.dir,
+      scanRoot: f.dir,
+      scanId: w.scanId,
+    };
+    const ids = ["reviewed", "missing"];
+    const review = { surfaces: [], deferred: [], explicitExclusions: [] };
+    await recordCodexSecurityWorkerScanDraft(context, {
+      scanId: w.scanId,
+      complete: false,
+      findings: ids.map(candidate),
+      reviewState: {
+        ...review,
+        deferred: ["settled", "pending", "reported"].map((candidateId) => ({
+          id: candidateId,
+          candidateId,
+          reason: "Check the caller",
+          candidate: { summary: "Partial proof" },
+        })),
+      },
+    });
+    for (const id of ["reviewed", "settled"])
+      await writePrivateFile(
+        join(w.output, "artifacts/" + id + ".md"),
+        "Decision",
+      );
+    await recordCodexSecurityWorkerScanDraft(context, {
+      scanId: w.scanId,
+      complete: true,
+      findings: [candidate("reported")],
+      reviewState: {
+        ...review,
+        surfaces: [...ids, "settled"].map((id) => ({
+          ...reviewSurface(id, id, "rejected", ["artifacts/" + id + ".md"]),
+          candidateId: id,
+        })),
+      },
+    });
+    const { findings, review: sealed } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "missing",
+      "parent",
+      "reported",
+    ]);
+    assert.deepEqual(
+      sealed.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean),
+      ["pending"],
+    );
+  },
+);
 
 for (const marker of [true, false, "false", 0, undefined]) {
   test(
@@ -774,13 +854,19 @@ for (const marker of [true, false, "false", 0, undefined]) {
         provenance: { source: "local_plugin", candidateId: "rejected" },
       };
       await w.checkpoint([finding("earlier", "fixture.py"), rejected], {
-        deferred: [{ id: "review", reason: "Review remains." }],
+        deferred: [
+          { id: "review", reason: "Review remains." },
+          { id: "verify", candidateId: "open", reason: "Await proof." },
+        ],
       });
       await w.result(marker, [finding("latest", "fixture.py")], {
         surfaces: [{ ...apiSurface("rejected", []), candidateId: "rejected" }],
         deferred: [],
         explicitExclusions: [],
-        resolvedDeferred: [{ id: "review", reason: "Review completed." }],
+        resolvedDeferred: [
+          { id: "review", reason: "Review completed." },
+          { id: "verify", reason: "Review completed." },
+        ],
       });
       const { findings, review, warnings } = await f.finish();
       const titles = findings.map((item) => item.identity.anchor);
@@ -788,6 +874,11 @@ for (const marker of [true, false, "false", 0, undefined]) {
       assert.ok(titles.includes("latest"));
       assert.ok(!titles.includes("rejected"));
       assert.equal(titles.includes("earlier"), !terminal);
+      assert.ok(
+        review.deferred.some(
+          (row: { candidateId?: string }) => row.candidateId === "open",
+        ),
+      );
       assert.equal(
         review.deferred.some(
           (row: { reason: string }) => row.reason === "Review remains.",
@@ -859,10 +950,15 @@ test(
         ...reviewSurface(id, id, "needs_follow_up"),
         candidateId: id,
       })),
-      deferred: [],
+      deferred: [{ candidateId: "settled", reason: "Reopened task" }],
       explicitExclusions: [],
     });
-    const { findings } = await f.finish();
+    const { findings, review } = await f.finish();
+    assert.ok(
+      review.deferred.some(
+        (row: { reason: string }) => row.reason === "Reopened task",
+      ),
+    );
     assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
       "missing",
       "reopened",
@@ -937,59 +1033,113 @@ test(
   },
 );
 
-test(
-  "A deadline between writing progress and advancing the worker head keeps independent evidence",
-  linux,
-  async (t) => {
-    const { saveScanDraftCheckpoint } = await importSource(
-      "src/artifact-scan-draft.ts",
-    );
-    const f = await fixture(t, false);
-    const worker = await f.worker("pending");
-    const report = (candidateId: string) => ({
-      ...finding(candidateId, "fixture.py"),
-      provenance: { source: "local_plugin", candidateId },
-    });
-    const reject = (candidateId: string) => ({
-      ...reviewSurface(candidateId, candidateId, "rejected"),
-      candidateId,
-    });
-    await worker.checkpoint([report("selected")], {
-      surfaces: [reject("settled")],
-      deferred: [{ id: "verify", reason: "Verify the selected caller." }],
-    });
-    await utimes(join(worker.output, "checkpoint-head.json"), 100, 100);
-    await saveScanDraftCheckpoint(
-      { root: worker.output, layout: "worker" },
-      {
-        scanId: worker.scanId,
-        complete: true,
-        findings: [report("pending"), report("settled")],
+for (const reduced of [true, false]) {
+  test(
+    `a deadline recovers an ${reduced ? "active" : "archived"} worker checkpoint saved before its head`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, reduced);
+      const w = await f.worker("interrupted", !reduced);
+      const { saveScanDraftCheckpoint, scanDraftCheckpointName } =
+        await importPluginSource("src/artifact-scan-draft.ts");
+      const decision = (candidateId: string) => ({
+        ...reviewSurface(candidateId, candidateId, "rejected", [
+          "artifacts/" + candidateId + ".md",
+        ]),
+        candidateId,
+      });
+      for (const id of ["closed", "earlier"])
+        await writePrivateFile(
+          join(w.output, "artifacts", id + ".md"),
+          "Decision",
+        );
+      const selected = {
+        scanId: w.scanId,
+        complete: reduced,
+        findings: [candidate("earlier")],
         reviewState: {
-          surfaces: [reject("selected")],
-          deferred: [{ id: "verify", reason: "Check a different caller." }],
+          surfaces: [decision("closed"), decision("unverified")],
+          deferred: [{ id: "verify", reason: "Verify the selected caller." }],
+        },
+      };
+      await writeWorkerCheckpoint(w.output, JSON.stringify(selected));
+      const head = join(w.output, "checkpoint-head.json");
+      await utimes(head, 100, 100);
+      const pending = {
+        scanId: w.scanId,
+        complete: true,
+        findings: ["pending", "closed", "unverified"].map(candidate),
+        reviewState: {
+          surfaces: [
+            decision("earlier"),
+            {
+              ...reviewSurface("closed", "closed", "reported"),
+              candidateId: "closed",
+            },
+          ],
+          deferred: [
+            { id: "verify", reason: "Check a different caller." },
+            {
+              id: "follow-up",
+              candidateId: "earlier",
+              reason: "Check impact.",
+            },
+          ],
           explicitExclusions: [],
         },
-      },
-      false,
-    );
-    const { findings, review } = await f.finish();
-    assert.ok(
-      review.deferred.some(
-        (row: { reason: string }) =>
-          row.reason === "Verify the selected caller.",
-      ),
-    );
-    assert.deepEqual(findings.map((row) => row.identity.anchor).sort(), [
-      "pending",
-      "selected",
-    ]);
-    assert.deepEqual(
-      review.surfaces.map((row: { disposition: string }) => row.disposition),
-      ["rejected", "needs_follow_up"],
-    );
-  },
-);
+      };
+      await saveScanDraftCheckpoint(
+        { layout: "worker", root: w.output },
+        pending,
+        false,
+      );
+      const path = join(
+        w.output,
+        "checkpoints",
+        scanDraftCheckpointName(pending),
+      );
+      const bytes = await readFile(path);
+      await writeFile(path, JSON.stringify({ ...pending, findings: [] }));
+      await assert.rejects(f.finish(), /saved Deep Scan state/);
+      await writeFile(path, bytes);
+      if (reduced) {
+        // A copy of the selected result can tie with the next checkpoint.
+        const result = join(w.output, "result.json");
+        await writePrivateFile(result, JSON.stringify(selected));
+        await utimes(result, 101, 101);
+        await utimes(path, 101, 101);
+      }
+      const { findings, review } = await f.finish();
+      assert.deepEqual(
+        findings.map((item) => item.identity.anchor).sort(),
+        reduced
+          ? ["earlier", "parent", "pending", "unverified"]
+          : ["earlier", "pending", "unverified"],
+      );
+      assert.ok(
+        review.deferred.some(
+          (row: { reason: string }) =>
+            row.reason === "Verify the selected caller.",
+        ),
+      );
+      const decisions = new Map(
+        review.surfaces.map(
+          (row: { candidateId: string; disposition: string }) => [
+            row.candidateId,
+            row.disposition,
+          ],
+        ),
+      );
+      assert.ok(
+        review.deferred.some(
+          (row: { reason: string }) => row.reason === "Check impact.",
+        ),
+      );
+      assert.equal(decisions.get("closed"), "rejected");
+      assert.equal(decisions.get("earlier"), "needs_follow_up");
+    },
+  );
+}
 
 test(
   "A deadline keeps distinct tasks for the same candidate across checkpoints",
