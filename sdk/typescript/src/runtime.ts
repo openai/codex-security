@@ -208,6 +208,7 @@ export interface PluginPythonOptions {
 }
 
 export interface WorkbenchCommandOptions {
+  instructionRoot?: string;
   /** @internal Claim the bulk checkout when registration can first reach the helper. */
   onRegistrationStart?: () => void;
   pluginRoot: string;
@@ -1194,6 +1195,10 @@ export async function runWorkbench(
     signal?.throwIfAborted();
     const child = localToolEnvironment({
       ...node.environment,
+      _CODEX_SECURITY_INSTRUCTION_ROOT:
+        args[0] === "register-cli-scan"
+          ? (options.instructionRoot ?? options.pluginRoot)
+          : undefined,
       ...(args[0] === "list-unmatched-scan-pairs"
         ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
         : {}),
@@ -3496,6 +3501,35 @@ export async function copyPluginTree(
     await rm(destination, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Render only the scan's private copy. Older plugins may lack these workflows. */
+export async function omitFindingChains(
+  pluginRoot: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const references = [
+    "references",
+    "skills/security-references/assets/references",
+  ];
+  for (const file of [
+    ...references.map((dir) => join(dir, "core-scan.md")),
+    "skills/finding-discovery/SKILL.md",
+    "skills/security-diff-scan/references/compact-phases.md",
+  ]) {
+    const path = join(pluginRoot, file);
+    const source = await readFile(path, { encoding: "utf8", signal }).catch(
+      nullIfMissingFile,
+    );
+    if (source === null) continue;
+    const workflow = source.replace(
+      /<!-- finding-chains -->.*?<!-- \/finding-chains -->(?:\r?\n){0,2}/gsu,
+      "",
+    );
+    if (workflow !== source) await writeFile(path, workflow, { signal });
+  }
+  for (const dir of references)
+    await rm(join(pluginRoot, dir, "chain-findings.md"), { force: true });
 }
 
 async function readExactly(
