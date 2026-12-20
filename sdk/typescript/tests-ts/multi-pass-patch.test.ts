@@ -589,7 +589,14 @@ async function addSubmodule(repository: string) {
   return join(dependency, "guard");
 }
 
-test.each(["clean", "modified", "ignored", "nested"] as const)(
+test.each([
+  "clean",
+  "modified",
+  "ignored",
+  "nested",
+  "timestamp",
+  "assumed",
+] as const)(
   "multi-pass publication checks %s submodule contents against the gitlink",
   async (change) => {
     const f = await fixture();
@@ -615,6 +622,15 @@ test.each(["clean", "modified", "ignored", "nested"] as const)(
       git(dirname(guard), "config", "core.autocrlf", "true");
       await writeFile(guard, "safe\r\n");
       git(dirname(guard), "add", "guard");
+    } else if (change === "timestamp" || change === "assumed") {
+      const stamp = new Date("2025-01-01T00:00:00Z");
+      git(dirname(guard), "config", "core.trustctime", "false");
+      await utimes(guard, stamp, stamp);
+      git(dirname(guard), "update-index", "--refresh");
+      if (change === "assumed")
+        git(dirname(guard), "update-index", "--assume-unchanged", "guard");
+      await writeFile(guard, "fake\n");
+      await utimes(guard, stamp, stamp);
     } else await writeFile(guard, "local guard\n");
     const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
       async runRepositoryCommand(command, args, cwd, options) {
@@ -632,7 +648,11 @@ test.each(["clean", "modified", "ignored", "nested"] as const)(
     expect(result.error.message).toContain("submodule");
     expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
     expect(f.turns).toHaveLength(0);
-    expect(await readFile(guard, "utf8")).toBe("local guard\n");
+    expect(await readFile(guard, "utf8")).toBe(
+      change === "timestamp" || change === "assumed"
+        ? "fake\n"
+        : "local guard\n",
+    );
   },
 );
 
