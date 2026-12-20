@@ -14,6 +14,7 @@ import {
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
+import { abortable } from "./targets.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new Error(`${label} must be an object.`);
@@ -328,8 +329,12 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function loadScannerInput(path: string | FileHandle) {
-  const bytes = await readFile(path);
+async function loadScannerInput(
+  path: string | FileHandle,
+  signal?: AbortSignal,
+) {
+  const bytes = await readFile(path, { signal });
+  signal?.throwIfAborted();
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
 }
@@ -344,10 +349,11 @@ const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 export async function withScannerInput<T>(
   path: string,
   prepare: () => Promise<T>,
+  signal: AbortSignal,
 ): Promise<T> {
   const snapshot: ScannerSnapshot = {
     path,
-    input: await loadScannerInput(path),
+    input: await abortable(() => loadScannerInput(path, signal), signal),
   };
   try {
     return await activeReport.run(snapshot, prepare);
