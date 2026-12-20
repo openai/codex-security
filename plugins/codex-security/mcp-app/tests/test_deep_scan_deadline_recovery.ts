@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -1359,3 +1360,92 @@ test(
     );
   },
 );
+
+test(
+  "unselected reports and rejections cannot settle earlier candidate tasks",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("pending");
+    const context = {
+      root: w.output,
+      scanRoot: f.dir,
+      repoRoot: f.dir,
+      scanId: f.scanId,
+      layout: "worker",
+    };
+    const ids = ["reported", "rejected"];
+    const reviewState = { surfaces: [], deferred: [], explicitExclusions: [] };
+    await recordCodexSecurityWorkerScanDraft(context, {
+      scanId: f.scanId,
+      complete: false,
+      findings: [],
+      reviewState: {
+        ...reviewState,
+        deferred: ids.map((candidateId) => ({
+          candidateId,
+          id: candidateId,
+          reason: "Check the caller.",
+        })),
+      },
+    });
+    await writeDecisions(w.output, ["rejected"]);
+    const { interruptDraftWrite } =
+      await import("./scan-draft-recovery-fixture.ts");
+    await interruptDraftWrite(join(w.output, "checkpoint-head.json"), () =>
+      recordCodexSecurityWorkerScanDraft(context, {
+        scanId: f.scanId,
+        complete: true,
+        findings: [candidate("reported")],
+        reviewState: { ...reviewState, surfaces: [rejection("rejected")] },
+      }),
+    );
+    const { review, findings } = await f.finish();
+    assert.ok(findings.some((row) => row.identity.anchor === "reported"));
+    assert.deepEqual(
+      review.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean)
+        .sort(),
+      ids.sort(),
+    );
+  },
+);
+
+for (const tied of [true, false])
+  test(
+    "verify unselected draft names with " +
+      (tied ? "tied timestamps" : "no head"),
+    linux,
+    async (t) => {
+      const f = await fixture(t, false);
+      const w = await f.worker("interrupted");
+      if (tied) {
+        await w.checkpoint([]);
+        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+      }
+      const draft = {
+        scanId: f.scanId,
+        complete: true,
+        findings: [candidate("original")],
+        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      };
+      const bytes = JSON.stringify(draft, null, 2);
+      const name = tied
+        ? scanDraftCheckpointName(draft)
+        : hash("sha256", bytes) + ".json";
+      const path = join(w.output, "checkpoints", name);
+      await writePrivateFile(
+        path,
+        JSON.stringify({ ...draft, findings: [candidate("changed")] }),
+      );
+      await utimes(path, 100, 100);
+      await assert.rejects(f.finish(), /saved Deep Scan state/);
+      await writeFile(path, bytes);
+      await utimes(path, 100, 100);
+      assert.deepEqual(
+        (await f.finish()).findings.map((row) => row.identity.anchor),
+        ["original"],
+      );
+    },
+  );
