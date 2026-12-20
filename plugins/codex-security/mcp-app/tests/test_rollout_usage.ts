@@ -189,19 +189,40 @@ test("rollout ownership, response receipts and late legacy classifications match
     ["token_breakdown_unavailable"],
   );
 
-  // A larger fresh counter can also exclude the previous response.
+  // A fresh counter can equal or exceed the previous response after a reset.
+  for (const [fresh, expected] of [
+    [first, tokens(20, 4, 24, 6, 4)],
+    [second, tokens(50, 6, 56, 11, 9)],
+  ] as const) {
+    await check(
+      [
+        meta,
+        ...turn("one", [receipt("one", { usage: first })]),
+        ...turn("two", [
+          event("event_msg", {
+            type: "token_count",
+            info: { total_token_usage: fresh, last_token_usage: fresh },
+          }),
+        ]),
+      ],
+      expected,
+    );
+  }
+
+  // After a reset, omitted reads may no longer fit alongside reported writes.
   await check(
     [
       meta,
-      ...turn("one", [receipt("one", { usage: first })]),
+      ...turn("one", [receipt("one", { usage: usage(10, 8, 0) })]),
       ...turn("two", [
-        event("event_msg", {
-          type: "token_count",
-          info: { total_token_usage: second, last_token_usage: second },
-        }),
+        counter(usage(20, undefined, 15)),
+        receipt("two", { usage: usage(20, 0, 15) }),
+      ]),
+      ...turn("three", [
+        counter({ ...usage(30, 0, 15), output_tokens: 4, total_tokens: 34 }),
       ]),
     ],
-    tokens(50, 6, 56, 11, 9),
+    tokens(40, 6, 46, 8, 15),
   );
 
   // Counter resets and compaction can make thread totals diverge.

@@ -162,17 +162,17 @@ export class LegacyCounters {
     const pending = this.pending;
     this.pending = undefined;
     if (pending) {
-      // A growing counter must still have room for its latest response.
-      const last =
-        counts.totalTokens > pending.counts.totalTokens &&
-        isRecord(payload.info)
-          ? usageCounts(payload.info.last_token_usage)
-          : undefined;
+      // Even an unchanged total can represent a new response after a reset.
+      const last = isRecord(payload.info)
+        ? usageCounts(payload.info.last_token_usage)
+        : undefined;
       if (
         counts.inputTokens - pending.counts.inputTokens >=
           (last?.inputTokens ?? 0) &&
         counts.outputTokens - pending.counts.outputTokens >=
-          (last?.outputTokens ?? 0)
+          (last?.outputTokens ?? 0) &&
+        // Inferred cache fields must fit the actual counter after a reset.
+        baseline(pending.counts, counts, missing)
       ) {
         this.previous = pending.counts;
         this.prefixMissing = pending.prefixMissing;
