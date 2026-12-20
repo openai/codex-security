@@ -3418,6 +3418,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
