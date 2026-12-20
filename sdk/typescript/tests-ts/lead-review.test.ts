@@ -142,6 +142,21 @@ test("a link from another run preserves result positions without exposing suppre
   expect(report!.runs[0]![1]).toMatchObject({ ruleId: "active", result: 1 });
 });
 
+function standalone(repository: string, workers = 1) {
+  return {
+    kind: "standalone" as const,
+    workers,
+    repository,
+    includePaths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    context: "",
+    warn(message: string) {
+      throw new Error(message);
+    },
+  };
+}
+
 test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const repository = join(tmp.path, "repo");
@@ -180,16 +195,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   const next = { ...reference, result: 1, ruleId: null };
   const rows = await reviewLeads({
     inputs: indexLeadReports(new Map([[first.report, report!]])),
-    kind: "standalone",
-    workers: leads.recipe.leadWorkers,
-    repository,
-    includePaths: [],
-    excludePaths: [],
-    warn(message) {
-      throw new Error(message);
-    },
-    signal: new AbortController().signal,
-    context: "",
+    ...standalone(repository, leads.recipe.leadWorkers),
     async run(prompt, overrides) {
       // The coordinator counts toward the maximum.
       expect(prompt).toContain("Delegate 1 ");
@@ -300,57 +306,44 @@ test("standalone chains need source evidence for every located SARIF step", asyn
     label: "Configuration read",
     explanation: "The handler trusts the replaced file.",
   };
-  const results = [write, read].map(({ path, startLine }, result) => ({
-    ruleId: "example-" + result,
+  const results = [write, read].map(({ id, path, startLine }, result) => ({
     result,
+    ruleId: id,
     context: { sites: [{ path, startLine }] },
   }));
   const report = "report.sarif";
-  const [first, next] = results.map(({ result, ruleId }) => ({
-    report,
-    run: 0,
-    result,
-    ruleId,
-  }));
+  const first = { report, run: 0, result: 0, ruleId: write.id };
+  const chain = {
+    ...first,
+    chain: [{ ...first, result: 1, ruleId: read.id }],
+    chainDescription: "Archive extraction replaces the file the handler loads.",
+  };
   const inputs = indexLeadReports(
     new Map([[report, { sha256: "a".repeat(64), runs: [results] }]]),
   );
   await reviewLeads({
     inputs,
-    kind: "standalone",
-    workers: 1,
-    repository: tmp.path,
-    includePaths: [],
-    excludePaths: [],
-    signal: new AbortController().signal,
-    context: "",
-    warn(message) {
-      throw new Error(message);
-    },
+    ...standalone(tmp.path),
     async run(_prompt, overrides) {
       const call = toolServer(overrides)!;
       const submit = (...codeEvidence: (typeof write)[]) =>
         call("submit_lead_findings", {
           findings: [
-            {
-              ...first,
-              chain: [next],
-              chainDescription:
-                "Archive extraction replaces the file the handler loads.",
-              finding: { ...finding, codeEvidence },
-            },
+            { ...first, finding },
+            { ...chain, finding: { ...finding, codeEvidence } },
           ],
         });
       await expect(submit(write)).rejects.toThrow(read.path);
       await expect(submit(read)).rejects.toThrow(write.path);
       await mkdir(join(tmp.path, "src"));
-      const save = (row: typeof write) =>
-        writeFile(
-          join(tmp.path, row.path),
-          "\n".repeat(row.startLine - 1) + row.code + "\n",
-        );
+      const save = ({ path, code, startLine }: typeof write) => {
+        const text = "\n".repeat(startLine - 1) + code + "\n";
+        return writeFile(join(tmp.path, path), text);
+      };
       await save(write);
-      await expect(submit(write, read)).rejects.toThrow(read.path);
+      await expect(submit(write, read)).rejects.toThrow(
+        /findings\[1\].*load\.py/u,
+      );
       await save({ ...read, startLine: read.startLine - 1 });
       await expect(submit(write, read)).rejects.toThrow(read.path);
       await save(read);
