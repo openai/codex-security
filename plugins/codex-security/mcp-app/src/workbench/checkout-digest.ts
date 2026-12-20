@@ -598,6 +598,7 @@ export async function worktreeContentDigest(
   pathspec: string,
   expected?: string | null,
   copy?: CheckoutReplay,
+  order?: "component",
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
@@ -716,6 +717,12 @@ export async function worktreeContentDigest(
     return !order && names.some((name) => name.endsWith("/"))
       ? matchSnapshot(current, expected, () => calculate(stable, "component"))
       : current;
+  }
+  // A component-ordered launch snapshot can differ only inside a nested Git inventory.
+  if (order) {
+    if (untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/")))
+      return calculate(true, order);
+    return;
   }
   // Older snapshots included display settings and hunk labels.
   return matchSnapshot(await calculate(true), expected, () => calculate(false));
