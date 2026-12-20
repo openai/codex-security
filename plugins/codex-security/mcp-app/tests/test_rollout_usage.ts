@@ -286,18 +286,24 @@ test("rollout ownership, response receipts and late legacy classifications match
       tokens(80, 8, 88, 16, 14),
     );
   }
-  await check(
-    [
-      meta,
-      ...turn("one", [counter(first)]),
-      ...turn("two", [
-        receipt("two", { usage: first }),
-        event("compacted", { compaction_response_id: "two" }),
-      ]),
-      ...turn("three", [counter(second)]),
-    ],
-    tokens(50, 6, 56, 11, 9),
-  );
+  // Compaction preserves real counters but invalidates earlier inferences.
+  for (const [initial, expected] of [
+    [counter(first), tokens(50, 6, 56, 11, 9)],
+    [receipt("one", { usage: first }), tokens(60, 8, 68, 14, 11)],
+  ] as const) {
+    await check(
+      [
+        meta,
+        ...turn("one", [initial]),
+        ...turn("two", [
+          receipt("two", { usage: first }),
+          event("compacted", { compaction_response_id: "two" }),
+        ]),
+        ...turn("three", [counter(second)]),
+      ],
+      expected,
+    );
+  }
   await check(
     [
       meta,

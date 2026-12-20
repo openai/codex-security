@@ -124,6 +124,7 @@ export class LegacyCounters {
   }
 
   compacted() {
+    this.pending = undefined;
     this.receiptOnly = false;
   }
 
