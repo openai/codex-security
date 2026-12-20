@@ -2063,3 +2063,123 @@ test("the planning catalog uses the selected model identity and excludes the che
     expect(env).not.toHaveProperty("CODEX_API_KEY");
   }
 });
+
+test("keeps separate lead callers when reviewers swap sites", async () => {
+  const site = (occurrenceId: string, findingId: string, path: string) => ({
+    occurrenceId,
+    findingId,
+    locations: [{ path, startLine: occurrenceId.startsWith("old") ? 2 : 3 }],
+    provenance: findingId === "shared" ? {} : { lead: { ruleId: "ALERT" } },
+  });
+  const before = [
+    site("old-avatar", "shared", "avatars.ts"),
+    site("old-invoice", "invoice", "invoices.ts"),
+  ];
+  const after = [
+    site("new-invoice", "shared", "invoices.ts"),
+    site("new-avatar", "avatar", "avatars.ts"),
+  ];
+  const matches = [
+    confirmedGroup(["old-avatar"], ["new-avatar"], "Same avatar control"),
+    confirmedGroup(["old-invoice"], ["new-invoice"], "Same invoice control"),
+  ];
+  const result = await matchScanFindingsInternal(
+    { before, after },
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(result.matches).toEqual(matches);
+
+  const switched = await matchScanFindingsInternal(
+    {
+      before,
+      after: after.map((row, index) => ({
+        ...row,
+        locations: before[index]!.locations,
+      })),
+      knownFindingGroups: [["shared", "avatar", "invoice"]],
+    },
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(switched.matches).toEqual(matches);
+
+  const repeated = [
+    confirmedGroup(["old-avatar", "new-avatar"], ["last-avatar"], "Avatar"),
+    confirmedGroup(["old-invoice", "new-invoice"], ["last-invoice"], "Invoice"),
+  ];
+  const historicalSwap = await matchScanFindingsInternal(
+    {
+      before: [
+        ...before,
+        ...after.map((row, index) => ({
+          ...row,
+          locations: before[index]!.locations,
+        })),
+      ],
+      after: before.map((row) => ({
+        ...row,
+        occurrenceId: row.occurrenceId.replace("old", "last"),
+      })),
+      knownFindingGroups: [["shared", "avatar", "invoice"]],
+    },
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () =>
+        JSON.stringify({ matches: repeated, uncertain: [] }),
+    },
+  );
+  expect(historicalSwap.matches).toEqual(repeated);
+
+  // Later Standard reports may cite the same primary control but two callers.
+  const control = { path: "shared.ts", startLine: 10 };
+  before[0]!.locations.unshift(control);
+  after[0]!.locations.unshift(control);
+  const historical = await matchScanFindingsInternal(
+    {
+      before: [before[0]!],
+      after: [after[0]!],
+      knownFindingGroups: [["shared", "avatar", "invoice"]],
+      knownLeadIds: ["invoice"],
+    },
+    {},
+    { surface: "sdk", compareCatalogue: async () => JSON.stringify(noMatches) },
+  );
+  expect(historical.matches).toEqual([]);
+});
+
+test("a new lead can explicitly match earlier Standard sites", async () => {
+  const row = (n: number) => ({
+    occurrenceId: "site-" + n,
+    findingId: "standard",
+    locations: [{ path: "request.ts", startLine: n }],
+  });
+  const matches = [
+    confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller"),
+  ];
+  const result = await matchScanFindingsInternal(
+    {
+      before: [row(1), row(2)],
+      after: [
+        {
+          ...row(3),
+          findingId: "lead",
+          provenance: { lead: { ruleId: "ALERT" } },
+        },
+      ],
+    },
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(result.matches).toEqual(matches);
+});

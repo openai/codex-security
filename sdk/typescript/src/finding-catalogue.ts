@@ -12,32 +12,97 @@ export function findingHistory(
   before: readonly ComparisonFinding[],
   after: readonly ComparisonFinding[] = [],
   groups: readonly (readonly string[])[] = [],
+  leadIds: readonly string[] = [],
 ) {
   const roots = findingGroupRoots(
     groups.values().map((group) => group.filter((id) => id.trim().length > 0)),
   );
-  // Globally unique occurrence IDs let the first member identify each issue.
-  const firstByIssue = new Map<string, string>();
-  const aliases = new Map<string, string>();
+  const root = (id: string) => roots.get(id) ?? id;
+  const leads = new Set(leadIds.map(root));
+  const byId = new Map<string, { issue: string; finding: ComparisonFinding }>();
   for (const side of [before, after]) {
     for (const finding of side) {
       const id = findingIdentity(finding);
       if (id === undefined) continue;
-      const issue = roots.get(id) ?? id;
-      const first = firstByIssue.get(issue);
-      if (first === undefined) firstByIssue.set(issue, finding.occurrenceId);
-      else aliases.set(finding.occurrenceId, first);
+      const issue = root(id);
+      byId.set(finding.occurrenceId, { issue, finding });
+      if (record(record(finding["provenance"])?.["lead"])) leads.add(issue);
     }
   }
-  const issueKey = (id: string) => aliases.get(id) ?? id;
-  const history = Map.groupBy(before, ({ occurrenceId }) =>
-    issueKey(occurrenceId),
-  );
+
+  // A saved alias group may already span callers. If several of its
+  // IDs are present, a matching site alone cannot select the right one.
+  const active = Map.groupBy(byId.values(), ({ issue }) => issue);
+  const ambiguous = new Set<string>();
+  for (const [issue, rows] of active)
+    if (
+      leads.has(issue) &&
+      rows.some(
+        ({ finding }) =>
+          findingIdentity(finding) !== findingIdentity(rows[0]!.finding),
+      )
+    )
+      ambiguous.add(issue);
+
+  // A Standard reviewer can reuse an ID for a different caller. When a
+  // confirmed match links that ID to a lead, infer recurrences only at the
+  // same site. Explicit matches can still connect callers that moved.
+  function issueKeys(matches: readonly string[][]) {
+    const linked = findingGroupRoots(
+      matches
+        .values()
+        .map((group) => group.flatMap((id) => byId.get(id)?.issue ?? [])),
+    );
+    const component = (issue: string) => linked.get(issue) ?? issue;
+    const sensitive = new Set(leads.values().map(component));
+    const confirmed = new Set(matches.flat());
+    return (id: string) => {
+      const row = byId.get(id);
+      if (!row) return JSON.stringify(id);
+      const { issue, finding } = row;
+      if (!sensitive.has(component(issue))) return JSON.stringify([issue]);
+      // Never bridge two explicit caller decisions, even at the same
+      // location. Two callers can have exchanged lines.
+      return JSON.stringify(
+        confirmed.has(id) || ambiguous.has(issue)
+          ? id
+          : [findingIdentity(finding), sourceSites(finding)],
+      );
+    };
+  }
+
+  const issueKey = issueKeys([]);
+  // A match can make an ordinary identity site-sensitive too. Expose
+  // its earlier sites to the reviewer before asking for that decision.
+  const activeLead = active.keys().some((issue) => leads.has(issue));
+  const history = Map.groupBy(before, (finding) => {
+    const key = issueKey(finding.occurrenceId);
+    return activeLead ? JSON.stringify([key, sourceSites(finding)]) : key;
+  });
   const catalogue = new Map<string, readonly ComparisonFinding[]>();
   for (const occurrences of history.values()) {
     catalogue.set(occurrences.at(-1)!.occurrenceId, occurrences);
   }
-  return { issueKey, catalogue };
+  return { issueKeys, catalogue };
+}
+
+function sourceSites(finding: ComparisonFinding) {
+  const locations = finding["locations"];
+  if (!Array.isArray(locations)) return;
+  const controls = locations.filter(
+    (row) => record(row)?.["role"] === "root_control",
+  );
+  return (controls.length ? controls : locations)
+    .map((value) => {
+      const row = record(value);
+      return JSON.stringify([
+        row?.["path"],
+        row?.["startLine"],
+        row?.["endLine"] ?? row?.["startLine"],
+        row?.["role"],
+      ]);
+    })
+    .sort();
 }
 
 export function catalogueCard(occurrences: readonly ComparisonFinding[]) {

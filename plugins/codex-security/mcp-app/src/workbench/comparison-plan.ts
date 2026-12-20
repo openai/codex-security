@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { FindingAliases, matchedOccurrences } from "./finding-groups";
+import { FindingAliases, leadFlag, matchedOccurrences } from "./finding-groups";
 import {
   matchingInput,
   occurrences,
@@ -103,22 +103,31 @@ function matchingHistory(
   exclude?: Set<string>,
 ) {
   const order = new Map(selected.map((scan, index) => [scan.id, index]));
-  const timeline: [string, string][][] = [];
+  const timeline: [string, string, number | null][][] = [];
+  const leadIds = new Set<string>();
   const rows = iterateRows(
     database.prepare(
       `
-    SELECT json_array(a.scan_id,b.scan_id,a.finding_id,b.finding_id) AS item
+    SELECT json_array(a.scan_id,b.scan_id,a.finding_id,b.finding_id,
+      EXISTS(SELECT 1 FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
+        WHERE o.id IN (a.id,b.id) AND (${leadFlag}))) AS item
     ${matchedOccurrences}
     WHERE m.before_scan_id IN (SELECT value FROM json_each(?))`,
     ),
     [JSON.stringify([...order.keys()])],
   );
   for (const row of rows) {
-    const [a, b, first, last] = JSON.parse(String(row.item)) as string[];
+    const [a, b, first, last, lead] = JSON.parse(String(row.item)) as [
+      string,
+      string,
+      string,
+      string,
+      number,
+    ];
     if (!order.has(a) || !order.has(b) || (exclude?.has(a) && exclude.has(b)))
       continue;
     const index = Math.max(order.get(a)!, order.get(b)!);
-    (timeline[index] ??= []).push([first, last]);
+    (timeline[index] ??= []).push([first, last, lead]);
   }
   const aliases = new FindingAliases();
   let next = 0;
@@ -127,11 +136,17 @@ function matchingHistory(
     for (; next <= through; next++) {
       const links = timeline[next];
       if (!links) continue;
-      for (const pair of links) aliases.link(...pair);
+      for (const [first, last, lead] of links) {
+        aliases.link(first, last);
+        if (lead) leadIds.add(first);
+      }
       groups = undefined;
     }
     groups ??= aliases.groups();
-    return groups.length ? { knownFindingGroups: groups } : {};
+    return {
+      ...(groups.length ? { knownFindingGroups: groups } : {}),
+      ...(leadIds.size ? { knownLeadIds: [...leadIds] } : {}),
+    };
   };
 }
 

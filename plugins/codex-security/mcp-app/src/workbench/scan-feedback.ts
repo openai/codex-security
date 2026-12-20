@@ -23,7 +23,7 @@ const sources = (scans: string) => `
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
       ROW_NUMBER() OVER (
-        PARTITION BY o.finding_id
+        PARTITION BY o.finding_id, feedback_group(json_quote(o.id))
         ORDER BY feedback_time(COALESCE(t.updated_at, s.completed_at)) DESC,
           feedback_time(s.completed_at) DESC, s.id DESC, o.id DESC
       ) AS rank
@@ -89,6 +89,9 @@ export function reviewedFeedback(
     "feedback_time",
     { deterministic: true },
     (value) => times.get(String(value)) ?? null,
+  );
+  database.function("feedback_group", { deterministic: true }, (id) =>
+    root(JSON.parse(String(id))),
   );
   const falsePositives = [];
   const scans = indexedScans(scope);
