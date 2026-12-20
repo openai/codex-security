@@ -55,18 +55,21 @@ function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
   else hash.update(header).update(value);
 }
 
+type ExpectedDigest = string | null | ((digest: string) => boolean);
+
 // Only a stored v1 digest can select an earlier serialization. New snapshots
 // and genuinely changed checkouts always use the current digest.
 async function matchSnapshot(
   current: string | undefined,
-  expected: string | null | undefined,
+  expected: ExpectedDigest | undefined,
   alternate: () => Promise<string | undefined>,
 ) {
-  if (current && expected != null && current !== expected) {
-    const previous = await alternate();
-    if (!previous || previous === expected) return previous;
-  }
-  return current;
+  if (!current || expected == null) return current;
+  const matches = (digest: string) =>
+    typeof expected === "function" ? expected(digest) : digest === expected;
+  if (matches(current)) return current;
+  const previous = await alternate();
+  return !previous || matches(previous) ? previous : current;
 }
 
 export async function fileHash(
@@ -219,7 +222,7 @@ export type CheckoutReplay = {
 type DirectoryOptions = {
   replay?: CheckoutReplay;
   retained?: readonly string[];
-  expected?: string | null;
+  expected?: ExpectedDigest;
   order?: "component" | "path";
 };
 
@@ -668,7 +671,7 @@ export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
-  expected?: string | null,
+  expected?: ExpectedDigest,
   copy?: CheckoutReplay,
   order?: "component",
 ) {

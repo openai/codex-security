@@ -239,6 +239,23 @@ for (const nested of [false, true])
       setDigest.run(prefix + python, scanId);
       assert.equal((await prompt()).scan.scanId, scanId);
 
+      const retained = nested ? "nested/ignored-saved" : "ignored-saved";
+      const hidden = join(repo, "ignored-saved");
+      await writeFile(hidden, "original", { mode: 0o600 });
+      const reviewed = await directoryContentDigest(
+        request.targetPath,
+        [],
+        "checkout",
+        "/usr/bin/git",
+        { retained: [retained] },
+      );
+      const applied = prefix + hash("sha256", legacy + "\0" + reviewed);
+      const verifyApplied = () =>
+        snapshot(db, scanId, undefined, applied, JSON.stringify([retained]));
+      assert.equal((await verifyApplied())?.digest, applied);
+      await writeFile(hidden, "changed");
+      await assert.rejects(verifyApplied(), /Working-tree contents changed/);
+
       const path = nested ? "nested/a/x" : "a/x";
       const attempt = await review(db, scanId, editedFile(path));
       assert.equal(attempt.base_content_digest, prefix + python);
