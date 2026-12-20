@@ -21,10 +21,12 @@ import {
   checkoutGitFlags,
   decodeGitPath,
   encodeGitPath,
+  gitLine,
   offlineGitEnvironment,
+  scopedGitListing,
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
-import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
+import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
 import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
@@ -123,56 +125,67 @@ export function gitSelection(
   retained: Iterable<string> = [],
   onDiagnostic?: (error: Error) => void,
 ) {
-  const entries = gitRecords(
+  const ignoreCase = checkoutGit(
     git,
     target,
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    ["config", "--bool", "core.ignorecase"],
     env,
-    onDiagnostic,
+  ).stdout;
+  let repository = target;
+  if (ignoreCase.toString().trim() === "true") {
+    const root = checkoutGit(
+      git,
+      target,
+      ["rev-parse", "--show-toplevel"],
+      env,
+    );
+    if (root.status !== 0)
+      throw new Error("Could not locate Git working tree.");
+    repository = resolve(gitLine(root.stdout));
+  }
+  // A query inside a renamed directory can omit indexed files even with
+  // core.ignorecase. Use the same scoped selection as the scan inventory.
+  const prefix = inside(repository, target);
+  const { args, selected } = scopedGitListing(
+    repository,
+    target,
+    prefix === "." ? "" : prefix,
+    ignoreCase,
   );
+  const entries = gitRecords(git, repository, args, env, onDiagnostic);
   if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
-  return pathSelection(
-    git,
-    target,
-    [...entries, ...retained],
-    env,
-    onDiagnostic,
-  );
+  for (const name of retained)
+    entries.push(prefix === "." ? name : prefix + "/" + name);
+  return pathSelection(entries, selected, onDiagnostic);
 }
 
 function pathSelection(
-  git: string,
-  target: string,
   paths: readonly string[],
-  env?: NodeJS.ProcessEnv,
+  resolvePath: (raw: string) => string[] | undefined,
   onDiagnostic?: (error: Error) => void,
 ) {
   const names = new Set<string>();
   const directories = new Set<string>();
   const nested = new Set<string>();
-  const resolvePath = gitPathResolver(
-    target,
-    checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
-      .stdout,
-  );
   for (const raw of paths) {
     if (!raw) continue;
     // Git reports a directly selected gitlink as "./". Keep that marker for
     // admission without treating the directory itself as reviewable content.
-    if (onDiagnostic && raw === "./") {
-      nested.add(".");
-      continue;
-    }
     let parts;
     try {
-      parts = resolvePath(raw);
+      parts = raw === "./" ? [] : resolvePath(raw);
     } catch (error) {
       if (!onDiagnostic || !(error instanceof Error && "syscall" in error))
         throw error;
       onDiagnostic(error);
+      continue;
+    }
+    if (!parts) continue;
+    if (!parts.length) {
+      if (onDiagnostic) nested.add(".");
       continue;
     }
     const name = parts.join("/");
@@ -252,7 +265,14 @@ export async function directoryContentDigest(
       if (!retained) return gitSelection(git, path);
       // The ordinary digest already covers the Git selection. Hash just the
       // retained leaves here, respecting each nested repository's inventory.
-      if (path === target) return pathSelection(git, path, retained);
+      if (path === target) {
+        const ignoreCase = checkoutGit(git, path, [
+          "config",
+          "--bool",
+          "core.ignorecase",
+        ]).stdout;
+        return pathSelection(retained, gitPathResolver(path, ignoreCase));
+      }
       return gitSelection(
         git,
         path,
