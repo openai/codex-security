@@ -442,8 +442,11 @@ linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
     file,
     `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize 3\n`,
   );
-  git("add", "asset.bin");
+  await writeFile(join(targetPath, "empty.bin"), "");
+  git("add", "asset.bin", "empty.bin");
   commit("-qm", "pointer");
+  const revision = git("rev-parse", "HEAD").trim();
+  const blob = git("rev-parse", "HEAD:asset.bin").trim();
   await writeFile(
     join(targetPath, ".git/info/attributes"),
     "*.bin filter=lfs -text\n",
@@ -452,10 +455,22 @@ linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
   git("config", "filter.lfs.process", "git-lfs filter-process");
   git("config", "filter.lfs.required", "true");
   const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
-  await writeFile(file, data);
-  await utimes(file, 1, 1);
   const before = await digest();
   assert.ok(before);
+  await writeFile(file, data);
+  git("update-index", "--cacheinfo", "100644", blob, "asset.bin");
+  await utimes(file, 1, 1);
+  await utimes(join(targetPath, "empty.bin"), 1, 1);
+  assert.equal(await digest(), before);
+  const refresh = checkoutGit(
+    "/usr/bin/git",
+    targetPath,
+    ["status", "--porcelain"],
+    { GIT_OPTIONAL_LOCKS: "1", NODE_OPTIONS: "--require=./must-not-load" },
+  );
+  assert.equal(refresh.status, 0);
+  assert.equal(refresh.stdout.length, 0);
+  assert.equal(await digest(), before);
   await writeFile(file, Buffer.from([0, 1, 3]));
   const after = await digest();
   assert.ok(after);
@@ -464,6 +479,22 @@ linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
   git("config", "filter.lfs.process", "echo called > filter.result");
   assert.equal(await digest(), undefined);
   assert.equal(existsSync(join(targetPath, "filter.result")), false);
+  git("config", "filter.lfs.process", "git-lfs filter-process");
+
+  const parent = join(targetPath, "..", "parent");
+  await mkdir(parent);
+  const parentGit = (...args: string[]) => git("-C", parent, ...args);
+  parentGit("init", "-q");
+  parentGit("config", "user.name", "Test");
+  parentGit("config", "user.email", "test@example.com");
+  parentGit("update-index", "--add", "--cacheinfo", "160000", revision, "sub");
+  parentGit("commit", "--no-gpg-sign", "-qm", "submodule");
+  await rename(targetPath, join(parent, "sub"));
+  const nested = () => worktreeContentDigest("/usr/bin/git", parent, ".");
+  await assert.rejects(nested(), /Dirty Git submodules/);
+  await writeFile(join(parent, "sub/asset.bin"), data);
+  await utimes(join(parent, "sub/asset.bin"), 2, 2);
+  assert.equal(await nested(), before);
 });
 
 function addedFile(name: string, line = "new") {

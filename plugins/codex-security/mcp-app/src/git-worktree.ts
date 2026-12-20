@@ -50,19 +50,17 @@ function worktreeOptions(config: Buffer, operation: string) {
   for (const [name, active] of commands) {
     for (const setting of ["clean=", "process=", "smudge="])
       options.push("-c", name + "." + setting);
-    // Diff the checked-out bytes without running Git LFS. A stale index
-    // may then report the hydrated file as changed relative to its pointer.
+    // Git may recheck unchanged LFS files after an mtime change.
+    // Compare pointers without launching any configured commands.
     if (
-      operation === "diff" &&
+      operation !== "apply" &&
       name === "filter.lfs" &&
       active.get("clean") === "git-lfs clean -- %f" &&
       (!active.has("process") ||
         active.get("process") === "git-lfs filter-process" ||
         active.get("process") === "git-lfs filter-process --skip")
-    ) {
-      options.push("-c", name + ".required=false");
-      continue;
-    }
+    )
+      options.push("-c", name + ".process=" + lfsComparison());
     // Read-only comparisons don't need smudge, but patch application can
     // also write worktree files.
     if (
@@ -73,4 +71,84 @@ function worktreeOptions(config: Buffer, operation: string) {
       options.push("-c", name + ".required=true");
   }
   return options;
+}
+
+// Git ignores clean= whenever process= is present, even if empty. Speak
+// its clean-only filter protocol once per Git process. Git sends the bytes
+// on stdin, so no checkout paths or commands enter the shell or the runtime.
+function lfsComparison() {
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const runtime =
+    process.platform === "win32"
+      ? process.execPath.replaceAll("\\", "/")
+      : process.execPath;
+  // Git uses a POSIX shell on Windows too. Start outside the checkout and
+  // disable runtime preloads. Only the running executable and fixed code run.
+  return (
+    "cd / && NODE_OPTIONS= BUN_OPTIONS= " +
+    quote(runtime) +
+    " --input-type=commonjs -e " +
+    quote("(" + compareLfs.toString() + ")()")
+  );
+}
+
+// Self-contained so Git needs no executable helper in the installed package.
+function compareLfs() {
+  const fs = process.getBuiltinModule("node:fs");
+  const crypto = process.getBuiltinModule("node:crypto");
+  function read(size: number) {
+    const buffer = Buffer.allocUnsafe(size);
+    for (let offset = 0; offset < size;) {
+      const count = fs.readSync(0, buffer, offset, size - offset, null);
+      if (!count) process.exit();
+      offset += count;
+    }
+    return buffer;
+  }
+  function* packets() {
+    for (;;) {
+      const size = parseInt(read(4).toString(), 16);
+      if (size === 0) return;
+      yield read(size - 4);
+    }
+  }
+  function send(...lines: string[]) {
+    for (const line of lines) {
+      const length = (4 + Buffer.byteLength(line))
+        .toString(16)
+        .padStart(4, "0");
+      fs.writeFileSync(1, length + line);
+    }
+    fs.writeFileSync(1, "0000");
+  }
+  const expect = (line: string) => {
+    if (![...packets()].some((packet) => packet.toString() === line + "\n"))
+      throw new Error("Unsupported Git filter request");
+  };
+  expect("version=2");
+  send("git-filter-server\n", "version=2\n");
+  expect("capability=clean");
+  send("capability=clean\n");
+  for (;;) {
+    expect("command=clean");
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    let text = "";
+    for (const packet of packets()) {
+      size += packet.length;
+      hash.update(packet);
+      // LFS pointer files are shorter than 1024 bytes.
+      if (size < 1024) text += packet.toString("latin1");
+    }
+    const pointer =
+      /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\n(?:ext-[ -~]+\n)*oid sha256:[0-9a-f]{64}\nsize [0-9]+\n$/;
+    send("status=success\n");
+    if (!size) send();
+    else if (size < 1024 && pointer.test(text)) send(text);
+    else
+      send(
+        `version https://git-lfs.github.com/spec/v1\noid sha256:${hash.digest("hex")}\nsize ${size}\n`,
+      );
+    send();
+  }
 }
