@@ -11593,25 +11593,22 @@ async function snapshotPatchTree(
           );
       } else await run(["add", "--all", ...sourcePathspecs]);
       const tree = await worktree(["write-tree"]);
-      if (localInputs && !localInputs.present) {
-        // Use the snapshot index so staging cannot hide local helpers.
-        const ignored = await run([
-          "ls-files",
-          "-oiz",
-          "--exclude-standard",
-          "--directory",
-          "--no-empty-directory",
-        ]);
-        if (ignored) localInputs.present = true;
-        else {
-          const { hasPopulatedSubmodule } =
-            await import("./multi-pass/workspace.js");
-          const entries = await run(["ls-tree", "-rdz", tree]);
-          localInputs.present = await hasPopulatedSubmodule(
-            repository,
-            entries,
-          );
-        }
+      if (!localInputs || localInputs.present) return tree;
+
+      // Use the snapshot index so staging cannot hide local helpers.
+      const ignored = await run([
+        "ls-files",
+        "-oiz",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+      ]);
+      if (ignored) localInputs.present = true;
+      else {
+        const { hasPopulatedSubmodule } =
+          await import("./multi-pass/workspace.js");
+        const entries = await run(["ls-tree", "-rdz", tree]);
+        localInputs.present = await hasPopulatedSubmodule(repository, entries);
       }
       return tree;
     },
@@ -11715,10 +11712,7 @@ async function runFindingPatches(
       );
       if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
-        changes = {
-          before: base,
-          after: await snapshot(),
-        };
+        changes = { before: base, after: await snapshot() };
       } else {
         // Compare against this turn only, including both sides of a rename.
         const { files } = await capturePatchChanges(
@@ -11843,7 +11837,6 @@ async function verifySavedPatchTree(
   const controller = new AbortController();
   const removeSignals = listenForAbort(dependencies, controller);
   const { signal } = controller;
-  const results: FindingVerification[] = [];
   let exit = 0;
   function invalidate(patch: FindingPatch, reason: string) {
     patch.status = "failed";
@@ -11859,49 +11852,43 @@ async function verifySavedPatchTree(
       await bundledPluginRoot(),
       options.verificationMode,
     );
+    async function verify(directory: string) {
+      const results: FindingVerification[] = [];
+      for (const findings of batches) {
+        const ids = findings.map(({ occurrenceId }) => occurrenceId);
+        const response = captureOutput();
+        exit = await runSkill(
+          "verify-fix",
+          [],
+          configuration,
+          response.stream,
+          stderr,
+          dependencies,
+          {
+            ...options,
+            directory,
+            findings,
+            verificationIds: ids,
+            signal,
+            findingInstructions: undefined,
+          },
+        );
+        if (exit !== 0)
+          throw new CodexSecurityError(
+            `Final verification exited with status ${exit}.`,
+          );
+        results.push(...parseFindingVerifications(response.text(), ids));
+      }
+      return results;
+    }
     const { withFinalPatch } = await import("./multi-pass/patch.js");
     const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
     // Leave gitlinks uninitialized as in a fresh clone. Standard patches
     // may update them, so copying local dependency contents would be unsafe.
     const submodules = await snapshotSubmodules(repository, "", signal);
-    await withPatchIndex(repository, dependencies, (git) =>
-      withFinalPatch(
-        { repository, signal, submodules },
-        tree,
-        git,
-        dependencies.environment,
-        async (directory) => {
-          for (const findings of batches) {
-            const verificationIds = findings.map(
-              ({ occurrenceId }) => occurrenceId,
-            );
-            const response = captureOutput();
-            exit = await runSkill(
-              "verify-fix",
-              [],
-              configuration,
-              response.stream,
-              stderr,
-              dependencies,
-              {
-                ...options,
-                directory,
-                findings,
-                verificationIds,
-                signal,
-                findingInstructions: undefined,
-              },
-            );
-            if (exit !== 0)
-              throw new CodexSecurityError(
-                `Final verification exited with status ${exit}.`,
-              );
-            results.push(
-              ...parseFindingVerifications(response.text(), verificationIds),
-            );
-          }
-        },
-      ),
+    const source = { repository, signal, submodules };
+    const results = await withPatchIndex(repository, dependencies, (git) =>
+      withFinalPatch(source, tree, git, dependencies.environment, verify),
     );
     signal.throwIfAborted();
     for (const [index, { patch }] of affected.entries()) {
