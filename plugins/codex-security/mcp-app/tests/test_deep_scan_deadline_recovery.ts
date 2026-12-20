@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -1373,3 +1374,41 @@ test(
     );
   },
 );
+
+for (const tied of [true, false])
+  test(
+    "verify unselected draft names with " +
+      (tied ? "tied timestamps" : "no head"),
+    linux,
+    async (t) => {
+      const f = await fixture(t, false);
+      const w = await f.worker("interrupted");
+      if (tied) {
+        await w.checkpoint([]);
+        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+      }
+      const draft = {
+        scanId: f.scanId,
+        complete: true,
+        findings: [candidate("original")],
+        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      };
+      const bytes = JSON.stringify(draft, null, 2);
+      const name = tied
+        ? scanDraftCheckpointName(draft)
+        : hash("sha256", bytes) + ".json";
+      const path = join(w.output, "checkpoints", name);
+      await writePrivateFile(
+        path,
+        JSON.stringify({ ...draft, findings: [candidate("changed")] }),
+      );
+      await utimes(path, 100, 100);
+      await assert.rejects(f.finish(), /saved Deep Scan state/);
+      await writeFile(path, bytes);
+      await utimes(path, 100, 100);
+      assert.deepEqual(
+        (await f.finish()).findings.map((row) => row.identity.anchor),
+        ["original"],
+      );
+    },
+  );
