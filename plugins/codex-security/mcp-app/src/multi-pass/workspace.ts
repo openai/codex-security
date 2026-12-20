@@ -217,6 +217,17 @@ function submodulePaths(entries: string) {
     );
 }
 
+export async function hasPopulatedSubmodule(
+  repository: string,
+  entries: string,
+) {
+  for (const name of submodulePaths(entries)) {
+    const path = await submoduleDirectory(repository, name);
+    if (path && (await readdir(path)).length) return true;
+  }
+  return false;
+}
+
 export async function fingerprintSubmodules(
   repository: string,
   paths: readonly string[],

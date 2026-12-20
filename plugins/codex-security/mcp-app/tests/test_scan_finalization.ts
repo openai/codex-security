@@ -545,6 +545,26 @@ test("stopped scans prefer stronger duplicates without losing the original obser
   }
 });
 
+test("recovered legacy reviews assign stable IDs to unnamed pending work", async (t) => {
+  const { directory } = await fixture(t, true);
+  const path = join(directory, "coverage.json");
+  const coverage = JSON.parse(await readFile(path, "utf8"));
+  const pending = { reason: "Discovery timed out." };
+  coverage.deferred = [pending];
+  await writeFile(path, JSON.stringify(coverage));
+  const recover = async () =>
+    (await prepareScanFinalization(directory, stopped)).coverage.deferred;
+  const [row] = await recover();
+  assert.match(row.id, /^deferred-[0-9a-f]{16}$/u);
+  assert.deepEqual(await recover(), [{ ...pending, id: row.id }]);
+  coverage.deferred.push({ id: row.id, reason: "An existing task." });
+  await writeFile(path, JSON.stringify(coverage));
+  assert.deepEqual(await recover(), [
+    { ...pending, id: row.id + "-2" },
+    coverage.deferred[1],
+  ]);
+});
+
 test("stopped scans drop unsafe deferred paths and preserve the remaining review", async (t) => {
   const { directory } = await fixture(t, true);
   const path = join(directory, "coverage.json");

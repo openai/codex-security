@@ -11533,6 +11533,7 @@ async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
   privateGit?: NodeJS.ProcessEnv,
+  localInputs?: { present: boolean },
 ): Promise<string> {
   const sourcePathspecs = [
     "--",
@@ -11594,7 +11595,25 @@ async function snapshotPatchTree(
             others,
           );
       } else await run(["add", "--all", ...sourcePathspecs]);
-      return worktree(["write-tree"]);
+      const tree = await worktree(["write-tree"]);
+      if (!localInputs || localInputs.present) return tree;
+
+      // Use the snapshot index so staging cannot hide local helpers.
+      const ignored = await run([
+        "ls-files",
+        "-oiz",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+      ]);
+      if (ignored) localInputs.present = true;
+      else {
+        const { hasPopulatedSubmodule } =
+          await import("./multi-pass/workspace.js");
+        const entries = await run(["ls-tree", "-rdz", tree]);
+        localInputs.present = await hasPopulatedSubmodule(repository, entries);
+      }
+      return tree;
     },
     privateGit,
   );
@@ -11646,6 +11665,13 @@ async function runFindingPatches(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
+  const reviewed: { finding: Finding; patch: FindingPatch; tree: string }[] =
+    [];
+  // A turn can rely on a local helper that a later turn removes. Remember
+  // omitted inputs seen at the start or after any turn, even on equal trees.
+  const localInputs = { present: false };
+  const snapshot = () =>
+    snapshotPatchTree(repository, dependencies, undefined, localInputs);
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
@@ -11662,7 +11688,10 @@ async function runFindingPatches(
     let status: number;
     let changes: Set<string> | { before: string; after: string };
     try {
-      const base = await snapshotPatchState(repository, dependencies);
+      const base =
+        publication && !reviewed.length
+          ? await snapshot()
+          : await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11686,10 +11715,7 @@ async function runFindingPatches(
       );
       if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
-        changes = {
-          before: base,
-          after: await snapshotPatchTree(repository, dependencies),
-        };
+        changes = { before: base, after: await snapshot() };
       } else {
         // Compare against this turn only, including both sides of a rename.
         const { files } = await capturePatchChanges(
@@ -11778,9 +11804,117 @@ async function runFindingPatches(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
     patches.push(patch);
+    if (!(changes instanceof Set))
+      reviewed.push({ finding, patch, tree: changes.after });
   }
   if (patches.some(({ status }) => status === "failed")) return 2;
-  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
+  if (patches.some(({ status }) => status === "blocked")) return 1;
+  if (!publication?.hasChanges) return 0;
+  // A later edit or an omitted local change can invalidate a verdict
+  // even when the finding's own files have not changed.
+  const affected = localInputs.present
+    ? reviewed
+    : reviewed.filter(({ tree }) => tree !== publication.tree);
+  if (!affected.length) return 0;
+
+  return verifySavedPatchTree(
+    affected,
+    repository,
+    publication.tree,
+    configuration,
+    options,
+    stderr,
+    dependencies,
+  );
+}
+
+async function verifySavedPatchTree(
+  affected: { finding: Finding; patch: FindingPatch }[],
+  repository: string,
+  tree: string,
+  configuration: SkillConfiguration,
+  options: SkillRunOptions,
+  stderr: Writable,
+  dependencies: CliDependencies,
+) {
+  const controller = new AbortController();
+  const removeSignals = listenForAbort(dependencies, controller);
+  const { signal } = controller;
+  let exit = 0;
+  function invalidate(patch: FindingPatch, reason: string) {
+    patch.status = "failed";
+    delete patch.verification;
+    patch.reason = reason;
+  }
+  try {
+    stderr.write(
+      `Rechecking ${formatItemCount(affected.length, "finding")} on the tree to publish.\n`,
+    );
+    const batches = await verificationBatches(
+      affected.map(({ finding }) => finding),
+      await bundledPluginRoot(),
+      options.verificationMode,
+    );
+    async function verify(directory: string) {
+      const results: FindingVerification[] = [];
+      for (const findings of batches) {
+        const ids = findings.map(({ occurrenceId }) => occurrenceId);
+        const response = captureOutput();
+        exit = await runSkill(
+          "verify-fix",
+          [],
+          configuration,
+          response.stream,
+          stderr,
+          dependencies,
+          {
+            ...options,
+            directory,
+            findings,
+            verificationIds: ids,
+            signal,
+            findingInstructions: undefined,
+          },
+        );
+        if (exit !== 0)
+          throw new CodexSecurityError(
+            `Final verification exited with status ${exit}.`,
+          );
+        results.push(...parseFindingVerifications(response.text(), ids));
+      }
+      return results;
+    }
+    const { withFinalPatch } = await import("./multi-pass/patch.js");
+    const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
+    // Leave gitlinks uninitialized as in a fresh clone. Standard patches
+    // may update them, so copying local dependency contents would be unsafe.
+    const submodules = await snapshotSubmodules(repository, "", signal);
+    const source = { repository, signal, submodules };
+    const results = await withPatchIndex(repository, dependencies, (git) =>
+      withFinalPatch(source, tree, git, dependencies.environment, verify),
+    );
+    signal.throwIfAborted();
+    for (const [index, { patch }] of affected.entries()) {
+      const { status, evidence } = results[index]!;
+      if (status === "fixed") patch.verification = evidence;
+      else {
+        const reason = `Final verification (${status}): ${evidence}`;
+        invalidate(patch, reason);
+        stderr.write(
+          `${safePatchText(patch.occurrenceId)}: ${safePatchText(reason)}\n`,
+        );
+        exit = 2;
+      }
+    }
+    return exit;
+  } catch (error) {
+    const reason = `Could not verify the tree to publish. ${errorMessage(error)}`;
+    for (const { patch } of affected) invalidate(patch, reason);
+    stderr.write(`${safePatchText(reason)}\n`);
+    return interruptedExitCode(signal) ?? (isInterruptedExit(exit) ? exit : 2);
+  } finally {
+    removeSignals();
+  }
 }
 
 function captureOutput() {
