@@ -14,7 +14,11 @@ import {
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import { targetChanged, captureTarget } from "./registration-target";
+import {
+  targetChanged,
+  captureTarget,
+  checkoutSnapshot,
+} from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
@@ -109,12 +113,27 @@ async function attemptLaunch<T>(
     return admission;
 
   const binding = launchBinding(db, inspected, before);
-  const identity = await captureTarget({ target, tools, git }, [scope]);
+  const checkout = { target, tools, git };
+  const identity = await captureTarget(checkout, [scope]);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
+  // A pending Node result may use component order. Check
+  // that ordering before taking the writer lock, as for Standard rejoin.
+  const previousSnapshot =
+    target.targetMetadata.isGit &&
+    db
+      .prepare(
+        `SELECT 1 ${terminal}
+          AND s.target_revision=? AND s.target_snapshot_digest<>? LIMIT 1`,
+      )
+      .get(...match, identity.revision, identity.snapshot)
+      ? await checkoutSnapshot(checkout, "component")?.digest()
+      : undefined;
   const instructions = instructionDigest();
-  await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
-    inspectScanTarget(db, { ...args, mode: "deep" }, before),
+  await recheckScanTarget(
+    db,
+    { binding, identity, scope, summary: null, checkout },
+    () => inspectScanTarget(db, { ...args, mode: "deep" }, before),
   );
   let scanDir: string | undefined;
   try {
@@ -126,7 +145,9 @@ async function attemptLaunch<T>(
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
-        AND s.target_revision=? AND s.target_snapshot_digest=? AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
+        AND s.target_revision=?
+        AND s.target_snapshot_digest IN (?,?)
+        AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
               (same_device(s.target_device,?) OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
           r.completed_at DESC,s.updated_at DESC,s.id LIMIT 1`,
@@ -135,6 +156,7 @@ async function attemptLaunch<T>(
           ...match,
           identity.revision,
           identity.snapshot,
+          previousSnapshot ?? null,
           binding.volume,
           binding.device,
           binding.volume,

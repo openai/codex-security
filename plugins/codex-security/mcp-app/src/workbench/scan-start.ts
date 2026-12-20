@@ -16,7 +16,11 @@ import {
   workspaceVersion,
 } from "./deep-admission";
 import { withWorkbenchDatabase } from "./database";
-import { targetChanged, captureTarget } from "./registration-target";
+import {
+  targetChanged,
+  captureTarget,
+  checkoutSnapshot,
+} from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
@@ -114,15 +118,16 @@ async function inspect(
     git,
   } = inspected;
   const binding = launchBinding(db, inspected, before);
+  const checkout = { target, tools, git };
   const identity = await captureTarget(
-    { target, tools, git },
+    checkout,
     [scope],
     diffTarget ?? undefined,
   );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const summary = diffTarget ? diffSummary(diffTarget) : null;
-  return { binding, identity, scope, summary };
+  return { binding, identity, scope, summary, checkout };
 }
 
 type Selection = Pick<ScanRequest, "binding" | "scope" | "identity">;
@@ -172,6 +177,7 @@ function joinedScan(
   submission: ScanRequest,
   thread: string,
   headless: boolean,
+  previous?: string,
 ) {
   const { binding } = submission;
   registerDeviceMatch(db);
@@ -183,8 +189,10 @@ function joinedScan(
          AND w.target_path=$path AND w.default_scope=$scope AND w.default_mode=$mode
          AND w.user_context IS $context AND w.target_summary IS $summary AND w.submitted=1
          AND w.diff_target_kind IS $diff AND w.diff_base_revision IS $base
-         AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
-         AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
+         AND w.diff_head_revision IS $head AND s.target_revision=$revision
+         AND (w.diff_content_digest IS $digest OR ($digest IS NOT NULL
+            AND w.diff_content_digest=$previous AND s.diff_content_digest=$previous))
+         AND (s.target_snapshot_digest IS $snapshot OR ($snapshot IS NOT NULL AND s.target_snapshot_digest=$previous))
          AND (s.target_volume_uuid=$volume OR (s.target_volume_uuid IS NULL AND
             (same_device(s.target_device,$device) OR ($volume IS NOT NULL AND s.target_path=$path))))
          AND s.target_inode=$inode AND s.status='running'
@@ -193,7 +201,12 @@ function joinedScan(
          AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
        ORDER BY s.updated_at DESC,s.started_at DESC,s.id LIMIT 1`,
     )
-    .get({ ...scanValues(submission), thread, headless: Number(headless) });
+    .get({
+      ...scanValues(submission),
+      thread,
+      headless: Number(headless),
+      previous: previous ?? null,
+    });
   if (!row) return;
   if (
     row.target_id !== binding.id ||
@@ -376,6 +389,26 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
+  // Only an earlier Node registration may need a component-ordered Git
+  // inventory. Read it before taking the writer lock.
+  const digest = identity.snapshot ?? identity.diff?.contentDigest;
+  let previous: string | undefined;
+  if (
+    !workspace &&
+    !setup.diffContentDigest &&
+    selected.checkout.target.targetMetadata.isGit &&
+    digest &&
+    db
+      .prepare(
+        `SELECT 1 FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
+          WHERE s.status='running' AND s.recipe_json IS NULL
+            AND coalesce(s.continuation_thread_id,w.thread_id)=? AND s.target_path=?
+            AND s.target_revision=? AND coalesce(s.target_snapshot_digest,s.diff_content_digest)<>? LIMIT 1`,
+      )
+      .get(thread, repository, identity.revision, digest)
+  ) {
+    previous = await checkoutSnapshot(selected.checkout, "component")?.digest();
+  }
   const instructions = instructionDigest();
   await recheckScanTarget(db, selected, () => inspect(db, setup, before));
   let scanDir: string | undefined;
@@ -400,7 +433,7 @@ async function start(
         userContext,
       };
       if (!workspace) {
-        const existing = joinedScan(db, request, thread!, headless);
+        const existing = joinedScan(db, request, thread!, headless, previous);
         if (existing) {
           binding.verify();
           return context(db, existing, false, "joined");
