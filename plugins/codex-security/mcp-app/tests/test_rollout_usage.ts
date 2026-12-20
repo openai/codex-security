@@ -189,6 +189,11 @@ test("rollout ownership, response receipts and late legacy classifications match
     ["token_breakdown_unavailable"],
   );
 
+  const freshCounter = (fresh: typeof first) =>
+    event("event_msg", {
+      type: "token_count",
+      info: { total_token_usage: fresh, last_token_usage: fresh },
+    });
   // A fresh counter can equal or exceed the previous response after a reset.
   for (const [fresh, expected] of [
     [first, tokens(20, 4, 24, 6, 4)],
@@ -198,16 +203,34 @@ test("rollout ownership, response receipts and late legacy classifications match
       [
         meta,
         ...turn("one", [receipt("one", { usage: first })]),
-        ...turn("two", [
-          event("event_msg", {
-            type: "token_count",
-            info: { total_token_usage: fresh, last_token_usage: fresh },
-          }),
-        ]),
+        ...turn("two", [freshCounter(fresh)]),
       ],
       expected,
     );
   }
+
+  // The same counter can accompany a known response replay on restart.
+  const original = receipt("one", { usage: first });
+  const replay = [original, freshCounter(first)];
+  for (const events of [replay, replay.toReversed()]) {
+    await check(
+      [meta, task("one"), original, ...turn("one", events)],
+      tokens(10, 2, 12, 3, 2),
+    );
+  }
+  await check(
+    [
+      meta,
+      task("one"),
+      original,
+      counter(first),
+      ...turn("one", [
+        original,
+        counter({ ...usage(20, 6, 4), output_tokens: 4, total_tokens: 24 }),
+      ]),
+    ],
+    tokens(20, 4, 24, 6, 4),
+  );
 
   // After a reset, omitted reads may no longer fit alongside reported writes.
   await check(

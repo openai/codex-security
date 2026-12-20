@@ -91,6 +91,7 @@ export class LegacyCounters {
   private receiptOnly = true;
   private pending?: ReceiptBaseline;
   private candidate?: ReceiptBaseline;
+  private replayed?: Tokens;
 
   constructor(private result: RolloutUsage) {}
 
@@ -126,7 +127,20 @@ export class LegacyCounters {
     this.receiptOnly = false;
   }
 
+  replayReceipt(usage: Tokens) {
+    this.replayed = usage;
+  }
+
   finishTurn(receipts?: Tokens) {
+    // Suppress a matching same-turn replay without hiding fresh increments.
+    const replay = this.replayed;
+    if (
+      replay &&
+      this.previous.totalTokens === replay.totalTokens &&
+      tokenFields.every((key) => replay[key] === this.current[key])
+    )
+      receipts ??= emptyTokens();
+    this.replayed = undefined;
     if (this.receiptOnly && this.candidate) this.pending = this.candidate;
     this.candidate = undefined;
     this.receiptOnly = true;

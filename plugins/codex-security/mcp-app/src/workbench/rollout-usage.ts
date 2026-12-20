@@ -169,7 +169,12 @@ export async function readRolloutUsage(
       return;
     }
     const turn = payload.turn_id ?? undefined;
-    if (pastEnd(time, turn) || responseIds.has(id)) return;
+    if (pastEnd(time, turn)) return;
+    if (responseIds.has(id)) {
+      if (typeof turn === "string" && turn === current)
+        legacy.replayReceipt(usage);
+      return;
+    }
     const responses = (receipts ??= emptyTokens());
     if (current == null) {
       current = turn;
