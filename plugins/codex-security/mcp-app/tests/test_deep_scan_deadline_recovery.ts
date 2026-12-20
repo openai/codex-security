@@ -234,6 +234,43 @@ for (const reduced of [true, false])
     },
   );
 
+for (const reduced of [false, true])
+  test(
+    `A canceled retry can recover a checkpoint after an interrupted first write, reduced=${reduced}`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, reduced);
+      const w = await f.worker("retry", true);
+      const path = join(w.output, "result.json");
+      const incomplete = '{"scanId":';
+      await writePrivateFile(path, incomplete);
+      await w.checkpoint([finding("current", "fixture.py")], {}, w.current);
+      const { findings, warnings } = await f.finish();
+      assert.deepEqual(
+        findings.map((item) => item.identity.anchor),
+        reduced ? ["parent", "current"] : ["current"],
+      );
+      assert.ok(
+        warnings.some((message) =>
+          message.includes("Skipped incomplete worker result"),
+        ),
+      );
+      assert.equal(await readFile(path, "utf8"), incomplete);
+    },
+  );
+
+test(
+  "A canceled retry still rejects a corrupt archive without a checkpoint",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("retry", true);
+    await writePrivateFile(join(w.output, "result.json"), "{broken");
+    await w.checkpoint([finding("current", "fixture.py")], {}, w.current);
+    await assert.rejects(f.finish(), /saved Deep Scan state/);
+  },
+);
+
 test(
   "A deadline retains pending work from both attempts of one discovery",
   linux,

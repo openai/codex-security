@@ -453,6 +453,53 @@ test("interrupted worker writes can end inside any JSON token or UTF-8 character
 });
 
 test(
+  "a truncated archive cannot hide the live result of a canceled retry",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId, scanDir } = run;
+    const worker = await createWorkerFixture(run, "retry", "discovery");
+    insertRetainedWorker(db, { ...worker, attempt: 2 }, "canceled");
+    const scan = completionScan(db, scanId);
+    const binding = stoppedBinding(scan, "interrupted");
+    const warnings: string[] = [];
+    const capture = () => captureWorkers(db, scan, binding);
+    const recover = () =>
+      captureSavedResults(
+        scanDir,
+        scanId,
+        binding,
+        savedWorkers(db, scanId),
+        warnings,
+        { scanMode: "deep" },
+      );
+    const archive = "artifacts/deep_discovery/retry/attempts/attempt-01";
+    await mkdir(join(scanDir, archive), { recursive: true });
+    const old = join(scanDir, archive, "result.json");
+    await writeFile(old, Buffer.from('{"label":"é').subarray(0, -1));
+    await writeFile(
+      worker.resultPath,
+      JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [finding("saved", "fixture.py")],
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      }),
+    );
+    const selection = capture();
+    const recovered = await recover();
+    assertRetained(selection.documents, ["saved"]);
+    assertRetained(recovered.documents, ["saved"]);
+    const warning = `Skipped incomplete worker result at ${archive}/result.json.`;
+    assert.ok(selection.warnings.includes(warning));
+    assert.ok(warnings.includes(warning));
+    await writeFile(old, "{broken");
+    assert.throws(capture);
+    await assert.rejects(recover);
+  },
+);
+
+test(
   "only an unfinished live result can be absent from a stopped selection",
   linux,
   async (t) => {
