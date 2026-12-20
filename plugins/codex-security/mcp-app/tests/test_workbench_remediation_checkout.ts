@@ -212,8 +212,8 @@ for (const [folder, pattern] of [
     },
   );
 
-// The current v1 order visits a/x first. Earlier Git inventories sorted a.txt first.
-for (const [nested, current, saved] of [
+// Python listed a.txt before a/x. Earlier Node snapshots visited a/x first.
+for (const [nested, node, python] of [
   [
     false,
     "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341",
@@ -226,9 +226,9 @@ for (const [nested, current, saved] of [
   ],
 ] as const)
   linuxTest(
-    `saved full-path snapshots still verify for ${nested ? "nested" : "unborn"} Git repositories`,
+    `Python scans rejoin and component-ordered patches still verify for ${nested ? "nested" : "unborn"} Git repositories`,
     async (t) => {
-      const { targetPath, git, start, openDatabase } =
+      const { targetPath, git, command, request, openDatabase } =
         await createRepositoryHistory(t);
       const repo = join(targetPath, "nested");
       git("init", "-q", repo);
@@ -240,17 +240,28 @@ for (const [nested, current, saved] of [
       await writeFile(sibling, "sibling\n", { mode: 0o600 });
       await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
       await writeFile(rawPath(repo, "ignored-\xff"), "");
-      const scanId = await start(nested ? targetPath : repo);
+      const prompt = () =>
+        command("start-prompt-only-scan", {
+          ...request,
+          mode: "standard",
+          targetPath: nested ? targetPath : repo,
+        });
+      const {
+        scan: { scanId },
+      } = await prompt();
       const db = openDatabase();
+      const setDigest = db.prepare(
+        "UPDATE scans SET target_snapshot_digest=? WHERE id=?",
+      );
+      const prefix = "codex-security-snapshot/v1:sha256:";
+      setDigest.run(prefix + python, scanId);
+      assert.equal((await prompt()).scan.scanId, scanId);
+
       const path = nested ? "nested/a/x" : "a/x";
       const attempt = await review(db, scanId, editedFile(path));
-      const prefix = "codex-security-snapshot/v1:sha256:";
-      assert.equal(attempt.base_content_digest, prefix + current);
-      attempt.base_content_digest = prefix + saved;
-      db.prepare("UPDATE scans SET target_snapshot_digest=? WHERE id=?").run(
-        attempt.base_content_digest,
-        scanId,
-      );
+      assert.equal(attempt.base_content_digest, prefix + python);
+      attempt.base_content_digest = prefix + node;
+      setDigest.run(attempt.base_content_digest, scanId);
       assert.equal(await prepareTargetCheck(db, scanId)?.(), true);
       await writeFile(file, "after\n");
       await attempt.check();

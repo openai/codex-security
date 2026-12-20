@@ -259,7 +259,7 @@ test(
     const alias = join(dir, "alias");
     symlinkSync(root, alias);
     assert.equal(generation(alias).generation, main.generation);
-    const linked = join(dir, "linked ");
+    const linked = join(dir, "linked\nworktree ");
     mkdirSync(linked.trimEnd());
     git("worktree", "add", "--quiet", "--detach", linked);
     assert.equal(generation(linked).generation, main.generation);

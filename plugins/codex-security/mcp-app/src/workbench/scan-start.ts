@@ -1,6 +1,7 @@
 import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
+import { sameDevice } from "./git-generation";
 import { optionalText } from "./scan-text";
 import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
@@ -156,6 +157,16 @@ export async function recheckScanTarget<T extends Selection>(
   return current;
 }
 
+// Match the volume serials stored by Python just as history lookup does.
+// A serial can use all 64 bits or be stored as text above SQLite's signed range.
+export function registerDeviceMatch(db: DatabaseSync) {
+  db.function(
+    "same_device",
+    { deterministic: true, useBigIntArguments: true },
+    (saved, device) => Number(sameDevice(saved, device as bigint | string)),
+  );
+}
+
 function joinedScan(
   db: DatabaseSync,
   submission: ScanRequest,
@@ -163,6 +174,7 @@ function joinedScan(
   headless: boolean,
 ) {
   const { binding } = submission;
+  registerDeviceMatch(db);
   const row = db
     .prepare(
       `SELECT s.id,s.target_id,s.repository_generation
@@ -174,7 +186,7 @@ function joinedScan(
          AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
          AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
          AND (s.target_volume_uuid=$volume OR (s.target_volume_uuid IS NULL AND
-            (s.target_device=$device OR ($volume IS NOT NULL AND s.target_path=$path))))
+            (same_device(s.target_device,$device) OR ($volume IS NOT NULL AND s.target_path=$path))))
          AND s.target_inode=$inode AND s.status='running'
          AND s.handoff_status='delivered'
          AND (s.handoff_claim_token IS NOT NULL)=$headless

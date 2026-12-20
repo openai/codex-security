@@ -262,11 +262,13 @@ export async function directoryContentDigest(
     }
   }
   const scope = inventory(target);
-  if (order === "path" && !scope) return;
+  if (order && !scope) return;
+  // Match the released Git inventory even before a scan ID is known.
+  // Plain directories and retained patch paths still use component order.
+  order ??= scope && !retained ? "path" : "component";
   const directory = createHash("sha256");
   field(directory, "format", "codex-security-directory/v1");
-  // Earlier Git inventories sorted whole paths. Buffer only the encoded
-  // metadata for that retry, never the files themselves.
+  // Buffer only encoded metadata for the path sort, never file contents.
   const records: [string, Buffer][] = [];
   const reader = openScanReadRoot(target, true);
   try {
@@ -282,7 +284,7 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
-      order: "path",
+      order: "component",
     }),
   );
 
@@ -466,7 +468,7 @@ async function appendUntracked(
   names: string[],
   git: string,
   replay?: CheckoutReplay,
-  order?: "path",
+  order?: "component",
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
@@ -694,7 +696,7 @@ export async function worktreeContentDigest(
   }
   async function calculate(
     stable: boolean,
-    order?: "path",
+    order?: "component",
   ): Promise<string | undefined> {
     const diff = trackedDiff(stable);
     if (diff.status !== 0) return;
@@ -712,7 +714,7 @@ export async function worktreeContentDigest(
       return;
     const current = format + ":sha256:" + hash.digest("hex");
     return !order && names.some((name) => name.endsWith("/"))
-      ? matchSnapshot(current, expected, () => calculate(stable, "path"))
+      ? matchSnapshot(current, expected, () => calculate(stable, "component"))
       : current;
   }
   // Older snapshots included display settings and hunk labels.
