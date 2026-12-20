@@ -413,20 +413,19 @@ test("npm version lists and ranges agree with or without a leading v", () => {
   }
 });
 
+function ecosystemRange<T>(events: T[]) {
+  return { ranges: [{ type: "ECOSYSTEM", events }] };
+}
+
 test("evaluates disjoint OSV intervals in release order", () => {
-  const ranges = [
-    {
-      type: "ECOSYSTEM",
-      events: [
-        { fixed: "4.10" },
-        { introduced: "4.9" },
-        { introduced: "0" },
-        { fixed: "3.0" },
-      ],
-    },
-  ];
+  const entry = ecosystemRange([
+    { fixed: "4.10" },
+    { introduced: "4.9" },
+    { introduced: "0" },
+    { fixed: "3.0" },
+  ]);
   const affected = (version: string) =>
-    affectedByOsvEntry("PyPI", version, { ranges });
+    affectedByOsvEntry("PyPI", version, entry);
   expect(affected("0.dev1")).toBe(true);
   expect(affected("3")).toBe(false);
   expect(affected("4.9")).toBe(true);
@@ -434,21 +433,16 @@ test("evaluates disjoint OSV intervals in release order", () => {
 });
 
 test("OSV limits apply across the whole timeline", () => {
-  const affected = (version: string, limit: string) =>
-    affectedByOsvEntry("PyPI", version, {
-      ranges: [
-        {
-          type: "ECOSYSTEM",
-          events: [
-            { introduced: "0" },
-            { limit: "2" },
-            { limit },
-            { fixed: "4" },
-            { introduced: "6" },
-          ],
-        },
-      ],
-    });
+  const affected = (version: string, limit: string) => {
+    const entry = ecosystemRange([
+      { introduced: "0" },
+      { limit: "2" },
+      { limit },
+      { fixed: "4" },
+      { introduced: "6" },
+    ]);
+    return affectedByOsvEntry("PyPI", version, entry);
+  };
   expect(affected("2", "3")).toBe(true);
   expect(affected("6", "6")).toBe(false);
   expect(affected("6", "*")).toBe(true);
@@ -456,26 +450,21 @@ test("OSV limits apply across the whole timeline", () => {
 });
 
 test("incompatible OSV transitions cannot exclude a release", () => {
-  for (const conflict of [{ fixed: "1.0" }, { last_affected: "3" }])
-    expect(
-      affectedByOsvEntry("PyPI", "2.5", {
-        ranges: [
-          {
-            type: "ECOSYSTEM",
-            events: [{ introduced: "1" }, conflict, { fixed: "4" }],
-          },
-        ],
-      }),
-    ).toBeUndefined();
+  for (const conflict of [{ fixed: "1.0" }, { last_affected: "3" }]) {
+    const entry = ecosystemRange([
+      { introduced: "1" },
+      conflict,
+      { fixed: "4" },
+    ]);
+    expect(affectedByOsvEntry("PyPI", "2.5", entry)).toBeUndefined();
+  }
 });
 
 test("uses Maven's qualifier order to decide which releases include a fix", () => {
-  const affected = (version: string, fixed: string) =>
-    affectedByOsvEntry("Maven", version, {
-      ranges: [
-        { type: "ECOSYSTEM", events: [{ introduced: "1.0-beta2" }, { fixed }] },
-      ],
-    });
+  const affected = (version: string, fixed: string) => {
+    const entry = ecosystemRange([{ introduced: "1.0-beta2" }, { fixed }]);
+    return affectedByOsvEntry("Maven", version, entry);
+  };
   expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
   expect(affected("1.0M2", "1.0-M10")).toBe(true);
   expect(affected("1.0-rc1", "1")).toBe(true);
