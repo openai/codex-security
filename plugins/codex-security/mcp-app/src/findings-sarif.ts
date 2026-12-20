@@ -10,6 +10,7 @@ import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
 import { evidenceRows, snippets } from "./finding-evidence.js";
+import { leadReviewWarning } from "./report-leads";
 import { findingSummary, sarifLeads } from "./lead-citations.js";
 
 const severityDefaults: Record<
@@ -261,6 +262,8 @@ export async function findingsSarif(
   if (!executionSuccessful)
     for (const limitation of scan.scope.limitations ?? [])
       warnings.add(limitation);
+  const incomplete = leadReviewWarning(scan);
+  if (incomplete) warnings.add(incomplete);
   for (const message of messages) warnings.delete(message);
   for (const warning of warnings) messages.push(warning);
 
