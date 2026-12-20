@@ -452,6 +452,16 @@ test("interrupted worker writes can end inside any JSON token or UTF-8 character
   assert.equal(truncatedWorkerResult(bytes), false);
 });
 
+const truncated = Buffer.from('{"label":"é').subarray(0, -1);
+function workerResult(scanId: string, label: string, complete: boolean) {
+  return JSON.stringify({
+    scanId,
+    complete,
+    findings: [finding(label, "fixture.py")],
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+  });
+}
+
 for (const status of ["canceled", "succeeded"] as const)
   test(
     `a truncated archive cannot hide the live result of a retry (${status})`,
@@ -477,16 +487,9 @@ for (const status of ["canceled", "succeeded"] as const)
       const archive = "artifacts/deep_discovery/retry/attempts/attempt-01";
       await mkdir(join(scanDir, archive), { recursive: true });
       const old = join(scanDir, archive, "result.json");
-      await writeFile(old, Buffer.from('{"label":"é').subarray(0, -1));
-      await writeFile(
-        worker.resultPath,
-        JSON.stringify({
-          scanId,
-          complete: status === "succeeded",
-          findings: [finding("saved", "fixture.py")],
-          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-        }),
-      );
+      const live = workerResult(scanId, "saved", status === "succeeded");
+      await writeFile(old, truncated);
+      await writeFile(worker.resultPath, live);
       const selection = capture();
       const recovered = await recover();
       assertRetained(selection.documents, ["saved"]);
@@ -495,7 +498,7 @@ for (const status of ["canceled", "succeeded"] as const)
       assert.ok(selection.warnings.includes(warning));
       assert.ok(warnings.includes(warning));
       // Once selected, an archived result cannot be discarded as a torn write.
-      await writeFile(old, await readFile(worker.resultPath));
+      await writeFile(old, live);
       await assert.rejects(selection.publishCheckpoint(), /changed/);
       const saved = await recover();
       await writeFile(old, '{"scanId":');
@@ -519,15 +522,9 @@ test(
     const scan = completionScan(db, scanId);
     const binding = stoppedBinding(scan, "failed");
     const capture = () => captureWorkers(db, scan, binding);
-    const bytes = JSON.stringify({
-      scanId,
-      complete: true,
-      findings: [finding("first", "fixture.py")],
-      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-    });
+    const bytes = workerResult(scanId, "first", true);
     await writeFile(first.resultPath, bytes);
-    const cut = Buffer.from('{"label":"é').subarray(0, -1);
-    await writeFile(second.resultPath, cut);
+    await writeFile(second.resultPath, truncated);
     const selection = capture();
     assertRetained(selection.documents, ["first"]);
     assert.match(selection.warnings.join("\n"), /incomplete worker result/);

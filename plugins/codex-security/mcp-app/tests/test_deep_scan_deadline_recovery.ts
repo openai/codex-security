@@ -250,11 +250,7 @@ for (const reduced of [false, true])
         findings.map((item) => item.identity.anchor),
         reduced ? ["parent", "current"] : ["current"],
       );
-      assert.ok(
-        warnings.some((message) =>
-          message.includes("Skipped incomplete worker result"),
-        ),
-      );
+      assert.match(warnings.join("\n"), /Skipped incomplete worker result/);
       assert.equal(await readFile(path, "utf8"), incomplete);
     },
   );

@@ -130,32 +130,24 @@ for (const [history, attempts, outcome, acceptedWorkers] of [
 
 for (const outcome of ["completion", "no parent"] as const) {
   test(`a resumed thread can reuse a receipt name without changing earlier evidence through ${outcome}`, async (t) => {
-    const interrupted: DiscoveryAttempt = async ({ output, record }) => {
-      await writeReceipt(output, local, "first observation");
+    const attempt: DiscoveryAttempt = async ({ resumed, output, record }) => {
+      const label = resumed ? "second" : "first";
+      if (resumed)
+        assert.equal(
+          await readFile(path.join(output, local), "utf8"),
+          "first observation",
+        );
+      await writeReceipt(output, local, label + " observation");
       await record({
-        complete: false,
+        ...(resumed ? {} : { complete: false }),
         reviewState: {
           ...empty,
-          surfaces: [surface("first", "no_issue_found", [local])],
+          surfaces: [surface(label, "no_issue_found", [local])],
         },
       });
-      throw new Error("Transient worker failure");
+      if (!resumed) throw new Error("Transient worker failure");
     };
-    const resume: DiscoveryAttempt = async ({ resumed, output, record }) => {
-      assert.ok(resumed);
-      assert.equal(
-        await readFile(path.join(output, local), "utf8"),
-        "first observation",
-      );
-      await writeReceipt(output, local, "second observation");
-      await record({
-        reviewState: {
-          ...empty,
-          surfaces: [surface("second", "no_issue_found", [local])],
-        },
-      });
-    };
-    const result = await publishCoverageFixture(t, [[interrupted, resume]], {
+    const result = await publishCoverageFixture(t, [[attempt, attempt]], {
       outcome,
     });
     assert.deepEqual(await evidence(result), {
