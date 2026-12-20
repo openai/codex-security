@@ -49,7 +49,9 @@ function git(args: string[], input?: number | Buffer | string) {
       input: fd ? undefined : input,
     },
   );
-  return new TextDecoder("utf8", { fatal: true }).decode(bytes);
+  return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
+    bytes,
+  );
 }
 
 function nested(): never {
