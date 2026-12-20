@@ -258,7 +258,8 @@ export function readWorkerDraft(
     for (const row of current) {
       const id = findingCandidateId(row);
       if (unselected && id && decisions.get(id) === "closed") continue;
-      if (pending.has(id) && validSnapshot([row], scan)) pending.delete(id);
+      if (!unselected && pending.has(id) && validSnapshot([row], scan))
+        pending.delete(id);
       const finding = retainedFinding(row, "");
       if (protect && id && validSnapshot([finding], scan))
         decisions.set(id, "reported");
@@ -276,7 +277,7 @@ export function readWorkerDraft(
           : rows(prepare({ surfaces: [row] }, true)?.surfaces)[0];
       const id = checked?.candidateId;
       if (typeof id !== "string" || !closesCandidate(checked)) continue;
-      if (unselected && decisions.get(id) === "reported") {
+      if (unselected && (pending.has(id) || decisions.get(id) === "reported")) {
         checked.disposition = "needs_follow_up";
         continue;
       }

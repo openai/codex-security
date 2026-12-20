@@ -1322,3 +1322,54 @@ test(
     );
   },
 );
+
+test(
+  "unselected reports and rejections cannot settle earlier candidate tasks",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("pending");
+    const context = {
+      root: w.output,
+      scanRoot: f.dir,
+      repoRoot: f.dir,
+      scanId: f.scanId,
+      layout: "worker",
+    };
+    const ids = ["reported", "rejected"];
+    const reviewState = { surfaces: [], deferred: [], explicitExclusions: [] };
+    await recordCodexSecurityWorkerScanDraft(context, {
+      scanId: f.scanId,
+      complete: false,
+      findings: [],
+      reviewState: {
+        ...reviewState,
+        deferred: ids.map((candidateId) => ({
+          candidateId,
+          id: candidateId,
+          reason: "Check the caller.",
+        })),
+      },
+    });
+    await writeDecisions(w.output, ["rejected"]);
+    const { interruptDraftWrite } =
+      await import("./scan-draft-recovery-fixture.ts");
+    await interruptDraftWrite(join(w.output, "checkpoint-head.json"), () =>
+      recordCodexSecurityWorkerScanDraft(context, {
+        scanId: f.scanId,
+        complete: true,
+        findings: [candidate("reported")],
+        reviewState: { ...reviewState, surfaces: [rejection("rejected")] },
+      }),
+    );
+    const { review, findings } = await f.finish();
+    assert.ok(findings.some((row) => row.identity.anchor === "reported"));
+    assert.deepEqual(
+      review.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean)
+        .sort(),
+      ids.sort(),
+    );
+  },
+);
