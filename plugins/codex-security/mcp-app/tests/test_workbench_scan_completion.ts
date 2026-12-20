@@ -82,16 +82,15 @@ test("resuming a dependency scan requires a chain verdict before sealing and pre
   await unlink(reportPath);
   await finish();
   assert.deepEqual(await readFile(manifest), sealed);
-  const review = (await readJson(manifest)).scan.extensions
-    .dependencyChainReview;
-  assert.equal(review.disposition, "needs_follow_up");
+  const { extensions, warnings } = (await readJson(manifest)).scan;
+  assert.equal(extensions.dependencyChainReview.disposition, "needs_follow_up");
   const report = await readFile(reportPath, "utf8");
-  const gap = (await readJson(manifest)).scan.warnings?.find((s: string) =>
+  const gap = warnings.find((s: string) =>
     s.includes("dependency-review/index.json"),
   );
   assert.ok(gap);
-  assert.ok(report.includes(gap));
   for (const detail of [
+    gap,
     "rejected",
     notes,
     "upload-chain",
