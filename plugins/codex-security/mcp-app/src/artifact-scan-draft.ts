@@ -54,7 +54,7 @@ import coverageDocument from "../../schemas/coverage.schema.json" with { type: "
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
-import { loadSealedContract } from "./sealed-contract.js";
+import { emptyLegacyCoverage, loadSealedContract } from "./sealed-contract.js";
 import {
   type Checkpoint,
   containsSavedFinding,
@@ -67,6 +67,7 @@ import {
   selectObservationModel,
   withoutPreviousFindings,
 } from "./saved-draft-selection.js";
+import { recoverLegacyWorkerConditions } from "./finding-normalization.js";
 import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
@@ -899,7 +900,7 @@ export type { FrozenDraftFile, FrozenDraft } from "./saved-draft-selection.js";
 
 // Older worker results omit empty review arrays. Keep the stored object
 // intact for checkpoint and receipt authentication before filling them in.
-function parseWorkerResult(value: JsonObject) {
+function parseWorkerResult(value: JsonObject, warnings?: string[]) {
   const key = "reviewState" in value ? "reviewState" : "coverage";
   const review = value[key];
   if (isObject(review))
@@ -907,7 +908,7 @@ function parseWorkerResult(value: JsonObject) {
       ...value,
       [key]: { surfaces: [], explicitExclusions: [], deferred: [], ...review },
     };
-  return parsePersistedCheckpoint(value, fileScanDraftInputSchema);
+  return parsePersistedCheckpoint(value, fileScanDraftInputSchema, warnings);
 }
 
 type DraftRecoveryContext = ArtifactContext & {
@@ -939,7 +940,9 @@ async function replayDraft(
   const parent = context.layout === "scan";
   const { result, head } = frozen;
   const parse = (value: JsonObject) =>
-    parent ? parseCanonicalCheckpoint(value) : parseWorkerResult(value);
+    parent
+      ? parseCanonicalCheckpoint(value)
+      : parseWorkerResult(value, warnings);
   const saved = frozen.checkpoints
     .map(({ name, value, modifiedMs }) => ({
       ...checkpointMetadata(name, modifiedMs, head),
@@ -2393,7 +2396,10 @@ async function readPreviousScanDraft(
       scanId: context.scanId,
       manifest,
       findings,
-      reviewState,
+      reviewState:
+        legacy && emptyLegacyCoverage(scan, reviewState)
+          ? { surfaces: [], explicitExclusions: [], deferred: [] }
+          : reviewState,
     }),
   };
 }
@@ -3523,8 +3529,10 @@ function parseDraft<T extends CanonicalDraft>(
 function parsePersistedCheckpoint<T extends CanonicalDraft>(
   input: Record<string, unknown>,
   schema: z.ZodType<T>,
+  workerWarnings?: string[],
 ): T {
   const compatible = structuredClone(input);
+  if (workerWarnings) recoverLegacyWorkerConditions(compatible, workerWarnings);
   delete compatible.previousParentCheckpoints;
   delete compatible.canonicalParent;
   delete compatible.publication;
@@ -3841,7 +3849,7 @@ export function assignSurfaceIds<T extends JsonObject>(
   });
 }
 
-function normalizeDeferred(rows: DraftCoverage["deferred"]) {
+export function normalizeDeferred(rows: DraftCoverage["deferred"]) {
   // Reserve later owned identities before deriving any earlier missing ones.
   const ids = new Set(rows.map((item) => item.id));
   const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));

@@ -283,31 +283,34 @@ test(
   },
 );
 
-test(
-  "stopped diffs retain the stronger valid duplicate with its history",
-  linux,
-  async (t) => {
-    const { scanDir, findings, invoke } = await setup(t, "working_tree");
-    const [original] = findings;
-    const stronger = {
-      ...original,
-      summary: "Higher impact",
-      severity: { ...original.severity, level: "critical" },
-    };
-    const path = join(scanDir, "findings.json");
-    await writeFile(path, JSON.stringify({ findings: [original, stronger] }));
-    const { scan } = invoke("fail-scan", { message: "stopped" });
-    assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
-    assert.equal(scan.findings.length, 1);
-    const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
-    assert.equal(saved.summary, stronger.summary);
-    assert.equal(saved.provenance.previousFindings.length, 1);
-    assert.equal(
-      saved.provenance.previousFindings[0].summary,
-      original.summary,
-    );
-  },
-);
+for (const mode of ["working_tree", undefined] as const)
+  test(
+    `stopped ${mode ? "diff" : "Standard"} scans retain the stronger valid duplicate with its history`,
+    linux,
+    async (t) => {
+      const { scanDir, findings, invoke } = await setup(t, mode);
+      const [original] = findings;
+      const stronger = {
+        ...original,
+        summary: "Higher impact",
+        severity: { ...original.severity, level: "critical" },
+      };
+      const path = join(scanDir, "findings.json");
+      const rows = [original, stronger];
+      if (!mode) rows.push({ ...original, identity: { anchor: [] } });
+      await writeFile(path, JSON.stringify({ findings: rows }));
+      const { scan } = invoke("fail-scan", { message: "stopped" });
+      assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
+      assert.equal(scan.findings.length, 1);
+      const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+      assert.equal(saved.summary, stronger.summary);
+      assert.equal(saved.provenance.previousFindings.length, 1);
+      assert.equal(
+        saved.provenance.previousFindings[0].summary,
+        original.summary,
+      );
+    },
+  );
 
 test(
   "stopping a typed draft preserves its accepted checkpoint head",

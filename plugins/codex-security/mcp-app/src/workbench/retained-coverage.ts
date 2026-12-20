@@ -9,6 +9,7 @@ import {
   buildFindings,
   closesCandidate,
   findingCandidateId,
+  normalizeDeferred,
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
@@ -181,6 +182,11 @@ export function recoverUnsealedCoverage(
         saved.push(row);
       }
     }
+    // Older files can record a pending review by reason alone. Apply the
+    // draft writer's identity rules after unsafe rows have been removed.
+    const pending = coverage.deferred;
+    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
+      coverage.deferred = normalizeDeferred(pending);
     deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
