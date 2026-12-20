@@ -209,6 +209,21 @@ test("rollout ownership, response receipts and late legacy classifications match
     );
   }
 
+  // An earlier counter may also predate the reset. The latest response
+  // alone accounts for the entire new total.
+  for (const time of [start, before]) {
+    const earlier = usage(30, 5, 5);
+    await check(
+      [
+        meta,
+        ...turn("earlier", [counter(earlier, time)], time),
+        ...turn("one", [receipt("one", { usage: first })]),
+        ...turn("two", [freshCounter(second)]),
+      ],
+      time === start ? tokens(80, 8, 88, 16, 14) : tokens(50, 6, 56, 11, 9),
+    );
+  }
+
   // The same counter can accompany a known response replay on restart.
   const original = receipt("one", { usage: first });
   const replay = [original, freshCounter(first)];

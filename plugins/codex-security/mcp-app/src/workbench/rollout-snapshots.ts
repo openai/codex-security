@@ -190,6 +190,15 @@ export class LegacyCounters {
       ) {
         this.previous = pending.counts;
         this.prefixMissing = pending.prefixMissing;
+      } else if (
+        counts.totalTokens > this.previous.totalTokens &&
+        last?.inputTokens === counts.inputTokens &&
+        last.outputTokens === counts.outputTokens
+      ) {
+        // The entire growing counter belongs to the latest response.
+        // Subtracting the real pre-receipt counter would lose that usage.
+        this.previous = emptyTokens();
+        this.prefixMissing = undefined;
       }
     }
     const previous = this.previous;
