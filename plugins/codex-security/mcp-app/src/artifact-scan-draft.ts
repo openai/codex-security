@@ -3969,17 +3969,17 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const text = value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase();
+  const text = value.normalize("NFKD");
   const identifier = text
+    .replace(/[\u0300-\u036f]/gu, "")
+    .toLowerCase()
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
   // The ASCII slug drops letters from other scripts. Digest them so separate
   // findings do not share an ID or take one from their position in the list.
   if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
-  const digest = sha256Text(text.replace(/[^\p{L}\p{M}\p{N}]+/gu, ""));
+  // A combining mark can distinguish two letters, and a slash two route names.
+  const digest = sha256Text(text.trim().toLowerCase());
   return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 

@@ -1639,6 +1639,14 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
   assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
 });
 
+test("non-Latin anchors distinguish letters and path separators across scans", () => {
+  const anchor = (title: string) =>
+    draftApi.buildFindings([{ ruleId: "example", title }])[0].identity.anchor;
+  assert.notEqual(anchor("Проверка ключа й"), anchor("Проверка ключа и"));
+  assert.equal(anchor("Проверка ключа й"), anchor("Проверка ключа и\u0306"));
+  assert.notEqual(anchor("检查 用户/搜索"), anchor("检查 用户搜索"));
+});
+
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
   const rows = [
     undefined,
