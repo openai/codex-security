@@ -83,6 +83,14 @@ test(
     await command("complete-scan", { scanId });
     const db = openDatabase();
     const initial = await readFile(manifest);
+    const measured = db
+      .prepare("SELECT instruction_digest FROM scans WHERE id=?")
+      .get(scanId)!.instruction_digest;
+    assert.match(String(measured), /^sha256:[a-f0-9]{64}$/);
+    assert.deepEqual(
+      JSON.parse(initial.toString()).scan.producer.instructionDigests,
+      [measured],
+    );
     const digest = "sha256:" + hash("sha256", initial);
     const pin = () =>
       db

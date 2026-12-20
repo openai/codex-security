@@ -34,15 +34,23 @@ agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
 
 ## Propose a patch in the plugin
 
-Select [Patch-Multipass](../plugins/codex-security/skills/patch-multipass/SKILL.md)
+Select [Fix Security Finding (Multipass)](../plugins/codex-security/skills/fix-finding-multipass/SKILL.md)
 and give Codex a local checkout and one finding.
 
-> Use $codex-security:patch-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
+> Use $codex-security:fix-finding-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
 
 Codex reads the same role prompts, scoring rubric and round rules as the CLI
 directly from the plugin. The skill needs a host that can run independent
 agents in isolated workspaces. It requires no Codex Security CLI installation.
-Ask for multiple candidates to compare independent fixes in the first round.
+The skill starts with three independent candidates by default. You can ask for
+a different count. Later rounds use one solver.
+
+Each solver and reviewer starts with a fresh conversation. Reviewers see only
+their assigned patch. The judge compares the submissions after all reviews
+arrive. Later solvers receive completed round results without agent transcripts.
+The skill stops if the host cannot prevent agents from discovering one another
+or accessing each other's conversations and workspaces.
+
 You get the reviewed diff, PR description and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
 

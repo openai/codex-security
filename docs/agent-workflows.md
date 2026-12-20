@@ -99,6 +99,17 @@ checker does not install the skill or require the plugin MCP server.
 
 ## Read the result
 
+Once the Standard scan has drafted its findings, it gives a fresh investigator
+their titles, summaries and locations to check against the source. The parent
+does this review when working alone. One weakness can give a caller what they
+need to exploit another. For example, a leaked job identifier may let a member
+download another team's private output if the download checks only the
+identifier. The scan reports the complete sequence alongside the individually
+fixable findings and grades it from the member's starting access.
+
+To skip the extra review for vulnerability chains, run `cs scan . --no-chaining`.
+The scan still validates each finding and assesses its impact.
+
 Open the report at the path in the completion summary for each finding's source
 locations and validation evidence. Additional exclusions are recorded in
 `scan-manifest.json` under `scan.review.excludedPaths`. The [retained scope list](#check-a-revision-range-scan-for-missing-files)
