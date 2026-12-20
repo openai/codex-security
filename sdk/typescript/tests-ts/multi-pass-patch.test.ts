@@ -392,6 +392,16 @@ function reportFixed(
   return 0;
 }
 
+function reportVerification(
+  output: NonNullable<Parameters<Run>[1]>,
+  id: string,
+  status: "fixed" | "still_vulnerable",
+  evidence: string,
+) {
+  output.stdout.write(JSON.stringify({ results: [{ id, status, evidence }] }));
+  return 0;
+}
+
 function existingFixRun(codex: Run): Run {
   return async (args, output, env) => {
     if (output!.appServer!.patchSchema!["title"] === "SolverReport") {
@@ -669,6 +679,136 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   });
 });
 
+test("a pre-existing edit omitted from publication can invalidate even one accepted fix", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  f.remote();
+  const head = git(root, "rev-parse", "HEAD");
+  await writeFile(join(root, "guard"), "required helper");
+  const findings = fakeResult(["high"]).findings.findings.map((finding) => ({
+    ...finding,
+    occurrenceId: "occ_0",
+  }));
+  f.script.apply = async (directory) => {
+    expect(existsSync(join(directory, "guard"))).toBe(true);
+    await writeFile(join(directory, "value"), "fix uses guard\n");
+  };
+  const { exitCode, stderr, result } = await f.cli(
+    ["--scan", "example", "--create-pr"],
+    {
+      runWorkbench: async () => ({
+        scan: {
+          scanId: "example",
+          targetPath: root,
+          findings: findings as unknown as JsonObject[],
+        },
+      }),
+      readSavedFindings: async () => findings,
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "guard"))).toBe(false);
+        expect(await readFile(join(directory, "value"), "utf8")).toContain(
+          "fix uses guard",
+        );
+        return reportVerification(
+          output!,
+          findings[0]!.occurrenceId,
+          "still_vulnerable",
+          "Required guard is missing.",
+        );
+      },
+      async runRepositoryCommand(cmd, args, cwd, opts) {
+        expect(cmd).toBe("git");
+        return runRepositoryCommand(cmd, args, cwd, opts);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+  expect(git(root, "rev-parse", "HEAD")).toBe(head);
+  expect(existsSync(join(root, "guard"))).toBe(true);
+});
+
+test("a later accepted patch can invalidate an existing fix", async () => {
+  const f = await fixture();
+  const { exitCode, result, stderr } = await f.cli(
+    [...checkExisting, "Other path"],
+    {
+      async runCodex(args, output) {
+        const session = output!.appServer!;
+        if (output!.command === "verify-fix") {
+          expect(await readFile(join(session.directory, "value"), "utf8")).toBe(
+            "fix 1\n",
+          );
+          return reportVerification(
+            output!,
+            "finding-1",
+            "still_vulnerable",
+            "The safe default was removed.",
+          );
+        }
+        if (
+          session.patchSchema!["title"] === "SolverReport" &&
+          session.prompt.includes(finding)
+        )
+          return reportFixed(output!);
+        return f.codex(args, output);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+});
+
+test("a disjoint patch can invalidate an earlier fix via a shared guard", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  await writeFile(join(root, "guard"), "admins only");
+  git(root, "add", "guard");
+  git(root, "commit", "-qm", "Shared guard");
+  let step = 0;
+  f.script.apply = async (directory) => {
+    if (++step === 1) {
+      expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+        "admins only",
+      );
+      await writeFile(join(directory, "value"), "fix uses guard");
+    } else {
+      await writeFile(join(directory, "guard"), "allow guests");
+    }
+  };
+  const { exitCode, result, stderr } = await f.cli(
+    ["Restrict admin page", "Restore public page"],
+    {
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(await readFile(join(directory, "value"), "utf8")).toBe(
+          "fix uses guard",
+        );
+        expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+          "allow guests",
+        );
+        return reportVerification(
+          output!,
+          "finding-1",
+          "still_vulnerable",
+          "Shared guard now admits guests.",
+        );
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches).toMatchObject([
+    { files: ["value"], finalVerification: { status: "still_vulnerable" } },
+    { files: ["guard"] },
+  ]);
+  expect(result.applied).toBe(true);
+});
+
 test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
   const f = await fixture();
   const root = f.repository;
@@ -726,6 +866,19 @@ test("a saved batch publishes only its accepted winner and reports the rejection
           output!.appServer!.prompt.includes("Sealed evidence 2")
         )
           return reportFixed(output!);
+        if (output!.command === "verify-fix") {
+          const session = output!.appServer!;
+          expect(existsSync(join(session.directory, "unrelated.ts"))).toBe(
+            false,
+          );
+          const id = session.prompt.includes("occ_0") ? "occ_0" : "occ_2";
+          return reportVerification(
+            output!,
+            id,
+            "fixed",
+            "Checked final " + id,
+          );
+        }
         if (output?.telemetryCommand !== "assess-patch-risk")
           return f.codex(args, output);
         const { path, ...patch } = JSON.parse(
@@ -749,7 +902,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(13);
+  expect(f.turns).toHaveLength(15);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
@@ -767,8 +920,8 @@ test("a saved batch publishes only its accepted winner and reports the rejection
   expect(git(root, "diff", "--cached", "--name-only")).toBe("unrelated.ts");
   expect(git(root, "show", "--format=", "--name-only", "HEAD")).toBe("value");
   const request = drafts[0]!.join(" ");
-  expect(request).toContain("7/10");
-  expect(request).toContain("Change the value.");
+  expect(request).toContain("Checked final occ_0");
+  expect(request).not.toContain("Checked final occ_2");
   expect(request).not.toContain(fixedReport.summary);
   expect(request).not.toMatch(/verified|Reviewed the diff/);
   const retry = () =>
@@ -1269,6 +1422,19 @@ test("multi-pass batch snapshots preserve literal untracked names and local excl
   };
   const { exitCode, stderr } = await f.cli([...checkExisting, "Other path"], {
     async runCodex(args, output) {
+      if (output!.command === "verify-fix") {
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "local-only"))).toBe(false);
+        expect(await readFile(join(directory, " [test]"), "utf8")).toBe(
+          "keep\n",
+        );
+        return reportVerification(
+          output!,
+          "finding-1",
+          "fixed",
+          "Checked final value.",
+        );
+      }
       if (f.turns.length === 1) return reportFixed(output!);
       return f.codex(args, output);
     },
