@@ -28,66 +28,56 @@ export function worktreeConfig(args: readonly string[]) {
   };
 }
 
-function filterCommands(config: Buffer) {
-  const commands = new Map<string, Map<string, string>>();
+type Filter = { clean?: string; process?: string; smudge?: string };
+
+export const lfsSnapshot = {
+  query: [
+    "-c",
+    "core.fsmonitor=false",
+    "config",
+    "--null",
+    "--get-regexp",
+    "^(core\\.fsmonitor$|filter\\.lfs\\.(clean|process)$)",
+  ],
+  options: (config: string) => worktreeOptions(Buffer.from(config), "snapshot"),
+};
+
+function worktreeOptions(config: Buffer, operation: string) {
+  const writesFiles = operation === "apply";
+  const options =
+    operation === "snapshot" ? [] : ["-c", "core.hooksPath=/dev/null"];
+  const commands = new Map<string, Filter>();
   for (const record of config.toString("latin1").split("\0")) {
     const split = record.indexOf("\n");
     const key = split < 0 ? record : record.slice(0, split);
     const match = /^(filter\..*)\.(clean|process|smudge)$/s.exec(key);
     if (!match) continue;
     const driver = match[1]!;
-    const command = match[2]!;
     const bytes = Buffer.from(driver, "latin1");
     if (driver.includes("=") || !isUtf8(bytes))
       throw new Error("Cannot override the configured Git filter.");
     const name = bytes.toString();
-    const active = commands.get(name) ?? new Map<string, string>();
-    if (split >= 0 && split + 1 < record.length)
-      active.set(command, record.slice(split + 1));
-    else active.delete(command);
-    commands.set(name, active);
+    const filter = commands.get(name) ?? {};
+    filter[match[2] as keyof Filter] = split < 0 ? "" : record.slice(split + 1);
+    commands.set(name, filter);
   }
-  return commands;
-}
-
-function standardLfs(active: Map<string, string> | undefined) {
-  return (
-    active?.get("clean") === "git-lfs clean -- %f" &&
-    (!active.has("process") ||
-      active.get("process") === "git-lfs filter-process" ||
-      active.get("process") === "git-lfs filter-process --skip")
-  );
-}
-
-// A private index has no checkout filters. Preserve standard LFS identities
-// when snapshotting tracked files without configuring any write-back filter.
-export function lfsSnapshotOptions(config: string) {
-  return standardLfs(filterCommands(Buffer.from(config)).get("filter.lfs"))
-    ? [
-        "-c",
-        "filter.lfs.required=true",
-        "-c",
-        "filter.lfs.process=" + lfsComparison(),
-      ]
-    : [];
-}
-
-function worktreeOptions(config: Buffer, operation: string) {
-  const options = ["-c", "core.hooksPath=/dev/null"];
-  for (const [name, active] of filterCommands(config)) {
-    for (const setting of ["clean=", "process=", "smudge="])
+  for (const [name, filter] of commands) {
+    // Compare stale LFS files without running a checkout's filter commands.
+    const lfs =
+      !writesFiles &&
+      name === "filter.lfs" &&
+      filter.clean === "git-lfs clean -- %f" &&
+      (!filter.process ||
+        filter.process === "git-lfs filter-process" ||
+        filter.process === "git-lfs filter-process --skip");
+    // Private snapshots have no configured commands to disable.
+    if (operation === "snapshot" && !lfs) continue;
+    const process = lfs ? lfsComparison() : "";
+    for (const setting of ["clean=", "process=" + process, "smudge="])
       options.push("-c", name + "." + setting);
-    // Git may recheck unchanged LFS files after an mtime change.
-    // Compare pointers without launching any configured commands.
-    if (operation !== "apply" && name === "filter.lfs" && standardLfs(active))
-      options.push("-c", name + ".process=" + lfsComparison());
-    // Read-only comparisons don't need smudge, but patch application can
-    // also write worktree files.
-    if (
-      active.has("clean") ||
-      active.has("process") ||
-      (operation === "apply" && active.has("smudge"))
-    )
+    // Never unset an existing required flag. Read-only comparisons don't
+    // need smudge, but a patch application can also write worktree files.
+    if (filter.clean || filter.process || (writesFiles && filter.smudge))
       options.push("-c", name + ".required=true");
   }
   return options;
@@ -104,12 +94,8 @@ function lfsComparison() {
       : process.execPath;
   // Git uses a POSIX shell on Windows too. Start outside the checkout and
   // disable runtime preloads. Only the running executable and fixed code run.
-  return (
-    "cd / && NODE_OPTIONS= BUN_OPTIONS= " +
-    quote(runtime) +
-    " --input-type=commonjs -e " +
-    quote("(" + compareLfs.toString() + ")()")
-  );
+  const script = quote(`(${compareLfs.toString()})()`);
+  return `cd / && NODE_OPTIONS= BUN_OPTIONS= ${quote(runtime)} --input-type=commonjs -e ${script}`;
 }
 
 // Self-contained so Git needs no executable helper in the installed package.

@@ -1,8 +1,7 @@
 import { PatchScript } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
-import { git, initGitFixture } from "./git-fixture.js";
-import { hash } from "node:crypto";
+import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -1141,6 +1140,17 @@ test.each(["HEAD", "touched file"])(
   },
 );
 
+function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
+  if (!publish) return f.cli();
+  return f.cli([finding, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, options) {
+      if (cmd === "gh")
+        return args[1] === "list" ? "" : "https://example.test/review/1";
+      return runRepositoryCommand(cmd, args, cwd, options);
+    },
+  });
+}
+
 test.each([true, false])(
   "multi-pass respects checkout line endings (publish=%p)",
   async (publish) => {
@@ -1164,16 +1174,7 @@ test.each([true, false])(
       expect(await readFile(join(directory, "value"), "utf8")).toBe("base\r\n");
       await apply(directory);
     };
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
+    const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
     expect(await readFile(file, "utf8")).toBe("fix 1\r\n");
     if (publish) {
@@ -1189,19 +1190,7 @@ test.each([true, false])(
     const f = await fixture();
     const repo = f.repository;
     const file = join(repo, "asset.bin");
-    const data = Buffer.alloc(150000, 9);
-    const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize ${data.length}\n`;
-    await writeFile(file, pointer);
-    git(repo, "add", "asset.bin");
-    await writeFile(
-      join(repo, ".gitattributes"),
-      "asset.bin filter=lfs -text\n",
-    );
-    git(repo, "add", ".gitattributes");
-    git(repo, "commit", "-qm", "Track asset pointer");
-    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
-    git(repo, "config", "filter.lfs.process", "git-lfs filter-process --skip");
-    git(repo, "config", "filter.lfs.required", "true");
+    const data = trackLfsPointers(repo);
     await writeFile(file, data);
     const run = () =>
       f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
@@ -1287,16 +1276,7 @@ test.each([
       if (source === "candidate")
         await writeFile(join(directory, ".gitattributes"), rule);
     };
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
+    const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
     const metadata = await readdir(join(repo, ".git"));
     for (const marker of ["filter-ran", "monitor-ran", "index-hook-ran"])
