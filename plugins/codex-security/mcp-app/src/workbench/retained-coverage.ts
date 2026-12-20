@@ -414,12 +414,11 @@ export function observeDrafts(
             continue;
           if (!reducer && name === "result.json") {
             if (
-              location === owner &&
-              unfinished &&
+              (location !== owner || unfinished) &&
               !previous?.frozenSourceDigests[path] &&
               truncatedWorkerResult(file.data)
             ) {
-              interrupted.add(owner);
+              interrupted.add(location);
               continue;
             }
             if (names.length && error instanceof SyntaxError) continue;
@@ -496,6 +495,10 @@ export function observeDrafts(
       ...files,
       heads,
       interrupted,
+      interruptedAttempts: Map.groupBy(
+        interrupted,
+        (location) => directories.get(location)!.path,
+      ),
       canonicalFiles,
       identity: root.verify(),
     };
@@ -947,7 +950,8 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
-    if (before.interrupted.has(path))
+    const interrupted = before.interruptedAttempts.get(path) ?? [];
+    for (const path of interrupted)
       warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
     const recovered = await recoverSavedDraft(
       {

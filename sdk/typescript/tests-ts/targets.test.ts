@@ -685,7 +685,17 @@ describe("scan target normalization", () => {
     const data = Buffer.alloc(150000, 17);
     const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize ${data.length}\n`;
     await writeFile(file, pointer);
-    git(repo, "add", "asset.bin");
+    await writeFile(join(repo, "crlf.bin"), pointer.replaceAll("\n", "\r\n"));
+    await writeFile(join(repo, "trimmed.bin"), pointer.trimEnd());
+    git(
+      repo,
+      "-c",
+      "core.autocrlf=false",
+      "add",
+      "asset.bin",
+      "crlf.bin",
+      "trimmed.bin",
+    );
     git(repo, "commit", "-m", "pointer");
     await writeFile(
       join(repo, ".git/info/attributes"),
@@ -699,6 +709,8 @@ describe("scan target normalization", () => {
       DiffTarget.refs({ base: "HEAD" }),
     );
     const check = () => validateCommittedDiffCheckout(repo, target);
+    await utimes(join(repo, "crlf.bin"), 1, 1);
+    await utimes(join(repo, "trimmed.bin"), 1, 1);
     await utimes(file, 1, 1);
     await check();
     await writeFile(file, data);

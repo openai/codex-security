@@ -89,18 +89,38 @@ async function writeDependencyReview(
       signal,
       warn: (message) => warnings.push(message),
     });
-    const gaps: InconclusiveComparison[] = [];
-    const { matches, advisories, inconclusive } = await matchDependencies(
-      packages,
-      signal,
-      request,
-      (gap) => gaps.push(gap),
-    );
+    // Each OSV archive covers one ecosystem. Keep completed lookups even
+    // if a later archive is unavailable or the download budget expires.
+    const ecosystems = Map.groupBy(packages, (pin) => pin.ecosystem);
+    const checked = [];
+    const failures = [];
+    for (const ecosystem of [...ecosystems.keys()].sort()) {
+      try {
+        signal.throwIfAborted();
+        const gaps: InconclusiveComparison[] = [];
+        const { matches, advisories } = await matchDependencies(
+          ecosystems.get(ecosystem)!,
+          signal,
+          request,
+          (gap) => gaps.push(gap),
+        );
+        checked.push({ matches, advisories, gaps });
+      } catch (error) {
+        parentSignal.throwIfAborted();
+        failures.push(`${ecosystem}: ${errorMessage(error)}`);
+      }
+    }
+    if (!checked.length && failures.length)
+      throw new Error(failures.join("\n"));
+    warnings.push(...failures);
+    const matches = checked.flatMap((row) => row.matches);
+    const advisories = checked.flatMap((row) => row.advisories);
+    const gaps = checked.flatMap((row) => row.gaps);
     const missing = matches.filter((pin) => !pin.locations.length);
     const byPackage = Map.groupBy(advisories, (row) => row.key);
     const index = [];
     for (const [key, packageAdvisories] of byPackage) {
-      signal.throwIfAborted();
+      parentSignal.throwIfAborted();
       const rows = packageAdvisories.flatMap(({ entries, record }) => {
         const installed = entries
           .map((entry) => ({
@@ -136,7 +156,7 @@ async function writeDependencyReview(
       index,
       missing,
       warnings,
-      inconclusive,
+      inconclusive: gaps.length,
       inconclusiveFile,
     };
   } catch (error) {

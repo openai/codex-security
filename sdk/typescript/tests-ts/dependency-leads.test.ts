@@ -826,3 +826,49 @@ test("a native rejoin refuses an incomplete existing review without replacing it
   ).rejects.toThrow();
   expect(await readFile(index, "utf8")).toBe("{");
 });
+
+test.each(["PyPI", "npm"])(
+  "a failed %s lookup keeps Desktop evidence for other ecosystems",
+  async (failed) => {
+    await using target = await scopedTemporaryDirectory("native-checkout-");
+    await using output = await scopedTemporaryDirectory("native-scan-");
+    await writeFixture(
+      target.path,
+      "node_modules/codec/package.json",
+      JSON.stringify({ name: "codec", version: "1.0.0" }),
+    );
+    await writeFixture(
+      target.path,
+      "site-packages/codec-1.0.0.dist-info/METADATA",
+      "Name: codec\nVersion: 1.0.0\n",
+    );
+    const ecosystem = failed === "npm" ? "PyPI" : "npm";
+    const id = "CVE-2099-1234";
+    await prepareDependencyReview(
+      nativeReview(target.path, output.path),
+      new AbortController().signal,
+      async (url) =>
+        url.includes(`/${failed}/`)
+          ? new Response(null, { status: 503 })
+          : osvArchive({
+              id,
+              affected: [
+                { package: { ecosystem, name: "codec" }, versions: ["1.0.0"] },
+              ],
+            }),
+    );
+    const dir = join(output.path, "dependency-review");
+    const saved = await readJson<{ index: { file: string }[] }>(
+      join(dir, "index.json"),
+    );
+    expect(saved).toMatchObject({
+      versions: 2,
+      matched: 1,
+      index: [{ key: ecosystem + ":codec", records: 1 }],
+      warnings: [expect.stringContaining(failed)],
+    });
+    expect(await readFile(join(dir, saved.index[0]!.file), "utf8")).toContain(
+      id,
+    );
+  },
+);

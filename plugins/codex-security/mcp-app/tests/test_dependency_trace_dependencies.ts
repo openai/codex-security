@@ -152,6 +152,23 @@ test("leading install options and version pins keep the package name and RUN cit
   }
 });
 
+test("a digest-pinned dockerfile:1 syntax directive keeps the recipe", () => {
+  const digest = `sha256:${"a".repeat(64)}`;
+  const installLines = (header: string) =>
+    dependencyEvidence(
+      `${header}\nFROM debian\nRUN apt-get install --yes --no-install-recommends ffmpeg=7:5.1.*`,
+      "Dockerfile",
+      "ffmpeg",
+    ).map((fact) => fact.line);
+  assert.deepEqual(installLines(`# syntax=docker/dockerfile:1@${digest}`), [3]);
+  assert.deepEqual(
+    installLines(`# syntax=docker/dockerfile:1.7@${digest}`),
+    [3],
+  );
+  assert.deepEqual(installLines("# syntax=docker/dockerfile:1@sha256:abc"), []);
+  assert.deepEqual(installLines(`# syntax=example/frontend@${digest}`), []);
+});
+
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
   for (const directive of [
     "# RUN apt-get install ffmpeg",

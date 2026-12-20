@@ -452,6 +452,60 @@ test("interrupted worker writes can end inside any JSON token or UTF-8 character
   assert.equal(truncatedWorkerResult(bytes), false);
 });
 
+for (const status of ["canceled", "succeeded"] as const)
+  test(
+    `a truncated archive cannot hide the live result of a retry (${status})`,
+    linux,
+    async (t) => {
+      const run = await createDeepScan(t);
+      const { db, scanId, scanDir } = run;
+      const worker = await createWorkerFixture(run, "retry", "discovery");
+      insertRetainedWorker(db, { ...worker, attempt: 2 }, status);
+      const scan = completionScan(db, scanId);
+      const binding = stoppedBinding(scan, "interrupted");
+      const warnings: string[] = [];
+      const capture = () => captureWorkers(db, scan, binding);
+      const recover = () =>
+        captureSavedResults(
+          scanDir,
+          scanId,
+          binding,
+          savedWorkers(db, scanId),
+          warnings,
+          { scanMode: "deep" },
+        );
+      const archive = "artifacts/deep_discovery/retry/attempts/attempt-01";
+      await mkdir(join(scanDir, archive), { recursive: true });
+      const old = join(scanDir, archive, "result.json");
+      await writeFile(old, Buffer.from('{"label":"é').subarray(0, -1));
+      await writeFile(
+        worker.resultPath,
+        JSON.stringify({
+          scanId,
+          complete: status === "succeeded",
+          findings: [finding("saved", "fixture.py")],
+          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+        }),
+      );
+      const selection = capture();
+      const recovered = await recover();
+      assertRetained(selection.documents, ["saved"]);
+      assertRetained(recovered.documents, ["saved"]);
+      const warning = `Skipped incomplete worker result at ${archive}/result.json.`;
+      assert.ok(selection.warnings.includes(warning));
+      assert.ok(warnings.includes(warning));
+      // Once selected, an archived result cannot be discarded as a torn write.
+      await writeFile(old, await readFile(worker.resultPath));
+      await assert.rejects(selection.publishCheckpoint(), /changed/);
+      const saved = await recover();
+      await writeFile(old, '{"scanId":');
+      await assert.rejects(saved.publishCheckpoint(), /changed/);
+      await writeFile(old, "{broken");
+      assert.throws(capture);
+      await assert.rejects(recover);
+    },
+  );
+
 test(
   "only an unfinished live result can be absent from a stopped selection",
   linux,
