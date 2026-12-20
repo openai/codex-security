@@ -636,8 +636,9 @@ test("replay never sends unrelated, overlapping or malformed groups to the findi
     ...f.result.uniqueFindingIds,
     ...f.result.scanRepresentativeFindingIds,
   ];
+  const unrelated = [members, ["outside", "unrelated"]];
   for (const groups of [
-    [members, ["outside", "unrelated"]],
+    unrelated,
     [members, overlap],
     [[...members, ...members]],
     [[...members, ""]],
@@ -648,8 +649,13 @@ test("replay never sends unrelated, overlapping or malformed groups to the findi
       result: { ...f.result, duplicateGroups: groups },
       pendingWrite: { groups },
     };
-    restoreLegacyWorkflow(f.environment, state);
-    await expect(f.run()).rejects.toThrow("sealed scan");
+    // Keep one real legacy upgrade and exercise the same SDK checks for each
+    // additional receipt without restarting the workbench.
+    if (groups === unrelated) restoreLegacyWorkflow(f.environment, state);
+    const replay = async () => JSON.parse(JSON.stringify({ workflow: state }));
+    await expect(
+      f.run(undefined, groups === unrelated ? undefined : replay),
+    ).rejects.toThrow("sealed scan");
   }
   f.expectWrites(1);
 });
