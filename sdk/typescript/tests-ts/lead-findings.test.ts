@@ -7,6 +7,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { exportArtifact } from "../src/artifact-export.js";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import {
   appendLeadFindings,
@@ -438,6 +439,22 @@ test("an incomplete review with no submissions is distinguishable in saved resul
   expect(await readFile(join(review.scanDir, "report.md"), "utf8")).toContain(
     leadReview.reason,
   );
+  const source = { directory: review.scanDir };
+  const html = join(tmp.path, "report.html");
+  const sarif = join(tmp.path, "report.sarif");
+  await exportArtifact({ source, format: "html", output: html });
+  await exportArtifact({ source, format: "sarif", output: sarif });
+  const { runs } = JSON.parse(await readFile(sarif, "utf8"));
+  expect(await readFile(html, "utf8")).toContain(leadReview.reason);
+  expect(runs[0].invocations[0]).toMatchObject({
+    executionSuccessful: true,
+    toolExecutionNotifications: expect.arrayContaining([
+      {
+        level: "warning",
+        message: { text: expect.stringContaining(leadReview.reason) },
+      },
+    ]),
+  });
 });
 
 test("a scoped caller survives when the original draft only cited an excluded library", async () => {
