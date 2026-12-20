@@ -1398,16 +1398,20 @@ for (const tied of [true, false])
     async (t) => {
       const f = await fixture(t, false);
       const w = await f.worker("interrupted");
-      if (tied) {
-        await w.checkpoint([]);
-        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
-      }
       const draft = {
         scanId: f.scanId,
         complete: true,
         findings: [candidate("original")],
         reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
       };
+      if (tied) {
+        // A complete head must not discard a tied draft when replayed.
+        await writeWorkerCheckpoint(
+          w.output,
+          JSON.stringify({ ...draft, findings: [] }),
+        );
+        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+      }
       const bytes = JSON.stringify(draft, null, 2);
       const name = tied
         ? scanDraftCheckpointName(draft)
