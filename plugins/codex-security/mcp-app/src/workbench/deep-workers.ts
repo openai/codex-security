@@ -114,6 +114,7 @@ export function upsertWorker(
   args: z.infer<typeof upsert>,
   run: DeepState,
   existing: Worker | undefined,
+  digest: string | null,
   requireRunning: () => void,
 ) {
   const {
@@ -186,7 +187,7 @@ export function upsertWorker(
     }
     db.prepare(
       `INSERT INTO deep_scan_workers (id, scan_id, kind, status, prompt_path, artifact_dir, attempt,
-      sdk_thread_id, result_manifest_path, error_message, created_at, started_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      sdk_thread_id, result_manifest_path, error_message, created_at, started_at, updated_at,instruction_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
       workerId,
       scanId,
@@ -201,6 +202,7 @@ export function upsertWorker(
       now,
       running ? now : null,
       now,
+      digest,
     );
     return;
   }
@@ -277,7 +279,7 @@ export function upsertWorker(
   }
   db.prepare(
     `UPDATE deep_scan_workers SET status = ?, result_manifest_path = ?, attempt = ?, sdk_thread_id = ?,
-    completion_sequence = ?, merge_state = ?, error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
+    completion_sequence = ?, merge_state = ?, error_message = ?, instruction_digest = CASE WHEN started_at IS NULL THEN ? ELSE instruction_digest END, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?`,
   ).run(
     status,
@@ -287,6 +289,7 @@ export function upsertWorker(
     completionSequence,
     mergeState,
     error ?? (status === "succeeded" ? null : existing.error),
+    digest,
     existing.startedAt || (running ? now : null),
     terminal(status) ? now : existing.completedAt,
     now,
