@@ -8,7 +8,11 @@ import { main } from "../src/cli.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { remediationInput } from "./support/hosted-remediation.mjs";
-import { PatchScript, patchContext } from "./support/multi-pass.js";
+import {
+  addSubmodule,
+  PatchScript,
+  patchContext,
+} from "./support/multi-pass.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const fixtures = createApiTestFixtures("patch steps ");
@@ -232,18 +236,9 @@ test("exported patches exclude local files hidden by a submodule ignore rule", a
   const run = (dirty: boolean) =>
     fixture({
       async prepare(repository) {
-        const dependency = join(repository, "dependency");
-        initGitFixture(dependency, {
-          guard: "allow",
-          ".gitignore": "override\n",
-        });
-        await writeFile(
-          join(repository, ".gitmodules"),
-          '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
-        );
-        git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
-        git(repository, "commit", "-qm", "Pin local dependency");
-        if (dirty) await writeFile(join(dependency, "override"), "deny");
+        await addSubmodule(repository);
+        if (dirty)
+          await writeFile(join(repository, "dependency", "override"), "deny");
         expect(git(repository, "status", "--porcelain")).toBe("");
       },
     });

@@ -1,4 +1,4 @@
-import { PatchScript } from "./support/multi-pass.js";
+import { addSubmodule, PatchScript } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -395,10 +395,10 @@ function reportFixed(
 
 function reportVerification(
   output: NonNullable<Parameters<Run>[1]>,
-  id: string,
-  status: "fixed" | "still_vulnerable",
-  evidence: string,
+  status: "fixed" | "still_vulnerable" | "inconclusive",
+  id = "finding-1",
 ) {
+  const evidence = "Checked final " + id;
   output.stdout.write(JSON.stringify({ results: [{ id, status, evidence }] }));
   return 0;
 }
@@ -576,19 +576,6 @@ test.each([
   },
 );
 
-async function addSubmodule(repository: string) {
-  const dependency = join(repository, "dependency");
-  await mkdir(dependency);
-  initGitFixture(dependency, { guard: "safe\n" });
-  await writeFile(
-    join(repository, ".gitmodules"),
-    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
-  );
-  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
-  git(repository, "commit", "-qm", "Add local dependency");
-  return join(dependency, "guard");
-}
-
 test.each([
   "clean",
   "modified",
@@ -608,30 +595,29 @@ test.each([
       git(f.repository, "commit", "-qm", "Update dependency");
     }
     const before = git(f.repository, "rev-parse", "HEAD");
+    const child = dirname(guard);
+    const cached = change === "timestamp" || change === "assumed";
+    const contents = cached ? "fake\n" : "local guard\n";
     if (change === "ignored") {
-      git(
-        dirname(guard),
-        "config",
-        "core.excludesFile",
-        join(dirname(f.repository), "excludes"),
-      );
-      await writeFile(join(dirname(f.repository), "excludes"), "override\n");
-      guard = join(dirname(guard), "override");
+      const excludes = join(dirname(f.repository), "excludes");
+      git(child, "config", "core.excludesFile", excludes);
+      await writeFile(excludes, "local\n");
+      guard = join(child, "local");
     }
     if (change === "clean") {
-      git(dirname(guard), "config", "core.autocrlf", "true");
+      git(child, "config", "core.autocrlf", "true");
       await writeFile(guard, "safe\r\n");
-      git(dirname(guard), "add", "guard");
-    } else if (change === "timestamp" || change === "assumed") {
+      git(child, "add", "guard");
+    } else if (cached) {
       const stamp = new Date("2025-01-01T00:00:00Z");
-      git(dirname(guard), "config", "core.trustctime", "false");
+      git(child, "config", "core.trustctime", "false");
       await utimes(guard, stamp, stamp);
-      git(dirname(guard), "update-index", "--refresh");
+      git(child, "update-index", "--refresh");
       if (change === "assumed")
-        git(dirname(guard), "update-index", "--assume-unchanged", "guard");
-      await writeFile(guard, "fake\n");
+        git(child, "update-index", "--assume-unchanged", "guard");
+      await writeFile(guard, contents);
       await utimes(guard, stamp, stamp);
-    } else await writeFile(guard, "local guard\n");
+    } else await writeFile(guard, contents);
     const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
       async runRepositoryCommand(command, args, cwd, options) {
         if (command !== "git")
@@ -648,11 +634,7 @@ test.each([
     expect(result.error.message).toContain("submodule");
     expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
     expect(f.turns).toHaveLength(0);
-    expect(await readFile(guard, "utf8")).toBe(
-      change === "timestamp" || change === "assumed"
-        ? "fake\n"
-        : "local guard\n",
-    );
+    expect(await readFile(guard, "utf8")).toBe(contents);
   },
 );
 
@@ -795,16 +777,32 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   });
 });
 
+function savedScan(root: string, count: number) {
+  const findings = fakeResult(Array(count).fill("high")).findings.findings.map(
+    (finding, index) => ({
+      ...finding,
+      occurrenceId: "occ_" + index,
+      summary: "Sealed evidence " + index,
+    }),
+  );
+  return {
+    runWorkbench: async () => ({
+      scan: {
+        scanId: "example",
+        targetPath: root,
+        findings: findings as unknown as JsonObject[],
+      },
+    }),
+    readSavedFindings: async () => findings,
+  };
+}
+
 test("a pre-existing edit omitted from publication can invalidate even one accepted fix", async () => {
   const f = await fixture();
   const root = f.repository;
   f.remote();
   const head = git(root, "rev-parse", "HEAD");
   await writeFile(join(root, "guard"), "required helper");
-  const findings = fakeResult(["high"]).findings.findings.map((finding) => ({
-    ...finding,
-    occurrenceId: "occ_0",
-  }));
   f.script.apply = async (directory) => {
     expect(existsSync(join(directory, "guard"))).toBe(true);
     await writeFile(join(directory, "value"), "fix uses guard\n");
@@ -812,14 +810,7 @@ test("a pre-existing edit omitted from publication can invalidate even one accep
   const { exitCode, stderr, result } = await f.cli(
     ["--scan", "example", "--create-pr"],
     {
-      runWorkbench: async () => ({
-        scan: {
-          scanId: "example",
-          targetPath: root,
-          findings: findings as unknown as JsonObject[],
-        },
-      }),
-      readSavedFindings: async () => findings,
+      ...savedScan(root, 1),
       async runCodex(args, output) {
         if (output!.command !== "verify-fix") return f.codex(args, output);
         const { directory } = output!.appServer!;
@@ -827,12 +818,7 @@ test("a pre-existing edit omitted from publication can invalidate even one accep
         expect(await readFile(join(directory, "value"), "utf8")).toContain(
           "fix uses guard",
         );
-        return reportVerification(
-          output!,
-          findings[0]!.occurrenceId,
-          "still_vulnerable",
-          "Required guard is missing.",
-        );
+        return reportVerification(output!, "still_vulnerable", "occ_0");
       },
       async runRepositoryCommand(cmd, args, cwd, opts) {
         expect(cmd).toBe("git");
@@ -858,12 +844,7 @@ test("a later accepted patch can invalidate an existing fix", async () => {
           expect(await readFile(join(session.directory, "value"), "utf8")).toBe(
             "fix 1\n",
           );
-          return reportVerification(
-            output!,
-            "finding-1",
-            "still_vulnerable",
-            "The safe default was removed.",
-          );
+          return reportVerification(output!, "still_vulnerable");
         }
         if (
           session.patchSchema!["title"] === "SolverReport" &&
@@ -908,12 +889,7 @@ test("a disjoint patch can invalidate an earlier fix via a shared guard", async 
         expect(await readFile(join(directory, "guard"), "utf8")).toBe(
           "allow guests",
         );
-        return reportVerification(
-          output!,
-          "finding-1",
-          "still_vulnerable",
-          "Shared guard now admits guests.",
-        );
+        return reportVerification(output!, "still_vulnerable");
       },
     },
   );
@@ -931,13 +907,6 @@ test("a saved batch publishes only its accepted winner and reports the rejection
   f.remote();
   await writeFile(join(root, "unrelated.ts"), "staged separately\n");
   git(root, "add", "unrelated.ts");
-  const findings = fakeResult(["high", "high", "high"]).findings.findings.map(
-    (finding, index) => ({
-      ...finding,
-      occurrenceId: "occ_" + index,
-      summary: "Sealed evidence " + index,
-    }),
-  );
   f.script.scores = [7, 6];
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
@@ -968,14 +937,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       "--create-pr",
     ],
     {
-      runWorkbench: async () => ({
-        scan: {
-          scanId: "example",
-          targetPath: root,
-          findings: findings as unknown as JsonObject[],
-        },
-      }),
-      readSavedFindings: async () => findings,
+      ...savedScan(root, 3),
       async runCodex(args, output) {
         if (
           output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
@@ -988,12 +950,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
             false,
           );
           const id = session.prompt.includes("occ_0") ? "occ_0" : "occ_2";
-          return reportVerification(
-            output!,
-            id,
-            "fixed",
-            "Checked final " + id,
-          );
+          return reportVerification(output!, "fixed", id);
         }
         if (output?.telemetryCommand !== "assess-patch-risk")
           return f.codex(args, output);
@@ -1544,12 +1501,7 @@ test("multi-pass batch snapshots preserve literal untracked names and local excl
         expect(await readFile(join(directory, " [test]"), "utf8")).toBe(
           "keep\n",
         );
-        return reportVerification(
-          output!,
-          "finding-1",
-          "fixed",
-          "Checked final value.",
-        );
+        return reportVerification(output!, "fixed");
       }
       if (f.turns.length === 1) return reportFixed(output!);
       return f.codex(args, output);
@@ -1740,18 +1692,8 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
             expect(
               await readFile(join(session.directory, second), "utf8"),
             ).toBe("fix 2\n");
-            output!.stdout.write(
-              JSON.stringify({
-                results: [
-                  {
-                    id: "finding-1",
-                    status,
-                    evidence: "Checked the final guard.",
-                  },
-                ],
-              }),
-            );
-            return 0;
+            if (status === "reverted") throw new Error("No changes to verify");
+            return reportVerification(output!, status);
           }
           if (session.patchSchema!["title"] === "ReviewResult") {
             output!.stdout.write(
@@ -1792,7 +1734,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
     if (status !== "reverted")
       expect(result.patches[0].finalVerification.status).toBe(status);
     if (status === "fixed") {
-      expect(draft).toContain("Checked the final guard.");
+      expect(draft).toContain("Checked final finding-1");
       expect(draft.split("Change the value.")).toHaveLength(2);
       expect(
         git(

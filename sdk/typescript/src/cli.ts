@@ -505,7 +505,7 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
-  requireCleanSubmodule,
+  requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
@@ -12442,12 +12442,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const outcomes: {
-    status: "accepted" | "already_fixed";
-    index: number;
-    id: string;
-    description?: string;
-  }[] = [];
+  const descriptions = new Map<number, string>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -12466,21 +12461,18 @@ async function runMultiPassPatches(
       findings.length,
     );
     const supplied = options.supplied?.[i];
-    const identifier =
-      typeof finding === "string" ? supplied!.id : finding.occurrenceId;
     progress.startPatch(finding, i, supplied?.label);
     const repair = async (
       commit: string,
       submodules: MultiPassPatchInput["submodules"],
     ) => {
       if (publication)
-        for (const path of submodules.paths)
-          await requireCleanSubmodule(
-            repository,
-            Buffer.from(path),
-            signal,
-            publication.parent,
-          );
+        await requireCleanSubmodules(
+          repository,
+          submodules.paths,
+          publication.parent,
+          signal,
+        );
       return runMultiPassWorker(
         {
           repository,
@@ -12538,7 +12530,6 @@ async function runMultiPassPatches(
     }
     if (result.status === "already_fixed") {
       const { status, rounds, report } = result;
-      outcomes.push({ status, index: i, id: identifier });
       patches.push({ ...id, status, rounds, files: [], ...report });
       notify(() => progress.reportRepair(report.summary, report.limitations));
       continue;
@@ -12569,16 +12560,14 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    outcomes.push({
-      status: result.status,
-      index: i,
-      id: identifier,
-      description: [
+    descriptions.set(
+      i,
+      [
         `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
         candidate.output.pr_desc_md,
         `Final score ${rating.score}/10.`,
       ].join("\n\n"),
-    });
+    );
     patches.push({
       ...id,
       status: result.status,
@@ -12603,7 +12592,6 @@ async function runMultiPassPatches(
   }
 
   signal.throwIfAborted();
-  const accepted = outcomes.filter((step) => step.status === "accepted");
   if (patches.every((patch) => patch["status"] === "already_fixed")) return;
   if (
     !base ||
@@ -12615,7 +12603,7 @@ async function runMultiPassPatches(
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(
       "NO_PATCH_APPLIED",
-      accepted.length
+      base
         ? "No multi-pass changes remain in the final tree."
         : "No multi-pass patch was applied.",
     );
@@ -12635,9 +12623,12 @@ async function runMultiPassPatches(
 
   // A later patch can undo an earlier fix by changing a shared helper.
   // Publication can also omit local changes any verdict depended on.
-  const lastEdit = accepted.at(-1)!.index;
-  const affected = outcomes.filter(
-    (step) => excludesEdits || step.index < lastEdit,
+  const lastEdit = patches.findLastIndex(
+    (patch) => patch["status"] === "accepted",
+  );
+  const affected = [...findings.entries()].filter(
+    ([i]) =>
+      (excludesEdits || i < lastEdit) && patches[i]!["status"] !== "failed",
   );
   if (affected.length) {
     const tree = publication?.tree ?? head;
@@ -12654,20 +12645,20 @@ async function runMultiPassPatches(
         git,
         environment,
         async (directory) => {
-          for (const step of affected) {
-            const { id, index } = step;
+          for (const [index, finding] of affected) {
+            const id =
+              typeof finding === "string"
+                ? options.supplied![index]!.id
+                : finding.occurrenceId;
             signal.throwIfAborted();
             stderr.write(
               `Rechecking ${safePatchText(id)} against the final tree.\n`,
             );
-            const verification = await verifyFinal(
-              directory,
-              id,
-              findings[index]!,
-            );
+            const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            step.description = verification.evidence;
+            if (descriptions.has(index))
+              descriptions.set(index, verification.evidence);
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -12705,7 +12696,7 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      accepted.map((step) => step.description).join("\n\n---\n\n"),
+      [...descriptions.values()].join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;

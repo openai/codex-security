@@ -17,7 +17,7 @@ import {
   normalizeRepository,
   nullIfMissingFile,
   repositoryRevision,
-  requireCleanSubmodule,
+  requireCleanSubmodules,
 } from "../targets.js";
 import { VERSION } from "../version.js";
 import type { Backend, RunState } from "./contracts.js";
@@ -275,13 +275,12 @@ export async function runPatchStep(
   // A role sees local submodule files, but the exported tree stores only
   // their pinned commits. The fingerprint checks the contents between steps.
   if (fresh || step.action === "finalize")
-    for (const path of submodules.paths)
-      await requireCleanSubmodule(
-        repository,
-        Buffer.from(path),
-        signal,
-        input.revision,
-      );
+    await requireCleanSubmodules(
+      repository,
+      submodules.paths,
+      input.revision,
+      signal,
+    );
   if (fresh) {
     state = await prepareOutputDir(state, "patch", undefined, host.outside);
     requirePrivateOutputDirectory(await lstat(state), state);
