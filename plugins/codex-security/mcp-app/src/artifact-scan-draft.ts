@@ -1102,12 +1102,19 @@ export async function recoverSavedDraft(
       };
     }
   }
-  const accepted =
+  let accepted =
     head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
       ? head.input
       : previous.input;
   if (context.layout === "worker" && accepted && accepted !== input)
     preserveWorkerDecisions(accepted, saved);
+  // A retry can archive an interrupted write before its checkpoint head
+  // advances. Apply the same selection rule within each archived attempt.
+  const archived = observation.archived
+    ? [observation.archived, ...archives]
+    : archives;
+  const archivedReview = preserveArchivedDecisions(archived, true);
+  if (observation.archived) accepted = archivedReview;
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1127,17 +1134,41 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
+// A partial retry can carry unselected decisions into its own result.
+function preserveArchivedDecisions(
+  archived: ArchivedDraft[],
+  receiptsChecked: boolean,
+) {
+  let first: CanonicalDraft | undefined;
+  for (const attempt of Map.groupBy(archived, (row) => row.attempt).values()) {
+    const selected = attempt.findIndex((row) => row.head || row.result);
+    if (selected <= 0) continue;
+    const accepted = attempt[selected].input;
+    if (attempt[0] === archived[0]) first = accepted;
+    const pending = attempt.slice(0, selected);
+    for (const { input } of pending) delete input.reviewState.resolvedDeferred;
+    preserveWorkerDecisions(
+      accepted,
+      receiptsChecked ? attempt : pending,
+      receiptsChecked,
+    );
+  }
+  return first;
+}
+
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
 function preserveWorkerDecisions(
   accepted: CanonicalDraft,
   saved: SavedScanDraft[],
+  receiptsChecked = true,
 ) {
   const reported = new Set(accepted.findings.map(findingCandidateId));
   const rejected = new Set(
     accepted.reviewState.surfaces
       .filter(candidateDisposition)
+      .filter((surface) => receiptsChecked || !surface.receiptRefs?.length)
       .map((surface) => surface.candidateId),
   );
   for (const { input } of saved) {
@@ -1229,10 +1260,13 @@ async function readDraftSources(
       "current",
       scanDraftCheckpointName(input),
     ));
-  const archived =
-    context.layout === "worker"
-      ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
-      : [];
+  let archived = savedArchives ?? [];
+  if (!savedArchives && context.layout === "worker") {
+    const attempts = await readArchivedWorkerCheckpoints(context);
+    // Receipt-backed rejections must pass recovery checks before removing reports.
+    preserveArchivedDecisions(attempts, false);
+    archived = attempts;
+  }
   if (previous?.input)
     current.unshift({ input: previous.input, modifiedMs: previous.modifiedMs });
   current.sort(
