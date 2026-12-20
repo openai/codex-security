@@ -82,7 +82,12 @@ const finish: DiscoveryAttempt = async ({ output, record }) => {
       ...empty,
       surfaces: [
         surface("closed", "no_issue_found", [shared]),
-        surface("fresh", "no_issue_found", [shared]),
+        // Assigning a surface ID changes the field order during normalization.
+        {
+          label: "fresh",
+          disposition: "no_issue_found",
+          receiptRefs: [shared],
+        },
       ],
       resolvedDeferred: [{ id: "gap", reason: "Boundary verified." }],
     },
