@@ -195,6 +195,7 @@ for (const reduced of [true, false]) {
         scanId: f.scanId,
         complete: reduced,
         findings: [candidate("earlier")],
+        threatModel: { summary: "Selected model" },
         reviewState: {
           surfaces: [decision("closed"), decision("unverified")],
           deferred: [{ id: "verify", reason: "Verify the selected caller." }],
@@ -207,6 +208,7 @@ for (const reduced of [true, false]) {
         scanId: f.scanId,
         complete: true,
         findings: ["pending", "closed", "unverified"].map(candidate),
+        threatModel: { summary: "Pending model" },
         reviewState: {
           surfaces: [
             decision("earlier"),
@@ -240,7 +242,8 @@ for (const reduced of [true, false]) {
         await utimes(result, 101, 101);
         await utimes(path, 101, 101);
       }
-      const { findings, review } = await f.finish();
+      const { findings, review, threatModel } = await f.finish();
+      assert.equal(threatModel.summary, "Selected model");
       assert.deepEqual(
         findings.map((item) => item.identity.anchor).sort(),
         reduced

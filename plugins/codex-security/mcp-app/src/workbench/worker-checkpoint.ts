@@ -284,7 +284,9 @@ export function selectWorkerCheckpoint(
       const sorted = priorDrafts.toSorted((a, b) =>
         Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
       );
-      current = sorted.at(-1)!;
+      // A pending observation can add findings without replacing the
+      // selected payload or its threat model. A first write has no head.
+      current = sorted.findLast((draft) => !draft.unselected) ?? sorted.at(-1)!;
       history = deadlineHistory(sorted, warnings);
     }
   }
