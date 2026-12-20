@@ -16,6 +16,7 @@ import {
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { CodexSecurity } from "../src/api.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
@@ -1503,6 +1504,47 @@ describe("multiscan", () => {
         operationId: operationIds[0],
       },
     ]);
+  });
+
+  test("does not reuse a campaign after its SARIF input changes", async () => {
+    const { paths, source } = await repositoryFixture("project");
+    const report = join(paths.root, "input.sarif");
+    const save = (text: string) =>
+      writeFile(
+        report,
+        JSON.stringify({
+          version: "2.1.0",
+          runs: [
+            {
+              tool: { driver: { name: "sample" } },
+              results: [{ ruleId: "example", message: { text } }],
+            },
+          ],
+        }),
+      );
+    await save("Original alert");
+    const config = join(paths.root, "scan.json");
+    await writeFile(
+      config,
+      JSON.stringify({ scan: { inputs: ["input.sarif"] } }),
+    );
+    const run = mock(completeRun);
+    const bulk = bulkCli(paths, run, ["-c", config]);
+    expect((await bulk()).summary.completed).toBe(1);
+    expect((await bulk(["--recover"])).summary.skipped).toBe(1);
+    await save("Updated alert");
+    expect((await bulk(["--recover"], 2)).stderr).toContain(
+      "manifest does not match",
+    );
+    const security = new CodexSecurity();
+    try {
+      await expect(
+        security.preflight(source.path, run.mock.lastCall![1]),
+      ).rejects.toThrow("SARIF inputs changed");
+    } finally {
+      await security.close();
+    }
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test("rejects changed tasks and scan settings before resuming", async () => {
