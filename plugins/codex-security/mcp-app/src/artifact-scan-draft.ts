@@ -3969,11 +3969,10 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const text = value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase();
+  const text = value.normalize("NFKD").toLowerCase();
+  // Keep accents in the digest because their position can distinguish words.
   const identifier = text
+    .replace(/[\u0300-\u036f]/gu, "")
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
   // The ASCII slug drops letters from other scripts. Digest them so separate

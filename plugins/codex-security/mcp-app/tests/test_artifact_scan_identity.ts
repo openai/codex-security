@@ -1624,6 +1624,8 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
     "用户搜索存在 SQL 注入",
     "البحث لا يتحقق من المالك",
     "Экспорт не проверяет владельца",
+    "πόδια",
+    "ποδιά",
   ].map((title) => ({ ruleId: "example", title }));
   const anchors = (input: typeof rows) =>
     Object.fromEntries(
@@ -1634,6 +1636,11 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
   const original = anchors(rows);
   assert.equal(new Set(Object.values(original)).size, rows.length);
   assert.deepEqual(anchors(rows.toReversed()), original);
+  const decomposed = "ποδιά".normalize("NFD");
+  assert.equal(
+    anchors([{ ruleId: "example", title: decomposed }])[decomposed],
+    original["ποδιά"],
+  );
   // Saved scans already use these slugs for Latin-script titles.
   assert.equal(original["Résumé review"], "resume-review");
   assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
