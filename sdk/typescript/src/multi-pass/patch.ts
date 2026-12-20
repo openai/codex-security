@@ -33,6 +33,7 @@ import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
 export interface MultiPassPatchInput {
   repository: string;
   snapshotObjects?: string;
+  autocrlf?: string;
   commit: string;
   submodules: SubmoduleSnapshot;
   finding: string;
@@ -237,9 +238,10 @@ export async function withFinalPatch<T>(
     signal,
     submodules,
     snapshotObjects,
+    autocrlf,
   }: Pick<
     MultiPassPatchInput,
-    "repository" | "signal" | "submodules" | "snapshotObjects"
+    "repository" | "signal" | "submodules" | "snapshotObjects" | "autocrlf"
   >,
   tree: string,
   git: PatchGit,
@@ -260,6 +262,7 @@ export async function withFinalPatch<T>(
         commit,
         submodules,
         snapshotObjects,
+        autocrlf,
         signal,
         git: host.git,
         environment: host.environment,
@@ -295,12 +298,14 @@ export async function runMultiPassWorker(
     maxRounds = flow.maxRounds,
     snapshotObjects,
     submodules,
+    autocrlf,
   } = input;
   const fingerprint = workflowDigest({
     version: VERSION,
     repository,
     commit,
     submodules: submodules.fingerprint,
+    autocrlf,
     finding,
     runtimeDigest,
     candidates,
@@ -330,6 +335,7 @@ export async function runMultiPassWorker(
       root,
       snapshotObjects,
       submodules,
+      autocrlf,
       git: host.git,
       environment: host.environment,
       signal,

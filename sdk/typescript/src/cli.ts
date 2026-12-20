@@ -11434,6 +11434,17 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         "temporary",
       );
       metadata = await mkdtemp(join(temporary, "codex-security-patch-git-"));
+      const autocrlf = await dependencies.runRepositoryCommand(
+        "git",
+        [
+          "config",
+          "--type=bool-or-str",
+          "--default=false",
+          "--get",
+          "core.autocrlf",
+        ],
+        repository,
+      );
       const environment = {
         GIT_DIR: metadata,
         GIT_WORK_TREE: repository,
@@ -11443,17 +11454,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         // The private repository still has no configured filter commands.
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "core.autocrlf",
-        GIT_CONFIG_VALUE_0: await dependencies.runRepositoryCommand(
-          "git",
-          [
-            "config",
-            "--type=bool-or-str",
-            "--default=false",
-            "--get",
-            "core.autocrlf",
-          ],
-          repository,
-        ),
+        GIT_CONFIG_VALUE_0: autocrlf,
         GIT_CONFIG_PARAMETERS: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_ALLOW_PROTOCOL: "",
@@ -11485,6 +11486,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
             )
           : [];
       return {
+        autocrlf: autocrlf === "false" ? undefined : autocrlf,
         snapshotOptions,
         // For local-only patches the wrapper redirects writes to its private store.
         environment: {
@@ -12531,6 +12533,7 @@ async function runMultiPassPatches(
           allowNoPatch: options.allowNoPatch,
           maxRounds,
           snapshotObjects: snapshots.directory,
+          autocrlf: privateGit.autocrlf,
           finding: hasValidationAssessment(finding)
             ? issue
             : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
@@ -12687,6 +12690,7 @@ async function runMultiPassPatches(
           signal,
           submodules,
           snapshotObjects: snapshots.directory,
+          autocrlf: privateGit.autocrlf,
         },
         tree,
         git,

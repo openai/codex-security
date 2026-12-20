@@ -1159,6 +1159,11 @@ test.each([true, false])(
       expect(existing.exitCode, existing.stderr).toBe(0);
       expect(existing.result.patches[0].status).toBe("already_fixed");
     }
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      expect(await readFile(join(directory, "value"), "utf8")).toBe("base\r\n");
+      await apply(directory);
+    };
     const { exitCode, stderr } = await f.cli(
       publish ? [finding, "--create-pr"] : serial,
       {
