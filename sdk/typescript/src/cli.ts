@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { lfsSnapshotOptions } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
@@ -10869,7 +10870,7 @@ async function prepareSavedPatchPublication(
   repository: string,
   dependencies: CliDependencies,
   status: PatchApproval = "verified",
-  privateGit?: NodeJS.ProcessEnv,
+  privateGit?: PrivatePatchGit,
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
@@ -11414,7 +11415,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
     dependencies: local,
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
-    async privateGit(repository: string) {
+    async privateGit(repository: string, compareTracked: boolean) {
       const format = await dependencies.runRepositoryCommand(
         "git",
         ["rev-parse", "--show-object-format"],
@@ -11438,7 +11439,21 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         GIT_WORK_TREE: repository,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_COUNT: "0",
+        // Keep Git's built-in newline conversion for snapshots and apply.
+        // The private repository still has no configured filter commands.
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.autocrlf",
+        GIT_CONFIG_VALUE_0: await dependencies.runRepositoryCommand(
+          "git",
+          [
+            "config",
+            "--type=bool-or-str",
+            "--default=false",
+            "--get",
+            "core.autocrlf",
+          ],
+          repository,
+        ),
         GIT_CONFIG_PARAMETERS: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_ALLOW_PROTOCOL: "",
@@ -11449,10 +11464,33 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         repository,
         { environment },
       );
-      // For local-only patches the snapshot wrapper redirects writes to its private store.
+      // Publication and single-finding no-patch checks compare tracked
+      // files to a committed tree. Keep local batches' raw snapshots.
+      const snapshotOptions =
+        publish || compareTracked
+          ? lfsSnapshotOptions(
+              await dependencies.runRepositoryCommand(
+                "git",
+                [
+                  "-c",
+                  "core.fsmonitor=false",
+                  "config",
+                  "--null",
+                  "--get-regexp",
+                  "^(core\\.fsmonitor$|filter\\.lfs\\.(clean|process)$)",
+                ],
+                repository,
+                { trim: false },
+              ),
+            )
+          : [];
       return {
-        ...environment,
-        GIT_OBJECT_DIRECTORY: await sourceObjects(repository),
+        snapshotOptions,
+        // For local-only patches the wrapper redirects writes to its private store.
+        environment: {
+          ...environment,
+          GIT_OBJECT_DIRECTORY: await sourceObjects(repository),
+        },
       };
     },
     get directory() {
@@ -11476,6 +11514,11 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   };
 }
 
+type PrivatePatchGit = {
+  environment: NodeJS.ProcessEnv;
+  snapshotOptions: string[];
+};
+
 type PatchIndexGit = (
   args: string[],
   input?: string,
@@ -11485,7 +11528,7 @@ async function withPatchIndex<T>(
   repository: string,
   dependencies: CliDependencies,
   operation: (git: PatchIndexGit, worktree: PatchIndexGit) => Promise<T>,
-  privateGit?: NodeJS.ProcessEnv,
+  privateGit?: PrivatePatchGit,
 ): Promise<T> {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-patch-tree-"),
@@ -11503,7 +11546,12 @@ async function withPatchIndex<T>(
           input,
           trim,
         });
-    return await operation(command(), command(privateGit));
+    const worktree = command(privateGit?.environment);
+    return await operation(command(), (args, input, trim) => {
+      if (privateGit && args[0] === "add" && args[1] === "--update")
+        args = [...privateGit.snapshotOptions, ...args];
+      return worktree(args, input, trim);
+    });
   } finally {
     await cleanupSdkDirectory(root);
   }
@@ -11531,7 +11579,7 @@ async function hasGitHead(
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
-  privateGit?: NodeJS.ProcessEnv,
+  privateGit?: PrivatePatchGit,
 ): Promise<string> {
   const sourcePathspecs = [
     "--",
@@ -12420,7 +12468,10 @@ async function runMultiPassPatches(
       });
     },
   };
-  const privateGit = await snapshots.privateGit(repository);
+  const privateGit = await snapshots.privateGit(
+    repository,
+    findings.length === 1 && !!options.allowNoPatch,
+  );
   const publication = options.createPr
     ? await prepareSavedPatchPublication(
         repository,

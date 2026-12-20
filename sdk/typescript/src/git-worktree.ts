@@ -28,8 +28,7 @@ export function worktreeConfig(args: readonly string[]) {
   };
 }
 
-function worktreeOptions(config: Buffer, operation: string) {
-  const options = ["-c", "core.hooksPath=/dev/null"];
+function filterCommands(config: Buffer) {
   const commands = new Map<string, Map<string, string>>();
   for (const record of config.toString("latin1").split("\0")) {
     const split = record.indexOf("\n");
@@ -48,19 +47,39 @@ function worktreeOptions(config: Buffer, operation: string) {
     else active.delete(command);
     commands.set(name, active);
   }
-  for (const [name, active] of commands) {
+  return commands;
+}
+
+function standardLfs(active: Map<string, string> | undefined) {
+  return (
+    active?.get("clean") === "git-lfs clean -- %f" &&
+    (!active.has("process") ||
+      active.get("process") === "git-lfs filter-process" ||
+      active.get("process") === "git-lfs filter-process --skip")
+  );
+}
+
+// A private index has no checkout filters. Preserve standard LFS identities
+// when snapshotting tracked files without configuring any write-back filter.
+export function lfsSnapshotOptions(config: string) {
+  return standardLfs(filterCommands(Buffer.from(config)).get("filter.lfs"))
+    ? [
+        "-c",
+        "filter.lfs.required=true",
+        "-c",
+        "filter.lfs.process=" + lfsComparison(),
+      ]
+    : [];
+}
+
+function worktreeOptions(config: Buffer, operation: string) {
+  const options = ["-c", "core.hooksPath=/dev/null"];
+  for (const [name, active] of filterCommands(config)) {
     for (const setting of ["clean=", "process=", "smudge="])
       options.push("-c", name + "." + setting);
     // Git may recheck unchanged LFS files after an mtime change.
     // Compare pointers without launching any configured commands.
-    if (
-      operation !== "apply" &&
-      name === "filter.lfs" &&
-      active.get("clean") === "git-lfs clean -- %f" &&
-      (!active.has("process") ||
-        active.get("process") === "git-lfs filter-process" ||
-        active.get("process") === "git-lfs filter-process --skip")
-    )
+    if (operation !== "apply" && name === "filter.lfs" && standardLfs(active))
       options.push("-c", name + ".process=" + lfsComparison());
     // Read-only comparisons don't need smudge, but patch application can
     // also write worktree files.

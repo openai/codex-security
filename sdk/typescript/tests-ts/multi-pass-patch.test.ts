@@ -2,6 +2,7 @@ import { PatchScript } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture } from "./git-fixture.js";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -1137,6 +1138,82 @@ test.each(["HEAD", "touched file"])(
     expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
       change === "HEAD" ? "base\n" : "later edit",
     );
+  },
+);
+
+test.each([true, false])(
+  "multi-pass respects checkout line endings (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    const repo = f.repository;
+    const file = join(repo, "value");
+    git(repo, "config", "core.autocrlf", "true");
+    await writeFile(file, "base\r\n");
+    git(repo, "add", "value");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    if (!publish) {
+      const existing = await f.cli(checkExisting, {
+        runCodex: existingFixRun(f.codex),
+      });
+      expect(existing.exitCode, existing.stderr).toBe(0);
+      expect(existing.result.patches[0].status).toBe("already_fixed");
+    }
+    const { exitCode, stderr } = await f.cli(
+      publish ? [finding, "--create-pr"] : serial,
+      {
+        async runRepositoryCommand(cmd, args, cwd, options) {
+          if (cmd !== "git")
+            return args[1] === "list" ? "" : "https://example.test/review/1";
+          return runRepositoryCommand(cmd, args, cwd, options);
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+    expect(await readFile(file, "utf8")).toBe("fix 1\r\n");
+    if (publish) {
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "cat-file", "-s", "HEAD:value")).toBe("6");
+    }
+  },
+);
+
+test.each([true, false])(
+  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    const file = join(repo, "asset.bin");
+    const data = Buffer.alloc(150000, 9);
+    const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize ${data.length}\n`;
+    await writeFile(file, pointer);
+    git(repo, "add", "asset.bin");
+    await writeFile(
+      join(repo, ".gitattributes"),
+      "asset.bin filter=lfs -text\n",
+    );
+    git(repo, "add", ".gitattributes");
+    git(repo, "commit", "-qm", "Track asset pointer");
+    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+    git(repo, "config", "filter.lfs.process", "git-lfs filter-process --skip");
+    git(repo, "config", "filter.lfs.required", "true");
+    await writeFile(file, data);
+    const run = () =>
+      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
+        runCodex: existingFixRun(f.codex),
+      });
+    const clean = await run();
+    expect(clean.exitCode, clean.stderr).toBe(0);
+    expect(clean.result.patches[0].status).toBe("already_fixed");
+    expect(await readFile(file)).toEqual(data);
+    data[0] = 11;
+    await writeFile(file, data);
+    const edited = await run();
+    expect(edited.exitCode).toBe(2);
+    expect(edited.result.error.message).toContain(
+      publish ? "clean working tree" : "checkout changed",
+    );
+    expect(await readFile(file)).toEqual(data);
   },
 );
 
