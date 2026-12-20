@@ -826,14 +826,14 @@ test("dismissing a finding titled in another script does not hide the next one",
     const result = await tools.call<CompletedResult>(getCompleted, claim);
     return result.findings.findings;
   }
-  const dismissed = "订单导出接口缺少所有者检查";
-  const added = "用户搜索接口缺少所有者检查";
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
   const [first] = await scan([dismissed]);
   await tools.call("set_codex_security_finding_triage", {
     occurrenceId: first!.occurrenceId,
     status: "closed",
     closeReason: "false_positive",
-    note: "Only administrators can export orders.",
+    note: "Only administrators can access this route.",
   });
   await scan([added, dismissed]);
   const page = await tools.call<{ findings: { title: string }[] }>(
