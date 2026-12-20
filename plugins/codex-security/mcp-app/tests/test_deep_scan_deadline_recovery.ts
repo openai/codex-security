@@ -1169,3 +1169,43 @@ test(
     );
   },
 );
+
+test(
+  "withdrawing a worker finding restores its deferred task at the deadline",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("withdrawal");
+    const deferred = ["withdrawn", "reported", "closed"].map((id) => ({
+      id,
+      candidateId: id,
+      reason: "Check " + id,
+    }));
+    await w.checkpoint([], { deferred });
+    await writePrivateFile(join(w.output, "artifacts/closed.md"), "Decision");
+    await w.checkpoint(["withdrawn", "reported"].map(candidate), {
+      surfaces: [
+        {
+          ...apiSurface("rejected", ["artifacts/closed.md"]),
+          candidateId: "closed",
+        },
+      ],
+    });
+    await w.result(true, [candidate("reported")], {
+      surfaces: [],
+      deferred: [],
+      explicitExclusions: [],
+    });
+    const { findings, review } = await f.finish();
+    assert.deepEqual(
+      findings.map((item) => item.identity.anchor),
+      ["reported"],
+    );
+    assert.deepEqual(
+      review.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean),
+      ["withdrawn"],
+    );
+  },
+);

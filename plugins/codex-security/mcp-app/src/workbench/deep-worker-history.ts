@@ -206,6 +206,10 @@ export function readWorkerDraft(
       findings = findings.filter((row) =>
         retained.has(findingCandidateId(row)),
       );
+      // A withdrawn finding no longer settles its task. Verified rejections
+      // still stand, and current reports settle their tasks below.
+      for (const id of settled)
+        if (!closed.has(id) && !retained.has(id)) settled.delete(id);
     }
     // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
