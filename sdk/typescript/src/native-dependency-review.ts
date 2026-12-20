@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { installedPackages } from "./installed-packages.js";
@@ -8,6 +8,9 @@ import {
   type LeadRequest,
 } from "./dependency-leads.js";
 import { errorMessage } from "./errors.js";
+import { readRegularInputFile } from "./prompt-files.js";
+import { withPublicationLock } from "./publication-state.js";
+import { nullIfMissingFile } from "./targets.js";
 
 const fullScan = z.object({
   includeDependencies: z.literal(true),
@@ -31,17 +34,48 @@ export async function prepareDependencyReview(
   parentSignal: AbortSignal,
   request: LeadRequest = fetch,
 ): Promise<void> {
-  const { scanDir, targetPath, contract } = fullScan.parse(scan);
+  const target = fullScan.parse(scan);
+  parentSignal.throwIfAborted();
+  const name = "dependency-review";
+  const directory = join(target.scanDir, name);
+  // Other MCP processes may join this scan. Publish the index and its files
+  // together, so a disconnected producer cannot leave a partial review.
+  await withPublicationLock(target.scanDir, name, parentSignal, async () => {
+    const existing = await lstat(directory).catch(nullIfMissingFile);
+    if (existing) {
+      if (!existing.isDirectory())
+        throw new Error("Dependency review must be a directory.");
+      // Older launches wrote the index last, directly into the directory.
+      const summary = JSON.parse(
+        await readRegularInputFile(
+          join(directory, "index.json"),
+          target.scanDir,
+        ),
+      );
+      if (!Array.isArray(summary?.index) && typeof summary?.error !== "string")
+        throw new Error("Incomplete dependency review index.");
+      return;
+    }
+    const staged = await mkdtemp(join(target.scanDir, ".dependency-review-"));
+    try {
+      await writeDependencyReview(staged, target, parentSignal, request);
+      parentSignal.throwIfAborted();
+      await rename(staged, directory);
+    } catch (error) {
+      await rm(staged, { recursive: true, force: true });
+      throw error;
+    }
+  });
+}
+
+async function writeDependencyReview(
+  directory: string,
+  { targetPath, contract }: z.infer<typeof fullScan>,
+  parentSignal: AbortSignal,
+  request: LeadRequest,
+) {
   // Share one download budget across ecosystems to leave time for handoff.
   const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(120_000)]);
-  const directory = join(scanDir, "dependency-review");
-  try {
-    await mkdir(directory, { mode: 0o700 });
-  } catch (error) {
-    // A repeated launch rejoins the same scan. Never replace its evidence.
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
-    throw error;
-  }
   const save = (name: string, body: string) =>
     writeFile(join(directory, name), body, { flag: "wx", mode: 0o600 });
   const saveJsonl = (name: string, rows: object[]) =>
@@ -106,6 +140,7 @@ export async function prepareDependencyReview(
       inconclusiveFile,
     };
   } catch (error) {
+    parentSignal.throwIfAborted();
     summary = { error: errorMessage(error), warnings };
   }
   await save("index.json", JSON.stringify(summary));
