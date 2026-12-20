@@ -39,6 +39,9 @@ function git(args: string[], input?: number | Buffer | string) {
       "core.fsmonitor=false",
       "--git-dir=" + metadata,
       "--work-tree=" + source,
+      // When hashing a checked file handle, resolve --path attributes from
+      // the worktree while keeping the private Git metadata.
+      ...(fd ? ["-C", source!] : []),
       ...args,
     ],
     {
@@ -78,10 +81,8 @@ function blob(path: string, name: string, entry: BigIntStats) {
         fs.closeSync(reference);
       }
     }
-    // hash-object resolves --path from Git's current directory when applying
-    // worktree attributes. Keep the private Git metadata and checked handle.
     const oid = git(
-      ["-C", source!, "hash-object", "-w", "--stdin", "--path=" + path],
+      ["hash-object", "-w", "--stdin", "--path=" + path],
       input,
     ).trim();
     const after = fs.fstatSync(input, { bigint: true });
