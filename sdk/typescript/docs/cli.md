@@ -1450,6 +1450,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
@@ -3739,8 +3743,13 @@ With `--json`, each entry in `patches` reports one outcome.
   `applied: false` and skips assessment and publication.
 - `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
 
-Each entry lists that step’s files. The total counts net changes. A failed
-check after application still reports `applied: true`.
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
 
 #### Coordinate a resumable patch
 

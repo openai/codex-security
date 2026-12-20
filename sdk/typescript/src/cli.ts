@@ -12439,11 +12439,11 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const accepted: {
+  const outcomes: {
+    status: "accepted" | "already_fixed";
     index: number;
     id: string;
-    files: string[];
-    description: string;
+    description?: string;
   }[] = [];
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
@@ -12526,6 +12526,7 @@ async function runMultiPassPatches(
     }
     if (result.status === "already_fixed") {
       const { status, rounds, report } = result;
+      outcomes.push({ status, index: i, id: identifier });
       patches.push({ ...id, status, rounds, files: [], ...report });
       notify(() => progress.reportRepair(report.summary, report.limitations));
       continue;
@@ -12556,10 +12557,10 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    accepted.push({
+    outcomes.push({
+      status: result.status,
       index: i,
       id: identifier,
-      files: changed,
       description: [
         `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
         candidate.output.pr_desc_md,
@@ -12590,6 +12591,7 @@ async function runMultiPassPatches(
   }
 
   signal.throwIfAborted();
+  const accepted = outcomes.filter((step) => step.status === "accepted");
   if (patches.every((patch) => patch["status"] === "already_fixed")) return;
   if (
     !base ||
@@ -12606,7 +12608,8 @@ async function runMultiPassPatches(
         : "No multi-pass patch was applied.",
     );
   }
-  if (publication && publication.tree !== head) {
+  const excludesEdits = publication !== undefined && publication.tree !== head;
+  if (excludesEdits) {
     files = await patchTreePaths(
       repository,
       local,
@@ -12618,14 +12621,12 @@ async function runMultiPassPatches(
   if (findings.length > 1)
     stderr.write(`Patch applied. Files changed: ${files.length}.\n`);
 
-  // A later patch can undo a guard even if its file still differs from
-  // the base. Recheck only findings whose accepted paths were touched again.
-  const later = new Set<string>();
-  const affected: typeof accepted = [];
-  for (const step of [...accepted].reverse()) {
-    if (step.files.some((file) => later.has(file))) affected.unshift(step);
-    for (const file of step.files) later.add(file);
-  }
+  // A later patch can undo an earlier fix by changing a shared helper.
+  // Publication can also omit local changes any verdict depended on.
+  const lastEdit = accepted.at(-1)!.index;
+  const affected = outcomes.filter(
+    (step) => excludesEdits || step.index < lastEdit,
+  );
   if (affected.length) {
     const tree = publication?.tree ?? head;
     const submodules = finalSubmodules;

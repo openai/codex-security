@@ -258,6 +258,66 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   });
 });
 
+test("standalone chains need source evidence for every located SARIF step", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const finding = await exampleLeadFinding();
+  const write = finding.codeEvidence[0]!;
+  const read = {
+    ...write,
+    id: "read",
+    path: "src/load.py",
+    code: "config = load(destination)",
+    label: "Configuration read",
+    explanation: "The handler trusts the replaced file.",
+  };
+  const results = [write, read].map(({ path, startLine }, result) => ({
+    ruleId: "example-" + result,
+    result,
+    context: { sites: [{ path, startLine }] },
+  }));
+  const report = "report.sarif";
+  const [first, next] = results.map(({ result, ruleId }) => ({
+    report,
+    run: 0,
+    result,
+    ruleId,
+  }));
+  const inputs = indexLeadReports(
+    new Map([[report, { sha256: "a".repeat(64), runs: [results] }]]),
+  );
+  await reviewLeads({
+    inputs,
+    kind: "standalone",
+    workers: 1,
+    repository: tmp.path,
+    includePaths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    context: "",
+    warn(message) {
+      throw new Error(message);
+    },
+    async run(_prompt, overrides) {
+      const call = toolServer(overrides)!;
+      const submit = (...codeEvidence: (typeof write)[]) =>
+        call("submit_lead_findings", {
+          findings: [
+            {
+              ...first,
+              chain: [next],
+              chainDescription:
+                "Archive extraction replaces the file the handler loads.",
+              finding: { ...finding, codeEvidence },
+            },
+          ],
+        });
+      await expect(submit(write)).rejects.toThrow(read.path);
+      await expect(submit(read)).rejects.toThrow(write.path);
+      expect(await submit(write, read)).toBe(true);
+    },
+  });
+});
+
 test.each([false, true])(
   "dependency submissions need an in-scope caller and every affected source (external=%s)",
   async (external) => {

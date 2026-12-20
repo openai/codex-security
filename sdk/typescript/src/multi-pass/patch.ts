@@ -229,7 +229,7 @@ export async function patchHost(
   };
 }
 
-/** Verify overlapping fixes against exactly the final tree, including a
+/** Verify fixes against exactly the final tree, including a
  * publication that excludes unrelated work from the original checkout. */
 export async function withFinalPatch<T>(
   {

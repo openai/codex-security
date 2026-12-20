@@ -20,6 +20,7 @@ import {
 } from "../src/dependency-tools.js";
 import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { affectedByFrozenVersion } from "../src/validation/advisory.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -102,6 +103,48 @@ test("matches active OSV advisories at every severity for affected releases only
   ]);
 });
 
+test("matches declared PyPI releases in advisories with both Git and release ranges", async () => {
+  const pkg = { ecosystem: "PyPI", name: "example" } as const;
+  const git = {
+    type: "GIT",
+    repo: "https://example.invalid/repo",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
+  const release = {
+    type: "ECOSYSTEM",
+    events: [{ introduced: "1" }, { fixed: "2" }],
+  };
+  const pins = ["1", "2", "3", "2+private"].map((version) => ({
+    ...pkg,
+    version,
+    locations: [version],
+  }));
+  const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
+  const review = (entry: typeof mixed) =>
+    matchDependencies(pins, new AbortController().signal, async () =>
+      osvArchive({ id: "EXAMPLE", affected: [entry] }),
+    );
+
+  expect(await review(mixed)).toMatchObject({
+    matches: [pins[0], pins[2]],
+    inconclusive: 1,
+  });
+  for (const versions of [[], ["unparseable"]])
+    expect(await review({ ...mixed, versions })).toMatchObject({
+      matches: [pins[0]],
+      inconclusive: 3,
+    });
+  expect(await review({ ...mixed, ranges: [git] })).toMatchObject({
+    matches: [pins[2]],
+    inconclusive: 3,
+  });
+  // A source verdict still requires evaluating the Git range.
+  const frozen = [
+    { id: "EXAMPLE", url: "https://example.invalid", affected: [mixed] },
+  ];
+  expect(affectedByFrozenVersion(pkg, "2", frozen)).toBeUndefined();
+});
+
 test("an explicit OSV match wins even when Maven range comparisons are inconclusive", async () => {
   const pkg = { ecosystem: "Maven", name: "org.example:codec" } as const;
   const pins = ["15.10.12", "15.10.13", "15.10.14"].map((version) => ({
@@ -115,7 +158,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     ranges: [
       {
         type: "ECOSYSTEM",
-        events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+        events: [{ introduced: "1.9-vendor-2" }, { fixed: "15.10.14" }],
       },
     ],
   };
@@ -136,7 +179,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     expect(gaps).toEqual(["15.10.13", "15.10.14"]);
     expect(inconclusive).toBe(2);
     expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-    expect(inconclusiveExample).toContain("1.9M1");
+    expect(inconclusiveExample).toContain("1.9-vendor-2");
   }
 });
 
@@ -607,16 +650,14 @@ test("reads exact module cache releases, ignoring external projects and their lo
   }
 });
 
-test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
-  await using target = await scopedTemporaryDirectory("native-checkout-");
-  await using output = await scopedTemporaryDirectory("native-scan-");
-  const scan = {
+function nativeReview(targetPath: string, scanDir: string) {
+  return {
     includeDependencies: true,
     mode: "standard",
     scope: ".",
     progress: { status: "running" },
-    scanDir: output.path,
-    targetPath: target.path,
+    scanDir,
+    targetPath,
     contract: {
       scope: {
         requiredIncludePaths: ["."],
@@ -625,6 +666,12 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
       },
     },
   };
+}
+
+test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
+  await using target = await scopedTemporaryDirectory("native-checkout-");
+  await using output = await scopedTemporaryDirectory("native-scan-");
+  const scan = nativeReview(target.path, output.path);
   for (const [name, prefix] of [
     ["codec", ""],
     ["other", "excluded/"],
@@ -676,10 +723,15 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     ).rejects.toThrow();
   }
   expect(request).not.toHaveBeenCalled();
-  await prepareDependencyReview(scan, signal, request);
-  await prepareDependencyReview(scan, signal, request);
-  expect(request).toHaveBeenCalledTimes(1);
   const dir = join(output.path, "dependency-review");
+  async function start() {
+    await prepareDependencyReview(scan, signal, request);
+    return readFile(join(dir, "index.json"), "utf8");
+  }
+  const [first, joined] = await Promise.all([start(), start()]);
+  expect(joined).toBe(first);
+  expect(await start()).toBe(first);
+  expect(request).toHaveBeenCalledTimes(1);
   const saved = await readJson<{
     index: { file: string; catalog: string }[];
     inconclusiveFile: string;
@@ -718,7 +770,59 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     signal,
     async () => new Response(null, { status: 503 }),
   );
+  await prepareDependencyReview(
+    { ...scan, scanDir: failed.path },
+    signal,
+    request,
+  );
+  expect(request).toHaveBeenCalledTimes(1);
   expect(
     await readJson(join(failed.path, "dependency-review", "index.json")),
   ).toMatchObject({ error: expect.stringContaining("503") });
+});
+
+test("canceling native dependency preparation leaves the scan ready to retry", async () => {
+  await using target = await scopedTemporaryDirectory("native-checkout-");
+  await using output = await scopedTemporaryDirectory("native-scan-");
+  const scan = nativeReview(target.path, output.path);
+  await writeFixture(
+    target.path,
+    "node_modules/codec/package.json",
+    JSON.stringify({ name: "codec", version: "1.0.0" }),
+  );
+  const abort = new AbortController();
+  const request = mock(async () => {
+    abort.abort();
+    return new Response(null, { status: 503 });
+  });
+  await expect(
+    prepareDependencyReview(scan, abort.signal, request),
+  ).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(await readdir(output.path)).not.toContain("dependency-review");
+  const retry = async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: [
+        { package: { ecosystem: "npm", name: "codec" }, versions: ["1.0.0"] },
+      ],
+    });
+  await prepareDependencyReview(scan, new AbortController().signal, retry);
+  expect(
+    await readJson(join(output.path, "dependency-review", "index.json")),
+  ).toMatchObject({ matched: 1 });
+});
+
+test("a native rejoin refuses an incomplete existing review without replacing it", async () => {
+  await using target = await scopedTemporaryDirectory("native-checkout-");
+  await using output = await scopedTemporaryDirectory("native-scan-");
+  const directory = join(output.path, "dependency-review");
+  await mkdir(directory);
+  const index = join(directory, "index.json");
+  await writeFile(index, "{");
+  const scan = nativeReview(target.path, output.path);
+  await expect(
+    prepareDependencyReview(scan, new AbortController().signal),
+  ).rejects.toThrow();
+  expect(await readFile(index, "utf8")).toBe("{");
 });
