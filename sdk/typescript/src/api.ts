@@ -7345,6 +7345,7 @@ function notifyObserver<Name extends ScanObserverName>(
   const onObserverError = options.onObserverError;
   // Accounting objects are also retained for limits, results and the journal.
   const snapshot =
+    observerName === "onDependencySources" ||
     observerName === "onMeasurement" ||
     observerName === "onCost" ||
     observerName === "onUsage" ||

@@ -832,9 +832,14 @@ async function scanBanner({
       };
     },
   });
+  let matched: number | undefined;
   const result = await client.run(repository, {
     outputDir: scanDir,
     leadSources: withSarif ? ["dependencies", file] : ["dependencies"],
+    onDependencySources(counts) {
+      matched = counts.matched;
+      counts.matched = 0;
+    },
     leadWorkers: 1,
     maxTimeMinutes: 1,
     maxCostUsd,
@@ -842,6 +847,8 @@ async function scanBanner({
   const review = (result.manifest.scan["extensions"] as JsonObject)[
     "leadReview"
   ];
+  expect(matched).toBe(1);
+  expect(review).toMatchObject({ dependencies: { matched } });
   const findings = result.findings.findings;
   expect(findings[0]).toMatchObject({ title: ordinary["title"] });
   if (expireBefore !== "dependency")
