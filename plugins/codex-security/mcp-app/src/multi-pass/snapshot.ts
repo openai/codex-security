@@ -78,8 +78,10 @@ function blob(path: string, name: string, entry: BigIntStats) {
         fs.closeSync(reference);
       }
     }
+    // hash-object resolves --path from Git's current directory when applying
+    // worktree attributes. Keep the private Git metadata and checked handle.
     const oid = git(
-      ["hash-object", "-w", "--stdin", "--path=" + path],
+      ["-C", source!, "hash-object", "-w", "--stdin", "--path=" + path],
       input,
     ).trim();
     const after = fs.fstatSync(input, { bigint: true });
