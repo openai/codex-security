@@ -518,6 +518,33 @@ test("an anonymous surface cannot overwrite an explicit ID in another checkpoint
   assert.equal(b.updates[0].id, generated);
 });
 
+test("an out-of-scope terminal revision cannot replace the selected finding", async () => {
+  const { deadlineHistory, readWorkerDraft } = await importSource(
+    "src/workbench/deep-worker-history.ts",
+  );
+  const earlier = finding("same", "src/file.ts");
+  const outside = finding("same", "elsewhere.ts");
+  const history = deadlineHistory(
+    [earlier, outside].map((report, index) => ({
+      path: String(index),
+      value: { scanId, findings: [report], complete: !!index, reviewState: {} },
+    })),
+    [],
+  );
+  const scan = { mode: "deep", scope: "src", recipe_json: null };
+  const draft = readWorkerDraft(
+    {},
+    history,
+    (review: unknown) => review,
+    true,
+    scan,
+  );
+  const { registeredFindings } = await importSource(
+    "src/workbench/completion-binding.ts",
+  );
+  assert.deepEqual(registeredFindings(scan, draft.findings), [earlier]);
+});
+
 test("a generated or later surface cannot claim a missing task link", async () => {
   const { deadlineHistory, readWorkerDraft } = await importSource(
     "src/workbench/deep-worker-history.ts",
@@ -687,8 +714,18 @@ test(
       reason: "Third party",
     };
     await w.checkpoint([finding("saved", "fixture.py")], {
-      openQuestions: [question, "Which hosts?"],
-      explicitExclusions: [exclusion, { pattern: "test", reason: "Fixtures" }],
+      openQuestions: [
+        { ...question, question: "Which paths?" },
+        "Which hosts?",
+      ],
+      explicitExclusions: [
+        { ...exclusion, reason: "Generated" },
+        { pattern: "test", reason: "Fixtures" },
+      ],
+    });
+    await w.checkpoint([], {
+      openQuestions: [question],
+      explicitExclusions: [exclusion],
     });
     const { findings, review } = await f.finish();
     assert.deepEqual(
@@ -705,6 +742,55 @@ test(
       id: w.id + "/dep",
     });
     assert.ok(review.explicitExclusions[1].id.startsWith(w.id + "/saved-"));
+  },
+);
+
+test(
+  "Malformed terminal reviews cannot supersede a checkpoint",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    for (const [index, coverage] of [null, { surfaces: "invalid" }].entries()) {
+      const name = "saved-" + index;
+      const w = await f.worker(name);
+      await w.checkpoint([finding(name, "fixture.py")]);
+      await w.result(true, [], coverage);
+    }
+    const { findings, warnings } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "saved-0",
+      "saved-1",
+    ]);
+    assert.ok(warnings.some((text) => text.includes("Invalid worker review")));
+  },
+);
+
+test(
+  "A generic closure cannot withdraw reports or tasks sharing a candidate task ID",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("pending");
+    for (const candidateId of ["first", "second"])
+      await w.checkpoint([candidate(candidateId)], {
+        deferred: [{ id: "gap", candidateId, reason: "Review " + candidateId }],
+      });
+    await w.result(true, [], {
+      resolvedDeferred: [{ id: "gap", reason: "Done" }],
+    });
+    const { findings, review } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "first",
+      "second",
+    ]);
+    assert.deepEqual(
+      review.deferred
+        .filter((row: { candidateId?: string }) => row.candidateId)
+        .map((row: { id: string }) => row.id)
+        .sort(),
+      [w.id + "/gap", w.id + "/gap-2"],
+    );
+    assert.equal(review.resolvedDeferred?.length ?? 0, 0);
   },
 );
 

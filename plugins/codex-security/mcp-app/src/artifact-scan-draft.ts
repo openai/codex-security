@@ -1922,7 +1922,7 @@ function carriesCandidate(row: JsonObject) {
   return "candidateId" in row || "candidate" in row || "finding" in row;
 }
 
-function genericDeferred(row: JsonObject): boolean {
+export function genericDeferred(row: JsonObject): boolean {
   return (
     typeof row.candidateId !== "string" &&
     !("candidate" in row) &&

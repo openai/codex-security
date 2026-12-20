@@ -156,6 +156,7 @@ export function observeWorkers(
               deadline,
             ),
           deadline,
+          scan,
         );
         if (!draft) return;
         const { review: prepared, complete } = draft;
