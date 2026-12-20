@@ -730,28 +730,27 @@ export function affectedByOsvEntry(
   query: "release" | "source" = "source",
 ) {
   if (entry.versions?.includes(version)) return true;
-  const versions = (entry.versions ?? []).map((listed) => {
+  const matches = (entry.versions ?? []).map((listed) => {
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
     if (ecosystem !== "PyPI") return false;
     return pythonVersionMatches(version, listed);
   });
-  let criteria = entry.ranges ?? [];
+  const ranges = entry.ranges ?? [];
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version
   // query. It cannot establish the commit ancestry of a fork or local build.
-  if (
+  const skipGit =
     query === "release" &&
     ecosystem === "PyPI" &&
     !version.includes("+") &&
-    versions.length &&
-    criteria.some((range) => range.type === "ECOSYSTEM")
-  )
-    criteria = criteria.filter((range) => range.type !== "GIT");
-  const ranges = criteria.map((range) => inRange(version, range, ecosystem));
-  return versions.length || ranges.length
-    ? anyAffected([...versions, ...ranges])
-    : undefined;
+    matches.length > 0 &&
+    ranges.some((range) => range.type === "ECOSYSTEM");
+  for (const range of ranges) {
+    if (skipGit && range.type === "GIT") continue;
+    matches.push(inRange(version, range, ecosystem));
+  }
+  return matches.length ? anyAffected(matches) : undefined;
 }
 
 export function affectedByFrozenVersion(

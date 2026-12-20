@@ -120,24 +120,19 @@ test("matches declared PyPI releases in advisories with both Git and release ran
     locations: [version],
   }));
   const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
-  const review = (entry: typeof mixed) =>
-    matchDependencies(pins, new AbortController().signal, async () =>
-      osvArchive({ id: "EXAMPLE", affected: [entry] }),
+  for (const [entry, matches, inconclusive] of [
+    [mixed, [pins[0], pins[2]], 1],
+    [{ ...mixed, versions: [] }, [pins[0]], 3],
+    [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
+    [{ ...mixed, ranges: [git] }, [pins[2]], 3],
+  ] as const) {
+    const result = await matchDependencies(
+      pins,
+      new AbortController().signal,
+      async () => osvArchive({ id: "EXAMPLE", affected: [entry] }),
     );
-
-  expect(await review(mixed)).toMatchObject({
-    matches: [pins[0], pins[2]],
-    inconclusive: 1,
-  });
-  for (const versions of [[], ["unparseable"]])
-    expect(await review({ ...mixed, versions })).toMatchObject({
-      matches: [pins[0]],
-      inconclusive: 3,
-    });
-  expect(await review({ ...mixed, ranges: [git] })).toMatchObject({
-    matches: [pins[2]],
-    inconclusive: 3,
-  });
+    expect(result).toMatchObject({ matches, inconclusive });
+  }
   // A source verdict still requires evaluating the Git range.
   const frozen = [
     { id: "EXAMPLE", url: "https://example.invalid", affected: [mixed] },
