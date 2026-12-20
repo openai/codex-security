@@ -39,6 +39,16 @@ function sharedLeadId(rows: (Fields | undefined)[]) {
   return ids.size === 1 ? ([...ids][0] ?? null) : null;
 }
 
+// Only group IDs explicitly cited together as aliases.
+function savedAliases(row?: Fields) {
+  const groups = row?.["advisoryAliasGroups"];
+  if (!Array.isArray(groups)) return [];
+  const cited = new Set(strings(row?.["advisoryIds"]));
+  return groups
+    .map(strings)
+    .filter((group) => group.every((id) => cited.has(id)));
+}
+
 function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
   if (uriBaseId === undefined && typeof uri === "string" && /[?#]/u.test(uri))
     return;
@@ -115,8 +125,7 @@ export function sarifLeadContext(
     : [];
   const context = sites.length ? { sites } : {};
   if (tool !== "Codex Security") return context;
-  // Older finding exports stored the scan ID in automationDetails but
-  // already declared the Codex Security schema version.
+  // Older exports declared the schema version and put the ID in automationDetails.
   const properties = asRecord(run["properties"]);
   const isExport =
     text(properties?.["codexSecurityScanId"]) !== null ||
@@ -126,18 +135,6 @@ export function sarifLeadContext(
   const ids = rows.flatMap((row) =>
     strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
   );
-  // Flat ID lists can include independent issues. Only explicit groups
-  // establish that two other results are aliases of one another.
-  const aliasGroups = Array.from(new Set(ids), (id) => [id]);
-  for (const row of rows) {
-    const groups = row?.["advisoryAliasGroups"];
-    if (!Array.isArray(groups)) continue;
-    const cited = new Set(strings(row?.["advisoryIds"]));
-    for (const group of groups) {
-      const members = strings(group);
-      if (members.every((id) => cited.has(id))) aliasGroups.push(members);
-    }
-  }
   return {
     ...context,
     ...(isExport && { findingLeadId: sharedLeadId(rows) }),
@@ -147,7 +144,10 @@ export function sarifLeadContext(
         .filter((row) => !isExport || !Array.isArray(row?.["advisoryIds"]))
         .map((row) => row?.["ruleId"]),
     ),
-    aliasGroups,
+    // A finding can cite multiple independent advisories.
+    aliasGroups: Array.from(new Set(ids), (id) => [id]).concat(
+      rows.flatMap(savedAliases),
+    ),
   };
 }
 
