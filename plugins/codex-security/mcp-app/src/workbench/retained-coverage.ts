@@ -815,11 +815,10 @@ export async function captureSavedResults(
           try {
             checkedReceipt(ref);
           } catch {
-            if (closesCandidate(row)) {
-              if (typeof row.candidateId === "string")
-                reopened.add(row.candidateId);
-              row.disposition = "needs_follow_up";
-            }
+            if (!closesCandidate(row)) continue;
+            if (typeof row.candidateId === "string")
+              reopened.add(row.candidateId);
+            row.disposition = "needs_follow_up";
           }
       return reopened;
     } finally {
