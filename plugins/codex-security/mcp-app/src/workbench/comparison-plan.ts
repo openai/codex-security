@@ -106,7 +106,7 @@ function crossMode(
 function matchingHistory(
   database: DatabaseSync,
   selected: Scan[],
-  exclude?: Set<string>,
+  { exclude, force }: { exclude?: Set<string>; force?: boolean },
 ) {
   const order = new Map(selected.map((scan, index) => [scan.id, index]));
   const timeline: [string, string, number | null][][] = [];
@@ -124,7 +124,7 @@ function matchingHistory(
     ${matchedOccurrences}
     WHERE m.before_scan_id IN (SELECT value FROM json_each(?))`,
     ),
-    [JSON.stringify([...order.keys()])],
+    [JSON.stringify(force ? [] : [...order.keys()])],
   );
   for (const row of rows) {
     const [a, b, first, last, lead] = JSON.parse(String(row.item)) as [
@@ -178,11 +178,9 @@ export function matchingInputs(
   ).filter(
     (scan) => scanOrder(scan, after) <= 0 && sameRepository(scan, after),
   );
-  const known = matchingHistory(
-    database,
-    history,
-    new Set([before.id, after.id]),
-  );
+  const known = matchingHistory(database, history, {
+    exclude: new Set([before.id, after.id]),
+  });
   return {
     before: previous,
     after: current,
@@ -243,7 +241,7 @@ export function matchingPlan(
       return false;
     });
     if (!previous.length) continue;
-    if (!force) known ??= matchingHistory(database, selected);
+    known ??= matchingHistory(database, selected, { force });
     for (const scan of [...previous, after]) {
       if (inputs.has(scan.id) || requiresDetails.has(scan.id)) continue;
       const rows = [...occurrences(database, scan.id, true).values()];
@@ -258,7 +256,7 @@ export function matchingPlan(
       supportsBatchSave: true,
       saveIfMissing: !force,
       ...(compact ? {} : { afterFindings: current }),
-      ...known?.(index),
+      ...known(index),
       beforeScans: previous.map((before) => {
         const findings = inputs.get(before.id)!;
         return {

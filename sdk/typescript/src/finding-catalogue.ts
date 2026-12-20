@@ -38,6 +38,9 @@ export function findingHistory(
       const issue = root(id);
       byId.set(finding.occurrenceId, { issue, finding });
       const provenance = record(finding["provenance"]);
+      const corroborating = provenance?.["corroboratingLeads"];
+      if (Array.isArray(corroborating) && corroborating.length)
+        leads.add(issue);
       if (record(provenance?.["lead"])) {
         leads.add(issue);
         const key = identityKey(finding, provenance?.["preservedIdentity"]);

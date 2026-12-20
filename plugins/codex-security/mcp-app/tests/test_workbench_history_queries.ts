@@ -1115,4 +1115,37 @@ test("an unreviewed lead sibling cannot inherit a different caller's dismissal",
     [],
   );
   assert.deepEqual(pair.knownLeadIds, [shared]);
+
+  // Force ignores saved matches, even when the earlier lead is offline.
+  // Its caller evidence should still constrain the remaining Standard pair.
+  const { matchingPlan } = await importSource(
+    "src/workbench/comparison-plan.ts",
+  );
+  const scans = comparison.scans(db, "1 ORDER BY id", []);
+  db.exec(
+    `UPDATE finding_occurrences SET details_json='{"ruleId":"rule"}' WHERE id IN ('next','return')`,
+  );
+  const forced = matchingPlan(
+    db,
+    { force: true },
+    scans[2].path,
+    scans,
+    new Set(ids.slice(1)),
+  );
+  assert.deepEqual(forced.batches[0].knownLeadIds, [shared]);
+
+  // A corroborating review is stored on the Standard finding itself.
+  db.exec(`DELETE FROM finding_occurrences WHERE id='lead';
+    UPDATE finding_occurrences
+      SET details_json='{"provenance":{"corroboratingLeads":[{"ruleId":"rule"}]}}'
+      WHERE id='avatars'`);
+  assert.deepEqual(
+    matchingInputs(db, scans[1], scans[2], [], []).knownLeadIds,
+    [shared],
+  );
+  assert.ok(
+    (await findings({ status: "open" })).findings.some(
+      (row: { occurrenceId: string }) => row.occurrenceId === "next",
+    ),
+  );
 });

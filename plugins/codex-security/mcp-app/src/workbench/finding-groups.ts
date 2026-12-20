@@ -201,6 +201,7 @@ type Group = {
 export const leadFlag = `CASE WHEN json_valid(s.recipe_json) THEN
         CASE WHEN json_array_length(s.recipe_json, '$.leadSources') AND json_valid(o.details_json)
           THEN json_type(o.details_json, '$.provenance.lead') = 'object'
+            OR json_array_length(o.details_json, '$.provenance.corroboratingLeads') > 0
         END
       END`;
 
@@ -225,7 +226,7 @@ export function preservedLeadIds(
          (SELECT rule_id,identity_anchor FROM findings WHERE ${selected})`
     : `s.${selected}`;
   const rows = database.prepare(`
-    SELECT json_array(s.id,s.target_id,f.rule_id,
+    SELECT json_array(s.id,s.target_id,f.rule_id,f.id,
       json_extract(o.details_json,'$.provenance.preservedIdentity')) AS item
     FROM scans s CROSS JOIN finding_occurrences o ON o.scan_id=s.id
     JOIN findings f ON f.id=o.finding_id
@@ -233,8 +234,15 @@ export function preservedLeadIds(
   const values = [JSON.stringify(scanIds)];
   if (peerIds) values.push(JSON.stringify([...peerIds]));
   for (const row of iterateRows(rows, values)) {
-    const [scanId, targetId, ruleId, original] = JSON.parse(String(row.item));
-    if (!targetId || !ruleId || !original?.anchor) continue;
+    const [scanId, targetId, ruleId, finding, original] = JSON.parse(
+      String(row.item),
+    );
+    // A corroborated Standard finding keeps its ID without a separate lead.
+    if (!original?.anchor) {
+      originals.push({ scanId, finding });
+      continue;
+    }
+    if (!targetId || !ruleId) continue;
     const { findingId } = deriveFindingIdentity(
       scanId,
       targetId,

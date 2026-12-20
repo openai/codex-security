@@ -85,6 +85,17 @@ describe("finding catalogue", () => {
     const after = [finding("new", { ...common, locations })];
     const result = await conversation(empty).match({ before, after });
     expect(result.matches).toEqual([]);
+
+    const corroborated = await conversation(empty).match({
+      before: [
+        {
+          ...before[0]!,
+          provenance: { corroboratingLeads: [{ ruleId: "image" }] },
+        },
+      ],
+      after,
+    });
+    expect(corroborated.matches).toEqual([]);
   });
 
   test("component matches keep earlier confirmed lead occurrences together", async () => {
