@@ -88,6 +88,10 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
   }
 });
 
+function installLines(recipe: string, name = "ffmpeg") {
+  return dependencyEvidence(recipe, "Dockerfile", name).map(({ line }) => line);
+}
+
 test("a build declares one package per explicit installing stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
@@ -123,13 +127,11 @@ test("a build declares one package per explicit installing stage and consuming f
       })),
     ),
   );
-  const installLines = (name: string) =>
-    dependencyEvidence(recipe, "Dockerfile", name).map((fact) => fact.line);
-  assert.deepEqual(installLines("g++"), [3]);
-  assert.deepEqual(installLines("libstdc++6"), [3]);
-  assert.deepEqual(installLines("libstdc++"), [6]);
-  assert.deepEqual(installLines("R"), [6]);
-  assert.deepEqual(installLines("r"), []);
+  assert.deepEqual(installLines(recipe, "g++"), [3]);
+  assert.deepEqual(installLines(recipe, "libstdc++6"), [3]);
+  assert.deepEqual(installLines(recipe, "libstdc++"), [6]);
+  assert.deepEqual(installLines(recipe, "R"), [6]);
+  assert.deepEqual(installLines(recipe, "r"), []);
 });
 
 test("leading install options and version pins keep the package name and RUN citation", () => {
@@ -141,32 +143,21 @@ test("leading install options and version pins keep the package name and RUN cit
     "apt-get install ffmpeg=7:5.1.*",
     "apk add --no-cache ffmpeg=6.1.1-r0",
   ]) {
-    const recipe = `FROM base\nRUN ${command}`;
-    assert.deepEqual(
-      dependencyEvidence(recipe, "Dockerfile", "ffmpeg").map(
-        (fact) => fact.line,
-      ),
-      [2],
-      command,
-    );
+    assert.deepEqual(installLines(`FROM base\nRUN ${command}`), [2], command);
   }
 });
 
 test("a digest-pinned dockerfile:1 syntax directive keeps the recipe", () => {
   const digest = `sha256:${"a".repeat(64)}`;
-  const installLines = (header: string) =>
-    dependencyEvidence(
-      `${header}\nFROM debian\nRUN apt-get install --yes --no-install-recommends ffmpeg=7:5.1.*`,
-      "Dockerfile",
-      "ffmpeg",
-    ).map((fact) => fact.line);
-  assert.deepEqual(installLines(`# syntax=docker/dockerfile:1@${digest}`), [3]);
-  assert.deepEqual(
-    installLines(`# syntax=docker/dockerfile:1.7@${digest}`),
-    [3],
-  );
-  assert.deepEqual(installLines("# syntax=docker/dockerfile:1@sha256:abc"), []);
-  assert.deepEqual(installLines(`# syntax=example/frontend@${digest}`), []);
+  for (const [syntax, lines] of [
+    [`docker/dockerfile:1@${digest}`, [3]],
+    [`docker/dockerfile:1.7@${digest}`, [3]],
+    ["docker/dockerfile:1@sha256:abc", []],
+    [`example/frontend@${digest}`, []],
+  ] as const) {
+    const recipe = `# syntax=${syntax}\nFROM debian\nRUN apt-get install --yes --no-install-recommends ffmpeg=7:5.1.*`;
+    assert.deepEqual(installLines(recipe), lines, syntax);
+  }
 });
 
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
