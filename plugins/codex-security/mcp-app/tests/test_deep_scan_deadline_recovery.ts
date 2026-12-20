@@ -1339,24 +1339,39 @@ test(
 );
 
 test(
-  "a settled task cannot protect a report withdrawn by a later complete draft",
+  "withdrawing a worker finding restores its deferred task at the deadline",
   linux,
   async (t) => {
     const f = await fixture(t, false);
-    const w = await f.worker("settled");
-    await w.checkpoint([], {
-      deferred: [
-        { id: "gap", candidateId: "earlier", reason: "Verify caller" },
-      ],
+    const w = await f.worker("withdrawal");
+    const deferred = ["withdrawn", "reported", "closed"].map((id) => ({
+      id,
+      candidateId: id,
+      reason: "Check " + id,
+    }));
+    await w.checkpoint([], { deferred });
+    await writeDecisions(w.output, ["closed"]);
+    await w.checkpoint(["withdrawn", "reported", "pending"].map(candidate), {
+      surfaces: [rejection("closed")],
     });
-    await w.checkpoint([candidate("earlier")]);
-    await w.result(true, [], {});
+    await w.result(true, [candidate("reported")], {
+      surfaces: [],
+      deferred: [
+        { id: "follow-up", candidateId: "pending", reason: "Verify impact" },
+      ],
+      explicitExclusions: [],
+    });
     const { findings, review } = await f.finish();
-    assert.deepEqual(findings, []);
-    assert.ok(
-      !review.deferred.some(
-        (row: { candidateId?: string }) => row.candidateId === "earlier",
-      ),
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "pending",
+      "reported",
+    ]);
+    assert.deepEqual(
+      review.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean)
+        .sort(),
+      ["pending", "withdrawn"],
     );
   },
 );
@@ -1420,16 +1435,20 @@ for (const tied of [true, false])
     async (t) => {
       const f = await fixture(t, false);
       const w = await f.worker("interrupted");
-      if (tied) {
-        await w.checkpoint([]);
-        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
-      }
       const draft = {
         scanId: f.scanId,
         complete: true,
         findings: [candidate("original")],
         reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
       };
+      if (tied) {
+        // A complete head must not discard a tied draft when replayed.
+        await writeWorkerCheckpoint(
+          w.output,
+          JSON.stringify({ ...draft, findings: [] }),
+        );
+        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+      }
       const bytes = JSON.stringify(draft, null, 2);
       const name = tied
         ? scanDraftCheckpointName(draft)
@@ -1449,3 +1468,43 @@ for (const tied of [true, false])
       );
     },
   );
+
+test(
+  "a selected reopening keeps the earlier model and admits an interrupted finding",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("reopen");
+    const ids = ["reopened", "closed"];
+    await writeDecisions(w.output, ids);
+    await w.checkpoint([], { surfaces: ids.map(rejection) }, w.output, {
+      summary: "Selected model",
+    });
+    const checkpoints = join(w.output, "checkpoints");
+    for (const name of await readdir(checkpoints))
+      await utimes(join(checkpoints, name), 1, 1);
+    await w.checkpoint([], {
+      surfaces: [{ ...rejection("reopened"), disposition: "needs_follow_up" }],
+      deferred: [{ candidateId: "reopened", reason: "Verify caller" }],
+    });
+    await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
+    await saveUnselected(w.output, {
+      scanId: f.scanId,
+      complete: true,
+      findings: ids.map(candidate),
+      reviewState: {},
+      threatModel: { summary: "Interrupted model" },
+    });
+    const { findings, review, threatModel } = await f.finish();
+    assert.partialDeepStrictEqual(review.deferred, [
+      { candidateId: "reopened", reason: "Verify caller" },
+    ]);
+    assert.deepEqual(
+      {
+        anchors: findings.map((item) => item.identity.anchor),
+        model: threatModel.summary,
+      },
+      { anchors: ["reopened"], model: "Selected model" },
+    );
+  },
+);

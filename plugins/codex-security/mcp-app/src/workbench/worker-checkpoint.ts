@@ -263,6 +263,9 @@ export function selectWorkerCheckpoint(
       ? result
       : checkpoint;
   if (!current) return;
+  function latest(drafts: typeof priorDrafts) {
+    return drafts.findLast((draft) => !draft.unselected) ?? drafts.at(-1);
+  }
   let history;
   if (deadline) {
     if (checkpoint)
@@ -284,23 +287,24 @@ export function selectWorkerCheckpoint(
       (current.value.complete !== undefined &&
         typeof current.value.complete !== "boolean")
     ) {
-      const sorted = priorDrafts.toSorted((a, b) =>
-        Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
+      // A tied terminal head must not discard independent pending work.
+      priorDrafts.sort(
+        (a, b) =>
+          Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)) ||
+          Number(!!a.unselected) - Number(!!b.unselected),
       );
       // A pending observation can add findings without replacing the
       // selected payload or its threat model. A first write has no head.
-      current = sorted.findLast((draft) => !draft.unselected) ?? sorted.at(-1)!;
-      history = deadlineHistory(sorted, warnings);
+      current = latest(priorDrafts)!;
+      history = deadlineHistory(priorDrafts, warnings);
     }
   }
   const payload = current.value;
   const selected =
     deadline && payload.threatModel === undefined
-      ? priorDrafts
-          .filter((entry) => entry.value.threatModel !== undefined)
-          .sort((a, b) =>
-            Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
-          )[0]
+      ? latest(
+          priorDrafts.filter((entry) => entry.value.threatModel !== undefined),
+        )
       : current;
   const value =
     selected &&
