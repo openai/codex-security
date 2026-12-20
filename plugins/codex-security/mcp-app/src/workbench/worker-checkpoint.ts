@@ -298,8 +298,10 @@ export function selectWorkerCheckpoint(
     deadline && payload.threatModel === undefined
       ? priorDrafts
           .filter((entry) => entry.value.threatModel !== undefined)
-          .sort((a, b) =>
-            Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
+          .sort(
+            (a, b) =>
+              Number(!!a.unselected) - Number(!!b.unselected) ||
+              Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
           )[0]
       : current;
   const value =

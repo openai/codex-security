@@ -245,6 +245,12 @@ export function readWorkerDraft(
     const tasks = rows(draft.review.deferred)
       .map((row) => row.candidateId)
       .filter(Boolean);
+    // Explicitly reopened work supersedes an earlier rejection. A decision
+    // in this checkpoint still takes precedence over an interrupted update.
+    if (protect)
+      for (const id of tasks)
+        if (typeof id === "string" && decisions.get(id) === "closed")
+          decisions.delete(id);
     if (draft.complete && validSnapshot(draft.findings, scan)) {
       // Omission cannot settle pending work or an unverified rejection.
       const keep = new Set([...pending, ...tasks]);

@@ -1427,3 +1427,43 @@ for (const tied of [true, false])
       );
     },
   );
+
+test(
+  "a selected reopening keeps the earlier model and admits an interrupted finding",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("reopen");
+    const ids = ["reopened", "closed"];
+    await writeDecisions(w.output, ids);
+    await w.checkpoint([], { surfaces: ids.map(rejection) }, w.output, {
+      summary: "Selected model",
+    });
+    const checkpoints = join(w.output, "checkpoints");
+    for (const name of await readdir(checkpoints))
+      await utimes(join(checkpoints, name), 1, 1);
+    await w.checkpoint([], {
+      surfaces: [{ ...rejection("reopened"), disposition: "needs_follow_up" }],
+      deferred: [{ candidateId: "reopened", reason: "Verify caller" }],
+    });
+    await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
+    await saveUnselected(w.output, {
+      scanId: f.scanId,
+      complete: true,
+      findings: ids.map(candidate),
+      reviewState: {},
+      threatModel: { summary: "Interrupted model" },
+    });
+    const { findings, review, threatModel } = await f.finish();
+    assert.partialDeepStrictEqual(review.deferred, [
+      { candidateId: "reopened", reason: "Verify caller" },
+    ]);
+    assert.deepEqual(
+      {
+        anchors: findings.map((item) => item.identity.anchor),
+        model: threatModel.summary,
+      },
+      { anchors: ["reopened"], model: "Selected model" },
+    );
+  },
+);
