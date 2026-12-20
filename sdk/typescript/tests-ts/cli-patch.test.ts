@@ -139,13 +139,16 @@ async function publicationFixtures(
 
 function finalVerdict(
   output: Parameters<OnCodex>[1],
-  status = "fixed",
-  evidence = "Checked the published tree.",
+  ...verdicts: [status: string, evidence: string][]
 ) {
   expect(output?.appServer?.sandbox).toBe("read-only");
-  output!.stdout.write(
-    JSON.stringify({ results: [{ id: "occ_1", status, evidence }] }),
-  );
+  if (!verdicts.length) verdicts.push(["fixed", "Checked the published tree."]);
+  const results = verdicts.map(([status, evidence], i) => ({
+    id: `occ_${i + 1}`,
+    status,
+    evidence,
+  }));
+  output!.stdout.write(JSON.stringify({ results }));
   return 0;
 }
 
@@ -1581,11 +1584,7 @@ describe("scan and patch workflow", () => {
         const outcome = await runWorkflow([...command, "--create-pr"], {
           ...checkout,
           onCodex: async (_args, output) => {
-            if (output?.command !== "verify-fix") {
-              expect(await readFile(helper, "utf8")).toBe("required guard");
-              await writeFile(join(root, "src/finding-1.ts"), "uses guard");
-              completePatch(output);
-            } else {
+            if (output?.command === "verify-fix") {
               checks++;
               const { directory } = output.appServer!;
               expect(
@@ -1594,14 +1593,14 @@ describe("scan and patch workflow", () => {
               expect(
                 await readFile(join(directory, "src/finding-1.ts"), "utf8"),
               ).toBe("uses guard");
-              return finalVerdict(output, status, "Required guard omitted.");
+              return finalVerdict(output, [status, "Required guard omitted."]);
             }
+            expect(await readFile(helper, "utf8")).toBe("required guard");
+            await writeFile(join(root, "src/finding-1.ts"), "uses guard");
+            completePatch(output);
             return 0;
           },
-          onRepositoryCommand(cmd, args, cwd, options) {
-            expect(cmd).toBe("git");
-            return runGitRepositoryCommand(cmd, args, cwd, options);
-          },
+          onRepositoryCommand: runGitRepositoryCommand,
         });
         expect(checks, outcome.stderr).toBe(1);
         expect(outcome.exitCode).not.toBe(0);
@@ -1619,10 +1618,7 @@ describe("scan and patch workflow", () => {
       "rechecks ignored patch inputs (dependent=%s)",
       async (dependent) => {
         const checkout = await publicationFixtures(
-          {
-            ...initialPatchFiles,
-            ".gitignore": "build/\n",
-          },
+          { ...initialPatchFiles, ".gitignore": "build/\n" },
           dependent ? ["high", "high"] : ["high"],
         );
         const { currentDirectory: root, git } = checkout;
@@ -1642,38 +1638,28 @@ describe("scan and patch workflow", () => {
                 readFile(join(directory, "build", "guard.ts")),
               ).rejects.toMatchObject({ code: "ENOENT" });
               if (!dependent) return finalVerdict(output);
-              output.stdout.write(
-                JSON.stringify({
-                  results: [
-                    {
-                      id: "occ_1",
-                      status: "still_vulnerable",
-                      evidence: "Required guard omitted.",
-                    },
-                    { id: "occ_2", status: "fixed", evidence: "Already safe." },
-                  ],
-                }),
+              return finalVerdict(
+                output,
+                ["still_vulnerable", "Required guard omitted."],
+                ["fixed", "Already safe."],
               );
-            } else if (++turn === 2) {
+            }
+            if (++turn === 2) {
               // The ignored input will be gone by publication time.
               await rm(helper);
               completePatch(output, { status: "no_change", files: [] });
             } else {
               if (dependent) await writeFile(helper, "required guard");
-              await writeFile(
-                join(root, "src/finding-1.ts"),
+              writeSource(
+                root,
+                "src/finding-1.ts",
                 dependent ? "uses guard" : "fixed",
               );
               completePatch(output);
             }
             return 0;
           },
-          onRepositoryCommand(cmd, args, cwd, options) {
-            if (cmd === "git")
-              return runGitRepositoryCommand(cmd, args, cwd, options);
-            expect(cmd).toBe("gh");
-            return args[1] === "list" ? "[]" : "https://example.invalid/review";
-          },
+          onRepositoryCommand: localPublication,
         });
         expect(checks, outcome.stderr).toBe(1);
         expect(outcome.exitCode, outcome.stderr).toBe(dependent ? 2 : 0);
@@ -1715,25 +1701,20 @@ describe("scan and patch workflow", () => {
               await expect(
                 readFile(join(directory, submodule, "unrelated.ts")),
               ).rejects.toMatchObject({ code: "ENOENT" });
-              return finalVerdict(
-                output,
+              return finalVerdict(output, [
                 "inconclusive",
                 "Required guard unavailable.",
-              );
+              ]);
             }
-            await writeFile(
-              join(root, "src/finding-1.ts"),
+            writeSource(
+              root,
+              "src/finding-1.ts",
               populated ? "uses guard" : "independent fix",
             );
             completePatch(output);
             return 0;
           },
-          onRepositoryCommand(cmd, args, cwd, options) {
-            if (cmd === "git")
-              return runGitRepositoryCommand(cmd, args, cwd, options);
-            expect(cmd).toBe("gh");
-            return args[1] === "list" ? "[]" : "https://example.invalid/review";
-          },
+          onRepositoryCommand: localPublication,
         });
         expect(checks, outcome.stderr).toBe(Number(populated));
         expect(outcome.exitCode, outcome.stderr).toBe(populated ? 2 : 0);
@@ -1756,40 +1737,26 @@ describe("scan and patch workflow", () => {
         ...checkout,
         onRepositoryCommand: runGitRepositoryCommand,
         onCodex: async (_args, output) => {
-          switch (++turn) {
-            case 1:
-              await writeFile(join(root, "src/finding-1.ts"), "checks guard");
-              completePatch(output);
-              break;
-            case 2:
-              completePatch(output, { status: "no_change", files: [] });
-              break;
-            case 3:
-              await writeFile(join(root, "unrelated.ts"), "new guard");
-              completePatch(output, { files: ["unrelated.ts"] });
-              break;
-            default:
-              expect(output?.command).toBe("verify-fix");
-              const directory = output!.appServer!.directory;
-              expect(
-                await readFile(join(directory, "unrelated.ts"), "utf8"),
-              ).toBe("new guard");
-              output!.stdout.write(
-                JSON.stringify({
-                  results: [
-                    {
-                      id: "occ_1",
-                      status: "fixed",
-                      evidence: "Guard still applies.",
-                    },
-                    {
-                      id: "occ_2",
-                      status: "still_vulnerable",
-                      evidence: "Other route reopened.",
-                    },
-                  ],
-                }),
-              );
+          if (++turn === 4) {
+            expect(output?.command).toBe("verify-fix");
+            const directory = output!.appServer!.directory;
+            expect(
+              await readFile(join(directory, "unrelated.ts"), "utf8"),
+            ).toBe("new guard");
+            return finalVerdict(
+              output,
+              ["fixed", "Guard still applies."],
+              ["still_vulnerable", "Other route reopened."],
+            );
+          }
+          if (turn === 1) {
+            await writeFile(join(root, "src/finding-1.ts"), "checks guard");
+            completePatch(output);
+          } else if (turn === 2) {
+            completePatch(output, { status: "no_change", files: [] });
+          } else {
+            await writeFile(join(root, "unrelated.ts"), "new guard");
+            completePatch(output, { files: ["unrelated.ts"] });
           }
           return 0;
         },
@@ -2708,6 +2675,16 @@ const runGitRepositoryCommand: typeof runRepositoryCommand = (
 ) => {
   expect(command).toBe("git");
   return runRepositoryCommand(command, ...args);
+};
+
+const localPublication: typeof runRepositoryCommand = async (
+  cmd,
+  args,
+  ...rest
+) => {
+  if (cmd === "gh")
+    return args[1] === "list" ? "[]" : "https://example.invalid/review";
+  return runGitRepositoryCommand(cmd, args, ...rest);
 };
 
 describe("supplied patch integrity", () => {
