@@ -160,6 +160,94 @@ test("rollout ownership, response receipts and late legacy classifications match
       updated,
     );
   }
+  const turn = (id: string, events: string[], time = start) => [
+    task(id, "task_started", time),
+    ...events,
+    task(id, "task_complete", time),
+  ];
+  // A receipt-only turn contributes to the next cumulative counter even
+  // when the scan window begins after the response.
+  const first = usage(10, 3, 2);
+  const second = { ...usage(40, 8, 7), output_tokens: 4, total_tokens: 44 };
+  for (const time of [start, before]) {
+    await check(
+      [
+        meta,
+        ...turn("one", [receipt("one", { usage: first }, time)], time),
+        ...turn("two", [counter(second)]),
+      ],
+      time === start ? tokens(40, 4, 44, 8, 7) : tokens(30, 2, 32, 5, 5),
+    );
+  }
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: usage(10) }, before)], before),
+      ...turn("two", [counter(second)]),
+    ],
+    unreported(tokens(30, 2, 32, 8, 7)),
+    ["token_breakdown_unavailable"],
+  );
+
+  // A larger fresh counter can also exclude the previous response.
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: first })]),
+      ...turn("two", [
+        event("event_msg", {
+          type: "token_count",
+          info: { total_token_usage: second, last_token_usage: second },
+        }),
+      ]),
+    ],
+    tokens(50, 6, 56, 11, 9),
+  );
+
+  // Counter resets and compaction can make thread totals diverge.
+  const pair = [
+    counter(first),
+    receipt("two", {
+      usage: first,
+      thread_token_usage: {
+        ...usage(50, 11, 9),
+        output_tokens: 6,
+        total_tokens: 56,
+      },
+    }),
+  ];
+  for (const events of [pair, pair.toReversed()]) {
+    await check(
+      [
+        meta,
+        ...turn("one", [counter(second)]),
+        ...turn("two", events),
+        ...turn("three", [counter(second)]),
+      ],
+      tokens(80, 8, 88, 16, 14),
+    );
+  }
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(first)]),
+      ...turn("two", [
+        receipt("two", { usage: first }),
+        event("compacted", { compaction_response_id: "two" }),
+      ]),
+      ...turn("three", [counter(second)]),
+    ],
+    tokens(50, 6, 56, 11, 9),
+  );
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: second })]),
+      ...turn("two", [counter(first)]),
+    ],
+    tokens(50, 6, 56, 11, 9),
+  );
+
   await check(["[]\n", task(later), counter(usage(10))], empty, [
     "thread_identity_mismatch",
   ]);
