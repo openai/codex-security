@@ -12,6 +12,42 @@ import {
   validateSarifRun,
 } from "../src/scanner-import.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { normalizeGitHubCodeScanningAlerts } from "../src/github-findings.js";
+import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
+import { normalizeWizJson } from "../src/wiz-findings.js";
+import { importedAlert } from "./support/github-import-fixtures.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+
+test("readers with custom row exclusions stop when retaining evidence exhausts the stack", () => {
+  const overflow = new RangeError("Maximum call stack size exceeded");
+  const nested = {
+    get value() {
+      throw overflow;
+    },
+  };
+  const alert = { ...importedAlert("refs/heads/other"), nested };
+  expect(() =>
+    normalizeGitHubCodeScanningAlerts([importedAlert(), alert], "local"),
+  ).toThrow(overflow);
+
+  const evidence = { title: "Synthetic", severity: "high" };
+  const rows = [
+    { source_finding_id: "first", evidence },
+    {
+      source_finding_id: "second",
+      evidence: { ...evidence, source_data: { nested } },
+    },
+  ];
+  expect(() => normalizeWizJson(rows, "local")).toThrow(overflow);
+
+  const input = opengrepJson();
+  const other = { ...input.results[0]!, check_id: "example.other", nested };
+  input.results.push(other);
+  const options = { sourceRepositoryUrl: "https://github.com/example/project" };
+  expect(() => normalizeOpenGrepFindings(input, options, "local")).toThrow(
+    overflow,
+  );
+});
 
 test("scanner readers detect gzip by content and preserve BOM handling", async () => {
   await using root = await scopedTemporaryDirectory("scanner-report-");

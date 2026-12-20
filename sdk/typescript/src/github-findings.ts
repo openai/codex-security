@@ -18,6 +18,7 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
+  exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
   scannerSeverity,
@@ -367,7 +368,7 @@ function normalizeRecords(
       result.excluded.push({
         position: index + 1,
         source_finding_id: text(url),
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }

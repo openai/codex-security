@@ -702,7 +702,7 @@ export function resolveSarifResult(context: SarifContext, result: SarifObject) {
   };
 }
 
-function exclusionReason(error: unknown): string {
+export function exclusionReason(error: unknown): string {
   // Cloning or serializing nested evidence can run out of stack at different
   // rows on retry. Abort the import before it can save a partial batch.
   if (
