@@ -2064,6 +2064,21 @@ test("the planning catalog uses the selected model identity and excludes the che
   }
 });
 
+async function expectReviewerMatches(
+  input: Parameters<typeof matchScanFindingsInternal>[0],
+  matches: ReturnType<typeof confirmedGroup>[],
+) {
+  const result = await matchScanFindingsInternal(
+    input,
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(result.matches).toEqual(matches);
+}
+
 test("keeps separate lead callers when reviewers swap sites", async () => {
   const site = (occurrenceId: string, findingId: string, path: string) => ({
     occurrenceId,
@@ -2083,76 +2098,49 @@ test("keeps separate lead callers when reviewers swap sites", async () => {
     confirmedGroup(["old-avatar"], ["new-avatar"], "Same avatar control"),
     confirmedGroup(["old-invoice"], ["new-invoice"], "Same invoice control"),
   ];
-  const result = await matchScanFindingsInternal(
-    { before, after },
-    {},
-    {
-      surface: "sdk",
-      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
-    },
-  );
-  expect(result.matches).toEqual(matches);
+  await expectReviewerMatches({ before, after }, matches);
 
-  const switched = await matchScanFindingsInternal(
-    {
-      before,
-      after: after.map((row, index) => ({
-        ...row,
-        locations: before[index]!.locations,
-      })),
-      knownFindingGroups: [["shared", "avatar", "invoice"]],
-    },
-    {},
-    {
-      surface: "sdk",
-      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
-    },
+  const knownFindingGroups = [["shared", "avatar", "invoice"]];
+  const swapped = after.map((row, index) => ({
+    ...row,
+    locations: before[index]!.locations,
+  }));
+  await expectReviewerMatches(
+    { before, after: swapped, knownFindingGroups },
+    matches,
   );
-  expect(switched.matches).toEqual(matches);
-
-  const repeated = [
-    confirmedGroup(["old-avatar", "new-avatar"], ["last-avatar"], "Avatar"),
-    confirmedGroup(["old-invoice", "new-invoice"], ["last-invoice"], "Invoice"),
-  ];
-  const historicalSwap = await matchScanFindingsInternal(
+  await expectReviewerMatches(
     {
-      before: [
-        ...before,
-        ...after.map((row, index) => ({
-          ...row,
-          locations: before[index]!.locations,
-        })),
-      ],
+      before: [...before, ...swapped],
       after: before.map((row) => ({
         ...row,
         occurrenceId: row.occurrenceId.replace("old", "last"),
       })),
-      knownFindingGroups: [["shared", "avatar", "invoice"]],
+      knownFindingGroups,
     },
-    {},
-    {
-      surface: "sdk",
-      compareCatalogue: async () =>
-        JSON.stringify({ matches: repeated, uncertain: [] }),
-    },
+    [
+      confirmedGroup(["old-avatar", "new-avatar"], ["last-avatar"], "Avatar"),
+      confirmedGroup(
+        ["old-invoice", "new-invoice"],
+        ["last-invoice"],
+        "Invoice",
+      ),
+    ],
   );
-  expect(historicalSwap.matches).toEqual(repeated);
 
   // Later Standard reports may cite the same primary control but two callers.
   const control = { path: "shared.ts", startLine: 10 };
   before[0]!.locations.unshift(control);
   after[0]!.locations.unshift(control);
-  const historical = await matchScanFindingsInternal(
+  await expectReviewerMatches(
     {
       before: [before[0]!],
       after: [after[0]!],
-      knownFindingGroups: [["shared", "avatar", "invoice"]],
+      knownFindingGroups,
       knownLeadIds: ["invoice"],
     },
-    {},
-    { surface: "sdk", compareCatalogue: async () => JSON.stringify(noMatches) },
+    [],
   );
-  expect(historical.matches).toEqual([]);
 });
 
 test("a new lead can explicitly match earlier Standard sites", async () => {
@@ -2161,10 +2149,7 @@ test("a new lead can explicitly match earlier Standard sites", async () => {
     findingId: "standard",
     locations: [{ path: "request.ts", startLine: n }],
   });
-  const matches = [
-    confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller"),
-  ];
-  const result = await matchScanFindingsInternal(
+  await expectReviewerMatches(
     {
       before: [row(1), row(2)],
       after: [
@@ -2175,11 +2160,6 @@ test("a new lead can explicitly match earlier Standard sites", async () => {
         },
       ],
     },
-    {},
-    {
-      surface: "sdk",
-      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
-    },
+    [confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller")],
   );
-  expect(result.matches).toEqual(matches);
 });
