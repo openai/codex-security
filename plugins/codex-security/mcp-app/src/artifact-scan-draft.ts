@@ -1942,7 +1942,7 @@ function carriesCandidate(row: JsonObject) {
   return "candidateId" in row || "candidate" in row || "finding" in row;
 }
 
-function genericDeferred(row: JsonObject): boolean {
+export function genericDeferred(row: JsonObject): boolean {
   return (
     typeof row.candidateId !== "string" &&
     !("candidate" in row) &&
@@ -2340,7 +2340,7 @@ async function readSavedCheckpoints(
   return checkpoints;
 }
 
-function scanDraftCheckpointName(input: JsonObject): string {
+export function scanDraftCheckpointName(input: JsonObject): string {
   const { handoffClaimToken: _claim, ...snapshot } = input;
   return sha256Text(JSON.stringify(snapshot)) + ".json";
 }
