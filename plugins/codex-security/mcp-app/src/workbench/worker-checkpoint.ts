@@ -268,6 +268,15 @@ export function selectWorkerCheckpoint(
   }
   let history;
   if (deadline) {
+    // Before adding the head, selected drafts are strictly older. Don't
+    // replay a tied copy of one as a new decision after the head.
+    const repeated =
+      stale &&
+      result.observedAtNs === head?.observedAtNs &&
+      priorDrafts.some(
+        (draft) =>
+          !draft.unselected && isDeepStrictEqual(draft.value, result.value),
+      );
     if (checkpoint)
       priorDrafts.push({
         ...checkpoint,
@@ -275,19 +284,6 @@ export function selectWorkerCheckpoint(
       });
     // A copy of the selected checkpoint is the same decision. Replaying
     // it at a later timestamp can erase work saved after head selection.
-    // A tied result that repeats an older selected checkpoint is already
-    // in the history. A distinct final result may still add new decisions.
-    const repeated =
-      stale &&
-      result &&
-      head &&
-      result.observedAtNs === head.observedAtNs &&
-      priorDrafts.some(
-        (item) =>
-          !item.unselected &&
-          item.observedAtNs !== head.observedAtNs &&
-          isDeepStrictEqual(item.value, result.value),
-      );
     if (
       result &&
       !repeated &&
