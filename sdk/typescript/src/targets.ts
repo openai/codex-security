@@ -7,7 +7,6 @@ import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants, realpathSync, type Stats } from "node:fs";
 import {
-  copyFile,
   lstat,
   mkdtemp,
   readdir,
@@ -878,8 +877,8 @@ async function requireCleanWorktree(
         : "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
   }
-  if (tracked.some((entry) => entry.startsWith("h "))) {
-    await verifyAssumedUnchangedFiles(repository, signal, publishedRevision);
+  if (publishedRevision || tracked.some((entry) => entry.startsWith("h "))) {
+    await verifyTrackedFiles(repository, signal, publishedRevision);
   }
   for (const entry of tracked) {
     if (!/^\S 160000 /u.test(entry)) continue;
@@ -938,37 +937,38 @@ export async function requireCleanSubmodule(
   await requireCleanWorktree(child, signal, commit);
 }
 
-async function verifyAssumedUnchangedFiles(
+async function verifyTrackedFiles(
   repository: string,
   signal?: AbortSignal,
   publishedRevision?: string,
 ): Promise<void> {
-  const index = await gitOutput(
-    repository,
-    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    signal,
-  );
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-git-index-"),
   );
-  const copy = join(directory, "index");
   try {
-    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
-    await copyFile(index, copy);
-    await gitOutput(
-      repository,
-      [
-        "-c",
-        `core.hooksPath=${directory}`,
-        "-c",
-        "core.splitIndex=false",
-        "update-index",
-        "--really-refresh",
-      ],
-      signal,
-      { overrides: { GIT_INDEX_FILE: copy } },
-    );
+    // Copying the index also copies its stat cache. Even --really-refresh
+    // can then miss an equal-sized edit with a preserved timestamp.
+    const run = (args: string[]) =>
+      gitOutput(
+        repository,
+        [
+          "--no-replace-objects",
+          "-c",
+          `core.hooksPath=${directory}`,
+          "-c",
+          "core.splitIndex=false",
+          ...args,
+        ],
+        signal,
+        { overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+      );
+    await run([
+      "read-tree",
+      "--no-sparse-checkout",
+      publishedRevision ?? "HEAD",
+    ]);
+    await run(["update-index", "--really-refresh"]);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
       throw new InvalidTargetError(

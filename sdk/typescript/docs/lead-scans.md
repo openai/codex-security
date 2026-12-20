@@ -54,9 +54,10 @@ own SARIF citation. For example, one matched CVE plus a Standard finding
 doesn't start this review unless another SARIF result is available.
 
 When a cited result identifies source locations in the checkout, the
-chain's code evidence must overlap at least one of them. This check
-skips OSV package inventory locations and results without a usable source
-location.
+chain's code evidence must overlap at least one of them. OSV package
+inventory locations and unresolved source locations need no overlap.
+For a chain with source locations, the reviewer must correct code evidence
+that names a missing file or a line past the end of a readable file.
 
 If the review is interrupted, the earlier findings stay saved and the
 report marks lead review incomplete.

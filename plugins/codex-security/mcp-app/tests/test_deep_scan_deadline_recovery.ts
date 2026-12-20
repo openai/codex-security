@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, utimes, writeFile } from "node:fs/promises";
+import { readdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -195,7 +195,11 @@ for (const reduced of [true, false]) {
         scanId: f.scanId,
         complete: reduced,
         findings: [candidate("earlier")],
-        reviewState: { surfaces: [decision("closed"), decision("unverified")] },
+        threatModel: { summary: "Selected model" },
+        reviewState: {
+          surfaces: [decision("closed"), decision("unverified")],
+          deferred: [{ id: "verify", reason: "Verify the selected caller." }],
+        },
       };
       await writeWorkerCheckpoint(w.output, JSON.stringify(selected));
       const head = join(w.output, "checkpoint-head.json");
@@ -204,6 +208,7 @@ for (const reduced of [true, false]) {
         scanId: f.scanId,
         complete: true,
         findings: ["pending", "closed", "unverified"].map(candidate),
+        threatModel: { summary: "Pending model" },
         reviewState: {
           surfaces: [
             decision("earlier"),
@@ -212,7 +217,7 @@ for (const reduced of [true, false]) {
               candidateId: "closed",
             },
           ],
-          deferred: [],
+          deferred: [{ id: "verify", reason: "Check a different caller." }],
           explicitExclusions: [],
         },
       };
@@ -237,7 +242,8 @@ for (const reduced of [true, false]) {
         await utimes(result, 101, 101);
         await utimes(path, 101, 101);
       }
-      const { findings, review } = await f.finish();
+      const { findings, review, threatModel } = await f.finish();
+      assert.equal(threatModel.summary, "Selected model");
       assert.deepEqual(
         findings.map((item) => item.identity.anchor).sort(),
         reduced
@@ -250,6 +256,12 @@ for (const reduced of [true, false]) {
             row.candidateId,
             row.disposition,
           ],
+        ),
+      );
+      assert.ok(
+        review.deferred.some(
+          (row: { reason: string }) =>
+            row.reason === "Verify the selected caller.",
         ),
       );
       assert.equal(decisions.get("closed"), "rejected");
@@ -807,6 +819,12 @@ for (const [reason, correction, reduced, terminal = false] of [
     true,
     true,
   ],
+  [
+    "a missing receipt",
+    { receiptRefs: ["artifacts/missing.txt"] },
+    false,
+    true,
+  ],
   ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
   [
     "a missing receipt after reduction",
@@ -1112,5 +1130,110 @@ test(
       );
       assert.deepEqual(task.surfaceIds, [w.id + "/api"]);
     }
+  },
+);
+
+test(
+  "A worker interrupted during an atomic checkpoint write retains the previous draft",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("interrupted");
+    await w.checkpoint([finding("earlier", "fixture.py")]);
+    await writePrivateFile(
+      join(w.output, "checkpoints", ".interrupted.tmp"),
+      '{"scanId":',
+    );
+    const { findings } = await f.finish();
+    assert.deepEqual(
+      findings.map((row) => row.identity.anchor),
+      ["earlier"],
+    );
+  },
+);
+
+for (const selected of [true, false]) {
+  test(
+    `Interrupted worker observations retain independent findings ${selected ? "without reversing the selected decisions" : "before a head is selected"}`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, selected);
+      const w = await f.worker("interrupted");
+      const rejected = (candidateId: string) => ({
+        ...apiSurface("rejected", []),
+        candidateId,
+      });
+      if (selected) {
+        await w.result(true, [candidate("approved")], {
+          surfaces: [rejected("withdrawn")],
+        });
+        await utimes(join(w.output, "result.json"), 1, 1);
+        // A later partial observation does not have to repeat decisions.
+        await w.checkpoint([candidate("middle")]);
+        await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
+      }
+      const { saveScanDraftCheckpoint } = await importSource(
+        "src/artifact-scan-draft.ts",
+      );
+      const raw = (ids: string[], rejections: string[]) =>
+        saveScanDraftCheckpoint(
+          { root: w.output, layout: "worker" },
+          {
+            scanId: f.scanId,
+            complete: true,
+            findings: ids.map(candidate),
+            reviewState: {
+              surfaces: rejections.map(rejected),
+              deferred: [],
+              explicitExclusions: [],
+            },
+          },
+          false,
+        );
+      await raw(["first"], selected ? ["approved"] : []);
+      if (selected) {
+        // Rapid writes can tie even with nanosecond file timestamps.
+        const dir = join(w.output, "checkpoints");
+        for (const name of await readdir(dir))
+          await utimes(join(dir, name), 2, 2);
+      }
+      await raw(selected ? ["withdrawn", "second"] : ["second"], []);
+      const { findings } = await f.finish();
+      assert.deepEqual(
+        findings.map((row) => row.identity.anchor).sort(),
+        selected
+          ? ["approved", "first", "middle", "parent", "second"]
+          : ["first", "second"],
+      );
+    },
+  );
+}
+
+test(
+  "A deadline keeps distinct tasks for the same candidate across checkpoints",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("tasks");
+    const tasks = ["caller", "sink"].map((id) => ({
+      id,
+      candidateId: "candidate",
+      reason: "Check " + id,
+    }));
+    await w.checkpoint([], { deferred: tasks.slice(0, 1) });
+    await w.checkpoint([], {
+      deferred: [
+        ...tasks,
+        { candidateId: "candidate", reason: "Check context" },
+      ],
+    });
+    const { review } = await f.finish();
+    assert.deepEqual(
+      review.deferred
+        .filter((row: { workerId: string }) => row.workerId === w.id)
+        .map((row: { reason: string }) => row.reason)
+        .sort(),
+      ["Check caller", "Check context", "Check sink"],
+    );
   },
 );

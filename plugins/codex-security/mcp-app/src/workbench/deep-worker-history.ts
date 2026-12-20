@@ -4,8 +4,6 @@ import {
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
-  preserveWorkerDecisions,
-  type WorkerDecisions,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
 import { invalidDisposition } from "./worker-review";
@@ -27,12 +25,8 @@ function rows(value: unknown): Fields[] {
 }
 
 function sameTask(a: Fields, b: Fields) {
-  return (
-    !!(
-      (a.id && a.id === b.id) ||
-      (a.candidateId && a.candidateId === b.candidateId)
-    ) || isDeepStrictEqual(a, b)
-  );
+  // One candidate can have multiple independent tasks.
+  return a.id && b.id ? a.id === b.id : isDeepStrictEqual(a, b);
 }
 
 export function deadlineHistory(
@@ -120,9 +114,9 @@ export function readWorkerDraft(
   // Remember which observation each task linked to before assigning unique IDs.
   const latest = new Map<string, number>();
   const links = new Map<Fields, (number | undefined)[]>();
-  let selectedRows: Fields[] = [];
+  const selectedRows = new Set<Fields>();
   for (const { complete, review, source, updates, unselected } of history) {
-    if (!unselected) selectedRows = updates;
+    if (!unselected) for (const row of updates) selectedRows.add(row);
     for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
@@ -136,7 +130,7 @@ export function readWorkerDraft(
       if (
         unselected &&
         prior?.candidateId &&
-        selectedRows.includes(prior) &&
+        selectedRows.has(prior) &&
         (closesCandidate(prior) || prior.disposition === "reported")
       )
         continue;
@@ -149,10 +143,11 @@ export function readWorkerDraft(
           row.surfaceIds.map((id) => latest.get(id)),
         );
       const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
+      if (unselected && closed >= 0) continue;
       if (closed >= 0) resolvedDeferred.splice(closed, 1);
       const previous = deferred.findIndex((item) => sameTask(item, row));
       if (previous < 0) deferred.push(row);
-      else deferred[previous] = row;
+      else if (!unselected) deferred[previous] = row;
     }
     if (complete)
       for (const row of rows(review.resolvedDeferred)) {
@@ -196,7 +191,9 @@ export function readWorkerDraft(
   const pending = new Set(
     deferred.map((row) => row.candidateId).filter(Boolean),
   );
-  let selected: WorkerDecisions | undefined;
+  // A partial head or result need not repeat earlier decisions.
+  const recovering = history.some((item) => item.unselected);
+  const decisions = new Map<string, "reported" | "closed">();
   for (const {
     complete,
     findings: reported,
@@ -216,13 +213,8 @@ export function readWorkerDraft(
           : rows(prepare({ surfaces: [row] }, true)?.surfaces)[0];
       if (checked && closesCandidate(checked)) rejections.push(checked);
     }
-    const input = {
-      findings: rows(reported),
-      reviewState: { surfaces: rejections },
-    };
-    if (!unselected) selected = input;
-    else if (selected) preserveWorkerDecisions(selected, [{ input }]);
-    const current = input.findings;
+    const protect = recovering && !unselected;
+    const current = rows(reported);
     if (
       complete &&
       Array.isArray(reported) &&
@@ -238,17 +230,27 @@ export function readWorkerDraft(
           .filter(Boolean),
       );
       findings = findings.filter((item) => named.has(findingCandidateId(item)));
+      for (const id of decisions.keys())
+        if (!named.has(id)) decisions.set(id, "closed");
     }
     // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
       const id = findingCandidateId(row);
+      if (unselected && id && decisions.get(id) === "closed") continue;
       if (pending.has(id) && validFinding(row)) settled.add(id);
       const finding = retainedFinding(row, "");
+      if (protect && id && validFinding(finding)) decisions.set(id, "reported");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }
     for (const row of rejections) {
-      if (!closesCandidate(row)) continue;
+      const id = row.candidateId;
+      if (typeof id !== "string") continue;
+      if (unselected && decisions.get(id) === "reported") {
+        row.disposition = "needs_follow_up";
+        continue;
+      }
+      if (protect) decisions.set(id, "closed");
       findings = findings.filter(
         (item) => findingCandidateId(item) !== row.candidateId,
       );

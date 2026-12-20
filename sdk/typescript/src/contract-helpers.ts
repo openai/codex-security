@@ -63,6 +63,10 @@ export interface ContractHelpers {
     contents: Uint8Array,
   ): Promise<void>;
   parseCurrentFindings(input: unknown): ParsedFinding[];
+  sourceReferenceWarnings(
+    root: string,
+    findings: Pick<ParsedFinding, "locations" | "codeEvidence">[],
+  ): Promise<string[]>;
   chainReferences(finding: ParsedFinding): readonly object[];
   parseCanonicalScanDraft(input: {
     scanId?: string;

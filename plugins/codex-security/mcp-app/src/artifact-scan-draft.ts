@@ -700,7 +700,7 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
-function candidateDisposition<T extends JsonObject>(
+function candidateDisposition<T extends DraftSurface>(
   surface: T,
 ): surface is T & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
@@ -1139,17 +1139,12 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
-export type WorkerDecisions = {
-  findings: JsonObject[];
-  reviewState: { surfaces: JsonObject[] };
-};
-
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
-export function preserveWorkerDecisions(
-  accepted: WorkerDecisions,
-  saved: { input: WorkerDecisions }[],
+function preserveWorkerDecisions(
+  accepted: CanonicalDraft,
+  saved: SavedScanDraft[],
 ) {
   const reported = new Set(accepted.findings.map(findingCandidateId));
   const rejected = new Set(
@@ -3986,13 +3981,18 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const identifier = value
-    .normalize("NFKD")
+  const text = value.normalize("NFKD");
+  const identifier = text
     .replace(/[\u0300-\u036f]/gu, "")
     .toLowerCase()
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  return identifier || fallback;
+  // The ASCII slug drops letters from other scripts. Digest them so separate
+  // findings do not share an ID or take one from their position in the list.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  // A combining mark can distinguish two letters, and a slash two route names.
+  const digest = sha256Text(text.trim().toLowerCase());
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {

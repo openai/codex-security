@@ -3734,7 +3734,8 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
-Multi-pass snapshots and patch application honor Git's `core.autocrlf` setting.
+Multi-pass snapshots, role checkouts and patch application honor Git's
+`core.autocrlf` setting. Changing it starts a new checkpoint.
 Publication snapshots and checks for an existing fix use Git LFS pointer
 identities for tracked assets when the checkout uses the standard LFS filter.
 An unchanged hydrated asset stays on disk. The publication review sees its

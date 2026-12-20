@@ -33,6 +33,7 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
+  autocrlf?: string;
   submodules?: SubmoduleSnapshot;
   dispatch?: {
     resume: boolean;
@@ -353,6 +354,8 @@ export async function checkout(
       "--template=",
       `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
     );
+    if (source.autocrlf)
+      await command("config", "core.autocrlf", source.autocrlf);
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
   }
 

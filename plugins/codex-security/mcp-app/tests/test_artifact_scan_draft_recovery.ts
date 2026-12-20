@@ -744,7 +744,7 @@ test("title, candidate and sibling metadata generate stable valid semantic ident
       saved.findings.map((row: FixtureFinding) => row.identity),
       [
         { anchor: "resume-review" },
-        { anchor: "finding-2" },
+        { anchor: "finding-b16cf917405dd423" },
         { anchor: "source-id", instance: "9valid._/instance" },
         { anchor: "fallback", instance: "finding-4" },
       ],

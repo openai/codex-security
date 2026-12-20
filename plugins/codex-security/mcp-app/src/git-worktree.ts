@@ -159,8 +159,9 @@ function compareLfs() {
       // LFS pointer files are shorter than 1024 bytes.
       if (size < 1024) text += packet.toString("latin1");
     }
+    // Git LFS passes readable pointers through with their original line endings.
     const pointer =
-      /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\n(?:ext-[ -~]+\n)*oid sha256:[0-9a-f]{64}\nsize [0-9]+\n$/;
+      /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\r?\n(?:ext-[ -~]+\r?\n)*oid sha256:[0-9a-f]{64}\r?\nsize [0-9]+(?:\r?\n)?$/;
     send("status=success\n");
     if (!size) send();
     else if (size < 1024 && pointer.test(text)) send(text);
