@@ -1451,6 +1451,40 @@ test.each([
   },
 );
 
+test.skipIf(process.platform === "win32")(
+  "multi-pass verifies a symbolic link replacing a tracked directory",
+  async () => {
+    const f = await fixture();
+    const path = join(f.repository, "legacy");
+    await mkdir(path);
+    await writeFile(join(path, "handler"), "old\n");
+    git(f.repository, "add", ".");
+    git(f.repository, "commit", "-qm", "Track legacy handler");
+    f.script.apply = async (directory) => {
+      await writeFile(join(directory, "value"), "fix\n");
+      await rm(join(directory, "legacy"), { recursive: true });
+      await symlink("value", join(directory, "legacy"));
+    };
+    const { exitCode, stderr, result } = await f.cli();
+    expect(exitCode, stderr).toBe(0);
+    expect(result.applied).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("fix\n");
+  },
+);
+
+test("multi-pass preserves a leading U+FEFF in the first new path", async () => {
+  const f = await fixture();
+  const path = "\uFEFFnotes";
+  f.script.apply = async (directory) => {
+    await writeFile(join(directory, "value"), "fix\n");
+    await writeFile(join(directory, path), "notes\n");
+  };
+  const { exitCode, stderr, result } = await f.cli();
+  expect(exitCode, stderr).toBe(0);
+  expect(result.files).toContain(path);
+  expect(await readFile(join(f.repository, path), "utf8")).toBe("notes\n");
+});
+
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
   const outside = await fixtures.temporaryDirectory();

@@ -106,16 +106,22 @@ export async function checkPatchDirectories(
   repository: string,
   numstat: string,
 ) {
-  const paths: string[] = [];
+  const paths = new Set<string>();
   for (const row of numstat.split("\0")) {
     if (!row) continue;
     const [, , ...name] = row.split("\t");
-    const path = name.join("\t");
-    paths.push(path);
-    let directory = repository;
+    paths.add(name.join("\t"));
+  }
+  for (const path of paths) {
+    let parent = "";
     for (const part of path.split("/").slice(0, -1)) {
-      directory = join(directory, part);
-      const entry = await lstat(directory).catch(nullIfMissingFile);
+      parent = parent ? parent + "/" + part : part;
+      // git add on a replaced directory already covers deleted children.
+      // Naming them again after a symlink replaces it would cross the link.
+      if (paths.has(parent)) paths.delete(path);
+      const entry = await lstat(join(repository, parent)).catch(
+        nullIfMissingFile,
+      );
       if (entry?.isSymbolicLink())
         throw new CodexSecurityError(
           "Patch destination crosses a symbolic link.",
@@ -123,7 +129,7 @@ export async function checkPatchDirectories(
       if (!entry?.isDirectory()) break;
     }
   }
-  return paths;
+  return [...paths];
 }
 
 // The private index agrees with both trees outside the patch. Refresh only
