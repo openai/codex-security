@@ -66,18 +66,31 @@ test("resuming a dependency scan requires a chain verdict before sealing and pre
   ];
   draft.scan.reviewState.explicitExclusions = [];
   draft.scan.reviewState.deferred = tasks;
+  const index = join(scanDir, "dependency-review/index.json");
+  await writePrivateFile(
+    index,
+    JSON.stringify({
+      index: [{ key: "PyPI:codec" }],
+      warnings: ["npm: Could not load OSV advisories (HTTP 503)."],
+    }),
+  );
   await writeJson(manifest, draft);
   await finish();
   const sealed = await readFile(manifest);
   const reportPath = join(scanDir, "report.md");
+  await unlink(index);
   await unlink(reportPath);
   await finish();
   assert.deepEqual(await readFile(manifest), sealed);
-  const review = (await readJson(manifest)).scan.extensions
-    .dependencyChainReview;
-  assert.equal(review.disposition, "needs_follow_up");
+  const { extensions, warnings } = (await readJson(manifest)).scan;
+  assert.equal(extensions.dependencyChainReview.disposition, "needs_follow_up");
   const report = await readFile(reportPath, "utf8");
+  const gap = warnings.find((s: string) =>
+    s.includes("dependency-review/index.json"),
+  );
+  assert.ok(gap);
   for (const detail of [
+    gap,
     "rejected",
     notes,
     "upload-chain",

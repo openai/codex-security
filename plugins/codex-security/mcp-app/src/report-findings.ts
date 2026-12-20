@@ -1,5 +1,4 @@
-export { usesDeepPresentation } from "./contract-values";
-import { explicitCandidateId } from "./contract-values";
+import { explicitCandidateId, hasRequiredFindingText } from "./contract-values";
 import { mergeCauses, nonblank } from "./finding-evidence";
 import type { Finding, FindingLocation } from "./models";
 import { asRecord, isRecord, stringValues } from "./record";
@@ -22,6 +21,23 @@ import {
   strings,
   text,
 } from "./report-format";
+
+// Standard findings keep provenance.candidateId; only Deep Scan child metadata
+// selects grouped report rows. CSV exports also treat candidate IDs as deep.
+export function usesDeepPresentation(
+  mode: string,
+  findings: readonly Finding[],
+) {
+  return (
+    mode === "deep_repository" ||
+    (mode === "scoped_path" &&
+      findings.some(
+        (f) =>
+          hasRequiredFindingText(f.extensions?.candidateId) ||
+          hasRequiredFindingText(f.extensions?.reportId),
+      ))
+  );
+}
 
 type Fields = Record<string, unknown>;
 
