@@ -13,6 +13,7 @@ import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
 import {
+  gitMarkerRoot,
   pathAncestors,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
@@ -27,6 +28,7 @@ import {
   pythonUtf8Environment,
   resolvePluginPython,
   runWorkbench,
+  validateDirectoryLinks,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -355,9 +357,12 @@ export async function resolveArtifactExportOutput(
             basename(arguments_.output),
           );
   if (arguments_.output !== "-") {
-    const canonicalCurrent = await realpath(currentDirectory).catch(
+    const current = await realpath(currentDirectory).catch(
       () => currentDirectory,
     );
+    const checkout =
+      (await gitMarkerRoot(current, arguments_.signal, "outermost", true)) ??
+      current;
     let traversedSymlink = false;
     let expectedOutput: string | undefined;
     for (const directory of pathAncestors(dirname(arguments_.output))) {
@@ -368,8 +373,8 @@ export async function resolveArtifactExportOutput(
         },
       );
       const canonicalDirectory =
-        relative(currentDirectory, directory) === ""
-          ? canonicalCurrent
+        relative(checkout, directory) === ""
+          ? checkout
           : metadata === undefined
             ? undefined
             : await nativeRealpath(directory);
@@ -379,9 +384,9 @@ export async function resolveArtifactExportOutput(
           relative(directory, arguments_.output),
         );
         if (
-          isWithin(canonicalCurrent, canonicalDirectory) &&
+          isWithin(checkout, canonicalDirectory) &&
           (traversedSymlink ||
-            !isWithin(canonicalCurrent, outputPath) ||
+            !isWithin(checkout, outputPath) ||
             relative(expectedOutput, outputPath) !== "")
         ) {
           throw new CodexSecurityError(
@@ -392,8 +397,15 @@ export async function resolveArtifactExportOutput(
       // An external alias may select the repository, but links below it are
       // repository-owned. Check ancestors before counting the current link.
       traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
-      if (relative(currentDirectory, directory) === "") break;
+      if (relative(checkout, directory) === "") break;
     }
+    if (traversedSymlink)
+      await validateDirectoryLinks(arguments_.output, (link) => {
+        if (isWithin(checkout, link))
+          throw new CodexSecurityError(
+            "The export output path cannot traverse a repository symlink.",
+          );
+      });
   }
   return {
     ...arguments_,
