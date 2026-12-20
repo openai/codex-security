@@ -128,11 +128,16 @@ function hasVeracodeRow(row: unknown): boolean {
   );
 }
 
+export function hasVeracodeApplicationPath(url: unknown): boolean {
+  return (
+    typeof url === "string" &&
+    applicationPath.test(URL.parse(url)?.pathname ?? "")
+  );
+}
+
 function hasVeracodeEvidence(data: unknown, id: string): boolean {
   if (!isRecord(data)) return false;
-  const application =
-    typeof data["applicationUrl"] === "string" &&
-    applicationPath.test(URL.parse(data["applicationUrl"])?.pathname ?? "");
+  const application = hasVeracodeApplicationPath(data["applicationUrl"]);
   const repository = "sourceRepositoryUrl" in data;
   const row = hasVeracodeRow(data["row"]);
   // Other providers can retain a raw vendor row or choose any occurrence ID.
