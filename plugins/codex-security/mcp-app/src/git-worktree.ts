@@ -9,42 +9,38 @@ export function worktreeConfig(args: readonly string[]) {
     return;
   const prefix = args.slice(0, i);
   return {
-    // All callers set core.fsmonitor=false. Include it so --get-regexp
-    // succeeds even in a checkout with no filter commands. Match only the
-    // prefix here. A locale-aware Git regex can skip undecodable driver names.
-    query: [
-      ...prefix,
-      "config",
-      "--null",
-      "--get-regexp",
-      "^(core\\.fsmonitor$|filter\\.)",
-    ],
+    // Match only the prefix so Git cannot skip undecodable driver names.
+    query: [...prefix, ...filterQuery("filter\\.")],
     command: (config: Buffer) => [
       ...prefix,
-      ...worktreeOptions(config, args[i]!),
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...filterOptions(config, args[i] === "apply" ? "apply" : "compare"),
       ...args.slice(i),
     ],
   };
 }
 
-type Filter = { clean?: string; process?: string; smudge?: string };
+// Callers set core.fsmonitor=false. Matching it lets --get-regexp succeed
+// even when no filter is configured.
+function filterQuery(pattern: string) {
+  const keys = `^(core\\.fsmonitor$|${pattern})`;
+  return ["config", "--null", "--get-regexp", keys];
+}
 
 export const lfsSnapshot = {
   query: [
     "-c",
     "core.fsmonitor=false",
-    "config",
-    "--null",
-    "--get-regexp",
-    "^(core\\.fsmonitor$|filter\\.lfs\\.(clean|process)$)",
+    ...filterQuery("filter\\.lfs\\.(clean|process)$"),
   ],
-  options: (config: string) => worktreeOptions(Buffer.from(config), "snapshot"),
+  options: (config: string) => filterOptions(Buffer.from(config), "snapshot"),
 };
 
-function worktreeOptions(config: Buffer, operation: string) {
-  const writesFiles = operation === "apply";
-  const options =
-    operation === "snapshot" ? [] : ["-c", "core.hooksPath=/dev/null"];
+type Filter = { clean?: string; process?: string; smudge?: string };
+
+function filterOptions(config: Buffer, mode: "compare" | "apply" | "snapshot") {
+  const options: string[] = [];
   const commands = new Map<string, Filter>();
   for (const record of config.toString("latin1").split("\0")) {
     const split = record.indexOf("\n");
@@ -63,20 +59,20 @@ function worktreeOptions(config: Buffer, operation: string) {
   for (const [name, filter] of commands) {
     // Compare stale LFS files without running a checkout's filter commands.
     const lfs =
-      !writesFiles &&
+      mode !== "apply" &&
       name === "filter.lfs" &&
       filter.clean === "git-lfs clean -- %f" &&
       (!filter.process ||
         filter.process === "git-lfs filter-process" ||
         filter.process === "git-lfs filter-process --skip");
     // Private snapshots have no configured commands to disable.
-    if (operation === "snapshot" && !lfs) continue;
-    const process = lfs ? lfsComparison() : "";
-    for (const setting of ["clean=", "process=" + process, "smudge="])
+    if (mode === "snapshot" && !lfs) continue;
+    const replacement = lfs ? lfsComparison() : "";
+    for (const setting of ["clean=", "process=" + replacement, "smudge="])
       options.push("-c", name + "." + setting);
     // Never unset an existing required flag. Read-only comparisons don't
     // need smudge, but a patch application can also write worktree files.
-    if (filter.clean || filter.process || (writesFiles && filter.smudge))
+    if (filter.clean || filter.process || (mode === "apply" && filter.smudge))
       options.push("-c", name + ".required=true");
   }
   return options;
