@@ -52,7 +52,9 @@ function git(args: string[], input?: number | Buffer | string) {
       input: fd ? undefined : input,
     },
   );
-  return new TextDecoder("utf8", { fatal: true }).decode(bytes);
+  return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
+    bytes,
+  );
 }
 
 function nested(): never {
@@ -81,8 +83,15 @@ function blob(path: string, name: string, entry: BigIntStats) {
         fs.closeSync(reference);
       }
     }
+    const mode =
+      modes.get(path) ?? (opened.mode & 0o100n ? "100755" : "100644");
     const oid = git(
-      ["hash-object", "-w", "--stdin", "--path=" + path],
+      [
+        "hash-object",
+        "-w",
+        "--stdin",
+        mode === "120000" ? "--no-filters" : "--path=" + path,
+      ],
       input,
     ).trim();
     const after = fs.fstatSync(input, { bigint: true });
@@ -95,7 +104,7 @@ function blob(path: string, name: string, entry: BigIntStats) {
       after.ctimeNs !== opened.ctimeNs
     )
       changed();
-    return (opened.mode & 0o100n ? "100755 " : "100644 ") + oid;
+    return mode + " " + oid;
   } finally {
     fs.closeSync(input);
   }
@@ -127,17 +136,23 @@ function indexEntry(path: string, parts: string[], i = 0): string | undefined {
 const identity = { dev: BigInt(device), ino: BigInt(inode) };
 process.chdir(source);
 checkDirectory(identity);
-const paths = git([
-  "ls-files",
-  "--modified",
-  "--others",
-  "--exclude-standard",
-  "--deduplicate",
+// Git knows whether this checkout can represent an executable bit or a
+// symlink. A regular file on disk can still represent either in the index.
+const modes = new Map<string, string>();
+const changedFiles = git([
+  "diff-files",
+  "--raw",
   "-z",
-]);
+  "--no-renames",
+  "--no-ext-diff",
+  "--no-textconv",
+]).split("\0");
+for (let i = 0; i + 1 < changedFiles.length; i += 2)
+  modes.set(changedFiles[i + 1]!, changedFiles[i]!.split(" ")[1]!);
+const others = git(["ls-files", "--others", "--exclude-standard", "-z"]);
 const removals: string[] = [];
 const updates: string[] = [];
-for (const path of paths.split("\0")) {
+for (const path of [...modes.keys(), ...others.split("\0")]) {
   if (!path) continue;
   // Git reports an untracked repository as a single directory ending in /.
   if (path.endsWith("/")) nested();

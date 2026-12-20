@@ -130,7 +130,7 @@ export function prepareCheckoutSnapshot(
     // existing digest when all retained files are still visible. Outside
     // Git the replay list contains only pre-existing parent directories.
     const git = scope?.checkout?.git ?? directoryGit;
-    let reviewed;
+    let reviewed: string | undefined;
     if (
       git &&
       validation?.replayPaths &&
@@ -154,8 +154,16 @@ export function prepareCheckoutSnapshot(
         if (!reviewed) return;
       }
     }
-    // A combined digest cannot select a legacy serialization of the ordinary snapshot.
-    const expected = reviewed ? undefined : expectedDigest;
+    // Bind the same hidden paths to every ordering of the ordinary snapshot.
+    const applied = (digest: string) =>
+      reviewed
+        ? "codex-security-snapshot/v1:sha256:" +
+          hash("sha256", digest + "\0" + reviewed)
+        : digest;
+    const expected =
+      reviewed && expectedDigest
+        ? (digest: string) => applied(digest) === expectedDigest
+        : expectedDigest;
     let digest;
     if (!scope?.checkout) {
       const check = () => {
@@ -206,12 +214,8 @@ export function prepareCheckoutSnapshot(
         if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
       }
     }
-    if (reviewed && digest)
-      digest =
-        "codex-security-snapshot/v1:sha256:" +
-        hash("sha256", digest + "\0" + reviewed);
     if (!digest || !verified()) return;
-    return { revision, digest };
+    return { revision, digest: applied(digest) };
   };
 }
 

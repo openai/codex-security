@@ -9,6 +9,7 @@ import {
   buildFindings,
   closesCandidate,
   findingCandidateId,
+  normalizeDeferred,
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
@@ -181,6 +182,11 @@ export function recoverUnsealedCoverage(
         saved.push(row);
       }
     }
+    // Older files can record a pending review by reason alone. Apply the
+    // draft writer's identity rules after unsafe rows have been removed.
+    const pending = coverage.deferred;
+    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
+      coverage.deferred = normalizeDeferred(pending);
     deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
@@ -774,8 +780,9 @@ export async function captureSavedResults(
     scanMode === "diff" && stopped && findingScope && "has" in findingScope
       ? findingScope
       : undefined;
-  // Check each stopped candidate before reconciliation can hide an
-  // out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  // Check each stopped candidate before reconciliation can hide a malformed
+  // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings } as FindingsDocument;
@@ -789,8 +796,8 @@ export async function captureSavedResults(
     document.findings = draft.findings;
     discarded.push(...skipped);
   }
-  function prepareStoppedDraft(draft: CanonicalDraft, pending: boolean) {
-    if (pending) {
+  function prepareSavedDraft(draft: CanonicalDraft, pending: boolean) {
+    if (pending && stopped && scanMode !== "diff") {
       const { findings } = draft;
       draft.findings = inScope(findings);
       const warning = "Skipped out-of-scope finding from a saved checkpoint.";
@@ -808,6 +815,7 @@ export async function captureSavedResults(
     )
       return;
     const root = openScanReadRoot(dir);
+    const reopened = new Set<string>();
     try {
       const checkedReceipt = receiptChecker(root);
       for (const row of surfaces)
@@ -815,8 +823,12 @@ export async function captureSavedResults(
           try {
             checkedReceipt(ref);
           } catch {
-            if (closesCandidate(row)) row.disposition = "needs_follow_up";
+            if (!closesCandidate(row)) continue;
+            if (typeof row.candidateId === "string")
+              reopened.add(row.candidateId);
+            row.disposition = "needs_follow_up";
           }
+      return reopened;
     } finally {
       root.close();
     }
@@ -951,22 +963,24 @@ export async function captureSavedResults(
     const interrupted = before.interruptedAttempts.get(path) ?? [];
     for (const path of interrupted)
       warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+    const checkDecisions = id
+      ? stopped && scanMode === "deep"
+      : scanMode === "standard" || scanMode === "diff";
     const recovered = await recoverSavedDraft(
       {
         root,
-        prepareStoppedDraft:
-          stopped && (id ? scanMode === "deep" : scanMode === "standard")
-            ? prepareStoppedDraft
-            : undefined,
+        prepareSavedDraft: checkDecisions ? prepareSavedDraft : undefined,
         repoRoot: dir,
         scanRoot: dir,
         scanId,
         mode: scanMode,
         status: typeof binding.status === "string" ? binding.status : undefined,
         recoverParentFindings:
-          !id && stoppedDiff ? recoverParentFindings : undefined,
+          !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
         skipWorkerResult: interrupted.includes(path),
+        workerWarnings:
+          id && stopped && scanMode === "deep" ? warnings : undefined,
         includePaths,
         filePaths,
         excludePaths,
@@ -983,7 +997,7 @@ export async function captureSavedResults(
       if (!replay && recovered.canonical) {
         // A retry must validate the same rows and reproduce the same warnings.
         const canonical = recovered.canonical;
-        if (stoppedDiff) {
+        if (recoverParent) {
           const raw = parseContractJson(
             before.canonicalFiles.get("findings.json")!.data,
           );
