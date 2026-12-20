@@ -3909,7 +3909,19 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
-Standard mode publishes saved-finding changes verified in the same turn.
+Standard mode publishes only changes verified in the same turn as the saved
+finding. If the tree to publish differs from a finding's reviewed tree, the
+CLI checks that finding again in an isolated checkout. It rechecks every
+finding if ignored files or populated submodules were present at the start
+or after any patch turn. These checks include `no_change` findings when the
+PR contains other fixes.
+
+The check uses one extra `verify-fix` turn per batch of affected findings.
+Installed dependencies and build caches can trigger this cost even when
+unrelated to the fix. Submodules remain uninitialized in the checkout.
+If the verifier cannot confirm every fix, the CLI keeps the local edits and
+stops before creating the commit.
+
 Multi-pass commits only accepted changes with `git commit-tree`, which skips
 local commit hooks. Run required checks separately before publishing.
 
