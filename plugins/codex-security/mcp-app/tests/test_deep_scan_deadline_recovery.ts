@@ -1323,3 +1323,70 @@ test(
     );
   },
 );
+
+test(
+  "a loose candidate task can reuse a closed generic task's name",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("reopen");
+    await writeWorkerCheckpoint(
+      w.output,
+      JSON.stringify({
+        scanId: f.scanId,
+        complete: true,
+        findings: [],
+        reviewState: { resolvedDeferred: [{ id: "gap", reason: "Done" }] },
+      }),
+    );
+    await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+    const { saveScanDraftCheckpoint } = await importSource(
+      "src/artifact-scan-draft.ts",
+    );
+    await saveScanDraftCheckpoint(
+      { root: w.output, layout: "worker" },
+      {
+        scanId: f.scanId,
+        complete: false,
+        findings: [],
+        reviewState: {
+          deferred: [
+            { id: "gap", candidateId: "suspect", reason: "Verify caller" },
+          ],
+        },
+      },
+      false,
+    );
+    const { review } = await f.finish();
+    assert.ok(
+      review.deferred.some(
+        (row: { id: string; candidateId?: string }) =>
+          row.id === w.id + "/gap-2" && row.candidateId === "suspect",
+      ),
+    );
+    assert.equal(review.resolvedDeferred[0].id, w.id + "/gap");
+  },
+);
+
+test(
+  "a settled task cannot protect a report withdrawn by a later complete draft",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("settled");
+    await w.checkpoint([], {
+      deferred: [
+        { id: "gap", candidateId: "earlier", reason: "Verify caller" },
+      ],
+    });
+    await w.checkpoint([candidate("earlier")]);
+    await w.result(true, [], {});
+    const { findings, review } = await f.finish();
+    assert.deepEqual(findings, []);
+    assert.ok(
+      !review.deferred.some(
+        (row: { candidateId?: string }) => row.candidateId === "earlier",
+      ),
+    );
+  },
+);

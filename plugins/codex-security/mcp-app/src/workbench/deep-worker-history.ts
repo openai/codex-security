@@ -175,7 +175,7 @@ export function readWorkerDraft(
           row,
           row.surfaceIds.map((id) => latest.get(id)),
         );
-      const closed = resolvedDeferred.findIndex((item) => item.id === row.id);
+      const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
       if (unselected && closed >= 0) continue;
       if (closed >= 0) resolvedDeferred.splice(closed, 1);
       const previous = deferred.findIndex((item) => sameTask(item, row));
@@ -229,9 +229,8 @@ export function readWorkerDraft(
     deferred[i] = { ...task, surfaceIds };
   }
   // Distinct candidates may reuse the same local task name.
-  const named = assignSurfaceIds(
-    deferred,
-    new Set(resolvedDeferred.map((row) => row.id)),
+  const named = assignSurfaceIds([...resolvedDeferred, ...deferred]).slice(
+    resolvedDeferred.length,
   );
   reviewState.deferred = deferred.map((row, i) => (row.id ? named[i] : row));
   const prepared = prepare(reviewState);
@@ -240,10 +239,7 @@ export function readWorkerDraft(
   // Apply findings in chronological order. A later report can reopen a
   // candidate, and a rejected surface with a missing receipt cannot close it.
   let findings: Fields[] = [];
-  const settled = new Set<unknown>();
-  const pending = new Set(
-    deferred.map((row) => row.candidateId).filter(Boolean),
-  );
+  const pending = new Set<unknown>();
   // A partial head or result need not repeat earlier decisions.
   const recovering = history.some((item) => item.unselected);
   const decisions = new Map<string, "reported" | "closed">();
@@ -268,6 +264,9 @@ export function readWorkerDraft(
     }
     const protect = recovering && !unselected;
     const current = rows(reported);
+    const tasks = rows(review.deferred)
+      .map((row) => row.candidateId)
+      .filter(Boolean);
     if (
       complete &&
       Array.isArray(reported) &&
@@ -284,7 +283,8 @@ export function readWorkerDraft(
       );
       // An omitted report with work still pending has no new decision.
       const revised = new Set<unknown>(current.map(findingCandidateId));
-      for (const id of pending) if (!revised.has(id)) named.add(id);
+      for (const id of [...pending, ...tasks])
+        if (!revised.has(id)) named.add(id);
       findings = findings.filter((item) => named.has(findingCandidateId(item)));
       for (const id of decisions.keys())
         if (!named.has(id)) decisions.set(id, "closed");
@@ -293,7 +293,7 @@ export function readWorkerDraft(
     for (const row of current) {
       const id = findingCandidateId(row);
       if (unselected && id && decisions.get(id) === "closed") continue;
-      if (pending.has(id) && validSnapshot([row], scan)) settled.add(id);
+      if (pending.has(id) && validSnapshot([row], scan)) pending.delete(id);
       const finding = retainedFinding(row, "");
       if (protect && id && validSnapshot([finding], scan))
         decisions.set(id, "reported");
@@ -311,14 +311,14 @@ export function readWorkerDraft(
       findings = findings.filter(
         (item) => findingCandidateId(item) !== row.candidateId,
       );
-      settled.add(row.candidateId);
+      pending.delete(id);
     }
     // A decision retires earlier candidate work. Explicitly pending tasks
     // in this or a later checkpoint stay open, as do unrelated generic tasks.
-    for (const row of rows(review.deferred)) settled.delete(row.candidateId);
+    for (const id of tasks) pending.add(id);
   }
   prepared.deferred = rows(prepared.deferred).filter(
-    (row) => !settled.has(row.candidateId),
+    (row) => !row.candidateId || pending.has(row.candidateId),
   );
   return { findings, complete: history.at(-1)!.complete, review: prepared };
 }
