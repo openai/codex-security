@@ -700,7 +700,7 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
-function candidateDisposition<T extends DraftSurface>(
+function candidateDisposition<T extends JsonObject>(
   surface: T,
 ): surface is T & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
@@ -1127,12 +1127,17 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
+export type WorkerDecisions = {
+  findings: JsonObject[];
+  reviewState: { surfaces: JsonObject[] };
+};
+
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
-function preserveWorkerDecisions(
-  accepted: CanonicalDraft,
-  saved: SavedScanDraft[],
+export function preserveWorkerDecisions(
+  accepted: WorkerDecisions,
+  saved: { input: WorkerDecisions }[],
 ) {
   const reported = new Set(accepted.findings.map(findingCandidateId));
   const rejected = new Set(
@@ -2315,7 +2320,7 @@ async function readSavedCheckpoints(
   return checkpoints;
 }
 
-function scanDraftCheckpointName(input: JsonObject): string {
+export function scanDraftCheckpointName(input: JsonObject): string {
   const { handoffClaimToken: _claim, ...snapshot } = input;
   return sha256Text(JSON.stringify(snapshot)) + ".json";
 }
