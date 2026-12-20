@@ -1625,18 +1625,16 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
     "البحث لا يتحقق من المالك",
     "Экспорт не проверяет владельца",
   ].map((title) => ({ ruleId: "example", title }));
-  const anchors = (input: typeof rows) =>
-    Object.fromEntries(
-      draftApi
-        .buildFindings(input)
-        .map((row: RecoveredFinding) => [row.title, row.identity.anchor]),
-    );
+  const anchors = (input: typeof rows) => {
+    const results: RecoveredFinding[] = draftApi.buildFindings(input);
+    return new Map(results.map((row) => [row.title, row.identity.anchor]));
+  };
   const original = anchors(rows);
-  assert.equal(new Set(Object.values(original)).size, rows.length);
+  assert.equal(new Set(original.values()).size, rows.length);
   assert.deepEqual(anchors(rows.toReversed()), original);
   // Saved scans already use these slugs for Latin-script titles.
-  assert.equal(original["Résumé review"], "resume-review");
-  assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
+  assert.equal(original.get("Résumé review"), "resume-review");
+  assert.equal(original.get("Kullanıcı girişi"), "kullan-c-girisi");
 });
 
 test("non-Latin anchors distinguish letters and path separators across scans", () => {

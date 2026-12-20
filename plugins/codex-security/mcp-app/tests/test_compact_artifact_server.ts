@@ -719,18 +719,20 @@ const standardDenied: PhaseCall[] = [
   [validate, { validations: [] }],
   [assess, { attackPaths: [] }],
 ];
+
+async function startScan(tools: ArtifactClient, repo: string, thread = owner) {
+  const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+    thread,
+  );
+  return { scanId, handoffClaimToken };
+}
+
 test("standard corrections without anchors preserve triage through Stop, completion and restart", async (t) => {
   for (const action of ["cancel_codex_security_scan", complete]) {
     const { repo, state, connect } = await artifactFixture(t);
     const tools = await connect();
-    const start = async (thread = owner) => {
-      const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-        "start_codex_security_standard_scan",
-        { targetPath: repo },
-        thread,
-      );
-      return { scanId, handoffClaimToken };
-    };
     const rows = (swap: boolean, anchored: boolean) =>
       [0, 1].map((i) => ({
         ...finding("output", fixtureFile),
@@ -746,7 +748,7 @@ test("standard corrections without anchors preserve triage through Stop, complet
       deferred: [],
       explicitExclusions: [],
     };
-    const first = await start(randomUUID());
+    const first = await startScan(tools, repo, randomUUID());
     await tools.call(recordDraft, {
       ...first,
       reviewState,
@@ -762,7 +764,7 @@ test("standard corrections without anchors preserve triage through Stop, complet
       closeReason: "false_positive",
       note: "First site only.",
     });
-    const second = await start();
+    const second = await startScan(tools, repo);
     await tools.call(recordDraft, {
       ...second,
       reviewState,
@@ -807,12 +809,7 @@ test("dismissing a finding titled in another script does not hide the next one",
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
   async function scan(titles: string[]) {
-    const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-      "start_codex_security_standard_scan",
-      { targetPath: repo },
-      randomUUID(),
-    );
-    const claim = { scanId, handoffClaimToken };
+    const claim = await startScan(tools, repo, randomUUID());
     await tools.call(recordDraft, {
       ...claim,
       reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
@@ -840,10 +837,8 @@ test("dismissing a finding titled in another script does not hide the next one",
     "list_codex_security_global_findings",
     { status: "open" },
   );
-  assert.deepEqual(
-    page.findings.map((row) => row.title),
-    [added],
-  );
+  const openTitles = page.findings.map((row) => row.title);
+  assert.deepEqual(openTitles, [added]);
 });
 
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
