@@ -147,9 +147,11 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       )
         candidates.add("tenzai");
       if (
-        "id" in row &&
-        text(row["title"] ?? row["findingName"] ?? row["name"]) &&
-        "scanType" in row
+        "scanType" in row &&
+        ["source_finding_id", "findingId", "id", "finding_id"].some(
+          (key) => key in row,
+        ) &&
+        text(row["title"] ?? row["name"] ?? row["findingName"])
       )
         candidates.add("armorcode");
     }
@@ -173,8 +175,12 @@ export async function detectScannerProvider(
   const contents = new TextDecoder(encoding, { fatal: true })
     .decode(bytes)
     .trimStart();
-  if (/^(?:<\?xml\s[^?]*\?>\s*)?<CxXMLResults(?:\s|>)/u.test(contents))
-    return "checkmarx";
+  // Skip one declaration, processing instruction or comment at a time so
+  // only the document element identifies the report.
+  const prolog = /(?:<\?.*?\?>|<!--.*?-->)\s*/suy;
+  let root = 0;
+  while (prolog.test(contents)) root = prolog.lastIndex;
+  if (/^<CxXMLResults(?:\s|>)/u.test(contents.slice(root))) return "checkmarx";
   if (encoding === "utf-8") {
     if (contents.startsWith("{") || contents.startsWith("[")) {
       let input: unknown;

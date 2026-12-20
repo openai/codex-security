@@ -1,7 +1,11 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { recoverThreatModel, workerReceiptClaim } from "../artifact-scan-draft";
+import {
+  recoverThreatModel,
+  scanDraftCheckpointName,
+  workerReceiptClaim,
+} from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -216,7 +220,9 @@ export function selectWorkerCheckpoint(
     observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
   }
   if (!checkpoint && !result) return {};
-  const priorDrafts: NonNullable<typeof checkpoint>[] = [];
+  const priorDrafts: (NonNullable<typeof checkpoint> & {
+    unselected?: boolean;
+  })[] = [];
   for (const file of files) {
     if (file === name) continue;
     const prior = readCheckpoint(file);
@@ -225,11 +231,15 @@ export function selectWorkerCheckpoint(
       !checkpoint ||
       prior.value.scanId !== checkpoint.value.scanId ||
       (!head && !deadline) ||
-      (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) ||
       (!deadline && !included(prior.value, checkpoint.value))
     )
       return;
-    priorDrafts.push(prior);
+    if (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) {
+      // The deadline can interrupt publication between saving an observation
+      // and selecting its reconciled head. Replay it only as partial work.
+      if (!deadline || scanDraftCheckpointName(prior.value) !== file) return;
+      priorDrafts.push({ ...prior, unselected: true });
+    } else priorDrafts.push(prior);
     observe(prior);
   }
   // Keep the raw digest and stale checks above, then replay only proven claims.
@@ -250,7 +260,10 @@ export function selectWorkerCheckpoint(
         ...checkpoint,
         observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
       });
-    if (result) priorDrafts.push(result);
+    // A copy of the selected checkpoint is the same decision. Replaying
+    // it at a later timestamp can erase work saved after head selection.
+    if (result && (stale || !priorDrafts.some((item) => item.unselected)))
+      priorDrafts.push(result);
     if (
       priorDrafts.length > 1 ||
       (current.value.complete !== undefined &&

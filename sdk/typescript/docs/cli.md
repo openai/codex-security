@@ -1450,6 +1450,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
@@ -2205,9 +2209,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 
@@ -3416,6 +3422,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
@@ -3725,6 +3734,12 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
+Multi-pass snapshots and patch application honor Git's `core.autocrlf` setting.
+Publication snapshots and checks for an existing fix use Git LFS pointer
+identities for tracked assets when the checkout uses the standard LFS filter.
+An unchanged hydrated asset stays on disk. The publication review sees its
+pointer. These comparisons do not run checkout filter commands.
+
 For each finding, `--candidates N` creates at most N candidate checkouts
 across all rounds. Export, three independent read-only reviews per patch,
 and judging reuse those checkouts. A later round reuses the selected
@@ -3739,8 +3754,13 @@ With `--json`, each entry in `patches` reports one outcome.
   `applied: false` and skips assessment and publication.
 - `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
 
-Each entry lists that step’s files. The total counts net changes. A failed
-check after application still reports `applied: true`.
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
 
 #### Coordinate a resumable patch
 

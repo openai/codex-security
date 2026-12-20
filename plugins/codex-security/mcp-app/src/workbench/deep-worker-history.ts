@@ -4,8 +4,11 @@ import {
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
+  preserveWorkerDecisions,
+  type WorkerDecisions,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
+import { invalidDisposition } from "./worker-review";
 import { retainedFinding } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
@@ -33,11 +36,11 @@ function sameTask(a: Fields, b: Fields) {
 }
 
 export function deadlineHistory(
-  drafts: { value: Fields; path: string }[],
+  drafts: { value: Fields; path: string; unselected?: boolean }[],
   warnings: string[],
 ) {
   const scanId = drafts.at(-1)!.value.scanId;
-  const history = drafts.map(({ value, path }) => {
+  const history = drafts.map(({ value, path, unselected }) => {
     if (value.scanId !== scanId)
       throw new Error("Worker evidence belongs to a different scan.");
     const invalid = "complete" in value && typeof value.complete !== "boolean";
@@ -48,7 +51,8 @@ export function deadlineHistory(
     const raw = value.reviewState ?? value.coverage;
     const review = isRecord(raw) ? raw : {};
     return {
-      complete: !invalid && value.complete !== false,
+      unselected,
+      complete: !unselected && !invalid && value.complete !== false,
       review,
       source: rows(review.surfaces),
       findings: value.findings,
@@ -70,7 +74,7 @@ export function deadlineHistory(
 export function readWorkerDraft(
   payload: Fields,
   history: ReturnType<typeof deadlineHistory> | undefined,
-  prepare: (review: Fields, paths?: Map<string, string>) => Fields | undefined,
+  prepare: (review: Fields, superseded?: boolean) => Fields | undefined,
   deadline = false,
 ) {
   if (!history) {
@@ -116,7 +120,9 @@ export function readWorkerDraft(
   // Remember which observation each task linked to before assigning unique IDs.
   const latest = new Map<string, number>();
   const links = new Map<Fields, (number | undefined)[]>();
-  for (const { complete, review, source, updates } of history) {
+  let selectedRows: Fields[] = [];
+  for (const { complete, review, source, updates, unselected } of history) {
+    if (!unselected) selectedRows = updates;
     for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
@@ -124,6 +130,16 @@ export function readWorkerDraft(
       const index = previous < 0 ? surfaces.length : previous;
       // A link names the first explicit occurrence in this checkpoint.
       if (row.id === source[i]!.id) latest.set(row.id, index);
+      const prior = surfaces[index];
+      // A loose revision must not overwrite a selected decision or the
+      // receipt that will verify it below.
+      if (
+        unselected &&
+        prior?.candidateId &&
+        selectedRows.includes(prior) &&
+        (closesCandidate(prior) || prior.disposition === "reported")
+      )
+        continue;
       surfaces[index] = row;
     }
     for (const row of rows(review.deferred)) {
@@ -141,6 +157,8 @@ export function readWorkerDraft(
     if (complete)
       for (const row of rows(review.resolvedDeferred)) {
         const index = deferred.findIndex((item) => sameTask(item, row));
+        // Only reports and verified decisions can close candidate tasks.
+        if (deferred[index]?.candidateId) continue;
         if (index >= 0) deferred.splice(index, 1);
         if (!resolvedDeferred.some((item) => sameTask(item, row)))
           resolvedDeferred.push(row);
@@ -174,36 +192,74 @@ export function readWorkerDraft(
   // Apply findings in chronological order. A later report can reopen a
   // candidate, and a rejected surface with a missing receipt cannot close it.
   let findings: Fields[] = [];
-  for (const { complete, findings: reported, updates } of history) {
-    const current = rows(reported);
+  const settled = new Set<unknown>();
+  const pending = new Set(
+    deferred.map((row) => row.candidateId).filter(Boolean),
+  );
+  let selected: WorkerDecisions | undefined;
+  for (const {
+    complete,
+    findings: reported,
+    updates,
+    review,
+    unselected,
+  } of history) {
+    const rejections: Fields[] = [];
+    for (const row of updates) {
+      if (!row.candidateId || !closesCandidate(row)) continue;
+      const i = surfaces.indexOf(row);
+      // Superseded decisions must stand on their own receipts without
+      // reserving paths in the projected review.
+      const checked =
+        i >= 0
+          ? verified[i]
+          : rows(prepare({ surfaces: [row] }, true)?.surfaces)[0];
+      if (checked && closesCandidate(checked)) rejections.push(checked);
+    }
+    const input = {
+      findings: rows(reported),
+      reviewState: { surfaces: rejections },
+    };
+    if (!unselected) selected = input;
+    else if (selected) preserveWorkerDecisions(selected, [{ input }]);
+    const current = input.findings;
     if (
       complete &&
       Array.isArray(reported) &&
       current.length === reported.length &&
       current.every(validFinding)
-    )
-      findings = [];
+    ) {
+      // Preserve named observations until their rejection is verified. A
+      // malformed decision cannot erase findings by terminal omission.
+      const named = new Set(
+        updates
+          .filter((row) => closesCandidate(row) || invalidDisposition(row))
+          .map((row) => row.candidateId)
+          .filter(Boolean),
+      );
+      findings = findings.filter((item) => named.has(findingCandidateId(item)));
+    }
     // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
+      const id = findingCandidateId(row);
+      if (pending.has(id) && validFinding(row)) settled.add(id);
       const finding = retainedFinding(row, "");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }
-    for (const row of updates) {
-      if (!row.candidateId || !closesCandidate(row)) continue;
-      const remaining = findings.filter(
+    for (const row of rejections) {
+      if (!closesCandidate(row)) continue;
+      findings = findings.filter(
         (item) => findingCandidateId(item) !== row.candidateId,
       );
-      if (remaining.length === findings.length) continue;
-      const i = surfaces.indexOf(row);
-      // A superseded rejection must stand on its own receipts without
-      // reserving any paths in the projected review.
-      const checked =
-        i >= 0
-          ? verified[i]
-          : rows(prepare({ surfaces: [row] }, new Map())?.surfaces)[0];
-      if (checked && closesCandidate(checked)) findings = remaining;
+      settled.add(row.candidateId);
     }
+    // A decision retires earlier candidate work. Explicitly pending tasks
+    // in this or a later checkpoint stay open, as do unrelated generic tasks.
+    for (const row of rows(review.deferred)) settled.delete(row.candidateId);
   }
+  prepared.deferred = rows(prepared.deferred).filter(
+    (row) => !settled.has(row.candidateId),
+  );
   return { findings, complete: history.at(-1)!.complete, review: prepared };
 }

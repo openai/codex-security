@@ -488,6 +488,20 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   });
   expect(findings.findings).toEqual([]);
   expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
+  const sarif = JSON.parse(
+    await readFile(join(scanDir, "exports/results.sarif"), "utf8"),
+  );
+  expect(sarif.runs[0]).toMatchObject({
+    results: [],
+    invocations: [
+      {
+        executionSuccessful: true,
+        toolExecutionNotifications: [
+          { level: "warning", message: { text: manifest.scan.scope.summary } },
+        ],
+      },
+    ],
+  });
   expect(storedScans(context)).toMatchObject([
     { status: "complete", occurrence_count: 0 },
   ]);

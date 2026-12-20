@@ -405,6 +405,26 @@ async function runCampaign(
   }
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
+  const standard = options.scanOptionsByMode?.standard;
+  if (
+    standard?.leadSources?.some((source) => source !== "dependencies") &&
+    tasks.some((task) => task.mode === "standard")
+  ) {
+    // Bind the supplied reports to the campaign and check each scan's own read.
+    const { readScanLeadInputs } = await import("./scan-leads.js");
+    const { digest } = await readScanLeadInputs(
+      standard.leadSources,
+      documentRoots,
+    );
+    const bound = {
+      ...standard,
+      expectedLeadsSha256: digest,
+    } satisfies ScanOptions;
+    options.scanOptionsByMode = {
+      ...options.scanOptionsByMode,
+      standard: bound,
+    };
+  }
   const knowledgeByMode: MultiscanKnowledge = {};
   const readKnowledge = (paths?: readonly string[]) =>
     paths?.length

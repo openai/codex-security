@@ -77,6 +77,42 @@ test("lead citations resolve named SARIF extensions and reject conflicting refer
   );
 });
 
+test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "input.sarif");
+  const id = "PYSEC-2099-1";
+  const cve = "CVE-2099-1234";
+  const message = { text: "Affected release" };
+  const rules = [{ id, deprecatedIds: [id, cve] }];
+  async function resolve(name: string) {
+    await writeJson(file, {
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name, rules } },
+          results: [{ ruleIndex: 0, message }],
+        },
+        {
+          tool: { driver: { name: "scanner" } },
+          results: [{ ruleId: cve, message }],
+        },
+      ],
+    });
+    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = scan!.supplied.keys();
+    const refs = [id, cve].map((ruleId, run) => ({
+      report: report!,
+      run,
+      result: 0,
+      ruleId,
+    }));
+    return indexLeadReports(scan!.supplied).resolveChain(refs);
+  }
+  await expect(resolve("osv-scanner")).rejects.toThrow("same advisory");
+  // Other tools can rename rules that flag many independent sites.
+  expect(await resolve("scanner")).toHaveLength(2);
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");
@@ -255,6 +291,66 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   expect(rows[3]).toMatchObject({
     summary: "Caller: host:8080",
     provenance: { lead: { ruleId: ":" } },
+  });
+});
+
+test("standalone chains need source evidence for every located SARIF step", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const finding = await exampleLeadFinding();
+  const write = finding.codeEvidence[0]!;
+  const read = {
+    ...write,
+    id: "read",
+    path: "src/load.py",
+    code: "config = load(destination)",
+    label: "Configuration read",
+    explanation: "The handler trusts the replaced file.",
+  };
+  const results = [write, read].map(({ path, startLine }, result) => ({
+    ruleId: "example-" + result,
+    result,
+    context: { sites: [{ path, startLine }] },
+  }));
+  const report = "report.sarif";
+  const [first, next] = results.map(({ result, ruleId }) => ({
+    report,
+    run: 0,
+    result,
+    ruleId,
+  }));
+  const inputs = indexLeadReports(
+    new Map([[report, { sha256: "a".repeat(64), runs: [results] }]]),
+  );
+  await reviewLeads({
+    inputs,
+    kind: "standalone",
+    workers: 1,
+    repository: tmp.path,
+    includePaths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    context: "",
+    warn(message) {
+      throw new Error(message);
+    },
+    async run(_prompt, overrides) {
+      const call = toolServer(overrides)!;
+      const submit = (...codeEvidence: (typeof write)[]) =>
+        call("submit_lead_findings", {
+          findings: [
+            {
+              ...first,
+              chain: [next],
+              chainDescription:
+                "Archive extraction replaces the file the handler loads.",
+              finding: { ...finding, codeEvidence },
+            },
+          ],
+        });
+      await expect(submit(write)).rejects.toThrow(read.path);
+      await expect(submit(read)).rejects.toThrow(write.path);
+      expect(await submit(write, read)).toBe(true);
+    },
   });
 });
 

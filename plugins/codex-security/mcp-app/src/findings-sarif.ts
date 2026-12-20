@@ -258,7 +258,7 @@ export async function findingsSarif(
     : (scan.review?.deferredCount ?? savedDeferredCount);
   if (count) messages.push(`Deferred review items: ${count}`);
   const warnings = new Set(scan.warnings);
-  if (!executionSuccessful)
+  if (!executionSuccessful || scan.scope.runtimeStatus === "imported")
     for (const limitation of scan.scope.limitations ?? [])
       warnings.add(limitation);
   for (const message of messages) warnings.delete(message);

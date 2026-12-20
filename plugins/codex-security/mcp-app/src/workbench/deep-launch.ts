@@ -9,6 +9,7 @@ import {
   launchBinding,
   inspectScanTarget,
   recheckScanTarget,
+  registerDeviceMatch,
   RetryStart,
   retryScanStart,
 } from "./scan-start";
@@ -121,11 +122,12 @@ async function attemptLaunch<T>(
       if (!binding.current()) throw new Error(targetChanged);
       if (existingDeepScan(db, threadId, repository, scope))
         throw new RetryStart(targetChanged);
+      registerDeviceMatch(db);
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
         AND s.target_revision=? AND s.target_snapshot_digest=? AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
-              (s.target_device=? OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
+              (same_device(s.target_device,?) OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
           r.completed_at DESC,s.updated_at DESC,s.id LIMIT 1`,
         )

@@ -46,6 +46,40 @@ export interface MultiPassPatchInput {
 
 type PatchGit = (args: string[], input?: string) => Promise<string>;
 
+// git add --update can run status (and configured filters) inside a
+// submodule. Refresh gitlinks separately: update-index reads their commit
+// IDs without inspecting the child worktrees. Workers bind those separately.
+export async function refreshTrackedPatchFiles(
+  worktree: PatchGit,
+  paths: string[],
+  links?: string[],
+) {
+  links ??= (await worktree(["ls-files", "--stage", "-z", "--", ...paths]))
+    .split("\0")
+    .filter((entry) => entry.startsWith("160000 "))
+    .map((entry) => entry.slice(entry.indexOf("\t") + 1));
+  if (!links.length) {
+    await worktree(["add", "--update", "--", ...paths]);
+    return;
+  }
+  // Git accepts arbitrary filename bytes. A lossy UTF-8 decode would
+  // silently exclude the wrong path and allow Git to inspect the child.
+  if (links.some((name) => name.includes("\uFFFD")))
+    throw new CodexSecurityError("Could not inspect the Git submodule path.");
+  const source = [
+    ...paths,
+    ...links.map((name) => ":(top,exclude,literal)" + name),
+  ];
+  await worktree(
+    ["add", "--update", "--pathspec-from-file=-", "--pathspec-file-nul"],
+    source.join("\0") + "\0",
+  );
+  await worktree(
+    ["update-index", "--remove", "-z", "--stdin"],
+    links.join("\0") + "\0",
+  );
+}
+
 async function pinTree(git: PatchGit, before: string, parent: string) {
   let commit = parent;
   if (!parent || (await git(["rev-parse", parent + "^{tree}"])) !== before) {
@@ -159,7 +193,7 @@ export async function applyMultiPassWinner(
   let current = before;
   if (result.status === "already_fixed" && !snapshot) {
     await worktree(["read-tree", before]);
-    await worktree(["add", "--update"]);
+    await refreshTrackedPatchFiles(worktree, [":/"], submodules.paths);
     current = await worktree(["write-tree"]);
   }
   if (current !== before || !(await unchanged(before, signal)))
@@ -229,7 +263,7 @@ export async function patchHost(
   };
 }
 
-/** Verify overlapping fixes against exactly the final tree, including a
+/** Verify fixes against exactly the final tree, including a
  * publication that excludes unrelated work from the original checkout. */
 export async function withFinalPatch<T>(
   {

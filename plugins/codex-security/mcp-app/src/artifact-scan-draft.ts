@@ -700,7 +700,7 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
-function candidateDisposition<T extends DraftSurface>(
+function candidateDisposition<T extends JsonObject>(
   surface: T,
 ): surface is T & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
@@ -911,7 +911,10 @@ function parseWorkerResult(value: JsonObject) {
 }
 
 type DraftRecoveryContext = ArtifactContext & {
-  prepareStoppedDraft?: (draft: CanonicalDraft, pending: boolean) => void;
+  prepareSavedDraft?: (
+    draft: CanonicalDraft,
+    pending: boolean,
+  ) => Set<string> | undefined;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
   skipWorkerResult?: boolean;
 };
@@ -1050,7 +1053,8 @@ export async function recoverSavedDraft(
     });
   if (context.layout === "scan" && !checkpoint)
     await applyCustomDecisions(context, input, previousInputs);
-  if (context.layout === "scan" && context.prepareStoppedDraft) {
+  let reopened: Set<string> | undefined;
+  if (context.layout === "scan" && context.prepareSavedDraft) {
     // A published head already reconciled earlier observations. A clock
     // tie alone cannot prove that the findings were published.
     const published =
@@ -1058,9 +1062,7 @@ export async function recoverSavedDraft(
       (checkpoint.head &&
         checkpoint.modifiedMs === previous.modifiedMs &&
         isDeepStrictEqual(input.findings, previous.input?.findings));
-    context.prepareStoppedDraft(input, !published);
-    for (const { input } of previousInputs)
-      context.prepareStoppedDraft(input, true);
+    reopened = context.prepareSavedDraft(input, !published);
   }
   // A published diff already reconciled earlier observations, including
   // collisions and the scope filter. Never re-add discarded candidates.
@@ -1071,10 +1073,20 @@ export async function recoverSavedDraft(
     saved[0] === head &&
     isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
     input.findings.every((row) => row.identity !== undefined)
-  )
-    return { ...selected, input, modelSource: selected.source };
+  ) {
+    if (!reopened?.size)
+      return { ...selected, input, modelSource: selected.source };
+    // Only replay candidates whose rejection no longer has its receipt.
+    for (const { input: prior } of previousInputs)
+      prior.findings = prior.findings.filter((row) =>
+        reopened.has(findingCandidateId(row) ?? ""),
+      );
+  }
+  if (context.layout === "scan" && context.prepareSavedDraft)
+    for (const { input } of previousInputs)
+      context.prepareSavedDraft(input, true);
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
-  if (context.layout === "worker" && context.prepareStoppedDraft) {
+  if (context.layout === "worker" && context.prepareSavedDraft) {
     for (const { input: draft } of [
       { input },
       ...previousInputs,
@@ -1082,7 +1094,7 @@ export async function recoverSavedDraft(
     ]) {
       if (draft.reviewState.surfaces.some(closesCandidate))
         await qualifyWorkerReceipts(context, draft, (surface) => surface);
-      context.prepareStoppedDraft(draft, true);
+      context.prepareSavedDraft(draft, true);
     }
   }
   // If interrupted twice before the host publishes, reproduce the semantic
@@ -1127,12 +1139,17 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
+export type WorkerDecisions = {
+  findings: JsonObject[];
+  reviewState: { surfaces: JsonObject[] };
+};
+
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
-function preserveWorkerDecisions(
-  accepted: CanonicalDraft,
-  saved: SavedScanDraft[],
+export function preserveWorkerDecisions(
+  accepted: WorkerDecisions,
+  saved: { input: WorkerDecisions }[],
 ) {
   const reported = new Set(accepted.findings.map(findingCandidateId));
   const rejected = new Set(
@@ -2315,7 +2332,7 @@ async function readSavedCheckpoints(
   return checkpoints;
 }
 
-function scanDraftCheckpointName(input: JsonObject): string {
+export function scanDraftCheckpointName(input: JsonObject): string {
   const { handoffClaimToken: _claim, ...snapshot } = input;
   return sha256Text(JSON.stringify(snapshot)) + ".json";
 }
