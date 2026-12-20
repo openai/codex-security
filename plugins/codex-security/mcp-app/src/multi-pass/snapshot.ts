@@ -39,6 +39,9 @@ function git(args: string[], input?: number | Buffer | string) {
       "core.fsmonitor=false",
       "--git-dir=" + metadata,
       "--work-tree=" + source,
+      // When hashing a checked file handle, resolve --path attributes from
+      // the worktree while keeping the private Git metadata.
+      ...(fd ? ["-C", source!] : []),
       ...args,
     ],
     {
