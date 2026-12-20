@@ -150,6 +150,13 @@ permissions; newly created directories are private to you by default.
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
 | `cost`                            | Estimated model usage cost, or `null` when unavailable.          |
 
+Use `result.manifest.scan.producer.instructionDigests` to compare the available
+instruction bundles across native scans. The first digest identifies the plugin
+at registration. A Deep Scan may include additional bundles for workers that
+started later. Workers without measurements are skipped. Scans without a
+registration measurement, imports and mock results omit the field. Identical digests do not prove that workers read the same files
+or used the same settings or prompts.
+
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
@@ -202,6 +209,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `dependencySources`                         | External directories to read for matching locked releases.                     |
 | `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |

@@ -390,11 +390,11 @@ function requireGitPointer(path: string, entry: Stats) {
 
 /** @internal Git pointers may name relocated storage, but must be regular files. */
 export async function readGitPointer(
-  path: string,
+  path: string | Buffer,
   signal?: AbortSignal,
   encoding: "utf8" | "latin1" = "utf8",
 ) {
-  requireGitPointer(path, await lstat(path));
+  requireGitPointer(path.toString(), await lstat(path));
   return readFile(path, {
     encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -1182,7 +1182,7 @@ export async function gitOutput(
     );
 }
 
-function unavailableGitMarkerPath(
+export function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
@@ -1206,18 +1206,32 @@ export async function documentSourceRoot(
   );
 }
 
+// Latin-1 keeps one character per byte through path operations on raw POSIX names.
+interface GitMarkerPaths {
+  encode(path: string): string | Buffer;
+  resolve(path: string): Promise<string>;
+}
+
+const nativeSourcePaths: GitMarkerPaths = {
+  encode: (path) => path,
+  resolve: realpath,
+};
+
 export async function gitMarkerRoot(
   repository: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   skipEmptyAncestor = false,
+  paths = nativeSourcePaths,
 ): Promise<string | null> {
   let candidate = resolveTargetPath(repository);
   let current: string;
   while (true) {
     try {
-      const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
+      const canonical = await abortable(() => paths.resolve(candidate), signal);
+      current = (
+        await abortable(() => lstat(paths.encode(canonical)), signal)
+      ).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
@@ -1231,7 +1245,11 @@ export async function gitMarkerRoot(
       candidate = parent;
     }
   }
-  return await walkGitMarkers(current, signal, search, skipEmptyAncestor);
+  return (
+    (
+      await walkGitMarkers(current, signal, search, paths, skipEmptyAncestor)
+    ).at(-1) ?? null
+  );
 }
 
 /** Protect both the stored path's checkout and its resolved destination. */
@@ -1239,24 +1257,32 @@ export async function gitProtectionRoots(
   repository: string,
   signal?: AbortSignal,
   skipEmptyAncestor = false,
+  paths = nativeSourcePaths,
 ): Promise<string[]> {
+  const spellings = new Set([resolve(repository)]);
+  if (paths !== nativeSourcePaths) spellings.add(repository);
   const roots = await Promise.all([
-    gitMarkerRoot(repository, signal, "outermost", skipEmptyAncestor),
-    walkGitMarkers(resolve(repository), signal, "outermost", skipEmptyAncestor),
+    gitMarkerRoot(repository, signal, "outermost", skipEmptyAncestor, paths),
+    ...[...spellings].map((source) =>
+      walkGitMarkers(source, signal, "outermost", paths, skipEmptyAncestor),
+    ),
   ]);
-  return [...new Set(roots.filter((root): root is string => root !== null))];
+  return [
+    ...new Set(roots.flat().filter((root): root is string => root !== null)),
+  ];
 }
 
 async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
+  paths: GitMarkerPaths,
   skipEmptyAncestor = false,
-): Promise<string | null> {
-  let root: string | null = null;
+): Promise<string[]> {
+  const roots: string[] = [];
   for (const current of pathAncestors(path)) {
     try {
-      const marker = join(current, ".git");
+      const marker = paths.encode(`${current}${sep}.git`);
       const entry = await abortable(() => lstat(marker), signal);
       // Git ignores empty directories. After verifying the selected
       // checkout, keep looking past placeholders for real enclosing roots.
@@ -1266,14 +1292,14 @@ async function walkGitMarkers(
         (await abortable(() => readdir(marker), signal)).length === 0
       )
         continue;
-      if (search === "nearest") return current;
-      root = current;
+      roots.push(current);
+      if (search === "nearest") break;
     } catch (error) {
       throwIfAborted(signal);
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
   }
-  return root;
+  return paths === nativeSourcePaths ? roots.slice(-1) : roots;
 }
 
 function isolatedGitEnvironment(
