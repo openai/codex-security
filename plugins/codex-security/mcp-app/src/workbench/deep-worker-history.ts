@@ -92,7 +92,7 @@ export function deadlineHistory(
 }
 
 // A partial checkpoint is additive. Only a complete, valid result can
-// replace all earlier findings from its own attempt. Explicit rejections
+// replace all earlier findings from its own attempt. Selected rejections
 // still close the named candidate, even during a partial review.
 export function readWorkerDraft(
   payload: Fields,
@@ -289,7 +289,7 @@ export function readWorkerDraft(
           : rows(prepare({ surfaces: [row] }, true)?.surfaces)[0];
       const id = checked?.candidateId;
       if (typeof id !== "string" || !closesCandidate(checked)) continue;
-      if (unselected && (pending.has(id) || decisions.get(id) === "reported")) {
+      if (unselected) {
         checked.disposition = "needs_follow_up";
         continue;
       }
