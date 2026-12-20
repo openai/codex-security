@@ -52,6 +52,11 @@ attack. Earlier findings provide context. Each step still needs its
 own SARIF citation. For example, one matched CVE plus a Standard finding
 doesn't start this review unless another SARIF result is available.
 
+When a cited result identifies source locations in the checkout, the
+chain's code evidence must overlap at least one of them. This check
+skips OSV package inventory locations and results without a usable source
+location.
+
 If the review is interrupted, the earlier findings stay saved and the
 report marks lead review incomplete.
 
