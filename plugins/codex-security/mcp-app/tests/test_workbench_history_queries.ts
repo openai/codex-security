@@ -129,6 +129,22 @@ test("Windows scan root matches the directory and descendants across case and se
   );
 });
 
+test("repository search finds secondary locations and displays the preferred path", async (t) => {
+  const { db, findings, targets } = await history(t);
+  db.exec(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
+    VALUES ('occurrence-0','src/root.ts',2,3,'root_control',1),
+           ('occurrence-0','src/Straße.ts',3,4,NULL,2)`);
+  const query = " STRASSE.TS ";
+  const page = await findings({ query, repository: targets[0] });
+  assert.equal(page.findings.length, 1);
+  assert.equal(page.findings[0].occurrenceId, "occurrence-0");
+  assert.equal(page.findings[0].locationPath, "src/root.ts");
+  assert.deepEqual(
+    (await findings({ query, repository: targets[1] })).findings,
+    [],
+  );
+});
+
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {
   const { scans, findings, repositories, db } = await history(t);
   db.exec(
