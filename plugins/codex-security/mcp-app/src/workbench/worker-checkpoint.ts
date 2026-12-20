@@ -216,7 +216,9 @@ export function selectWorkerCheckpoint(
     observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
   }
   if (!checkpoint && !result) return {};
-  const priorDrafts: NonNullable<typeof checkpoint>[] = [];
+  const priorDrafts: (NonNullable<typeof checkpoint> & {
+    pending?: boolean;
+  })[] = [];
   for (const file of files) {
     if (file === name) continue;
     const prior = readCheckpoint(file);
@@ -225,11 +227,15 @@ export function selectWorkerCheckpoint(
       !checkpoint ||
       prior.value.scanId !== checkpoint.value.scanId ||
       (!head && !deadline) ||
-      (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) ||
       (!deadline && !included(prior.value, checkpoint.value))
     )
       return;
-    priorDrafts.push(prior);
+    // A deadline can interrupt publication between writing a checkpoint
+    // and advancing the head. Only replay that observation as pending work.
+    const pending =
+      !!head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs);
+    if (pending && !deadline) return;
+    priorDrafts.push({ ...prior, pending });
     observe(prior);
   }
   // Keep the raw digest and stale checks above, then replay only proven claims.
@@ -259,7 +265,7 @@ export function selectWorkerCheckpoint(
       const sorted = priorDrafts.toSorted((a, b) =>
         Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
       );
-      current = sorted.at(-1)!;
+      current = sorted.findLast((draft) => !draft.pending)!;
       history = deadlineHistory(sorted, warnings);
     }
   }

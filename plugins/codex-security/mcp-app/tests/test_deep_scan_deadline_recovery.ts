@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -108,7 +108,14 @@ async function fixture(t: TestContext, reduced = true) {
       await writePrivateFile(path, data);
       originals.set(path, data);
     };
-    return { id: w.id, output, current: w.artifactDir, checkpoint, result };
+    return {
+      id: w.id,
+      scanId,
+      output,
+      current: w.artifactDir,
+      checkpoint,
+      result,
+    };
   }
   const manifestPath = file("scan-manifest.json");
   const findings = async (reports: unknown[]) =>
@@ -689,9 +696,22 @@ test(
   },
 );
 
-for (const [reason, correction, reduced] of [
+for (const [reason, correction, reduced, complete = false] of [
   ["a conflicting shared receipt", { receiptRefs: ["artifacts/A.txt"] }, false],
   ["an invalid disposition", { disposition: ["rejected"] }, false],
+  ["an invalid disposition", { disposition: ["rejected"] }, false, true],
+  [
+    "an invalid disposition after reduction",
+    { disposition: ["rejected"] },
+    true,
+    true,
+  ],
+  [
+    "a missing receipt",
+    { receiptRefs: ["artifacts/missing.txt"] },
+    false,
+    true,
+  ],
   ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
   [
     "a missing receipt after reduction",
@@ -700,7 +720,7 @@ for (const [reason, correction, reduced] of [
   ],
 ] as const) {
   test(
-    `A partial rejection with ${reason} cannot erase a checkpoint finding`,
+    `A ${complete ? "terminal" : "partial"} rejection with ${reason} cannot erase a checkpoint finding`,
     linux,
     async (t) => {
       const f = await fixture(t, reduced);
@@ -724,7 +744,7 @@ for (const [reason, correction, reduced] of [
           provenance: { source: "local_plugin", candidateId },
         },
       ]);
-      await w.result(false, [], {
+      await w.result(complete, [], {
         surfaces: [
           { ...apiSurface("rejected", []), candidateId, ...correction },
         ],
@@ -914,5 +934,88 @@ test(
       );
       assert.deepEqual(task.surfaceIds, [w.id + "/api"]);
     }
+  },
+);
+
+test(
+  "A deadline between writing progress and advancing the worker head keeps independent evidence",
+  linux,
+  async (t) => {
+    const { saveScanDraftCheckpoint } = await importSource(
+      "src/artifact-scan-draft.ts",
+    );
+    const f = await fixture(t, false);
+    const worker = await f.worker("pending");
+    const report = (candidateId: string) => ({
+      ...finding(candidateId, "fixture.py"),
+      provenance: { source: "local_plugin", candidateId },
+    });
+    const reject = (candidateId: string) => ({
+      ...reviewSurface(candidateId, candidateId, "rejected"),
+      candidateId,
+    });
+    await worker.checkpoint([report("selected")], {
+      surfaces: [reject("settled")],
+      deferred: [{ id: "verify", reason: "Verify the selected caller." }],
+    });
+    await utimes(join(worker.output, "checkpoint-head.json"), 100, 100);
+    await saveScanDraftCheckpoint(
+      { root: worker.output, layout: "worker" },
+      {
+        scanId: worker.scanId,
+        complete: true,
+        findings: [report("pending"), report("settled")],
+        reviewState: {
+          surfaces: [reject("selected")],
+          deferred: [{ id: "verify", reason: "Check a different caller." }],
+          explicitExclusions: [],
+        },
+      },
+      false,
+    );
+    const { findings, review } = await f.finish();
+    assert.ok(
+      review.deferred.some(
+        (row: { reason: string }) =>
+          row.reason === "Verify the selected caller.",
+      ),
+    );
+    assert.deepEqual(findings.map((row) => row.identity.anchor).sort(), [
+      "pending",
+      "selected",
+    ]);
+    assert.deepEqual(
+      review.surfaces.map((row: { disposition: string }) => row.disposition),
+      ["rejected", "needs_follow_up"],
+    );
+  },
+);
+
+test(
+  "A deadline keeps distinct tasks for the same candidate across checkpoints",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("tasks");
+    const tasks = ["caller", "sink"].map((id) => ({
+      id,
+      candidateId: "candidate",
+      reason: "Check " + id,
+    }));
+    await w.checkpoint([], { deferred: tasks.slice(0, 1) });
+    await w.checkpoint([], {
+      deferred: [
+        ...tasks,
+        { candidateId: "candidate", reason: "Check context" },
+      ],
+    });
+    const { review } = await f.finish();
+    assert.deepEqual(
+      review.deferred
+        .filter((row: { workerId: string }) => row.workerId === w.id)
+        .map((row: { reason: string }) => row.reason)
+        .sort(),
+      ["Check caller", "Check context", "Check sink"],
+    );
   },
 );

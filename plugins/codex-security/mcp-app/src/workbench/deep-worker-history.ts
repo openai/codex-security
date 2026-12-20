@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { surfaceDispositionSchema } from "../artifact-contracts";
 import {
   assignSurfaceIds,
   closesCandidate,
@@ -9,6 +10,7 @@ import { isRecord } from "../record";
 import { retainedFinding } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
+const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
 function validFinding(finding: Fields) {
   try {
@@ -24,20 +26,16 @@ function rows(value: unknown): Fields[] {
 }
 
 function sameTask(a: Fields, b: Fields) {
-  return (
-    !!(
-      (a.id && a.id === b.id) ||
-      (a.candidateId && a.candidateId === b.candidateId)
-    ) || isDeepStrictEqual(a, b)
-  );
+  // One candidate can have multiple independent tasks.
+  return a.id && b.id ? a.id === b.id : isDeepStrictEqual(a, b);
 }
 
 export function deadlineHistory(
-  drafts: { value: Fields; path: string }[],
+  drafts: { value: Fields; path: string; pending?: boolean }[],
   warnings: string[],
 ) {
   const scanId = drafts.at(-1)!.value.scanId;
-  const history = drafts.map(({ value, path }) => {
+  const history = drafts.map(({ value, path, pending }) => {
     if (value.scanId !== scanId)
       throw new Error("Worker evidence belongs to a different scan.");
     const invalid = "complete" in value && typeof value.complete !== "boolean";
@@ -48,7 +46,8 @@ export function deadlineHistory(
     const raw = value.reviewState ?? value.coverage;
     const review = isRecord(raw) ? raw : {};
     return {
-      complete: !invalid && value.complete !== false,
+      pending,
+      complete: !pending && !invalid && value.complete !== false,
       review,
       source: rows(review.surfaces),
       findings: value.findings,
@@ -116,7 +115,7 @@ export function readWorkerDraft(
   // Remember which observation each task linked to before assigning unique IDs.
   const latest = new Map<string, number>();
   const links = new Map<Fields, (number | undefined)[]>();
-  for (const { complete, review, source, updates } of history) {
+  for (const { complete, pending, review, source, updates } of history) {
     for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
@@ -124,6 +123,9 @@ export function readWorkerDraft(
       const index = previous < 0 ? surfaces.length : previous;
       // A link names the first explicit occurrence in this checkpoint.
       if (row.id === source[i]!.id) latest.set(row.id, index);
+      // An unselected observation cannot withdraw a selected decision.
+      if (pending && previous >= 0) continue;
+      if (pending && closesCandidate(row)) row.disposition = "needs_follow_up";
       surfaces[index] = row;
     }
     for (const row of rows(review.deferred)) {
@@ -133,10 +135,11 @@ export function readWorkerDraft(
           row.surfaceIds.map((id) => latest.get(id)),
         );
       const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
+      if (pending && closed >= 0) continue;
       if (closed >= 0) resolvedDeferred.splice(closed, 1);
       const previous = deferred.findIndex((item) => sameTask(item, row));
       if (previous < 0) deferred.push(row);
-      else deferred[previous] = row;
+      else if (!pending) deferred[previous] = row;
     }
     if (complete)
       for (const row of rows(review.resolvedDeferred)) {
@@ -174,27 +177,47 @@ export function readWorkerDraft(
   // Apply findings in chronological order. A later report can reopen a
   // candidate, and a rejected surface with a missing receipt cannot close it.
   let findings: Fields[] = [];
-  for (const { complete, findings: reported, updates } of history) {
+  const closed = history.some((item) => item.pending)
+    ? new Set<unknown>()
+    : undefined;
+  for (const { complete, pending, findings: reported, updates } of history) {
     const current = rows(reported);
     if (
       complete &&
       Array.isArray(reported) &&
       current.length === reported.length &&
       current.every(validFinding)
-    )
-      findings = [];
+    ) {
+      // An invalid disposition cannot withdraw the named candidate. A
+      // rejection still needs to pass the receipt check below.
+      const retained = new Set(
+        updates
+          .filter(
+            (row) => closesCandidate(row) || !dispositions.has(row.disposition),
+          )
+          .map((row) => row.candidateId),
+      );
+      retained.delete(undefined);
+      findings = findings.filter((row) =>
+        retained.has(findingCandidateId(row)),
+      );
+    }
     // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
+      const candidate = findingCandidateId(row);
+      if (pending && closed?.has(candidate)) continue;
+      closed?.delete(candidate);
       const finding = retainedFinding(row, "");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }
+    if (pending) continue;
     for (const row of updates) {
       if (!row.candidateId || !closesCandidate(row)) continue;
       const remaining = findings.filter(
         (item) => findingCandidateId(item) !== row.candidateId,
       );
-      if (remaining.length === findings.length) continue;
+      if (remaining.length === findings.length && !closed) continue;
       const i = surfaces.indexOf(row);
       // A superseded rejection must stand on its own receipts without
       // reserving any paths in the projected review.
@@ -202,7 +225,10 @@ export function readWorkerDraft(
         i >= 0
           ? verified[i]
           : rows(prepare({ surfaces: [row] }, new Map())?.surfaces)[0];
-      if (checked && closesCandidate(checked)) findings = remaining;
+      if (checked && closesCandidate(checked)) {
+        closed?.add(row.candidateId);
+        findings = remaining;
+      }
     }
   }
   return { findings, complete: history.at(-1)!.complete, review: prepared };

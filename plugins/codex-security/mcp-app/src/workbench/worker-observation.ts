@@ -7,6 +7,7 @@ import {
 } from "../contract-values";
 import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
+import { surfaceDispositionSchema } from "../artifact-contracts";
 import { openScanReadRoot } from "../scan-read-root";
 import type { CompletionScan } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
@@ -159,6 +160,18 @@ export function observeWorkers(
         );
         if (!draft) return;
         const { review: prepared, complete } = draft;
+        // Keep the accepted reduction strict. Recover invalid dispositions
+        // only in the canceled worker reviews being added to it.
+        if (preserveReduction && Array.isArray(prepared.surfaces))
+          for (const surface of prepared.surfaces)
+            if (
+              !surfaceDispositionSchema.safeParse(surface.disposition).success
+            ) {
+              warnings.push(
+                `Could not verify the review disposition for ${path}/${String(surface.id)}.`,
+              );
+              surface.disposition = "needs_follow_up";
+            }
         // A local writeup must never be rebound to the parent's same-named file.
         const findings = structuredClone(draft.findings).filter(
           (item, index): item is LocatedFinding => {
