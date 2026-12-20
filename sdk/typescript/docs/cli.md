@@ -2205,9 +2205,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 

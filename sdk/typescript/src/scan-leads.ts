@@ -6,7 +6,10 @@ import { dependencySourceRoots } from "./dependency-sources.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { indexLeadReports, type LeadReport } from "./lead-reports.js";
-import { readRegularInputFileBytes } from "./prompt-files.js";
+import {
+  type DocumentRootSource,
+  readRegularInputFileBytes,
+} from "./prompt-files.js";
 import { resolveInputPath } from "./runtime.js";
 import { sarifLeadContext } from "./sarif-leads.js";
 import {
@@ -41,6 +44,28 @@ export function resolveLeadSources(sources: string[], directory: string) {
   return sources.map((source) =>
     source === "dependencies" ? source : resolveInputPath(source, directory),
   );
+}
+
+export async function readScanLeadInputs(
+  leadSources: string[],
+  repository: string | DocumentRootSource,
+) {
+  const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
+  const inputs: LeadSourcePreview[] = [];
+  const supplied = new Map<string, LeadReport & { content: Buffer }>();
+  for (const source of sources) {
+    if (source === "dependencies") {
+      inputs.push({ source });
+    } else {
+      const bytes = await readRegularInputFileBytes(source, repository);
+      const sha256 = hash("sha256", bytes);
+      const { alerts, content, runs } = activeReport(bytes);
+      inputs.push({ source, sha256, alerts });
+      if (alerts) supplied.set(sha256, { content, runs, sha256 });
+    }
+  }
+
+  return { sources, inputs, supplied, digest: inputDigest(inputs) };
 }
 
 export async function prepareScanLeads(
@@ -90,25 +115,14 @@ export async function prepareScanLeads(
       "The reviewer count must be a positive integer, including the coordinator.",
     );
 
-  const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const dependencySources = await dependencySourceRoots(
     directories,
     repository,
   );
-  const inputs: LeadSourcePreview[] = [];
-  const supplied = new Map<string, LeadReport & { content: Buffer }>();
-  for (const source of sources) {
-    if (source === "dependencies") {
-      inputs.push({ source });
-    } else {
-      const bytes = await readRegularInputFileBytes(source, repository);
-      const sha256 = hash("sha256", bytes);
-      const { alerts, content, runs } = activeReport(bytes);
-      inputs.push({ source, sha256, alerts });
-      if (alerts) supplied.set(sha256, { content, runs, sha256 });
-    }
-  }
-
+  const { sources, inputs, supplied, digest } = await readScanLeadInputs(
+    leadSources,
+    repository,
+  );
   const settings = {
     leadWorkers: leadWorkers ?? DEFAULT_LEAD_WORKERS,
     ...(dependencies && {
@@ -116,7 +130,6 @@ export async function prepareScanLeads(
         onLeadResolutionFailure ?? DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
     }),
   };
-  const digest = inputDigest(inputs);
   return {
     dependencySources,
     preview: {
