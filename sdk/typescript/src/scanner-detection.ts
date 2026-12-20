@@ -1,3 +1,4 @@
+import { isArmorCodeFinding } from "./armorcode-findings.js";
 import { reportEncoding } from "./checkmarx-encoding.js";
 import { continuumIssueFormat } from "./continuum-findings.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
@@ -146,14 +147,7 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
         (text(row["appId"]) || text(row["leadId"]) || text(row["displayId"]))
       )
         candidates.add("tenzai");
-      if (
-        "scanType" in row &&
-        ["source_finding_id", "findingId", "id", "finding_id"].some(
-          (key) => key in row,
-        ) &&
-        text(row["title"] ?? row["name"] ?? row["findingName"])
-      )
-        candidates.add("armorcode");
+      if (isArmorCodeFinding(row)) candidates.add("armorcode");
     }
   }
   if (candidates.size > 1)

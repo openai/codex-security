@@ -6,19 +6,14 @@ import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
 import {
   discardEmptyScanDirectory,
-  launchBinding,
-  inspectScanTarget,
+  launchTarget,
   recheckScanTarget,
   registerDeviceMatch,
   RetryStart,
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import {
-  targetChanged,
-  captureTarget,
-  checkoutSnapshot,
-} from "./registration-target";
+import { targetChanged } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
@@ -70,12 +65,9 @@ async function attemptLaunch<T>(
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
   const before = dataVersion(db);
-  const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
-  const {
-    setup: { target, scope },
-    tools,
-    git,
-  } = inspected;
+  const inspect = () => inspectSetup({ ...args, mode: "deep" }, db);
+  const inspected = await inspect();
+  const { scope, target } = inspected.setup;
   const repository = target.targetPath;
   const pending = () =>
     args.joinOnly
@@ -112,28 +104,12 @@ async function attemptLaunch<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = launchBinding(db, inspected, before);
-  const checkout = { target, tools, git };
-  const identity = await captureTarget(checkout, [scope]);
-  if (!identity)
-    throw new Error("Could not snapshot the selected working-tree changes.");
-  // A pending Node result may use component order. Check
-  // that ordering before taking the writer lock, as for Standard rejoin.
-  const previousSnapshot =
-    target.targetMetadata.isGit &&
-    db
-      .prepare(
-        `SELECT 1 ${terminal}
-          AND s.target_revision=? AND s.target_snapshot_digest<>? LIMIT 1`,
-      )
-      .get(...match, identity.revision, identity.snapshot)
-      ? await checkoutSnapshot(checkout, "component")?.digest()
-      : undefined;
+  const selected = await launchTarget(db, inspected, before);
+  const { binding, identity } = selected;
+  const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
-  await recheckScanTarget(
-    db,
-    { binding, identity, scope, summary: null, checkout },
-    () => inspectScanTarget(db, { ...args, mode: "deep" }, before),
+  await recheckScanTarget(db, selected, async () =>
+    launchTarget(db, await inspect(), before),
   );
   let scanDir: string | undefined;
   try {

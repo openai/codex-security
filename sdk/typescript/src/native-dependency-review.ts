@@ -36,27 +36,25 @@ export async function prepareDependencyReview(
 ): Promise<void> {
   const target = fullScan.parse(scan);
   parentSignal.throwIfAborted();
+  const { scanDir } = target;
   const name = "dependency-review";
-  const directory = join(target.scanDir, name);
+  const directory = join(scanDir, name);
   // Other MCP processes may join this scan. Publish the index and its files
   // together, so a disconnected producer cannot leave a partial review.
-  await withPublicationLock(target.scanDir, name, parentSignal, async () => {
+  await withPublicationLock(scanDir, name, parentSignal, async () => {
     const existing = await lstat(directory).catch(nullIfMissingFile);
     if (existing) {
       if (!existing.isDirectory())
         throw new Error("Dependency review must be a directory.");
       // Older launches wrote the index last, directly into the directory.
       const summary = JSON.parse(
-        await readRegularInputFile(
-          join(directory, "index.json"),
-          target.scanDir,
-        ),
+        await readRegularInputFile(join(directory, "index.json"), scanDir),
       );
       if (!Array.isArray(summary?.index) && typeof summary?.error !== "string")
         throw new Error("Incomplete dependency review index.");
       return;
     }
-    const staged = await mkdtemp(join(target.scanDir, ".dependency-review-"));
+    const staged = await mkdtemp(join(scanDir, `.${name}-`));
     try {
       await writeDependencyReview(staged, target, parentSignal, request);
       parentSignal.throwIfAborted();
@@ -116,7 +114,6 @@ async function writeDependencyReview(
     const matches = checked.flatMap((row) => row.matches);
     const advisories = checked.flatMap((row) => row.advisories);
     const gaps = checked.flatMap((row) => row.gaps);
-    const missing = matches.filter((pin) => !pin.locations.length);
     const byPackage = Map.groupBy(advisories, (row) => row.key);
     const index = [];
     for (const [key, packageAdvisories] of byPackage) {
@@ -154,7 +151,7 @@ async function writeDependencyReview(
       versions: packages.length,
       matched: matches.length,
       index,
-      missing,
+      missing: matches.filter((pin) => !pin.locations.length),
       warnings,
       inconclusive: gaps.length,
       inconclusiveFile,

@@ -1,18 +1,24 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  legacyCheckout,
+} from "./workbench-repository-fixture.ts";
 
 const { startScan } = await importPluginSource("src/workbench/scan-start.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 const linux = { skip: process.platform !== "linux" };
 
 test(
@@ -25,9 +31,6 @@ test(
     const writer = openDatabase();
     const progress = writer.prepare(
       "UPDATE scan_progress SET scope_file_count=coalesce(scope_file_count,0)+1 WHERE scan_id=?",
-    );
-    const { deepScanCommand } = await importPluginSource(
-      "src/workbench/deep-state.ts",
     );
     const { exec } = DatabaseSync.prototype;
     t.mock.method(
@@ -131,70 +134,44 @@ test(
   },
 );
 
-// Earlier Node workbenches sorted a/x before a.txt in Git inventories.
-async function legacyCheckout(t: TestContext, nested: boolean) {
-  const fixture = await createRepositoryHistory(t);
-  const repo = join(fixture.targetPath, "nested");
-  fixture.git("init", "-q", repo);
-  await chmod(repo, 0o700);
-  await mkdir(join(repo, "a"));
-  const file = join(repo, "a/x");
-  await writePrivateFile(file, "before\n");
-  await writePrivateFile(join(repo, "a.txt"), "sibling\n");
-  const hash = nested
-    ? "8233072d94f84378157ec653b8ef504064919168b86dd5310997aa067457a73d"
-    : "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341";
-  return {
-    ...fixture,
-    file,
-    target: nested ? fixture.targetPath : repo,
-    legacy: "codex-security-snapshot/v1:sha256:" + hash,
-  };
-}
-
 for (const nested of [false, true])
   test(
     `rejoin an earlier Node scan with a ${nested ? "nested" : "new"} Git checkout`,
     linux,
     async (t) => {
-      const { state, target, scanRoot, openDatabase, legacy, file } =
+      const { state, request, openDatabase, legacy, file } =
         await legacyCheckout(t, nested);
       const start = (joinOnly: boolean) =>
         startScan(
           join(state, "workbench.sqlite3"),
           nested ? "start-prompt-only-scan" : "start-headless-standard-scan",
           {
-            threadId: "owner",
-            scanRoot,
-            targetPath: target,
-            scope: ".",
+            ...request,
             ...(nested ? { mode: "diff", diffTargetKind: "working_tree" } : {}),
             joinOnly,
           },
         );
-      const first = await start(false);
+      const { scan } = await start(false);
+      const newScanTarget = request.targetPath;
       const db = openDatabase();
-      db.prepare(
-        "UPDATE scans SET  target_snapshot_digest=?, diff_content_digest=? WHERE id=?",
-      ).run(nested ? null : legacy, nested ? legacy : null, first.scan.scanId);
+      const column = nested ? "diff_content_digest" : "target_snapshot_digest";
+      const update = db.prepare(`UPDATE scans SET ${column}=? WHERE id=?`);
+      update.run(legacy, scan.scanId);
       if (nested)
         db.prepare(
           "UPDATE workspaces SET diff_content_digest=? WHERE active_scan_id=?",
-        ).run(legacy, first.scan.scanId);
+        ).run(legacy, scan.scanId);
       const joined = await start(false);
       assert.equal(joined.startDisposition, "joined");
-      assert.equal(joined.scan.scanId, first.scan.scanId);
-      assert.equal(joined.scan.handoffClaimToken, first.scan.handoffClaimToken);
+      assert.equal(joined.scan.scanId, scan.scanId);
+      assert.equal(joined.scan.handoffClaimToken, scan.handoffClaimToken);
       if (nested) {
-        const update = db.prepare(
-          "UPDATE scans SET diff_content_digest=? WHERE id=?",
-        );
-        update.run("different", first.scan.scanId);
-        assert.deepEqual(await start(true), { newScanTarget: target });
-        update.run(legacy, first.scan.scanId);
+        update.run("different", scan.scanId);
+        assert.deepEqual(await start(true), { newScanTarget });
+        update.run(legacy, scan.scanId);
       }
       await writeFile(file, "changed\n");
-      assert.deepEqual(await start(true), { newScanTarget: target });
+      assert.deepEqual(await start(true), { newScanTarget });
     },
   );
 
@@ -202,15 +179,13 @@ test(
   "Deep launch rejoins a pending Node result with a component-ordered Git snapshot",
   linux,
   async (t) => {
-    const { state, target, request, openDatabase, legacy, file } =
-      await legacyCheckout(t, false);
-    const { deepScanCommand } = await importPluginSource(
-      "src/workbench/deep-state.ts",
+    const { state, request, openDatabase, legacy, file } = await legacyCheckout(
+      t,
+      false,
     );
     const start = (joinOnly: boolean) =>
       deepScanCommand("begin-deep-scan", state, {
         ...request,
-        targetPath: target,
         workflowVersion: "deep-scan-mcp/v1",
         ...(joinOnly ? { joinOnly } : {}),
       });
@@ -226,7 +201,7 @@ test(
     assert.equal(replay.startDisposition, "joined");
     assert.equal(replay.deepScan.scanId, deepScan.scanId);
     await writePrivateFile(file, "changed\n");
-    assert.deepEqual(await start(true), { newScanTarget: target });
+    assert.deepEqual(await start(true), { newScanTarget: request.targetPath });
   },
 );
 

@@ -1,5 +1,4 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { hash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { existsSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -35,6 +34,7 @@ import {
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
+import { trackLfsPointers } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -682,36 +682,14 @@ describe("scan target normalization", () => {
   test("committed diffs accept touched LFS assets and reject changed bytes", async () => {
     const repo = await repository();
     const file = join(repo, "asset.bin");
-    const data = Buffer.alloc(150000, 17);
-    const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize ${data.length}\n`;
-    await writeFile(file, pointer);
-    await writeFile(join(repo, "crlf.bin"), pointer.replaceAll("\n", "\r\n"));
-    await writeFile(join(repo, "trimmed.bin"), pointer.trimEnd());
-    git(
-      repo,
-      "-c",
-      "core.autocrlf=false",
-      "add",
-      "asset.bin",
-      "crlf.bin",
-      "trimmed.bin",
-    );
-    git(repo, "commit", "-m", "pointer");
-    await writeFile(
-      join(repo, ".git/info/attributes"),
-      "*.bin filter=lfs -text\n",
-    );
-    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
-    git(repo, "config", "filter.lfs.process", "git-lfs filter-process --skip");
-    git(repo, "config", "filter.lfs.required", "true");
+    const data = trackLfsPointers(repo, ".git/info/attributes");
     const target = await normalizeTarget(
       repo,
       DiffTarget.refs({ base: "HEAD" }),
     );
     const check = () => validateCommittedDiffCheckout(repo, target);
-    await utimes(join(repo, "crlf.bin"), 1, 1);
-    await utimes(join(repo, "trimmed.bin"), 1, 1);
-    await utimes(file, 1, 1);
+    for (const name of ["asset.bin", "crlf.bin", "trimmed.bin"])
+      await utimes(join(repo, name), 1, 1);
     await check();
     await writeFile(file, data);
     // Reset the stat cache after hydration without requiring a Git LFS binary.

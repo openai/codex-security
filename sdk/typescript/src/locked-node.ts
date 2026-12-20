@@ -50,14 +50,16 @@ export function npmPackages(text: string) {
 export function pnpmPackages(text: string, shard = false) {
   // pnpm 11 can prepend an environment lockfile for config dependencies.
   // Both YAML documents have their own packages section.
-  const documents =
+  const [first, project, extra] =
     !shard && /^\uFEFF?---\r?\n/u.test(text)
       ? text.split(/(?<=\n)---\r?\n/u, 3)
       : [text];
-  if (documents.length > 2)
+  if (extra !== undefined)
     throw new Error("Unexpected extra pnpm lockfile document.");
-  if (documents[1] === "") documents.pop();
-  return distinctReleases(documents.flatMap((doc) => pnpmDocument(doc, shard)));
+  const pins = pnpmDocument(first!, shard);
+  return distinctReleases(
+    project ? pins.concat(pnpmDocument(project, shard)) : pins,
+  );
 }
 
 function pnpmDocument(text: string, shard: boolean) {

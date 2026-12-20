@@ -84,29 +84,23 @@ test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
   const cve = "CVE-2099-1234";
   const message = { text: "Affected release" };
   const rules = [{ id, deprecatedIds: [id, cve] }];
+  const other = {
+    tool: { driver: { name: "scanner" } },
+    results: [{ ruleId: cve, message }],
+  };
   async function resolve(name: string) {
-    await writeJson(file, {
-      version: "2.1.0",
-      runs: [
-        {
-          tool: { driver: { name, rules } },
-          results: [{ ruleIndex: 0, message }],
-        },
-        {
-          tool: { driver: { name: "scanner" } },
-          results: [{ ruleId: cve, message }],
-        },
-      ],
-    });
-    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
-    const [report] = scan!.supplied.keys();
-    const refs = [id, cve].map((ruleId, run) => ({
-      report: report!,
-      run,
-      result: 0,
-      ruleId,
-    }));
-    return indexLeadReports(scan!.supplied).resolveChain(refs);
+    const run = {
+      tool: { driver: { name, rules } },
+      results: [{ ruleIndex: 0, message }],
+    };
+    await writeJson(file, { version: "2.1.0", runs: [run, other] });
+    const scan = (await prepareScanLeads({ leadSources: [file] }, tmp.path))!;
+    const [report] = scan.supplied.keys();
+    const ref = { report: report!, run: 0, result: 0, ruleId: id };
+    return indexLeadReports(scan.supplied).resolveChain([
+      ref,
+      { ...ref, run: 1, ruleId: cve },
+    ]);
   }
   await expect(resolve("osv-scanner")).rejects.toThrow("same advisory");
   // Other tools can rename rules that flag many independent sites.

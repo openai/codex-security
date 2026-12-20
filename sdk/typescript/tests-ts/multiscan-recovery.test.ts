@@ -17,6 +17,7 @@ import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
+import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
@@ -1509,20 +1510,9 @@ describe("multiscan", () => {
   test("does not reuse a campaign after its SARIF input changes", async () => {
     const { paths, source } = await repositoryFixture("project");
     const report = join(paths.root, "input.sarif");
-    const save = (text: string) =>
-      writeFile(
-        report,
-        JSON.stringify({
-          version: "2.1.0",
-          runs: [
-            {
-              tool: { driver: { name: "sample" } },
-              results: [{ ruleId: "example", message: { text } }],
-            },
-          ],
-        }),
-      );
-    await save("Original alert");
+    const sarif = snykSarif();
+    const save = () => writeFile(report, JSON.stringify(sarif));
+    await save();
     const config = join(paths.root, "scan.json");
     await writeFile(
       config,
@@ -1532,7 +1522,8 @@ describe("multiscan", () => {
     const bulk = bulkCli(paths, run, ["-c", config]);
     expect((await bulk()).summary.completed).toBe(1);
     expect((await bulk(["--recover"])).summary.skipped).toBe(1);
-    await save("Updated alert");
+    sarif.runs[0]!.results[0]!.message.text = "Updated alert";
+    await save();
     expect((await bulk(["--recover"], 2)).stderr).toContain(
       "manifest does not match",
     );

@@ -1051,40 +1051,33 @@ export async function recoverSavedDraft(
       modifiedMs: previous.modifiedMs,
       input: previous.input,
     });
-  if (context.layout === "scan" && !checkpoint)
-    await applyCustomDecisions(context, input, previousInputs);
-  let reopened: Set<string> | undefined;
-  if (context.layout === "scan" && context.prepareSavedDraft) {
-    // A published head already reconciled earlier observations. A clock
-    // tie alone cannot prove that the findings were published.
+  if (context.layout === "scan") {
+    if (!checkpoint) await applyCustomDecisions(context, input, previousInputs);
+    // A clock tie alone cannot prove a head was published.
     const published =
       !checkpoint ||
       (checkpoint.head &&
         checkpoint.modifiedMs === previous.modifiedMs &&
         isDeepStrictEqual(input.findings, previous.input?.findings));
-    reopened = context.prepareSavedDraft(input, !published);
+    const reopened = context.prepareSavedDraft?.(input, !published);
+    // A published diff already reconciled scope and collisions. Replay
+    // only candidates whose rejection lost its receipt.
+    if (
+      context.mode === "diff" &&
+      head &&
+      saved[0] === head &&
+      isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
+      input.findings.every((row) => row.identity !== undefined)
+    ) {
+      if (!reopened?.size) return { ...selected, input, modelSource: source };
+      for (const { input: prior } of previousInputs)
+        prior.findings = prior.findings.filter((row) =>
+          reopened.has(findingCandidateId(row) ?? ""),
+        );
+    }
+    for (const prior of previousInputs)
+      context.prepareSavedDraft?.(prior.input, true);
   }
-  // A published diff already reconciled earlier observations, including
-  // collisions and the scope filter. Never re-add discarded candidates.
-  if (
-    context.layout === "scan" &&
-    context.mode === "diff" &&
-    head &&
-    saved[0] === head &&
-    isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
-    input.findings.every((row) => row.identity !== undefined)
-  ) {
-    if (!reopened?.size)
-      return { ...selected, input, modelSource: selected.source };
-    // Only replay candidates whose rejection no longer has its receipt.
-    for (const { input: prior } of previousInputs)
-      prior.findings = prior.findings.filter((row) =>
-        reopened.has(findingCandidateId(row) ?? ""),
-      );
-  }
-  if (context.layout === "scan" && context.prepareSavedDraft)
-    for (const { input } of previousInputs)
-      context.prepareSavedDraft(input, true);
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
   if (context.layout === "worker" && context.prepareSavedDraft) {
     for (const { input: draft } of [

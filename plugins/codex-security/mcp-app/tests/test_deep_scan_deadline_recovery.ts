@@ -23,6 +23,14 @@ const { deepScanCommand } = await importPluginSource(
 const { completionCommand } = await importPluginSource(
   "src/workbench/scan-completion.ts",
 );
+const {
+  saveScanDraftCheckpoint,
+  scanDraftCheckpointName,
+  recordCodexSecurityWorkerScanDraft,
+} = await importPluginSource("src/artifact-scan-draft.ts");
+const { deadlineHistory, readWorkerDraft } = await importSource(
+  "src/workbench/deep-worker-history.ts",
+);
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
@@ -67,6 +75,24 @@ function candidate(candidateId: string) {
     ...finding(candidateId, "fixture.py"),
     provenance: { source: "local_plugin", candidateId },
   };
+}
+
+async function writeDecisions(root: string, ids: string[]) {
+  for (const id of ids)
+    await writePrivateFile(join(root, "artifacts", id + ".md"), "Decision");
+}
+
+function rejection(candidateId: string) {
+  const receipt = "artifacts/" + candidateId + ".md";
+  return {
+    ...reviewSurface(candidateId, candidateId, "rejected", [receipt]),
+    candidateId,
+  };
+}
+
+async function saveUnselected(root: string, draft: object) {
+  await saveScanDraftCheckpoint({ layout: "worker", root }, draft, false);
+  return join(root, "checkpoints", scanDraftCheckpointName(draft));
 }
 
 async function fixture(t: TestContext, reduced = true) {
@@ -160,15 +186,8 @@ async function fixture(t: TestContext, reduced = true) {
       threatModel: manifest.threatModel,
     };
   };
-  return {
-    worker,
-    file,
-    finish,
-    parent,
-    findings,
-    scanId,
-    dir: scanDir as string,
-  };
+  const dir = scanDir as string;
+  return { worker, file, finish, parent, findings, scanId, dir };
 }
 
 for (const reduced of [true, false]) {
@@ -178,26 +197,14 @@ for (const reduced of [true, false]) {
     async (t) => {
       const f = await fixture(t, reduced);
       const w = await f.worker("interrupted", !reduced);
-      const { saveScanDraftCheckpoint, scanDraftCheckpointName } =
-        await importPluginSource("src/artifact-scan-draft.ts");
-      const decision = (candidateId: string) => ({
-        ...reviewSurface(candidateId, candidateId, "rejected", [
-          "artifacts/" + candidateId + ".md",
-        ]),
-        candidateId,
-      });
-      for (const id of ["closed", "earlier"])
-        await writePrivateFile(
-          join(w.output, "artifacts", id + ".md"),
-          "Decision",
-        );
+      await writeDecisions(w.output, ["closed", "earlier"]);
       const selected = {
         scanId: f.scanId,
         complete: reduced,
         findings: [candidate("earlier")],
         threatModel: { summary: "Selected model" },
         reviewState: {
-          surfaces: [decision("closed"), decision("unverified")],
+          surfaces: [rejection("closed"), rejection("unverified")],
           deferred: [{ id: "verify", reason: "Verify the selected caller." }],
         },
       };
@@ -211,7 +218,7 @@ for (const reduced of [true, false]) {
         threatModel: { summary: "Pending model" },
         reviewState: {
           surfaces: [
-            decision("earlier"),
+            rejection("earlier"),
             {
               ...reviewSurface("closed", "closed", "reported"),
               candidateId: "closed",
@@ -221,16 +228,7 @@ for (const reduced of [true, false]) {
           explicitExclusions: [],
         },
       };
-      await saveScanDraftCheckpoint(
-        { layout: "worker", root: w.output },
-        pending,
-        false,
-      );
-      const path = join(
-        w.output,
-        "checkpoints",
-        scanDraftCheckpointName(pending),
-      );
+      const path = await saveUnselected(w.output, pending);
       const bytes = await readFile(path);
       await writeFile(path, JSON.stringify({ ...pending, findings: [] }));
       await assert.rejects(f.finish(), /saved Deep Scan state/);
@@ -250,22 +248,15 @@ for (const reduced of [true, false]) {
           ? ["earlier", "parent", "pending", "unverified"]
           : ["earlier", "pending", "unverified"],
       );
-      const decisions = new Map(
-        review.surfaces.map(
-          (row: { candidateId: string; disposition: string }) => [
-            row.candidateId,
-            row.disposition,
-          ],
-        ),
-      );
-      assert.ok(
-        review.deferred.some(
-          (row: { reason: string }) =>
-            row.reason === "Verify the selected caller.",
-        ),
-      );
-      assert.equal(decisions.get("closed"), "rejected");
-      assert.equal(decisions.get("earlier"), "needs_follow_up");
+      assert.partialDeepStrictEqual(review.deferred, [
+        { reason: "Verify the selected caller." },
+      ]);
+      const disposition = (id: string) =>
+        review.surfaces.findLast(
+          (row: { candidateId: string }) => row.candidateId === id,
+        )?.disposition;
+      assert.equal(disposition("closed"), "rejected");
+      assert.equal(disposition("earlier"), "needs_follow_up");
     },
   );
 }
@@ -539,9 +530,6 @@ test(
 );
 
 test("an anonymous surface cannot overwrite an explicit ID in another checkpoint", async () => {
-  const { deadlineHistory } = await importSource(
-    "src/workbench/deep-worker-history.ts",
-  );
   const { id, ...surface } = apiSurface("needs_follow_up", []);
   const draft = (row: object) => ({
     path: "checkpoint",
@@ -556,9 +544,6 @@ test("an anonymous surface cannot overwrite an explicit ID in another checkpoint
 });
 
 test("an out-of-scope terminal revision cannot replace the selected finding", async () => {
-  const { deadlineHistory, readWorkerDraft } = await importSource(
-    "src/workbench/deep-worker-history.ts",
-  );
   const earlier = finding("same", "src/file.ts");
   const outside = finding("same", "elsewhere.ts");
   const history = deadlineHistory(
@@ -583,9 +568,6 @@ test("an out-of-scope terminal revision cannot replace the selected finding", as
 });
 
 test("a generated or later surface cannot claim a missing task link", async () => {
-  const { deadlineHistory, readWorkerDraft } = await importSource(
-    "src/workbench/deep-worker-history.ts",
-  );
   const surface = apiSurface("needs_follow_up", []);
   const task = { id: "task", reason: "Verify", surfaceIds: ["api-2"] };
   const draft = (surfaces: object[], deferred: object[] = []) => ({
@@ -926,45 +908,28 @@ test(
   },
 );
 
-for (const [reason, correction, reduced, terminal = false] of [
-  ["a conflicting shared receipt", { receiptRefs: ["artifacts/A.txt"] }, false],
-  ["an invalid disposition", { disposition: ["rejected"] }, false],
-  ["an invalid disposition", { disposition: ["rejected"] }, false, true],
-  [
-    "an invalid disposition after reduction",
-    { disposition: ["rejected"] },
-    true,
-    true,
-  ],
-  [
-    "a conflicting shared receipt after reduction",
-    { receiptRefs: ["artifacts/A.txt"] },
-    true,
-    true,
-  ],
-  [
-    "a missing receipt",
-    { receiptRefs: ["artifacts/missing.txt"] },
-    false,
-    true,
-  ],
-  ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
-  [
-    "a missing receipt after reduction",
-    { receiptRefs: ["artifacts/missing.txt"] },
-    true,
-  ],
+const corrections = {
+  "a conflicting shared receipt": { receiptRefs: ["artifacts/A.txt"] },
+  "a missing receipt": { receiptRefs: ["artifacts/missing.txt"] },
+  "an invalid disposition": { disposition: ["rejected"] },
+};
+for (const [reason, reduced, terminal] of [
+  ["a conflicting shared receipt", false, false],
+  ["a conflicting shared receipt", true, true],
+  ["an invalid disposition", false, false],
+  ["an invalid disposition", false, true],
+  ["an invalid disposition", true, true],
+  ["a missing receipt", false, true],
+  ["a missing receipt", false, false],
+  ["a missing receipt", true, false],
 ] as const) {
   test(
-    `A ${terminal ? "terminal" : "partial"} rejection with ${reason} cannot erase a checkpoint finding`,
+    `A ${terminal ? "terminal" : "partial"} rejection with ${reason}${reduced ? " after reduction" : ""} cannot erase a checkpoint finding`,
     linux,
     async (t) => {
       const f = await fixture(t, reduced);
       let w = await f.worker("partial");
-      if (
-        "receiptRefs" in correction &&
-        correction.receiptRefs[0] === "artifacts/A.txt"
-      ) {
+      if (reason === "a conflicting shared receipt") {
         let first = await f.worker("peer");
         if (first.id > w.id) [first, w] = [w, first];
         for (const ref of ["artifacts/a.txt", "artifacts/A.txt"])
@@ -982,12 +947,16 @@ for (const [reason, correction, reduced, terminal = false] of [
       ]);
       const decision = {
         surfaces: [
-          { ...apiSurface("rejected", []), candidateId, ...correction },
+          {
+            ...apiSurface("rejected", []),
+            candidateId,
+            ...corrections[reason],
+          },
         ],
         deferred: [],
         explicitExclusions: [],
       };
-      if (reason.startsWith("a conflicting shared receipt"))
+      if (reason === "a conflicting shared receipt")
         await w.checkpoint([], decision);
       await w.result(terminal, [], decision);
       const { findings, review, warnings } = await f.finish();
@@ -1007,9 +976,6 @@ test(
   async (t) => {
     const f = await fixture(t);
     const w = await f.worker("source");
-    const { recordCodexSecurityWorkerScanDraft } = await importPluginSource(
-      "src/artifact-scan-draft.ts",
-    );
     const context = {
       layout: "worker",
       root: w.output,
@@ -1033,21 +999,14 @@ test(
         })),
       },
     });
-    for (const id of ["reviewed", "settled"])
-      await writePrivateFile(
-        join(w.output, "artifacts/" + id + ".md"),
-        "Decision",
-      );
+    await writeDecisions(w.output, ["reviewed", "settled"]);
     await recordCodexSecurityWorkerScanDraft(context, {
       scanId: f.scanId,
       complete: true,
       findings: [candidate("reported")],
       reviewState: {
         ...review,
-        surfaces: [...ids, "settled"].map((id) => ({
-          ...reviewSurface(id, id, "rejected", ["artifacts/" + id + ".md"]),
-          candidateId: id,
-        })),
+        surfaces: [...ids, "settled"].map(rejection),
       },
     });
     const { findings, review: sealed } = await f.finish();
@@ -1072,16 +1031,15 @@ for (const marker of [true, false, "false", 0, undefined]) {
     async (t) => {
       const f = await fixture(t);
       const w = await f.worker("history");
-      const rejected = {
-        ...finding("rejected", "fixture.py"),
-        provenance: { source: "local_plugin", candidateId: "rejected" },
-      };
-      await w.checkpoint([finding("earlier", "fixture.py"), rejected], {
-        deferred: [
-          { id: "review", reason: "Review remains." },
-          { id: "verify", candidateId: "open", reason: "Await proof." },
-        ],
-      });
+      await w.checkpoint(
+        [finding("earlier", "fixture.py"), candidate("rejected")],
+        {
+          deferred: [
+            { id: "review", reason: "Review remains." },
+            { id: "verify", candidateId: "open", reason: "Await proof." },
+          ],
+        },
+      );
       await w.result(marker, [finding("latest", "fixture.py")], {
         surfaces: [{ ...apiSurface("rejected", []), candidateId: "rejected" }],
         deferred: [],
@@ -1097,11 +1055,7 @@ for (const marker of [true, false, "false", 0, undefined]) {
       assert.ok(titles.includes("latest"));
       assert.ok(!titles.includes("rejected"));
       assert.equal(titles.includes("earlier"), !terminal);
-      assert.ok(
-        review.deferred.some(
-          (row: { candidateId?: string }) => row.candidateId === "open",
-        ),
-      );
+      assert.partialDeepStrictEqual(review.deferred, [{ candidateId: "open" }]);
       assert.equal(
         review.deferred.some(
           (row: { reason: string }) => row.reason === "Review remains.",
@@ -1153,10 +1107,7 @@ test(
     const f = await fixture(t, false);
     const w = await f.worker("history");
     const ids = ["missing", "reopened", "settled"];
-    const candidates = ids.map((candidateId) => ({
-      ...finding(candidateId, "fixture.py"),
-      provenance: { source: "local_plugin", candidateId },
-    }));
+    const candidates = ids.map(candidate);
     await w.checkpoint(candidates);
     const receipt = "artifacts/decision.txt";
     await writePrivateFile(join(w.output, receipt), "decision");
@@ -1177,11 +1128,9 @@ test(
       explicitExclusions: [],
     });
     const { findings, review } = await f.finish();
-    assert.ok(
-      review.deferred.some(
-        (row: { reason: string }) => row.reason === "Reopened task",
-      ),
-    );
+    assert.partialDeepStrictEqual(review.deferred, [
+      { reason: "Reopened task" },
+    ]);
     assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
       "missing",
       "reopened",
@@ -1295,24 +1244,17 @@ for (const selected of [true, false]) {
         await w.checkpoint([candidate("middle")]);
         await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
       }
-      const { saveScanDraftCheckpoint } = await importSource(
-        "src/artifact-scan-draft.ts",
-      );
       const raw = (ids: string[], rejections: string[]) =>
-        saveScanDraftCheckpoint(
-          { root: w.output, layout: "worker" },
-          {
-            scanId: f.scanId,
-            complete: true,
-            findings: ids.map(candidate),
-            reviewState: {
-              surfaces: rejections.map(rejected),
-              deferred: [],
-              explicitExclusions: [],
-            },
+        saveUnselected(w.output, {
+          scanId: f.scanId,
+          complete: true,
+          findings: ids.map(candidate),
+          reviewState: {
+            surfaces: rejections.map(rejected),
+            deferred: [],
+            explicitExclusions: [],
           },
-          false,
-        );
+        });
       await raw(["first"], selected ? ["approved"] : []);
       if (selected) {
         // Rapid writes can tie even with nanosecond file timestamps.
@@ -1377,30 +1319,20 @@ test(
       }),
     );
     await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
-    const { saveScanDraftCheckpoint } = await importSource(
-      "src/artifact-scan-draft.ts",
-    );
-    await saveScanDraftCheckpoint(
-      { root: w.output, layout: "worker" },
-      {
-        scanId: f.scanId,
-        complete: false,
-        findings: [],
-        reviewState: {
-          deferred: [
-            { id: "gap", candidateId: "suspect", reason: "Verify caller" },
-          ],
-        },
+    await saveUnselected(w.output, {
+      scanId: f.scanId,
+      complete: false,
+      findings: [],
+      reviewState: {
+        deferred: [
+          { id: "gap", candidateId: "suspect", reason: "Verify caller" },
+        ],
       },
-      false,
-    );
+    });
     const { review } = await f.finish();
-    assert.ok(
-      review.deferred.some(
-        (row: { id: string; candidateId?: string }) =>
-          row.id === w.id + "/gap-2" && row.candidateId === "suspect",
-      ),
-    );
+    assert.partialDeepStrictEqual(review.deferred, [
+      { id: w.id + "/gap-2", candidateId: "suspect" },
+    ]);
     assert.equal(review.resolvedDeferred[0].id, w.id + "/gap");
   },
 );

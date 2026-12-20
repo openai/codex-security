@@ -5,11 +5,6 @@ import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
 
-const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
-export function invalidDisposition(row: Record<string, unknown>) {
-  return !dispositions.has(row.disposition);
-}
-
 // Current receipts can refer to either the worker's private output or a
 // shared file rooted in the scan. Preserve an explicitly shared reference
 // even if a same-named local file now exists.
@@ -19,8 +14,7 @@ export function prepareWorkerReview(
   active: string,
   review: Record<string, unknown>,
   warnings: string[],
-  unsealedPaths: Map<string, string> | undefined,
-  deadline: boolean,
+  deadlinePaths: Map<string, string> | undefined,
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
@@ -48,13 +42,17 @@ export function prepareWorkerReview(
       // Worker drafts can attach partial or complete proof to pending and
       // closed candidates. Keep it in the worker files, out of parent rows.
       if (
-        deadline &&
+        deadlinePaths &&
         (key === "deferred" || (key === "surfaces" && row.candidateId))
       ) {
         delete row.candidate;
         delete row.finding;
       }
-      if (deadline && key === "surfaces" && invalidDisposition(row)) {
+      if (
+        deadlinePaths &&
+        key === "surfaces" &&
+        !surfaceDispositionSchema.safeParse(row.disposition).success
+      ) {
         warnings.push(
           `Could not verify a worker review disposition in ${path}.`,
         );
@@ -110,7 +108,7 @@ export function prepareWorkerReview(
               : [path + "/" + refPath, refPath];
           const ref = options.find((name) => root.hasFile(name));
           if (!ref) throw new Error("missing artifact");
-          if (unsealedPaths) recordReceiptPath(unsealedPaths, ref);
+          if (deadlinePaths) recordReceiptPath(deadlinePaths, ref);
           refs.push(ref);
         } catch (error) {
           warnings.push(

@@ -118,6 +118,9 @@ function installsPackage(command: string[], packageName: string) {
   return found;
 }
 
+const officialDockerfileSyntax =
+  /^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}(?:@sha256:[0-9a-f]{64})?$/iu;
+
 function buildDeclarations(
   contents: string,
   file: string,
@@ -129,13 +132,7 @@ function buildDeclarations(
     const line = raw.trim();
     // Alternate frontends, escape characters, continued instructions and
     // heredoc bodies can change which physical lines are instructions.
-    // A digest pin keeps the official docker/dockerfile:1 frontend.
-    if (
-      /^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}(?:@sha256:[0-9a-f]{64})?$/iu.test(
-        line,
-      )
-    )
-      continue;
+    if (officialDockerfileSyntax.test(line)) continue;
     if (/^#\s*(?:syntax|escape)\s*=/iu.test(line)) break;
     if (!line || line.startsWith("#")) continue;
     if (line.includes("<<") || line.endsWith("\\") || /^SHELL\b/iu.test(line))

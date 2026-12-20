@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import { finding, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createDeepScan,
   createWorkerFixture,
@@ -253,14 +253,12 @@ for (const [diff, command] of [
         const receipt = `artifacts/${candidateId}.txt`;
         await writePrivateFile(join(scanDir, receipt), "Reviewed the caller.");
         surfaces.push({
-          id: candidateId,
+          ...reviewSurface(candidateId, candidateId, "rejected", [receipt]),
           candidateId,
-          label: candidateId,
-          disposition: "rejected",
-          receiptRefs: [receipt],
         });
       }
-      await publish([], command === "complete-scan");
+      const complete = command === "complete-scan";
+      await publish([], complete);
       assert.deepEqual(
         (await feed(2)).updates.map((row: { kind: string }) => row.kind),
         ["withdrawn", "withdrawn"],
@@ -273,16 +271,11 @@ for (const [diff, command] of [
       const { findings } = JSON.parse(
         await readFile(join(scanDir, "findings.json"), "utf8"),
       );
-      assert.deepEqual(
-        findings.map((row: { findingId: string }) => row.findingId),
-        [first.findingId],
-      );
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].findingId, first.findingId);
       const { updates } = await feed(4);
       assert.equal(updates.length, 1);
-      assert.equal(
-        updates[0].kind,
-        command === "complete-scan" ? "finalized" : "reviewed",
-      );
+      assert.equal(updates[0].kind, complete ? "finalized" : "reviewed");
       assert.equal(updates[0].findingId, first.findingId);
     },
   );

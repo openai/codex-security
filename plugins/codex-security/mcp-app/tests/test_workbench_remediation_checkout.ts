@@ -17,7 +17,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  legacyCheckout,
+} from "./workbench-repository-fixture.ts";
 
 const {
   remediationCheckoutSnapshot: snapshot,
@@ -214,42 +217,20 @@ for (const [folder, pattern] of [
   );
 
 // Python listed a.txt before a/x. Earlier Node snapshots visited a/x first.
-for (const [nested, node, python] of [
-  [
-    false,
-    "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341",
-    "cfb7fe15950bd10114889f9521ad52473d47d46a4209d915fc3d8a292df2579b",
-  ],
-  [
-    true,
-    "8233072d94f84378157ec653b8ef504064919168b86dd5310997aa067457a73d",
-    "7488afbb3a916b84fd80c8745a3f14b218d3a382054da62f21c7ce624cbd394d",
-  ],
-] as const)
+for (const nested of [false, true])
   linuxTest(
     `Python scans rejoin and component-ordered patches still verify for ${nested ? "nested" : "unborn"} Git repositories`,
     async (t) => {
-      const { targetPath, git, command, request, openDatabase } =
-        await createRepositoryHistory(t);
-      const repo = join(targetPath, "nested");
-      git("init", "-q", repo);
-      await chmod(repo, 0o700);
-      await mkdir(join(repo, "a"));
-      const file = join(repo, "a/x");
-      const sibling = join(repo, "a.txt");
-      await writeFile(file, "before\n", { mode: 0o600 });
-      await writeFile(sibling, "sibling\n", { mode: 0o600 });
+      const { file, sibling, repo, command, request, openDatabase, legacy } =
+        await legacyCheckout(t, nested);
+      const python = nested
+        ? "7488afbb3a916b84fd80c8745a3f14b218d3a382054da62f21c7ce624cbd394d"
+        : "cfb7fe15950bd10114889f9521ad52473d47d46a4209d915fc3d8a292df2579b";
       await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
       await writeFile(rawPath(repo, "ignored-\xff"), "");
       const prompt = () =>
-        command("start-prompt-only-scan", {
-          ...request,
-          mode: "standard",
-          targetPath: nested ? targetPath : repo,
-        });
-      const {
-        scan: { scanId },
-      } = await prompt();
+        command("start-prompt-only-scan", { ...request, mode: "standard" });
+      const { scanId } = (await prompt()).scan;
       const db = openDatabase();
       const setDigest = db.prepare(
         "UPDATE scans SET target_snapshot_digest=? WHERE id=?",
@@ -261,7 +242,7 @@ for (const [nested, node, python] of [
       const path = nested ? "nested/a/x" : "a/x";
       const attempt = await review(db, scanId, editedFile(path));
       assert.equal(attempt.base_content_digest, prefix + python);
-      attempt.base_content_digest = prefix + node;
+      attempt.base_content_digest = legacy;
       setDigest.run(attempt.base_content_digest, scanId);
       assert.equal(await prepareTargetCheck(db, scanId)?.(), true);
       await writeFile(file, "after\n");

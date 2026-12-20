@@ -86,38 +86,26 @@ export async function retryScanStart<T>(
   }
 }
 
-export function launchBinding(
+export async function launchTarget(
   db: DatabaseSync,
   inspected: Awaited<ReturnType<typeof inspectSetup>>,
   before: ReturnType<typeof dataVersion>,
 ) {
-  // A concurrent first launch can register a checkout after setup saw no
-  // target. Read ownership from the same database version as that lookup.
-  return transaction(db, "BEGIN", () => {
-    if (
-      dataVersion(db) !== before &&
-      !isDeepStrictEqual(
-        setupTools(inspected.setup.target.targetPath, db),
-        inspected.tools,
-      )
-    )
-      throw new RetryStart(targetChanged);
-    return targetBinding(db, inspected.setup.target, inspected.tools);
-  });
-}
-
-async function inspect(
-  db: DatabaseSync,
-  args: Setup,
-  before: ReturnType<typeof dataVersion>,
-) {
-  const inspected = await inspectSetup(args, db);
   const {
     setup: { target, scope, diffTarget },
     tools,
     git,
   } = inspected;
-  const binding = launchBinding(db, inspected, before);
+  // A concurrent first launch can register a checkout after setup saw no
+  // target. Read ownership from the same database version as that lookup.
+  const binding = transaction(db, "BEGIN", () => {
+    if (
+      dataVersion(db) !== before &&
+      !isDeepStrictEqual(setupTools(target.targetPath, db), tools)
+    )
+      throw new RetryStart(targetChanged);
+    return targetBinding(db, target, tools);
+  });
   const checkout = { target, tools, git };
   const identity = await captureTarget(
     checkout,
@@ -127,7 +115,20 @@ async function inspect(
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const summary = diffTarget ? diffSummary(diffTarget) : null;
-  return { binding, identity, scope, summary, checkout };
+  // Earlier Node scans used component order. Only hash that inventory
+  // for possible matches, before taking the writer lock.
+  const digest = identity.snapshot ?? identity.diff?.contentDigest;
+  const previousDigest = (candidates: string, ...params: string[]) => {
+    if (!target.targetMetadata.isGit || !digest) return;
+    const row = db
+      .prepare(
+        `SELECT 1 ${candidates} AND s.target_revision=?
+         AND coalesce(s.target_snapshot_digest,s.diff_content_digest)<>? LIMIT 1`,
+      )
+      .get(...params, identity.revision, digest);
+    if (row) return checkoutSnapshot(checkout, "component")?.digest();
+  };
+  return { binding, identity, scope, summary, previousDigest };
 }
 
 type Selection = Pick<ScanRequest, "binding" | "scope" | "identity">;
@@ -145,8 +146,6 @@ function sameTarget(first: Selection, second: Selection) {
     isDeepStrictEqual(first.identity.diff, second.identity.diff)
   );
 }
-
-export { inspect as inspectScanTarget };
 
 // Recheck the checkout after waiting for writers. Never hold the write
 // lock while hashing or wait on it after the final snapshot.
@@ -378,7 +377,9 @@ async function start(
       newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
     };
   }
-  const selected = await inspect(db, setup, before);
+  const inspect = async () =>
+    launchTarget(db, await inspectSetup(setup, db), before);
+  const selected = await inspect();
   const { binding, scope, identity } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
@@ -389,28 +390,18 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  // Only an earlier Node registration may need a component-ordered Git
-  // inventory. Read it before taking the writer lock.
-  const digest = identity.snapshot ?? identity.diff?.contentDigest;
-  let previous: string | undefined;
-  if (
-    !workspace &&
-    !setup.diffContentDigest &&
-    selected.checkout.target.targetMetadata.isGit &&
-    digest &&
-    db
-      .prepare(
-        `SELECT 1 FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
-          WHERE s.status='running' AND s.recipe_json IS NULL
-            AND coalesce(s.continuation_thread_id,w.thread_id)=? AND s.target_path=?
-            AND s.target_revision=? AND coalesce(s.target_snapshot_digest,s.diff_content_digest)<>? LIMIT 1`,
-      )
-      .get(thread, repository, identity.revision, digest)
-  ) {
-    previous = await checkoutSnapshot(selected.checkout, "component")?.digest();
-  }
+  const previous =
+    !workspace && !setup.diffContentDigest
+      ? await selected.previousDigest(
+          `FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
+         WHERE s.status='running' AND s.recipe_json IS NULL
+           AND coalesce(s.continuation_thread_id,w.thread_id)=? AND s.target_path=?`,
+          thread!,
+          repository,
+        )
+      : undefined;
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, () => inspect(db, setup, before));
+  await recheckScanTarget(db, selected, inspect);
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

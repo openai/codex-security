@@ -880,11 +880,15 @@ async function requireCleanWorktree(
   if (publishedRevision || tracked.some((entry) => entry.startsWith("h "))) {
     await verifyTrackedFiles(repository, signal, publishedRevision);
   }
+  const paths: string[] = [];
   for (const entry of tracked) {
     if (!/^\S 160000 /u.test(entry)) continue;
     const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
-    await requireCleanSubmodule(repository, path, signal, publishedRevision);
+    if (!isUtf8(path))
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    paths.push(path.toString());
   }
+  await requireCleanSubmodules(repository, paths, publishedRevision, signal);
 }
 
 const dirtyPublishedSubmodule =
@@ -893,48 +897,50 @@ const dirtyPublishedSubmodule =
 // Multi-pass workers copy even ignored files inside populated submodules.
 // A published patch retains the parent's gitlinks, so require those exact
 // revisions and inspect nested files with each checkout's Git settings.
-export async function requireCleanSubmodule(
+export async function requireCleanSubmodules(
   repository: string,
-  path: Buffer,
+  paths: readonly string[],
+  publishedParent: string | undefined,
   signal?: AbortSignal,
-  publishedParent?: string,
 ) {
-  const child = resolve(repository, path.toString());
-  if (!isUtf8(path) || !relativeWithin(repository, child))
-    throw new InvalidTargetError("Could not inspect the Git submodule path.");
-  const canonical = await realpath(child).catch(nullIfMissingPath);
-  if (!canonical) return;
-  if (relative(child, canonical))
-    throw new InvalidTargetError("The Git submodule path is linked.");
-  const marker = join(child, ".git");
-  const metadata = await lstat(marker).catch(nullIfMissingPath);
-  if (!metadata) {
-    if (publishedParent && (await readdir(child)).length)
-      throw new InvalidTargetError(dirtyPublishedSubmodule);
-    return;
+  for (const name of paths) {
+    const child = resolve(repository, name);
+    if (!relativeWithin(repository, child))
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    const canonical = await realpath(child).catch(nullIfMissingPath);
+    if (!canonical) continue;
+    if (relative(child, canonical))
+      throw new InvalidTargetError("The Git submodule path is linked.");
+    const marker = join(child, ".git");
+    const metadata = await lstat(marker).catch(nullIfMissingPath);
+    if (!metadata) {
+      if (publishedParent && (await readdir(child)).length)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
+      continue;
+    }
+    requireDirectGitEntry(marker, metadata);
+    await requireGitRepository(child, signal);
+    let commit: string | undefined;
+    if (publishedParent) {
+      const link = await gitOutput(
+        repository,
+        [
+          "--no-replace-objects",
+          "--literal-pathspecs",
+          "ls-tree",
+          "-z",
+          publishedParent,
+          "--",
+          name,
+        ],
+        signal,
+      );
+      commit = await resolveGitRef(child, "HEAD", signal);
+      if (link !== `160000 commit ${commit}\t${name}\0`)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
+    }
+    await requireCleanWorktree(child, signal, commit);
   }
-  requireDirectGitEntry(marker, metadata);
-  await requireGitRepository(child, signal);
-  let commit: string | undefined;
-  if (publishedParent) {
-    const link = await gitOutput(
-      repository,
-      [
-        "--no-replace-objects",
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        publishedParent,
-        "--",
-        path.toString(),
-      ],
-      signal,
-    );
-    commit = await resolveGitRef(child, "HEAD", signal);
-    if (link !== `160000 commit ${commit}\t${path.toString()}\0`)
-      throw new InvalidTargetError(dirtyPublishedSubmodule);
-  }
-  await requireCleanWorktree(child, signal, commit);
 }
 
 async function verifyTrackedFiles(
