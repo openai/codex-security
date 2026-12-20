@@ -313,6 +313,17 @@ test("standalone chains need source evidence for every located SARIF step", asyn
         });
       await expect(submit(write)).rejects.toThrow(read.path);
       await expect(submit(read)).rejects.toThrow(write.path);
+      await mkdir(join(tmp.path, "src"));
+      const save = (row: typeof write) =>
+        writeFile(
+          join(tmp.path, row.path),
+          "\n".repeat(row.startLine - 1) + row.code + "\n",
+        );
+      await save(write);
+      await expect(submit(write, read)).rejects.toThrow(read.path);
+      await save({ ...read, startLine: read.startLine - 1 });
+      await expect(submit(write, read)).rejects.toThrow(read.path);
+      await save(read);
       expect(await submit(write, read)).toBe(true);
     },
   });
