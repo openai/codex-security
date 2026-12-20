@@ -1302,24 +1302,39 @@ test(
 );
 
 test(
-  "a settled task cannot protect a report withdrawn by a later complete draft",
+  "withdrawing a worker finding restores its deferred task at the deadline",
   linux,
   async (t) => {
     const f = await fixture(t, false);
-    const w = await f.worker("settled");
-    await w.checkpoint([], {
-      deferred: [
-        { id: "gap", candidateId: "earlier", reason: "Verify caller" },
-      ],
+    const w = await f.worker("withdrawal");
+    const deferred = ["withdrawn", "reported", "closed"].map((id) => ({
+      id,
+      candidateId: id,
+      reason: "Check " + id,
+    }));
+    await w.checkpoint([], { deferred });
+    await writeDecisions(w.output, ["closed"]);
+    await w.checkpoint(["withdrawn", "reported", "pending"].map(candidate), {
+      surfaces: [rejection("closed")],
     });
-    await w.checkpoint([candidate("earlier")]);
-    await w.result(true, [], {});
+    await w.result(true, [candidate("reported")], {
+      surfaces: [],
+      deferred: [
+        { id: "follow-up", candidateId: "pending", reason: "Verify impact" },
+      ],
+      explicitExclusions: [],
+    });
     const { findings, review } = await f.finish();
-    assert.deepEqual(findings, []);
-    assert.ok(
-      !review.deferred.some(
-        (row: { candidateId?: string }) => row.candidateId === "earlier",
-      ),
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "pending",
+      "reported",
+    ]);
+    assert.deepEqual(
+      review.deferred
+        .map((row: { candidateId?: string }) => row.candidateId)
+        .filter(Boolean)
+        .sort(),
+      ["pending", "withdrawn"],
     );
   },
 );
