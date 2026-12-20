@@ -5530,7 +5530,7 @@ export class CodexSecurity {
           "safetyIdentifier requires API-key authentication.",
         );
       }
-      notifyObserver(options, "onAuthentication")(authentication);
+      notifyObserver(options, "onAuthentication")({ ...authentication });
       const helperEnvironment = withoutProviderKeys(
         scanEnvironment,
         providerEnvKey,

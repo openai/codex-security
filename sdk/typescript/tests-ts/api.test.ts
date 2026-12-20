@@ -1546,11 +1546,15 @@ describe("CodexSecurity orchestration", () => {
   test("isolates startup observer failures", async () => {
     await using start = captureScanStart(await scanDirectories());
     const errors: Array<[ScanObserverName, string]> = [];
-    await start.run({
-      onAuthentication: throwing("auth observer"),
+    const { prompt } = await start.run({
+      onAuthentication: (authentication) => {
+        Object.assign(authentication, { method: "api_key" });
+        throw new Error("auth observer");
+      },
       onScanRegistered: throwing("registration observer"),
       onObserverError: collectObserverErrors(errors),
     });
+    expect(prompt).toContain("get_codex_security_daybreak_access");
     expect(errors).toEqual([
       ["onAuthentication", "auth observer"],
       ["onScanRegistered", "registration observer"],
