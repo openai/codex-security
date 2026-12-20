@@ -275,8 +275,22 @@ export function selectWorkerCheckpoint(
       });
     // A copy of the selected checkpoint is the same decision. Replaying
     // it at a later timestamp can erase work saved after head selection.
+    // A tied result that repeats an older selected checkpoint is already
+    // in the history. A distinct final result may still add new decisions.
+    const repeated =
+      stale &&
+      result &&
+      head &&
+      result.observedAtNs === head.observedAtNs &&
+      priorDrafts.some(
+        (item) =>
+          !item.unselected &&
+          item.observedAtNs !== head.observedAtNs &&
+          isDeepStrictEqual(item.value, result.value),
+      );
     if (
       result &&
+      !repeated &&
       (!head || stale || !priorDrafts.some((item) => item.unselected))
     )
       priorDrafts.push(result);

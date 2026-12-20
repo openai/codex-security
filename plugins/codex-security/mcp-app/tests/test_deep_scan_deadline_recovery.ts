@@ -1471,3 +1471,46 @@ test(
     );
   },
 );
+
+for (const repeated of [true, false])
+  test(
+    repeated
+      ? "a tied copy of an older checkpoint cannot supersede the head"
+      : "a distinct tied worker result can supersede the head",
+    linux,
+    async (t) => {
+      const f = await fixture(t, false);
+      const w = await f.worker("tied");
+      const snapshot = (id: string) => ({
+        scanId: f.scanId,
+        complete: true,
+        findings: [candidate(id)],
+        threatModel: { summary: id },
+        reviewState: {},
+      });
+      const older = JSON.stringify(snapshot("older"));
+      const name = await writeWorkerCheckpoint(w.output, older);
+      await utimes(join(w.output, "checkpoints", name), 1, 1);
+      const result = join(w.output, "result.json");
+      if (repeated) await writePrivateFile(result, older);
+      await writeWorkerCheckpoint(
+        w.output,
+        JSON.stringify(snapshot("selected")),
+      );
+      if (!repeated)
+        await writePrivateFile(result, JSON.stringify(snapshot("terminal")));
+      const pending = await saveUnselected(w.output, snapshot("pending"));
+      for (const file of [
+        result,
+        join(w.output, "checkpoint-head.json"),
+        pending,
+      ])
+        await utimes(file, 2, 2);
+      const { findings, threatModel } = await f.finish();
+      assert.deepEqual(findings.map((row) => row.identity.anchor).sort(), [
+        "pending",
+        repeated ? "selected" : "terminal",
+      ]);
+      assert.equal(threatModel.summary, repeated ? "selected" : "terminal");
+    },
+  );
