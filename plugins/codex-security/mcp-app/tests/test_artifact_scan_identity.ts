@@ -1615,6 +1615,30 @@ test("a rejection cannot borrow deferred evidence from a candidate named after i
   assert.equal(review.surfaces[0].candidate, undefined);
 });
 
+test("derived IDs tell titles in every script apart and ignore list order", () => {
+  const rows = [
+    "Résumé review",
+    "Kullanıcı girişi",
+    "安全检查",
+    "订单导出存在 SQL 注入",
+    "用户搜索存在 SQL 注入",
+    "البحث لا يتحقق من المالك",
+    "Экспорт не проверяет владельца",
+  ].map((title) => ({ ruleId: "example", title }));
+  const anchors = (input: typeof rows) =>
+    Object.fromEntries(
+      draftApi
+        .buildFindings(input)
+        .map((row: RecoveredFinding) => [row.title, row.identity.anchor]),
+    );
+  const original = anchors(rows);
+  assert.equal(new Set(Object.values(original)).size, rows.length);
+  assert.deepEqual(anchors(rows.toReversed()), original);
+  // Saved scans already use these slugs for Latin-script titles.
+  assert.equal(original["Résumé review"], "resume-review");
+  assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
+});
+
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
   const rows = [
     undefined,

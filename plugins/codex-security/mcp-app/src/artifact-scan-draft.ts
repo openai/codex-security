@@ -3969,13 +3969,18 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const identifier = value
+  const text = value
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase()
+    .toLowerCase();
+  const identifier = text
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  return identifier || fallback;
+  // The ASCII slug drops letters from other scripts. Digest them so separate
+  // findings do not share an ID or take one from their position in the list.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  const digest = sha256Text(text.replace(/[^\p{L}\p{M}\p{N}]+/gu, ""));
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {
