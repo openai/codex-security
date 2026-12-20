@@ -131,7 +131,10 @@ export function selectWorkerCheckpoint(
       .sort();
   }
   const head = read(dir, path + "/checkpoint-head.json");
-  const files = names("checkpoints");
+  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
+  const files = names("checkpoints").filter(
+    (name) => !(name.startsWith(".") && name.endsWith(".tmp")),
+  );
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
@@ -226,20 +229,23 @@ export function selectWorkerCheckpoint(
   for (const file of files) {
     if (file === name) continue;
     const prior = readCheckpoint(file);
+    if (!prior || !checkpoint || prior.value.scanId !== checkpoint.value.scanId)
+      return;
+    const newer =
+      head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs);
     if (
-      !prior ||
-      !checkpoint ||
-      prior.value.scanId !== checkpoint.value.scanId ||
-      (!head && !deadline) ||
-      (!deadline && !included(prior.value, checkpoint.value))
+      !deadline &&
+      (!head || newer || !included(prior.value, checkpoint.value))
     )
       return;
-    if (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) {
-      // The deadline can interrupt publication between saving an observation
-      // and selecting its reconciled head. Replay it only as partial work.
-      if (!deadline || scanDraftCheckpointName(prior.value) !== file) return;
-      priorDrafts.push({ ...prior, unselected: true });
-    } else priorDrafts.push(prior);
+    if (newer && scanDraftCheckpointName(prior.value) !== file) return;
+    // A deadline can fall between a raw write and head selection. A
+    // timestamp tie cannot establish selection either. Replay such inputs
+    // as partial work, keeping the actual head last on ties.
+    priorDrafts.push({
+      ...prior,
+      unselected: !head || newer || prior.observedAtNs === head.observedAtNs,
+    });
     observe(prior);
   }
   // Keep the raw digest and stale checks above, then replay only proven claims.
@@ -258,14 +264,20 @@ export function selectWorkerCheckpoint(
     if (checkpoint)
       priorDrafts.push({
         ...checkpoint,
+        unselected: !head,
         observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
       });
     // A copy of the selected checkpoint is the same decision. Replaying
     // it at a later timestamp can erase work saved after head selection.
-    if (result && (stale || !priorDrafts.some((item) => item.unselected)))
+    if (
+      result &&
+      (!head || stale || !priorDrafts.some((item) => item.unselected))
+    )
       priorDrafts.push(result);
+
     if (
       priorDrafts.length > 1 ||
+      priorDrafts[0]?.unselected ||
       (current.value.complete !== undefined &&
         typeof current.value.complete !== "boolean")
     ) {

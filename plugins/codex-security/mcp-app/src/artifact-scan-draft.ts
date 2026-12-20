@@ -700,7 +700,7 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
-function candidateDisposition<T extends JsonObject>(
+function candidateDisposition<T extends DraftSurface>(
   surface: T,
 ): surface is T & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
@@ -1127,17 +1127,12 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
-export type WorkerDecisions = {
-  findings: JsonObject[];
-  reviewState: { surfaces: JsonObject[] };
-};
-
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
-export function preserveWorkerDecisions(
-  accepted: WorkerDecisions,
-  saved: { input: WorkerDecisions }[],
+function preserveWorkerDecisions(
+  accepted: CanonicalDraft,
+  saved: SavedScanDraft[],
 ) {
   const reported = new Set(accepted.findings.map(findingCandidateId));
   const rejected = new Set(
