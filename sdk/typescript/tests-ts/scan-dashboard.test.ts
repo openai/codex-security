@@ -1101,6 +1101,16 @@ test.each(["render", "raw setup", "raw cleanup"])(
   },
 );
 
+test("stopping restores the screen even if terminal input has closed", () => {
+  using t = terminal();
+  t.input.setRawMode = () => {
+    throw new Error("closed input");
+  };
+  expect(() => t.dashboard.stop()).toThrow("closed input");
+  expect(t.input.listenerCount("data")).toBe(0);
+  expect(t.all()).toContain("\u001B[?1007l\u001B[?25h\u001B[?1049l");
+});
+
 test("a synchronous redraw failure lets later activity render", () => {
   using t = terminal();
   const write = t.stream.write;
