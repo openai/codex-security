@@ -405,25 +405,19 @@ async function runCampaign(
   }
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
-  const standard = options.scanOptionsByMode?.standard;
+  const modes = new Set(tasks.map((task) => task.mode));
+  const standard: ScanOptions | undefined = options.scanOptionsByMode?.standard;
   if (
-    standard?.leadSources?.some((source) => source !== "dependencies") &&
-    tasks.some((task) => task.mode === "standard")
+    modes.has("standard") &&
+    standard?.leadSources?.some((source) => source !== "dependencies")
   ) {
-    // Bind the supplied reports to the campaign and check each scan's own read.
+    // These settings are private to the campaign. Bind each attempt to the same inputs.
     const { readScanLeadInputs } = await import("./scan-leads.js");
     const { digest } = await readScanLeadInputs(
       standard.leadSources,
       documentRoots,
     );
-    const bound = {
-      ...standard,
-      expectedLeadsSha256: digest,
-    } satisfies ScanOptions;
-    options.scanOptionsByMode = {
-      ...options.scanOptionsByMode,
-      standard: bound,
-    };
+    standard.expectedLeadsSha256 = digest;
   }
   const knowledgeByMode: MultiscanKnowledge = {};
   const readKnowledge = (paths?: readonly string[]) =>
@@ -431,7 +425,7 @@ async function runCampaign(
       ? readKnowledgeBaseSnapshot(paths, options.signal, documentRoots)
       : undefined;
   const sharedKnowledge = readKnowledge(options.knowledgeBasePaths);
-  for (const mode of new Set(tasks.map((task) => task.mode))) {
+  for (const mode of modes) {
     try {
       const paths = options.scanOptionsByMode?.[mode]?.knowledgeBasePaths;
       const snapshot = await (sharedKnowledge ?? readKnowledge(paths));
