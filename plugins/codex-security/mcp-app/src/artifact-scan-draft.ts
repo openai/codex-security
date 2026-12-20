@@ -1873,9 +1873,11 @@ async function preserveScanDraft(
       ? canonicalScanDraftInputSchema
       : scanDraftInputSchema
   ).parse(result);
-  if (saveCheckpoint) await saveScanDraftCheckpoint(context, saved);
+  // A worker result must match its checkpoint byte for byte to bind receipts.
+  const draft = { ...saved, reviewState };
+  if (saveCheckpoint) await saveScanDraftCheckpoint(context, draft);
   return {
-    input: { ...saved, reviewState },
+    input: draft,
     previousDigest,
     ...(warnings.length ? { warnings } : {}),
   };
