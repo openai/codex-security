@@ -2,7 +2,7 @@ import { constants, promises as fs } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
-import { isRecord } from "../record.js";
+import { asRecord, isRecord } from "../record.js";
 import { readScanFile } from "../scan-read-root.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
@@ -100,11 +100,9 @@ export async function archiveDirectory(
   destination: string,
   resume = false,
 ): Promise<void> {
-  if (resume) {
-    const entries = await fs.readdir(source);
-    if (!entries.includes("result.json") && !entries.includes("checkpoints"))
-      return;
-  }
+  const isDraft = (name: string) =>
+    name === "result.json" || name === "checkpoints";
+  if (resume && !(await fs.readdir(source)).some(isDraft)) return;
   const parent = dirname(destination);
   await fs.mkdir(parent, { recursive: true });
   if (!(await fs.lstat(parent)).isDirectory())
@@ -113,13 +111,7 @@ export async function archiveDirectory(
   try {
     await fs.rename(source, destination);
   } catch (error) {
-    if (
-      !error ||
-      typeof error !== "object" ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      throw error;
+    if (asRecord(error)?.code !== "ENOENT") throw error;
   }
   await fs.mkdir(source, { recursive: true });
   if (!resume) return;
@@ -130,12 +122,8 @@ export async function archiveDirectory(
     recursive: true,
     preserveTimestamps: true,
     async filter(path) {
-      if (
-        ["result.json", "checkpoints", "checkpoint-head.json"].includes(
-          relative(destination, path),
-        )
-      )
-        return false;
+      const name = relative(destination, path);
+      if (isDraft(name) || name === "checkpoint-head.json") return false;
       const entry = await fs.lstat(path);
       if (!entry.isFile() && !entry.isDirectory()) return false;
       try {
@@ -145,7 +133,7 @@ export async function archiveDirectory(
         );
         return true;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
+        const code = asRecord(error)?.code;
         if (code === "EACCES" || code === "EPERM") return false;
         throw error;
       }

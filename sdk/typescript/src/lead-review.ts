@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { z } from "zod";
 import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
+import type { CitedFinding } from "./contract-helpers.js";
 import type { DependencyAlert } from "./dependency-leads.js";
 import { isExternalSource, sourceInstructions } from "./dependency-sources.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
@@ -182,7 +183,7 @@ async function validateSubmission(review: Review, args: unknown) {
     .map((row) => ({ ...row, identity: semanticIdentity.parse(row.identity) }));
   const external = (site: { path: string }) =>
     isExternalSource(sourcePath(site));
-  const locatedChains = new Set<number>();
+  const chains = new Map<number, CitedFinding>();
   for (const [index, finding] of checked.entries()) {
     const { steps, chainDescription } = rows[index]!;
     const dependencies = steps.flatMap(({ citation, copies }) => {
@@ -209,17 +210,13 @@ async function validateSubmission(review: Review, args: unknown) {
     if (dependencies.length)
       await dependencyEvidence(review, locations, codeEvidence, dependencies);
     else if (steps.length > 1 && steps.some(({ sites }) => sites?.length))
-      locatedChains.add(index);
+      chains.set(index, { locations: [], codeEvidence });
     finding.provenance["lead"] = citeChain(steps, chainDescription);
   }
-  if (locatedChains.size) {
-    // Check shared files once and retain submission indexes in diagnostics.
+  if (chains.size) {
     const warnings = await helper.sourceReferenceWarnings(
       review.repository,
-      checked.map(({ codeEvidence }, i) => ({
-        locations: [],
-        codeEvidence: locatedChains.has(i) ? codeEvidence : undefined,
-      })),
+      chains,
     );
     if (warnings.length) throw new Error(warnings.join("\n"));
   }
