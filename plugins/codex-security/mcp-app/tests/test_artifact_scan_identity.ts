@@ -1555,109 +1555,103 @@ for (const reject of [true, false]) {
   });
 }
 
-async function checkArchivedDecisions(t: TestContext, sparse: boolean) {
+async function archiveFixture(t: TestContext, live = false) {
   const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const current = await worker(recovered);
-  const archived = await worker(current, "attempts/attempt-1");
+  const current = await worker(
+    recovered,
+    live ? "artifacts/deep_discovery/workers/reviewer/output" : "reviewer",
+  );
+  const w = live ? current : await worker(current, "attempts/attempt-1");
+  const task = { id: "task", reason: "Inspect tests" };
   const report = candidate("Accepted");
   const extra = candidate("Independent", "other");
-  const rejected = { ...rejection, id: "settled", candidateId: "settled" };
-  await selectedCheckpoint(archived)({
-    ...archived.draft({ surfaces: [rejected] }, false),
+  const selected = (receiptRefs: string[] = []) => ({
+    ...w.draft({
+      deferred: [task],
+      surfaces: [
+        { ...rejection, id: "settled", candidateId: "settled", receiptRefs },
+      ],
+    }),
     findings: [report],
   });
-  await dateDraftFiles(archived.root, 100);
-  if (sparse) {
-    await selectedCheckpoint(archived)(archived.draft({ surfaces: [] }, false));
-    await dateDraftFiles(archived.root, 200, true);
+  const loose = (complete: boolean) => ({
+    ...w.draft(
+      {
+        surfaces: [rejection],
+        ...(complete && {
+          resolvedDeferred: [{ id: task.id, reason: "Done" }],
+        }),
+      },
+      complete,
+    ),
+    findings: [extra, candidate("Resolved", "settled")],
+  });
+  async function check(missing = false) {
+    await normal.writeFindings([report, extra], { complete: true });
+    const result = await recover({
+      workers: [{ ...savedWorker(current.root), attempt: 2 }],
+    });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+      ...(missing ? ["Resolved"] : []),
+    ]);
+    assert.ok(
+      (result.recoveredCoverage.deferred as { reason: string }[]).some(
+        (row) => row.reason === task.reason,
+      ),
+    );
   }
-  await archived.checkpoint({
-    ...archived.draft({ surfaces: [rejection] }, false),
-    findings: [extra, candidate("Rejected", "settled")],
-  });
-  await normal.writeFindings([report, extra], { complete: true });
-  const { recovered: rows } = await recover({
-    workers: [{ ...savedWorker(current.root), attempt: 2 }],
-  });
-  assert.deepEqual(rows.map((row) => row.title).sort(), [
-    "Accepted",
-    "Independent",
-  ]);
+  return { w, selected, loose, check, scanRoot: recovered.root };
+}
+
+async function checkArchivedDecisions(
+  t: TestContext,
+  variant: "partial" | "sparse" | "terminal",
+) {
+  const { w, selected, loose, check } = await archiveFixture(t);
+  const save = selectedCheckpoint(w);
+  await save(selected());
+  await dateDraftFiles(w.root, 100);
+  if (variant === "sparse") {
+    await save(w.draft());
+    await dateDraftFiles(w.root, 200, true);
+  }
+  await w.checkpoint(loose(variant === "terminal"));
+  await check();
 }
 test("a loose archived checkpoint cannot reverse the selected worker decisions", (t) =>
-  checkArchivedDecisions(t, false));
+  checkArchivedDecisions(t, "partial"));
 test("a sparse partial head preserves earlier decisions in the same archive", (t) =>
-  checkArchivedDecisions(t, true));
+  checkArchivedDecisions(t, "sparse"));
+test("an unselected terminal checkpoint cannot close an archived review task", (t) =>
+  checkArchivedDecisions(t, "terminal"));
 
 async function checkPartialRetry(
   t: TestContext,
   receipt?: "present" | "missing",
 ) {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const w = await worker(
-    recovered,
-    "artifacts/deep_discovery/workers/reviewer/output",
-  );
-  const review = { id: "task", reason: "Inspect tests" };
-  const accepted = candidate("Accepted");
+  const { w, selected, loose, check, scanRoot } = await archiveFixture(t, true);
   const ref = "artifacts/receipt.txt";
   if (receipt) {
-    w.context.scanRoot = recovered.root;
+    w.context.scanRoot = scanRoot;
     await mkdir(path.join(w.root, "artifacts"), { recursive: true });
     await writeFile(path.join(w.root, ref), "Checked the earlier caller.");
   }
-  await w.write({
-    ...w.draft({
-      deferred: [review],
-      surfaces: [
-        {
-          ...rejection,
-          id: "settled",
-          candidateId: "settled",
-          receiptRefs: receipt ? [ref] : [],
-        },
-      ],
-    }),
-    findings: [accepted],
-  });
+  await w.write(selected(receipt ? [ref] : []));
   await dateDraftFiles(w.root, 100);
-  const extra = candidate("Independent", "other");
-  await interruptDraftWrite(w.headPath, () =>
-    w.write({
-      ...w.draft(
-        {
-          surfaces: [rejection],
-          resolvedDeferred: [{ id: review.id, reason: "Done" }],
-        },
-        true,
-      ),
-      findings: [extra, candidate("Resolved", "settled")],
-    }),
-  );
-  const attempts = path.join(path.dirname(w.root), "attempts");
-  await mkdir(attempts, { recursive: true });
-  await rename(w.root, path.join(attempts, "attempt-1"));
+  await interruptDraftWrite(w.headPath, () => w.write(loose(true)));
+  const archive = path.join(path.dirname(w.root), "attempts", "attempt-1");
+  await mkdir(path.dirname(archive), { recursive: true });
+  await rename(w.root, archive);
   await mkdir(w.root);
   if (receipt === "missing") {
-    await rm(path.join(attempts, "attempt-1", ref));
+    await rm(path.join(archive, ref));
     await mkdir(path.join(w.root, "artifacts"));
     await writeFile(path.join(w.root, ref), "A different review.");
   }
   await w.writeFindings([]);
-  await normal.writeFindings([accepted, extra], { complete: true });
-  const result = await recover({
-    workers: [{ ...savedWorker(w.root), attempt: 2 }],
-  });
-  assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
-    "Accepted",
-    "Independent",
-    ...(receipt === "missing" ? ["Resolved"] : []),
-  ]);
-  assert.ok(
-    (result.recoveredCoverage.deferred as { reason: string }[]).some(
-      (row) => row.reason === review.reason,
-    ),
-  );
+  await check(receipt === "missing");
 }
 test("a partial retry retains selected findings and tasks after an interrupted archive", (t) =>
   checkPartialRetry(t));
@@ -1665,38 +1659,6 @@ test("a retry honors a rejection backed by the archived receipt", (t) =>
   checkPartialRetry(t, "present"));
 test("a retry cannot replace a missing archived receipt with a new local file", (t) =>
   checkPartialRetry(t, "missing"));
-
-test("an unselected terminal checkpoint cannot close an archived review task", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const current = await worker(recovered);
-  const archived = await worker(current, "attempts/attempt-1");
-  const review = { id: "task", reason: "Inspect tests" };
-  await selectedCheckpoint(archived)(
-    archived.draft({ deferred: [review] }, false),
-  );
-  await dateDraftFiles(archived.root, 100);
-  const extra = candidate("Independent", "other");
-  await archived.checkpoint({
-    ...archived.draft(
-      { resolvedDeferred: [{ id: review.id, reason: "Done" }] },
-      true,
-    ),
-    findings: [extra],
-  });
-  await normal.writeFindings([extra], { complete: true });
-  const result = await recover({
-    workers: [{ ...savedWorker(current.root), attempt: 2 }],
-  });
-  assert.deepEqual(
-    result.recovered.map((row) => row.title),
-    ["Independent"],
-  );
-  assert.ok(
-    (result.recoveredCoverage.deferred as { reason: string }[]).some(
-      (row) => row.reason === review.reason,
-    ),
-  );
-});
 
 for (const interrupted of [false, true])
   test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
