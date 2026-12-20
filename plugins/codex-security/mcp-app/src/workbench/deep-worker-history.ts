@@ -234,23 +234,19 @@ export function readWorkerDraft(
   // candidate, and a rejected surface with a missing receipt cannot close it.
   let findings: Fields[] = [];
   const pending = new Set<unknown>();
-  const settledByReport = new Set<unknown>();
   // A partial head or result need not repeat earlier decisions.
   const recovering = history.some((item) => item.unselected);
-  const decisions = new Map<string, "reported" | "closed">();
+  // A report that settled a task must reopen it if later withdrawn.
+  const decisions = new Map<string, "reported" | "settled" | "closed">();
   for (const draft of history) {
     const { updates, unselected } = draft;
-    const protect = recovering && !unselected;
     const current = rows(draft.findings);
     const tasks = rows(draft.review.deferred)
       .map((row) => row.candidateId)
       .filter(Boolean);
-    // Explicitly reopened work supersedes an earlier rejection. A decision
-    // in this checkpoint still takes precedence over an interrupted update.
-    if (protect)
-      for (const id of tasks)
-        if (typeof id === "string" && decisions.get(id) === "closed")
-          decisions.delete(id);
+    // Selected tasks reopen work before this checkpoint's decisions apply.
+    if (!unselected)
+      for (const id of tasks) if (typeof id === "string") decisions.delete(id);
     if (draft.complete && validSnapshot(draft.findings, scan)) {
       // Omission cannot settle pending work or an unverified rejection.
       const keep = new Set([...pending, ...tasks]);
@@ -258,25 +254,30 @@ export function readWorkerDraft(
       for (const row of updates)
         if (row.candidateId && closesCandidate(row)) keep.add(row.candidateId);
       findings = findings.filter((item) => keep.has(findingCandidateId(item)));
-      // Withdrawing a report reopens the task it settled. A replacement
-      // report or verified rejection below can still settle that work.
-      for (const id of settledByReport) if (!keep.has(id)) pending.add(id);
-      for (const id of decisions.keys())
-        if (!keep.has(id)) decisions.set(id, "closed");
+      for (const [id, decision] of decisions) {
+        if (keep.has(id)) continue;
+        if (decision === "settled") pending.add(id);
+        decisions.set(id, "closed");
+      }
     }
-    // Validate a terminal result before discarding stale host-assigned IDs.
     for (const row of current) {
       const id = findingCandidateId(row);
-      if (unselected && id && decisions.get(id) === "closed") continue;
-      if (!unselected && pending.has(id) && validSnapshot([row], scan)) {
-        pending.delete(id);
-        settledByReport.add(id);
-      }
+      const decision = id && decisions.get(id);
+      if (unselected && decision === "closed") continue;
       const finding = retainedFinding(row, "");
-      if (protect && id && validSnapshot([finding], scan))
-        decisions.set(id, "reported");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
+      if (!id || unselected) continue;
+      // Settling a task requires a valid original, including host-assigned IDs.
+      if (pending.has(id) && validSnapshot([row], scan)) {
+        pending.delete(id);
+        decisions.set(id, "settled");
+      } else if (
+        recovering &&
+        decision !== "settled" &&
+        validSnapshot([finding], scan)
+      )
+        decisions.set(id, "reported");
     }
     for (const row of updates) {
       if (!row.candidateId || !closesCandidate(row)) continue;
@@ -293,10 +294,9 @@ export function readWorkerDraft(
         checked.disposition = "needs_follow_up";
         continue;
       }
-      if (protect) decisions.set(id, "closed");
+      decisions.set(id, "closed");
       findings = findings.filter((item) => findingCandidateId(item) !== id);
       pending.delete(id);
-      settledByReport.delete(id);
     }
     // A decision retires earlier candidate work. Explicitly pending tasks
     // in this or a later checkpoint stay open, as do unrelated generic tasks.

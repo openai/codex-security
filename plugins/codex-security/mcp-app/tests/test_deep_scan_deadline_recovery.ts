@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile, utimes, writeFile } from "node:fs/promises";
+import { readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -71,6 +71,10 @@ test("deadline checkpoints accept omitted bound paths but reject conflicting sco
   assert.ok(!matches({ limitations: ["Different"] }));
 });
 
+function task(candidateId: string, id = candidateId) {
+  return { id, candidateId, reason: "Check " + id };
+}
+
 function pendingIds(tasks: { candidateId?: string }[]) {
   return tasks
     .map((task) => task.candidateId)
@@ -98,11 +102,6 @@ function rejection(candidateId: string) {
   };
 }
 
-async function saveUnselected(root: string, draft: object) {
-  await saveScanDraftCheckpoint({ layout: "worker", root }, draft, false);
-  return join(root, "checkpoints", scanDraftCheckpointName(draft));
-}
-
 async function fixture(t: TestContext, reduced = true) {
   const run = await createDeepScan(t);
   const { scanId, scanDir, state, db } = run;
@@ -118,11 +117,17 @@ async function fixture(t: TestContext, reduced = true) {
     const output = archived
       ? join(dirname(w.artifactDir), "attempts/attempt-1")
       : w.artifactDir;
-    const reviewState = (review: object) => ({
-      surfaces: [],
-      deferred: [],
-      explicitExclusions: [],
-      ...review,
+    const head = join(output, "checkpoint-head.json");
+    const draft = (complete: boolean, findings: unknown[], review = {}) => ({
+      scanId,
+      complete,
+      findings,
+      reviewState: {
+        surfaces: [],
+        deferred: [],
+        explicitExclusions: [],
+        ...review,
+      },
     });
     const record = (complete: boolean, findings: unknown[], review: object) =>
       recordCodexSecurityWorkerScanDraft(
@@ -133,26 +138,29 @@ async function fixture(t: TestContext, reduced = true) {
           scanRoot: scanDir,
           scanId,
         },
-        { scanId, complete, findings, reviewState: reviewState(review) },
+        draft(complete, findings, review),
       );
-    const checkpoint = async (
-      findings: unknown[],
-      review = {},
-      directory = output,
-      threatModel?: { summary: string },
-    ) => {
-      const data = JSON.stringify({
-        scanId,
-        complete: false,
-        threatModel,
-        findings,
-        reviewState: reviewState(review),
-      });
+    const saveUnselected = async (value: object) => {
+      await saveScanDraftCheckpoint(
+        { layout: "worker", root: output },
+        value,
+        false,
+      );
+      return join(output, "checkpoints", scanDraftCheckpointName(value));
+    };
+    const select = async (value: object, directory = output) => {
+      const data = JSON.stringify(value);
       const name = await writeWorkerCheckpoint(directory, data);
       const path = join(directory, "checkpoints", name);
       originals.set(path, data);
       return path;
     };
+    const checkpoint = (
+      findings: unknown[],
+      review = {},
+      directory = output,
+      threatModel?: { summary: string },
+    ) => select({ ...draft(false, findings, review), threatModel }, directory);
     const result = async (
       complete: unknown,
       findings: unknown[],
@@ -167,6 +175,10 @@ async function fixture(t: TestContext, reduced = true) {
       id: w.id,
       output,
       current: w.artifactDir,
+      head,
+      draft,
+      select,
+      saveUnselected,
       checkpoint,
       result,
       record,
@@ -205,12 +217,13 @@ async function fixture(t: TestContext, reduced = true) {
     const { scan } = await completionCommand(db, state, "complete-scan", {
       scanId,
     });
-    const { findings } = JSON.parse(
+    const { findings }: { findings: ReturnType<typeof finding>[] } = JSON.parse(
       await readFile(file("findings.json"), "utf8"),
     );
     return {
       warnings: scan.warnings as string[],
-      findings: findings as ReturnType<typeof finding>[],
+      findings,
+      anchors: findings.map((row) => row.identity.anchor).sort(),
       review: manifest.reviewState,
       threatModel: manifest.threatModel,
     };
@@ -237,15 +250,11 @@ for (const reduced of [true, false]) {
           deferred: [{ id: "verify", reason: "Verify the selected caller." }],
         },
       };
-      await writeWorkerCheckpoint(w.output, JSON.stringify(selected));
-      const head = join(w.output, "checkpoint-head.json");
-      await utimes(head, 100, 100);
+      await w.select(selected);
+      await utimes(w.head, 100, 100);
       const pending = {
-        scanId: f.scanId,
-        complete: true,
-        findings: ["pending", "closed", "unverified"].map(candidate),
         threatModel: { summary: "Pending model" },
-        reviewState: {
+        ...w.draft(true, ["pending", "closed", "unverified"].map(candidate), {
           surfaces: [
             rejection("earlier"),
             {
@@ -254,10 +263,9 @@ for (const reduced of [true, false]) {
             },
           ],
           deferred: [{ id: "verify", reason: "Check a different caller." }],
-          explicitExclusions: [],
-        },
+        }),
       };
-      const path = await saveUnselected(w.output, pending);
+      const path = await w.saveUnselected(pending);
       const bytes = await readFile(path);
       await writeFile(path, JSON.stringify({ ...pending, findings: [] }));
       await assert.rejects(f.finish(), /saved Deep Scan state/);
@@ -269,10 +277,10 @@ for (const reduced of [true, false]) {
         await utimes(result, 101, 101);
         await utimes(path, 101, 101);
       }
-      const { findings, review, threatModel } = await f.finish();
+      const { anchors, review, threatModel } = await f.finish();
       assert.equal(threatModel.summary, "Selected model");
       assert.deepEqual(
-        findings.map((item) => item.identity.anchor).sort(),
+        anchors,
         reduced
           ? ["earlier", "parent", "pending", "unverified"]
           : ["earlier", "pending", "unverified"],
@@ -800,11 +808,8 @@ test(
       await w.checkpoint([finding(name, "fixture.py")]);
       await w.result(true, [], coverage);
     }
-    const { findings, warnings } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "saved-0",
-      "saved-1",
-    ]);
+    const { anchors, warnings } = await f.finish();
+    assert.deepEqual(anchors, ["saved-0", "saved-1"]);
     assert.ok(warnings.some((text) => text.includes("Invalid worker review")));
   },
 );
@@ -822,11 +827,8 @@ test(
     await w.result(true, [], {
       resolvedDeferred: [{ id: "gap", reason: "Done" }],
     });
-    const { findings, review } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "first",
-      "second",
-    ]);
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["first", "second"]);
     assert.deepEqual(
       review.deferred
         .filter((row: { candidateId?: string }) => row.candidateId)
@@ -1004,9 +1006,7 @@ test(
     const ids = ["reviewed", "missing"];
     await w.record(false, ids.map(candidate), {
       deferred: ["settled", "pending", "reported"].map((candidateId) => ({
-        id: candidateId,
-        candidateId,
-        reason: "Check the caller",
+        ...task(candidateId),
         candidate: { summary: "Partial proof" },
       })),
     });
@@ -1014,12 +1014,8 @@ test(
     await w.record(true, [candidate("reported")], {
       surfaces: [...ids, "settled"].map(rejection),
     });
-    const { findings, review } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "missing",
-      "parent",
-      "reported",
-    ]);
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["missing", "parent", "reported"]);
     assert.deepEqual(pendingIds(review.deferred), ["pending"]);
   },
 );
@@ -1216,11 +1212,8 @@ test(
       join(w.output, "checkpoints", ".interrupted.tmp"),
       '{"scanId":',
     );
-    const { findings } = await f.finish();
-    assert.deepEqual(
-      findings.map((row) => row.identity.anchor),
-      ["earlier"],
-    );
+    const { anchors } = await f.finish();
+    assert.deepEqual(anchors, ["earlier"]);
   },
 );
 
@@ -1241,29 +1234,25 @@ for (const selected of [true, false]) {
         });
         await utimes(join(w.output, "result.json"), 1, 1);
         // A later partial observation does not have to repeat decisions.
-        await w.checkpoint([candidate("middle")]);
-        await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
+        await utimes(await w.checkpoint([candidate("middle")]), 2, 2);
+        await utimes(w.head, 2, 2);
       }
       const raw = (ids: string[], surfaces: object[]) =>
-        saveUnselected(w.output, {
-          scanId: f.scanId,
-          complete: true,
-          findings: ids.map(candidate),
-          reviewState: { surfaces, deferred: [], explicitExclusions: [] },
-        });
-      await raw(["first"], selected ? [rejected("approved")] : []);
+        w.saveUnselected(w.draft(true, ids.map(candidate), { surfaces }));
+      const first = await raw(
+        ["first"],
+        selected ? [rejected("approved")] : [],
+      );
       // Tie the first interrupted write with the head, if present.
-      const dir = join(w.output, "checkpoints");
-      for (const name of await readdir(dir))
-        await utimes(join(dir, name), 2, 2);
+      await utimes(first, 2, 2);
       // A receipt from the next interrupted write cannot settle the first.
       await writeDecisions(w.output, ["first"]);
       await raw(selected ? ["withdrawn", "second"] : ["second"], [
         rejection("first"),
       ]);
-      const { findings } = await f.finish();
+      const { anchors } = await f.finish();
       assert.deepEqual(
-        findings.map((row) => row.identity.anchor).sort(),
+        anchors,
         selected
           ? ["approved", "first", "middle", "parent", "second"]
           : ["first", "second"],
@@ -1278,11 +1267,7 @@ test(
   async (t) => {
     const f = await fixture(t, false);
     const w = await f.worker("tasks");
-    const tasks = ["caller", "sink"].map((id) => ({
-      id,
-      candidateId: "candidate",
-      reason: "Check " + id,
-    }));
+    const tasks = ["caller", "sink"].map((id) => task("candidate", id));
     await w.checkpoint([], { deferred: tasks.slice(0, 1) });
     await w.checkpoint([], {
       deferred: [
@@ -1307,26 +1292,14 @@ test(
   async (t) => {
     const f = await fixture(t, false);
     const w = await f.worker("reopen");
-    await writeWorkerCheckpoint(
-      w.output,
-      JSON.stringify({
-        scanId: f.scanId,
-        complete: true,
-        findings: [],
-        reviewState: { resolvedDeferred: [{ id: "gap", reason: "Done" }] },
-      }),
-    );
-    await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
-    await saveUnselected(w.output, {
-      scanId: f.scanId,
-      complete: false,
-      findings: [],
-      reviewState: {
-        deferred: [
-          { id: "gap", candidateId: "suspect", reason: "Verify caller" },
-        ],
-      },
+    const closed = w.draft(true, [], {
+      resolvedDeferred: [{ id: "gap", reason: "Done" }],
     });
+    await w.select(closed);
+    await utimes(w.head, 100, 100);
+    await w.saveUnselected(
+      w.draft(false, [], { deferred: [task("suspect", "gap")] }),
+    );
     const { review } = await f.finish();
     assert.partialDeepStrictEqual(review.deferred, [
       { id: w.id + "/gap-2", candidateId: "suspect" },
@@ -1341,11 +1314,7 @@ test(
   async (t) => {
     const f = await fixture(t, false);
     const w = await f.worker("withdrawal");
-    const deferred = ["withdrawn", "reported", "closed"].map((id) => ({
-      id,
-      candidateId: id,
-      reason: "Check " + id,
-    }));
+    const deferred = ["withdrawn", "reported", "closed"].map((id) => task(id));
     await w.checkpoint([], { deferred });
     await writeDecisions(w.output, ["closed"]);
     await w.checkpoint(["withdrawn", "reported", "pending"].map(candidate), {
@@ -1358,11 +1327,8 @@ test(
       ],
       explicitExclusions: [],
     });
-    const { findings, review } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "pending",
-      "reported",
-    ]);
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["pending", "reported"]);
     assert.deepEqual(pendingIds(review.deferred), ["pending", "withdrawn"]);
   },
 );
@@ -1375,22 +1341,18 @@ test(
     const w = await f.worker("pending");
     const ids = ["reported", "rejected"];
     await w.record(false, [], {
-      deferred: ids.map((candidateId) => ({
-        candidateId,
-        id: candidateId,
-        reason: "Check the caller.",
-      })),
+      deferred: ids.map((id) => task(id)),
     });
     await writeDecisions(w.output, ["rejected"]);
     const { interruptDraftWrite } =
       await import("./scan-draft-recovery-fixture.ts");
-    await interruptDraftWrite(join(w.output, "checkpoint-head.json"), () =>
+    await interruptDraftWrite(w.head, () =>
       w.record(true, [candidate("reported")], {
         surfaces: [rejection("rejected")],
       }),
     );
-    const { review, findings } = await f.finish();
-    assert.ok(findings.some((row) => row.identity.anchor === "reported"));
+    const { review, anchors } = await f.finish();
+    assert.ok(anchors.includes("reported"));
     assert.deepEqual(pendingIds(review.deferred), ids.sort());
   },
 );
@@ -1403,19 +1365,11 @@ for (const tied of [true, false])
     async (t) => {
       const f = await fixture(t, false);
       const w = await f.worker("interrupted");
-      const draft = {
-        scanId: f.scanId,
-        complete: true,
-        findings: [candidate("original")],
-        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
-      };
+      const draft = w.draft(true, [candidate("original")]);
       if (tied) {
         // A complete head must not discard a tied draft when replayed.
-        await writeWorkerCheckpoint(
-          w.output,
-          JSON.stringify({ ...draft, findings: [] }),
-        );
-        await utimes(join(w.output, "checkpoint-head.json"), 100, 100);
+        await w.select({ ...draft, findings: [] });
+        await utimes(w.head, 100, 100);
       }
       const bytes = JSON.stringify(draft, null, 2);
       const name = tied
@@ -1430,10 +1384,7 @@ for (const tied of [true, false])
       await assert.rejects(f.finish(), /saved Deep Scan state/);
       await writeFile(path, bytes);
       await utimes(path, 100, 100);
-      assert.deepEqual(
-        (await f.finish()).findings.map((row) => row.identity.anchor),
-        ["original"],
-      );
+      assert.deepEqual((await f.finish()).anchors, ["original"]);
     },
   );
 
@@ -1453,22 +1404,19 @@ test(
       surfaces: [{ ...rejection("reopened"), disposition: "needs_follow_up" }],
       deferred: [{ candidateId: "reopened", reason: "Verify caller" }],
     });
-    await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
-    await saveUnselected(w.output, {
+    await utimes(w.head, 2, 2);
+    await w.saveUnselected({
       scanId: f.scanId,
       complete: true,
       findings: ids.map(candidate),
       reviewState: {},
       threatModel: { summary: "Interrupted model" },
     });
-    const { findings, review, threatModel } = await f.finish();
+    const { anchors, review, threatModel } = await f.finish();
     assert.partialDeepStrictEqual(review.deferred, [
       { candidateId: "reopened", reason: "Verify caller" },
     ]);
-    assert.deepEqual(
-      findings.map((item) => item.identity.anchor),
-      ["reopened"],
-    );
+    assert.deepEqual(anchors, ["reopened"]);
     assert.equal(threatModel.summary, "Selected model");
   },
 );
@@ -1483,34 +1431,21 @@ for (const repeated of [true, false])
       const f = await fixture(t, false);
       const w = await f.worker("tied");
       const snapshot = (id: string) => ({
-        scanId: f.scanId,
-        complete: true,
-        findings: [candidate(id)],
+        ...w.draft(true, [candidate(id)]),
         threatModel: { summary: id },
-        reviewState: {},
       });
-      const older = JSON.stringify(snapshot("older"));
-      const name = await writeWorkerCheckpoint(w.output, older);
-      await utimes(join(w.output, "checkpoints", name), 1, 1);
+      const older = snapshot("older");
+      await utimes(await w.select(older), 1, 1);
       const result = join(w.output, "result.json");
-      if (repeated) await writePrivateFile(result, older);
-      await writeWorkerCheckpoint(
-        w.output,
-        JSON.stringify(snapshot("selected")),
-      );
+      if (repeated) await writePrivateFile(result, JSON.stringify(older));
+      await w.select(snapshot("selected"));
       if (!repeated)
         await writePrivateFile(result, JSON.stringify(snapshot("terminal")));
-      const pending = await saveUnselected(w.output, snapshot("pending"));
-      for (const file of [
-        result,
-        join(w.output, "checkpoint-head.json"),
-        pending,
-      ])
-        await utimes(file, 2, 2);
-      const { findings, threatModel } = await f.finish();
+      const pending = await w.saveUnselected(snapshot("pending"));
+      for (const file of [result, w.head, pending]) await utimes(file, 2, 2);
+      const { anchors, threatModel } = await f.finish();
       const chosen = repeated ? "selected" : "terminal";
-      const anchors = findings.map((row) => row.identity.anchor);
-      assert.deepEqual(anchors.sort(), ["pending", chosen]);
+      assert.deepEqual(anchors, ["pending", chosen]);
       assert.equal(threatModel.summary, chosen);
     },
   );
