@@ -17,6 +17,7 @@ import {
   normalizeRepository,
   nullIfMissingFile,
   repositoryRevision,
+  requireCleanSubmodule,
 } from "../targets.js";
 import { VERSION } from "../version.js";
 import type { Backend, RunState } from "./contracts.js";
@@ -265,6 +266,22 @@ export async function runPatchStep(
     throw new Error("Use the pinned Git checkout root for this patch run.");
   input.repository = repository;
   const host = await patchHost(repository, environment, signal);
+  const git = localGit({ ...host, signal }, repository);
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git("ls-tree", "-r", "-z", input.revision),
+    signal,
+  );
+  // A role sees local submodule files, but the exported tree stores only
+  // their pinned commits. The fingerprint checks the contents between steps.
+  if (fresh || step.action === "finalize")
+    for (const path of submodules.paths)
+      await requireCleanSubmodule(
+        repository,
+        Buffer.from(path),
+        signal,
+        input.revision,
+      );
   if (fresh) {
     state = await prepareOutputDir(state, "patch", undefined, host.outside);
     requirePrivateOutputDirectory(await lstat(state), state);
@@ -277,12 +294,6 @@ export async function runPatchStep(
   try {
     const path = join(state, "run.json");
     const root = join(state, "work");
-    const git = localGit({ ...host, signal }, repository);
-    const submodules = await snapshotSubmodules(
-      repository,
-      await git("ls-tree", "-r", "-z", input.revision),
-      signal,
-    );
     const fingerprint = workflowDigest({
       version: VERSION,
       flow,

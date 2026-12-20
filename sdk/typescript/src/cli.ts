@@ -505,6 +505,7 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  requireCleanSubmodule,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
@@ -11584,7 +11585,9 @@ async function snapshotPatchTree(
           undefined,
           false,
         );
-        await worktree(["add", "--update", ...sourcePathspecs]);
+        const { refreshTrackedPatchFiles } =
+          await import("./multi-pass/patch.js");
+        await refreshTrackedPatchFiles(worktree, sourcePathspecs.slice(1));
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
@@ -12466,11 +12469,19 @@ async function runMultiPassPatches(
     const identifier =
       typeof finding === "string" ? supplied!.id : finding.occurrenceId;
     progress.startPatch(finding, i, supplied?.label);
-    const repair = (
+    const repair = async (
       commit: string,
       submodules: MultiPassPatchInput["submodules"],
-    ) =>
-      runMultiPassWorker(
+    ) => {
+      if (publication)
+        for (const path of submodules.paths)
+          await requireCleanSubmodule(
+            repository,
+            Buffer.from(path),
+            signal,
+            publication.parent,
+          );
+      return runMultiPassWorker(
         {
           repository,
           signal,
@@ -12490,6 +12501,7 @@ async function runMultiPassPatches(
         environment,
         runTurn,
       );
+    };
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
     try {

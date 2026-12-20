@@ -11,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
@@ -587,6 +588,101 @@ async function addSubmodule(repository: string) {
   git(repository, "commit", "-qm", "Add local dependency");
   return join(dependency, "guard");
 }
+
+test.each(["clean", "modified", "ignored", "nested"] as const)(
+  "multi-pass publication checks %s submodule contents against the gitlink",
+  async (change) => {
+    const f = await fixture();
+    f.remote();
+    let guard = await addSubmodule(f.repository);
+    if (change === "nested" || change === "clean") {
+      guard = await addSubmodule(dirname(guard));
+      git(f.repository, "add", "dependency");
+      git(f.repository, "commit", "-qm", "Update dependency");
+    }
+    const before = git(f.repository, "rev-parse", "HEAD");
+    if (change === "ignored") {
+      git(
+        dirname(guard),
+        "config",
+        "core.excludesFile",
+        join(dirname(f.repository), "excludes"),
+      );
+      await writeFile(join(dirname(f.repository), "excludes"), "override\n");
+      guard = join(dirname(guard), "override");
+    }
+    if (change === "clean") {
+      git(dirname(guard), "config", "core.autocrlf", "true");
+      await writeFile(guard, "safe\r\n");
+      git(dirname(guard), "add", "guard");
+    } else await writeFile(guard, "local guard\n");
+    const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
+      async runRepositoryCommand(command, args, cwd, options) {
+        if (command !== "git")
+          return args[1] === "list" ? "" : "https://example.test/review/1";
+        return runRepositoryCommand(command, args, cwd, options);
+      },
+    });
+    if (change === "clean") {
+      expect(exitCode, stderr).toBe(0);
+      expect(git(f.repository, "show", "HEAD:value")).toBe("fix 1");
+      return;
+    }
+    expect(exitCode, stderr).toBe(2);
+    expect(result.error.message).toContain("submodule");
+    expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
+    expect(f.turns).toHaveLength(0);
+    expect(await readFile(guard, "utf8")).toBe("local guard\n");
+  },
+);
+
+test("private snapshots never run a submodule's clean filter", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  const child = dirname(guard);
+  const marker = join(child, ".git", "ran");
+  await mkdir(join(child, ".git", "info"), { recursive: true });
+  await writeFile(
+    join(child, ".git", "info", "attributes"),
+    "guard filter=fixture\n",
+  );
+  git(child, "config", "filter.fixture.clean", "echo ran > .git/ran && false");
+  git(child, "config", "filter.fixture.required", "true");
+  await utimes(guard, 1, 1);
+  const local = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(local.exitCode, local.stderr).toBe(0);
+  const published = await f.cli([...serial, "--create-pr"]);
+  expect(published.exitCode, published.stderr).toBe(2);
+  expect(existsSync(marker)).toBe(false);
+  expect(await readFile(guard, "utf8")).toBe("safe\n");
+});
+
+test("a moved submodule commit invalidates a local existing-fix check", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  git(dirname(guard), "commit", "--allow-empty", "-qm", "Advance dependency");
+  const { exitCode, result } = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(exitCode).toBe(2);
+  expect(result.error.message).toContain("checkout changed");
+});
+
+test("snapshots refuse lossy submodule names before updating the index", async () => {
+  const { refreshTrackedPatchFiles } =
+    await import("../src/multi-pass/patch.js");
+  const commands: string[] = [];
+  const worktree = async (args: string[]) => {
+    commands.push(args[0]!);
+    return "160000 " + "0".repeat(40) + " 0\tchild-\uFFFD\0";
+  };
+  await expect(refreshTrackedPatchFiles(worktree, [":/"])).rejects.toThrow(
+    "submodule path",
+  );
+  expect(commands).toEqual(["ls-files"]);
+});
 
 test("submodule edits invalidate an already_fixed checkpoint without changing the parent commit", async () => {
   const f = await fixture();

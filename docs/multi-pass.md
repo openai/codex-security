@@ -17,6 +17,11 @@ When there is no patch to identify the relevant files, the CLI checks all
 tracked files against `HEAD` before reporting `already_fixed`. Batch patches
 and `--create-pr` retain their working-tree snapshots.
 
+Role checkouts include local submodule files. With `--create-pr`, each
+initialized submodule must match the commit pinned by its parent, including
+nested submodules. Extra files, even ignored ones, can affect the review.
+Keep them outside the submodule or omit `--create-pr` for a local patch.
+
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
 the search early. The default limit is three rounds per finding.

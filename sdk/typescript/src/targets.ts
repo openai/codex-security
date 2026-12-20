@@ -838,6 +838,7 @@ export async function validateCommittedDiffCheckout(
 async function requireCleanWorktree(
   repository: string,
   signal?: AbortSignal,
+  publishedRevision?: string,
 ): Promise<void> {
   // Inspect each populated checkout with its own filter settings. Git still
   // checks the recorded submodule revision in the parent.
@@ -848,12 +849,18 @@ async function requireCleanWorktree(
       "--porcelain=v1",
       "--untracked-files=all",
       "--ignore-submodules=dirty",
+      ...(publishedRevision ? ["--ignored"] : []),
     ],
     signal,
+    publishedRevision
+      ? { overrides: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } }
+      : {},
   );
   if (status.length !== 0) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
+      publishedRevision
+        ? dirtyPublishedSubmodule
+        : "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
     );
   }
 
@@ -866,34 +873,75 @@ async function requireCleanWorktree(
     .split("\0");
   if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
+      publishedRevision
+        ? "Exporting a multi-pass patch requires full submodule checkouts. Materialize skipped tracked files and retry."
+        : "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
   }
   if (tracked.some((entry) => entry.startsWith("h "))) {
-    await verifyAssumedUnchangedFiles(repository, signal);
+    await verifyAssumedUnchangedFiles(repository, signal, publishedRevision);
   }
   for (const entry of tracked) {
     if (!/^\S 160000 /u.test(entry)) continue;
     const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
-    const child = resolve(repository, path.toString());
-    if (!isUtf8(path) || !relativeWithin(repository, child))
-      throw new InvalidTargetError("Could not inspect the Git submodule path.");
-    const canonical = await realpath(child).catch(nullIfMissingPath);
-    if (!canonical) continue;
-    if (relative(child, canonical))
-      throw new InvalidTargetError("The Git submodule path is linked.");
-    const marker = join(child, ".git");
-    const metadata = await lstat(marker).catch(nullIfMissingPath);
-    if (!metadata) continue;
-    requireDirectGitEntry(marker, metadata);
-    await requireGitRepository(child, signal);
-    await requireCleanWorktree(child, signal);
+    await requireCleanSubmodule(repository, path, signal, publishedRevision);
   }
+}
+
+const dirtyPublishedSubmodule =
+  "Exporting a multi-pass patch requires clean submodules at their pinned commits. Check for local changes, including ignored files.";
+
+// Multi-pass workers copy even ignored files inside populated submodules.
+// A published patch retains the parent's gitlinks, so require those exact
+// revisions and inspect nested files with each checkout's Git settings.
+export async function requireCleanSubmodule(
+  repository: string,
+  path: Buffer,
+  signal?: AbortSignal,
+  publishedParent?: string,
+) {
+  const child = resolve(repository, path.toString());
+  if (!isUtf8(path) || !relativeWithin(repository, child))
+    throw new InvalidTargetError("Could not inspect the Git submodule path.");
+  const canonical = await realpath(child).catch(nullIfMissingPath);
+  if (!canonical) return;
+  if (relative(child, canonical))
+    throw new InvalidTargetError("The Git submodule path is linked.");
+  const marker = join(child, ".git");
+  const metadata = await lstat(marker).catch(nullIfMissingPath);
+  if (!metadata) {
+    if (publishedParent && (await readdir(child)).length)
+      throw new InvalidTargetError(dirtyPublishedSubmodule);
+    return;
+  }
+  requireDirectGitEntry(marker, metadata);
+  await requireGitRepository(child, signal);
+  let commit: string | undefined;
+  if (publishedParent) {
+    const link = await gitOutput(
+      repository,
+      [
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        publishedParent,
+        "--",
+        path.toString(),
+      ],
+      signal,
+    );
+    commit = await resolveGitRef(child, "HEAD", signal);
+    if (link !== `160000 commit ${commit}\t${path.toString()}\0`)
+      throw new InvalidTargetError(dirtyPublishedSubmodule);
+  }
+  await requireCleanWorktree(child, signal, commit);
 }
 
 async function verifyAssumedUnchangedFiles(
   repository: string,
   signal?: AbortSignal,
+  publishedRevision?: string,
 ): Promise<void> {
   const index = await gitOutput(
     repository,
@@ -924,7 +972,9 @@ async function verifyAssumedUnchangedFiles(
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
       throw new InvalidTargetError(
-        "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
+        publishedRevision
+          ? dirtyPublishedSubmodule
+          : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
         { cause: error },
       );
     }
