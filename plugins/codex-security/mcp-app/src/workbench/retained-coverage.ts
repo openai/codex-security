@@ -779,8 +779,9 @@ export async function captureSavedResults(
     scanMode === "diff" && stopped && findingScope && "has" in findingScope
       ? findingScope
       : undefined;
-  // Check each stopped candidate before reconciliation can hide an
-  // out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  // Check each stopped candidate before reconciliation can hide a malformed
+  // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings } as FindingsDocument;
@@ -968,9 +969,11 @@ export async function captureSavedResults(
         mode: scanMode,
         status: typeof binding.status === "string" ? binding.status : undefined,
         recoverParentFindings:
-          !id && stoppedDiff ? recoverParentFindings : undefined,
+          !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
         skipWorkerResult: before.interrupted.has(path),
+        workerWarnings:
+          id && stopped && scanMode === "deep" ? warnings : undefined,
         includePaths,
         filePaths,
         excludePaths,
@@ -987,7 +990,7 @@ export async function captureSavedResults(
       if (!replay && recovered.canonical) {
         // A retry must validate the same rows and reproduce the same warnings.
         const canonical = recovered.canonical;
-        if (stoppedDiff) {
+        if (recoverParent) {
           const raw = parseContractJson(
             before.canonicalFiles.get("findings.json")!.data,
           );

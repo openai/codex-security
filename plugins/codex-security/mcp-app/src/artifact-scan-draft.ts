@@ -898,23 +898,33 @@ async function applyCustomDecisions(
 
 export type { FrozenDraftFile, FrozenDraft } from "./saved-draft-selection.js";
 
-// Older worker results omit empty review arrays. Keep the stored object
-// intact for checkpoint and receipt authentication before filling them in.
-function parseWorkerResult(value: JsonObject, warnings?: string[]) {
+// Older drafts omit empty review arrays. Preserve the stored object for
+// checkpoint and receipt authentication before filling them in.
+function savedReviewState(review: JsonObject) {
+  return { surfaces: [], explicitExclusions: [], deferred: [], ...review };
+}
+
+function parseWorkerResult(
+  value: JsonObject,
+  warnings?: string[],
+  legacyWarnings = warnings,
+) {
   const key = "reviewState" in value ? "reviewState" : "coverage";
   const review = value[key];
-  if (isObject(review))
-    value = {
-      ...value,
-      [key]: { surfaces: [], explicitExclusions: [], deferred: [], ...review },
-    };
-  return parsePersistedCheckpoint(value, fileScanDraftInputSchema, warnings);
+  if (isObject(review)) value = { ...value, [key]: savedReviewState(review) };
+  return parsePersistedCheckpoint(
+    value,
+    fileScanDraftInputSchema,
+    warnings,
+    legacyWarnings,
+  );
 }
 
 type DraftRecoveryContext = ArtifactContext & {
   prepareStoppedDraft?: (draft: CanonicalDraft, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
   skipWorkerResult?: boolean;
+  workerWarnings?: string[];
 };
 
 function checkpointMetadata(
@@ -942,7 +952,7 @@ async function replayDraft(
   const parse = (value: JsonObject) =>
     parent
       ? parseCanonicalCheckpoint(value)
-      : parseWorkerResult(value, warnings);
+      : parseWorkerResult(value, context.workerWarnings, warnings);
   const saved = frozen.checkpoints
     .map(({ name, value, modifiedMs }) => ({
       ...checkpointMetadata(name, modifiedMs, head),
@@ -2236,7 +2246,7 @@ async function readCheckpointHead(
 }
 
 async function readSavedCheckpoints(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   kind: "current" | "archived",
   excludedCheckpoint?: string,
 ): Promise<Checkpoint[]> {
@@ -2290,7 +2300,12 @@ async function readSavedCheckpoints(
     let input: CanonicalDraft;
     try {
       if (context.layout === "scan") input = parseCanonicalCheckpoint(draft);
-      else input = parsePersistedCheckpoint(draft, fileScanDraftInputSchema);
+      else
+        input = parsePersistedCheckpoint(
+          draft,
+          fileScanDraftInputSchema,
+          context.workerWarnings,
+        );
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       throw new Error(`${label} ${entry.name}: ${detail}`, { cause });
@@ -2349,7 +2364,10 @@ async function readPreviousScanDraft(
     }
     await retainRecordedReceiptOwnership(context, stored);
     if (warnings) recoverFindingRows(stored, warnings, true);
-    return { input: parseWorkerResult(stored), modifiedMs: saved.modifiedMs };
+    return {
+      input: parseWorkerResult(stored, context.workerWarnings),
+      modifiedMs: saved.modifiedMs,
+    };
   }
   const { saved, contents, digest } = await readPreviousScanDocuments(context);
   if (contents.every((value) => value === undefined))
@@ -2397,8 +2415,9 @@ async function readPreviousScanDraft(
       manifest,
       findings,
       reviewState:
-        legacy && emptyLegacyCoverage(scan, reviewState)
-          ? { surfaces: [], explicitExclusions: [], deferred: [] }
+        (legacy && emptyLegacyCoverage(scan, reviewState)) ||
+        context.recoverParentFindings
+          ? savedReviewState(reviewState)
           : reviewState,
     }),
   };
@@ -2442,7 +2461,7 @@ async function preserveDeepThreatModel(
 }
 
 async function readArchivedWorkerCheckpoints(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   frozen?: Map<string, FrozenDraft>,
 ): Promise<ArchivedDraft[]> {
   if (frozen && !frozen.size) return [];
@@ -2494,7 +2513,7 @@ async function readArchivedWorkerCheckpoints(
       const { saved, previous } = await replayDraft(
         attemptContext,
         snapshot,
-        [],
+        context.workerWarnings ?? [],
       );
       drafts.push(...saved);
       if (previous.input)
@@ -2528,7 +2547,9 @@ async function readArchivedWorkerCheckpoints(
             "archived scan result",
           );
           await retainRecordedReceiptOwnership(attemptContext, stored);
-          result = parseWorkerResult(stored);
+          if (context.workerWarnings)
+            recoverFindingRows(stored, context.workerWarnings, true);
+          result = parseWorkerResult(stored, context.workerWarnings);
         } catch {
           // A failed attempt may leave an invalid replaceable result after valid checkpoints.
         }
@@ -3530,9 +3551,10 @@ function parsePersistedCheckpoint<T extends CanonicalDraft>(
   input: Record<string, unknown>,
   schema: z.ZodType<T>,
   workerWarnings?: string[],
+  legacyWarnings = workerWarnings,
 ): T {
   const compatible = structuredClone(input);
-  if (workerWarnings) recoverLegacyWorkerConditions(compatible, workerWarnings);
+  if (legacyWarnings) recoverLegacyWorkerConditions(compatible, legacyWarnings);
   delete compatible.previousParentCheckpoints;
   delete compatible.canonicalParent;
   delete compatible.publication;
@@ -3563,7 +3585,27 @@ function parsePersistedCheckpoint<T extends CanonicalDraft>(
       delete finding.fingerprints;
     }
   }
-  return parseDraft(compatible, schema);
+  try {
+    return parseDraft(compatible, schema);
+  } catch (cause) {
+    if (!workerWarnings || !Array.isArray(compatible.findings)) throw cause;
+    // Stopped workers can leave file-authored rows with invalid fields.
+    // Check each finding before merging. Keep the raw checkpoint for replay
+    // and still require the entire remaining document to pass validation.
+    const valid = compatible.findings.filter((row, index) => {
+      try {
+        parseCurrentFindings([row]);
+        return true;
+      } catch (error) {
+        workerWarnings.push(
+          `Skipped malformed finding ${index + 1}: ${(error as Error).message}.`,
+        );
+        return false;
+      }
+    });
+    if (valid.length === compatible.findings.length) throw cause;
+    return parseDraft({ ...compatible, findings: valid }, schema);
+  }
 }
 
 function requireBoundScan(
