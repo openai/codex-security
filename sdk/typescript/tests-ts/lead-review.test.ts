@@ -77,6 +77,42 @@ test("lead citations resolve named SARIF extensions and reject conflicting refer
   );
 });
 
+test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "input.sarif");
+  const id = "PYSEC-2099-1";
+  const cve = "CVE-2099-1234";
+  const message = { text: "Affected release" };
+  const rules = [{ id, deprecatedIds: [id, cve] }];
+  async function resolve(name: string) {
+    await writeJson(file, {
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name, rules } },
+          results: [{ ruleIndex: 0, message }],
+        },
+        {
+          tool: { driver: { name: "scanner" } },
+          results: [{ ruleId: cve, message }],
+        },
+      ],
+    });
+    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = scan!.supplied.keys();
+    const refs = [id, cve].map((ruleId, run) => ({
+      report: report!,
+      run,
+      result: 0,
+      ruleId,
+    }));
+    return indexLeadReports(scan!.supplied).resolveChain(refs);
+  }
+  await expect(resolve("osv-scanner")).rejects.toThrow("same advisory");
+  // Other tools can rename rules that flag many independent sites.
+  expect(await resolve("scanner")).toHaveLength(2);
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");

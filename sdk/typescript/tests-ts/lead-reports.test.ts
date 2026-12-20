@@ -123,3 +123,25 @@ test("alternative attacks in one finding do not establish a longer chain", () =>
   for (const ambiguous of [cite([b], [a]), cite([b, a], [a, b])])
     expect(ambiguous).toMatchObject({ cveIds: [], advisoryIds: [a, b] });
 });
+
+test("a legacy Codex export does not turn the finding's rule into a cited CVE", () => {
+  const ref = {
+    report: "old.sarif",
+    run: 0,
+    result: 0,
+    ruleId: "cve-2099-1234",
+  };
+  const context = sarifLeadContext(
+    { ruleId: ref.ruleId },
+    {
+      automationDetails: { id: "scan_example_001" },
+      properties: { codexSecuritySchemaVersion: "1.0" },
+    },
+    "Codex Security",
+  );
+  const input = { sha256: "a".repeat(64), runs: [[{ ...ref, context }]] };
+  const [step] = indexLeadReports(new Map([[ref.report, input]])).resolveChain([
+    ref,
+  ]);
+  expect(step?.citation).toMatchObject({ cveIds: [], advisoryIds: [] });
+});
