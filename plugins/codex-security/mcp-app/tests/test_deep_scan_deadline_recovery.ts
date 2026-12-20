@@ -111,6 +111,13 @@ async function fixture(t: TestContext, reduced = true) {
     insertWorker(db, w, "succeeded");
   }
   const originals = new Map<string, string>();
+  // Order synthetic selections and results even on a coarse filesystem clock.
+  // Tests for interrupted or tied writes override these times explicitly.
+  let timestamp = 1_000;
+  async function stamp(...paths: string[]) {
+    const time = ++timestamp;
+    for (const path of paths) await utimes(path, time, time);
+  }
   async function worker(label: string, archived = false) {
     const w = await createWorkerFixture(run, label, "discovery");
     insertWorker(db, w, "canceled", archived ? 2 : 1);
@@ -152,6 +159,7 @@ async function fixture(t: TestContext, reduced = true) {
       const data = JSON.stringify(value);
       const name = await writeWorkerCheckpoint(directory, data);
       const path = join(directory, "checkpoints", name);
+      await stamp(path, join(directory, "checkpoint-head.json"));
       originals.set(path, data);
       return path;
     };
@@ -169,6 +177,7 @@ async function fixture(t: TestContext, reduced = true) {
       const data = JSON.stringify({ scanId, complete, findings, coverage });
       const path = join(output, "result.json");
       await writePrivateFile(path, data);
+      await stamp(path);
       originals.set(path, data);
     };
     return {
