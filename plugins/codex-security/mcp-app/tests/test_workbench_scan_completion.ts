@@ -27,6 +27,53 @@ const { completionCommand } = (await importPluginSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
+for (const candidate of [false, true])
+  test(`an empty legacy coverage file keeps the registered inventory and ${candidate ? "candidate" : "finding"}`, async (t) => {
+    const { registerDraft, openDatabase, state } =
+      await createWorkbenchFixture(t);
+    const { manifest, scanDir, scanId } = await registerDraft("legacy-empty");
+    const draft = await readJson(manifest);
+    delete draft.scan.reviewState;
+    draft.scan.coverageRef = "coverage.json";
+    await writeJson(manifest, draft);
+    const db = openDatabase();
+    const coverage = join(scanDir, "coverage.json");
+    const finish = () =>
+      completionCommand(db, state, "complete-scan", { scanId });
+    await writeJson(coverage, { inventoryStrategy: null });
+    await assert.rejects(finish(), /inventoryStrategy/);
+    if (candidate) {
+      const path = join(scanDir, "findings.json");
+      const document = await readJson(path);
+      document.findings[0].provenance.candidateId = "route";
+      await writeJson(path, document);
+    }
+    await writeJson(coverage, {});
+    for (const fields of [
+      {
+        reviewState: {
+          deferred: [{ id: "later", reason: "Review is pending." }],
+        },
+      },
+      { review: { deferredCount: 1, excludedPaths: ["internal.py"] } },
+      { coverageRef: "other.json" },
+    ]) {
+      const mixed = { ...draft, scan: { ...draft.scan, ...fields } };
+      await writeJson(manifest, mixed);
+      await assert.rejects(finish(), /coverage/i);
+      assert.deepEqual(await readJson(manifest), mixed);
+    }
+    await writeJson(manifest, draft);
+    await finish();
+    const saved = (await readJson(manifest)).scan;
+    assert.equal(saved.mode, "scoped_path");
+    assert.deepEqual(saved.scope.includePaths, ["fixture.py"]);
+    assert.equal(
+      (await readJson(join(scanDir, "findings.json"))).findings.length,
+      1,
+    );
+  });
+
 test("resuming a dependency scan requires a chain verdict before sealing and preserves it on retry", async (t) => {
   const { registerDraft, openDatabase, state } =
     await createWorkbenchFixture(t);
