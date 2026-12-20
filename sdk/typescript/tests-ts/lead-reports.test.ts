@@ -145,3 +145,28 @@ test("a legacy Codex export does not turn the finding's rule into a cited CVE", 
   ]);
   expect(step?.citation).toMatchObject({ cveIds: [], advisoryIds: [] });
 });
+
+test("a saved alias group cannot invent an uncited advisory", () => {
+  const a = "CVE-2099-1234",
+    b = "CVE-2099-5678";
+  const ref = { report: "saved.sarif", run: 0, result: 0, ruleId: "decoder" };
+  const context = sarifLeadContext(
+    {
+      properties: {
+        leads: [{ advisoryIds: [a], advisoryAliasGroups: [[a, b]] }],
+      },
+    },
+    { properties: { codexSecurityScanId: "saved" } },
+    "Codex Security",
+  );
+  const other = { ...ref, result: 1, ruleId: b };
+  const input = {
+    sha256: "a".repeat(64),
+    runs: [[{ ...ref, context }, other]],
+  };
+  const steps = indexLeadReports(new Map([[ref.report, input]])).resolveChain([
+    ref,
+    other,
+  ]);
+  expect(steps[0]!.citation.advisoryIds).toEqual([a]);
+});

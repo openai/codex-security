@@ -131,8 +131,12 @@ export function sarifLeadContext(
   const aliasGroups = Array.from(new Set(ids), (id) => [id]);
   for (const row of rows) {
     const groups = row?.["advisoryAliasGroups"];
-    if (Array.isArray(groups))
-      for (const group of groups) aliasGroups.push(strings(group));
+    if (!Array.isArray(groups)) continue;
+    const cited = new Set(strings(row?.["advisoryIds"]));
+    for (const group of groups) {
+      const members = strings(group);
+      if (members.every((id) => cited.has(id))) aliasGroups.push(members);
+    }
   }
   return {
     ...context,
