@@ -554,7 +554,7 @@ test("re-exported chains link only cited advisories and retain OSV aliases", asy
   const alerts = await supply([advisory(cve, pysec), advisory(pysec, ghsa)]);
   const next = { ...original, ruleId: "CVE-2099-5678" };
   const bare = await supply(
-    [next.ruleId, pysec].map((ruleId) => ({
+    [next.ruleId, pysec, cve].map((ruleId) => ({
       ruleId,
       message: { text: ruleId },
     })),
@@ -619,8 +619,13 @@ test("re-exported chains link only cited advisories and retain OSV aliases", asy
     // Neither reader has the OSV feed that established the aliases.
     for (const { resolve } of [prior, current]) {
       const check = () => resolve([alias, ref]);
-      if (lead) expect(check).toThrow("same advisory");
-      else expect(check).not.toThrow();
+      if (lead) {
+        expect(check).toThrow("same advisory");
+        // The saved finding is the only witness that two bare alerts are aliases.
+        const direct = { ...original, result: 2 };
+        expect(() => resolve([alias, direct])).toThrow("same advisory");
+        expect(resolve([direct, next])).toHaveLength(2);
+      } else expect(check).not.toThrow();
     }
   }
 });
