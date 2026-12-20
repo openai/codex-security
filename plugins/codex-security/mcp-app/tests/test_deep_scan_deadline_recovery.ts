@@ -1244,25 +1244,23 @@ for (const selected of [true, false]) {
         await w.checkpoint([candidate("middle")]);
         await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
       }
-      const raw = (ids: string[], rejections: string[]) =>
+      const raw = (ids: string[], surfaces: object[]) =>
         saveUnselected(w.output, {
           scanId: f.scanId,
           complete: true,
           findings: ids.map(candidate),
-          reviewState: {
-            surfaces: rejections.map(rejected),
-            deferred: [],
-            explicitExclusions: [],
-          },
+          reviewState: { surfaces, deferred: [], explicitExclusions: [] },
         });
-      await raw(["first"], selected ? ["approved"] : []);
-      if (selected) {
-        // Rapid writes can tie even with nanosecond file timestamps.
-        const dir = join(w.output, "checkpoints");
-        for (const name of await readdir(dir))
-          await utimes(join(dir, name), 2, 2);
-      }
-      await raw(selected ? ["withdrawn", "second"] : ["second"], []);
+      await raw(["first"], selected ? [rejected("approved")] : []);
+      // Tie the first interrupted write with the head, if present.
+      const dir = join(w.output, "checkpoints");
+      for (const name of await readdir(dir))
+        await utimes(join(dir, name), 2, 2);
+      // A receipt from the next interrupted write cannot settle the first.
+      await writeDecisions(w.output, ["first"]);
+      await raw(selected ? ["withdrawn", "second"] : ["second"], [
+        rejection("first"),
+      ]);
       const { findings } = await f.finish();
       assert.deepEqual(
         findings.map((row) => row.identity.anchor).sort(),
