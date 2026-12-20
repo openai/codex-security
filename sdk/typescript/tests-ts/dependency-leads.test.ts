@@ -607,8 +607,15 @@ test("reads exact module cache releases, ignoring external projects and their lo
   }
 });
 
-function nativeReview(targetPath: string, scanDir: string) {
-  return {
+async function nativeReview(root: string) {
+  const targetPath = join(root, "checkout");
+  const scanDir = join(root, "scan");
+  await writeFixture(
+    targetPath,
+    "node_modules/codec/package.json",
+    JSON.stringify({ name: "codec", version: "1.0.0" }),
+  );
+  const scan = {
     includeDependencies: true,
     mode: "standard",
     scope: ".",
@@ -623,23 +630,28 @@ function nativeReview(targetPath: string, scanDir: string) {
       },
     },
   };
+  const dir = join(scanDir, "dependency-review");
+  const index = join(dir, "index.json");
+  const signal = new AbortController().signal;
+  return { scan, dir, index, signal };
+}
+
+function codecArchive(ecosystem: string) {
+  return osvArchive({
+    id: "CVE-2099-1234",
+    affected: [{ package: { ecosystem, name: "codec" }, versions: ["1.0.0"] }],
+  });
 }
 
 test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
-  await using target = await scopedTemporaryDirectory("native-checkout-");
-  await using output = await scopedTemporaryDirectory("native-scan-");
-  const scan = nativeReview(target.path, output.path);
-  for (const [name, prefix] of [
-    ["codec", ""],
-    ["other", "excluded/"],
-  ] as const) {
-    await writeFixture(
-      target.path,
-      prefix + "node_modules/" + name + "/package.json",
-      JSON.stringify({ name, version: "1.0.0" }),
-    );
-  }
-  await writeJson(join(target.path, "package-lock.json"), {
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, dir, index, signal } = await nativeReview(root.path);
+  await writeFixture(
+    scan.targetPath,
+    "excluded/node_modules/other/package.json",
+    JSON.stringify({ name: "other", version: "1.0.0" }),
+  );
+  await writeJson(join(scan.targetPath, "package-lock.json"), {
     packages: { "node_modules/missing": { version: "1.0.0" } },
   });
   const request = mock(async () =>
@@ -669,7 +681,6 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
       },
     ),
   );
-  const signal = new AbortController().signal;
   for (const patch of [
     { mode: "deep" },
     { scope: "subdir" },
@@ -680,19 +691,15 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     ).rejects.toThrow();
   }
   expect(request).not.toHaveBeenCalled();
-  const dir = join(output.path, "dependency-review");
   async function start() {
     await prepareDependencyReview(scan, signal, request);
-    return readFile(join(dir, "index.json"), "utf8");
+    return readFile(index, "utf8");
   }
   const [first, joined] = await Promise.all([start(), start()]);
   expect(joined).toBe(first);
   expect(await start()).toBe(first);
   expect(request).toHaveBeenCalledTimes(1);
-  const saved = await readJson<{
-    index: { file: string; catalog: string }[];
-    inconclusiveFile: string;
-  }>(join(dir, "index.json"));
+  const saved = JSON.parse(first);
   expect(saved).toMatchObject({
     versions: 2,
     matched: 2,
@@ -721,32 +728,22 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   expect(row.entries[0].pins[0].locations).toEqual([
     "node_modules/codec/package.json",
   ]);
-  await using failed = await scopedTemporaryDirectory("native-failed-");
+  const failed = { ...scan, scanDir: join(root.path, "failed") };
   await prepareDependencyReview(
-    { ...scan, scanDir: failed.path },
+    failed,
     signal,
     async () => new Response(null, { status: 503 }),
   );
-  await prepareDependencyReview(
-    { ...scan, scanDir: failed.path },
-    signal,
-    request,
-  );
+  await prepareDependencyReview(failed, signal, request);
   expect(request).toHaveBeenCalledTimes(1);
   expect(
-    await readJson(join(failed.path, "dependency-review", "index.json")),
+    await readJson(join(failed.scanDir, "dependency-review", "index.json")),
   ).toMatchObject({ error: expect.stringContaining("503") });
 });
 
 test("canceling native dependency preparation leaves the scan ready to retry", async () => {
-  await using target = await scopedTemporaryDirectory("native-checkout-");
-  await using output = await scopedTemporaryDirectory("native-scan-");
-  const scan = nativeReview(target.path, output.path);
-  await writeFixture(
-    target.path,
-    "node_modules/codec/package.json",
-    JSON.stringify({ name: "codec", version: "1.0.0" }),
-  );
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, signal, index } = await nativeReview(root.path);
   const abort = new AbortController();
   const request = mock(async () => {
     abort.abort();
@@ -756,68 +753,40 @@ test("canceling native dependency preparation leaves the scan ready to retry", a
     prepareDependencyReview(scan, abort.signal, request),
   ).rejects.toThrow();
   expect(request).toHaveBeenCalledTimes(1);
-  expect(await readdir(output.path)).not.toContain("dependency-review");
-  const retry = async () =>
-    osvArchive({
-      id: "GHSA-example",
-      affected: [
-        { package: { ecosystem: "npm", name: "codec" }, versions: ["1.0.0"] },
-      ],
-    });
-  await prepareDependencyReview(scan, new AbortController().signal, retry);
-  expect(
-    await readJson(join(output.path, "dependency-review", "index.json")),
-  ).toMatchObject({ matched: 1 });
+  expect(await readdir(scan.scanDir)).not.toContain("dependency-review");
+  await prepareDependencyReview(scan, signal, async () => codecArchive("npm"));
+  expect(await readJson(index)).toMatchObject({ matched: 1 });
 });
 
 test("a native rejoin refuses an incomplete existing review without replacing it", async () => {
-  await using target = await scopedTemporaryDirectory("native-checkout-");
-  await using output = await scopedTemporaryDirectory("native-scan-");
-  const directory = join(output.path, "dependency-review");
-  await mkdir(directory);
-  const index = join(directory, "index.json");
-  await writeFile(index, "{");
-  const scan = nativeReview(target.path, output.path);
-  await expect(
-    prepareDependencyReview(scan, new AbortController().signal),
-  ).rejects.toThrow();
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, index, signal } = await nativeReview(root.path);
+  await writeFixture(scan.scanDir, "dependency-review/index.json", "{");
+  const request = mock(async () => codecArchive("npm"));
+  await expect(prepareDependencyReview(scan, signal, request)).rejects.toThrow(
+    SyntaxError,
+  );
+  expect(request).not.toHaveBeenCalled();
   expect(await readFile(index, "utf8")).toBe("{");
 });
 
 test.each(["PyPI", "npm"])(
   "a failed %s lookup keeps Desktop evidence for other ecosystems",
   async (failed) => {
-    await using target = await scopedTemporaryDirectory("native-checkout-");
-    await using output = await scopedTemporaryDirectory("native-scan-");
+    await using root = await scopedTemporaryDirectory("native-review-");
+    const { scan, dir, index, signal } = await nativeReview(root.path);
     await writeFixture(
-      target.path,
-      "node_modules/codec/package.json",
-      JSON.stringify({ name: "codec", version: "1.0.0" }),
-    );
-    await writeFixture(
-      target.path,
+      scan.targetPath,
       "site-packages/codec-1.0.0.dist-info/METADATA",
       "Name: codec\nVersion: 1.0.0\n",
     );
     const ecosystem = failed === "npm" ? "PyPI" : "npm";
-    const id = "CVE-2099-1234";
-    await prepareDependencyReview(
-      nativeReview(target.path, output.path),
-      new AbortController().signal,
-      async (url) =>
-        url.includes(`/${failed}/`)
-          ? new Response(null, { status: 503 })
-          : osvArchive({
-              id,
-              affected: [
-                { package: { ecosystem, name: "codec" }, versions: ["1.0.0"] },
-              ],
-            }),
+    await prepareDependencyReview(scan, signal, async (url) =>
+      url.includes(`/${failed}/`)
+        ? new Response(null, { status: 503 })
+        : codecArchive(ecosystem),
     );
-    const dir = join(output.path, "dependency-review");
-    const saved = await readJson<{ index: { file: string }[] }>(
-      join(dir, "index.json"),
-    );
+    const saved = await readJson<{ index: { file: string }[] }>(index);
     expect(saved).toMatchObject({
       versions: 2,
       matched: 1,
@@ -825,7 +794,7 @@ test.each(["PyPI", "npm"])(
       warnings: [expect.stringContaining(failed)],
     });
     expect(await readFile(join(dir, saved.index[0]!.file), "utf8")).toContain(
-      id,
+      "CVE-2099-1234",
     );
   },
 );

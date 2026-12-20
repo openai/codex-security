@@ -301,9 +301,8 @@ async function dependencyWarning(reader: Reader) {
   const unavailable =
     "Dependency advisory coverage is incomplete. The review index was unavailable.";
   try {
-    const file = reader.openFile(name);
-    if (!file) return unavailable;
-    const summary = asRecord(parseContractJson(await file.readAndClose()));
+    const bytes = await reader.openFile(name)?.readAndClose();
+    const summary = bytes && asRecord(parseContractJson(bytes));
     if (!summary) return unavailable;
     if (
       !Array.isArray(summary.index) ||
