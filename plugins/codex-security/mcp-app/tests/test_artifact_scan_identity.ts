@@ -1076,6 +1076,34 @@ for (const layout of ["parent", "worker"] as const)
     assert.deepEqual(result.recovered, result.normal);
   });
 
+for (const archived of [false, true])
+  for (const source of ["result", "checkpoint"])
+    test(`stopping skips an invalid worker duplicate in a ${source}, archived=${archived}`, async (t) => {
+      const { normal, recovered, recover } = await recoveryPair(t, "deep");
+      const current = await worker(recovered);
+      const target = archived
+        ? await worker(current, "attempts/attempt-1")
+        : current;
+      const valid = candidate("Valid");
+      const independent = candidate("Sibling", "other");
+      const draft = target.findingsDraft([
+        valid,
+        { ...valid, severity: "high" },
+        independent,
+      ]);
+      if (source === "result") await writeJson(target.findingsPath, draft);
+      else await target.checkpoint(draft);
+      await normal.writeFindings([valid, independent], { complete: true });
+      const result = await recover({
+        workers: [{ ...savedWorker(current.root), attempt: archived ? 2 : 1 }],
+      });
+      assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+        "Sibling",
+        "Valid",
+      ]);
+      assert.match(String(result.warnings), /Skipped malformed finding 2/);
+    });
+
 for (const [layout, update] of [
   ["parent", "omitted"],
   ["worker", "partial"],
