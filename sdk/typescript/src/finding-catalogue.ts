@@ -21,22 +21,24 @@ export function findingHistory(
   const leads = new Set(leadIds.map(root));
   const originalIds = new Set<string>();
   const identityKey = (finding: ComparisonFinding, identity: unknown) => {
-    const value = record(identity);
-    return value?.["anchor"]
-      ? JSON.stringify([
-          finding["ruleId"],
-          value["anchor"],
-          value["instance"] ?? "",
-        ])
-      : undefined;
+    const { anchor, instance } = record(identity) ?? {};
+    if (anchor)
+      return JSON.stringify([finding["ruleId"], anchor, instance ?? ""]);
   };
-  const byId = new Map<string, { issue: string; finding: ComparisonFinding }>();
+  type Row = {
+    issue: string;
+    id: string;
+    finding: ComparisonFinding;
+    sites?: ReturnType<typeof sourceSites>;
+  };
+  const byId = new Map<string, Row>();
+  const sites = (row: Row) => (row.sites ??= sourceSites(row.finding));
   for (const side of [before, after]) {
     for (const finding of side) {
       const id = findingIdentity(finding);
       if (id === undefined) continue;
       const issue = root(id);
-      byId.set(finding.occurrenceId, { issue, finding });
+      byId.set(finding.occurrenceId, { issue, id, finding });
       const provenance = record(finding["provenance"]);
       const corroborating = provenance?.["corroboratingLeads"];
       if (Array.isArray(corroborating) && corroborating.length)
@@ -58,30 +60,29 @@ export function findingHistory(
 
   // Cross-component comparison uses unique occurrence IDs as finding IDs.
   // Its saved groups are explicit matches, with no reused ID to disambiguate.
-  if (
-    leads.size &&
-    byId.entries().every(([id, row]) => findingIdentity(row.finding) === id)
-  )
-    leads.clear();
-
-  // A saved alias group may already span callers. If several of its
-  // IDs are present, a matching site alone cannot select the right one.
-  const active = Map.groupBy(byId.values(), ({ issue }) => issue);
+  const activeLead =
+    byId.values().some((row) => leads.has(row.issue)) &&
+    byId.entries().some(([id, row]) => id !== row.id);
   const ambiguous = new Set<string>();
-  for (const [issue, rows] of active)
-    if (
-      leads.has(issue) &&
-      rows.some(
-        ({ finding }) =>
-          findingIdentity(finding) !== findingIdentity(rows[0]!.finding),
-      )
-    )
-      ambiguous.add(issue);
+  if (activeLead) {
+    // Multiple active IDs in a saved lead group can represent distinct callers.
+    for (const [issue, rows] of Map.groupBy(byId.values(), (row) => row.issue))
+      if (leads.has(issue) && rows.some((row) => row.id !== rows[0]!.id))
+        ambiguous.add(issue);
+  }
 
+  // A model match can connect an ordinary issue to a lead. Show earlier
+  // sites separately before that decision, then infer ordinary recurrences.
+  function catalogueKey(id: string) {
+    const row = byId.get(id);
+    if (!row || ambiguous.has(row.issue)) return JSON.stringify(id);
+    return JSON.stringify(activeLead ? [row.issue, sites(row)] : [row.issue]);
+  }
   // A Standard reviewer can reuse an ID for a different caller. When a
   // confirmed match links that ID to a lead, infer recurrences only at the
   // same site. Explicit matches can still connect callers that moved.
   function issueKeys(matches: readonly string[][]) {
+    if (!activeLead) return catalogueKey;
     const linked = findingGroupRoots(
       matches
         .values()
@@ -93,26 +94,17 @@ export function findingHistory(
     return (id: string) => {
       const row = byId.get(id);
       if (!row) return JSON.stringify(id);
-      const { issue, finding } = row;
+      const { issue } = row;
       if (!sensitive.has(component(issue))) return JSON.stringify([issue]);
       // Never bridge two explicit caller decisions, even at the same
       // location. Two callers can have exchanged lines.
       return JSON.stringify(
-        confirmed.has(id) || ambiguous.has(issue)
-          ? id
-          : [findingIdentity(finding), sourceSites(finding)],
+        confirmed.has(id) || ambiguous.has(issue) ? id : [row.id, sites(row)],
       );
     };
   }
 
-  const issueKey = issueKeys([]);
-  // A match can make an ordinary identity site-sensitive too. Expose
-  // its earlier sites to the reviewer before asking for that decision.
-  const activeLead = active.keys().some((issue) => leads.has(issue));
-  const history = Map.groupBy(before, (finding) => {
-    const key = issueKey(finding.occurrenceId);
-    return activeLead ? JSON.stringify([key, sourceSites(finding)]) : key;
-  });
+  const history = Map.groupBy(before, (row) => catalogueKey(row.occurrenceId));
   const catalogue = new Map<string, readonly ComparisonFinding[]>();
   for (const occurrences of history.values()) {
     catalogue.set(occurrences.at(-1)!.occurrenceId, occurrences);

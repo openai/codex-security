@@ -124,34 +124,40 @@ export function occurrenceAliases(
   const leads = new Set(originals.map((row) => identities.root(identity(row))));
   for (const entry of entries.values())
     if (entry.lead) leads.add(identities.root(identity(entry)));
-  // A lead and a Standard finding can reuse an ID for different callers.
-  // Compare all root controls. Supporting evidence may vary between scans.
-  const locations = database.prepare(`
-    SELECT json_array(relative_path,start_line,coalesce(end_line,start_line),role) AS site,
-      role='root_control' AS control
-    FROM finding_locations WHERE occurrence_id=? ORDER BY site`);
   const first = new Map<string, string>();
-  const inferred = new FindingAliases();
   const callers = new Map<SiteIdentity, string>();
   for (const entry of entries.values()) {
     const id = identity(entry);
-    if (!leads.has(identities.root(id))) {
-      const prior = first.get(id);
-      if (prior === undefined) first.set(id, entry.id);
-      else aliases.link(prior, entry.id);
-      continue;
-    }
-    const sites = locations.all(entry.id);
-    const controls = sites.filter((row) => row.control);
+    if (leads.has(identities.root(id)))
+      callers.set(entry, aliases.root(entry.id));
+    else if (first.has(id)) aliases.link(first.get(id)!, entry.id);
+    else first.set(id, entry.id);
+  }
+  if (!callers.size) return aliases;
+
+  // Compare all root controls, ignoring differences in supporting evidence.
+  const ids = Array.from(callers.keys(), ({ id }) => id);
+  const locations = database.prepare(`
+    SELECT json_quote(occurrence_id) AS id,
+      json_array(relative_path,start_line,coalesce(end_line,start_line),role) AS site,
+      role='root_control' AS control
+    FROM finding_locations WHERE occurrence_id IN (SELECT value FROM json_each(?))
+    ORDER BY site`);
+  const sites = Map.groupBy(
+    iterateRows(locations, [JSON.stringify(ids)]),
+    (row) => JSON.parse(String(row.id)) as string,
+  );
+  const inferred = new FindingAliases();
+  const bySite = new Map<string, string>();
+  for (const [entry, caller] of callers) {
+    const rows = sites.get(entry.id) ?? [];
+    const controls = rows.filter((row) => row.control);
     const key = JSON.stringify([
-      id,
-      controls.length ? controls : sites,
-      "site",
+      identity(entry),
+      (controls.length ? controls : rows).map((row) => row.site),
     ]);
-    const caller = aliases.root(entry.id);
-    callers.set(entry, caller);
-    const prior = first.get(key);
-    if (prior === undefined) first.set(key, caller);
+    const prior = bySite.get(key);
+    if (prior === undefined) bySite.set(key, caller);
     else inferred.link(prior, caller);
   }
   // Callers can trade lines. Never infer a link that would collapse
