@@ -153,7 +153,6 @@ export function observeWorkers(
               review,
               warnings,
               superseded ? new Map(receiptPaths) : receiptPaths,
-              deadline,
             ),
           deadline,
           scan,
