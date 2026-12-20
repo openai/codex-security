@@ -131,7 +131,10 @@ export function selectWorkerCheckpoint(
       .sort();
   }
   const head = read(dir, path + "/checkpoint-head.json");
-  const files = names("checkpoints");
+  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
+  const files = names("checkpoints").filter(
+    (name) => !(name.startsWith(".") && name.endsWith(".tmp")),
+  );
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
@@ -169,13 +172,16 @@ export function selectWorkerCheckpoint(
     const saved = read(dir, path + "/checkpoints/" + file);
     if (!saved) return;
     const { data, ...entry } = saved;
+    // A missing head or a timestamp tie cannot establish selection.
+    const pending =
+      !head ||
+      (file !== name &&
+        BigInt(entry.observedAtNs) >= BigInt(head.observedAtNs));
     // An interrupted checkpoint has not yet been selected. Verify the
     // writer's compact JSON name or the raw byte digest used by legacy drafts.
     if (
       deadline &&
-      file !== name &&
-      head &&
-      BigInt(entry.observedAtNs) > BigInt(head.observedAtNs) &&
+      pending &&
       scanDraftCheckpointName(entry.value) !== file &&
       hash("sha256", data) + ".json" !== file
     )
@@ -186,7 +192,7 @@ export function selectWorkerCheckpoint(
         projected?.(entry.value))
     )
       claim = undefined;
-    return entry;
+    return { ...entry, ...(pending ? { pending } : {}) };
   }
   const checkpoint = name ? readCheckpoint(name) : undefined;
   if (name && !checkpoint) return;
@@ -231,26 +237,20 @@ export function selectWorkerCheckpoint(
     observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
   }
   if (!checkpoint && !result) return {};
-  const priorDrafts: (NonNullable<typeof checkpoint> & {
-    pending?: boolean;
-  })[] = [];
+  const priorDrafts: NonNullable<typeof checkpoint>[] = [];
   for (const file of files) {
     if (file === name) continue;
     const prior = readCheckpoint(file);
+    if (!prior || !checkpoint || prior.value.scanId !== checkpoint.value.scanId)
+      return;
+    const newer =
+      head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs);
     if (
-      !prior ||
-      !checkpoint ||
-      prior.value.scanId !== checkpoint.value.scanId ||
-      (!head && !deadline) ||
-      (!deadline && !included(prior.value, checkpoint.value))
+      !deadline &&
+      (!head || newer || !included(prior.value, checkpoint.value))
     )
       return;
-    // A deadline can interrupt publication between writing a checkpoint
-    // and advancing the head. Only replay that observation as pending work.
-    const pending =
-      !!head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs);
-    if (pending && !deadline) return;
-    priorDrafts.push({ ...prior, pending });
+    priorDrafts.push(prior);
     observe(prior);
   }
   // Keep the raw digest and stale checks above, then replay only proven claims.
@@ -271,18 +271,26 @@ export function selectWorkerCheckpoint(
         ...checkpoint,
         observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
       });
-    // Replaying a copy of the selected head can erase later pending work.
-    if (result && (stale || !priorDrafts.some((item) => item.pending)))
+    // A copy of the selected checkpoint is the same decision. Replaying
+    // it at a later timestamp can erase work saved after head selection.
+    if (result && (!head || stale || !priorDrafts.some((item) => item.pending)))
       priorDrafts.push(result);
+
     if (
       priorDrafts.length > 1 ||
+      priorDrafts[0]?.pending ||
       (current.value.complete !== undefined &&
         typeof current.value.complete !== "boolean")
     ) {
-      const sorted = priorDrafts.toSorted((a, b) =>
-        Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
+      // Apply the selected head first on ties so pending work stays additive.
+      const sorted = priorDrafts.toSorted(
+        (a, b) =>
+          Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)) ||
+          Number(!!a.pending) - Number(!!b.pending),
       );
-      current = sorted.findLast((draft) => !draft.pending)!;
+      // A pending observation can add findings without replacing the
+      // selected payload or its threat model. A first write has no head.
+      current = sorted.findLast((draft) => !draft.pending) ?? sorted.at(-1)!;
       history = deadlineHistory(sorted, warnings);
     }
   }

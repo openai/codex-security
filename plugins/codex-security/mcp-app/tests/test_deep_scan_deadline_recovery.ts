@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, utimes, writeFile } from "node:fs/promises";
+import { readdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -418,6 +418,33 @@ test("an anonymous surface cannot overwrite an explicit ID in another checkpoint
   assert.equal(b.updates[0].id, generated);
 });
 
+test("an out-of-scope terminal revision cannot replace the selected finding", async () => {
+  const { deadlineHistory, readWorkerDraft } = await importSource(
+    "src/workbench/deep-worker-history.ts",
+  );
+  const earlier = finding("same", "src/file.ts");
+  const outside = finding("same", "elsewhere.ts");
+  const history = deadlineHistory(
+    [earlier, outside].map((report, index) => ({
+      path: String(index),
+      value: { scanId, findings: [report], complete: !!index, reviewState: {} },
+    })),
+    [],
+  );
+  const scan = { mode: "deep", scope: "src", recipe_json: null };
+  const draft = readWorkerDraft(
+    {},
+    history,
+    (review: unknown) => review,
+    true,
+    scan,
+  );
+  const { registeredFindings } = await importSource(
+    "src/workbench/completion-binding.ts",
+  );
+  assert.deepEqual(registeredFindings(scan, draft.findings), [earlier]);
+});
+
 test("a generated or later surface cannot claim a missing task link", async () => {
   const { deadlineHistory, readWorkerDraft } = await importSource(
     "src/workbench/deep-worker-history.ts",
@@ -587,8 +614,18 @@ test(
       reason: "Third party",
     };
     await w.checkpoint([finding("saved", "fixture.py")], {
-      openQuestions: [question, "Which hosts?"],
-      explicitExclusions: [exclusion, { pattern: "test", reason: "Fixtures" }],
+      openQuestions: [
+        { ...question, question: "Which paths?" },
+        "Which hosts?",
+      ],
+      explicitExclusions: [
+        { ...exclusion, reason: "Generated" },
+        { pattern: "test", reason: "Fixtures" },
+      ],
+    });
+    await w.checkpoint([], {
+      openQuestions: [question],
+      explicitExclusions: [exclusion],
     });
     const { findings, review } = await f.finish();
     assert.deepEqual(
@@ -605,6 +642,55 @@ test(
       id: w.id + "/dep",
     });
     assert.ok(review.explicitExclusions[1].id.startsWith(w.id + "/saved-"));
+  },
+);
+
+test(
+  "Malformed terminal reviews cannot supersede a checkpoint",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    for (const [index, coverage] of [null, { surfaces: "invalid" }].entries()) {
+      const name = "saved-" + index;
+      const w = await f.worker(name);
+      await w.checkpoint([finding(name, "fixture.py")]);
+      await w.result(true, [], coverage);
+    }
+    const { findings, warnings } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "saved-0",
+      "saved-1",
+    ]);
+    assert.ok(warnings.some((text) => text.includes("Invalid worker review")));
+  },
+);
+
+test(
+  "A generic closure cannot withdraw reports or tasks sharing a candidate task ID",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("pending");
+    for (const candidateId of ["first", "second"])
+      await w.checkpoint([candidate(candidateId)], {
+        deferred: [{ id: "gap", candidateId, reason: "Review " + candidateId }],
+      });
+    await w.result(true, [], {
+      resolvedDeferred: [{ id: "gap", reason: "Done" }],
+    });
+    const { findings, review } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "first",
+      "second",
+    ]);
+    assert.deepEqual(
+      review.deferred
+        .filter((row: { candidateId?: string }) => row.candidateId)
+        .map((row: { id: string }) => row.id)
+        .sort(),
+      [w.id + "/gap", w.id + "/gap-2"],
+    );
+    assert.equal(review.resolvedDeferred?.length ?? 0, 0);
   },
 );
 
@@ -1057,9 +1143,13 @@ for (const reduced of [true, false]) {
         scanId: w.scanId,
         complete: reduced,
         findings: [candidate("earlier")],
+        threatModel: { summary: "Selected model" },
         reviewState: {
           surfaces: [decision("closed"), decision("unverified")],
           deferred: [{ id: "verify", reason: "Verify the selected caller." }],
+          resolvedDeferred: reduced
+            ? [{ id: "follow-up", reason: "Finished the generic task." }]
+            : [],
         },
       };
       await writeWorkerCheckpoint(w.output, JSON.stringify(selected));
@@ -1069,6 +1159,7 @@ for (const reduced of [true, false]) {
         scanId: w.scanId,
         complete: true,
         findings: ["pending", "closed", "unverified"].map(candidate),
+        threatModel: { summary: "Pending model" },
         reviewState: {
           surfaces: [
             decision("earlier"),
@@ -1100,6 +1191,7 @@ for (const reduced of [true, false]) {
       );
       const bytes = await readFile(path);
       await writeFile(path, JSON.stringify({ ...pending, findings: [] }));
+      if (!reduced) await utimes(path, 100, 100);
       await assert.rejects(f.finish(), /saved Deep Scan state/);
       await writeFile(path, bytes);
       if (reduced) {
@@ -1109,7 +1201,8 @@ for (const reduced of [true, false]) {
         await utimes(result, 101, 101);
         await utimes(path, 101, 101);
       }
-      const { findings, review } = await f.finish();
+      const { findings, review, threatModel } = await f.finish();
+      assert.equal(threatModel.summary, "Selected model");
       assert.deepEqual(
         findings.map((item) => item.identity.anchor).sort(),
         reduced
@@ -1130,13 +1223,91 @@ for (const reduced of [true, false]) {
           ],
         ),
       );
-      assert.ok(
-        review.deferred.some(
-          (row: { reason: string }) => row.reason === "Check impact.",
-        ),
+      // The candidate can reuse the name of a closed generic task.
+      const task = review.deferred.find(
+        (row: { reason: string }) => row.reason === "Check impact.",
       );
+      assert.equal(task.id, w.id + (reduced ? "/follow-up-2" : "/follow-up"));
+      if (reduced)
+        assert.equal(review.resolvedDeferred[0].id, w.id + "/follow-up");
       assert.equal(decisions.get("closed"), "rejected");
       assert.equal(decisions.get("earlier"), "needs_follow_up");
+    },
+  );
+}
+
+test(
+  "A worker interrupted during an atomic checkpoint write retains the previous draft",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("interrupted");
+    await w.checkpoint([finding("earlier", "fixture.py")]);
+    await writePrivateFile(
+      join(w.output, "checkpoints", ".interrupted.tmp"),
+      '{"scanId":',
+    );
+    const { findings } = await f.finish();
+    assert.deepEqual(
+      findings.map((row) => row.identity.anchor),
+      ["earlier"],
+    );
+  },
+);
+
+for (const selected of [true, false]) {
+  test(
+    `Interrupted worker observations retain independent findings ${selected ? "without reversing the selected decisions" : "before a head is selected"}`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, selected);
+      const w = await f.worker("interrupted");
+      const rejected = (candidateId: string) => ({
+        ...apiSurface("rejected", []),
+        candidateId,
+      });
+      if (selected) {
+        await w.result(true, [candidate("approved")], {
+          surfaces: [rejected("withdrawn")],
+        });
+        await utimes(join(w.output, "result.json"), 1, 1);
+        // A later partial observation does not have to repeat decisions.
+        await w.checkpoint([candidate("middle")]);
+        await utimes(join(w.output, "checkpoint-head.json"), 2, 2);
+      }
+      const { saveScanDraftCheckpoint } = await importSource(
+        "src/artifact-scan-draft.ts",
+      );
+      const raw = (ids: string[], rejections: string[]) =>
+        saveScanDraftCheckpoint(
+          { root: w.output, layout: "worker" },
+          {
+            scanId: w.scanId,
+            complete: true,
+            findings: ids.map(candidate),
+            reviewState: {
+              surfaces: rejections.map(rejected),
+              deferred: [],
+              explicitExclusions: [],
+            },
+          },
+          false,
+        );
+      await raw(["first"], selected ? ["approved"] : []);
+      if (selected) {
+        // Rapid writes can tie even with nanosecond file timestamps.
+        const dir = join(w.output, "checkpoints");
+        for (const name of await readdir(dir))
+          await utimes(join(dir, name), 2, 2);
+      }
+      await raw(selected ? ["withdrawn", "second"] : ["second"], []);
+      const { findings } = await f.finish();
+      assert.deepEqual(
+        findings.map((row) => row.identity.anchor).sort(),
+        selected
+          ? ["approved", "first", "middle", "parent", "second"]
+          : ["first", "second"],
+      );
     },
   );
 }
