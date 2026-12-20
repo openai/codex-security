@@ -120,9 +120,8 @@ export function observeWorkers(
           saved,
           warnings,
           deadline,
-          archived
-            ? row.status === "canceled"
-            : row.status !== "succeeded" && !row.resultManifestPath,
+          // Only the live attempt can own the accepted result.
+          archived || (row.status !== "succeeded" && !row.resultManifestPath),
         );
         if (!evidence) return;
         const { payload, hasResult, model } = evidence;

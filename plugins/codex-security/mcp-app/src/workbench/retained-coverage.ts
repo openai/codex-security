@@ -357,7 +357,6 @@ export function observeDrafts(
     reducer: boolean;
     proof?: string;
     unfinished?: boolean;
-    canceled?: boolean;
   }[],
   previous?: CheckpointSelection,
 ) {
@@ -415,7 +414,7 @@ export function observeDrafts(
             continue;
           if (!reducer && name === "result.json") {
             if (
-              (location === owner ? unfinished : input.canceled) &&
+              (location !== owner || unfinished) &&
               !previous?.frozenSourceDigests[path] &&
               truncatedWorkerResult(file.data)
             ) {
@@ -661,7 +660,6 @@ export function savedInputs(
         attempt: worker.attempt,
         accepted: worker.status === "succeeded" && !!result,
         unfinished: worker.status !== "succeeded" && !result,
-        canceled: worker.status === "canceled",
       };
     });
   const reducer = selectReducer(
