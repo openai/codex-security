@@ -362,7 +362,7 @@ export function observeDrafts(
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
-  const interrupted = new Set<string>();
+  const interruptedAttempts = new Map<string, string[]>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -418,7 +418,9 @@ export function observeDrafts(
               !previous?.frozenSourceDigests[path] &&
               truncatedWorkerResult(file.data)
             ) {
-              interrupted.add(location);
+              const attempts = interruptedAttempts.get(owner);
+              if (attempts) attempts.push(location);
+              else interruptedAttempts.set(owner, [location]);
               continue;
             }
             if (names.length && error instanceof SyntaxError) continue;
@@ -494,11 +496,7 @@ export function observeDrafts(
     return {
       ...files,
       heads,
-      interrupted,
-      interruptedAttempts: Map.groupBy(
-        interrupted,
-        (location) => directories.get(location)!.path,
-      ),
+      interruptedAttempts,
       canonicalFiles,
       identity: root.verify(),
     };
@@ -973,7 +971,7 @@ export async function captureSavedResults(
         recoverParentFindings:
           !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
-        skipWorkerResult: before.interrupted.has(path),
+        skipWorkerResult: interrupted.includes(path),
         includePaths,
         filePaths,
         excludePaths,
