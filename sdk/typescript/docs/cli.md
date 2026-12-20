@@ -3294,7 +3294,15 @@ an already-fixed decision with a verification note for the exact Git commit
 scanned. The sealed review must cover all affected locations in that commit.
 Excluded paths and uncertain matches remain `unknown`. Deferred work, a dirty
 snapshot, missing Git objects or older records without verification evidence
-leave an otherwise covered absence `not_observed`.
+leave an otherwise covered absence `not_observed`. This also applies if the
+commit removed an affected file or if the run only imported or investigated
+supplied leads or used mock data. Verification does not carry over to a
+descendant commit, even if the files are unchanged. To verify a later commit,
+use the plugin's `set_codex_security_finding_triage` tool with
+`closeReason: "already_fixed"`, its full commit ID in `fixedRevision`, and a
+`note` describing how you checked the fix there. Older inline reviews may lack
+the saved follow-up state needed to establish coverage. Run a fresh scan in
+that case.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high

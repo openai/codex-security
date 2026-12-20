@@ -148,7 +148,7 @@ For file-authored drafts, put `reviewState` inside `scan` in the unsealed manife
 
 A reviewer can close an occurrence with `set_codex_security_finding_triage` using `closeReason: "already_fixed"`. To record a verified fix, include the full 40- or 64-digit hexadecimal commit ID in `fixedRevision` and describe the verification in `note`. Reopening clears the current revision and preserves the recorded decision.
 
-A comparison reports an absent finding as `resolved` only when every earlier occurrence has verification for the exact commit scanned. The later scan must have covered every location in the committed tree, with no affected review deferred. A deferred task without paths can affect any finding. Comparisons use the registration's frozen diff inventory and the final review tied to the sealed manifest. Older decisions and scans without this evidence remain readable.
+A comparison reports an absent finding as `resolved` only when every earlier occurrence has verification for the exact commit scanned. The later scan must have covered every location in the committed tree, with no affected review deferred. A deferred task without paths or a follow-up surface without a linked task can affect any finding. Imports, mock scans and reviews limited to supplied leads cannot establish source coverage. Comparisons use the registration's frozen diff inventory and the final review tied to the sealed manifest. Verification does not carry over to a descendant commit, even if the files are identical. Record a fresh verification for the scanned commit. A deleted location cannot demonstrate review of that file. Legacy decisions and scans without sufficient evidence remain readable and cannot establish resolution.
 
 ### Scan modes and inventory
 

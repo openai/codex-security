@@ -6,7 +6,9 @@ import {
   deferredFields,
   finalizedReview,
   manifestBound,
+  unlinkedFollowUp,
 } from "./scan-manifest";
+import { leadsOnly, parseRecipe } from "./scan-metadata";
 import { cleanWorktreeDigest, sourceForScan } from "./scan-source";
 import { findingPathMatcher } from "../finding-scope";
 import {
@@ -139,6 +141,12 @@ function verifiedPaths(database: DatabaseSync, after: Scan, scope: Scope) {
   const seal = scope.sealed;
   if (!seal || seal.scan.status !== "completed") return;
   const row = completionScan(database, after.id);
+  if (
+    row.launch_kind !== "scan" ||
+    seal.scan.scope.validationMode === "custom_pending" ||
+    (row.recipe_json && leadsOnly(parseRecipe(String(row.recipe_json))))
+  )
+    return;
   if (after.mode === "diff") {
     if (
       (row.diff_target_kind !== "commit" && row.diff_target_kind !== "range") ||
@@ -150,10 +158,14 @@ function verifiedPaths(database: DatabaseSync, after: Scan, scope: Scope) {
   if (!manifestBound(row, seal.scan) || seal.mode !== expectedCoverageMode(row))
     return;
   const count = seal.scan.review?.deferredCount;
-  const { deferredReview } = deferredFields(
-    seal.coverage ?? finalizedReview(row) ?? seal.scan.reviewState,
-    count,
-  );
+  const saved = finalizedReview(row);
+  if (
+    seal.coverage
+      ? unlinkedFollowUp(seal.coverage)
+      : saved?.unlinkedFollowUp !== false
+  )
+    return;
+  const { deferredReview } = deferredFields(seal.coverage ?? saved, count);
   if (
     !deferredReview ||
     (count !== undefined && count !== deferredReview.length)
@@ -295,7 +307,7 @@ export function comparisonResult(
     else {
       status = "not_observed";
       item.reason =
-        "Not observed in the later scan; remediation has not been verified.";
+        "The later scan did not report this finding. Resolution requires a verified fix and sealed coverage at the scanned commit.";
     }
     for (const [side, entries] of Object.entries({ before, after })) {
       if (entries.length === 1) item[side + "OccurrenceId"] = entries[0].id;

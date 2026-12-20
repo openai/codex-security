@@ -38,6 +38,14 @@ function savedRecipe(database: DatabaseSync, scanId: string, running = false) {
   };
 }
 
+export function leadsOnly(recipe: Record<string, unknown>) {
+  return (
+    Array.isArray(recipe.leadSources) &&
+    recipe.leadSources.length > 0 &&
+    !recipe.leadSources.includes("dependencies")
+  );
+}
+
 export function parseRecipe(saved: string) {
   let recipe: unknown;
   try {

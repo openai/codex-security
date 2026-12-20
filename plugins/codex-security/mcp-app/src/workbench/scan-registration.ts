@@ -20,6 +20,7 @@ import { withWorkbenchDatabase } from "./database";
 import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { captureTarget, selectedDiff } from "./registration-target";
+import { leadsOnly } from "./scan-metadata";
 import { scanContract } from "./scan-contract";
 import { recheckScanTarget, retryScanStart } from "./scan-start";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
@@ -283,10 +284,6 @@ function register(
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
   const standard = kind === "scan" && mode === "standard";
-  const leadsOnly =
-    Array.isArray(recipe.leadSources) &&
-    recipe.leadSources.length > 0 &&
-    !recipe.leadSources.includes("dependencies");
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
@@ -353,7 +350,7 @@ function register(
           surface,
           packageVersion,
           hosted,
-          leadsOnly,
+          leadsOnly: leadsOnly(recipe),
         },
       });
       db.prepare(

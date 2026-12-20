@@ -595,14 +595,29 @@ test(
       name: string,
       deferred?: string[],
       diff?: "refs" | "working_tree",
+      followUp = false,
     ) {
       const { scanDir, scanId, manifest } = await registerDraft(name, diff);
       await writeJson(join(scanDir, "findings.json"), { findings: [] });
       const draft = await readJson(manifest);
       draft.scan.reviewState.explicitExclusions = [];
+      if (followUp)
+        draft.scan.reviewState.surfaces = [
+          {
+            id: "boundary",
+            label: "Boundary",
+            disposition: "needs_follow_up",
+            receiptRefs: [],
+          },
+        ];
       if (deferred)
         draft.scan.reviewState.deferred = [
-          { id: "pending", reason: "Review pending", paths: deferred },
+          {
+            id: "pending",
+            reason: "Review pending",
+            paths: deferred,
+            ...(followUp && { surfaceIds: ["boundary"] }),
+          },
         ];
       await writeJson(manifest, draft);
       await command("complete-scan", { scanId });
@@ -631,6 +646,27 @@ test(
       "not_observed",
     );
     assert.equal(await compare(await finish("unscoped", [])), "not_observed");
+    assert.equal(
+      await compare(await finish("pending", undefined, undefined, true)),
+      "not_observed",
+    );
+    assert.equal(
+      await compare(await finish("unrelated", ["other.py"], undefined, true)),
+      "resolved",
+    );
+    const setKind = db.prepare("UPDATE scans SET launch_kind=? WHERE id=?");
+    for (const kind of ["mock", "import"]) {
+      setKind.run(kind, afterScanId);
+      assert.equal(await compare(), "not_observed", kind);
+    }
+    setKind.run("scan", afterScanId);
+    db.prepare(
+      "UPDATE scans SET recipe_json=json_set(recipe_json,'$.leadSources',json_array('sarif')) WHERE id=?",
+    ).run(afterScanId);
+    assert.equal(await compare(), "not_observed");
+    db.prepare(
+      "UPDATE scans SET recipe_json=json_remove(recipe_json,'$.leadSources') WHERE id=?",
+    ).run(afterScanId);
     const range = await finish("range", undefined, "refs");
     assert.equal(await compare(range), "resolved");
     site.run(occurrenceId, "unreviewed.py", 1);
@@ -669,10 +705,22 @@ test(
       1,
     );
     await verify(revision);
+    commit("--allow-empty", "-qm", "descendant");
+    const descendant = await finish("descendant");
+    assert.equal(await compare(descendant), "not_observed");
+    await verify(git("rev-parse", "HEAD").trim());
+    assert.equal(await compare(descendant), "resolved");
     await writeFile(join(targetPath, "fixture.py"), "local edits\n");
     assert.equal(await compare(await finish("dirty")), "not_observed");
     assert.equal(
       await compare(await finish("working", undefined, "working_tree")),
+      "not_observed",
+    );
+    git("rm", "-f", "fixture.py");
+    commit("-qm", "remove affected file");
+    await verify(git("rev-parse", "HEAD").trim());
+    assert.equal(
+      await compare(await finish("deletion", undefined, "refs")),
       "not_observed",
     );
   },
