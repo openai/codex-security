@@ -208,6 +208,7 @@ const distModules = [
   "lead-review",
   "lead-team",
   "lead-tools",
+  "legacy-timestamp",
   "locked-node",
   "locked-packages",
   "linear",
