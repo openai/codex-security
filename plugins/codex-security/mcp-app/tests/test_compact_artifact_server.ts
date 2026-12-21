@@ -846,6 +846,41 @@ test("dismissing a finding titled in another script does not hide the next one",
   );
 });
 
+test("a final draft can resolve a task from an overlapping progress save", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const draft = { scanId, handoffClaimToken, findings: [] };
+  const review = { surfaces: [], explicitExclusions: [] };
+  const id = "check-caller";
+  const [progress, final] = await Promise.all([
+    tools.call(recordDraft, {
+      ...draft,
+      complete: false,
+      reviewState: { ...review, deferred: [{ id, reason: "Review caller." }] },
+    }),
+    tools.call(recordDraft, {
+      ...draft,
+      complete: true,
+      reviewState: {
+        ...review,
+        deferred: [],
+        resolvedDeferred: [{ id, reason: "Verified caller checks access." }],
+      },
+    }),
+  ]);
+  assert.equal(progress.complete, false);
+  assert.equal(typeof progress.nextStep, "string");
+  assert.equal(final.complete, true);
+  assert.equal(final.nextStep, undefined);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -980,6 +1015,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   ]);
   assert.deepEqual(drafted, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     deferredCount: 3,

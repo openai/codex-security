@@ -80,6 +80,12 @@
 - support parallel Daybreak npm releases ([#4002](https://github.com/openai/codex-security/pull/4002))
 - expose missing usage in session callback types ([#4158](https://github.com/openai/codex-security/pull/4158))
 - share the streamed Codex client across eval harnesses ([#4162](https://github.com/openai/codex-security/pull/4162))
+- check unused TypeScript declarations in the Action and MCP app ([#4163](https://github.com/openai/codex-security/pull/4163))
+- share XML byte-order detection with the SDK ([#4164](https://github.com/openai/codex-security/pull/4164))
+- narrow optional project settings after validation ([#4176](https://github.com/openai/codex-security/pull/4176))
+- share verification of investigation assessments ([#4180](https://github.com/openai/codex-security/pull/4180))
+- derive results and refusals from the saved schema ([#4175](https://github.com/openai/codex-security/pull/4175))
+- serialize overlapping draft saves for the same scan ([#4182](https://github.com/openai/codex-security/pull/4182))
 
 </details>
 
