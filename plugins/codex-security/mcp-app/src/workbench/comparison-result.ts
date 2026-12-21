@@ -213,20 +213,6 @@ export function comparisonResult(
   scope: Scope,
 ) {
   const registered = registeredSelection(database, after);
-  let verify: ReturnType<typeof verifiedPaths> | null = null;
-  function resolved(rows: Occurrence[]) {
-    if (
-      !rows.every((row) => fixed(row) && row.fixedRevision === after.revision)
-    )
-      return false;
-    try {
-      if (verify === null) verify = verifiedPaths(database, after, scope);
-      return !!verify && rows.every((row) => row.paths.every(verify!));
-    } catch {
-      // An unavailable checkout or missing Git object cannot prove a fix.
-      return false;
-    }
-  }
   const aliases = confirmedAliases(database, [
     ...previous.keys(),
     ...current.keys(),
@@ -271,6 +257,22 @@ export function comparisonResult(
     reopened: 0,
     unknown: 0,
   };
+  let verification: ReturnType<typeof verifiedPaths> | null = null;
+  function resolved(rows: Occurrence[]) {
+    if (
+      !rows.every((row) => fixed(row) && row.fixedRevision === after.revision)
+    )
+      return false;
+    try {
+      if (verification === null)
+        verification = verifiedPaths(database, after, scope);
+      const verify = verification;
+      return !!verify && rows.every((row) => row.paths.every(verify));
+    } catch {
+      // An unavailable checkout or missing Git object cannot prove a fix.
+      return false;
+    }
+  }
   const findings = ordered.map(({ before, after, reasons }) => {
     const rows = after.length ? after : before;
     const selected = rows.reduce((a, b) =>
