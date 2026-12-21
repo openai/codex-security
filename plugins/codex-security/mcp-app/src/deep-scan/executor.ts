@@ -767,8 +767,7 @@ function workerSubagentConfig(
   };
 }
 
-/** Build the permission profile shared by Deep Scan workers and native sandbox tests. */
-export function workerPermissionProfile(
+function workerPermissionProfile(
   sandbox: DeepWorkerParentSandbox,
   workerUsageDirectory?: string,
 ) {
