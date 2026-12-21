@@ -181,7 +181,12 @@ async function catalogProgram(
 async function readWorkspaceCatalog(
   request: AppServerRequest,
   { cwd, model, onWarning, environment, config }: ScanCyberAccessOptions,
-  route: { apiKey?: string; url?: string; masked: boolean },
+  route: {
+    apiKey?: string;
+    url?: string;
+    masked: boolean;
+    privateRoute: boolean;
+  },
 ) {
   const { apiKey, masked } = route;
   const response = await request("config/read", { cwd, includeLayers: masked });
@@ -244,7 +249,7 @@ async function readWorkspaceCatalog(
   const catalogUrl = required ? nativeUrl : (route.url ?? nativeUrl);
   if (!apiKey) {
     // A private provider URL cannot be passed through app-server argv.
-    if (!catalogFile && catalogUrl !== nativeUrl)
+    if (!catalogFile && (route.privateRoute || catalogUrl !== nativeUrl))
       return { program: fallbackProgram(model, onWarning) };
     return { model, catalogFile };
   }
@@ -382,14 +387,17 @@ export async function resolveScanCyberAccessProgram(
       ? [...policyOverrides, `model_catalog_json=${inlineToml(policyCatalog)}`]
       : policyOverrides;
     const workspace = await probe(overrides, (request) =>
-      readWorkspaceCatalog(request, options, { apiKey, url, masked }),
+      readWorkspaceCatalog(request, options, {
+        apiKey,
+        url,
+        masked,
+        privateRoute,
+      }),
     );
     if ("program" in workspace) return workspace.program;
     const readProgram = (request: AppServerRequest) =>
       catalogProgram(workspace.model, request, options.onWarning);
     if ("catalogFile" in workspace) {
-      if (privateRoute && !workspace.catalogFile)
-        return fallbackProgram(workspace.model, options.onWarning);
       if (workspace.catalogFile)
         policyOverrides.push(
           `model_catalog_json=${inlineToml(workspace.catalogFile)}`,
