@@ -20,6 +20,8 @@ type RestorationIdentity = readonly [
 export type ParsedFinding = Partial<Finding> &
   Pick<Finding, "ruleId" | "title" | "locations" | "severity" | "provenance">;
 
+export type CitedFinding = Pick<ParsedFinding, "locations" | "codeEvidence">;
+
 /** The SDK-facing parts of the bundled helpers. The plugin checks its exports against this interface. */
 export interface ContractHelpers {
   preserveProfilePaths(env: NodeJS.ProcessEnv): void;
@@ -64,6 +66,10 @@ export interface ContractHelpers {
     contents: Uint8Array,
   ): Promise<void>;
   parseCurrentFindings(input: unknown): ParsedFinding[];
+  sourceReferenceWarnings(
+    root: string,
+    findings: readonly CitedFinding[] | ReadonlyMap<number, CitedFinding>,
+  ): Promise<string[]>;
   chainReferences(finding: ParsedFinding): readonly object[];
   parseCanonicalScanDraft(input: {
     scanId?: string;
@@ -76,6 +82,7 @@ export interface ContractHelpers {
     cwd: string,
     roots: readonly string[],
   ): (path: string) => string | null;
+  decodePosixBytes(bytes: Buffer): string;
   inventoryToolPath(
     path: string,
     cwd: string,

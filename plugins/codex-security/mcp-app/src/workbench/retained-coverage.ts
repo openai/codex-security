@@ -9,6 +9,7 @@ import {
   buildFindings,
   closesCandidate,
   findingCandidateId,
+  normalizeDeferred,
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
@@ -20,10 +21,7 @@ import {
   portableRelativePath,
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
-import {
-  coverageReceiptComponents,
-  recordReceiptPath,
-} from "../coverage-publication";
+import { receiptChecker } from "../coverage-publication";
 import type { FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
 import type { FindingScope } from "../scan-finalization";
@@ -81,19 +79,6 @@ function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
     while (ids.has("discarded-finding-" + index)) index++;
     deferred.push({ id: "discarded-finding-" + index++, reason });
   }
-}
-
-function receiptChecker(root: ReturnType<typeof openScanReadRoot>) {
-  const paths = new Map<string, string>();
-  return (ref: unknown) => {
-    if (typeof ref !== "string") throw new Error("expected a string");
-    const name = coverageReceiptComponents(ref).join("/");
-    if (!name.startsWith("artifacts/"))
-      throw new Error("expected a file under artifacts/");
-    if (!root.hasFile(name)) throw new Error("missing scan artifact");
-    recordReceiptPath(paths, name);
-    return name;
-  };
 }
 
 // Salvage individual rows independently. A missing receipt can never support
@@ -181,6 +166,11 @@ export function recoverUnsealedCoverage(
         saved.push(row);
       }
     }
+    // Older files can record a pending review by reason alone. Apply the
+    // draft writer's identity rules after unsafe rows have been removed.
+    const pending = coverage.deferred;
+    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
+      coverage.deferred = normalizeDeferred(pending);
     deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
@@ -362,7 +352,7 @@ export function observeDrafts(
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
-  const interrupted = new Set<string>();
+  const interruptedAttempts = new Map<string, string[]>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -414,12 +404,13 @@ export function observeDrafts(
             continue;
           if (!reducer && name === "result.json") {
             if (
-              location === owner &&
-              unfinished &&
+              (location !== owner || unfinished) &&
               !previous?.frozenSourceDigests[path] &&
               truncatedWorkerResult(file.data)
             ) {
-              interrupted.add(owner);
+              const attempts = interruptedAttempts.get(owner);
+              if (attempts) attempts.push(location);
+              else interruptedAttempts.set(owner, [location]);
               continue;
             }
             if (names.length && error instanceof SyntaxError) continue;
@@ -495,7 +486,7 @@ export function observeDrafts(
     return {
       ...files,
       heads,
-      interrupted,
+      interruptedAttempts,
       canonicalFiles,
       identity: root.verify(),
     };
@@ -773,8 +764,9 @@ export async function captureSavedResults(
     scanMode === "diff" && stopped && findingScope && "has" in findingScope
       ? findingScope
       : undefined;
-  // Check each stopped candidate before reconciliation can hide an
-  // out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  // Check each stopped candidate before reconciliation can hide a malformed
+  // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings } as FindingsDocument;
@@ -788,8 +780,8 @@ export async function captureSavedResults(
     document.findings = draft.findings;
     discarded.push(...skipped);
   }
-  function prepareStoppedDraft(draft: CanonicalDraft, pending: boolean) {
-    if (pending) {
+  function prepareSavedDraft(draft: CanonicalDraft, pending: boolean) {
+    if (pending && stopped && scanMode !== "diff") {
       const { findings } = draft;
       draft.findings = inScope(findings);
       const warning = "Skipped out-of-scope finding from a saved checkpoint.";
@@ -807,6 +799,7 @@ export async function captureSavedResults(
     )
       return;
     const root = openScanReadRoot(dir);
+    const reopened = new Set<string>();
     try {
       const checkedReceipt = receiptChecker(root);
       for (const row of surfaces)
@@ -814,8 +807,12 @@ export async function captureSavedResults(
           try {
             checkedReceipt(ref);
           } catch {
-            if (closesCandidate(row)) row.disposition = "needs_follow_up";
+            if (!closesCandidate(row)) continue;
+            if (typeof row.candidateId === "string")
+              reopened.add(row.candidateId);
+            row.disposition = "needs_follow_up";
           }
+      return reopened;
     } finally {
       root.close();
     }
@@ -947,24 +944,27 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
-    if (before.interrupted.has(path))
+    const interrupted = before.interruptedAttempts.get(path) ?? [];
+    for (const path of interrupted)
       warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+    const checkDecisions = id
+      ? stopped && scanMode === "deep"
+      : scanMode === "standard" || scanMode === "diff";
     const recovered = await recoverSavedDraft(
       {
         root,
-        prepareStoppedDraft:
-          stopped && (id ? scanMode === "deep" : scanMode === "standard")
-            ? prepareStoppedDraft
-            : undefined,
+        prepareSavedDraft: checkDecisions ? prepareSavedDraft : undefined,
         repoRoot: dir,
         scanRoot: dir,
         scanId,
         mode: scanMode,
         status: typeof binding.status === "string" ? binding.status : undefined,
         recoverParentFindings:
-          !id && stoppedDiff ? recoverParentFindings : undefined,
+          !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
-        skipWorkerResult: before.interrupted.has(path),
+        skipWorkerResult: interrupted.includes(path),
+        workerWarnings:
+          id && stopped && scanMode === "deep" ? warnings : undefined,
         includePaths,
         filePaths,
         excludePaths,
@@ -981,7 +981,7 @@ export async function captureSavedResults(
       if (!replay && recovered.canonical) {
         // A retry must validate the same rows and reproduce the same warnings.
         const canonical = recovered.canonical;
-        if (stoppedDiff) {
+        if (recoverParent) {
           const raw = parseContractJson(
             before.canonicalFiles.get("findings.json")!.data,
           );

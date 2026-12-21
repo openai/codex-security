@@ -64,6 +64,7 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
+import { localFetchProtectionRoots } from "./local-git-metadata.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import { readUtf8File } from "./utf8.js";
 import {
@@ -77,12 +78,13 @@ import {
   validateOutputDir,
 } from "./runtime.js";
 import {
+  abortable,
   DiffTarget,
   gitOutput,
-  gitProtectionRoots,
   normalizeExcludedPaths,
   nullIfMissingFile,
   nullIfMissingPath,
+  unavailableGitMarkerPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
   type ScanMode,
@@ -300,16 +302,34 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
-  const worktrees = await Promise.all(
-    localSources.map((source) => gitProtectionRoots(source, options.signal)),
+  const sourceRoots = (
+    await Promise.all(
+      localSources.map((source) =>
+        localFetchProtectionRoots(source, options.signal),
+      ),
+    )
+  ).flat();
+  const protectedSources = await Promise.all(
+    sourceRoots.map(async (root) => {
+      const path = root.toString();
+      // Git may traverse a symlink before ".." in a raw metadata pointer.
+      if (!path.split(sep).includes("..")) return path;
+      try {
+        return await abortable(() => realpath(root), options.signal);
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (!unavailableGitMarkerPath(error, "outermost")) throw error;
+        // Keep the requested path protected. Checkout reports failures per row.
+        return path;
+      }
+    }),
   );
-  const protectedSources = [...localSources, ...worktrees.flat()];
   const requestedOutput = await resolveScanOutputPath(
     options.outputDir,
     (link) => requireOutputOutsideRepositories(protectedSources, link),
   );
   const executableRoots = (output: string) => [
-    ...protectedSources,
+    ...sourceRoots,
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
@@ -469,13 +489,27 @@ async function runCampaign(
   }
   const checkoutRoot = await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
+  const modes = new Set(tasks.map((task) => task.mode));
+  const standard: ScanOptions | undefined = options.scanOptionsByMode?.standard;
+  if (
+    modes.has("standard") &&
+    standard?.leadSources?.some((source) => source !== "dependencies")
+  ) {
+    // These settings are private to the campaign. Bind each attempt to the same inputs.
+    const { readScanLeadInputs } = await import("./scan-leads.js");
+    const { digest } = await readScanLeadInputs(
+      standard.leadSources,
+      documentRoots,
+    );
+    standard.expectedLeadsSha256 = digest;
+  }
   const knowledgeByMode: MultiscanKnowledge = {};
   const readKnowledge = (paths?: readonly string[]) =>
     paths?.length
       ? readKnowledgeBaseSnapshot(paths, options.signal, documentRoots)
       : undefined;
   const sharedKnowledge = readKnowledge(options.knowledgeBasePaths);
-  for (const mode of new Set(tasks.map((task) => task.mode))) {
+  for (const mode of modes) {
     try {
       const paths = options.scanOptionsByMode?.[mode]?.knowledgeBasePaths;
       const snapshot = await (sharedKnowledge ?? readKnowledge(paths));

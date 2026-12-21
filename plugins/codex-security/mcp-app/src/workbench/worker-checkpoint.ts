@@ -1,7 +1,11 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { recoverThreatModel, workerReceiptClaim } from "../artifact-scan-draft";
+import {
+  recoverThreatModel,
+  scanDraftCheckpointName,
+  workerReceiptClaim,
+} from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -127,7 +131,10 @@ export function selectWorkerCheckpoint(
       .sort();
   }
   const head = read(dir, path + "/checkpoint-head.json");
-  const files = names("checkpoints");
+  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
+  const files = names("checkpoints").filter(
+    (name) => !(name.startsWith(".") && name.endsWith(".tmp")),
+  );
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
@@ -165,13 +172,26 @@ export function selectWorkerCheckpoint(
     const saved = read(dir, path + "/checkpoints/" + file);
     if (!saved) return;
     const { data, ...entry } = saved;
+    // A missing head or a timestamp tie cannot establish selection.
+    const unselected =
+      !head ||
+      (file !== name &&
+        BigInt(entry.observedAtNs) >= BigInt(head.observedAtNs));
+    // Accept compact JSON names from the writer and legacy raw-byte names.
+    if (
+      deadline &&
+      unselected &&
+      scanDraftCheckpointName(entry.value) !== file &&
+      hash("sha256", data) + ".json" !== file
+    )
+      return;
     if (
       claim &&
       ((claim.name === file && data.toString() === claim.contents) ||
         projected?.(entry.value))
     )
       claim = undefined;
-    return entry;
+    return { ...entry, ...(unselected ? { unselected } : {}) };
   }
   const checkpoint = name ? readCheckpoint(name) : undefined;
   if (name && !checkpoint) return;
@@ -220,13 +240,13 @@ export function selectWorkerCheckpoint(
   for (const file of files) {
     if (file === name) continue;
     const prior = readCheckpoint(file);
+    if (!prior || !checkpoint || prior.value.scanId !== checkpoint.value.scanId)
+      return;
+    const newer =
+      head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs);
     if (
-      !prior ||
-      !checkpoint ||
-      prior.value.scanId !== checkpoint.value.scanId ||
-      (!head && !deadline) ||
-      (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) ||
-      (!deadline && !included(prior.value, checkpoint.value))
+      !deadline &&
+      (!head || newer || !included(prior.value, checkpoint.value))
     )
       return;
     priorDrafts.push(prior);
@@ -243,34 +263,54 @@ export function selectWorkerCheckpoint(
       ? result
       : checkpoint;
   if (!current) return;
+  function latest(drafts: typeof priorDrafts) {
+    return drafts.findLast((draft) => !draft.unselected) ?? drafts.at(-1);
+  }
   let history;
   if (deadline) {
+    // Don't replay a copied decision over independent work: the live result
+    // can repeat the head, or tie it while still copying an older selection.
+    const repeatsOlder =
+      stale &&
+      result.observedAtNs === head?.observedAtNs &&
+      priorDrafts.some(
+        (draft) =>
+          !draft.unselected && isDeepStrictEqual(draft.value, result.value),
+      );
+    const repeatsHeadOverPending =
+      result && head && !stale && priorDrafts.some((draft) => draft.unselected);
     if (checkpoint)
       priorDrafts.push({
         ...checkpoint,
         observedAtNs: head?.observedAtNs ?? checkpoint.observedAtNs,
       });
-    if (result) priorDrafts.push(result);
+    if (result && !repeatsOlder && !repeatsHeadOverPending)
+      priorDrafts.push(result);
+
     if (
       priorDrafts.length > 1 ||
+      priorDrafts[0]?.unselected ||
       (current.value.complete !== undefined &&
         typeof current.value.complete !== "boolean")
     ) {
-      const sorted = priorDrafts.toSorted((a, b) =>
-        Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
+      // A tied terminal head must not discard independent pending work.
+      priorDrafts.sort(
+        (a, b) =>
+          Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)) ||
+          Number(!!a.unselected) - Number(!!b.unselected),
       );
-      current = sorted.at(-1)!;
-      history = deadlineHistory(sorted, warnings);
+      // A pending observation can add findings without replacing the
+      // selected payload or its threat model. A first write has no head.
+      current = latest(priorDrafts)!;
+      history = deadlineHistory(priorDrafts, warnings);
     }
   }
   const payload = current.value;
   const selected =
     deadline && payload.threatModel === undefined
-      ? priorDrafts
-          .filter((entry) => entry.value.threatModel !== undefined)
-          .sort((a, b) =>
-            Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
-          )[0]
+      ? latest(
+          priorDrafts.filter((entry) => entry.value.threatModel !== undefined),
+        )
       : current;
   const value =
     selected &&

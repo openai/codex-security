@@ -438,6 +438,8 @@ jobs:
         run: node --run test:deterministic
       - name: Test secret discovery eval contracts
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
+      - name: Test finding chain fixture
+        run: node --test evals/finding-chains/test_fixture.mjs
       - name: Build plugin for Standard eval integration
         run: pnpm --dir sdk/typescript run build:plugin
       - name: Test dependency validation eval contracts
@@ -550,10 +552,11 @@ jobs:
         env: *windows-shard-env
         shell: pwsh
         run: |
-          $ripgrep = 'ripgrep-15.2.0-x86_64-pc-windows-msvc'
+          $version = '16.0.0'
+          $ripgrep = "ripgrep-$version-x86_64-pc-windows-msvc"
           $zip = Join-Path $env:RUNNER_TEMP "$ripgrep.zip"
-          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$ripgrep.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5') {
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/$version/$ripgrep.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931') {
             throw 'Unexpected ripgrep archive checksum'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP

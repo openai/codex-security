@@ -229,7 +229,12 @@ import {
   type PreparedKnowledgeBase,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
-import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
+import {
+  scanInputIdentity,
+  saveScanKnowledge,
+  deepModelFileInputs,
+  validateDeepModelFileInputs,
+} from "./scan-inputs.js";
 import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
@@ -325,6 +330,7 @@ import {
   codexExecutableReadPaths,
   copyPluginTree,
   createIsolatedHome,
+  omitFindingChains,
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
@@ -466,6 +472,8 @@ export interface ScanOptions extends ScanSettings, ScanObservers {
   rubricPath?: string;
   /** @internal Reuse captured knowledge inputs for related operations or resume. */
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
+  /** @internal Verify supplied SARIF against the inputs of a bulk campaign. */
+  expectedLeadsSha256?: string;
   /** @internal Resume a CLI Deep Scan with its saved launch recipe. */
   resumeScanId?: string;
   /** Save synthetic Standard scan results without calling Codex or a model. */
@@ -737,6 +745,7 @@ export interface ScanBudget {
 type ScanObserverName = keyof ScanObservers | "onScanRegistered" | "onStage";
 
 export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
+  chaining?: boolean;
   maxTimeMinutes?: number;
   repository: string;
   target: NormalizedTarget;
@@ -1826,6 +1835,7 @@ export class CodexSecurity {
       target: inputs.target,
       ...(excludePaths?.length && { excludePaths }),
       mode,
+      ...(options.chaining !== undefined && { chaining: options.chaining }),
       ...inputs.leads?.preview,
       ...deep?.settings,
       ...(deep && { deepScanSources: deep.sources }),
@@ -2537,23 +2547,7 @@ export class CodexSecurity {
           `Shell-visible plugin root must be outside CODEX_HOME: ${canonicalShellPluginRoot}`,
         );
       }
-      // Windows grants directory reads to its sandbox account through inheritable
-      // ACLs. Grant only disposable plugin content prepared for this scan.
-      if (
-        process.platform === "win32" &&
-        this.config.pluginPath === undefined &&
-        runtime.bootstrapWorkspace !== undefined &&
-        this.#dependencies.hostedScan === undefined
-      ) {
-        stagedPluginDirectory = stagedPluginRoot = await mkdtemp(
-          join(runtime.bootstrapWorkspace, "bundled-plugin-"),
-        );
-        await copyPluginTree(
-          canonicalShellPluginRoot,
-          stagedPluginRoot,
-          signal,
-        );
-      } else if (runtime.pluginZipSource !== undefined) {
+      if (runtime.pluginZipSource !== undefined) {
         const staged = await prepareWindowsScanPluginZip(
           runtime.pluginZipSource,
           scanDir,
@@ -2575,6 +2569,32 @@ export class CodexSecurity {
         stagedPluginDirectory = staged?.workspace;
         stagedPluginRoot = staged?.root;
       }
+      // Windows grants inheritable sandbox ACLs. Both those grants and edits
+      // to the workflows must stay on a disposable copy for this scan.
+      const stageBundledPlugin =
+        process.platform === "win32" &&
+        this.config.pluginPath === undefined &&
+        runtime.bootstrapWorkspace !== undefined &&
+        !hosted;
+      if (
+        stagedPluginRoot === undefined &&
+        (stageBundledPlugin || options.chaining === false)
+      ) {
+        const workspace =
+          (hosted ? undefined : runtime.bootstrapWorkspace) ??
+          temporaryRoot ??
+          (await checkedTemporaryRoot(inputs.protectedRoots));
+        stagedPluginDirectory = stagedPluginRoot = await mkdtemp(
+          join(workspace, "bundled-plugin-"),
+        );
+        await copyPluginTree(
+          canonicalShellPluginRoot,
+          stagedPluginRoot,
+          signal,
+        );
+      }
+      if (options.chaining === false && stagedPluginRoot !== undefined)
+        await omitFindingChains(stagedPluginRoot, signal);
       const shellPluginRoot = stagedPluginRoot ?? runtime.plugin.pluginRoot;
       const skillName = skillNameFor(normalized, mode);
       // Native no-turn resume retains saved permissions; exec refreshes them.
@@ -2595,7 +2615,7 @@ export class CodexSecurity {
           ? await pluginCapabilities(shellPluginRoot)
           : undefined;
       const standard = standardCapabilities?.["standardScanHandoff"] === 1;
-      const discoveryPrompt =
+      const customDiscovery =
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
@@ -2603,7 +2623,7 @@ export class CodexSecurity {
               skillName,
               standard,
             );
-      if (discoveryPrompt !== undefined)
+      if (customDiscovery !== undefined)
         session.sessionConfig = await customValidationConfig(
           resolveCodexProfile(session.sessionConfig),
           runtime.plugin.installedRoot,
@@ -2922,12 +2942,19 @@ export class CodexSecurity {
             ? cyberAccessProgram
             : undefined,
       };
+      if (mode === "deep" && !hosted && !resumeRegistration)
+        Object.assign(recipe.scanInputs, {
+          modelFileInputs: await deepModelFileInputs(
+            workerRuntimeConfig,
+            signal,
+          ),
+        });
       const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
           : await workbench(
-              workbenchOptions,
+              { ...workbenchOptions, instructionRoot: shellPluginRoot },
               scanRegistrationArgs(repo, scanDir, {
                 archiveExisting: options.archiveExisting === true,
                 parentScanId: options.parentScanId,
@@ -2935,6 +2962,7 @@ export class CodexSecurity {
               JSON.stringify({
                 scanId: requestedScanId,
                 recipe,
+                customValidationSources: customDiscovery?.sourceDigests,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
                 packageVersion: VERSION,
@@ -3006,6 +3034,8 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
+      const pendingBudgetStop =
+        resumeRegistration?.["pendingBudgetStop"] === true;
       if (options.resumeScanId !== undefined) {
         const savedRecipe = registration["recipe"];
         if (
@@ -3044,6 +3074,16 @@ export class CodexSecurity {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
         const savedInputs = savedRecipe["scanInputs"];
+        if (
+          mode === "deep" &&
+          registration["sealedProducerVersion"] === undefined &&
+          !pendingBudgetStop
+        )
+          await validateDeepModelFileInputs(
+            savedInputs,
+            workerRuntimeConfig,
+            signal,
+          );
         if (
           savedRecipe["dependencySourcesSha256"] !==
           recipe.dependencySourcesSha256
@@ -3286,7 +3326,7 @@ export class CodexSecurity {
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
-      if (resumeRegistration?.["pendingBudgetStop"] === true) {
+      if (pendingBudgetStop) {
         // The workbench already bound the stop to its original cost. Finish
         // publication before another turn or a new usage reading can intervene.
         const completion = await workbench(
@@ -3822,7 +3862,7 @@ export class CodexSecurity {
           knowledgeBase !== null,
           userContext,
           hosted || options.maxCostUsd !== undefined || leadTeam !== undefined,
-          discoveryPrompt,
+          customDiscovery?.prompt,
           modelProvider,
           options.ownerSuggestions,
           severityRubric,
@@ -5067,7 +5107,7 @@ export class CodexSecurity {
                         ].join("\n"),
                   ...model,
                   runtime: {
-                    pluginRoot: session.runtime.plugin.pluginRoot,
+                    pluginRoot: runtimePaths["CODEX_SECURITY_PLUGIN_ROOT"]!,
                     pluginVersion: session.runtime.plugin.version,
                     stateDirectory: launch.stateDirectory,
                     outputDirectory: launch.outputDirectory,
@@ -5990,6 +6030,13 @@ export class CodexSecurity {
       if (leads?.dependencySources.length)
         protectedRoots = [...protectedRoots, ...leads.dependencySources];
     }
+    if (
+      options.expectedLeadsSha256 !== undefined &&
+      leads?.recipe.leadsSha256 !== options.expectedLeadsSha256
+    )
+      throw new ConfigurationError(
+        "The SARIF inputs changed during this bulk scan. Restore the reports or start a new campaign.",
+      );
     const requestedOutput = await prepareScanOutputDir(
       options,
       protectedRoots,
@@ -6898,6 +6945,7 @@ function scanRecipe(
     requiresScanPrompt: scanInputs.scanPromptSha256 ? true : undefined,
     knowledgeBasePaths: knowledge?.sources,
     repositoryRevision: expectation.repositoryRevision ?? undefined,
+    chaining: options.chaining,
     ownerSuggestions: options.ownerSuggestions,
     auth: options.auth,
     cyberAccessProgram: options.cyberAccessProgram,

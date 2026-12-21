@@ -7,7 +7,6 @@ import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants, realpathSync, type Stats } from "node:fs";
 import {
-  copyFile,
   lstat,
   mkdtemp,
   readdir,
@@ -390,11 +389,11 @@ function requireGitPointer(path: string, entry: Stats) {
 
 /** @internal Git pointers may name relocated storage, but must be regular files. */
 export async function readGitPointer(
-  path: string,
+  path: string | Buffer,
   signal?: AbortSignal,
   encoding: "utf8" | "latin1" = "utf8",
 ) {
-  requireGitPointer(path, await lstat(path));
+  requireGitPointer(path.toString(), await lstat(path));
   return readFile(path, {
     encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -838,6 +837,7 @@ export async function validateCommittedDiffCheckout(
 async function requireCleanWorktree(
   repository: string,
   signal?: AbortSignal,
+  publishedRevision?: string,
 ): Promise<void> {
   // Inspect each populated checkout with its own filter settings. Git still
   // checks the recorded submodule revision in the parent.
@@ -848,12 +848,18 @@ async function requireCleanWorktree(
       "--porcelain=v1",
       "--untracked-files=all",
       "--ignore-submodules=dirty",
+      ...(publishedRevision ? ["--ignored"] : []),
     ],
     signal,
+    publishedRevision
+      ? { overrides: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } }
+      : {},
   );
   if (status.length !== 0) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
+      publishedRevision
+        ? dirtyPublishedSubmodule
+        : "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
     );
   }
 
@@ -866,17 +872,40 @@ async function requireCleanWorktree(
     .split("\0");
   if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
+      publishedRevision
+        ? "Exporting a multi-pass patch requires full submodule checkouts. Materialize skipped tracked files and retry."
+        : "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
   }
-  if (tracked.some((entry) => entry.startsWith("h "))) {
-    await verifyAssumedUnchangedFiles(repository, signal);
+  if (publishedRevision || tracked.some((entry) => entry.startsWith("h "))) {
+    await verifyTrackedFiles(repository, signal, publishedRevision);
   }
+  const paths: string[] = [];
   for (const entry of tracked) {
     if (!/^\S 160000 /u.test(entry)) continue;
     const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
-    const child = resolve(repository, path.toString());
-    if (!isUtf8(path) || !relativeWithin(repository, child))
+    if (!isUtf8(path))
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    paths.push(path.toString());
+  }
+  await requireCleanSubmodules(repository, paths, publishedRevision, signal);
+}
+
+const dirtyPublishedSubmodule =
+  "Exporting a multi-pass patch requires clean submodules at their pinned commits. Check for local changes, including ignored files.";
+
+// Multi-pass workers copy even ignored files inside populated submodules.
+// A published patch retains the parent's gitlinks, so require those exact
+// revisions and inspect nested files with each checkout's Git settings.
+export async function requireCleanSubmodules(
+  repository: string,
+  paths: readonly string[],
+  publishedParent: string | undefined,
+  signal?: AbortSignal,
+) {
+  for (const name of paths) {
+    const child = resolve(repository, name);
+    if (!relativeWithin(repository, child))
       throw new InvalidTargetError("Could not inspect the Git submodule path.");
     const canonical = await realpath(child).catch(nullIfMissingPath);
     if (!canonical) continue;
@@ -884,47 +913,74 @@ async function requireCleanWorktree(
       throw new InvalidTargetError("The Git submodule path is linked.");
     const marker = join(child, ".git");
     const metadata = await lstat(marker).catch(nullIfMissingPath);
-    if (!metadata) continue;
+    if (!metadata) {
+      if (publishedParent && (await readdir(child)).length)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
+      continue;
+    }
     requireDirectGitEntry(marker, metadata);
     await requireGitRepository(child, signal);
-    await requireCleanWorktree(child, signal);
+    let commit: string | undefined;
+    if (publishedParent) {
+      const link = await gitOutput(
+        repository,
+        [
+          "--no-replace-objects",
+          "--literal-pathspecs",
+          "ls-tree",
+          "-z",
+          publishedParent,
+          "--",
+          name,
+        ],
+        signal,
+      );
+      commit = await resolveGitRef(child, "HEAD", signal);
+      if (link !== `160000 commit ${commit}\t${name}\0`)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
+    }
+    await requireCleanWorktree(child, signal, commit);
   }
 }
 
-async function verifyAssumedUnchangedFiles(
+async function verifyTrackedFiles(
   repository: string,
   signal?: AbortSignal,
+  publishedRevision?: string,
 ): Promise<void> {
-  const index = await gitOutput(
-    repository,
-    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    signal,
-  );
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-git-index-"),
   );
-  const copy = join(directory, "index");
   try {
-    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
-    await copyFile(index, copy);
-    await gitOutput(
-      repository,
-      [
-        "-c",
-        `core.hooksPath=${directory}`,
-        "-c",
-        "core.splitIndex=false",
-        "update-index",
-        "--really-refresh",
-      ],
-      signal,
-      { overrides: { GIT_INDEX_FILE: copy } },
-    );
+    // Copying the index also copies its stat cache. Even --really-refresh
+    // can then miss an equal-sized edit with a preserved timestamp.
+    const run = (args: string[]) =>
+      gitOutput(
+        repository,
+        [
+          "--no-replace-objects",
+          "-c",
+          `core.hooksPath=${directory}`,
+          "-c",
+          "core.splitIndex=false",
+          ...args,
+        ],
+        signal,
+        { overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+      );
+    await run([
+      "read-tree",
+      "--no-sparse-checkout",
+      publishedRevision ?? "HEAD",
+    ]);
+    await run(["update-index", "--really-refresh"]);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
       throw new InvalidTargetError(
-        "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
+        publishedRevision
+          ? dirtyPublishedSubmodule
+          : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
         { cause: error },
       );
     }
@@ -1182,7 +1238,7 @@ export async function gitOutput(
     );
 }
 
-function unavailableGitMarkerPath(
+export function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
@@ -1206,18 +1262,32 @@ export async function documentSourceRoot(
   );
 }
 
+// Latin-1 keeps one character per byte through path operations on raw POSIX names.
+interface GitMarkerPaths {
+  encode(path: string): string | Buffer;
+  resolve(path: string): Promise<string>;
+}
+
+const nativeSourcePaths: GitMarkerPaths = {
+  encode: (path) => path,
+  resolve: realpath,
+};
+
 export async function gitMarkerRoot(
   repository: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   skipEmptyAncestor = false,
+  paths = nativeSourcePaths,
 ): Promise<string | null> {
   let candidate = resolveTargetPath(repository);
   let current: string;
   while (true) {
     try {
-      const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
+      const canonical = await abortable(() => paths.resolve(candidate), signal);
+      current = (
+        await abortable(() => lstat(paths.encode(canonical)), signal)
+      ).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
@@ -1231,7 +1301,11 @@ export async function gitMarkerRoot(
       candidate = parent;
     }
   }
-  return await walkGitMarkers(current, signal, search, skipEmptyAncestor);
+  return (
+    (
+      await walkGitMarkers(current, signal, search, paths, skipEmptyAncestor)
+    ).at(-1) ?? null
+  );
 }
 
 /** Protect both the stored path's checkout and its resolved destination. */
@@ -1239,24 +1313,32 @@ export async function gitProtectionRoots(
   repository: string,
   signal?: AbortSignal,
   skipEmptyAncestor = false,
+  paths = nativeSourcePaths,
 ): Promise<string[]> {
+  const spellings = new Set([resolve(repository)]);
+  if (paths !== nativeSourcePaths) spellings.add(repository);
   const roots = await Promise.all([
-    gitMarkerRoot(repository, signal, "outermost", skipEmptyAncestor),
-    walkGitMarkers(resolve(repository), signal, "outermost", skipEmptyAncestor),
+    gitMarkerRoot(repository, signal, "outermost", skipEmptyAncestor, paths),
+    ...[...spellings].map((source) =>
+      walkGitMarkers(source, signal, "outermost", paths, skipEmptyAncestor),
+    ),
   ]);
-  return [...new Set(roots.filter((root): root is string => root !== null))];
+  return [
+    ...new Set(roots.flat().filter((root): root is string => root !== null)),
+  ];
 }
 
 async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
+  paths: GitMarkerPaths,
   skipEmptyAncestor = false,
-): Promise<string | null> {
-  let root: string | null = null;
+): Promise<string[]> {
+  const roots: string[] = [];
   for (const current of pathAncestors(path)) {
     try {
-      const marker = join(current, ".git");
+      const marker = paths.encode(`${current}${sep}.git`);
       const entry = await abortable(() => lstat(marker), signal);
       // Git ignores empty directories. After verifying the selected
       // checkout, keep looking past placeholders for real enclosing roots.
@@ -1266,14 +1348,14 @@ async function walkGitMarkers(
         (await abortable(() => readdir(marker), signal)).length === 0
       )
         continue;
-      if (search === "nearest") return current;
-      root = current;
+      roots.push(current);
+      if (search === "nearest") break;
     } catch (error) {
       throwIfAborted(signal);
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
   }
-  return root;
+  return paths === nativeSourcePaths ? roots.slice(-1) : roots;
 }
 
 function isolatedGitEnvironment(
