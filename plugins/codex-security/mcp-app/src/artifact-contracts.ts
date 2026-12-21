@@ -6,7 +6,7 @@ import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 // live tools. Keep compatibility-export metadata separate from tools/list.
 export const artifactJsonMetadata = z.registry<Record<string, unknown>>();
 function integer(minimum: number, maximum?: number) {
-  const schema = z.number().int().min(minimum);
+  const schema = z.int().min(minimum);
   return (maximum === undefined ? schema : schema.max(maximum)).register(
     artifactJsonMetadata,
     { maximum },
@@ -77,7 +77,7 @@ const rawDiscoveryLocation = z.strictObject({
 const normalizedDiscoveryLocation = rawDiscoveryLocation
   .extend({ end_line: integer(1) })
   .refine(({ start_line, end_line }) => end_line >= start_line, {
-    message: "end_line must be greater than or equal to start_line",
+    error: "end_line must be greater than or equal to start_line",
     path: ["end_line"],
   });
 

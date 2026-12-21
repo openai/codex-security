@@ -1733,9 +1733,17 @@ export class CodexSecurity {
         outcome = patchOutcomeFromResponse(
           patchResponseSchema.parse(JSON.parse(turn.finalResponse)),
         );
-      } catch {
+      } catch (error) {
+        // Explain invalid paths without echoing the model's response.
+        const invalidPath =
+          error instanceof z.ZodError &&
+          error.issues.some(
+            ({ path }) => path[0] === "changedFiles" && path.length > 1,
+          );
         throw new CodexSecurityError(
-          "Finding patch returned an invalid result.",
+          invalidPath
+            ? "Finding patch returned an invalid result. Each changedFiles entry must be a relative file path inside the repository."
+            : "Finding patch returned an invalid result.",
         );
       }
       const activeTracker = tracker;

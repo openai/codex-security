@@ -136,7 +136,7 @@ export { investigationServer };
 const pageRequest = z.strictObject({
   id: text,
   path: dependencyReceiptSelectionSchema.shape.record.optional(),
-  offset: z.number().int().nonnegative().optional(),
+  offset: z.int().nonnegative().optional(),
 });
 const readEvidence = pageRequest
   .extend({

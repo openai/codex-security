@@ -86,8 +86,8 @@ const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
 const optionalText = trimmedText.optional();
 const requiredText = trimmedText.min(1);
-const nonnegativeInteger = z.number().int().nonnegative();
-const positiveInteger = z.number().int().positive();
+const nonnegativeInteger = z.int().nonnegative();
+const positiveInteger = z.int().positive();
 const pathSchema = z
   .string()
   .min(1)
@@ -896,7 +896,7 @@ export function createCodexSecurityServer(): McpServer {
         const active = z
           .array(
             z.object({
-              scanId: z.string().uuid(),
+              scanId: uuid,
               targetPath: z.string(),
               phase: z.string(),
               startedAt: z.string(),

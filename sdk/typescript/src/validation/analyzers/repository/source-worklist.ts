@@ -18,7 +18,7 @@ export const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
     operation: z.literal("append_roster_page"),
     id: label,
     owner: label,
-    expectedRevision: z.number().int().positive().optional(),
+    expectedRevision: z.int().positive().optional(),
     paths,
     declaredComplete: z.boolean(),
     search: label,
@@ -43,9 +43,9 @@ export const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
 type SourceWorkMutation = z.infer<typeof sourceWorkMutationSchema>;
 
 const pageSchema = z.strictObject({
-  limit: z.number().int().positive(),
+  limit: z.int().positive(),
   cursor: z
-    .strictObject({ revision: label, offset: z.number().int().positive() })
+    .strictObject({ revision: label, offset: z.int().positive() })
     .optional(),
 });
 

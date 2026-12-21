@@ -17,8 +17,8 @@ export const evidenceJsonValue = z
 
 export const dependencyReceiptSelectionSchema = z.strictObject({
   receiptId: z.string().min(1),
-  textBlock: z.number().int().nonnegative().nullable(),
-  record: z.array(z.union([z.string(), z.number().int().nonnegative()])),
+  textBlock: z.int().nonnegative().nullable(),
+  record: z.array(z.union([z.string(), z.int().nonnegative()])),
 });
 export type DependencyReceiptSelection = z.infer<
   typeof dependencyReceiptSelectionSchema
@@ -187,8 +187,8 @@ export function selectedReceiptReference({
 export const dependencyCitationRangeSchema = z.strictObject({
   path: filePath,
   commit: dependencyGitCommitSchema.optional(),
-  startLine: z.number().int().positive(),
-  endLine: z.number().int().positive(),
+  startLine: z.int().positive(),
+  endLine: z.int().positive(),
 });
 export const dependencySourceNoteSchema = z.strictObject({
   question: z.string().trim().min(1),

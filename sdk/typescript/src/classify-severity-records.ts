@@ -20,7 +20,7 @@ const text = z
   .string()
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const revision = z.number().int().nonnegative();
+const revision = z.int().nonnegative();
 
 const reportSchema = z.looseObject({
   findingId: text,

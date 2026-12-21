@@ -103,7 +103,7 @@ type Options = EndpointScope & {
 const assessments = z.strictObject({
   items: assessmentItems({
     id: text,
-    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedRevision: z.int().nonnegative().optional(),
     observationId: text.optional(),
   }),
 });

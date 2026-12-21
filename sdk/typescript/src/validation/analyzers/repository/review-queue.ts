@@ -33,7 +33,7 @@ export type Decision = z.infer<typeof reviewSchema>["decisions"][number];
 
 export const dependencyPremiseRefSchema = z.strictObject({
   id: text,
-  revision: z.number().int().positive(),
+  revision: z.int().positive(),
   hash: digest,
 });
 export type PremiseRef = z.infer<typeof dependencyPremiseRefSchema>;
@@ -52,7 +52,6 @@ const submission = z.strictObject({
     "A stable name for this premise, unique within the investigation.",
   ),
   expectedRevision: z
-    .number()
     .int()
     .nonnegative()
     .describe(
