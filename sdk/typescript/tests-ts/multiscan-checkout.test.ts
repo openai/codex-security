@@ -541,10 +541,7 @@ describe("multiscan", () => {
     ],
     [
       "modern",
-      JSON.stringify({ ...oldOwner, pid: deadPid }).replace(
-        "{",
-        '{"ownerId":"first",',
-      ),
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
     ],
   ] as const)("preserves duplicate owner keys (%s)", async (kind, owner) => {
     const { paths } = await repositoryFixture("ambiguous");
