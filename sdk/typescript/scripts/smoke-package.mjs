@@ -276,6 +276,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     [
       join(consumer, "node_modules", "typescript", "bin", "tsc"),
       "--strict",
+      "--exactOptionalPropertyTypes",
       "--noEmitOnError",
       "--target",
       "ES2022",
