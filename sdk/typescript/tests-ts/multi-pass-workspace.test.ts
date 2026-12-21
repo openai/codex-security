@@ -79,6 +79,87 @@ async function proposal(source: WorkspaceSource, text = "new") {
   });
 }
 
+test.each(["LF", "CRLF"])(
+  "%s edits give cached and fresh reviewers the configured CRLF file",
+  async (ending) => {
+    const source = await fixture();
+    const { repository } = source;
+    await mkdir(join(repository, "src"));
+    await writeFile(
+      join(repository, ".gitattributes"),
+      "/src/*.txt text eol=crlf\n",
+    );
+    await writeFile(join(repository, "src", "config.txt"), "old\r\n");
+    await writeFile(join(repository, "src", "other.txt"), "same\r\n");
+    git(repository, "add", ".");
+    git(repository, "commit", "-qm", "Pin line endings");
+    source.commit = git(repository, "rev-parse", "HEAD");
+    source.cache = {};
+    const patch = await withCheckout(
+      source,
+      undefined,
+      async (repo, capture) => {
+        await writeFile(
+          join(repo, "src", "config.txt"),
+          ending === "LF" ? "fixed\n" : "fixed\r\n",
+        );
+        await writeFile(join(repo, "src", "other.txt"), "same\n");
+        return capture();
+      },
+      "solver",
+      1,
+    );
+    expect(patch).toContain("+fixed\n");
+    expect(patch).not.toContain("other.txt");
+    for (const cache of [source.cache, {}]) {
+      await withCheckout(
+        { ...source, cache },
+        patch,
+        async (repo) => {
+          expect(await readFile(join(repo, "src", "config.txt"), "utf8")).toBe(
+            "fixed\r\n",
+          );
+          expect(await readFile(join(repo, "src", "other.txt"), "utf8")).toBe(
+            "same\r\n",
+          );
+        },
+        "reviewer",
+        1,
+      );
+    }
+  },
+);
+
+test("changing checkout attributes also refreshes files absent from the patch", async () => {
+  const source = { ...(await fixture()), cache: {} };
+  const patch = await withCheckout(
+    source,
+    undefined,
+    async (repo, capture) => {
+      await writeFile(
+        join(repo, ".gitattributes"),
+        "target.txt text eol=crlf\n",
+      );
+      return capture();
+    },
+    "solver",
+    1,
+  );
+  for (const cache of [source.cache, {}]) {
+    await withCheckout(
+      { ...source, cache },
+      patch,
+      async (repo) => {
+        expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
+          "old\r\n\r\nanchor\r\n",
+        );
+      },
+      "reviewer",
+      1,
+    );
+  }
+});
+
 test.each(["sha1", "sha256"])(
   "independent %s solvers preserve the caller's index and export canonical binary patches",
   async (format) => {

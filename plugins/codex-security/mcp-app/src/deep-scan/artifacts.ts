@@ -1,8 +1,8 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
-import { isRecord } from "../record.js";
+import { asRecord, isRecord } from "../record.js";
 import { readScanFile } from "../scan-read-root.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
@@ -102,19 +102,45 @@ export async function readJsonObject(path: string, root: string) {
 export async function archiveDirectory(
   source: string,
   destination: string,
+  resume = false,
 ): Promise<void> {
-  await fs.mkdir(dirname(destination), { recursive: true });
+  const isDraft = (name: string) =>
+    name === "result.json" || name === "checkpoints";
+  if (resume && !(await fs.readdir(source)).some(isDraft)) return;
+  const parent = dirname(destination);
+  await fs.mkdir(parent, { recursive: true });
+  if (!(await fs.lstat(parent)).isDirectory())
+    throw new Error("Expected a non-symlink worker archive directory.");
   await fs.rm(destination, { recursive: true, force: true });
   try {
     await fs.rename(source, destination);
   } catch (error) {
-    if (
-      !error ||
-      typeof error !== "object" ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      throw error;
+    if (asRecord(error)?.code !== "ENOENT") throw error;
   }
   await fs.mkdir(source, { recursive: true });
+  if (!resume) return;
+
+  // The next turn still needs its scratch files. Keep previous drafts only in
+  // the archive so their receipts resolve there even if the path is reused.
+  await fs.cp(destination, source, {
+    recursive: true,
+    preserveTimestamps: true,
+    async filter(path) {
+      const name = relative(destination, path);
+      if (isDraft(name) || name === "checkpoint-head.json") return false;
+      const entry = await fs.lstat(path);
+      if (!entry.isFile() && !entry.isDirectory()) return false;
+      try {
+        await fs.access(
+          path,
+          constants.R_OK | (entry.isDirectory() ? constants.X_OK : 0),
+        );
+        return true;
+      } catch (error) {
+        const code = asRecord(error)?.code;
+        if (code === "EACCES" || code === "EPERM") return false;
+        throw error;
+      }
+    },
+  });
 }
