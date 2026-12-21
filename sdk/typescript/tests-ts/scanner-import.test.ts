@@ -304,6 +304,19 @@ test("retains original artifact indexes in nested evidence and run context", () 
     ).toEqual(artifacts);
 });
 
+test("keeps an artifact referenced at the end of a wide SARIF response file list", () => {
+  const responseFiles = Array<{ uri: string }>(1_000_000).fill({
+    uri: "unrelated.ts",
+  });
+  responseFiles.push({ uri: "src/main.ts" });
+  const invocation = { executionSuccessful: true, responseFiles };
+  const selectRun = sarifRunContextSelector({
+    artifacts,
+    invocations: [invocation],
+  });
+  expect(selectRun({})["artifacts"]).toBe(artifacts);
+});
+
 test("retains inventory when URI resolution could identify a source artifact", () => {
   const plain = { uri: "src/main.ts" };
   for (const [result, artifact] of [
