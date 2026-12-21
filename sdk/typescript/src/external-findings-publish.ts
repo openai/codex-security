@@ -1,5 +1,8 @@
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import { prepareCrowdStrikeCloudReport } from "./external-findings-local.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import {
+  checkNativeProvider,
+  prepareCrowdStrikeCloudReport,
+} from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
@@ -49,7 +52,6 @@ import {
   fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
-  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -153,7 +155,7 @@ export interface NormalizedExternalPublicationOptions {
   repository: string;
   provider: Provider;
   sourceKey: string;
-  /** Verified source repository URL for a CrowdStrike report. */
+  /** Verified source repository URL for a CrowdStrike or Tenable report. */
   sourceRepositoryUrl?: string;
   /** Full Inspector project ARNs mapped to independently verified repository URLs. */
   inspectorProjectMap?: ReadonlyMap<string, string>;
@@ -634,12 +636,7 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === crowdstrikeReportFormat && provider !== "crowdstrike")
-      throw new CodexSecurityError(
-        "Retained CrowdStrike evidence requires the crowdstrike provider.",
-      );
-    for (const reader of localOnlyReaders)
-      if (format === reader.format) requireCloudReader(reader);
+    checkNativeProvider(format, provider, "cloud");
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -775,7 +772,7 @@ export async function prepareNormalizedPublication(
     dependencies,
     snapshotSourceRepositories(dependencies.sourceRepositories),
     workbench,
-    settings.provider === "crowdstrike"
+    settings.provider === "crowdstrike" || settings.provider === "tenable"
       ? settings.sourceRepositoryUrl
       : undefined,
   );
@@ -1189,6 +1186,16 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
+  const tenable =
+    provider === "tenable" && typeof supplied !== "function"
+      ? tenableSourceRepository(
+          "cloud",
+          supplied.current,
+          declaredUrl,
+          readerSources,
+        )
+      : undefined;
+  const verifiedSource = crowdstrike?.source ?? tenable;
   progress("discovering");
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
@@ -1614,6 +1621,9 @@ async function preparePublicationInput(
     );
   if (
     readerSources.some(({ platform, url }) => {
+      // Stored Tenable URLs on custom hosts have no local SCM hint.
+      if (tenable && platform === undefined)
+        return catalogKey(url) !== catalogKey(approvedUrl);
       const source = normalizeHostedGitRepositoryUrl(
         url,
         approvedUrl,
@@ -1696,11 +1706,11 @@ async function preparePublicationInput(
         );
     }
     if (
-      crowdstrike &&
-      catalogKey(crowdstrike.source.url) !== catalogKey(approvedUrl)
+      verifiedSource &&
+      catalogKey(verifiedSource.url) !== catalogKey(approvedUrl)
     )
       throw new CodexSecurityError(
-        "CrowdStrike's source repository does not match the selected Cloud repository.",
+        "The source repository does not match the selected Cloud repository.",
       );
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
@@ -2152,7 +2162,7 @@ async function preparePublicationInput(
       semgrepPartialScopeDigest: bindSemgrepScope
         ? suppliedSemgrepScopeDigest()
         : saved?.semgrepPartialScopeDigest,
-      approvedRepositoryUrl: hosted || crowdstrike ? approvedUrl : undefined,
+      approvedRepositoryUrl: hosted || verifiedSource ? approvedUrl : undefined,
     };
     if (
       saved?.approvedRepositoryPlatform ||
