@@ -355,6 +355,12 @@ function citedEvidence(
     for (const { id, source } of inputs.sources) sources.set(id, source);
     for (const id of inputs.wholeReceiptIds) {
       const record = read(id);
+      if (
+        claim.value.kind === "premise" &&
+        claim.value.receiptHashes &&
+        claim.value.receiptHashes[id] !== dependencyRecordHash(record)
+      )
+        fail("Changed cited receipt " + id);
       receipts.set(id, {
         server: record.server,
         tool: record.tool,
@@ -366,18 +372,18 @@ function citedEvidence(
       if (canonicalJson(bind(record, row.selection)) !== canonicalJson(row))
         fail("Changed cited receipt " + row.receiptId);
       const value = selectedReceiptValue(record, row.selection);
+      const frame =
+        record.server === "stack-packet" &&
+        selectedFrameIndex(row.selection.record) !== undefined;
       receipts.set(selectedReceiptKey(row), {
         receiptId: row.receiptId,
         server: record.server,
         tool: record.tool,
         selection: row.selection,
         originalPayloadSha256: row.originalPayloadSha256,
-        ...(value !== undefined &&
-          ((record.server === "stack-packet" &&
-            selectedFrameIndex(row.selection.record) !== undefined) ||
-            JSON.stringify(value).length <= evidencePageSize) && {
-            result: value,
-          }),
+        ...((frame || JSON.stringify(value).length <= evidencePageSize) && {
+          result: value,
+        }),
       });
     }
   }

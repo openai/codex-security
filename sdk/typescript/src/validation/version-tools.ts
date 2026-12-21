@@ -27,13 +27,7 @@ const affected = z
     sinkId: text.optional().describe("Select a sink ID from next."),
   })
   .refine(
-    (
-      input,
-    ): input is typeof input &
-      (
-        | { package: string; sinkId?: undefined }
-        | { package?: undefined; sinkId: string }
-      ) => (input.package === undefined) !== (input.sinkId === undefined),
+    ({ package: name, sinkId }) => Boolean(name) !== Boolean(sinkId),
     "Supply either package or sinkId.",
   );
 
@@ -72,37 +66,32 @@ export const versionTools = [
       advisories: FrozenDependencyAdvisory[] = [],
       stack?: IndexedStackPacket,
     ) {
-      const input = affected.parse(raw);
-      const { version, sinkId } = input;
+      const { version, sinkId, package: name } = affected.parse(raw);
       let pkg: DependencyPackage;
-      if (sinkId === undefined) {
-        pkg = parseDependencyPackage(input.package);
+      if (name !== undefined) {
+        pkg = parseDependencyPackage(name);
       } else {
-        const sink = stack?.sinks.get(sinkId);
+        const sink = sinkId && stack?.sinks.get(sinkId);
         if (!sink)
           return {
             affected: null,
             reason: "Unknown sinkId in this investigation.",
           };
         if (stack?.packet.sinks.sinks) {
-          const {
-            versionScheme,
-            affectedVersions,
-            package: name,
-          } = sink.definition;
+          const { definition } = sink;
           return {
             affected:
               affectedSinkVersion(sink, version, stack.packet.sinks) ?? null,
             sinkId,
-            package: name,
-            scheme: versionScheme,
-            ranges: affectedVersions,
+            package: definition.package,
+            scheme: definition.versionScheme,
+            ranges: definition.affectedVersions,
           };
         }
         // Sinks inferred from advisory symbols use the package's advisory ranges.
-        const { ecosystem, name } = sink.pkg;
+        const { ecosystem, name: component } = sink.pkg;
         if (!ecosystem) return { affected: null, advisories: [] };
-        pkg = { ecosystem, name };
+        pkg = { ecosystem, name: component };
       }
       return {
         affected: affectedByFrozenVersion(pkg, version, advisories) ?? null,

@@ -1192,7 +1192,7 @@ test("empty searches stay in coverage and require current evidence at export", a
   });
 });
 
-test("export rechecks selected premise receipts and full observations before sealing", async () => {
+test("export rechecks premise receipts and observations before sealing", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-bindings-");
   const { repo, run, state } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
@@ -1201,6 +1201,7 @@ test("export rechecks selected premise receipts and full observations before sea
     (await run(["record-evidence"], { ...tool, result: { value } })).receiptId;
   const selected = await capture("projection");
   const whole = await capture("quote");
+  const premise = await capture("premise");
   const { claims } = await run(["record-claims"], {
     claims: [
       {
@@ -1209,7 +1210,7 @@ test("export rechecks selected premise receipts and full observations before sea
         expectedRevision: 0,
         statement: "The decoder is in scope.",
         sources: [],
-        receiptIds: [],
+        receiptIds: [premise],
         dependencies: [],
         receiptSelections: [
           { receiptId: selected, textBlock: null, record: ["value"] },
@@ -1217,49 +1218,35 @@ test("export rechecks selected premise receipts and full observations before sea
       },
     ],
   });
-  await run(["record-assessments"], {
-    items: [
-      {
-        id: "request",
-        use: {
-          ...handler,
-          premises: claims,
-          observations: [
-            {
-              ...tool,
-              sha256: whole,
-              supports: ["context"],
-              reason: "Observed in the debugger.",
-              quote: "quote",
-            },
-          ],
-        },
-      },
-    ],
-  });
+  const observation = {
+    ...tool,
+    sha256: whole,
+    supports: ["context"],
+    reason: "Observed in the debugger.",
+    quote: "quote",
+  };
+  const use = { ...handler, premises: claims, observations: [observation] };
+  await run(["record-assessments"], { items: [{ id: "request", use }] });
   const draft = await run(["draft"]);
   const store = new DependencyAttemptStore(state);
   try {
-    const projection = store.get("evidence", selected)!;
-    const original = store.get("evidence", whole)!;
     const result = { structuredContent: { value: "changed" } };
-    for (const record of [
-      { ...projection, result },
-      { ...projection, arguments: { changed: true } },
-      { ...original, result },
-      { ...original, tool: "other" },
-    ]) {
-      store.set("evidence", record.sha256, record);
+    for (const [id, change] of [
+      [selected, { result }],
+      [selected, { arguments: { changed: true } }],
+      [whole, { result }],
+      [whole, { tool: "other" }],
+      [premise, { result }],
+    ] as const) {
+      const original = store.get("evidence", id)!;
+      store.set("evidence", id, { ...original, ...change });
       await expect(run(["finalize"])).rejects.toThrow(
-        "Changed cited receipt " + record.sha256,
+        "Changed cited receipt " + id,
       );
       expect(store.has("investigation", "final")).toBe(false);
-      store.set(
-        "evidence",
-        record.sha256,
-        record.sha256 === selected ? projection : original,
-      );
+      store.set("evidence", id, original);
     }
+    const projection = store.get("evidence", selected)!;
     using db = openSqliteDatabase(state);
     db.prepare("DELETE FROM records WHERE kind = 'evidence' AND id = ?").run(
       selected,

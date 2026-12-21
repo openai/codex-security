@@ -8,6 +8,7 @@ import type { DependencyAttemptStore } from "./attempt-store.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import {
   dependencyReceiptSelectionSchema,
+  receiptBindings,
   selectedReceiptValue,
   requireEvidenceField,
   recordSourceNote,
@@ -172,12 +173,10 @@ function localReceipt(
 // turn/start accepts at most 1 Mi characters of user text. Page a snapshot
 // scoped to that request so concurrent claim revisions cannot change its input.
 const maxPromptChars = 1_048_576;
+type Analysis = ExploitabilityVulnerabilityDraft["analyses"][number];
 type PromptInput = Record<string, unknown> & {
   approvedClaims?: ReturnType<typeof prepareClaimReview>["approvedClaims"];
-  analyses?: Pick<
-    ExploitabilityVulnerabilityDraft["analyses"][number],
-    "coverage"
-  >[];
+  analyses?: Pick<Analysis, "coverage">[];
 };
 
 export function dependencyAgentPrompt(
@@ -332,17 +331,12 @@ export function evidencePage(
   };
 }
 // A result can be paged repeatedly across several review turns.
-const payloadHashes = new WeakMap<DependencyEvidenceRecord, string>();
+const { payloadDigest } = receiptBindings();
 function receiptMetadata(record: DependencyEvidenceRecord) {
-  let originalPayloadSha256 = payloadHashes.get(record);
-  if (originalPayloadSha256 === undefined) {
-    originalPayloadSha256 = dependencyRecordHash(record.result);
-    payloadHashes.set(record, originalPayloadSha256);
-  }
   const linked = record as Partial<LinkedDependencyEvidence>;
   return {
     id: record.sha256,
-    originalPayloadSha256,
+    originalPayloadSha256: payloadDigest(record),
     server: record.server,
     tool: record.tool,
     ...(isCommandEvidence(record) && {

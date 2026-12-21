@@ -1158,27 +1158,28 @@ describe("custom validation", () => {
 
 test("custom validation rejects invalid MCP settings instead of losing tool restrictions", async () => {
   const plugin = await temporaryDirectory();
-  const manifest = (disabled_tools: JsonValue) =>
+  const manifest = (server: JsonValue) =>
     writeFile(
       join(plugin, ".mcp.json"),
-      JSON.stringify({ mcpServers: { "codex-security": { disabled_tools } } }),
+      JSON.stringify({ mcpServers: { "codex-security": server } }),
     );
-  await manifest([]);
+  await manifest({});
+  await expect(
+    customValidationConfig({ mcp_servers: [] }, plugin),
+  ).rejects.toThrow("Invalid custom validation MCP server table");
   const invalid: JsonValue[] = [
     "server",
     { disabled_tools: "user_disabled_tool" },
     { disabled_tools: [42] },
     { cwd: 42 },
   ];
-  for (const server of invalid)
+  for (const server of invalid) {
+    const mcp_servers = { "codex-security": server };
     await expect(
-      customValidationConfig(
-        { mcp_servers: { "codex-security": server } },
-        plugin,
-      ),
+      customValidationConfig({ mcp_servers }, plugin),
     ).rejects.toThrow("Invalid custom validation MCP server settings");
-
-  await manifest("disabled");
+  }
+  await manifest({ disabled_tools: "disabled" });
   await expect(customValidationConfig({}, plugin)).rejects.toThrow(
     "Invalid custom validation plugin MCP server",
   );

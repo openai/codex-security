@@ -196,25 +196,9 @@ test("accepted replies retain extension data and private retry evidence without 
   expect(JSON.stringify(accepted)).not.toContain("private-id");
 });
 
-test("unencodable record extensions defer only the affected item", async () => {
-  const cycle: unknown[] = [];
-  cycle.push(cycle);
-  for (const extension of [1n, cycle]) {
-    const record = {
-      ...validationRecord(provider.name, "one", "high"),
-      extension,
-    };
-    const results = await batch([{ ...valid, record }, valid]);
-    expect(results[0]?.disposition).toBe("deferred");
-    expect(results[1]).toEqual(valid);
-    expect(() => JSON.stringify(results)).not.toThrow();
-  }
-});
-
-test("uncopyable inputs skip submission and uncopyable replies defer only their slot", async () => {
+test("uncopyable inputs skip submission and malformed replies defer only their slot", async () => {
   const extension = () => "raw payload";
   let calls = 0;
-  const invalid = { ...valid, extension };
   const skipped = await assessBatch(
     {
       ...provider,
@@ -232,8 +216,19 @@ test("uncopyable inputs skip submission and uncopyable replies defer only their 
     "deferred",
     "deferred",
   ]);
-  const results = await batch([invalid, valid]);
-  expect(results[0]?.disposition).toBe("deferred");
-  expect(results[1]).toEqual(valid);
-  expect(JSON.stringify([...skipped, ...results])).not.toContain("raw payload");
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  const record = validationRecord(provider.name, "one", "high");
+  for (const invalid of [
+    { ...valid, extension },
+    { ...valid, record: { ...record, extension: 1n } },
+    { ...valid, record: { ...record, extension: cycle } },
+  ]) {
+    const results = await batch([invalid, valid]);
+    expect(results[0]?.disposition).toBe("deferred");
+    expect(results[1]).toEqual(valid);
+    expect(JSON.stringify([...skipped, ...results])).not.toContain(
+      "raw payload",
+    );
+  }
 });

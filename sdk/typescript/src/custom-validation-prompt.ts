@@ -161,10 +161,10 @@ export async function customValidationConfig(
   pluginRoot: string,
 ): Promise<JsonObject> {
   config = resolveCodexProfile(config);
-  const manifest: unknown = JSON.parse(
-    await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
+  const manifest = asRecord(
+    JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8")),
   );
-  const server = asRecord(asRecord(manifest)?.["mcpServers"])?.[PLUGIN_NAME];
+  const server = asRecord(manifest?.["mcpServers"])?.[PLUGIN_NAME];
   if (!isConfigTable(server) || !validationServer.validate(server))
     throw new ConfigurationError(
       "Invalid custom validation plugin MCP server.",

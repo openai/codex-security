@@ -133,9 +133,9 @@ export function selectedReceiptValue(
   );
 }
 
-/** Scope digest reuse to a single batch or export with stable receipt bodies. */
+/** Reuse a digest only while the host holds a stable receipt snapshot. */
 export function receiptBindings() {
-  const hashes = new Map<DependencyEvidenceRecord, string>();
+  const hashes = new WeakMap<DependencyEvidenceRecord, string>();
   function payloadDigest(original: DependencyEvidenceRecord) {
     let digest = hashes.get(original);
     if (digest === undefined) {
@@ -149,26 +149,24 @@ export function receiptBindings() {
     original: DependencyEvidenceRecord,
     selection: BoundReceiptSelection["selection"],
   ): BoundReceiptSelection {
-    const parent =
-      "linkedFrom" in original && typeof original.linkedFrom === "string"
-        ? original.linkedFrom
-        : undefined;
+    const { server, tool, sha256: receiptId } = original;
+    const parent = "linkedFrom" in original && original.linkedFrom;
     const origin = {
-      tool: original.tool,
+      tool,
       arguments: original.arguments,
-      ...(parent && { parentReceiptId: parent }),
+      ...(typeof parent === "string" && parent && { parentReceiptId: parent }),
     };
     const originalPayloadSha256 = payloadDigest(original);
     const key = dependencyRecordHash({
-      server: original.server,
+      server,
       origin,
       payloadSha256: originalPayloadSha256,
       selection,
     });
     return {
       key,
-      receiptId: original.sha256,
-      server: original.server,
+      receiptId,
+      server,
       origin,
       originalPayloadSha256,
       selection,
@@ -183,15 +181,16 @@ export function bindReceiptSelections(
   get: (id: string) => DependencyEvidenceRecord | undefined,
 ) {
   const { bind } = receiptBindings();
-  const bindings = selected.map(({ receiptId, textBlock, record }) => {
+  const bindings = new Map<string, BoundReceiptSelection>();
+  for (const { receiptId, ...selection } of selected) {
     const original = get(receiptId);
     if (!original || original.sha256 !== receiptId)
       throw new Error("Unknown receipt selection: " + receiptId);
-    const selection = { textBlock, record };
     selectedReceiptValue(original, selection);
-    return bind(original, selection);
-  });
-  return [...new Map(bindings.map((row) => [row.key, row])).values()];
+    const row = bind(original, selection);
+    bindings.set(row.key, row);
+  }
+  return [...bindings.values()];
 }
 
 export const selectedReceiptKey = (row: BoundReceiptSelection) =>
