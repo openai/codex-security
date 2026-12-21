@@ -74,6 +74,7 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
     '\uFEFF{"dependencies":{"codec":"1"},}',
+    ' \uFEFF{"dependencies":{"codec":"1"}}',
     '\uFEFF\uFEFF{"dependencies":{"codec":"1"}}',
     '{"dependencies":{"codec":"1"},"dependencies":{}}',
     "null",
