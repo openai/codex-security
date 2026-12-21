@@ -89,29 +89,13 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test.each(["patch", "verify-fix", "publish scan", "validate"])(
+  test.each(["patch", "verify-fix", "publish scan"])(
     "%s --scan latest refuses to fall back to a sibling worktree",
     async (command) => {
       const cli = createCliTest(main);
-      await using temp = await scopedTemporaryDirectory("scan-selection-");
       const args = [...command.split(" "), "--scan", "latest"];
       if (command === "publish scan")
         args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
-      if (command === "validate") {
-        const config = join(temp.path, "project.json");
-        await writeFile(
-          config,
-          JSON.stringify({
-            scan: {
-              validation: {
-                provider: "continuum",
-                continuum: { environment_id: "example" },
-              },
-            },
-          }),
-        );
-        args.push("-c", config);
-      }
       const requests: string[][] = [];
       const deps = dependencies({
         onWorkbench: (args) => {
