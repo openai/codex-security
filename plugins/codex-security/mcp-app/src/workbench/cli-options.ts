@@ -83,7 +83,7 @@ const findingActions = {
     {
       choices: {
         status: lists.findingChoices.status,
-        "close-reason": ["already_fixed", "wont_fix", "false_positive"],
+        "close-reason": lists.findingCloseReason.options,
       },
     },
   ),

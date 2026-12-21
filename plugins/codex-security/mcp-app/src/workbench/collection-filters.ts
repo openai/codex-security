@@ -17,6 +17,11 @@ export const findingSort = ["severity_asc", "severity_desc"] as const;
 
 export const scanMode = z.enum(scanChoices.mode);
 export const findingStatus = z.enum(findingChoices.status);
+export const findingCloseReason = z.enum([
+  "already_fixed",
+  "wont_fix",
+  "false_positive",
+]);
 const limit = z.number().int().positive();
 const offset = z.number().int().nonnegative().optional();
 // Internal callers can request larger pages than the MCP tools.

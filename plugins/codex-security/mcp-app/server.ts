@@ -422,9 +422,7 @@ const scanContextSchema = {
   ),
 };
 const findingTriageSchema = {
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  closeReason: lists.findingCloseReason.optional(),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
   status: lists.findingStatus,

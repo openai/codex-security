@@ -31,9 +31,7 @@ import { optionalText, stripScanText } from "./scan-text";
 const triage = z.strictObject({
   occurrenceId: credential.shape.occurrenceId,
   status: lists.findingStatus,
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  closeReason: lists.findingCloseReason.optional(),
   note: z.string().optional(),
 });
 type Triage = z.infer<typeof triage>;
