@@ -166,7 +166,7 @@ jobs:
           DIGEST: ${{ steps.candidate.outputs.digest }}
         run: |
           archive="oci-archive:$RUNNER_TEMP/image.tar"
-          skopeo inspect --raw "$archive" | sha256sum | cut -d' ' -f1 | grep -Fxq "${DIGEST#sha256:}"
+          skopeo inspect --raw "$archive" | sha256sum | cut -d' ' -f1 | grep -Fx "${DIGEST#sha256:}" > /dev/null
           skopeo copy "$archive" docker-daemon:codex-security:release-candidate
           printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
 
@@ -258,7 +258,7 @@ jobs:
             ' > /dev/null
 
           if ! docker info --format '{{json .SecurityOptions}}' |
-            grep -Fq '"name=apparmor"'; then
+            grep -F '"name=apparmor"' > /dev/null; then
             echo '::notice::This Docker host does not expose AppArmor; the default customer workflow remains available.'
             exit 0
           fi
