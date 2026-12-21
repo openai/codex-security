@@ -192,9 +192,11 @@
     const source = value.trim();
     if (!source || /[\\\u0000-\u001f\u007f]/.test(source)) return null;
     if (source.startsWith("#")) {
-      const { hash } = new URL(source, global.location.href);
-      // Emit only the escaped fragment and keep "#" even when URL.hash is empty.
-      return { url: "#" + hash.slice(1), external: false };
+      // Match browser navigation for lone UTF-16 surrogates.
+      const name = source.slice(1).replace(/\p{Surrogate}/gu, "\uFFFD");
+      // Leave existing percent escapes and passage markers (:~:text=) intact.
+      const fragment = encodeURI(name).replaceAll("%25", "%");
+      return { url: "#" + fragment, external: false };
     }
     if (!/^(?:https?:\/\/|mailto:)/i.test(source)) return null;
     try {

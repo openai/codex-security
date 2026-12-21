@@ -67,7 +67,8 @@ test(
     const dialog = editor.getByRole("dialog", { name: "New ticket" });
     const assignment =
       "\n# Evidence\n\nCheck $n < 10$ against [notes](notes.txt).\n\n" +
-      '[Entry](#file%20"><img>) [Top](#) [Unsafe](javascript:alert%281%29)\n';
+      '[Entry](#file%20"><img>) [Top](#) [Unsafe](javascript:alert%281%29)\n' +
+      "[Literal](#café:50%) [Encoded](#caf%c3%a9%3A50%25) [Passage](#:~:text=archive,paths)\n";
     await dialog.getByLabel("Title").fill("Check archive paths");
     await dialog.getByLabel("Assignment", { exact: true }).fill(assignment);
     await dialog.getByLabel("Add files").setInputFiles({
@@ -108,6 +109,25 @@ test(
         await expect(link("Unsafe")).toHaveCount(0);
         await link("Entry").click();
         await expect(reader).toHaveURL(new URL(hash, detail).href);
+      },
+    );
+    await t.test(
+      "literal and encoded anchors reach the same heading",
+      async () => {
+        const link = (name) => reader.getByRole("link", { name, exact: true });
+        await expect(link("Passage")).toHaveAttribute(
+          "href",
+          "#:~:text=archive,paths",
+        );
+        await reader.locator("#overview .markdown h1").evaluate((heading) => {
+          heading.id = "café:50%";
+        });
+        for (const name of ["Literal", "Encoded"]) {
+          await link("Top").click();
+          await expect(reader.locator(":target")).toHaveCount(0);
+          await link(name).click();
+          await expect(reader.locator("h1:target")).toHaveText("Evidence");
+        }
       },
     );
     await expect(
