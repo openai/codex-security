@@ -8099,7 +8099,7 @@ export async function main(
       destructive: false,
       args: z.object({
         findings: findingArguments.describe(
-          "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+          "Finding text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID.",
         ),
       }),
       options: z.object({
@@ -8338,7 +8338,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -10391,8 +10391,7 @@ function resolveRemediationInputs(
     );
   }
   const savedFindings =
-    scan !== undefined ||
-    (positionals.length > 0 && positionals.every(isFindingIdentifier));
+    scan !== undefined || positionals.some(isFindingIdentifier);
   if (savedFindings && linear) {
     throw new CodexSecurityError(
       "Saved findings cannot be combined with Linear issues or projects.",

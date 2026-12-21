@@ -3734,6 +3734,10 @@ codex-security patch --scan SCAN_ID --severity high --json
 codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 ```
 
+Pass saved IDs separately from descriptions and files. To use an ID as literal
+text, prefix it with `text:`, for example `text:occ_example`. To read a file
+named `occ_example`, use `./occ_example`.
+
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
