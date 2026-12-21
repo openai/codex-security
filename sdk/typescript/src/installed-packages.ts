@@ -133,7 +133,7 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path);
+      const lock = external ? undefined : lockfileParser(path, warn);
       if (
         lock &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(

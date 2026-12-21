@@ -1487,10 +1487,11 @@ Finding package metadata in an external directory does not prove that the
 implementation is available.
 
 By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
-and groups matches without readable source in one warning. Use
-`--on-lead-resolution-failure=fail` to stop before Standard starts in either
-case. Both policies allow a scan with no identified versions or inconclusive
-version comparisons.
+and groups matches without readable source in one warning. For duplicate IDs
+in a pnpm package map or shard, it warns, keeps identical entries once and
+skips only conflicting IDs. With `--on-lead-resolution-failure=fail`, any
+of these problems stops the scan before Standard starts. Both policies allow
+a scan with no identified versions or inconclusive version comparisons.
 
 #### How Codex prioritizes dependencies
 
@@ -2073,8 +2074,9 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. Each result points to the files that establish the affected version.
-Review the match to determine whether the vulnerable code is reachable.
+error. It counts identical pnpm entries once and skips conflicting IDs.
+Each result points to the files that establish the affected version. Review
+the match to determine whether the vulnerable code is reachable.
 
 ## Review one system across repositories
 

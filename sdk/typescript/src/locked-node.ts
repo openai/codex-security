@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
@@ -47,7 +48,9 @@ export function npmPackages(text: string) {
   return distinctReleases(pins);
 }
 
-export function pnpmPackages(text: string, shard = false) {
+type Warn = (message: string) => void;
+
+export function pnpmPackages(text: string, shard = false, warn?: Warn) {
   // pnpm 11 can prepend an environment lockfile for config dependencies.
   // Both YAML documents have their own packages section.
   const [first, project, extra] =
@@ -56,13 +59,13 @@ export function pnpmPackages(text: string, shard = false) {
       : [text];
   if (extra !== undefined)
     throw new Error("Unexpected extra pnpm lockfile document.");
-  const pins = pnpmDocument(first!, shard);
+  const pins = pnpmDocument(first!, shard, warn);
   return distinctReleases(
-    project ? pins.concat(pnpmDocument(project, shard)) : pins,
+    project ? pins.concat(pnpmDocument(project, shard, warn)) : pins,
   );
 }
 
-function pnpmDocument(text: string, shard: boolean) {
+function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   // Only packages contains resolved releases. Importers and snapshots can
   // dwarf that section and repeat a version for every peer configuration.
   const start = shard ? -1 : text.search(/^packages:/mu);
@@ -78,17 +81,32 @@ function pnpmDocument(text: string, shard: boolean) {
     uniqueKeys: false,
   });
   if (document.errors.length) throw document.errors[0];
-  const lock = asRecord(document.toJS({ maxAliasCount: 0 }));
+  const noAliases = { maxAliasCount: 0 };
+  const lock = asRecord(document.toJS(noAliases));
   if (!lock) throw new Error("Expected a pnpm lockfile.");
   const packages = shard ? lock : lock["packages"];
   if (packages === undefined) return [];
   if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
-  const packageMap = shard ? document.contents : document.get("packages", true);
-  const entries = Object.entries(packages);
-  if (isMap(packageMap) && packageMap.items.length !== entries.length)
-    throw new Error("Found duplicate pnpm package IDs.");
+  const map = shard ? document.contents : document.get("packages", true);
+  // Conversion keeps the last value. Revisit the original pairs only if keys collapsed.
+  if (isMap(map) && map.items.length !== Object.keys(packages).length) {
+    if (!warn) throw new Error("Found duplicate pnpm package IDs.");
+    const groups = Map.groupBy(map.items, ({ key }) => String(key));
+    for (const [id, pairs] of groups) {
+      if (pairs.length === 1) continue;
+      const same = pairs.every(
+        ({ value }) =>
+          isMap(value) &&
+          isDeepStrictEqual(value.toJS(document, noAliases), packages[id]),
+      );
+      if (!same) delete packages[id];
+      warn(
+        `Duplicate pnpm package ID ${id}. ${same ? "Identical entries counted once." : "Conflicting entries skipped."}`,
+      );
+    }
+  }
   const pins: PackagePin[] = [];
-  for (const [id, entry] of entries) {
+  for (const [id, entry] of Object.entries(packages)) {
     if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
     const resolution = asRecord(entry["resolution"]);
     if (

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -22,9 +22,10 @@ test("dependency alerts exports locked releases without inference or source gran
   await using tmp = await scopedTemporaryDirectory("dependency-alerts-");
   const repository = join(tmp.path, "repo");
   await mkdir(join(repository, "sub project"), { recursive: true });
-  await writeJson(join(repository, "sub project", "package-lock.json"), {
-    packages: { "node_modules/decoder": { version: "1.0.0" } },
-  });
+  await writeFile(
+    join(repository, "sub project", "pnpm-lock.yaml"),
+    "packages:\n  decoder@1.0.0: {}\n  other@2.0.0: {}\n  other@2.0.0: {}",
+  );
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.createSecurity = throwing("Unexpected inference");
   deps.requestLeadData = async (url) => {
@@ -44,18 +45,21 @@ test("dependency alerts exports locked releases without inference or source gran
     await runCli(["dependency", "alerts", "repo"], deps),
     stderr.text(),
   ).toBe(0);
+  expect(stderr.text()).toContain(
+    "sub project/pnpm-lock.yaml: Duplicate pnpm package ID other@2.0.0",
+  );
   const report = JSON.parse(stdout.text());
   expect(report.version).toBe("2.1.0");
   const [alert] = report.runs[0].results;
   expect(alert.ruleId).toBe("CVE-2099-1000");
   expect(alert.locations[0].physicalLocation.artifactLocation.uri).toBe(
-    "sub%20project/package-lock.json",
+    "sub%20project/pnpm-lock.yaml",
   );
   expect(alert.properties.advisories[0].affected[0].matches).toEqual([
     {
       version: "1.0.0",
       locations: [],
-      lockfiles: ["sub project/package-lock.json"],
+      lockfiles: ["sub project/pnpm-lock.yaml"],
     },
   ]);
 });

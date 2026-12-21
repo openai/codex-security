@@ -76,16 +76,32 @@ snapshots:
   ).toBeUndefined();
 });
 
+test("pnpm warns for identical duplicates and skips conflicting IDs only", () => {
+  const rows = `codec@1.0.0: {}
+'codec@1.0.0': {}
+fork@2.0.0: {}
+fork@2.0.0: {resolution: {directory: ../local}}
+fork@2.0.0: {}`;
+  for (const [path, text] of [
+    ["pnpm-lock.yaml", "packages:\n  " + rows.replaceAll("\n", "\n  ")],
+    ["pnpm-lock/shards/packages/c.yaml", rows],
+  ] as const) {
+    expect(() => lockfileParser(path)!(text)).toThrow(/duplicate/i);
+    const warnings: string[] = [];
+    const parse = lockfileParser(path, (message) => warnings.push(message))!;
+    expect(parse(text)).toEqual([
+      { ecosystem: "npm", name: "codec", version: "1.0.0" },
+    ]);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toMatch(/fork@2\.0\.0.*skipped/i);
+  }
+});
+
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
   for (const [path, text] of [
     ["package-lock.json", "{invalid"],
     ["package-lock.json", '{"packages":[]}'],
     ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
-    ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {}\n  'foo@1.0.0': {}"],
-    [
-      "pnpm-lock/shards/packages/c.yaml",
-      "codec@1.0.0: {}\ncodec@1.0.0: {resolution: {directory: ../local}}",
-    ],
     ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
   ] as const) {
     const parse = lockfileParser(path);
