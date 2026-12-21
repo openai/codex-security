@@ -7,6 +7,7 @@ import {
   parseContractJson,
 } from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
+import { recordSealedFindingUpdates } from "./finding-updates";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
@@ -612,6 +613,8 @@ export async function prepareRetention(
           const now = timestamp();
           if (parent || !isDeepStrictEqual(stored, warnings)) {
             indexScan(db, id, dir, prepared, completedAt, true);
+            if (scan.mode !== "deep")
+              recordSealedFindingUpdates(db, scan, prepared, "retained");
             const write = db
               .prepare(
                 `UPDATE scans SET seal_manifest_digest=?,retained_source_digests_json=?,retained_checkpoint_heads_json=?,
