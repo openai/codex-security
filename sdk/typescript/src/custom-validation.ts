@@ -1,3 +1,4 @@
+import type { ValidationDisposition } from "./finding-store.js";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import Ajv2020, { _ } from "ajv/dist/2020.js";
@@ -31,7 +32,6 @@ type Finding = Pick<
   | "extensions"
 > &
   Record<string, unknown>;
-type Disposition = "reportable" | "suppressed" | "not_applicable" | "deferred";
 
 export interface CustomValidationResult {
   status: "complete" | "incomplete";
@@ -39,7 +39,7 @@ export interface CustomValidationResult {
   validations: Array<{
     candidateId: string;
     validation: {
-      disposition: Disposition;
+      disposition: ValidationDisposition;
       method: string;
       confidence: "high" | "medium" | "low";
       confidence_rationale: string;

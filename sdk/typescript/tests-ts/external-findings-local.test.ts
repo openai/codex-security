@@ -284,8 +284,10 @@ describe("local normalized scanner findings", () => {
       if (shouldFail)
         await expect(prepared.import()).rejects.toMatchObject({ selection });
       else
-        expect(await prepared.import()).toMatchObject({
+        expect(await prepared.import()).toStrictEqual({
+          repository: prepared.preview.repository,
           ...selection,
+          ready: 0,
           counts: { created: 0, updated: 0, unchanged: 0 },
         });
       expect(existsSync(stateDirectory)).toBe(false);
