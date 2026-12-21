@@ -1,3 +1,4 @@
+import { stripScanText } from "./workbench/scan-text.js";
 import { isRecord } from "./record.js";
 import { hasRequiredFindingText } from "./contract-values.js";
 
@@ -13,6 +14,39 @@ const attackLists = [
   "steps",
 ];
 const flowFields = ["summary", "source", "sink", "outcome"];
+
+/** Reproduce the Python workbench's stopped finding normalization. */
+export function recoverChangeConditions(finding: Fields) {
+  const { severity } = finding;
+  if (!isRecord(severity)) return false;
+  const value = severity.changeConditions;
+  if (
+    !Array.isArray(value) ||
+    !value.length ||
+    !value.every(hasRequiredFindingText)
+  )
+    return false;
+  severity.changeConditions = value.map(stripScanText).join(" ");
+  return true;
+}
+
+export function recoverLegacyWorkerConditions(
+  worker: Fields,
+  warnings: string[],
+) {
+  if (
+    !isRecord(worker.coverage) ||
+    "reviewState" in worker ||
+    !Array.isArray(worker.findings)
+  )
+    return;
+  for (const [index, finding] of worker.findings.entries()) {
+    if (isRecord(finding) && recoverChangeConditions(finding))
+      warnings.push(
+        `Recovered finding ${index + 1}: normalized severity change conditions.`,
+      );
+  }
+}
 
 /** Compatibility for historical report reads; never use this to admit new writes. */
 export function normalizePersistedFindingDetails(
