@@ -68,7 +68,10 @@ const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS 
                'status', CASE WHEN scans.canceled_at <> '' THEN 'canceled' ELSE scans.status END,
                'updatedAt', p.updated_at
            ),
-           CASE WHEN run.scan_id IS NULL THEN '{}' ELSE (
+           CASE
+               WHEN p.last_observed_phase_json IS NOT NULL
+                   THEN json_object('lastObservedPhase', json(p.last_observed_phase_json))
+               WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
                    'completed', run.completion_sequence,

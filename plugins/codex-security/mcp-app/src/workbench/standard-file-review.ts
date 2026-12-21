@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { safeRelativePath } from "../contract-values";
-import { isSourceMetadata } from "../helpers/inventory-paths";
+import { ancestors, isSourceMetadata } from "../helpers/inventory-paths";
 import { openScanReadRoot, sameVersion } from "../scan-read-root";
 import { checkoutGit, directoryContentDigest } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
@@ -98,17 +98,9 @@ function requireScope(
 ) {
   const included = new Set(includes);
   const excluded = new Set(excludes);
-  const depth = new Set(
-    [...includes, ...excludes].map((path) =>
-      path === "." ? 0 : path.split("/").length,
-    ),
-  );
   for (const path of files.keys()) {
-    const parts = path.split("/");
     let allowed = false;
-    for (const size of depth) {
-      if (size > parts.length) continue;
-      const prefix = parts.slice(0, size).join("/") || ".";
+    for (const prefix of ancestors(path)) {
       if (excluded.has(prefix)) {
         allowed = false;
         break;

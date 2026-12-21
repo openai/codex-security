@@ -6,6 +6,9 @@ Both accept the same arguments and options. If `cs` runs another program, use
 conflict, use `npx @openai/codex-security` in place of either command for
 login and scanning. See the [installation guide](../README.md#install).
 
+For releases published under both names, you can also use the
+[Daybreak CLI](#daybreak-cli).
+
 ```bash
 codex-security --help
 codex-security scan --help
@@ -21,6 +24,11 @@ comparing scans across installations.
 can appear around a subcommand, for example `cs scans --json show`. Use `--`
 after the command to pass the remaining words as literal positional arguments,
 including file names that begin with a dash.
+
+Commands that select a single scan reject different `--scan` values in the
+same invocation. Conflicting values for `--dry-run`, `--mock`, `--create-pr`,
+or `--external-sandbox` also stop the command before work starts. Options
+documented as lists still accept multiple values.
 
 ## Find a workflow
 
@@ -48,8 +56,33 @@ including file names that begin with a dash.
 - [Scan with leads](lead-scans.md) (advanced).
 - [Draft a security policy](#generate-a-security-policy) or
   [export a saved threat model](#export-a-threat-model).
+- [Optimize a container image](#optimize-a-container-image) and test a replacement with Docker.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
+
+## Daybreak CLI
+
+If your release also ships as `@openai/daybreak`, you can install it alongside
+`@openai/codex-security` without changing existing scripts.
+
+```sh
+npm install --global @openai/daybreak
+daybreak --version
+daybreak scans show
+```
+
+Use `daybreak` in place of `codex-security` or `cs` in these examples. For
+one-off use, run `npx @openai/daybreak`. Each CLI updates its own package.
+Both use the same configuration, credentials and saved scans when run
+with the same state directory. Keep `codex-security.yaml` and existing
+`CODEX_SECURITY_*` variables. Installing Daybreak does not enable a cyber
+access program.
+
+Only `@openai/codex-security` provides `cs` and `codex-security`. Keep that
+installation while scripts, shell completions or generated skills use it.
+MCP registrations and pre-commit hooks can store absolute paths to the
+previous installation. Review them before uninstalling. See
+[local pre-commit checks](#local-pre-commit-checks) and the `mcp add` guidance below.
 
 ## Updating the CLI
 
@@ -241,8 +274,11 @@ Some cybersecurity requests and protected findings require
 ### Daybreak opt-in
 
 Use `--codex daybreak=true` for native Codex selection. This can choose Red
-when a model offers Red without Blue. Leave the toggle unset for the
-[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
+when a model offers Red without Blue. With bundled Codex and the built-in
+OpenAI provider, [scans](#select-a-cyber-access-program),
+[local patches](#choose-a-patch-model), [fix verification](#verify-fixes),
+and [local validation](validation.md) prefer Blue when available. Leave
+the toggle unset for automatic selection or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -262,10 +298,12 @@ file even if it is enabled in your personal Codex configuration.
 For the plugin inside Codex, use the desktop Daybreak toggle or `/daybreak` in
 an interactive CLI session. For headless Codex, use `codex exec -c daybreak=true`
 or set top-level `daybreak = true` in the configuration loaded by the runner.
-Deep Scan inherits the active turn's effective access program from its saved
-Codex session, including an explicit Standard selection. Discovery workers retain that selection when resumed. If the host does not supply a
-persisted turn context, workers use their runner configuration; CLI and SDK scans
-use the explicit scan settings above.
+Deep Scan workers inherit the program requested by the active Codex turn,
+including an explicit Standard selection. If the turn left the choice to the
+server, workers do the same unless you configured a program or Daybreak
+setting for them. This also applies when workers resume. If the host doesn't
+save the turn context, workers use their runner configuration. CLI and SDK
+scans use the explicit scan settings above.
 
 The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
@@ -499,9 +537,13 @@ If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Kee
 Hub token on the gateway.
 
 Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits `namespace`, which Codex uses for its scan-completion tool. Support can
-vary by route. A dry run checks configuration only. Verify a full Standard scan
-with code you can share with Hugging Face and the selected inference provider.
+omits `namespace` and `web_search`. Codex uses a namespaced tool to finish the
+scan and may request web search. If your route rejects these tools, use a
+gateway that translates namespaced calls and handles web search, or disable
+web search if that is the only unsupported tool.
+
+A dry run checks configuration only. Verify a full Standard scan with code you
+can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -727,6 +769,7 @@ codex-security scan . --path src --path tests
 codex-security scan . --exclude-path examples/
 codex-security scan . --diff origin/main --json
 codex-security scan . --working-tree
+codex-security scan . --no-chaining
 codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
@@ -735,6 +778,15 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+By default, scans check whether one finding lets an attacker exploit another.
+With `--no-chaining`, the CLI omits the review instructions and chaining guide
+from the plugin files it gives Standard scans, diff scans, and Deep Scan
+workers. Scans still validate individual findings and assess their attack paths.
+The separate [chain review for SARIF and dependency leads](lead-scans.md#check-for-chains)
+is unchanged.
+`bulk-scan` and `scan-components` apply the flag to every scan. `scans resume`
+and `scans rerun` keep the saved setting.
 
 Before the first discovery worker starts, Deep Scan checks the selected paths
 for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
@@ -826,6 +878,8 @@ canonical paths for shared documents and prompt files.
 Save scan, validation, and post-scan prompt files as UTF-8.
 
 For DOCX files, put guidance in the main document body (`word/document.xml`).
+The archive must contain exactly one such part with a valid checksum and an
+uncompressed size of at most 25 MiB.
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
 It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
@@ -982,8 +1036,10 @@ calls fall outside scan cost accounting. `--validate` excludes `--dry-run`,
 
 Configure AWS Continuum, Tenzai or both in [one trusted file](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md#choose-the-destination).
 On `validate --scan`, `--provider` overrides the optional `scan.validation.provider`
-default. Without a default, choose a provider explicitly. `--scan latest` spans
-linked worktrees. Use exact IDs for comparisons and retries. Review the full
+default. Without a default, choose a provider explicitly. For submissions,
+`--scan latest` selects the most recent completed scan in this worktree.
+`--history --scan latest` still spans linked worktrees. Use exact IDs to
+select another worktree or for comparisons and retries. Review the full
 export first because summaries can truncate sensitive text.
 
 ```sh
@@ -1189,6 +1245,10 @@ instead. That flow retains unassessed source evidence without creating a scan.
 ```bash
 codex-security scan /path/to/repository --mock
 ```
+
+Use `--mock=false` or `--dry-run=false` to explicitly turn off either mode.
+A separate `true` or `false` after these flags is rejected. Use `./false`
+for a repository named `false`.
 
 The SDK equivalent is `security.run(repository, { mock: true })`. Mock scans
 save synthetic results through the normal reporting and history flow without
@@ -1446,6 +1506,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
@@ -1634,6 +1698,25 @@ The built-in CLI and SDK helpers for component planning, finding matching,
 severity classification, and owner suggestions work from text. They disable
 `view_image` for those turns. Fresh and resumed Deep Scan discovery workers
 keep the scan's own tool settings.
+
+When a parent or worker needs shell assignments, telemetry exporter tables, or
+an `openai_base_url` or `chatgpt_base_url` with user information, a query or a
+fragment, Deep Scan combines them with the selected provider profile in a
+temporary file in `CODEX_HOME` (default `~/.codex`). This keeps those settings
+out of native parent, worker and preflight arguments. The file has mode `0600`
+on Unix. On Windows, Deep Scan uses Windows PowerShell to restrict access to
+the owner, SYSTEM and administrators and verifies the permissions before
+writing.
+
+Worker copies are removed at thread startup or exit. Parent copies are removed
+after the scan, including any follow-up turn. An abrupt stop can leave credentials
+in `codex_security_parent_<UUID>.config.toml` or
+`codex_security_worker_<UUID>.config.toml`. Once all scans using that home have
+stopped, delete leftover files with those exact patterns. Keep other profiles.
+
+With a stored login and a private base URL, automatic program selection uses a
+local model catalog if available. Otherwise it warns and requests Standard.
+Use a named profile to keep private values out of your own CLI invocation.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
@@ -2201,9 +2284,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 
@@ -2369,9 +2454,22 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
+The `publish` commands and `import sonar` reject conflicting values for
+single-value options. For example, combining `--dry-run` with `--no-dry-run`
+stops the command before publication. You can still repeat selectors such as
+`--finding-id` when publishing a scan to Linear. Only boolean flags accept
+a `--no-` prefix.
+
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
-The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
+takes a checkout path. Supply a stable `--source-key` on every run. Choose a
+different key when you use the same export path for another asset. The CLI
+does not remember keys by filename.
+
+Omit `--provider` to detect the reader from the report contents. Detection and
+validation use the same bytes, including for gzip reports. Use `--provider` for
+unknown or ambiguous formats. Native Semgrep and OpenGrep JSON require an
+explicit reader because their formats overlap and their finding IDs differ.
+`--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
 and branch in the source key.
@@ -2418,6 +2516,10 @@ with status 0. After confirmation, the import stores the ready records and
 exits with status 1. If all records are excluded, both commands exit with
 status 2. A clean empty report exits with status 0 in either mode and stores
 no findings.
+
+If processing deeply nested evidence exhausts the JavaScript call stack while
+reading a finding ID or preparing a finding, the import stops before saving any
+records from that batch. Previously saved records stay intact.
 
 Preview the same file and source key again for the intended destination before
 publishing. Semgrep Guardian selections, Web API SAST selections and full
@@ -2675,7 +2777,7 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
-prefix of at least eight characters, or `latest` for the current repository.
+prefix of at least eight characters, or `latest` for the current worktree.
 Local sealed artifacts are required. If two saved IDs point to the same
 directory, the CLI checks each ID against the sealed scan and reports any
 mismatch in the batch failures. Dry runs need no login or network access.
@@ -2723,15 +2825,18 @@ with that full ID. Reusing `latest` could select a newer scan.
 codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 ```
 
-Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
-for the picker. Live publication and `--skip-existing` require local history.
+Select one completed scan by ID, prefix, `latest`, or directory. Omit the selector
+for the picker. For all publication destinations, `latest` selects the most recent
+completed scan in this worktree. Use an ID to select a scan from another worktree.
+Live publication and `--skip-existing` require local history.
 A directory-only dry run does not. If a finding has an attack chain, the
 Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
-`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. `--dry-run`
-previews titles offline; `--json` returns structured output.
+`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. Omit a flag
+to use its environment default. Blank team or project IDs are rejected.
+`--dry-run` previews titles offline. `--json` returns structured output.
 
 Sign in to Codex and connect Linear, or set `CODEX_SECURITY_LINEAR_API_KEY` to
 use its API directly. Direct API publication leaves issues unassigned unless
@@ -3032,7 +3137,10 @@ scans record the same repository generation in the selected state database.
 Older scans without this evidence remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
-but their finding histories remain separate.
+but their finding histories remain separate. When comparing clone origins,
+Git decodes percent escapes in SSH URLs and treats them literally in SCP paths.
+For example, `ssh://example.test/team%2Frepo` matches `example.test:team/repo`.
+The SCP path `example.test:team%2Frepo` names a different repository.
 
 Finding confirmation and automatic post-scan matching follow completion order
 in the workbench, without changing sealed report timestamps.
@@ -3047,8 +3155,23 @@ in the workbench, without changing sealed report timestamps.
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list --scan SCAN_ID`                        | Browse occurrences from one scan, including closed ones.                         |
+| `findings show OCCURRENCE_ID`                         | Show an occurrence, its location, related findings and triage decision.          |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+
+By default, `findings list` returns all open findings for the repository.
+Use `--all-repositories` for all saved repositories or `--scan` with an ID
+or unique prefix for one run. Omit the repository argument with either option.
+Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
+Search matches every recorded source path on the displayed occurrence, even
+when the list shows a different path.
+Filtered lists and explicit scan or all-repository views return a page of 20
+by default. Use `--limit` for a smaller page and pass `nextOffset` to
+`--offset` to continue. Repository views return at most 20 groups per page.
+The per-scan view shows individual occurrences, including those outside the
+`scans show` preview. Read the saved decision directly with
+`findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
@@ -3084,8 +3207,14 @@ summaries include the same navigation when the current run was registered, plus
 the last observed phase when available. A failure before registration has no
 scan ID. The handoff uses that run's registration receipt without querying scan
 history. Inspect its saved status before choosing resume or rerun, and supply
-the original custom prompt files for reruns. Structured history and log output
-and command selection defaults are unchanged.
+the original custom prompt files for reruns.
+
+For failed or canceled local Standard scans using the default validation
+workflow, `scans show SCAN_ID` also shows the last phase reported directly by
+the primary model, when available. In JSON, `progress.lastObservedPhase`
+contains the reported `phase` and the time the SDK received it (`observedAt`).
+The saved checkpoint supplies `progress.phase` and confirmed review counts.
+Before the first review checkpoint, the file count describes scope only.
 
 Use `scans list --scan-root DIR` to list scans under an output root. On Linux
 the workbench uses Git and `/usr/bin/stat` to verify repository identity.
@@ -3104,10 +3233,13 @@ The bundled CLI can read a saved recipe by scan ID.
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
-`http_headers`. If you use `env_key` or `env_http_headers`, the profile stores
+`http_headers`. It also retains explicit login restrictions, credential-store
+selection, feature overrides omitted from the recipe, OpenTelemetry settings
+(including exporter headers), and `shell_environment_policy` exclusions and
+assignments. If you use `env_key` or `env_http_headers`, the profile stores
 the variable names. Set those variables when you rerun or resume. Settings
 inherited from a named file profile are reloaded from that file. If an older
-scan omitted your endpoint, start a new scan with the original `--codex` override.
+scan omitted an override you need, start a new scan with the original settings.
 
 When routing through environment variables, set them for each launch, including
 rerun and resume. Deep workers inherit `CODEX_OSS_BASE_URL` and `CODEX_OSS_PORT`
@@ -3192,7 +3324,15 @@ checkout identity. If the workbench cannot verify an older scan, use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard scan continues in its original Codex session with
+and accumulated cost. Before continuing model work, the CLI and SDK check the
+paths and contents of the files selected by `model_instructions_file`,
+`experimental_compact_prompt_file` and `model_catalog_json` for a Deep Scan.
+Selecting a different path requires a new scan even if the file has identical
+contents. To resume, restore the original setting and bytes. Older scans
+check only the inputs they recorded. Reading a sealed result or finishing a
+recorded budget stop requires no new model turn or input check.
+
+A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
@@ -3226,7 +3366,10 @@ New records save the authentication mode, explicit safety
 identifier, and post-scan prompt; older records cannot reconstruct missing values.
 A failed connection leaves the scan available for another resume attempt.
 Compatible scans can resume after plugin updates; sealed results keep their
-original producer version. Unsupported artifacts are rejected without rewriting them.
+original producer version. When available, `scan.producer.instructionDigests`
+in the manifest records the bundles selected at registration and by Deep workers
+that started, including replacement workers on resume. Unsupported artifacts
+are rejected without rewriting them.
 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
@@ -3244,6 +3387,13 @@ matching, the save fails unless you used `--force`.
 a model or saving new decisions. Omit `--force`, `--model`, and `--effort`.
 Without a saved match, a changed ID can make one issue appear as both `new` and
 `not_observed`. A reused ID can make distinct issues look `persisting`.
+When a lead or a confirmed match to a lead shares an ID with another caller,
+matching also considers the reported root controls, or all source locations
+if none are labeled as controls. This also applies to the original ID a lead
+retains before any confirmed match. Separate confirmed matches take precedence
+when callers exchange lines. The reviewer can see more prior
+locations, and a moved caller or changed ID may need another model comparison.
+To revisit previously saved matches, use `--force`.
 
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
@@ -3379,6 +3529,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
@@ -3388,6 +3541,8 @@ For offline review, run `codex-security export --scan SCAN_ID --export-format ht
 and open `./findings.html`. This self-contained snapshot includes informational
 findings, warnings, and available details of deferred work. Expand a finding
 for locations and remediation. Check the workbench for current triage.
+If lead review stopped early, HTML and SARIF include a warning even when
+the Standard scan completed.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3631,7 +3786,9 @@ shows how to record evidence and export a report.
 
 Both `patch` and `verify-fix` accept [a file or literal text](validation.md#pass-text-or-files)
 in the current directory. Patching by saved finding or occurrence ID selects
-the original repository. Basic patching also works in ordinary directories
+the original repository. Each ID must match an open finding that meets any
+`--severity` threshold. If any ID is excluded, `patch` exits with code 2
+before editing files. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
@@ -3641,13 +3798,25 @@ codex-security patch --scan SCAN_ID --severity high --json
 codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 ```
 
+Pass saved IDs separately from descriptions and files. To use an ID as literal
+text, prefix it with `text:`, for example `text:occ_example`. To read a file
+named `occ_example`, use `./occ_example`.
+
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
 
-`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
-completed scan across linked worktrees. `scans show latest` prefers the current
-worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+When the selected provider requires stored OpenAI credentials, the patch worker
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
+If the session expires, run `codex-security login` and retry the same patch
+command from that checkout. Failed patches include the worker's diagnostic
+when available.
+
+`patch --scan latest` and `verify-fix --scan latest` select the most recent
+completed scan in the current worktree. If only another worktree has a
+completed scan, `scans show latest` can display it, but patch and verification
+stop. Pass `--scan SCAN_ID` to use that scan's saved checkout.
 
 Use `--json` with saved findings, text or files. Standard mode saves a Codex
 desktop task per finding. Saved-scan patching and verification use the sealed
@@ -3681,6 +3850,13 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
+Multi-pass snapshots, role checkouts and patch application honor Git's
+`core.autocrlf` setting. Changing it starts a new checkpoint.
+Publication snapshots and checks for an existing fix use Git LFS pointer
+identities for tracked assets when the checkout uses the standard LFS filter.
+An unchanged hydrated asset stays on disk. The publication review sees its
+pointer. These comparisons do not run checkout filter commands.
+
 For each finding, `--candidates N` creates at most N candidate checkouts
 across all rounds. Export, three independent read-only reviews per patch,
 and judging reuse those checkouts. A later round reuses the selected
@@ -3695,8 +3871,13 @@ With `--json`, each entry in `patches` reports one outcome.
   `applied: false` and skips assessment and publication.
 - `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
 
-Each entry lists that step’s files. The total counts net changes. A failed
-check after application still reports `applied: true`.
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
 
 #### Coordinate a resumable patch
 
@@ -3759,6 +3940,10 @@ unfinished edits in `files`. If the comparison cannot finish, the result omits
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
 
+Pass `--external-sandbox` and `--create-pr` as bare flags or use `=true`
+or `=false`. A separate `true` or `false` after either flag is rejected.
+Use `text:false` for a literal issue or `./false` for a path named `false`.
+
 For a controlled container providing its own isolation:
 
 ```bash
@@ -3803,6 +3988,18 @@ model (default `gpt-5.6-sol`).
   Reviewers and the judge use the configured default. An explicit model
   applies to all roles.
 
+With the built-in OpenAI provider, local `patch` commands use their own
+credentials and Daybreak settings. When Daybreak is unset, they check the
+configured model's catalog for Daybreak Blue before choosing a compatible
+patch model. They request Standard if Blue is absent or catalog metadata
+is missing. A Red-only model requires explicit opt-in with
+`--codex daybreak=true`. Use `--codex daybreak=false` to request Standard.
+This applies to issue text, files, URLs, finding IDs, saved scans and Linear
+issues in both patch modes, including reviews and risk assessments.
+As with scans, API keys require Cyber access program forwarding for automatic
+selection. Multi-pass runs with this default start a new checkpoint if the
+previous checkpoint used the old Standard default.
+
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
 scan and Astra is available only with Standard, the patch keeps the scan
@@ -3828,13 +4025,17 @@ codex-security scan . --patch
 # Pin the same model for both steps.
 codex-security scan . --patch --model gpt-5.6-sol
 
-# Ask Codex to use Daybreak when patching saved findings.
-codex-security patch --scan SCAN_ID --codex daybreak=true
+# Use automatic program selection with saved findings or an issue description.
+codex-security patch --scan SCAN_ID
+codex-security patch OCCURRENCE_ID
+codex-security patch "Bind the title parameter in the public catalog query"
+
+# Request Standard for this patch.
+codex-security patch --scan SCAN_ID --codex daybreak=false
 ```
 
 To pin different models, run the commands separately. Replace `SCAN_ID` with
-the completed scan's ID. `patch --scan` reads saved findings and uses its
-own authentication and Daybreak settings.
+the completed scan's ID.
 
 ```bash
 codex-security scan . --model gpt-5.6-sol
@@ -3865,7 +4066,19 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
-Standard mode publishes saved-finding changes verified in the same turn.
+Standard mode publishes only changes verified in the same turn as the saved
+finding. If the tree to publish differs from a finding's reviewed tree, the
+CLI checks that finding again in an isolated checkout. It rechecks every
+finding if ignored files or populated submodules were present at the start
+or after any patch turn. These checks include `no_change` findings when the
+PR contains other fixes.
+
+The check uses one extra `verify-fix` turn per batch of affected findings.
+Installed dependencies and build caches can trigger this cost even when
+unrelated to the fix. Submodules remain uninitialized in the checkout.
+If the verifier cannot confirm every fix, the CLI keeps the local edits and
+stops before creating the commit.
+
 Multi-pass commits only accepted changes with `git commit-tree`, which skips
 local commit hooks. Run required checks separately before publishing.
 
@@ -3894,6 +4107,17 @@ credentials out of the patch subprocess. URLs must match the selected workspace.
 `verify-fix` checks fixes in a read-only sandbox. It accepts descriptions, saved
 finding IDs, `--scan`, and the Linear issue/project selectors above. Explicitly
 filter for completed Linear issues to check a finished backlog.
+
+Each saved ID you supply must match an open finding that meets any
+`--severity` threshold. Otherwise the command exits with code 2 before
+verification starts. With `--scan` alone or a severity filter and no IDs,
+an empty selection succeeds without running a check.
+
+Local verification checks the configured model's catalog using the current
+sign-in. With the built-in OpenAI provider, it requests Daybreak Blue when
+available and Standard when Blue is unavailable or cannot be verified. A
+Red-only model requires explicit opt-in. Use `--codex daybreak=false` to
+request Standard. Verification keeps its configured model and read-only sandbox.
 
 The CLI selects findings from the workbench and loads their evidence from the
 saved scan artifacts. It measures the verification request with that evidence
@@ -4097,11 +4321,11 @@ namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
 
-## Experimental container migration
+## Optimize a container image
 
-Run `codex-security optimize-container --experimental --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
+Run `codex-security optimize-container --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
 
-To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --experimental --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --experimental --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running. The opt-in is per invocation and provides no access control.
+To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running.
 
 The service and dev shell must run with matching non-root numeric user and primary group IDs.
 

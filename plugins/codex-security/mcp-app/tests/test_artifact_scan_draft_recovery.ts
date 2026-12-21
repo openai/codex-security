@@ -46,6 +46,43 @@ const findingFor = (candidateId: string) =>
     provenance: { source: "local_plugin", candidateId },
   });
 
+test("recover severity change conditions from a frozen legacy worker checkpoint", async (t) => {
+  const f = await fixture(t, "worker");
+  const row = findingFor("legacy");
+  const replay = async (changeConditions: unknown, legacy = true) => {
+    const value = {
+      scanId,
+      complete: false,
+      findings: [{ ...row, severity: { ...row.severity, changeConditions } }],
+      [legacy ? "coverage" : "reviewState"]: {
+        surfaces: [],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    };
+    const contents = JSON.stringify(value);
+    const name = hash("sha256", contents) + ".json";
+    const warnings: string[] = [];
+    const { input } = await draftApi.recoverSavedDraft(f.context, warnings, {
+      checkpoints: [{ modifiedMs: 100, name, contents, value }],
+    });
+    assert.ok(
+      warnings.includes(
+        "Recovered finding 1: normalized severity change conditions.",
+      ),
+    );
+    assert.equal(JSON.stringify(value), contents);
+    return input.findings[0].severity.changeConditions;
+  };
+  const conditions = ["  Raise if exposed.", "Lower if isolated. "];
+  assert.equal(
+    await replay(conditions),
+    "Raise if exposed. Lower if isolated.",
+  );
+  await assert.rejects(replay(["Raise if exposed.", null]), /changeConditions/);
+  await assert.rejects(replay(conditions, false), /changeConditions/);
+});
+
 test("standard rejects candidate substitutions before saving and replays old task IDs once", async (t) => {
   const f = await fixture(t, "standard");
   const old = await fixture(t, "standard");
@@ -744,7 +781,7 @@ test("title, candidate and sibling metadata generate stable valid semantic ident
       saved.findings.map((row: FixtureFinding) => row.identity),
       [
         { anchor: "resume-review" },
-        { anchor: "finding-2" },
+        { anchor: "finding-b16cf917405dd423" },
         { anchor: "source-id", instance: "9valid._/instance" },
         { anchor: "fallback", instance: "finding-4" },
       ],

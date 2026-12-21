@@ -40,7 +40,7 @@ export function resolveValidationProvider(
   if (name === "tenzai") {
     if (!config)
       throw new ConfigurationError(
-        "Tenzai starts paid tests. Select a trusted file and findings explicitly with codex-security validate --scan SCAN_ID -c FILE --provider tenzai OCCURRENCE_ID.",
+        "Tenzai starts paid tests. Select a trusted file and findings explicitly with validate --scan SCAN_ID -c FILE --provider tenzai OCCURRENCE_ID.",
       );
     return {
       selectedOccurrences: tenzaiSelection(values),

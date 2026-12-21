@@ -124,6 +124,51 @@ async function readHead(root: string) {
 const archive = (root: string, name = "attempt-01") =>
   archiveDirectory(root, path.join(path.dirname(root), "attempts", name));
 
+for (const code of ["ENOSPC", "EINTR"]) {
+  test(`a scratch copy failure (${code}) leaves the original worker evidence archived`, async (t) => {
+    const { root, write } = await fixture(t, "worker");
+    await write(workerInput);
+    await writeFile(path.join(root, "notes"), "original");
+    const previous = path.join(path.dirname(root), "attempts", "attempt-01");
+    t.mock.method(fs, "cp", async () => {
+      await writeFile(path.join(root, "notes"), "partial");
+      throw Object.assign(new Error("scratch copy failed"), { code });
+    });
+    await assert.rejects(archiveDirectory(root, previous, true), { code });
+    assert.deepEqual(await readHead(previous), workerInput);
+    assert.equal(
+      await readFile(path.join(previous, "notes"), "utf8"),
+      "original",
+    );
+    assert.deepEqual(await readdir(root), ["notes"]);
+  });
+}
+
+test(
+  "unreadable files and links in worker scratch space do not block a retry",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { root, write } = await fixture(t, "worker");
+    await write(workerInput);
+    await writeFile(path.join(root, "notes"), "partial review");
+    await writeFile(path.join(root, "blocked"), "unrelated", { mode: 0 });
+    await symlink("notes", path.join(root, "link"));
+    const attempts = path.join(path.dirname(root), "attempts");
+    const previous = path.join(attempts, "attempt-01");
+    await symlink(root, attempts);
+    await assert.rejects(archiveDirectory(root, previous, true), /non-symlink/);
+    await fs.unlink(attempts);
+    await archiveDirectory(root, previous, true);
+    assert.deepEqual(await readdir(root), ["notes"]);
+    assert.equal(
+      await readFile(path.join(root, "notes"), "utf8"),
+      "partial review",
+    );
+    assert.ok((await fs.lstat(path.join(previous, "link"))).isSymbolicLink());
+    assert.deepEqual(await readHead(previous), workerInput);
+  },
+);
+
 test("a worker retains accepted findings and context until an explicit terminal rejection", async (t) => {
   const f = await fixture(t, "worker");
   const checkpoint = { ...workerInput, complete: false };
@@ -874,6 +919,26 @@ test("generated tasks reserve later explicit and candidate owners even when the 
     { ...owned, id: candidate },
   ]);
   for (const row of [first, second, owned]) assert.ok(!("id" in row));
+});
+
+test("anonymous and candidate tasks with the same base fill different suffix gaps", async (t) => {
+  const anonymous = { reason: "Review caller" };
+  const first = await fixture(t, "standard");
+  await first.writeReviewState({ deferred: [anonymous] });
+  const [{ id }] = (await first.read()).deferred;
+  const tasks = [
+    anonymous,
+    { candidateId: id, reason: "Candidate" },
+    { candidateId: id + "-2", reason: "Later candidate" },
+    { id, candidateId: "owner", reason: "Explicit" },
+    anonymous,
+  ];
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({ deferred: tasks });
+  assert.deepEqual(
+    (await f.read()).deferred.map((row: { id: string }) => row.id),
+    [id + "-3", id + "-2", id + "-2-2", id, id + "-4"],
+  );
 });
 
 test("the manifest references an existing regular, readable hardening portfolio", async (t) => {
