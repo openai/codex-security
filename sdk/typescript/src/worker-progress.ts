@@ -125,7 +125,7 @@ export function scanProgressUpdatesFromEvent(
 
 export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
   const updates: ScanProgress[] = [];
-  for (const line of linesOutsideFences(output)) {
+  for (const line of linesOutsideExamples(output)) {
     if (!line.startsWith(SCAN_PROGRESS_PREFIX)) continue;
     const progress = scanProgressFromMarker(line);
     if (progress !== null) updates.push(progress);
@@ -133,11 +133,20 @@ export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
   return updates;
 }
 
-/** Return lines outside Markdown fences so quoted markers are not read as live. */
-function linesOutsideFences(text: string): string[] {
+/** Markdown fences and HTML examples cannot open or close each other. */
+function linesOutsideExamples(text: string): string[] {
   const lines: string[] = [];
   let fence: { run: string; atMargin: boolean } | null = null;
+  let htmlEnd: RegExp | undefined;
   for (const line of text.split(/\r\n?|\n/u)) {
+    if (!fence && !htmlEnd) {
+      if (/^ {0,3}<!--/u.test(line)) htmlEnd = /-->/u;
+      else if (/^ {0,3}<pre(?:[ \t>]|$)/iu.test(line)) htmlEnd = /<\/pre>/iu;
+    }
+    if (htmlEnd) {
+      if (htmlEnd.test(line)) htmlEnd = undefined;
+      continue;
+    }
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;
@@ -172,7 +181,7 @@ function dispatchStatus(
   item: Readonly<Record<string, unknown>>,
 ): ScanWorkerStatus | null {
   if (typeof item["text"] !== "string") return null;
-  const markers = linesOutsideFences(item["text"]).filter((line) =>
+  const markers = linesOutsideExamples(item["text"]).filter((line) =>
     line.startsWith(WORKER_STATUS_PREFIX),
   );
   const marker = markers[0];

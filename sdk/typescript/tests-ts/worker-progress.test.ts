@@ -202,6 +202,28 @@ test("reports only the live progress and dispatch after fenced and inline exampl
   });
 });
 
+test.each([
+  ["<!--", "-->"],
+  ['  <PRE class="example">', "</pre>"],
+])("ignores markers and fences inside %s", (open, close) => {
+  const block = [open, progress(0), dispatch(0), "~~~", "    ~~~"];
+  expect(scanProgressUpdatesFromEvent(command(block.join("\n")))).toEqual([]);
+  const fenced = ["~~~", open, progress(1), dispatch(1), "~~~"];
+  const text = [
+    ...block,
+    close,
+    open + close,
+    ...fenced,
+    progress(2),
+    dispatch(2),
+  ].join("\r\n");
+  for (const event of [message(text), command(text)])
+    expect(scanProgressUpdatesFromEvent(event)).toEqual([
+      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+    ]);
+  expect(workerStatusFromEvent(message(text))?.started).toBe(2);
+});
+
 test("keeps live and quoted markers distinct after a wrapped list item", () => {
   const list =
     "- Run a command that\nprints paths:\n\n  ```sh\n    git ls-files\n    ```\n\n";
