@@ -1495,12 +1495,10 @@ async function preserveScanDraft(
         .filter((row) => !needsFollowUp(row))
         .flatMap(coverageIds),
     );
-    const terminalWorkIds = new Set([
-      ...terminalSurfaceIds,
-      ...closedIds,
-      ...terminalOutcomeIds,
-      ...result.reviewState.deferred.flatMap(coverageIds),
-    ]);
+    const reopenableIds = terminalSurfaceIds.union(closedIds);
+    const terminalWorkIds = reopenableIds.union(terminalOutcomeIds);
+    for (const id of result.reviewState.deferred.flatMap(coverageIds))
+      terminalWorkIds.add(id);
     const retainedHasOutstandingWork =
       result.reviewState.deferred.length > 0 ||
       result.reviewState.surfaces.some(needsFollowUp);
@@ -1510,7 +1508,7 @@ async function preserveScanDraft(
       const review = progress.reviewState;
       const deferred = review.deferred.filter(
         (row) =>
-          keepsGenericWork(row) || !includesWork(terminalOutcomeIds, row),
+          !hasDeferredOutcome(row, terminalOutcomeIds, ambiguousDeferredIds),
       );
       const pending = linkedSurfaces(deferred);
       const linked = linkedSurfaces(review.deferred);
@@ -1521,11 +1519,7 @@ async function preserveScanDraft(
           pending.has(surface.id),
       );
       const reopenedIds = new Set(
-        deferred.flatMap((row) =>
-          coverageIds(row).filter(
-            (id) => closedIds.has(id) || terminalSurfaceIds.has(id),
-          ),
-        ),
+        deferred.flatMap(coverageIds).filter((id) => reopenableIds.has(id)),
       );
       const newWork = [
         ...review.deferred,
@@ -1603,16 +1597,15 @@ async function preserveScanDraft(
   if (saveCheckpoint && requiresClosureValidation)
     await saveScanDraftCheckpoint(context, input, false);
 
-  const resolvedFollowUpSurfaces = sources.flatMap(
-    ({ reviewState: { deferred, surfaces } }) =>
-      deferred.length &&
-      deferred.every(
-        (row) =>
-          !keepsGenericWork(row) && includesWork(currentCandidateIds, row),
-      )
-        ? surfaces.filter(needsFollowUp)
-        : [],
-  );
+  const resolvedFollowUpSurfaces = sources.flatMap(({ reviewState }) => {
+    const { deferred, surfaces } = reviewState;
+    const resolved =
+      deferred.length > 0 &&
+      deferred.every((row) =>
+        hasDeferredOutcome(row, currentCandidateIds, ambiguousDeferredIds),
+      );
+    return resolved ? surfaces.filter(needsFollowUp) : [];
+  });
 
   for (const source of sources) {
     for (const previous of source.reviewState.surfaces) {
@@ -1714,15 +1707,11 @@ async function preserveScanDraft(
     );
     const previousCoverage = {
       ...source.reviewState,
-      deferred: source.reviewState.deferred.filter((item) => {
-        const candidateId = item.candidateId ?? item.id;
-        return (
-          (keepsGenericWork(item) ||
-            typeof candidateId !== "string" ||
-            !resolvedIds.has(candidateId)) &&
-          !(item.id !== undefined && closedDeferredIds.has(item.id))
-        );
-      }),
+      deferred: source.reviewState.deferred.filter(
+        (row) =>
+          !hasDeferredOutcome(row, resolvedIds, ambiguousDeferredIds) &&
+          !(row.id !== undefined && closedDeferredIds.has(row.id)),
+      ),
       surfaces: source.reviewState.surfaces.filter((surface) => {
         if (resolvedSurfaces.has(surface)) return false;
         const candidateId = surface.candidateId ?? surface.id;
@@ -1997,8 +1986,24 @@ function includesWork(ids: Set<string>, row: DraftTask | DraftSurface) {
   return typeof id === "string" && ids.has(id);
 }
 
+function hasDeferredOutcome(
+  row: DraftTask,
+  completedIds: Set<string>,
+  ambiguousIds: Set<string>,
+) {
+  // A candidate outcome cannot close unrelated work that shares its ID.
+  return (
+    !ambiguousGenericEntry(row, ambiguousIds) && includesWork(completedIds, row)
+  );
+}
+
 function linkedSurfaces(rows: DraftTask[]) {
-  return new Set(rows.flatMap((row) => [row.id, ...(row.surfaceIds ?? [])]));
+  const ids = new Set<string | undefined>();
+  for (const { id, surfaceIds } of rows) {
+    ids.add(id);
+    for (const surface of surfaceIds ?? []) ids.add(surface);
+  }
+  return ids;
 }
 
 function carriesCandidate(row: JsonObject) {
@@ -2188,7 +2193,7 @@ function reconcileDeferredSurfaces(
   reopenedIds: Set<string> = new Set(),
 ): Set<DraftSurface> {
   const resolved = new Set<DraftSurface>();
-  const workIds = new Set([...closedDeferredIds, ...reopenedIds]);
+  const workIds = closedDeferredIds.union(reopenedIds);
   if (workIds.size === 0) return resolved;
   const current = reviewState.surfaces;
   const observations = new Map(
@@ -2229,8 +2234,7 @@ function reconcileDeferredSurfaces(
     latestDeferred.filter(
       (row) =>
         !(row.id !== undefined && closedDeferredIds.has(row.id)) &&
-        (ambiguousGenericEntry(row, ambiguousDeferredIds) ||
-          !includesWork(resolvedCandidateIds, row)),
+        !hasDeferredOutcome(row, resolvedCandidateIds, ambiguousDeferredIds),
     ),
   );
   const firstInherited = current.length;
