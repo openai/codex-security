@@ -11,26 +11,12 @@ test(
   async (t) => {
     const { command, openDatabase, request, state, compareRead } =
       await createWorkbenchFixture(t);
-    assert.throws(
-      () =>
-        bundledWorkbench(
-          state,
-          "get-scan",
-          { scanId: "deadbeef" },
-          { stdio: "pipe" },
-        ),
-      /scan not found/,
-    );
-    assert.throws(
-      () =>
-        bundledWorkbench(
-          state,
-          "list-findings",
-          { scanId: "deadbeef" },
-          { stdio: "pipe" },
-        ),
-      /scan not found/,
-    );
+    for (const action of ["get-scan", "list-findings"]) {
+      const read = (scanId: string) =>
+        bundledWorkbench(state, action, { scanId }, { stdio: "pipe" });
+      assert.throws(() => read("deadbeef"), /scan not found/);
+      assert.throws(() => read("short"), /at least eight characters/);
+    }
     assert.equal(existsSync(state), false);
     const { deepScan } = await command("begin-deep-scan", request);
     const id: string = deepScan.scanId;

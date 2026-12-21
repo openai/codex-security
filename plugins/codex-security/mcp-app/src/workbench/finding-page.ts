@@ -10,7 +10,7 @@ import { findingSearch, severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
-import { resolveScanId } from "./scan-thread";
+import { requireScanHistory, resolveScanId } from "./scan-thread";
 
 export type FindingPageRequest = {
   scanId: string;
@@ -203,12 +203,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
     (status !== undefined && !["open", "closed"].includes(status))
   )
     throw new Error("Invalid finding page filters or pagination.");
-  // A missing history profile is an empty database. Never create it for a read.
-  if (!lstatSync(path, { throwIfNoEntry: false })) {
-    if ([...request.scanId].length < 8)
-      throw new Error("Scan ID prefixes must be at least eight characters.");
-    throw new Error("Codex Security scan not found.");
-  }
+  requireScanHistory(path, request.scanId);
   return readHistory(path, read, async (db) => {
     // Return indexed rows even when archived details cannot be restored.
     await backfillLegacyDetails(db, request.scanId);
