@@ -515,6 +515,21 @@ test("validation keeps provider routing in operator configuration", async () => 
   expect(launch).toHaveBeenCalledTimes(1);
 });
 
+test("validation treats a blank project configuration variable as unset", async () => {
+  const { run } = await fixture();
+  const investigate = mock<OnCodex>((_, output) => {
+    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
+    return 0;
+  });
+  for (const value of ["", " "]) {
+    const result = await run(["validate", "Check rendering"], investigate, {
+      CODEX_SECURITY_PROJECT_CONFIG: value,
+    });
+    expect(result.status, result.stderr).toBe(0);
+  }
+  expect(investigate).toHaveBeenCalledTimes(2);
+});
+
 test("validation leaves ambient provider definitions out of process arguments", async () => {
   const { run } = await fixture();
   const home = await temporaryDirectory();

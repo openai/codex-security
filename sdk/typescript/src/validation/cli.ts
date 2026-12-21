@@ -12,7 +12,7 @@ import {
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
-import { environmentEntry } from "../auth.js";
+import { configuredEnvironmentEntry } from "../auth.js";
 import { resolveConfigPath } from "../config-path.js";
 import {
   withDependencyCheckOutput,
@@ -234,10 +234,10 @@ export async function runInvestigation(
       );
     const selectedConfig =
       options.config ??
-      environmentEntry(
+      configuredEnvironmentEntry(
         context.environment ?? process.env,
         "CODEX_SECURITY_PROJECT_CONFIG",
-      );
+      )?.value;
     const config =
       selectedConfig === undefined
         ? undefined
