@@ -467,6 +467,7 @@ describe("CodexSecurity orchestration", () => {
     ["on-failure", undefined, "on-request"],
     ["nevre", undefined, /Invalid approval_policy/],
     ["never", "nevre", /Invalid approval_policy=.*profile 'review'/],
+    [1, undefined, /Invalid approval_policy/],
     [Infinity, undefined, /Invalid approval_policy/],
   ] as const)(
     "resolves approvals from root %s and profile %s consistently",
@@ -482,7 +483,14 @@ describe("CodexSecurity orchestration", () => {
       const onWarning = (message: string) => {
         if (message.includes("approval_policy")) warnings.push(message);
       };
-      await start.client.preflight(dirs.repository, { mock: true, onWarning });
+      // Mock scans skip approval checks but still require JSON-compatible settings.
+      const mock = start.client.preflight(dirs.repository, {
+        mock: true,
+        onWarning,
+      });
+      if (root === Infinity)
+        await expect(mock).rejects.toThrow(/JSON-compatible values/);
+      else await mock;
       expect(warnings).toEqual([]);
       if (expected instanceof RegExp) {
         for (const method of ["preflight", "run"] as const)

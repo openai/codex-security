@@ -179,6 +179,7 @@ import {
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
+  readNativeCodexHomeConfig,
   OPENAI_KEY_VARIABLES,
   withoutProviderKeys,
 } from "./auth.js";
@@ -299,6 +300,9 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
   isConfigTable,
+  isJsonSetting,
+  type NativeCodexConfig,
+  codexAuthConfig,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -649,7 +653,9 @@ const MATCHING_OPTIONS = modelOptions(
 ).extend({
   force: optInFlag("Recompute saved finding matches."),
 });
-const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings. Quote strings, e.g. --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
+const CODEX_OVERRIDE_SYNTAX =
+  "Override a Codex setting with JSON-compatible TOML KEY=VALUE. Repeat for more settings. Use finite floats and integers in JavaScript's safe range. Quote strings, including dates and times.";
+const SKILL_CODEX_OVERRIDE_DESCRIPTION = `${CODEX_OVERRIDE_SYNTAX} For example, --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
@@ -658,7 +664,7 @@ type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
   patchAccess?: SkillAccessProgram;
 };
 const VALIDATION_INPUT_EXAMPLES = `Use ${SHORT_CLI_NAME} validate CVE-2019-10744 or ${SHORT_CLI_NAME} validate --package npm:lodash "Untrusted input reaches defaultsDeep".`;
-const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
+const CODEX_OVERRIDE_DESCRIPTION = `${CODEX_OVERRIDE_SYNTAX} For example, --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
 function runtimeOptions(value: typeof optionValue) {
@@ -2389,7 +2395,7 @@ async function runCodexSkillProcess(
             (authentication.method === "command" ||
               asRecord(ambientConfig["model_providers"])?.[provider] !==
                 undefined)));
-      let credentialConfig: JsonObject | undefined;
+      let credentialConfig: NativeCodexConfig | undefined;
       let selected = resolved.environment;
       if (output.investigationServers === undefined)
         args = [
@@ -2418,7 +2424,7 @@ async function runCodexSkillProcess(
         // trust and unrelated server definitions out of that launch.
         credentialConfig = validationProvider
           ? await preserveCredentialHomeSettings(codexHome, {})
-          : await readCodexHomeConfig({
+          : await readNativeCodexHomeConfig({
               ...selected,
               CODEX_HOME: codexHome,
             });
@@ -2590,7 +2596,9 @@ async function runCodexSkillProcess(
         ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig = credentialConfig ?? ambientAuthConfig;
+        const authConfig = codexAuthConfig(
+          credentialConfig ?? ambientAuthConfig,
+        );
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -3074,7 +3082,8 @@ async function skillStartupConfigOverrides(
   );
   let response: JsonObject;
   try {
-    const preflightConfig = await readCodexHomeConfig(environment);
+    const preflightConfig: NativeCodexConfig =
+      await readNativeCodexHomeConfig(environment);
     for (const key of telemetryKeys) {
       const value = ambientConfig[key];
       if (value === undefined) delete preflightConfig[key];
@@ -16424,14 +16433,18 @@ function parseCodexOverrideValues(
     ) {
       throw new CodexSecurityError("Invalid --codex key");
     }
-    let parsed: JsonValue;
+    let parsed: unknown;
     try {
-      parsed = parseToml(`value = ${literal}`)["value"] as JsonValue;
+      parsed = parseToml(`value = ${literal}`, {
+        integersAsBigInt: "asNeeded",
+      })["value"];
     } catch {
       throw new CodexSecurityError(
         "Invalid --codex TOML value. Preserve string quotes in the shell, for example: --codex \"model_reasoning_effort='high'\".",
       );
     }
+    if (!isJsonSetting(parsed))
+      throw new CodexSecurityError("--codex values must be JSON-compatible.");
     let cursor = result;
     for (const part of parts.slice(0, -1)) {
       const existing = Object.hasOwn(cursor, part) ? cursor[part] : undefined;
