@@ -18,7 +18,7 @@ import type {
 
 // The service may reorder acknowledgements, but must return every occurrence.
 export function matchesPublishedFindings(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   ids: unknown,
 ): ids is string[] {
   if (!Array.isArray(ids) || ids.length !== findings.length) return false;
@@ -171,11 +171,12 @@ export class FindingsClient {
     repositoryId: string,
   ): Promise<string[]> {
     this.signal?.throwIfAborted();
+    const submitted = findings.map(({ findingId }) => ({ findingId }));
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    if (!matchesPublishedFindings(findings, receipt))
+    if (!matchesPublishedFindings(submitted, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );

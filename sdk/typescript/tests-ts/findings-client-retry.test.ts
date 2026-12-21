@@ -114,6 +114,22 @@ test("bulk acknowledgements match each occurrence even when IDs repeat", async (
   await expect(publish(["b", "b", "a"])).rejects.toThrow("did not acknowledge");
 });
 
+test("bulk acknowledgements use the IDs sent before an in-flight edit", async () => {
+  const publish = (acknowledged: string) => {
+    const finding = { ...example, findingId: "original" };
+    const client = new FindingsClient(origin, undefined, async (_, options) => {
+      const sent = JSON.parse(String(options.body));
+      expect(sent.findings[0].findingId).toBe("original");
+      finding.findingId = "edited";
+      return Response.json([acknowledged]);
+    });
+    return client.publish([finding], repositoryId);
+  };
+
+  await expect(publish("edited")).rejects.toThrow("did not acknowledge");
+  expect(await publish("original")).toEqual(["original"]);
+});
+
 test("publishing permits 20 redirects and refuses the 21st", async () => {
   const chain = Array.from({ length: 20 }, () => redirect(308, "/next"));
   expect(await service(...chain, acknowledgement()).publish()).toEqual([
