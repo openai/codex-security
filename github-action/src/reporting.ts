@@ -100,8 +100,10 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
 export function emitAnnotations(result: ScanResults): void {
   for (const finding of result.findings.slice(0, 50)) {
     const message = plain(finding.summary, 4000);
-    const props = {title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200), file: finding.path,
-      startLine: finding.startLine, endLine: finding.endLine};
+    const props: core.AnnotationProperties = {title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200)};
+    if (finding.path !== undefined) props.file = finding.path;
+    if (finding.startLine !== undefined) props.startLine = finding.startLine;
+    if (finding.endLine !== undefined) props.endLine = finding.endLine;
     core.warning(message, props);
   }
   if (result.findings.length > 50) core.notice('Additional findings are available in the job summary and reports.');

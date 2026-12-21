@@ -92,7 +92,7 @@ for (const timeoutMs of [undefined, 1000]) {
       process.stderr.write('early diagnostic\n');
       process.stdout.write(JSON.stringify({detail:'x'.repeat(256 * 1024)}),
         () => process.stderr.write('final diagnostic 🔎'));
-    `], {cwd:tmpdir(), env:{}, timeoutMs, signal:t.signal, log:line => logs.push(line)});
+    `], {cwd:tmpdir(), env:{}, ...(timeoutMs !== undefined && {timeoutMs}), signal:t.signal, log:line => logs.push(line)});
     assert.equal(result.exitCode, 0);
     assert.equal(result.signal, null);
     assert.equal(result.timedOut, false);
