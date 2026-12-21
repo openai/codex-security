@@ -18,6 +18,7 @@ import {
   type FindingEmbedder,
 } from "../src/server/embeddings.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
+import type { JsonObject } from "../src/config.js";
 import { runWorkbench } from "../src/runtime.js";
 import { storedReviews, workflowFixture } from "./support/workflow-fixture.js";
 import {
@@ -688,6 +689,83 @@ test("preparation retries with current evidence in the selected repository and r
   expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
 });
 
+test("malformed preparations leave the cache unchanged and never reach the provider", async () => {
+  const f = await fixture();
+  const { findings } = await readJson<{ findings: JsonObject[] }>(
+    join(f.scanDir, "findings.json"),
+  );
+  const cacheKeys = { [f.anchor.findingId]: "key" };
+  const missingPeer = { ...findings[0], findingId: "__proto__" };
+  const replies: JsonObject[] = [
+    { findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: {} },
+    { cacheKeys, findingsToEmbed: [{ findingId: f.anchor.findingId }] },
+    { cacheKeys: { ...cacheKeys, ["__proto__"]: 123 }, findingsToEmbed: [] },
+    { cacheKeys: {}, findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: [...findings, missingPeer] },
+  ];
+  for (const reply of replies) {
+    const workbench = mock<typeof runWorkbench>(async () => reply);
+    const local = new LocalDeduplication(
+      f.environment,
+      { repositoryId: f.targetId },
+      f.repository,
+      undefined,
+      workbench,
+      f.embedding,
+    );
+    const digest = local.inputDigest;
+    await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+      /invalid preparation|no cache key/u,
+    );
+    expect(local.inputDigest).toBe(digest);
+    expect(workbench).toHaveBeenCalledTimes(1);
+  }
+  expect(f.embed).not.toHaveBeenCalled();
+});
+
+test("a batch with a missing vector is not checkpointed", async () => {
+  const f = await fixture();
+  const sparse = await f.embed([f.anchor]);
+  delete sparse[0];
+  f.embed.mockResolvedValueOnce(sparse);
+  const workbench = mock<typeof runWorkbench>(runWorkbench);
+  const local = new LocalDeduplication(
+    f.environment,
+    { repositoryId: f.targetId },
+    f.repository,
+    undefined,
+    workbench,
+    f.embedding,
+  );
+  await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+    "no vector",
+  );
+  expect(workbench).toHaveBeenCalledTimes(1);
+});
+
+test("a local reply for a different anchor cannot complete deduplication", async () => {
+  const f = await fixture();
+  const { findings } = await readJson<{ findings: JsonObject[] }>(
+    join(f.scanDir, "findings.json"),
+  );
+  await expect(
+    f.dedupe(
+      {},
+      {
+        runWorkbench: (args, input, signal) =>
+          args[0] === "find-potential-duplicates"
+            ? Promise.resolve({
+                finding: { ...findings[0], findingId: "other" },
+                potentialDuplicates: [],
+              })
+            : f.workbench(args, input, signal),
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    ),
+  ).rejects.toThrow("different finding");
+});
+
 test("overlapping preparations cannot store stale embeddings under a newer cache key", async () => {
   const f = await fixture();
   const newer = { ...f.anchor, title: "Updated while embedding" };
@@ -709,9 +787,7 @@ test("overlapping preparations cannot store stale embeddings under a newer cache
 test("preparation checkpoints completed batches across malformed and cancelled embedding responses", async () => {
   const f = await fixture();
   const findings = Array.from({ length: 129 }, (_, index) => ({
-    ...f.anchor,
-    findingId: `csf_batch_${index}`,
-    fingerprints: { ...f.anchor.fingerprints, primary: `batch-${index}` },
+    ...neighborOf(f.anchor, `csf_batch_${index}`),
     identity: { anchor: `batch-${index}` },
   }));
   const malformed = f.local({

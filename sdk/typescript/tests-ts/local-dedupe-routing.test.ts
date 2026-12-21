@@ -206,7 +206,7 @@ for (const failure of ["non-finite", "BLOB finding ID"]) {
       );
     } else {
       db.prepare("UPDATE findings SET details_json=? WHERE id=?").run(
-        '{"evidence":[1e400,NaN,Infinity,-Infinity]}',
+        `{"findingId":${JSON.stringify(finding.findingId)},"evidence":[1e400,NaN,Infinity,-Infinity]}`,
         finding.findingId,
       );
     }

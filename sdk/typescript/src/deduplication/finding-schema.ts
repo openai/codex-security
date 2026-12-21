@@ -1,5 +1,9 @@
 import { readFileSync } from "node:fs";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import { z } from "zod";
+import { isRecord } from "../record.js";
+import type { FindingNeighborhood } from "../finding-store.js";
+import { CodexSecurityError } from "../errors.js";
 import type { Finding } from "../models.js";
 
 type FindingSchema = {
@@ -104,4 +108,44 @@ export function requireImportedFinding(value: unknown): ImportedFinding {
       "Record must satisfy the imported finding schema, including source provenance.",
     );
   return value;
+}
+
+// z.record skips "__proto__", a supported opaque ID. Check every own value in place.
+export function findingIdMap<T>(schema: z.ZodType<T, T>) {
+  return z.custom<Record<string, T>>(
+    (value) =>
+      isRecord(value) &&
+      Object.values(value).every((item) => schema.safeParse(item).success),
+  );
+}
+
+export const serviceFinding = z.custom<Finding>(isServiceFinding);
+const neighborhoodSchema = z.object({
+  finding: serviceFinding,
+  potentialDuplicates: z.array(serviceFinding),
+  repositoryIds: findingIdMap(z.array(z.string())).optional(),
+  sourceSnapshots: findingIdMap(
+    z.looseObject({
+      repositoryId: z.string().nullable(),
+      revision: z.string(),
+      snapshotDigest: z.string().nullable(),
+    }),
+  ).optional(),
+}) satisfies z.ZodType<FindingNeighborhood>;
+
+// Check the response in place to preserve the source evidence and its serialized order.
+export function requireNeighborhood(
+  body: unknown,
+  findingId: string,
+): asserts body is FindingNeighborhood {
+  const neighborhood = neighborhoodSchema.safeParse(body);
+  if (!neighborhood.success)
+    throw new CodexSecurityError(
+      `Potential-duplicates lookup for ${findingId} returned an invalid neighborhood.`,
+      { cause: neighborhood.error },
+    );
+  if (neighborhood.data.finding.findingId !== findingId)
+    throw new CodexSecurityError(
+      `Potential-duplicates lookup for ${findingId} returned a different finding.`,
+    );
 }

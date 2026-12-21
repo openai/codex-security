@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints, escapeNonAscii, parseJson } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { writeFindingState } from "./findings";
+import { matchesStoredFindingId, writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
@@ -102,6 +102,12 @@ export function findPotentialDuplicates(
       )
       .all(JSON.stringify(selected))
       .map((row) => parseJson(row.details_json as string));
+    if (
+      !selected.every((id, index) =>
+        matchesStoredFindingId(documents[index], id),
+      )
+    )
+      return { error: "finding_not_indexed" as const };
     const [finding, ...potentialDuplicates] = documents;
     if (expectedCacheKeys === undefined)
       return { finding, potentialDuplicates };

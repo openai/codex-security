@@ -10,7 +10,12 @@ import {
 import { decodeUtf8 } from "../helpers/utf8";
 import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, requireSqliteText } from "./database";
-import { findingTable, writeFindingState, type Finding } from "./findings";
+import {
+  findingTable,
+  matchesStoredFindingId,
+  writeFindingState,
+  type Finding,
+} from "./findings";
 import { stableTargetId } from "./repository-migrations";
 
 interface Preparation {
@@ -261,8 +266,13 @@ function prepare(
     const key = cacheKey(payload.space, document!);
     cacheKeys.set(id!, key);
     // A cache hit does not parse or rewrite the stored document.
-    if (key !== savedKey)
-      findingsToEmbed.push(orderedFinding(parseBody(document!)));
+    if (key !== savedKey) {
+      const finding = parseBody(document!);
+      // Historical BLOB keys are rejected at serialization, after the transaction.
+      if (typeof id === "string" && !matchesStoredFindingId(finding, id))
+        throw new LocalDedupeError("finding_not_indexed");
+      findingsToEmbed.push(orderedFinding(finding));
+    }
   }
   return { cacheKeys, findingsToEmbed };
 }

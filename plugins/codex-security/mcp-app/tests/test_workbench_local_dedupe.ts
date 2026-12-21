@@ -287,6 +287,17 @@ test("malformed UTF-8 TEXT is rejected before committing new findings", async (t
   );
 });
 
+test("preparation rolls back when a stored document names a different finding", async (t) => {
+  const { database, prepare } = await fixture(t);
+  prepared(prepare([finding("old")]));
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = 'old'")
+    .run('{"findingId":"new"}');
+  const before = snapshot(database);
+  assert.deepEqual(prepare([finding("new")]), { error: "finding_not_indexed" });
+  assert.deepEqual(snapshot(database), before);
+});
+
 test("preparation indexes legacy missing bodies and invalidates changed local vectors", async (t) => {
   const { database, prepare, embed } = await fixture(t);
   const original = finding("legacy");
