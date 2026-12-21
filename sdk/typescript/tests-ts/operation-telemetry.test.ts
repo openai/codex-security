@@ -375,7 +375,7 @@ test("concurrent workflow validations share a review but keep separate attempts"
 });
 
 test.each(["scan", "validate"] as const)(
-  "corrupt %s metadata cannot become request attribution",
+  "%s retries restore caller operation IDs and ignore malformed bindings",
   async (command) => {
     const directory = await temporaryDirectory();
     const options = {
@@ -384,11 +384,20 @@ test.each(["scan", "validate"] as const)(
       surface: "sdk",
       deferPersistence: "workflow",
     } as const;
-    const journal = new OperationTelemetry(options);
+    const journal = new OperationTelemetry({
+      ...options,
+      context: { operationId: "sdk-operation" },
+    });
     await journal.start();
     await journal.activatePersistence([], { bindingId: "saved" });
     if (command === "scan") await journal.bindScan("saved");
     await journal.finish("completed");
+    const restored = new OperationTelemetry(options);
+    await restored.start();
+    await restored.activatePersistence([], { bindingId: "saved" });
+    expect(restored.operationId).toBe("sdk-operation");
+    await restored.finish("completed");
+
     const root = join(directory, "telemetry");
     const name = (await readdir(root)).find((name) =>
       name.endsWith(".binding.json"),
@@ -396,7 +405,7 @@ test.each(["scan", "validate"] as const)(
     await writeFile(
       join(root, name),
       JSON.stringify({
-        operationId: "synthetic local text",
+        operationId: 42,
         usageScopeId: journal.attemptId,
       }),
     );

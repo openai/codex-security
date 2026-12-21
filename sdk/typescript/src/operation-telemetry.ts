@@ -86,7 +86,7 @@ const finishDetails = [
   "validationDisposition",
 ] as const;
 
-const reviewBinding = z.object({ operationId: z.uuidv4() });
+const reviewBinding = z.object({ operationId: z.string() });
 const scanBinding = reviewBinding.extend({ usageScopeId: z.uuidv4() });
 
 interface PersistenceInputs {
