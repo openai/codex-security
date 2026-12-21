@@ -1,7 +1,6 @@
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
-import { historicalTime } from "../src/workbench/completion-time.js";
 import type { JsonObject } from "../src/config.js";
 import { renderScanHistory } from "../src/scan-history-renderer.js";
 
@@ -50,21 +49,18 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
-  test("linked findings use the workbench date across midnight", () => {
+  test.each([
+    ["20260615T010000+010000.5", "Jun 14, 2026"],
+    // Workbench ordering truncates compact fractions to microseconds.
+    ["20260615T010000.0000001+010000.0000002", "Jun 15, 2026"],
+    ["2026-06-15T00:00:00.000Z", "Jun 15, 2026"],
+  ])("displays the UTC date of %s", (knownSince, date) => {
     const finding = {
-      title: "Earlier finding",
       severity: "low",
       matches: [{ scanId: "historic" }],
+      knownSince,
     };
-    const linked = (knownSince: string) =>
-      show({ findings: [{ ...finding, knownSince }] });
-    expect(linked("20260615T010000+010000.5")).toContain(
-      "Known since Jun 14, 2026",
-    );
-    // A fractional offset can move the date at the precision used for ordering.
-    const compact = "20260615T010000.0000001+010000.0000002";
-    const utc = new Date(historicalTime(compact)!.second * 1000).toISOString();
-    expect(linked(compact)).toBe(linked(utc));
+    expect(show({ findings: [finding] })).toContain(`Known since ${date}`);
   });
 
   test("compact scan activity becomes stale after exactly one day", () => {
