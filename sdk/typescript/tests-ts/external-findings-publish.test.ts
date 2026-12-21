@@ -104,6 +104,7 @@ import {
 import {
   prepareNormalizedLocalImport,
   type LocalExternalFindingSelection,
+  type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
@@ -7151,6 +7152,51 @@ async function storedPublicationFixture(
     },
   };
 }
+
+test("stored publication requires unique finding IDs per source before Cloud exclusions", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const { repository } = local;
+  const row = {
+    repository,
+    provider: "wiz",
+    sourceKey: "selected",
+    sourceFindingId: "vendor-1",
+    id: "ready",
+    version: 1,
+    evidence: { title: "Ready", severity: "high" },
+    assessment: { state: "not_assessed" },
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+  } satisfies StoredExternalFinding;
+  const other = {
+    ...row,
+    id: "oversized",
+    evidence: { ...row.evidence, title: "x".repeat(513) },
+  };
+  const findings = [row, other];
+  const runWorkbench = mock(async () => ({ findings, read: 2, excluded: [] }));
+  const deps = { ...local.deps, runWorkbench };
+  await expect(
+    prepareStoredFindingsPublication(
+      { repository, importId: "saved" },
+      options,
+      deps,
+    ),
+  ).rejects.toThrow("unique source finding IDs");
+  expect(runWorkbench).toHaveBeenCalledTimes(1);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+
+  other.sourceKey = "another source";
+  other.evidence.title = "Ready";
+  const prepared = await prepareStoredFindingsPublication(
+    { repository, findings },
+    options,
+    deps,
+  );
+  expect(prepared.groups).toHaveLength(2);
+});
 
 test("stored publication reports unsupported providers and Cloud-only exclusions against their local versions", async () => {
   const cloud = await fixture();
