@@ -30,6 +30,8 @@
     "multi-pass/prompt/reviewer/maintainability_latest.txt",
     "multi-pass/prompt/runtime/evidence.txt",
     "multi-pass/prompt/runtime/history.txt",
+    "multi-pass/prompt/runtime/judge_no_patch.txt",
+    "multi-pass/prompt/runtime/solver_no_patch.txt",
     "multi-pass/prompt/scoring/latest.txt",
     "multi-pass/prompt/solver/latest.txt",
     "references/access-advisory.md",
