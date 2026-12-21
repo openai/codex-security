@@ -403,13 +403,6 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
-### Deep Scan worker profiles
-
-When a worker starts or resumes, Deep Scan keeps the selected provider and
-profile. It puts shell assignments, exporter headers and credential-bearing
-endpoint URLs in a private temporary Codex profile so they stay out of process
-arguments. It removes the file when the worker finishes or fails to start.
-
 ### xAI Responses API
 
 For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
@@ -1653,6 +1646,20 @@ The built-in CLI and SDK helpers for component planning, finding matching,
 severity classification, and owner suggestions work from text. They disable
 `view_image` for those turns. Fresh and resumed Deep Scan discovery workers
 keep the scan's own tool settings.
+
+When a worker needs shell assignments, telemetry exporter tables or endpoint
+URLs with user information, a query or a fragment, Deep Scan combines them
+with the selected provider profile in a temporary file in `CODEX_HOME`
+(default `~/.codex`). This keeps those settings out of worker and preflight
+arguments. The file has mode `0600` on Unix. On Windows, Deep Scan uses
+Windows PowerShell to restrict access to the owner, SYSTEM and administrators
+and verifies the permissions before writing.
+
+Deep Scan removes the file when Codex reports that the thread has started, or
+when the worker exits or fails to launch. If the coordinator stops abruptly
+during startup, a `codex_security_worker_<UUID>.config.toml` file containing
+credentials can remain. Once all scans using that home have stopped, delete
+any leftover files with that exact naming pattern. Keep other profile files.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing

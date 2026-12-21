@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
@@ -45,6 +47,58 @@ export async function writePrivateFile(
     await fs.rm(path, { force: true });
     throw error;
   }
+}
+
+// Windows ignores mode 0600. Give the new file a protected DACL for the
+// owner, SYSTEM and administrators and verify it before copying any bytes.
+const createWindowsProfile = `
+$ErrorActionPreference = 'Stop'
+$path = $env:PROFILE_PATH
+$security = [System.Security.AccessControl.FileSecurity]::new()
+$access = [System.Security.AccessControl.AccessControlSections]::Access
+$security.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)')
+$file = [IO.FileStream]::new($path, 'CreateNew', [System.Security.AccessControl.FileSystemRights]::FullControl, 'None', 4096, 'None', $security)
+try {
+  try {
+    $actual = $file.GetAccessControl().GetSecurityDescriptorSddlForm($access)
+    if (($actual -replace '^D:PAI', 'D:P') -ne $security.GetSecurityDescriptorSddlForm($access)) {
+      throw 'Deep Scan requires a Codex home on a volume that supports private file permissions.'
+    }
+    [Console]::OpenStandardInput().CopyTo($file)
+    if ($file.Length -ne [long]$env:PROFILE_BYTES) { throw 'Incomplete worker profile.' }
+  } finally { $file.Dispose() }
+} catch {
+  [IO.File]::Delete($path)
+  throw
+}
+`;
+
+export async function writeWorkerProfile(path: string, content: string) {
+  if (process.platform !== "win32") return writePrivateFile(path, content);
+  await fs.mkdir(dirname(path), { recursive: true });
+  const system = process.env.SystemRoot!;
+  const cwd = join(system, "System32/WindowsPowerShell/v1.0");
+  const profile = userInfo().homedir;
+  execFileSync(
+    join(cwd, "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", createWindowsProfile],
+    {
+      cwd,
+      input: content,
+      windowsHide: true,
+      env: {
+        SystemRoot: system,
+        WINDIR: system,
+        PATH: join(system, "System32"),
+        USERPROFILE: profile,
+        LOCALAPPDATA: join(profile, "AppData", "Local"),
+        PSModulePath: join(cwd, "Modules"),
+        PSModuleAnalysisCachePath: "NUL",
+        PROFILE_PATH: path,
+        PROFILE_BYTES: String(Buffer.byteLength(content)),
+      },
+    },
+  );
 }
 
 export async function writeJsonAtomic(
