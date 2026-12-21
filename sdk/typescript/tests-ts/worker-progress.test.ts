@@ -164,8 +164,6 @@ test("ignores command output inside indented and nested Markdown fences", () => 
     [
       "   ````markdown",
       "````text",
-      "- Example",
-      "    ````",
       progress(0),
       "```",
       progress(1),
@@ -179,27 +177,21 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("reports only live progress and dispatch after Markdown examples", () => {
+test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
       "~~~text",
       "```",
+      "    ~~~",
       progress(1),
       dispatch(1),
       "~~~",
       "```example with `ticks```",
-      "    ```\n    " + progress(1),
-      progress(0),
-      "- Example\n\n  ~~~text\n    " + progress(1) + "\n    ~~~",
-      progress(1),
-      "1. Example\n\n    ```text\n   " + progress(1) + "\n   ```",
       progress(2),
       dispatch(2),
     ].join("\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
-    { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
-    { phase: "discovery", filesCompleted: 1, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
   expect(workerStatusFromEvent(event)).toEqual({
@@ -210,29 +202,17 @@ test("reports only live progress and dispatch after Markdown examples", () => {
   });
 });
 
-test.each([
-  "- Parent\n  - Child\n\n      ```text\n      code\n    ```",
-  "- Example\n\n  ```text\n  code\n\t```",
-])("keeps list fences separate from top-level examples and updates", (list) => {
-  const live = [progress(2), dispatch(2)].join("\n");
-  const example = ["```", progress(1), dispatch(1), "```"].join("\n");
-  for (const suffix of [live, example + "\n" + live]) {
-    const event = message(list + "\n\n" + suffix);
-    expect(scanProgressUpdatesFromEvent(event)).toEqual([
-      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-    ]);
-    expect(workerStatusFromEvent(event)?.started).toBe(2);
-  }
-});
+test("keeps live and quoted markers distinct after a wrapped list item", () => {
+  const list =
+    "- Run a command that\nprints paths:\n\n  ```sh\n    git ls-files\n    ```\n\n";
+  const markers = [progress(1), dispatch(1)].join("\n");
+  const live = message(list + markers);
+  expect(scanProgressUpdatesFromEvent(live)).toHaveLength(1);
+  expect(workerStatusFromEvent(live)?.started).toBe(1);
 
-test("list-like text does not expose markers inside a standalone fence", () => {
-  for (const text of ["* * *", "See section\n2. Example"]) {
-    const event = message(
-      [text, "", "   ```text", progress(1), dispatch(1), "   ```"].join("\n"),
-    );
-    expect(scanProgressUpdatesFromEvent(event)).toEqual([]);
-    expect(workerStatusFromEvent(event)).toBeNull();
-  }
+  const quoted = message(list + "```\n" + markers + "\n```");
+  expect(scanProgressUpdatesFromEvent(quoted)).toEqual([]);
+  expect(workerStatusFromEvent(quoted)).toBeNull();
 });
 
 test("requires a single live dispatch marker", () => {

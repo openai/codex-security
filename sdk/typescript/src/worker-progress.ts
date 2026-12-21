@@ -136,35 +136,20 @@ export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
 /** Return lines outside Markdown fences so quoted markers are not read as live. */
 function linesOutsideFences(text: string): string[] {
   const lines: string[] = [];
-  let fence: { marker: string; length: number } | null = null;
-  let listIndent = "";
-  const source = text.split(/\r\n?|\n/u);
-  for (const [index, line] of source.entries()) {
-    // List contents (including nested fences) cannot contain a column-zero
-    // marker. On dedent, look for a new top-level fence on the same line.
-    if (!fence && line.trim()) {
-      if (listIndent && (line.startsWith(listIndent) || /^ *\t/u.test(line)))
-        continue;
-      const item = /^ {0,3}(?:[-+*]|(\d{1,9})[.)]) {1,4}(?=\S)/u.exec(line);
-      // Horizontal rules and numbered paragraph continuations aren't lists.
-      const paragraph = !listIndent && source[index - 1]?.trim();
-      listIndent =
-        item &&
-        !(paragraph && item[1] && item[1] !== "1") &&
-        !/^ *([-*])(?:\s*\1){2,}\s*$/u.test(line)
-          ? " ".repeat(item[0].length)
-          : "";
-    }
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+  let fence: { run: string; atMargin: boolean } | null = null;
+  for (const line of text.split(/\r\n?|\n/u)) {
+    const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
         // A backtick fence cannot contain backticks in its info string.
         if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
-        fence = { marker: run[0]!, length: run.length };
+        fence = { run, atMargin: line[0] === run[0] };
       } else if (
-        run[0] === fence.marker &&
-        run.length >= fence.length &&
+        run.startsWith(fence.run) &&
+        // A column-zero fence cannot close inside indented code. For
+        // indented openers, the closing indent can be relative to a list.
+        (!fence.atMargin || /^ {0,3}[`~]/u.test(line)) &&
         delimiter[2]!.trim() === ""
       ) {
         fence = null;
