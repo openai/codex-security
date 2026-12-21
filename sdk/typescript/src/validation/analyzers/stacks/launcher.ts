@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CodexSecurityError } from "../../../errors.js";
 import { requireOutputOutsideRepository } from "../../../runtime.js";
+import { SHORT_CLI_NAME } from "../../../version.js";
 import { investigationSubject } from "../../package.js";
 import { emitReviewed } from "../../check-output.js";
 import type {
@@ -65,7 +66,11 @@ export async function prepareStackAnalyzer(options: {
 }) {
   const { repository, signal, runAgent, callerScope, vulnDescription } =
     options;
-  const subject = investigationSubject(options.subject, vulnDescription);
+  const subject = investigationSubject(
+    options.subject,
+    vulnDescription,
+    SHORT_CLI_NAME,
+  );
   const packet = await prepareStackInput({
     ...subject,
     repository,

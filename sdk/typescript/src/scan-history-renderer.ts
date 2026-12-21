@@ -5,6 +5,7 @@ import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
+import { CLI_NAME } from "./version.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -372,7 +373,7 @@ export function renderScanHistory(
         ) {
           const id = quoteCliPath(clean(scan["scanId"]));
           lines.push(
-            `    If interrupted${cliShellLabel(id)}: codex-security scans resume ${id}`,
+            `    If interrupted${cliShellLabel(id)}: ${CLI_NAME} scans resume ${id}`,
           );
         }
       }

@@ -18,6 +18,14 @@ security plugin, and TypeScript declarations, and uses ES modules.
 The [CLI reference](cli.md), [findings guide](findings-service.md), and
 [online documentation](https://learn.chatgpt.com/docs/security) include more examples.
 
+For releases published under both names, `@openai/daybreak` provides the
+same SDK exports, including `CodexSecurity`, `/server` and the schema paths.
+Existing `@openai/codex-security` imports remain supported. To switch, use
+the matching version, change your dependency and imports together, update
+local schema references and regenerate the lockfile. Use one package name
+across libraries that exchange SDK instances or check errors with `instanceof`.
+Each installation has its own class identities.
+
 Before version `1.0.0`, minor releases may change the public API.
 
 ## Install

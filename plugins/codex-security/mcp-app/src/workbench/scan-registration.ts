@@ -282,7 +282,6 @@ function register(
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
-  const standard = kind === "scan" && mode === "standard";
   const leadsOnly =
     Array.isArray(recipe.leadSources) &&
     recipe.leadSources.length > 0 &&

@@ -53,6 +53,7 @@ import type {
 import { investigationSkill } from "./instructions.js";
 
 import { executeInvestigationRun, investigationCommands } from "./hosted.js";
+import { SHORT_CLI_NAME } from "../version.js";
 
 export interface DependencyAgentRequest {
   prompt: string;
@@ -400,10 +401,10 @@ export async function runInvestigation(
 
 export function createLegacyCheckCli(context: DependencyCliContext) {
   const group = Cli.create("exploitability", {
-    description: "Deprecated. Use cs validate.",
+    description: `Deprecated. Use ${SHORT_CLI_NAME} validate.`,
   });
   return group.command("check", {
-    description: "Deprecated. Use cs validate.",
+    description: `Deprecated. Use ${SHORT_CLI_NAME} validate.`,
     alias: { config: "c" },
     destructive: false,
     mcp: false,
@@ -531,6 +532,7 @@ export function createValidationSessionCli(
                     typeof opts.vulnDescription === "string"
                     ? opts.vulnDescription
                     : undefined,
+                  SHORT_CLI_NAME,
                 )
               : undefined;
           const analyzer =

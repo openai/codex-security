@@ -6,6 +6,9 @@ Both accept the same arguments and options. If `cs` runs another program, use
 conflict, use `npx @openai/codex-security` in place of either command for
 login and scanning. See the [installation guide](../README.md#install).
 
+For releases published under both names, you can also use the
+[Daybreak CLI](#daybreak-cli).
+
 ```bash
 codex-security --help
 codex-security scan --help
@@ -21,6 +24,11 @@ comparing scans across installations.
 can appear around a subcommand, for example `cs scans --json show`. Use `--`
 after the command to pass the remaining words as literal positional arguments,
 including file names that begin with a dash.
+
+Commands that select a single scan reject different `--scan` values in the
+same invocation. Conflicting values for `--dry-run`, `--mock`, `--create-pr`,
+or `--external-sandbox` also stop the command before work starts. Options
+documented as lists still accept multiple values.
 
 ## Find a workflow
 
@@ -51,6 +59,30 @@ including file names that begin with a dash.
 - [Optimize a container image](#optimize-a-container-image) and test a replacement with Docker.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
+
+## Daybreak CLI
+
+If your release also ships as `@openai/daybreak`, you can install it alongside
+`@openai/codex-security` without changing existing scripts.
+
+```sh
+npm install --global @openai/daybreak
+daybreak --version
+daybreak scans show
+```
+
+Use `daybreak` in place of `codex-security` or `cs` in these examples. For
+one-off use, run `npx @openai/daybreak`. Each CLI updates its own package.
+Both use the same configuration, credentials and saved scans when run
+with the same state directory. Keep `codex-security.yaml` and existing
+`CODEX_SECURITY_*` variables. Installing Daybreak does not enable a cyber
+access program.
+
+Only `@openai/codex-security` provides `cs` and `codex-security`. Keep that
+installation while scripts, shell completions or generated skills use it.
+MCP registrations and pre-commit hooks can store absolute paths to the
+previous installation. Review them before uninstalling. See
+[local pre-commit checks](#local-pre-commit-checks) and the `mcp add` guidance below.
 
 ## Updating the CLI
 
@@ -1004,8 +1036,10 @@ calls fall outside scan cost accounting. `--validate` excludes `--dry-run`,
 
 Configure AWS Continuum, Tenzai or both in [one trusted file](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md#choose-the-destination).
 On `validate --scan`, `--provider` overrides the optional `scan.validation.provider`
-default. Without a default, choose a provider explicitly. `--scan latest` spans
-linked worktrees. Use exact IDs for comparisons and retries. Review the full
+default. Without a default, choose a provider explicitly. For submissions,
+`--scan latest` selects the most recent completed scan in this worktree.
+`--history --scan latest` still spans linked worktrees. Use exact IDs to
+select another worktree or for comparisons and retries. Review the full
 export first because summaries can truncate sensitive text.
 
 ```sh
@@ -2737,7 +2771,7 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
-prefix of at least eight characters, or `latest` for the current repository.
+prefix of at least eight characters, or `latest` for the current worktree.
 Local sealed artifacts are required. If two saved IDs point to the same
 directory, the CLI checks each ID against the sealed scan and reports any
 mismatch in the batch failures. Dry runs need no login or network access.
@@ -2785,8 +2819,10 @@ with that full ID. Reusing `latest` could select a newer scan.
 codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 ```
 
-Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
-for the picker. Live publication and `--skip-existing` require local history.
+Select one completed scan by ID, prefix, `latest`, or directory. Omit the selector
+for the picker. For all publication destinations, `latest` selects the most recent
+completed scan in this worktree. Use an ID to select a scan from another worktree.
+Live publication and `--skip-existing` require local history.
 A directory-only dry run does not. If a finding has an attack chain, the
 Linear description includes the linked CVEs and how they connect.
 
@@ -3191,12 +3227,13 @@ The bundled CLI can read a saved recipe by scan ID.
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
-`http_headers`. It also retains explicit `shell_environment_policy` settings,
-including exclusions and values assigned with `set`. If you use `env_key` or
-`env_http_headers`, the profile stores the variable names. Set those variables
-when you rerun or resume. Settings inherited from a named file profile are
-reloaded from that file. If an older scan omitted your endpoint or shell
-policy, start a new scan with the original settings.
+`http_headers`. It also retains explicit login restrictions, credential-store
+selection, feature overrides omitted from the recipe, OpenTelemetry settings
+(including exporter headers), and `shell_environment_policy` exclusions and
+assignments. If you use `env_key` or `env_http_headers`, the profile stores
+the variable names. Set those variables when you rerun or resume. Settings
+inherited from a named file profile are reloaded from that file. If an older
+scan omitted an override you need, start a new scan with the original settings.
 
 When routing through environment variables, set them for each launch, including
 rerun and resume. Deep workers inherit `CODEX_OSS_BASE_URL` and `CODEX_OSS_PORT`
@@ -3743,7 +3780,9 @@ shows how to record evidence and export a report.
 
 Both `patch` and `verify-fix` accept [a file or literal text](validation.md#pass-text-or-files)
 in the current directory. Patching by saved finding or occurrence ID selects
-the original repository. Basic patching also works in ordinary directories
+the original repository. Each ID must match an open finding that meets any
+`--severity` threshold. If any ID is excluded, `patch` exits with code 2
+before editing files. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
