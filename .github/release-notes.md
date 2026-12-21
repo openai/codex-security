@@ -113,6 +113,7 @@
 - publish verified Tenable repository findings to Cloud ([#3056](https://github.com/openai/codex-security/pull/3056))
 - protect campaign directories, Git sources and unfamiliar locks ([#4013](https://github.com/openai/codex-security/pull/4013))
 - publish saved scanner imports by ID with receipts ([#3076](https://github.com/openai/codex-security/pull/3076))
+- verify saved results before reusing them on resume ([#466](https://github.com/openai/codex-security/pull/466))
 
 </details>
 
