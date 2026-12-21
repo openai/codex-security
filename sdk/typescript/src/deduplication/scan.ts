@@ -379,16 +379,17 @@ async function deduplicateResolvedScan(
     const source = workflow
       ? await workflow.sourceSnapshot(repositoryPath, { privateStatePaths })
       : undefined;
-    const checkpoints = workflow
-      ? new CheckpointedReviewRunner(
-          workflow,
-          runner,
-          source!,
-          scope,
-          await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
-          options.onDiagnostic,
-        )
-      : undefined;
+    const checkpoints =
+      workflow && source
+        ? new CheckpointedReviewRunner(
+            workflow,
+            runner,
+            source,
+            scope,
+            await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
+            options.onDiagnostic,
+          )
+        : undefined;
     // Two queries can return different observations of the same finding ID.
     const sources = new Map<StoredFinding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
@@ -427,19 +428,20 @@ async function deduplicateResolvedScan(
     await checkpoints?.assertSourceUnchanged();
     options.signal?.throwIfAborted();
     const result = scanResult(reviewed);
-    await workflow?.prepareDedupe(result, {
-      groups: result.duplicateGroups,
-      ...(local
-        ? {
-            local: {
-              inputDigest: local.inputDigest,
-              source: source!,
-              gitDisabled:
-                environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
-            },
-          }
-        : {}),
-    });
+    if (workflow && source)
+      await workflow.prepareDedupe(result, {
+        groups: result.duplicateGroups,
+        ...(local
+          ? {
+              local: {
+                inputDigest: local.inputDigest,
+                source,
+                gitDisabled:
+                  environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
+              },
+            }
+          : {}),
+      });
     await client.storeDedupeGroups(result.duplicateGroups);
     return result;
   };

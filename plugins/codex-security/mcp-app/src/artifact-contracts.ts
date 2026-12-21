@@ -1,3 +1,4 @@
+import { VALIDATION_DISPOSITIONS } from "./finding-store.ts";
 import { threatModelSchemas } from "./threat-model-schema.ts";
 import * as z from "zod/v4";
 import { findingDetailSchemas } from "./finding-detail-schemas.ts";
@@ -140,7 +141,7 @@ const attackPathUpdate = z.strictObject({ candidateId, attackPath });
 const evidence = z.union([nonEmptyText, z.array(nonEmptyText).min(1)]);
 const validationRecord = z.looseObject({
   disposition: z
-    .enum(["reportable", "suppressed", "not_applicable", "deferred"])
+    .enum(VALIDATION_DISPOSITIONS)
     .register(artifactJsonMetadata, { type: "string" }),
   method: nonEmptyText,
   confidence: z

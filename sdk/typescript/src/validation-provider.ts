@@ -101,7 +101,7 @@ export function validationText(input: unknown, limit?: number) {
   return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
-type ValidationInput = Finding | Record<string, unknown> | string;
+export type ValidationInput = Finding | Record<string, unknown> | string;
 
 /** Host-side extension point for supplemental finding validation. */
 export interface ValidationProvider {

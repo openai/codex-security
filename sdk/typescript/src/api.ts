@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
@@ -1087,6 +1088,7 @@ export class CodexSecurity {
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
+      validationDisposition: (assessment) => assessment.disposition,
       repository: options.repositoryPath,
       options,
     });
@@ -1212,7 +1214,7 @@ export class CodexSecurity {
       let checkpoint:
         | {
             workflow: FindingWorkflow;
-            binding: JsonObject;
+            binding: WorkflowReviewBinding;
             key: string;
             replace: boolean;
           }
@@ -1291,7 +1293,7 @@ export class CodexSecurity {
             configuration,
           ),
         );
-        let source: JsonObject | null = null;
+        let source: WorkflowSource | null = null;
         // Caching is optional when private storage would exclude the entire target.
         if (!isWithin(sqliteHome, inputs.repository)) {
           if (isWithin(inputs.repository, sqliteHome)) {
@@ -1543,7 +1545,7 @@ export class CodexSecurity {
           privateStatePaths,
         });
         if (current !== null) {
-          if (workflowDigest(current) !== workflowDigest(binding["source"])) {
+          if (workflowDigest(current) !== workflowDigest(binding.source)) {
             throw new CodexSecurityError(
               "Repository changed during validation.",
             );
@@ -4921,6 +4923,7 @@ export class CodexSecurity {
   async #trackOperation<T>(
     operation: () => Promise<T>,
     telemetry?: {
+      validationDisposition?: (result: T) => ValidationResult["disposition"];
       command: OperationTelemetryEvent["command"];
       repository: string;
       options: Omit<ScanOptions, "validationProvider">;
@@ -5007,9 +5010,9 @@ export class CodexSecurity {
               ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
-          : telemetry?.command === "validate"
+          : telemetry?.validationDisposition
             ? {
-                validationDisposition: (result as ValidationResult).disposition,
+                validationDisposition: telemetry.validationDisposition(result),
               }
             : {},
       );

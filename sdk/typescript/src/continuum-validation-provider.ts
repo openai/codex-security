@@ -19,9 +19,9 @@ import {
   linkedIssueId,
   selectFindingValidationArtifact,
 } from "./continuum-validation-evidence.js";
-import type { Finding } from "./models.js";
 import { issueExposure, resourceNames } from "./validation-provider-report.js";
 import {
+  type ValidationInput,
   type ValidationProvider,
   type ValidationProviderAssessment,
   type ValidationProviderContext,
@@ -64,7 +64,7 @@ export interface ContinuumValidationOptions {
   delay?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
 }
 
-type AnyFinding = Finding | Record<string, unknown>;
+type AnyFinding = Exclude<ValidationInput, string>;
 
 function continuumIssueUrl(
   { environmentId, consoleBaseUrl }: ContinuumValidationOptions,
@@ -503,14 +503,14 @@ export class ContinuumValidationProvider implements ValidationProvider {
   }
 
   async validate(
-    supplied: AnyFinding | string,
+    supplied: ValidationInput,
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment> {
     return (await this.validateBatch([supplied], context))[0]!;
   }
 
   async validateBatch(
-    supplied: readonly (AnyFinding | string)[],
+    supplied: readonly ValidationInput[],
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment[]> {
     if (supplied.length === 0) return [];
@@ -524,7 +524,9 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const { now, signal, timedOut } = batch;
     context = { ...context, signal };
     const results: (PollResult | undefined)[] = [];
-    const submissions: Submission[] = [];
+    const submitted: (
+      { index: number; finding: AnyFinding; submission: Submission } | undefined
+    )[] = [];
     const invalid = new Set<number>();
     let send: ContinuumRequest;
     const request: ContinuumRequest = async (...args) => {
@@ -566,9 +568,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       return prepareContinuumSubmissions(request, environmentId, context);
     };
     let ready: ReturnType<typeof prepare> | undefined;
-    const pending = new Set(supplied.keys());
-    await batch.each(pending.values(), async (index) => {
-      const item = supplied[index]!;
+    await batch.each(supplied.entries(), async ([index, item]) => {
       let document: Record<string, unknown>;
       try {
         if (typeof item === "string")
@@ -581,7 +581,6 @@ export class ContinuumValidationProvider implements ValidationProvider {
           this.#options.includeLocalValidation,
         );
       } catch (error) {
-        pending.delete(index);
         invalid.add(index);
         results[index] = unavailableAssessment(
           this,
@@ -591,23 +590,27 @@ export class ContinuumValidationProvider implements ValidationProvider {
       }
       try {
         const submit = await (ready ??= prepare());
-        submissions[index] = await submit(document, now());
+        submitted[index] = {
+          index,
+          finding: item,
+          submission: await submit(document, now()),
+        };
       } catch (error) {
-        pending.delete(index);
         results[index] = unavailableAssessment(this, error);
       }
     });
+    const pending = new Set(submitted.filter((job) => job !== undefined));
     const membership = (submission: Submission) =>
       submission.issueUnlinked ? null : submission.issueArn;
     try {
-      await batch.poll(pending, 5_000, async (index) => {
-        const submission = submissions[index]!;
+      await batch.poll(pending, 5_000, async (job) => {
+        const { index, finding, submission } = job;
         const previousIssue = membership(submission);
         const partial = submission.provisional;
         delete submission.provisional;
         try {
           results[index] = await this.#poll(
-            supplied[index] as AnyFinding,
+            finding,
             submission,
             request,
             timedOut,
@@ -627,11 +630,11 @@ export class ContinuumValidationProvider implements ValidationProvider {
         return !!results[index];
       });
     } catch (error) {
-      for (const index of pending)
+      for (const { index } of pending)
         results[index] = unavailableAssessment(this, error);
     }
     return supplied.map((item, index) => {
-      const submission = submissions[index];
+      const submission = submitted[index]?.submission;
       let { observation, ...assessment }: PollResult =
         results[index] ??
         submission?.provisional ??
