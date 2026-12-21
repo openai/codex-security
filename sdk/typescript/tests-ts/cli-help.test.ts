@@ -150,6 +150,7 @@ describe("CLI help", () => {
       "Integrations:",
       "bulk-scan",
       "install-hook",
+      "optimize-container",
       "--llms",
       "--llms-full",
     ])
@@ -216,6 +217,7 @@ describe("CLI help", () => {
     expect(option(text, "--codex")).toContain("<key=value>");
     expect(option(text, "--codex")).toMatch(/repeat/iu);
     expect(option(text, "--max-cost")).toContain("<usd>");
+    expect(option(text, "--chaining")).toContain("--no-chaining");
     expect(option(text, "--owner-suggestions")).toContain(
       "owner-suggestions.json",
     );

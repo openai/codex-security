@@ -151,6 +151,23 @@ test("auto-detected Tenable evidence survives a local import and removal of the 
   ]);
 });
 
+test("a saved batch with no eligible Cloud rows reports the original exclusions before discovery", async () => {
+  await using local = await localFindingsFixture({ remote });
+  const { cloud, run, publish } = await fixture(local, undefined, {
+    ...selection,
+    repository_url: remote,
+    findings: [{ ...row, finding_id: "x".repeat(513) }],
+  });
+  expect(await run([...publish, "--dry-run"], 2)).toMatchObject({
+    status: "failed",
+    read: 1,
+    ready: 0,
+    excluded: [{ position: 1, reason: expect.stringContaining("512") }],
+  });
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
 test("saved OpenGrep previews retain the scanner's incomplete coverage warning", async () => {
   await using local = await localFindingsFixture({ remote });
   const { cloud, environment, publish } = await fixture(

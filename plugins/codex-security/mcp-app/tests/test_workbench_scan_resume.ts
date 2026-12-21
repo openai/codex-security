@@ -57,6 +57,33 @@ test("registration and resume use native worktree roots and POSIX Git prefixes",
   assert.equal(location(join(root, "..", "other")), undefined);
 });
 
+test("resume rejects edits and additions during an unversioned directory snapshot", async (t) => {
+  const { registerStandard, openDatabase, targetPath } =
+    await createWorkbenchFixture(t);
+  const first = join(targetPath, "first.py");
+  await writeFile(first, "before");
+  const { scanId } = await registerStandard("output", {
+    kind: "repository",
+    paths: [],
+  });
+  const db = openDatabase();
+  db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(
+    scanId,
+  );
+  const resume = () => resumeCliScan(db, scanId, true);
+  assert.equal((await resume()).threadId, "owner");
+
+  const edit = resume();
+  // Let the first file close while hashing fixture.py yields to the event loop.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  writeFileSync(first, "different");
+  assert.match((await edit).unavailable, /contents changed/);
+  writeFileSync(first, "before");
+  const addition = resume();
+  writeFileSync(join(targetPath, "last.py"), "new source");
+  assert.match((await addition).unavailable, /contents changed/);
+});
+
 test(
   "resume checks the session, Git contents, and original checkout",
   linux,
@@ -310,6 +337,11 @@ for (const inline of [false, true])
       );
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const draft = await readFile(manifest);
+      // An external seal can predate the recorded bundle measurement.
+      if (!inline)
+        db.prepare("UPDATE scans SET instruction_digest=NULL WHERE id=?").run(
+          scanId,
+        );
       {
         db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
           WHEN OLD.finalized_review_json IS NOT NULL
@@ -320,6 +352,14 @@ for (const inline of [false, true])
         );
         db.exec("DROP TRIGGER interrupt_seal");
         const seal = await readFile(manifest);
+        if (!inline) {
+          const { producer } = JSON.parse(seal.toString()).scan;
+          assert.ok(!("instructionDigests" in producer));
+          db.prepare("UPDATE scans SET instruction_digest=? WHERE id=?").run(
+            "sha256:" + "a".repeat(64),
+            scanId,
+          );
+        }
         // Recreate a stop between recording the selection and publishing the seal.
         await writeFile(manifest, draft);
         const findings = join(scanDir, "findings.json");

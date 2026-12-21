@@ -116,8 +116,10 @@ test("captures a pinned public source or advisory once and binds only actual lin
   await expect(partial.fetch(retry)).rejects.toThrow("Unknown source evidence");
   store.set("source-request", requestId, sourceId);
   await expect(partial.fetch(retry)).rejects.toThrow("does not match");
+  const artifact = store.get("source-artifact", sourceId);
+  if (!artifact) throw new Error("Expected saved source.");
   store.set("source-artifact", sourceId, {
-    ...store.get<JsonObject>("source-artifact", sourceId),
+    ...artifact,
     source: "changed",
   });
   await expect(

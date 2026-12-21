@@ -3,6 +3,7 @@ import {
   checkScannerImportMedia,
 } from "./external-import-contract.js";
 import { hash } from "node:crypto";
+import type { CloudCredentials } from "./cloud-publish.js";
 import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
@@ -337,7 +338,7 @@ export function rejectedSourceRevision(error: unknown) {
 
 export function privateImportClient(
   base: string,
-  credentials: { access_token: string; account_id: string },
+  credentials: CloudCredentials,
   fetch: (url: string, options: RequestInit) => Promise<Response>,
   signal?: AbortSignal,
 ) {

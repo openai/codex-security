@@ -50,7 +50,7 @@ type MutationIds = { scanId?: string; workerId?: string };
 type Mutation = MutationIds & { operation: string };
 
 class DeepScanPersistenceError extends Error {
-  name = "DeepScanPersistenceError";
+  override name = "DeepScanPersistenceError";
 }
 
 function persistenceFailure(
