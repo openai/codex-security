@@ -9,7 +9,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -86,7 +86,7 @@ async function fixture(t: TestContext) {
         "-c",
         "commit.gpgsign=false",
         "-c",
-        "core.hooksPath=" + devNull,
+        "core.hooksPath=/dev/null",
         "-c",
         "core.autocrlf=false",
         ...args,
@@ -97,7 +97,7 @@ async function fixture(t: TestContext) {
         encoding: "utf8",
         env: {
           ...process.env,
-          GIT_CONFIG_GLOBAL: devNull,
+          GIT_CONFIG_GLOBAL: "/dev/null",
           GIT_CONFIG_NOSYSTEM: "1",
         },
       },

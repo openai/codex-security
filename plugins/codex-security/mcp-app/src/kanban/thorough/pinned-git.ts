@@ -7,7 +7,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, parse, resolve } from "node:path";
-import { devNull } from "node:os";
 import { resolveTrustedExecutable } from "../../trusted-executable.ts";
 
 type Check = (path: string) => void;
@@ -237,7 +236,7 @@ export async function pinnedGit(
         ...tool.environment,
         GIT_OBJECT_DIRECTORY: objects,
         GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: devNull,
+        GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_ALLOW_PROTOCOL: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_OPTIONAL_LOCKS: "0",

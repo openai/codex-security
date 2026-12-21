@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { devNull } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import {
@@ -38,7 +37,7 @@ export async function thoroughRepo(
         "-c",
         "commit.gpgsign=false",
         "-c",
-        "core.hooksPath=" + devNull,
+        "core.hooksPath=/dev/null",
         "-c",
         "core.autocrlf=false",
         ...args,
@@ -49,7 +48,7 @@ export async function thoroughRepo(
         windowsHide: true,
         env: {
           ...process.env,
-          GIT_CONFIG_GLOBAL: devNull,
+          GIT_CONFIG_GLOBAL: "/dev/null",
           GIT_CONFIG_NOSYSTEM: "1",
         },
       },
