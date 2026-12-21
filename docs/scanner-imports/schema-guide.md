@@ -90,28 +90,27 @@ can include a short scanner message. Pass `--format json` for
 all locations and the complete saved evidence. Each record includes
 `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
 
+Both Cloud destinations limit each finding’s evidence to 256 KiB and 20 levels
+of nesting. Check the preview for exclusions even if you saved the report locally.
+
 **Private Cloud inbox.** Check the format, size and digest under
 `privateImport` in the preview, then inspect the job receipt for errors and
 unprocessed findings. Open a finding in the inbox to assess it and publish
 the assessment when you're ready to share it.
 
 Reimporting identical evidence for the same occurrence leaves the saved
-observation in place. If the job reports `source_order_unknown`, Cloud
-received different evidence for an existing finding and needs its current
-observation version before replacing it. Check the previous observation and
-the new evidence before retrying. A newer scanner timestamp alone cannot
-authorize that update.
+observation in place. For `source_order_unknown`, compare the incoming evidence
+with the saved observation and pause retries until you resolve the conflict.
+A newer scanner timestamp alone won’t resolve it. If the preview includes
+`privateImport.sourceCheckpoint`, follow the [Continuum instructions](continuum.md#publish-to-cloud).
 
-**Cloud repository publisher.** Each item includes a `source_finding_id` and an `expected_version`.
+**Cloud repository publisher.** Each request holds up to 100 items and 5 MiB.
+Each item includes a `source_finding_id` and an `expected_version`.
 Check the per-item result for conflicts. The receipt's source-report,
 observation and canonical-finding IDs identify Cloud records. Read the source
 report for the imported evidence. If this destination requires a known
 severity, findings whose scanner reported no severity appear in the preview's
 exclusions. The private inbox also accepts unknown severity.
-
-The repository publisher allows up to 256 KiB and 20 levels of nesting per finding. The publisher
-batches up to 100 items and 5 MiB per request. Local file imports do not apply
-these Cloud limits.
 
 Select only authorized scanner metadata when collecting a report. Exclude
 credential values before import. A reader can retain the entire selected record in

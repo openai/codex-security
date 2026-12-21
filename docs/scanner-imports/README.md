@@ -53,14 +53,10 @@ set `TMPDIR` to an existing directory outside the checkout and pass it in the
 template, as in `mktemp -d "${TMPDIR:-/tmp}/report.XXXXXX"`. This works on
 both macOS and Linux. In CI, redirect stdout and stderr to private files.
 
-**In the terminal**, follow your scanner's guide. Run examples that use
-`--repository .` from the checkout root. For a saved report, `publish findings`
-with `--to local --dry-run` works offline without a Cloud login or model call.
-Add `--format json` to see every finding and exclusion.
-
-For example, if [Trivy](trivy.md) scanned the whole checkout, replace the
-report path and [source key](schema-guide.md#record-identity-and-source-keys)
-and run this from the checkout root.
+**In the terminal**, preview a saved report offline with `--to local --dry-run`.
+Add `--format json` to see every finding and exclusion. If [Trivy](trivy.md)
+scanned the whole checkout, run this from its root with your report path and
+[source key](schema-guide.md#record-identity-and-source-keys).
 
 ```sh
 codex-security publish findings ../reports/trivy.json --provider trivy \
@@ -73,11 +69,10 @@ For repeat local file imports, reuse the preview's exact `repository` and
 `source.source_key` to update matching findings.
 
 **In Codex**, [enable the Codex Security plugin and start a new chat](../agent-workflows.md#get-started).
-Ask it to preview the report with your configured model.
+Use your configured model to preview the same report.
 
-> Preview `../reports/trivy.json` for this checkout. Show the affected packages
-> and versions, which findings would be skipped and why. Stop before saving
-> or publishing.
+> Preview `../reports/trivy.json` for this whole checkout. Show affected packages
+> and versions. Explain any exclusions. Stop before saving or publishing.
 
 If you selected specific findings, compare the preview with your selection.
 Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelScan, check
