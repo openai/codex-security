@@ -1,4 +1,8 @@
 import { wireJson } from "../src/record.js";
+import {
+  row as tenableFinding,
+  selection as tenableSelection,
+} from "./support/tenable.js";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
@@ -7613,4 +7617,71 @@ test("a CrowdStrike readback cannot resume an interrupted replacement upload aft
   await expect(readback.publish()).rejects.toThrow(/unavailable/);
   expect(uploads).toHaveLength(2);
   expect(jobs).toHaveLength(1);
+});
+
+const tenableReport = {
+  ...tenableSelection,
+  repository_url: exampleRepository,
+  findings: [tenableFinding],
+};
+test(`Tenable uses the verified enterprise remote for stored rows after the file is removed`, async () => {
+  const url = "https://git.example.com/Org/Repo";
+  const cloud = await fixture({ ...tenableReport, repository_url: url }, url);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders[scopeHeader] = "personal";
+  await using local = await storedPublicationFixture(cloud);
+  const { repository, deps } = local;
+  const prepared = await prepareLocalExternalImport(
+    cloud.file,
+    { ...options, provider: "tenable", repository, sourceRepositoryUrl: url },
+    deps,
+  );
+  await prepared.import();
+  const [row] = await listLocalExternalFindings({ repository }, deps);
+  const selection = {
+    repository,
+    findings: [{ id: row!.id, version: row!.version }],
+  };
+  await rm(cloud.file);
+
+  cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
+  await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
+  cloud.state.repositoryUrl = url.toLowerCase();
+  await expect(
+    prepareStoredFindingsPublication(selection, options, {
+      ...deps,
+      sourceRepositories: [{ url, platform: "gitlab" }],
+    }),
+  ).rejects.toThrow(/repository/i);
+  expect(cloud.posts).toHaveLength(0);
+  const group = await local.group(selection);
+  expect((await group.publish(group.reviewId)).verified).toBe(1);
+  expect(cloud.reports.get(row!.sourceFindingId)?.evidence.source_data).toEqual(
+    row!.evidence.source_data,
+  );
+});
+
+test(`Tenable requires workspace enrollment and uploads the reviewed native evidence`, async () => {
+  const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
+    tenableReport,
+    "tenable",
+    exampleRepository,
+  );
+  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders = { [scopeHeader]: "workspace" };
+  await expect(prepare()).rejects.toThrow("unavailable");
+  expect(f.posts).toHaveLength(0);
+  expect(uploads).toHaveLength(0);
+  f.state.catalogHeaders[privateProvidersHeader] = "tenable";
+  inbox.interruptUpload = false;
+  const prepared = await prepare();
+  expect((await prepared.publish()).privateJob?.status).toBe("completed");
+  expect(jobs[0]).toMatchObject({
+    source: { provider: "tenable" },
+    input: { format: "security.findings.v1" },
+  });
+  expect(
+    JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
+  ).toEqual(tenableFinding);
 });
