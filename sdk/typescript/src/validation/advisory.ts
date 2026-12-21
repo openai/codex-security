@@ -14,6 +14,7 @@ import {
   pythonRangeMatches,
   pythonVersionMatches,
 } from "./python-version.js";
+import { compareMavenVersions } from "./maven-version.js";
 import { dependencyRecordHash } from "./attempt-store.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
@@ -39,7 +40,7 @@ const rustAffects = z.object({
   }),
 });
 
-// Keep OSV's ordered events and explicit versions. A single package may have
+// Keep OSV's original events and explicit versions. A single package may have
 // several affected intervals, and a GIT range may have no package coordinates.
 const affected = z.object({
   package: z.object({ ecosystem: z.string(), name: z.string() }).optional(),
@@ -627,26 +628,8 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
-// Compare only dotted Maven releases and their numbered prereleases.
-// Vendor qualifiers and other forms remain inconclusive.
-function compareMavenVersions(left: string, right: string) {
-  const release = /^([0-9]+(?:\.[0-9]+)*)(?:-(alpha|beta|m|rc)([0-9]+))?$/iu;
-  const a = release.exec(left);
-  const b = release.exec(right);
-  if (!a || !b) return;
-  // Both ecosystems zero-pad numeric release components for comparison.
-  const numeric = comparePythonVersions(a[1]!, b[1]!);
-  if (numeric !== 0) return numeric;
-  const qualifiers = ["alpha", "beta", "m", "rc", ""];
-  return (
-    qualifiers.indexOf(a[2]?.toLowerCase() ?? "") -
-      qualifiers.indexOf(b[2]?.toLowerCase() ?? "") ||
-    comparePythonVersions(a[3] ?? "0", b[3] ?? "0")
-  );
-}
-
-// OSV's ordered events delimit disjoint intervals. Only rule out an entire
-// version when every relevant range is understood and excludes it.
+// OSV events may arrive in any order. The latest transition reached by this
+// release decides its status. Limits apply to the entire timeline.
 function inRange(
   version: string,
   range: Range,
@@ -660,38 +643,48 @@ function inRange(
     if (["npm", "Go", "crates.io"].includes(ecosystem))
       return compareVersions("semver", left, right);
   }
-  if (!range.events.length || compare(version, version) === undefined) return;
-  // Track only whether this version falls in an interval. Continue validating
-  // later events even after a match so malformed ranges remain inconclusive.
-  let afterStart: boolean | undefined;
-  let previous: string | undefined;
-  let matched = false;
+  if (compare(version, version) === undefined) return;
+  const later = (current: string | undefined, next: string) =>
+    current === undefined || compare(next, current)! > 0 ? next : current;
+  const kinds = new Set<string>();
+  let start: string | undefined;
+  let end: string | undefined;
+  let affectedFromBeginning = false;
+  let beforeAnyLimit = false;
   for (const event of range.events) {
     const [name, boundary] = Object.entries(event)[0]!;
+    kinds.add(name);
     if (name === "introduced" && boundary === "0") {
-      if (afterStart !== undefined || previous !== undefined) return;
-      afterStart = true;
+      affectedFromBeginning = true;
+      continue;
+    }
+    if (name === "limit" && boundary.includes("*")) {
+      beforeAnyLimit = true;
       continue;
     }
     const order = compare(version, boundary);
     if (order === undefined) return;
-    if (previous !== undefined && compare(boundary, previous)! < 0) return;
-    previous = boundary;
-    if (name === "introduced") {
-      if (afterStart !== undefined) return;
-      afterStart = order >= 0;
-    } else {
-      if (
-        afterStart === undefined ||
-        !["fixed", "limit", "last_affected"].includes(name)
-      )
-        return;
-      const beforeEnd = name === "last_affected" ? order <= 0 : order < 0;
-      matched ||= afterStart && beforeEnd;
-      afterStart = undefined;
+    if (name === "limit") {
+      beforeAnyLimit ||= order < 0;
+      continue;
     }
+    // last_affected ends coverage just *after* the boundary release.
+    if (order < 0 || (order === 0 && name === "last_affected")) continue;
+    if (name === "introduced") start = later(start, boundary);
+    else end = later(end, boundary);
   }
-  return matched || afterStart === true;
+  if (
+    !kinds.has("introduced") ||
+    (kinds.has("fixed") && kinds.has("last_affected"))
+  )
+    return;
+  if (kinds.has("limit") && !beforeAnyLimit) return false;
+  if (end === undefined) return start !== undefined || affectedFromBeginning;
+  if (start === undefined) return false;
+  const order = compare(start, end)!;
+  // OSV doesn't define the order of a fix and introduction at the same release.
+  if (order === 0 && kinds.has("fixed")) return;
+  return order > 0;
 }
 
 // A single positive range is decisive. Exclusion needs every range to be understood.
@@ -734,20 +727,30 @@ export function affectedByOsvEntry(
   ecosystem: string,
   version: string,
   entry: Pick<Affected, "ranges" | "versions">,
+  query: "release" | "source" = "source",
 ) {
   if (entry.versions?.includes(version)) return true;
-  const versions = (entry.versions ?? []).map((listed) => {
+  const matches = (entry.versions ?? []).map((listed) => {
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
     if (ecosystem !== "PyPI") return false;
     return pythonVersionMatches(version, listed);
   });
-  const ranges = (entry.ranges ?? []).map((range) =>
-    inRange(version, range, ecosystem),
-  );
-  return versions.length || ranges.length
-    ? anyAffected([...versions, ...ranges])
-    : undefined;
+  const ranges = entry.ranges ?? [];
+  // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
+  // entry with both that list and a release range can answer a public version
+  // query. It cannot establish the commit ancestry of a fork or local build.
+  const skipGit =
+    query === "release" &&
+    ecosystem === "PyPI" &&
+    !version.includes("+") &&
+    matches.length > 0 &&
+    ranges.some((range) => range.type === "ECOSYSTEM");
+  for (const range of ranges) {
+    if (skipGit && range.type === "GIT") continue;
+    matches.push(inRange(version, range, ecosystem));
+  }
+  return matches.length ? anyAffected(matches) : undefined;
 }
 
 export function affectedByFrozenVersion(

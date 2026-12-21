@@ -1,5 +1,10 @@
+import { createHash } from "node:crypto";
+import discoveryTemplate from "../../../references/deep-scan/discovery.md" with { type: "text" };
 import type { DeepScanRunState } from "./types.js";
-import discoveryTemplate from "../../templates/deep-scan/discovery.md" with { type: "text" };
+
+export const deepRoleDigests = {
+  discovery: createHash("sha256").update(discoveryTemplate).digest("hex"),
+};
 
 export interface DiscoveryPromptInput {
   scanId: string;
