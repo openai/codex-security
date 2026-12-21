@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
 import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -127,7 +129,7 @@ export async function runBulkScanWizard(
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      `Interactive repository selection requires a terminal. Provide a CSV with '${CLI_NAME} bulk-scan repositories.csv --output-dir ./security-scans'.`,
     );
   }
   signal?.throwIfAborted();
@@ -319,7 +321,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   try {
     metadata = await lstat(outputDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   if (!metadata.isDirectory()) {
@@ -330,7 +332,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      if (nodeErrorCode(error) === "ENOENT") continue;
       throw error;
     }
     throw new Error(

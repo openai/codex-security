@@ -97,6 +97,50 @@ function scoringFixture() {
   };
 }
 
+test("a linked score skips empty signal slots but still validates explicit nulls", async () => {
+  const { fake, score, signal } = scoringFixture();
+  const signals = [signal];
+  score.body.prevalidationSignals.signals = signals;
+  const expected = await validate(fake);
+  signals.length += 1;
+
+  const result = await validate(fake);
+  expect(result.disposition).toBe("reportable");
+  expect(result.record?.scoringArtifactId).toBe(scoreId);
+  expect(result.record?.reasons).toEqual(expected.record?.reasons);
+
+  signals[signals.length - 1] = null;
+  expect((await validate(fake)).record?.scoringArtifactId).toBeUndefined();
+});
+
+test("a launcher can derive impact after its preconditions are read", async () => {
+  const { fake, score, signal } = scoringFixture();
+  let measured = false;
+  signal.preconditions = {
+    get condition() {
+      measured = true;
+      return { basis: "CODE", value: true, reason: "condition" };
+    },
+  };
+  Object.defineProperty(signal, "impactDimensions", {
+    get: () => ({
+      impact: { basis: "GRAPH", value: measured, reason: "impact" },
+    }),
+  });
+  const launch = transport(fake);
+  const validation = provider(async (operation, args, abort) => {
+    if (operation === "get-code-issue-artifact" && args.at(-1) === scoreId)
+      return score;
+    return launch(operation, args, abort);
+  });
+
+  const result = await validation.validate(finding, context);
+  expect(result.record?.reasons).toContainEqual({
+    basis: "GRAPH",
+    reason: "impact: true — impact",
+  });
+});
+
 test.each(["member", "failed issue", "sibling"])(
   "tied member and %s validations are independent of list order",
   async (competitor) => {

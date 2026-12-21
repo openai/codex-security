@@ -87,12 +87,13 @@ export async function runAction(actionRoot: string, overrides: Partial<typeof de
       if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required.');
       tempRoot = await realpath(process.env.RUNNER_TEMP);
       const log = (message: string) => safeLogLines(message).forEach(core.info);
+      const diagnostics = inputs.verbose ? {log: core.info} : {};
       log(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
       try {
         runtime = await deps.setupRuntime({actionRoot, tempRoot, repository: target.repository, provider: inputs.provider,
-          model: inputs.model, useRunnerNpmConfig: inputs.useRunnerNpmConfig, log: inputs.verbose ? core.info : undefined});
+          model: inputs.model, useRunnerNpmConfig: inputs.useRunnerNpmConfig, ...diagnostics});
       }
       finally { clearInterval(timer); }
       core.info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
@@ -113,7 +114,7 @@ export async function runAction(actionRoot: string, overrides: Partial<typeof de
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
           cwd: target.repository, env: runtimeEnvironment(runtime, inputs.dryRun ? undefined : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
-          log: inputs.verbose ? core.info : undefined,
+          ...diagnostics,
         });
       } finally { clearInterval(timer); }
       core.info(`${scanLabel} exited after ${elapsed(scanStarted)}; exit code: ${execution.exitCode}${execution.signal ? `; signal: ${execution.signal}` : ''}${execution.timedOut ? '; timed out' : ''}${execution.interrupted ? '; interrupted' : ''}.`);

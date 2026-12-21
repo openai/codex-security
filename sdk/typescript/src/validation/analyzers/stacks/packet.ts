@@ -1,9 +1,10 @@
-import { nonempty as text } from "../../schemas.js";
+import { digest, nonempty as text } from "../../schemas.js";
 import { isUtf8 } from "node:buffer";
 import { glob, lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
+  frozenDependencyAdvisorySchema,
   sinkCatalogSchema,
   sourceCatalogSchema,
   validateTriggerAnalysis,
@@ -16,18 +17,18 @@ import {
   resolveSink,
   type ResolvedSink,
 } from "./sinks.js";
-import type { EndpointScope } from "../../caller-scope.js";
+import { endpointScopeSchema } from "../../caller-scope.js";
 import { parseDependencyPackage } from "../../package.js";
 import { evidenceJsonValue } from "../../evidence.js";
 import {
   dependencyGitCommitSchema,
-  type DependencyTarget,
+  dependencyTargetSchema,
   readDependencyTarget,
 } from "../../source-identity.js";
 import { nullIfMissingFile } from "../../../targets.js";
 import { readRegularInputFileBytes } from "../../../prompt-files.js";
 import { isWithin } from "../../../trusted-executable.js";
-import { dependencyRecordHash } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import { compareTimestamps } from "../../../timestamps.js";
 
 const timestamp = z.string().regex(z.regexes.datetime({ offset: true }));
@@ -125,9 +126,17 @@ const hypothesisCatalog = sinkCatalogSchema
     hypothesis: stackHypothesisSchema,
   });
 
-export type StackSubject =
-  | { cve: string; hypothesis?: never }
-  | { hypothesis: z.infer<typeof stackHypothesisSchema>; cve?: never };
+export const stackSubjectSchema = z.union([
+  z.strictObject({
+    cve: sinkCatalogSchema.shape.cve,
+    hypothesis: z.never().optional(),
+  }),
+  z.strictObject({
+    hypothesis: stackHypothesisSchema,
+    cve: z.never().optional(),
+  }),
+]);
+export type StackSubject = z.infer<typeof stackSubjectSchema>;
 
 export type StackCapture = z.infer<typeof stackCaptureSchema>;
 export type StackObservation = z.infer<typeof stackObservationSchema>;
@@ -136,56 +145,69 @@ export function searchCoverage(query: StackCapture["query"]) {
   return query === undefined ? undefined : (query.coverage ?? "unknown");
 }
 
-export interface StackPacket {
-  target: DependencyTarget;
-  endpointScope?: EndpointScope;
-  inputDigest: string;
-  sources: SourceCatalog;
-  sinks: Omit<SinkCatalog, "cve"> & StackSubject;
-  stacks: z.infer<typeof stacksSchema>;
-}
+// Saved packets contain normalized advisories and may precede the first capture.
+export const stackPacketSchema = z.strictObject({
+  target: dependencyTargetSchema,
+  endpointScope: endpointScopeSchema.optional(),
+  inputDigest: digest,
+  sources: sourceCatalogSchema,
+  sinks: stackSubjectSchema.and(
+    sinkCatalogSchema.omit({ cve: true }).extend({
+      advisoryDetails: z.array(frozenDependencyAdvisorySchema).optional(),
+    }),
+  ),
+  stacks: stacksSchema.extend({ captures: z.array(stackCaptureSchema) }),
+});
+// Keep the schema-derived packet named in emitted declarations.
+export interface StackPacket extends z.infer<typeof stackPacketSchema> {}
 
 type SinkMatch = { sinkId: string; rawIndex: number };
-export interface IndexedObservation {
-  id: string;
-  captureIndex: number;
-  stackIndex: number | null;
-  stack: StackObservation | null;
-  origin?: string;
-  query?: StackCapture["query"];
-  status: "observed" | "no_match" | "no_coverage";
-  sinkMatches: SinkMatch[];
-  leads: SinkMatch[];
-}
+export type IndexedObservation = ReturnType<typeof captureEntries>[number] &
+  Omit<StackCapture, "stacks"> & {
+    sinkMatches: SinkMatch[];
+    leads: SinkMatch[];
+  };
 
 // Observation IDs depend only on capture positions and stay stable as new captures arrive.
 export function captureEntries(
-  stacks: StackCapture["stacks"],
+  { stacks, query }: StackCapture,
   captureIndex: number,
 ) {
   const prefix = `captures/${captureIndex}`;
-  return (stacks.length ? stacks : [null]).map((stack, index) => ({
-    id: stack ? `${prefix}/stacks/${index}` : prefix,
-    stackIndex: stack ? index : null,
+  // A capture with no results still needs an explicit assessment of its search.
+  if (!stacks.length) {
+    const status =
+      searchCoverage(query) === "complete" ? "no_match" : "no_coverage";
+    return [
+      {
+        id: prefix,
+        captureIndex,
+        stackIndex: null,
+        stack: null,
+        status,
+      } as const,
+    ];
+  }
+  return stacks.map((stack, stackIndex) => ({
+    id: `${prefix}/stacks/${stackIndex}`,
+    captureIndex,
+    stackIndex,
     stack,
+    status: "observed" as const,
   }));
 }
 
-// A capture with no results still needs an explicit assessment of its search.
 export function captureObservations(
-  { stacks, ...context }: StackCapture,
+  capture: StackCapture,
   captureIndex: number,
   sinks: readonly ResolvedSink[],
   unboundSinks?: ReadonlySet<string>,
 ): IndexedObservation[] {
-  const { query } = context;
-  const emptyStatus =
-    searchCoverage(query) === "complete" ? "no_match" : "no_coverage";
-  return captureEntries(stacks, captureIndex).map((entry) => {
-    const { id, stack, stackIndex } = entry;
+  const { stacks: _stacks, ...context } = capture;
+  return captureEntries(capture, captureIndex).map((entry) => {
     const sinkMatches: SinkMatch[] = [],
       leads: SinkMatch[] = [];
-    for (const [rawIndex, frame] of (stack?.frames ?? []).entries()) {
+    for (const [rawIndex, frame] of (entry.stack?.frames ?? []).entries()) {
       if (unboundSinks?.has(frame.name))
         leads.push({ sinkId: frame.name, rawIndex });
       for (const sink of sinks) {
@@ -197,16 +219,7 @@ export function captureObservations(
         }
       }
     }
-    return {
-      ...context,
-      id,
-      captureIndex,
-      stackIndex,
-      stack,
-      status: stack ? "observed" : emptyStatus,
-      sinkMatches,
-      leads,
-    };
+    return { ...context, ...entry, sinkMatches, leads };
   });
 }
 

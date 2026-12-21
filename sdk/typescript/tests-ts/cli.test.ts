@@ -2509,6 +2509,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
+  test("preserves quoted dates and safe integers in --codex values", () => {
+    expect(
+      parseCodexOverrides(["profile='2026-04-05'", "limit=9007199254740991"]),
+    ).toEqual({ profile: "2026-04-05", limit: Number.MAX_SAFE_INTEGER });
+  });
+
+  test.each([
+    "2026-04-05",
+    "9007199254740992",
+    "[9223372036854775807]",
+    "{ __proto__ = 9223372036854775807 }",
+    "{ x = inf }",
+  ])(
+    "rejects a TOML value that cannot be represented in a JSON override (%s)",
+    (value) => {
+      expect(() => parseCodexOverrides([`custom=${value}`])).toThrow(
+        /JSON-compatible/,
+      );
+    },
+  );
+
   test("rejects prototype-bearing override paths", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {
       expect(() => parseCodexOverrides([`${key}.polluted=true`])).toThrow(
