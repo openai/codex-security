@@ -20,10 +20,19 @@ function memberCount(source: string): number {
   return count;
 }
 
+function hasResultMessage(result: unknown): boolean {
+  if (!isRecord(result) || !isRecord(result.message)) return false;
+  const {text, id, markdown, arguments: args} = result.message;
+  return (text !== undefined || id !== undefined) &&
+    [text, id, markdown].every(field => field === undefined || typeof field === 'string') &&
+    (args === undefined || (Array.isArray(args) && args.every(arg => typeof arg === 'string')));
+}
+
 function isSarifReport(value: unknown): value is {runs: Record<string, unknown>[]} {
   return isRecord(value) && value.version === '2.1.0' && Array.isArray(value.runs) && value.runs.length > 0 &&
     value.runs.every(run => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) &&
-      typeof run.tool.driver.name === 'string' && run.tool.driver.name.length > 0);
+      typeof run.tool.driver.name === 'string' && run.tool.driver.name.length > 0 &&
+      (run.results === undefined || (Array.isArray(run.results) && run.results.every(hasResultMessage))));
 }
 
 /** Check the upload envelope and references without duplicating the CLI's SARIF contract. */
