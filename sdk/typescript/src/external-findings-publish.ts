@@ -114,6 +114,7 @@ import {
   snapshotImportOptions,
   validateSourceRecords,
   cloneImportPreview,
+  importSummary,
   snapshotNormalizedFindings,
   type ExternalFindings,
 } from "./external-findings.js";
@@ -449,14 +450,6 @@ function repositorySelection(
     ...report,
     findings,
     excluded: excluded.sort((a, b) => a.position - b.position),
-  };
-}
-
-function resultMetadata({ read, report, excluded }: ExternalFindings) {
-  return {
-    read,
-    ...(report === undefined ? {} : snapshotNormalizedFindings({ report })),
-    excluded: structuredClone(excluded),
   };
 }
 
@@ -1867,8 +1860,7 @@ async function preparePublicationInput(
           const result: ExternalPublicationResult = {
             cloudApiUrl: preview.cloudApiUrl,
             status: "interrupted",
-            ...resultMetadata(parsed),
-            ready: parsed.findings.length,
+            ...importSummary(parsed),
             receipts: [],
             counts: { created: 0, updated: 0, unchanged: 0, error: 0 },
             failures: [],
@@ -2123,8 +2115,7 @@ async function preparePublicationInput(
           cloudUrl: preview.cloudUrl,
           status:
             direct.excluded.length || counts.error ? "partial" : "complete",
-          ...resultMetadata(direct),
-          ready,
+          ...importSummary(direct),
           receipts: acknowledged.map(({ receipt }) => receipt),
           counts,
           failures,
