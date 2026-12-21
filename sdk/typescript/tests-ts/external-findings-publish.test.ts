@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
@@ -167,7 +168,7 @@ function selectedRows(
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const capture = (metric: unknown, inReport = false) => {
       const data = selectedRows(localFinding());
       if (inReport) data.report = { metric };
@@ -185,6 +186,8 @@ test.each(["local", "cloud"] as const)(
     expect(capture(raw("12.50E-1")).findings[0]?.evidence.source_data).toEqual({
       metric: 1.25,
     });
+    const ordinary = { rawJSON: "1e400" };
+    expect(capture(ordinary, true).report).toEqual({ metric: ordinary });
     expect(capture(1e-7, true).report).toEqual({ metric: 1e-7 });
     expect(capture(raw('"1.0000000000000001"'), true).report).toEqual({
       metric: "1.0000000000000001",

@@ -9,7 +9,7 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import { isRecord, wireJson } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -420,9 +420,6 @@ type ValidateNumber = (value: number) => void;
 const evidenceNumber: ValidateNumber = (value) =>
   requireJsonNumber(value, "Evidence");
 
-const rawJson = JSON as JSON & {
-  isRawJSON?(value: unknown): value is { rawJSON: string };
-};
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
 export function checkEmittedJsonNumber(
   value: unknown,
@@ -432,7 +429,7 @@ export function checkEmittedJsonNumber(
     check(value);
     return value;
   }
-  if (!rawJson.isRawJSON?.(value)) return;
+  if (!wireJson.isRawJSON?.(value)) return;
   const token: unknown = JSON.parse(value.rawJSON);
   if (typeof token !== "number") return;
   check(token);

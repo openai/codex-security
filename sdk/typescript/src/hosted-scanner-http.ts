@@ -5,7 +5,7 @@ import {
 } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { sortedJsonMembers } from "./record.js";
+import { sortedJsonMembers, wireJson } from "./record.js";
 import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
@@ -15,11 +15,8 @@ export interface HostedScannerHttpOptions {
   signal?: AbortSignal;
 }
 
-// Our minimum Node runtime provides source-aware JSON parsing. Our SDK targets ES2022 types.
-export const wireJson = JSON as JSON & {
-  rawJSON(source: string): { rawJSON: string };
-  isRawJSON(value: unknown): value is { rawJSON: string };
-};
+export { wireJson };
+
 export function hostedNumberToken(value: unknown): string | undefined {
   return wireJson.isRawJSON(value) ? value.rawJSON : undefined;
 }
