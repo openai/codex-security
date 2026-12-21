@@ -44,17 +44,18 @@ and give Codex a local checkout and one finding.
 
 > Use $codex-security:fix-finding-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
 
-Codex reads the same role prompts, scoring rubric and round rules as the CLI
-directly from the plugin. The skill needs a host that can run independent
-agents in isolated workspaces. It requires no Codex Security CLI installation.
-The skill starts with three independent candidates by default. You can ask for
-a different count. Later rounds use one solver.
+The skill uses native Codex subagents and reads the CLI's role prompts,
+scoring rubric and round rules directly from the plugin. It requires no
+Codex Security CLI installation. The first round starts with three candidates
+unless you request a different count. Later rounds use one solver. When
+all subagent slots are busy, assignments wait for an opening. Each candidate
+still gets all three reviews before the judge compares the patches.
 
-Each solver and reviewer starts with a fresh conversation. Reviewers see only
-their assigned patch. The judge compares the submissions after all reviews
-arrive. Later solvers receive completed round results without agent transcripts.
-The skill stops if the host cannot prevent agents from discovering one another
-or accessing each other's conversations and workspaces.
+Each solver, reviewer and judge starts in a fresh conversation with a
+separate temporary copy. Each must work in isolation and inspect only the
+materials the coordinator provides for that role. Reviewers get one patch
+each. The judge compares all candidates and reviews. Later solvers get
+completed round results without agent transcripts.
 
 You get the reviewed diff, PR description and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
