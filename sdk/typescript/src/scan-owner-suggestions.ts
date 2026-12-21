@@ -20,10 +20,11 @@ export async function writeScanOwnerSuggestions(
   writer: ScanArtifactRestorer,
   options: ScanOwnerOptions,
 ): Promise<string> {
-  const target = result.manifest.scan.target;
-  const revision = target.revision ?? target.headRevision;
+  const { target, status } = result.manifest.scan;
+  const revision =
+    target.kind === "git_diff" ? target.headRevision : target.revision;
   if (
-    result.manifest.scan.status !== "completed" ||
+    status !== "completed" ||
     result.mode === "working_tree" ||
     !revision ||
     !["git_revision", "git_diff"].includes(target.kind)

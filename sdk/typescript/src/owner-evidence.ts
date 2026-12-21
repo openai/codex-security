@@ -1,9 +1,9 @@
-import { normalizedScanRelativePath } from "./contract-values.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { OwnerFinding } from "./suggest-owners.js";
 import {
   nullIfMissingFile,
