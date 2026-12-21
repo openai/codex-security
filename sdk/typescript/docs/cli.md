@@ -2260,6 +2260,12 @@ up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
 they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
 that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
+If recovery reports an unrecognized `.lock`, stop all supervisors that share
+the campaign, including those on other hosts. Inspect the lock without following
+links. If you can confirm it is abandoned, move the entire `.lock` entry aside
+to preserve its contents and retry with `--recover`. If ownership is unclear,
+leave it in place and contact the campaign owner.
+
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
 For example, recovering two failed rows with `--max-total-cost 12 --max-attempts 2`
