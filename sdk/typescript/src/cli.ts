@@ -208,6 +208,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import { withScannerInput } from "./scanner-import.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
@@ -5025,7 +5026,7 @@ export async function main(
   publication
     .command("findings", {
       description:
-        "Preview and import a saved scanner report locally or to Cloud.",
+        "Import a scanner report or publish a saved workbench import to Cloud.",
       usage: [
         {
           args: { file: true },
@@ -5035,6 +5036,10 @@ export async function main(
             sourceKey: true,
           },
           suffix: "[options]",
+        },
+        {
+          options: { importId: true, repository: true },
+          suffix: "--to cloud [options]",
         },
       ],
       examples: [
@@ -5051,7 +5056,7 @@ export async function main(
       ],
       hint:
         "Provide --source-key for every report. Omit --provider for automatic detection or select a reader explicitly for ambiguous formats. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
-        `For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed ${PACKAGE_NAME} package.\n\n` +
+        "From the original checkout, preview a saved import with --import-id ID --to cloud --repository REPO --dry-run. Omit the file and reader options.\n\n" +
         "Supported formats, repository setup, and export examples:\n" +
         "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
         "Use --full-output with --format json or --format jsonl.",
@@ -5059,9 +5064,8 @@ export async function main(
       args: z.object({
         file: z
           .string()
-          .describe(
-            "Saved report in a format accepted by the selected reader.",
-          ),
+          .optional()
+          .describe("Saved scanner report. Omit when using --import-id."),
       }),
       options: commandOptions({
         to: z
@@ -5070,6 +5074,8 @@ export async function main(
         repository: optionValue("--repository").describe(
           "Local repository path for --to local; authorized repository ID or URL for --to cloud.",
         ),
+        importId:
+          "Publish a saved batch from the current checkout using its original finding versions.",
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
@@ -5082,15 +5088,18 @@ export async function main(
           "Full Inspector project ARN independently verified for --source-repository-url. Required when the report does not identify its repository by URL.",
         trivyScanRoot:
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
-        sourceKey: optionValue("--source-key").describe(
-          "Stable namespace for the vendor tenant and findings; does not select a project.",
-        ),
+        sourceKey:
+          "Required for files. Stable namespace for the vendor tenant and findings.",
         dryRun: optInFlag(
           "Read and preview the destination and findings without storing them.",
         ),
         yes: optInFlag(
           "Confirm the previewed input without a prompt. Continuum inbox updates require a matching --dry-run.",
         ),
+      }).refine((o) => o.importId !== undefined || o.sourceKey !== undefined, {
+        path: ["sourceKey"],
+        message: "Missing required option --source-key.",
+        when: () => true,
       }),
       output: jsonDocument.optional(),
       async run({ args, options, format, formatExplicit, error: incurError }) {
@@ -5109,6 +5118,12 @@ export async function main(
           const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
           const humanSummary = useDefaultOutput(format);
+          const showFindings = (findings: ExternalFindings["findings"]) => {
+            for (const finding of findings.slice(0, 5))
+              writeDiagnostic(
+                `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
+              );
+          };
           const showExclusions = (excluded: ExternalFindings["excluded"]) => {
             const sample = excluded.slice(0, 5);
             for (const item of sample)
@@ -5190,16 +5205,25 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          const { importId, inspectorProjectArn, ...readerOptions } = options;
           let selectedProvider = options.provider;
           try {
-            const { inspectorProjectArn, ...readerOptions } = options;
             const directory = dependencies.currentDirectory();
-            const report = resolveInputPath(args.file, directory);
+            const cloudDependencies = {
+              sourceCheckout: directory,
+              environment: dependencies.environment,
+              fetch: dependencies.cloudFetch,
+              signal,
+              onProgress,
+            };
             const repository =
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const prepare = async (provider: ExternalFindingsReader) => {
+            const prepareFile = async (report: string, sourceKey: string) => {
+              const provider =
+                options.provider ??
+                (await detectScannerProvider(report, signal));
               selectedProvider = provider;
               let inspectorProjectMap: Map<string, string> | undefined;
               if (inspectorProjectArn !== undefined) {
@@ -5215,6 +5239,7 @@ export async function main(
               }
               const publicationOptions = {
                 ...readerOptions,
+                sourceKey,
                 provider,
                 repository,
                 inspectorProjectMap,
@@ -5227,33 +5252,76 @@ export async function main(
                   environment: dependencies.environment,
                   signal,
                 });
-                return { to: "local" as const, provider, prepared };
+                return { to: "local" as const, provider, prepared, report };
               }
               requireCloudReader(publicationOptions);
               const prepared = await prepareExternalPublication(
                 report,
                 publicationOptions,
-                {
-                  sourceCheckout: directory,
-                  environment: dependencies.environment,
-                  fetch: dependencies.cloudFetch,
-                  signal,
-                  onProgress,
-                },
+                cloudDependencies,
               );
-              return { to: "cloud" as const, provider, prepared };
+              return {
+                to: "cloud" as const,
+                provider,
+                prepared,
+                reviewKey: report,
+                label: `Evidence file: ${diagnosticValue(report)}`,
+              };
             };
-            const selected =
-              options.provider === undefined
-                ? await withScannerInput(
-                    report,
-                    async () =>
-                      prepare(await detectScannerProvider(report, signal)),
-                    signal,
-                  )
-                : await prepare(options.provider);
+            const prepareInput = async () => {
+              const { provider, sourceKey } = options;
+              if (importId === undefined) {
+                if (args.file === undefined || sourceKey === undefined)
+                  throw new CodexSecurityError(
+                    "Provide a report file with --source-key or use --import-id.",
+                  );
+                const report = resolveInputPath(args.file, directory);
+                const prepare = () => prepareFile(report, sourceKey);
+                return provider === undefined
+                  ? withScannerInput(report, prepare, signal)
+                  : prepare();
+              }
+              if (options.to !== "cloud")
+                throw new CodexSecurityError(
+                  "--import-id requires --to cloud.",
+                );
+              if (
+                args.file !== undefined ||
+                provider !== undefined ||
+                sourceKey !== undefined ||
+                inspectorProjectArn !== undefined ||
+                options.sourceRepositoryUrl !== undefined ||
+                options.trivyScanRoot !== undefined
+              )
+                throw new CodexSecurityError(
+                  "--import-id cannot be combined with a file, --provider, --source-key or reader options.",
+                );
+              const group = await prepareStoredImportPublication(
+                { repository: directory, importId },
+                { repository },
+                cloudDependencies,
+              );
+              const { preview, selection } = group;
+              const reader =
+                preview.source.provider === "semgrep" &&
+                preview.findings[0]?.evidence.details?.scanner_origin?.toLowerCase() ===
+                  "opengrep"
+                  ? ("opengrep" as const)
+                  : preview.source.provider;
+              return {
+                to: "cloud" as const,
+                provider: reader,
+                prepared: {
+                  preview,
+                  publish: () => group.publish(group.reviewId),
+                },
+                reviewKey: JSON.stringify([selection.repository, importId]),
+                label: `Workbench import: ${diagnosticValue(importId)} in ${diagnosticValue(selection.repository)}`,
+              };
+            };
+            const selected = await prepareInput();
             if (selected.to === "local") {
-              const { prepared } = selected;
+              const { prepared, report } = selected;
               const { preview } = prepared;
               const showPreview = () => {
                 showScannerReport(preview, selected.provider);
@@ -5261,10 +5329,7 @@ export async function main(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
                 showExclusions(preview.excluded);
-                for (const finding of preview.findings.slice(0, 5))
-                  writeDiagnostic(
-                    `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                  );
+                showFindings(preview.findings);
                 writeDiagnostic(
                   `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
                 );
@@ -5290,7 +5355,7 @@ export async function main(
               const summary =
                 disposition === "empty"
                   ? "The report contains no findings. Nothing was stored.\n"
-                  : `Local import complete.\nCreated: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n`;
+                  : `Local import complete.\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n`;
               if (humanSummary) renderedOutput = summary;
               else if (!structured) writeDiagnostic(summary);
               return { ...result };
@@ -5312,7 +5377,7 @@ export async function main(
                 );
               showExclusions(preview.excluded);
               writeDiagnostic(
-                `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\n`,
+                `${selected.label}\nImported evidence remains not assessed by Codex.\n`,
               );
               const severities = new Map<string, number>();
               for (const finding of preview.findings)
@@ -5323,10 +5388,7 @@ export async function main(
               writeDiagnostic(
                 `Severities: ${[...severities].map(([severity, count]) => `${severity}: ${count}`).join("  ")}\n`,
               );
-              for (const finding of preview.findings.slice(0, 5))
-                writeDiagnostic(
-                  `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                );
+              showFindings(preview.findings);
               if (preview.findings.length > 5)
                 writeDiagnostic(
                   `Showing 5 of ${preview.findings.length} findings.\n`,
@@ -5339,7 +5401,7 @@ export async function main(
             if (options.dryRun || options.yes)
               await reviewContinuumPublication(
                 preview,
-                report,
+                selected.reviewKey,
                 dependencies.environment,
                 options.dryRun,
                 signal,
@@ -5347,11 +5409,11 @@ export async function main(
             if (options.dryRun) {
               if (humanSummary)
                 renderedOutput = "Dry run complete. No findings uploaded.\n";
-              return { ...preview, dryRun: true };
+              return { ...preview, importId, dryRun: true };
             }
             if (!(await confirmImport(preview, showPreview))) {
               if (humanSummary) renderedOutput = "No findings published.\n";
-              return { published: false, preview };
+              return { published: false, importId, preview };
             }
             const result = await prepared.publish();
             if (result.status === "partial") exitCode = 1;
@@ -5359,7 +5421,7 @@ export async function main(
               renderedOutput = renderExternalPublicationSummary(result);
             else if (!structured)
               writeDiagnostic(renderExternalPublicationSummary(result));
-            return { ...result };
+            return { ...result, importId };
           } catch (error) {
             const noFindings =
               error instanceof NoPublishableFindingsError ? error : undefined;
@@ -5398,11 +5460,12 @@ export async function main(
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
-              return { ...error.result };
+              return { ...error.result, importId };
             }
             if (selection && !machineFormat) showExclusions(selection.excluded);
             const failure = {
               status: "failed",
+              importId,
               error: message,
               ...(machineFormat &&
                 selection && {

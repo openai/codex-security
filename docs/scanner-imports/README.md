@@ -12,6 +12,7 @@ published later using their stored IDs and versions.
 | Starting point                 | Command                                                                                                                                                                |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Saved vendor report            | `codex-security publish findings FILE --provider PROVIDER --source-key KEY --repository . --to local --dry-run` previews the evidence. Remove `--dry-run` to save it.  |
+| Saved workbench import         | From the original checkout, run `codex-security publish findings --import-id ID --to cloud --repository CLOUD_REPO --dry-run` to preview the saved versions.           |
 | Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
 | Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk, Sonar and Tenzai collectors. The Sonar collector can also replay its saved capture.         |
 
@@ -72,15 +73,17 @@ Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelSc
 
 ## Save or publish and verify
 
-These steps cover `publish findings FILE`. For `import sonar`, [use the capture
+These steps cover `publish findings`. For `import sonar`, [use the capture
 from the preview for your destination](sonar.md#import-and-verify).
 
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
 **Send to Cloud.** Check the [scanner table](#choose-your-scanner) for local-only
-readers. For a supported Cloud report, keep the file, provider, source key,
-and scanner options from the local preview. Set `--to cloud` and pass the
+readers. For a saved batch, run from the original checkout and pass
+`--import-id ID` using the ID from the local import. Omit the file and reader
+options. For a report file, keep the file, provider, source key and scanner
+options from the local preview. Set `--to cloud` and pass the
 connected repository URL or Cloud ID to `--repository`, then preview again with
 `--dry-run --format json`. See [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish).
 
