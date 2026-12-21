@@ -7530,6 +7530,7 @@ export async function main(
           const result = await runMultiscan({
             inputPath,
             outputDir,
+            environment: dependencies.environment,
             ...(githubHost === undefined ? {} : { githubHost }),
             workers: options.workers,
             mode: settings.mode,
@@ -7570,23 +7571,18 @@ export async function main(
                     const scan = scanList
                       .parse(history["scans"])
                       .find(
-                        ({ scanDir: path }) =>
-                          typeof path === "string" && resolve(path) === scanDir,
+                        ({ scanDir: path, scanId }) =>
+                          scanId === prompts.scanId &&
+                          typeof path === "string" &&
+                          resolve(path) === scanDir,
                       );
                     if (scan === undefined) return undefined;
                     const status = asRecord(scan["progress"])?.["status"];
                     if (status === "complete") {
-                      const contract = await loadContract(scanDir, {
-                        pluginRoot:
-                          prompts.pluginRoot ?? (await bundledPluginRoot()),
-                        expectedScanId: scan.scanId,
-                        signal,
-                      });
+                      // The campaign verifies the seal and loads findings after
+                      // this lookup. Only cost and usage come from history.
                       return {
                         alreadyCompleted: true,
-                        manifest: contract.manifest,
-                        review: contract.review,
-                        findings: contract.findings,
                         cost:
                           recoveredScanCost.safeParse(scan["cost"]).data ??
                           null,
