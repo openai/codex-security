@@ -3,10 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import {
-  createWorkbenchRunner,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,
@@ -30,7 +27,7 @@ if (args.includes('app-server')) {
   const resume = args.indexOf('resume');
   const turn = resume === -1 ? "fresh" : "resumed";
   const settings = readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8');
-  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args[resume + 1];
+  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args.at(-1);
   writeFileSync(path.join(root, "..", turn + '.json'), JSON.stringify({stdin, args, settings, scanId}));
   console.log(JSON.stringify({type: 'thread.started', thread_id: scanId}));
   if (resume !== -1) writeFileSync(path.join(root, 'result.json'), JSON.stringify({
@@ -107,6 +104,7 @@ export async function testDeepScanContextSnapshots() {
           mode: "deep",
           target: { kind: "repository", paths: [] },
           config: {},
+          chaining: false,
           severityRubric: rubric,
         },
         userContext: "Registration context.",
@@ -139,6 +137,10 @@ export async function testDeepScanContextSnapshots() {
     const checks = await Promise.allSettled(
       scans.map(async (initial, index) => {
         const { scanId, createdAt, workerUsageDirectory } = initial;
+        const pluginRoot = path.resolve(
+          import.meta.dirname,
+          index === 0 ? "../../../../sdk/typescript/_bundled_plugin" : "../..",
+        );
         await update(scanId, later);
         const store = new WorkbenchDeepScanStore(runWorkbench);
         const run = await store.begin({ scanId, threadId: owner, scanRoot });
@@ -165,6 +167,7 @@ export async function testDeepScanContextSnapshots() {
         const context = JSON.parse(
           fresh.stdin.match(/```json\n([\s\S]*?)\n```/)[1],
         );
+        assert.equal(context.pluginRoot, pluginRoot);
         assert.equal(context.userContext, index === 0 ? original : null);
         assert.deepEqual(
           context.severityRubric,
@@ -179,6 +182,10 @@ export async function testDeepScanContextSnapshots() {
           resumed,
         ]) {
           assert.equal(workerId, scanId);
+          assert.ok(
+            stdin.includes(JSON.stringify(path.join(pluginRoot, "skills"))),
+          );
+          assert.doesNotMatch(stdin, /--no-chaining|chain-findings\.md/iu);
           assert.ok(!stdin.includes(later));
           const deep_scan = parseToml(settings).deep_scan as Record<
             string,

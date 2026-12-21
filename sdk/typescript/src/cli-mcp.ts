@@ -7,9 +7,9 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
-import { isConfigTable, parseCodexSettings } from "./config.js";
+import { isTomlTable, parseCodexSettings } from "./config.js";
 import { readUtf8File } from "./utf8.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -80,19 +80,12 @@ function readSettings(path: string) {
   return readUtf8File(path).catch(nullIfMissingFile);
 }
 
-async function ampSettings(
-  path: string,
-  cliName: string,
-  config: McpServerConfig,
-) {
-  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
-  if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
+async function ampSettings(path: string, name: string, launcher: unknown) {
+  const settings = asRecord(JSON.parse((await readSettings(path)) ?? "{}"));
+  const servers = settings?.["amp.mcpServers"] ?? {};
+  if (!settings || !isRecord(servers))
     throw new Error(`Invalid Amp settings in ${path}.`);
-  const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
-  settings["amp.mcpServers"] = {
-    ...servers,
-    [cliName]: config.url ? { url: config.url } : config,
-  };
+  settings["amp.mcpServers"] = { ...servers, [name]: launcher };
   return JSON.stringify(settings, null, 2) + "\n";
 }
 
@@ -100,9 +93,7 @@ async function checkProjectConfig(root: string, file: string) {
   if (!isWithin(root, file))
     throw new Error(`Project configuration must stay inside ${root}: ${file}`);
   for (let path = file; path !== root; path = dirname(path)) {
-    let entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    let entry = await lstat(path).catch(nullIfMissingFile);
     if (entry?.isSymbolicLink()) {
       const target = await realpath(path);
       if (!isWithin(root, target))
@@ -127,10 +118,10 @@ async function registerCodexServer(
   const text = await readSettings(path);
   const settings = parseCodexSettings(text ?? "");
   const servers = settings["mcp_servers"] ?? {};
-  if (!isConfigTable(servers))
+  if (!isTomlTable(servers))
     throw new Error(`Invalid Codex MCP settings in ${path}.`);
   const previous = servers[name] ?? {};
-  if (!isConfigTable(previous) || !isRecord(launcher))
+  if (!isTomlTable(previous) || !isRecord(launcher))
     throw new Error(`Invalid Codex MCP server in ${path}.`);
   // Codex infers the transport and allows an empty argument list to be omitted.
   const transport = (server: Record<string, unknown>) => ({
@@ -187,21 +178,17 @@ export async function registerMcp(
   const all = getAgentTypes();
   const targets = new Set<AgentType>();
   const ampDir = join(homedir(), ".config", "amp");
-  let amp = false;
   if (requested.length) {
     for (const target of requested) {
       const key = target.toLowerCase();
-      if (key === "amp") {
-        if (local) throw new Error("Amp supports only --scope user.");
-        amp = true;
-        continue;
-      }
+      if (local && key === "amp")
+        throw new Error("Amp supports only --scope user.");
       const type =
         all.find((type) => type === key) ??
         (Object.hasOwn(agentAliases, key) ? agentAliases[key] : undefined);
       if (!type)
         throw new Error(
-          `Unknown MCP agent: ${target}. Available agents: ${[...all, "amp"].join(", ")}.`,
+          `Unknown MCP agent: ${target}. Available agents: ${all.join(", ")}.`,
         );
       targets.add(type);
     }
@@ -218,6 +205,9 @@ export async function registerMcp(
       if (existsSync(dirname(agents.codex.configPath))) candidates.add("codex");
       else candidates.delete("codex");
     }
+    // Keep Amp user-only and detect it at the same path we write.
+    candidates.delete("amp");
+    if (!local && (options.all || existsSync(ampDir))) candidates.add("amp");
     for (const type of candidates) {
       if (
         (!local || agents[type].localConfigPath) &&
@@ -225,8 +215,7 @@ export async function registerMcp(
       )
         targets.add(type);
     }
-    amp = !local && (options.all === true || existsSync(ampDir));
-    if (!targets.size && !amp)
+    if (!targets.size)
       throw new Error(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
@@ -249,8 +238,13 @@ export async function registerMcp(
     }
   }
   const ampPath = join(ampDir, "settings.json");
-  const settings = amp
-    ? await ampSettings(ampPath, cliName, config)
+  // Validate Amp settings before any writes and create new files privately.
+  const settings = targets.delete("amp")
+    ? await ampSettings(
+        ampPath,
+        cliName,
+        agents.amp.transformConfig(cliName, config),
+      )
     : undefined;
   const installed = [];
   for (const type of targets) {

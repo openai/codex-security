@@ -23,7 +23,7 @@ export const scanPhaseSchema = z.enum([
 ]);
 export type ScanPhase = z.infer<typeof scanPhaseSchema>;
 
-const count = z.number().int().nonnegative();
+const count = z.int().nonnegative();
 const scanProgressSchema = z
   .object({ phase: scanPhaseSchema, filesCompleted: count, filesTotal: count })
   .refine(({ filesCompleted, filesTotal }) => filesCompleted <= filesTotal);
