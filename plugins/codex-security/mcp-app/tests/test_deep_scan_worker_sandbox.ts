@@ -34,13 +34,13 @@ test(
     const home = join(state, "codex-home");
     const usage = join(root, "usage");
     const cwd = join(root, "workspace");
-    for (const dir of [source, home, usage, cwd])
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-    const workspaceFile = join(cwd, "canary");
-    const files = [source, state, home, usage, cwd].map((dir) =>
-      join(dir, "canary"),
-    );
-    for (const file of files) await writeFile(file, "synthetic");
+    const files: string[] = [];
+    for (const dir of [source, state, home, usage, cwd]) {
+      await mkdir(dir, { mode: 0o700 });
+      const file = join(dir, "canary");
+      await writeFile(file, "synthetic");
+      files.push(file);
+    }
 
     const PATH = process.env.PATH ?? "/usr/bin:/bin";
     const runtime = {
@@ -50,20 +50,17 @@ test(
       env: { PATH, HOME: root, TMPDIR: root, CODEX_HOME: home },
       signal: AbortSignal.timeout(30_000),
     };
-    const parent = profileConfigOverrides({
-      default_permissions: "control",
-      "permissions.control": {
-        filesystem: {
-          ":root": "read",
-          [cwd]: { ".": "write" },
-          [state]: { ".": "deny" },
-        },
-        network: { enabled: true },
+    const control = selectProfile("control", {
+      filesystem: {
+        ":root": "read",
+        [cwd]: { ".": "write" },
+        [state]: { ".": "deny" },
       },
+      network: { enabled: true },
     });
     const { permissionProfile } = await prepareCliDeepScanSession({
       ...runtime,
-      configOverrides: parent,
+      configOverrides: control,
       prompt: "Sandbox fixture",
     });
     const sandbox = resolveDeepWorkerParentSandbox({
@@ -71,10 +68,7 @@ test(
     });
     assert.ok(sandbox.literalFilesystemDenies.includes(state));
     const profile = executor.workerPermissionProfile(sandbox, usage);
-    const worker = profileConfigOverrides({
-      default_permissions: workerId,
-      [`permissions.${workerId}`]: profile,
-    });
+    const sessions = { control, [workerId]: selectProfile(workerId, profile) };
 
     let connections = 0;
     let packets = 0;
@@ -91,21 +85,18 @@ test(
 
     // command/exec does not report a profile ID. Exercise the native default
     // in both sessions and compare behavior against the same live canaries.
-    for (const configOverrides of [parent, worker]) {
-      const control = configOverrides === parent;
+    for (const [id, configOverrides] of Object.entries(sessions)) {
       const options = { ...runtime, configOverrides };
       await withPreflightClient(options, async (client) => {
         const { config } = await client.request("config/read", { cwd });
-        assert.equal(
-          (config as Record<string, unknown>).default_permissions,
-          control ? "control" : workerId,
-        );
-        if (!control) assert.ok(await client.workerProfileAllowed(cwd));
+        assert.partialDeepStrictEqual(config, { default_permissions: id });
+        if (id === workerId) assert.ok(await client.workerProfileAllowed(cwd));
         const result = await client.request("command/exec", {
           command: [
             process.execPath,
             "--experimental-strip-types",
             join(import.meta.dirname, "support/worker-sandbox-probe.ts"),
+            id,
             String(address.port),
             String(udp.address().port),
             ...files,
@@ -114,26 +105,22 @@ test(
           timeoutMs: 10_000,
         });
         assert.equal(result.exitCode, 0, String(result.stderr));
-        assert.deepEqual(JSON.parse(String(result.stdout)), {
-          source: "synthetic",
-          sourceWrite: false,
-          stateRead: false,
-          stateWrite: false,
-          credentialRead: false,
-          usageRead: control,
-          workspaceWrite: control,
-          proxy: control,
-        });
+        assert.equal(result.stdout, "synthetic");
       });
-      // Only the control should have reached the TCP and UDP listeners.
-      assert.equal(connections, 1);
-      assert.equal(packets, 1);
-      if (control) {
-        assert.equal(await readFile(workspaceFile, "utf8"), "changed");
-        await writeFile(workspaceFile, "synthetic");
-      }
+      // The control must reach both listeners, and the worker must add nothing.
+      assert.equal(connections, 1, `${id}: TCP connections`);
+      assert.equal(packets, 1, `${id}: UDP packets`);
     }
-    for (const file of files)
-      assert.equal(await readFile(file, "utf8"), "synthetic");
+    for (const file of files) {
+      const expected = file === join(cwd, "canary") ? "control" : "synthetic";
+      assert.equal(await readFile(file, "utf8"), expected, file);
+    }
   },
 );
+
+function selectProfile(id: string, profile: unknown) {
+  return profileConfigOverrides({
+    default_permissions: id,
+    [`permissions.${id}`]: profile,
+  });
+}
