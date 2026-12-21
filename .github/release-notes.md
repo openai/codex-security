@@ -8,6 +8,8 @@
 <summary>Changes to review for highlights</summary>
 
 - update taiki-e/install-action to 2.91.1 ([#4120](https://github.com/openai/codex-security/pull/4120))
+- update @inquirer/search to 6.0.0 for bulk scans ([#4118](https://github.com/openai/codex-security/pull/4118))
+- update @inquirer/checkbox to 7.0.0 for bulk scans ([#4117](https://github.com/openai/codex-security/pull/4117))
 
 </details>
 
