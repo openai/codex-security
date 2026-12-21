@@ -1574,10 +1574,12 @@ implementation is available.
 
 By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
 and groups matches without readable source in one warning. For duplicate IDs
-in a pnpm package map or shard, it warns, keeps identical entries once and
-skips only conflicting IDs. With `--on-lead-resolution-failure=fail`, any
-of these problems stops the scan before Standard starts. Both policies allow
-a scan with no identified versions or inconclusive version comparisons.
+in a pnpm package map or shard, it warns once per map and keeps a release
+when all entries point to a registry and their supplied integrity, tarball
+and registry values agree. Other IDs in the map remain eligible.
+With `--on-lead-resolution-failure=fail`, any duplicate ID or other resolution
+failure stops the scan before Standard starts. Both policies allow a scan
+with no identified versions or inconclusive version comparisons.
 
 #### How Codex prioritizes dependencies
 
@@ -2172,7 +2174,7 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. It counts identical pnpm entries once and skips conflicting IDs.
+error. It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
 the match to determine whether the vulnerable code is reachable.
 

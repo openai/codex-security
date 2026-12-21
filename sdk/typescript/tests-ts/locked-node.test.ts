@@ -76,24 +76,36 @@ snapshots:
   ).toBeUndefined();
 });
 
-test("pnpm warns for identical duplicates and skips conflicting IDs only", () => {
-  const rows = `codec@1.0.0: {}
-'codec@1.0.0': {}
-fork@2.0.0: {}
-fork@2.0.0: {resolution: {directory: ../local}}
-fork@2.0.0: {}`;
-  for (const [path, text] of [
-    ["pnpm-lock.yaml", "packages:\n  " + rows.replaceAll("\n", "\n  ")],
-    ["pnpm-lock/shards/packages/c.yaml", rows],
-  ] as const) {
-    expect(() => lockfileParser(path)!(text)).toThrow(/duplicate/i);
-    const warnings: string[] = [];
-    const parse = lockfileParser(path, (message) => warnings.push(message))!;
-    expect(parse(text)).toEqual([
-      { ecosystem: "npm", name: "codec", version: "1.0.0" },
-    ]);
-    expect(warnings).toHaveLength(2);
-    expect(warnings[1]).toMatch(/fork@2\.0\.0.*skipped/i);
+test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
+  const rows = [
+    "other@2.0.0: {}",
+    "codec@1.0.0: {resolution: {integrity: sha512-test}, dev: true}",
+    "'codec@1.0.0': {resolution: {integrity: sha512-test, tarball: https://registry.npmjs.org/codec/-/codec-1.0.0.tgz}}",
+    "fork@3.0.0: {}",
+    "fork@3.0.0: {resolution: {directory: ../local}}",
+    "changed@4.0.0: {resolution: {integrity: sha512-one}}",
+    "changed@4.0.0: {}",
+    "changed@4.0.0: {resolution: {integrity: sha512-two}}",
+    "invalid@5.0.0: {resolution: 'file:../archive.tgz'}",
+    "invalid@5.0.0: {}",
+  ];
+  for (const lines of [rows, rows.toReversed()]) {
+    for (const [path, text] of [
+      ["pnpm-lock.yaml", "packages:\n  " + lines.join("\n  ")],
+      ["pnpm-lock/shards/packages/c.yaml", lines.join("\n")],
+    ] as const) {
+      expect(() => lockfileParser(path)!(text)).toThrow(/duplicate/i);
+      const warnings: string[] = [];
+      const parse = lockfileParser(path, (message) => warnings.push(message))!;
+      expect(
+        parse(text)
+          .map((pin) => pin.name)
+          .sort(),
+      ).toEqual(["codec", "other"]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(path);
+      expect(warnings[0]).toMatch(/4 duplicate.*3 skipped/i);
+    }
   }
 });
 

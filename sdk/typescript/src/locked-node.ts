@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { isMap, parseDocument } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
@@ -87,35 +86,33 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   const packages = shard ? lock : lock["packages"];
   if (packages === undefined) return [];
   if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  const entries = Object.entries(packages);
   const map = shard ? document.contents : document.get("packages", true);
-  // Conversion keeps the last value. Revisit the original pairs only if keys collapsed.
-  if (isMap(map) && map.items.length !== Object.keys(packages).length) {
-    if (!warn) throw new Error("Found duplicate pnpm package IDs.");
-    const groups = Map.groupBy(map.items, ({ key }) => String(key));
-    for (const [id, pairs] of groups) {
-      if (pairs.length === 1) continue;
-      const same = pairs.every(
-        ({ value }) =>
-          isMap(value) &&
-          isDeepStrictEqual(value.toJS(document, noAliases), packages[id]),
-      );
-      if (!same) delete packages[id];
-      warn(
-        `Duplicate pnpm package ID ${id}. ${same ? "Identical entries counted once." : "Conflicting entries skipped."}`,
-      );
-    }
-  }
+  // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
+  const duplicates = isMap(map) && map.items.length !== entries.length;
+  if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
+  const groups = duplicates
+    ? Map.groupBy(map.items, ({ key }) => String(key))
+    : undefined;
+
   const pins: PackagePin[] = [];
-  for (const [id, entry] of Object.entries(packages)) {
-    if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-    const resolution = asRecord(entry["resolution"]);
-    if (
-      resolution?.["type"] ||
-      resolution?.["directory"] ||
-      resolution?.["repo"] ||
-      !registryTarball(resolution?.["tarball"])
-    )
-      continue;
+  let repeated = 0;
+  let skipped = 0;
+  for (const [id, entry] of entries) {
+    const pairs = groups?.get(id);
+    if (pairs && pairs.length > 1) {
+      repeated++;
+      const records = pairs.map(({ value }) =>
+        isMap(value) ? value.toJS(document, noAliases) : undefined,
+      );
+      if (!sameRegistrySource(records)) {
+        skipped++;
+        continue;
+      }
+    } else {
+      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
+      if (!registryResolution(asRecord(entry["resolution"]))) continue;
+    }
     // pnpm 5 used /name/version; newer releases use name@version.
     const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
     if (match)
@@ -123,7 +120,43 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
         ...packageRelease("npm", { name: match[1], version: match[2] }),
       );
   }
+  if (repeated)
+    warn?.(
+      `${repeated} duplicate pnpm package ID${repeated === 1 ? "" : "s"}, ${skipped} skipped.`,
+    );
   return pins;
+}
+
+function registryResolution(source: Record<string, unknown> | undefined) {
+  return (
+    !source?.["type"] &&
+    !source?.["directory"] &&
+    !source?.["repo"] &&
+    registryTarball(source?.["tarball"])
+  );
+}
+
+// Peer and development flags do not identify a release. pnpm can omit the
+// tarball URL, but two explicit values for the same field must agree.
+function sameRegistrySource(records: unknown[]) {
+  const known = new Map<string, string>();
+  for (const record of records) {
+    if (!isRecord(record)) return false;
+    const source = record["resolution"];
+    if (source === undefined) continue;
+    if (!isRecord(source) || !registryResolution(source)) return false;
+    for (const key of ["integrity", "tarball", "registry"]) {
+      const value = source[key];
+      if (value === undefined) continue;
+      if (
+        typeof value !== "string" ||
+        (known.has(key) && known.get(key) !== value)
+      )
+        return false;
+      known.set(key, value);
+    }
+  }
+  return true;
 }
 
 function distinctReleases(pins: PackagePin[]) {
