@@ -97,6 +97,22 @@ test.each(["plain", "debug", "sync", "async"] as const)(
   },
 );
 
+test("preserves literal backslashes and punctuation in a filtered TOON string", async () => {
+  const scanId = 'a\\name, "b": c\u009d';
+  const deps = dependencies();
+  deps.deduplicateScan = async () => emptyDedupeResult(scanId);
+  const args = ["dedupe", "--scan", "latest"];
+  for (const view of [
+    ["--filter-output=scanId"],
+    ["--filter-output=.scanId", "--format=toon", "--token-limit=100"],
+  ]) {
+    const cli = createCliTest(main);
+    expect(await cli.runCli([...args, ...view], deps)).toBe(0);
+    expect(cli.stdout.text()).not.toContain("\u009d");
+    expect(JSON.parse(cli.stdout.text())).toBe(scanId);
+  }
+});
+
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
   const onWorkbench = mock((_args: readonly string[], _input?: string) => ({
     workflow: {

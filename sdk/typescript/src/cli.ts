@@ -93,7 +93,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Errors, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -3285,13 +3285,21 @@ export async function main(
       removeSignals();
     }
   }
+  let selectedFindingField: unknown;
   async function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const { signal, removeSignals } = commandSignal(dependencies);
     try {
-      return await run(signal);
+      const result = await run(signal);
+      const filter = frameworkFlags.filters.at(-1);
+      if (filter) {
+        const paths = Filter.parse(filter);
+        if (paths.length === 1 && paths[0]?.length === 1)
+          selectedFindingField = Filter.apply(result, paths);
+      }
+      return result;
     } catch (error) {
       errorOutput.write(
         `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
@@ -9864,8 +9872,20 @@ export async function main(
     if (
       !inspection &&
       ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
-    )
-      response = escapeReportOutput(response, formats.at(-1));
+    ) {
+      const format = formats.at(-1);
+      const value = selectedFindingField;
+      // Incur writes a selected TOON string verbatim. Quote the whole value
+      // when escaping controls, but leave token windows and envelopes intact.
+      if (
+        (format === undefined || format === "toon") &&
+        typeof value === "string" &&
+        (response === value || response === value + "\n")
+      ) {
+        const escaped = escapeReportOutput(response, undefined, value);
+        if (escaped !== value) response = escaped + "\n";
+      } else response = escapeReportOutput(response, format);
+    }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
