@@ -155,8 +155,13 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
 function fallbackProgram(
   model: string,
   warn: ScanCyberAccessOptions["onWarning"],
+  command: "scan" | "patch" = "scan",
 ): CyberAccessProgram {
-  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
+  const advice =
+    command === "scan"
+      ? " To require Daybreak Blue, select it explicitly."
+      : "";
+  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard.${advice}`;
   notify(() => warn?.(message));
   return "standard";
 }
@@ -165,15 +170,47 @@ async function catalogProgram(
   model: string,
   request: AppServerRequest,
   warn: ScanCyberAccessOptions["onWarning"],
+  command: "scan" | "patch" = "scan",
 ): Promise<CyberAccessProgram> {
-  const programs = await modelCyberAccessPrograms(model, request);
+  const lookup = modelCyberAccessPrograms(model, request);
+  const programs = await (command === "patch"
+    ? lookup.catch(() => undefined)
+    : lookup);
   if (programs?.includes("daybreakBlue")) return "daybreak_blue";
   if (programs?.includes("standard")) return "standard";
   if (programs?.includes("daybreakRed"))
     throw new ConfigurationError(
-      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
+      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select ${command === "patch" ? "--codex daybreak=true" : "--cyber-access-program daybreak_red"}.`,
     );
-  return fallbackProgram(model, warn);
+  return fallbackProgram(model, warn, command);
+}
+
+/** Use the patch's authenticated connection before choosing a compatible patch model. */
+export async function patchAccessProgram(
+  config: JsonObject,
+  account: unknown,
+  request: AppServerRequest,
+  warn: ScanCyberAccessOptions["onWarning"],
+) {
+  if (account !== "chatgpt" && account !== "apiKey") return undefined;
+  const flags = await daybreakFeatures(request);
+  // Discovery precedes thread/start. Honor workspace opt-outs as well as
+  // the effective app-server feature gates.
+  const features = asRecord(config["features"]);
+  const enabled = (name: string) =>
+    features?.[name] === false ? false : flags.get(name);
+  if (account === "apiKey")
+    requireApiKeyForwarding(enabled("api_key_cyber_access_programs"));
+  if (config["daybreak"] === false || enabled("cli_daybreak") === false)
+    return "standard" as const;
+  return catalogProgram(String(config["model"]), request, warn, "patch");
+}
+
+function requireApiKeyForwarding(enabled: unknown) {
+  if (enabled !== true)
+    throw new ConfigurationError(
+      "Cannot request Standard or Daybreak Blue with API-key Cyber access program forwarding disabled. Enable features.api_key_cyber_access_programs to avoid an implicit server default.",
+    );
 }
 
 // Finish selection here when possible. Otherwise return only the settings needed
@@ -209,10 +246,7 @@ async function readWorkspaceCatalog(
       !policy["allowedLoginMethods"].includes("api")
     )
       return { program: undefined };
-    if (enabled("api_key_cyber_access_programs") !== true)
-      throw new ConfigurationError(
-        "Cannot request Standard or Daybreak Blue with API-key Cyber access program forwarding disabled. Enable features.api_key_cyber_access_programs to avoid an implicit server default.",
-      );
+    requireApiKeyForwarding(enabled("api_key_cyber_access_programs"));
   } else if (accountType !== "chatgpt") return { program: undefined };
 
   if (settings["daybreak"] === false || enabled("cli_daybreak") === false)

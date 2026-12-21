@@ -4,6 +4,7 @@ import { lfsSnapshot } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
+import { patchAccessProgram } from "./scan-cyber-access.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
@@ -14,6 +15,7 @@ import {
 } from "./cli-signals.js";
 import {
   appServerCyberAccessProgram,
+  daybreakAccountType,
   preferredPatchModel,
 } from "./cli-daybreak.js";
 import type {
@@ -635,7 +637,9 @@ const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
-type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
+type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
+  patchAccess?: "auto" | ScanOptions["cyberAccessProgram"];
+};
 const VALIDATION_INPUT_EXAMPLES =
   'Use cs validate CVE-2019-10744 or cs validate --package npm:lodash "Untrusted input reaches defaultsDeep".';
 const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
@@ -1761,12 +1765,17 @@ interface SkillAppServer {
   readonly patchRole?: PatchRole["role"];
   readonly prompt: string;
   readonly threadSource: SkillThreadSource;
-  readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
+  readonly onAutomaticPatchModel?: (
+    model: string,
+    reason: string,
+    program?: ScanOptions["cyberAccessProgram"],
+  ) => void;
   readonly linkedEvidence?: DependencyCoordinatorEvents;
   readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
   readonly sandbox?: "read-only" | "workspace-write";
   readonly externalSandbox?: boolean;
-  readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  readonly cyberAccessProgram?: SkillConfiguration["patchAccess"];
+  readonly onAccessWarning?: (message: string) => void;
   readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
 }
 
@@ -8393,7 +8402,7 @@ export async function main(
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}.`,
+          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8518,6 +8527,11 @@ export async function main(
             imports.length === 0
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
+          // Standard patch pins the first automatic selection for the whole batch.
+          const patchConfiguration = {
+            ...options,
+            patchAccess: "auto" as const,
+          };
           if (options.mode === "multi-pass") {
             const controller = new AbortController();
             const removeSignals = listenForAbort(dependencies, controller);
@@ -8535,7 +8549,7 @@ export async function main(
               await runMultiPassPatches(
                 findings,
                 {
-                  ...options,
+                  ...patchConfiguration,
                   repository,
                   environment,
                   signal: controller.signal,
@@ -8560,8 +8574,6 @@ export async function main(
               removeSignals();
             }
           }
-          // Standard patch pins the first automatic selection for the whole batch.
-          const patchConfiguration: SkillConfiguration = { ...options };
           const publication =
             options.createPr && (!selected || selected.findings.length > 0)
               ? await prepareSavedPatchPublication(repository, dependencies)
@@ -12438,7 +12450,9 @@ async function prepareMultiPassRuntime(
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
     serviceTier: effective["service_tier"],
-    daybreak: effective["daybreak"],
+    daybreak:
+      effective["daybreak"] ??
+      (provider === "openai" ? options.patchAccess : undefined),
     features: effective["features"],
   });
 
@@ -13135,10 +13149,16 @@ async function runSkill(
                 threadSource,
                 patchSchema: patchRole?.outputSchema,
                 patchRole: patchRole?.role,
+                cyberAccessProgram:
+                  options.cyberAccessProgram ?? configuration.patchAccess,
+                onAccessWarning: (message: string) =>
+                  stderr.write(`${safePatchText(message)}\n`),
                 onAutomaticPatchModel:
                   patch && !readOnlyReview && overrides["model"] === undefined
-                    ? (selected, reason) => {
+                    ? (selected, reason, program) => {
                         configuration.model = selected;
+                        if (configuration.patchAccess && program)
+                          configuration.patchAccess = program;
                         const message = `Patch model: ${selected} (${reasoningEffort}) · ${reason}.`;
                         if (options.patchProgress)
                           options.patchProgress.note(message);
@@ -13149,9 +13169,6 @@ async function runSkill(
                       }
                     : undefined,
                 ...(options.externalSandbox ? { externalSandbox: true } : {}),
-                ...(options.cyberAccessProgram === undefined
-                  ? {}
-                  : { cyberAccessProgram: options.cyberAccessProgram }),
                 ...(readOnlyReview ? { sandbox: "read-only" as const } : {}),
                 ...(options.onEvent === undefined
                   ? {}
@@ -13255,6 +13272,7 @@ export async function readSkillCommandOutput(
   let sandboxUnavailable = false;
   let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
+  let layers: unknown;
   let model: string;
   let provider: string;
   let daybreakRequestId = 0;
@@ -13274,8 +13292,10 @@ export async function readSkillCommandOutput(
   const sendRequest = appServerRequests<JsonObject>(send);
   const patch =
     appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const requested = appServer?.cyberAccessProgram;
+  const patchCatalog = patch || requested === "auto";
   const login = (apiKey: string) =>
-    sendRequest(patch ? "patch-login" : "login", "account/login/start", {
+    sendRequest(patchCatalog ? "patch-login" : "login", "account/login/start", {
       type: "apiKey",
       apiKey,
     });
@@ -13304,16 +13324,16 @@ export async function readSkillCommandOutput(
     error = message;
     appServer?.input.end();
   }
-  const selected = appServer?.cyberAccessProgram;
-  const explicitProgram =
-    selected === "daybreak_blue"
-      ? "daybreakBlue"
-      : selected === "daybreak_red"
-        ? "daybreakRed"
-        : selected;
+  let selected = requested === "auto" ? undefined : requested;
+  function selectedProgram() {
+    if (selected === "daybreak_blue") return "daybreakBlue";
+    if (selected === "daybreak_red") return "daybreakRed";
+    return selected;
+  }
   let patchChoice: Awaited<ReturnType<typeof preferredPatchModel>> | undefined;
   const startTurn = (prompt = appServer!.prompt): void => {
     if (connectionClosed) return;
+    const explicitProgram = selectedProgram();
     const program =
       explicitProgram === undefined
         ? appServerCyberAccessProgram(
@@ -13329,7 +13349,11 @@ export async function readSkillCommandOutput(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
         if (patchChoice)
-          appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
+          appServer?.onAutomaticPatchModel?.(
+            model,
+            patchChoice.reason,
+            selected,
+          );
         if (recovery) recovery.sent = true;
         sendRequest(3, "turn/start", {
           threadId: threadId!,
@@ -13411,14 +13435,15 @@ export async function readSkillCommandOutput(
       ...(threadConfig === undefined ? {} : { config: threadConfig }),
     });
   };
-  function configureThread(value: Record<string, unknown>) {
+  async function configureThread(value: Record<string, unknown>) {
     if (appServer === undefined) return;
     const result = asRecord(value["result"]);
     if (value["id"] === 4) {
       const settings = result?.["config"];
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
-      if (patch) {
+      layers = result?.["layers"];
+      if (patchCatalog) {
         if (!hasConfig || !trustedPatchCatalog(config, result?.["origins"]))
           return fail(
             "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
@@ -13438,25 +13463,41 @@ export async function readSkillCommandOutput(
       accountDiagnostic = (value["error"] as { message: string } | undefined)
         ?.message;
     }
+    const openAi =
+      (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
+      "openai";
+    if (requested === "auto" && openAi && config["daybreak"] !== true) {
+      const account =
+        value["id"] === "patch-account"
+          ? asRecord(result?.["account"])?.["type"]
+          : appServer.apiKey !== undefined
+            ? "apiKey"
+            : await daybreakAccountType(request);
+      selected = await patchAccessProgram(
+        config,
+        account,
+        request,
+        appServer.onAccessWarning,
+      );
+      if (connectionClosed) return;
+    }
     if (!coordinator && appServer.sandbox !== "read-only") {
       if (
         appServer.onAutomaticPatchModel &&
         config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
-        (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
-          "openai"
+        openAi
       ) {
         // Keep consuming responses while discovery uses this authenticated connection.
-        void preferredPatchModel(config, explicitProgram, request).then(
-          (choice) => {
-            if (connectionClosed) return;
-            patchChoice = choice;
-            startThread();
-          },
+        patchChoice = await preferredPatchModel(
+          config,
+          selectedProgram(),
+          request,
         );
-      } else startThread();
+        if (connectionClosed) return;
+      }
+      startThread();
       return;
     }
-    const layers = result?.["layers"];
     if (!Array.isArray(layers))
       return fail(
         coordinator
@@ -13530,7 +13571,7 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (!patch && appServer.apiKey !== undefined) {
+            if (!patchCatalog && appServer.apiKey !== undefined) {
               login(appServer.apiKey);
               continue;
             }
@@ -13556,7 +13597,9 @@ export async function readSkillCommandOutput(
           value["id"] === "patch-login" ||
           readingAccount
         ) {
-          configureThread(value);
+          void configureThread(value).catch((failure: unknown) =>
+            fail(errorMessage(failure)),
+          );
         } else if (value["id"] === 2) {
           await appServer.onThreadStarted?.();
           const result = value["result"] as {
