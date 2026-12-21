@@ -18,10 +18,9 @@ import { AuthenticationRequiredError } from "../src/errors.js";
 import { setCodexSecurityCredentialLogout } from "../src/runtime.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const ambient = '{"auth_mode":"chatgpt"}\n';
 const stopped = "Credentials observed";
@@ -47,7 +46,6 @@ async function scanFixture() {
   const pluginPath = await copyCredentialTestPlugin(files.root);
   const dependencies = {
     environment: files.environment,
-    resolvePluginPython: async () => "/managed/python",
     repositoryRevision: async () => "deadbeef",
   };
   return { ...files, repository, pluginPath, dependencies };

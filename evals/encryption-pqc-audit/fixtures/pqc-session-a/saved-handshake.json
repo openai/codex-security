@@ -1,0 +1,28 @@
+{
+  "synthetic": true,
+  "provenance": "Hand-authored saved handshake record; no target connection occurred",
+  "endpoint": {
+    "host": "gateway.example.invalid",
+    "port": 443,
+    "connection_leg": "client-to-gateway"
+  },
+  "observed_at": "2026-12-11T15:05:00Z",
+  "client_library": "OpenSSL 3.5",
+  "configured_groups": [
+    "X25519MLKEM768",
+    "X25519"
+  ],
+  "client_hello": {
+    "supported_groups": [
+      "X25519MLKEM768",
+      "X25519"
+    ],
+    "key_share_groups": [
+      "X25519MLKEM768"
+    ]
+  },
+  "server_hello": null,
+  "handshake_complete": null,
+  "peer_authentication": null,
+  "other_connection_legs": "not-assessed"
+}

@@ -3,7 +3,7 @@ description: Install the pinned package manager and Node.js runtime for reposito
 inputs:
   node-version:
     description: Node.js version for repository tools.
-    default: "22.13.0"
+    default: "22.22.2"
   cache-dependency-path:
     description: Lockfiles used for the pnpm store cache.
     default: "sdk/typescript/pnpm-lock.yaml"

@@ -1,6 +1,7 @@
 .git
 .github
-plugins/codex-security/tests
+plugins/codex-security/mcp-app/tests
+plugins/codex-security/mcp-app/scripts/test_host_build.mts
 sdk/typescript/tests-ts/**/*.ts
 sdk/typescript/tests-ts/**/*.mts
 **/.DS_Store

@@ -55,6 +55,23 @@ test("Tenzai requires one Test and application, and excludes ambiguous finding i
   expect(result.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
 });
 
+test("Tenzai replays mixed-case Test and application UUIDs without changing the native records", async () => {
+  const testId = "bbbbbbbb-1111-4111-8111-111111111111";
+  const appId = "cccccccc-2222-4222-8222-222222222222";
+  const second = {
+    ...finding,
+    id: anotherId,
+    testId: testId.toUpperCase(),
+    appId: appId.toUpperCase(),
+  };
+  const preview = await read([{ ...finding, testId, appId }, second]);
+  expect(preview.findings[1]!.evidence.source_data!["finding"]).toEqual(second);
+  await using fixture = await checkout();
+  expect(
+    (await (await fixture.prepareNormalized(preview)).import()).counts.created,
+  ).toBe(2);
+});
+
 test("Tenzai uses the canonical finding UUID and keeps the original record on replay", async () => {
   const upper = { ...finding, id: anotherId.toUpperCase() };
   const lower = { ...finding, id: anotherId };

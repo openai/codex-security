@@ -219,16 +219,11 @@ export async function matchTrivyCheckout(
     const root = resolve(
       await abortable(
         () =>
-          gitOutput(
-            repository,
-            ["rev-parse", "--show-toplevel"],
-            signal,
-            { LC_ALL: "C" },
-            undefined,
-            "utf8",
-            gitProtectedRoots,
-            environment,
-          ),
+          gitOutput(repository, ["rev-parse", "--show-toplevel"], signal, {
+            overrides: { LC_ALL: "C" },
+            protectedRoots: gitProtectedRoots,
+            sourceEnvironment: environment,
+          }),
         signal,
       ),
     );

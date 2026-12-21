@@ -13,17 +13,16 @@ import * as fsPromises from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import * as os from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
 import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { parse as parseToml } from "smol-toml";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 function filesystem(overrides: readonly string[]) {
   const config = overrides.find((value) =>
@@ -40,8 +39,9 @@ function filesystem(overrides: readonly string[]) {
 function pluginFiles(skill = "# Synthetic scan workflow\n", prefix = "") {
   return {
     [prefix + ".codex-plugin/plugin.json"]: strToU8(
-      '{"name":"codex-security","version":"1.2.3"}',
+      '{"name":"codex-security","version":"1.2.3","codexSecurity":{"workbenchCli":1}}',
     ),
+    [prefix + "mcp/helpers.mjs"]: strToU8("// Mocked workbench"),
     [prefix + "skills/security-scan/SKILL.md"]: strToU8(skill),
   };
 }
@@ -50,7 +50,7 @@ test("preflights with explicit storage paths when the account has no home direct
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(repository);
-  await writeFile(join(repository, "source.py"), "value = 1\n");
+  await writeFile(join(repository, "source.ts"), "const value = 1;\n");
   await using client = new TestClient(
     {},
     {
@@ -64,9 +64,9 @@ test("preflights with explicit storage paths when the account has no home direct
     throw new Error("No home directory for this account");
   });
   expect(
-    (await client.preflight(repository, { target: ["source.py"] })).target
+    (await client.preflight(repository, { target: ["source.ts"] })).target
       .paths,
-  ).toEqual(["source.py"]);
+  ).toEqual(["source.ts"]);
   expect(home).not.toHaveBeenCalled();
 });
 
@@ -298,6 +298,102 @@ function stubPluginInstall() {
   );
 }
 
+test.each([false, true])(
+  "rejects a plugin without workbench support before creating the scan directory (mock: %p)",
+  async (mock) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const pluginPath = join(root, "legacy.zip");
+    const outputDir = join(root, "scan");
+    const state = join(root, "state");
+    await mkdir(repository);
+    const files = pluginFiles();
+    delete files["mcp/helpers.mjs"];
+    await writeFile(pluginPath, zipSync(files));
+    using _install = stubPluginInstall();
+    await using client = new TestClient(
+      { pluginPath },
+      {
+        environment: {
+          CODEX_HOME: join(root, "ambient"),
+          CODEX_SECURITY_STATE_DIR: state,
+          OPENAI_API_KEY: "synthetic",
+        },
+      },
+    );
+    await expect(client.run(repository, { outputDir, mock })).rejects.toThrow(
+      /workbench-cli.*bundled plugin/,
+    );
+    expect(existsSync(outputDir)).toBe(false);
+    expect(existsSync(join(state, "workbench.sqlite3"))).toBe(false);
+  },
+);
+
+test.skipIf(process.platform === "win32").each([false, true])(
+  "checks version and excludes knowledge and output directories before probing a markerless plugin (mock: %p)",
+  async (mock) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const knowledge = join(root, "knowledge");
+    const outputDir = join(root, "existing-output");
+    const pluginPath = join(root, "markerless.zip");
+    const calls = join(root, "calls");
+    const unsafe = join(root, "unsafe");
+    await mkdir(repository);
+    for (const directory of [knowledge, outputDir]) {
+      await mkdir(directory, { mode: 0o700 });
+      await writeFile(
+        join(directory, "node"),
+        `#!/bin/sh\necho called > "${unsafe}"\n`,
+        { mode: 0o700 },
+      );
+    }
+    await writeFile(join(knowledge, "guide.md"), "Example knowledge.");
+    await writeFile(
+      pluginPath,
+      zipSync({
+        ...pluginFiles(),
+        ".codex-plugin/plugin.json": strToU8(
+          '{"name":"codex-security","version":"1.2.3"}',
+        ),
+        "mcp/helpers.mjs": strToU8(`
+          import {appendFileSync} from "node:fs";
+          appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(" ") + "\\n");
+          console.log("Usage: helpers <command>");`),
+      }),
+    );
+    using _install = stubPluginInstall();
+    await using client = new TestClient(
+      { pluginPath },
+      {
+        environment: {
+          CODEX_HOME: join(root, "ambient"),
+          CODEX_SECURITY_STATE_DIR: join(root, "state"),
+          OPENAI_API_KEY: "synthetic",
+          PATH: [knowledge, outputDir, process.env["PATH"]].join(delimiter),
+        },
+      },
+    );
+    const options = {
+      mock,
+      outputDir,
+      archiveExisting: true,
+      knowledgeBasePaths: [knowledge],
+    };
+    await expect(
+      client.run(repository, { ...options, expectedPluginVersion: "2.0.0" }),
+    ).rejects.toThrow(/plugin version/);
+    expect(existsSync(calls)).toBe(false);
+    expect(existsSync(unsafe)).toBe(false);
+    await expect(client.run(repository, options)).rejects.toThrow(
+      /workbench-cli.*bundled plugin/,
+    );
+    expect(await readFile(calls, "utf8")).toBe("workbench-cli --help\n");
+    expect(existsSync(unsafe)).toBe(false);
+    expect(await readdir(outputDir)).toEqual(["node"]);
+  },
+);
+
 test.each(["ready", "denied", "canceled"])(
   "protects provider snapshots across runtime reuse (preparation: %s)",
   async (preparation) => {
@@ -343,7 +439,6 @@ test.each(["ready", "denied", "canceled"])(
       },
       {
         environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scan,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) =>
@@ -539,7 +634,6 @@ test.each(["directory", "zip"])(
             TEMP: temporary,
             TMP: temporary,
           },
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: (options) => {
             const environment = options.env!;

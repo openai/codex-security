@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { initGitFixture } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
-import { defaultDependencyCallerScope } from "../src/exploitability/caller-scope.js";
-import { runReviewedDependencyCheck } from "../src/exploitability/analyzers/repository/check.js";
+import { defaultDependencyCallerScope } from "../src/validation/caller-scope.js";
+import { runReviewedDependencyCheck } from "../src/validation/analyzers/repository/check.js";
 
 test.each([
   ["default", undefined],
@@ -27,8 +27,7 @@ test.each([
         vulnDescription: "A caller must pass untrusted data to parse.",
         scope,
         ...(scope && {
-          sources: [],
-          sinks: [{ function: "parse" }],
+          endpointScope: { sources: [], sinks: ["parse"] },
           excludePaths: ["examples"],
         }),
         directory: repo.path,

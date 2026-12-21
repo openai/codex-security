@@ -1,11 +1,10 @@
 # Imported finding identity and evidence
 
-See the [scanner import guides](README.md) for accepted inputs, repository
-requirements and export examples.
-This reference explains which records a repeat import updates, what the fields
-mean and how to interpret the result.
+A finding's identity determines which record a repeat import updates. Its
+evidence fields describe what the scanner observed. For accepted inputs,
+repository requirements, and export examples, see the [scanner import guides](README.md).
 
-## Choose the record and source key
+## Record identity and source keys
 
 Keep the same provider and source key for later exports of the same vendor
 project and finding family. For example, use
@@ -30,6 +29,7 @@ which changes can give an occurrence a different ID.
 | [Tenzai](tenzai.md)                                                                   | Native finding `id` UUID within the local checkout and an application/Test source key. Display IDs are not occurrence IDs.                                                               |
 | [Checkmarx SAST](checkmarx.md)                                                        | Checkmarx One uses the similarity ID and result hash. CxSAST scopes the similarity ID and ordered flow to the project and query.                                                         |
 | [CrowdStrike](crowdstrike.md)                                                         | FCS IaC rule UUID, file, line, resource type and name, reason and module path. A detection on a new line gets a new ID.                                                                  |
+| [ModelScan](modelscan.md)                                                             | Checkout-relative model file, archive member, scanner, module and operator. Moving the file gives a new ID.                                                                              |
 | [Wiz](wiz.md)                                                                         | Package occurrence ID, or a SAST, repository-secret or IaC occurrence ID prefixed with its family. Normalized JSONL uses the supplied ID.                                                |
 | [GitHub Dependabot](github-dependabot.md), [code scanning](github-code-scanning.md)   | Host, repository, alert family and alert number. Code scanning also includes the selected ref. Two alerts citing one GHSA remain separate.                                               |
 | [GitHub advisories](github-security-advisories.md)                                    | Host, repository or global scope, and GHSA ID. This identifies a disclosure. Check installed packages separately.                                                                        |
@@ -47,7 +47,7 @@ For example, importing Endor SARIF after native JSON for the same UUID can
 remove details from the stored snapshot. If one export contains colliding IDs,
 inspect the reader’s exclusions or input error before retrying.
 
-## Read the right field
+## Evidence fields
 
 Imported records start with `assessment.state` set to `not_assessed`. The
 [evidence schema](../../sdk/typescript/schemas/external-findings.schema.json)
@@ -76,15 +76,17 @@ representation. For example, `new Number(7)` exports as `7`. If its `toJSON()`
 returns `9`, the new import uses `9`. The GitHub code-scanning and advisory
 readers also apply the Cloud size limit to the evidence they return.
 
-## Operate the two destinations
+## Verify local and Cloud imports
 
 **Local.** Run `codex-security findings imported PATH` with the repository path
 from the preview. In a terminal, the list shows the source key and finding ID,
-severity and title. It also shows the first reported package and location,
-the primary reference, and a distinct file link when available. Installed,
-affected and fixed package versions appear when the scanner supplied them. If the reported
-scanner differs from the stored provider, both appear (for example, OpenGrep
-and `semgrep`). A rule-ID title can include a short scanner message. Pass `--format json` for
+severity and title. It also shows reported packages, the first location,
+the primary reference, and a distinct file link when available. Trivy and
+normalized Grype findings are grouped by primary advisory when it can be
+identified. Installed, affected and fixed package versions appear when the
+scanner supplied them. If the reported scanner differs from the stored
+provider, both appear (for example, OpenGrep and `semgrep`). A rule-ID title
+can include a short scanner message. Pass `--format json` for
 all locations and the complete saved evidence. Each record includes
 `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
 

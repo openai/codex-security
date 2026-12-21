@@ -186,10 +186,11 @@ test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 cod
   );
 });
 
-test("scoped guidance includes ancestor policies in order and preserves UTF-8 through a C locale", () => {
+test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
   const { root, output } = fixture();
   write(root, "SECURITY.md", "\ufeff");
-  write(root, "services/SECURITY.md", "service");
+  const service = "service\r\nwith mixed\nline endings";
+  write(root, "services/SECURITY.md", service);
   write(root, "services/api/SECURITY.md", " \n\t\u0085\u001c");
   write(root, "services/api/public/SECURITY.md", "🔐 東京");
   write(root, "services/api/public/handler.ts", "source");
@@ -204,13 +205,13 @@ test("scoped guidance includes ancestor policies in order and preserves UTF-8 th
   const stdout = success(run(args, env));
   expectGuidance(stdout, [
     ["SECURITY.md", "\ufeff"],
-    ["services/SECURITY.md", "service"],
+    ["services/SECURITY.md", service],
     ["services/api/public/SECURITY.md", "🔐 東京"],
   ]);
   expect(stdout).toEndWith("🔐 東京\n");
   success(run([...args, "--out", output], env));
   expect(readFileSync(output, "utf8")).toBe(
-    windows ? stdout.replaceAll("\n", "\r\n") : stdout,
+    windows ? stdout.replaceAll(/\r?\n/gu, "\r\n") : stdout,
   );
 });
 

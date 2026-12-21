@@ -1,7 +1,4 @@
-import {
-  type ExternalImportTarget,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import type { ExternalImportTarget } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFinding,
@@ -9,8 +6,8 @@ import type {
 } from "./external-findings.js";
 import { isRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   record,
   requiredText,
   scannerSeverity,
@@ -234,47 +231,44 @@ export function normalizeGuardianSelection(
     );
   const scope = selectionScope(document["request"], document["findingIds"]);
   const { tool, deployment, repository, ref } = scope;
-  return normalizeRecords(
+  return normalizeScannerFindings(
     selectedRows(scope, document["structuredContent"]),
     (finding) => {
       const rule = text(finding["rulePath"]);
       const message = text(finding["message"]);
       const path = platformLocationPath(finding["filePath"]);
       const line = finding["line"];
-      return validateExternalEvidence(
-        {
-          title: rule ?? message ?? `Semgrep finding ${finding["id"]}`,
-          description: message,
-          severity: scannerSeverity(
-            text(finding["severity"])
-              ?.toLowerCase()
-              .replace(/^severity_/u, ""),
-          ),
-          branch: ref,
-          locations: path
-            ? [{ path, line: line === 0 ? null : (line ?? null) }]
-            : [],
-          ...(tool === "get_semgrep_sast_findings" && {
-            details: {
-              kind: "sast",
-              scanner_origin: "Semgrep",
-              repository: { name: repository, url },
-              rule: rule ? { id: rule } : null,
-              source_status: text(finding["status"]),
-            },
-          }),
-          source_data: {
-            format: guardianSelectionFormat,
-            tool,
-            deployment,
-            repository,
-            ref,
-            sourceRepositoryUrl: url,
-            finding,
+      return {
+        title: rule ?? message ?? `Semgrep finding ${finding["id"]}`,
+        description: message,
+        severity: scannerSeverity(
+          text(finding["severity"])
+            ?.toLowerCase()
+            .replace(/^severity_/u, ""),
+        ),
+        branch: ref,
+        locations: path
+          ? [{ path, line: line === 0 ? null : (line ?? null) }]
+          : [],
+        ...(tool === "get_semgrep_sast_findings" && {
+          details: {
+            kind: "sast",
+            scanner_origin: "Semgrep",
+            repository: { name: repository, url },
+            rule: rule ? { id: rule } : null,
+            source_status: text(finding["status"]),
           },
+        }),
+        source_data: {
+          format: guardianSelectionFormat,
+          tool,
+          deployment,
+          repository,
+          ref,
+          sourceRepositoryUrl: url,
+          finding,
         },
-        target,
-      );
+      };
     },
     // Guardian's string ID has not been verified against Web API occurrence IDs.
     (finding) => guardianId(scope, finding["id"]),

@@ -75,11 +75,7 @@ test("cancels preparation while the source file read is pending", async () => {
   await f.writeJson([packageRecord]);
   const controller = new AbortController();
   await expectLookupCancellation("readFile", f.file, controller, () =>
-    prepareLocalExternalImport(
-      f.file,
-      { ...selection, repository: f.repository },
-      { environment: f.environment, signal: controller.signal },
-    ),
+    f.prepare({ signal: controller.signal }),
   );
   await absent(f.stateDirectory);
 });

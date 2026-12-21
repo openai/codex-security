@@ -88,7 +88,7 @@ try {
           case "get-deep-scan":
             reads += 1;
             if (reads === (scenario === "ordinary failure" ? 1 : 2))
-              throw new Error("sqlite3.OperationalError: database is locked");
+              throw new Error("database is locked");
             return {
               deepScan:
                 scenario === "ordinary failure"
@@ -111,9 +111,7 @@ try {
               deepScan: {
                 ...run,
                 status: "failed",
-                error: args
-                  .find((arg) => arg.startsWith("--message="))!
-                  .slice("--message=".length),
+                error: value("--message"),
               },
             };
           default:

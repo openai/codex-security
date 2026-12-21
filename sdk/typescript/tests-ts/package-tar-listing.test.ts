@@ -29,6 +29,7 @@ import {
   assertTarListingSizes,
   regularTarListingLines,
 } from "../scripts/package-tar-listing.mjs";
+import { resolveNpm } from "../scripts/package-smoke-npm.mjs";
 import { packageDistFiles } from "../scripts/package-dist-files.mjs";
 import { MAX_EXPANDED_ASSET_BYTES } from "../scripts/package-public-content.mjs";
 import { nodeCommand, runCommand } from "./support/shell.js";
@@ -72,6 +73,7 @@ function packageTar({
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
     "package/schemas/dependency-stack-inputs-v2.schema.json",
+    "package/schemas/validation-report.schema.json",
     "package/schemas/exploitability-report.schema.json",
     "package/LICENSE",
     ...executablePaths,
@@ -123,25 +125,6 @@ function packageTar({
 }
 
 const node = nodeCommand().command;
-let fixtureNpm: ReturnType<typeof resolveFixtureNpm> | undefined;
-
-// All consumers use the same Node/npm installation and keep independent npm configs and caches.
-async function resolveFixtureNpm() {
-  const resolved = await execFileAsync(
-    node,
-    [
-      "--input-type=module",
-      "-e",
-      `import { resolveNpm } from ${JSON.stringify(new URL("../scripts/package-smoke-npm.mjs", import.meta.url).href)}; console.log(JSON.stringify(await resolveNpm()));`,
-    ],
-    { encoding: "utf8", windowsHide: true },
-  );
-  if (resolved.stderr) throw new Error(resolved.stderr);
-  return JSON.parse(resolved.stdout) as {
-    command: string;
-    args: string[];
-  };
-}
 
 async function installPackage(
   root: string,
@@ -154,7 +137,7 @@ async function installPackage(
     join(consumer, "package.json"),
     JSON.stringify({ name: "synthetic-consumer", private: true }),
   );
-  const npm = await (fixtureNpm ??= resolveFixtureNpm());
+  const npm = await resolveNpm(node);
   return runPackageCommand(
     consumer,
     npm.command,
@@ -311,7 +294,7 @@ describe("npm package tar listings", () => {
             },
           }),
         );
-        const npm = await (fixtureNpm ??= resolveFixtureNpm());
+        const npm = await resolveNpm(node);
         const result = await runPackageCommand(
           sdk,
           npm.command,

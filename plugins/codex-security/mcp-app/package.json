@@ -3,6 +3,7 @@
   "version": "0.1.161",
   "type": "module",
   "imports": {
+    "#dependency-runtime": "./src/standalone-dependencies.ts",
     "#validation-runtime": "./src/standalone-validation.ts"
   },
   "private": true,
@@ -14,17 +15,20 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@openai/codex-sdk": "0.175.0",
+    "@openai/codex-sdk": "0.179.0",
     "ajv": "8.20.0",
     "fzstd": "0.1.1",
+    "saxes": "6.0.0",
     "smol-toml": "1.9.1",
     "zod": "^4.6.7",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "26.6.12",
+    "@types/yauzl": "3.4.0",
     "esbuild": "^0.28.2",
-    "prettier": "3.10.2",
+    "prettier": "3.10.3",
     "typescript": "^7.0.2"
   }
 }

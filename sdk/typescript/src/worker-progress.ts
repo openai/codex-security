@@ -23,18 +23,26 @@ export const scanPhaseSchema = z.enum([
 ]);
 export type ScanPhase = z.infer<typeof scanPhaseSchema>;
 
-const count = z.number().int().nonnegative();
+const count = z.int().nonnegative();
 const scanProgressSchema = z
   .object({ phase: scanPhaseSchema, filesCompleted: count, filesTotal: count })
   .refine(({ filesCompleted, filesTotal }) => filesCompleted <= filesTotal);
+// Model markers report file counts only. Review counts come from the host.
+export const hostedProgressSchema = scanProgressSchema
+  .safeExtend({
+    reviewItems: z
+      .strictObject({ completed: count, total: count })
+      .refine(({ completed, total }) => completed <= total)
+      .optional(),
+  })
+  .strict();
+
 const dispatchSchema = z
   .object({ phase: workerPhaseSchema, planned: count, started: count })
   .refine(({ started, planned }) => started <= planned);
 
-export interface ScanProgress extends z.infer<typeof scanProgressSchema> {
-  /** Saved reviews or coverage surfaces; these are not necessarily files. */
-  reviewItems?: { completed: number; total: number };
-}
+/** Review counts refer to saved reviews or coverage surfaces, which may span files. */
+export interface ScanProgress extends z.infer<typeof hostedProgressSchema> {}
 
 export function scanProgressCount(progress: ScanProgress): {
   label: "files" | "reviews";
@@ -129,11 +137,13 @@ export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
 function linesOutsideFences(text: string): string[] {
   const lines: string[] = [];
   let fence: { marker: string; length: number } | null = null;
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of text.split(/\r\n?|\n/u)) {
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
+        // A backtick fence cannot contain backticks in its info string.
+        if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
         fence = { marker: run[0]!, length: run.length };
       } else if (
         run[0] === fence.marker &&

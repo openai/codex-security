@@ -1,13 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
 import { readFile, type FileHandle } from "node:fs/promises";
 import { posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
+import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import {
+  validateExternalEvidence,
+  type ExternalImportTarget,
+} from "./external-import-contract.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
+import { abortable } from "./targets.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new Error(`${label} must be an object.`);
@@ -23,7 +30,7 @@ export function optionalArray(value: unknown, label: string): unknown[] {
   return value === undefined ? [] : array(value, label);
 }
 
-// SARIF uses the same index/GUID/ID references for components and descriptors.
+// Both components and descriptors use indexes and GUIDs. Only descriptors have IDs.
 function sarifReferences<T>(
   entries: unknown[],
   select: (entry: Record<string, unknown>) => T,
@@ -42,7 +49,8 @@ function sarifReferences<T>(
     const { index, guid, id } = asRecord(ref) ?? {};
     if (typeof index === "number" && index >= 0) return refs.get(index);
     if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
-    return typeof id === "string" ? refs.get("id:" + id) : refs.get(-1);
+    if (first === -1) return refs.get(-1);
+    return typeof id === "string" ? refs.get("id:" + id) : undefined;
   };
 }
 
@@ -54,14 +62,31 @@ function notificationDescriptors(value: unknown) {
       tool?.["driver"],
       ...optionalArray(tool?.["extensions"], "SARIF tool extensions"),
     ],
-    (owner) =>
-      sarifReferences(
+    (owner) => ({
+      name: owner["name"],
+      descriptor: sarifReferences(
         optionalArray(owner["notifications"], "SARIF notification descriptors"),
         (entry) => entry,
       ),
+    }),
     -1,
   );
-  return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);
+  return (ref: SarifObject) => {
+    const target = asRecord(ref["toolComponent"]);
+    const owner = component(target);
+    // SARIF 2.1.0 §3.54. A name must agree with the selected component.
+    // Without an index or GUID, even a named reference selects the driver.
+    if (target?.["name"] !== undefined && target["name"] !== owner?.name)
+      throw new Error(
+        `Inconsistent SARIF notification component name: ${JSON.stringify(target)}`,
+      );
+    return owner?.descriptor(ref);
+  };
+}
+
+export function acceptedSarifSuppression(value: unknown) {
+  const status = record(value, "Suppression")["status"];
+  return status === undefined || status === "accepted";
 }
 
 export function validateSarifRun(
@@ -107,16 +132,24 @@ export function validateSarifRun(
         throw new Error(
           `${producer} SARIF contains scan error notifications: ${JSON.stringify(execution)}`,
         );
-      const levels = new Map<Record<string, unknown>, unknown>();
-      for (const value of list("notificationConfigurationOverrides")) {
-        const override = asRecord(value);
-        const descriptor = resolve(override?.["descriptor"]);
-        const level = asRecord(override?.["configuration"])?.["level"];
-        if (descriptor && level !== undefined) levels.set(descriptor, level);
+      const overrides = list("notificationConfigurationOverrides");
+      const levels = new Map<SarifObject, unknown>();
+      if (
+        overrides.length &&
+        notices.some((n) => asRecord(n)?.["level"] == null)
+      ) {
+        for (const value of overrides) {
+          const override = asRecord(value);
+          const level = asRecord(override?.["configuration"])?.["level"];
+          if (level === undefined) continue;
+          const descriptor = resolve(override?.["descriptor"]);
+          if (descriptor) levels.set(descriptor, level);
+        }
       }
       for (const value of notices) {
         const notice = record(value, `${producer} notification`);
-        const descriptor = resolve(notice["descriptor"]);
+        const descriptor =
+          notice["level"] == null ? resolve(notice["descriptor"]) : undefined;
         const level =
           notice["level"] ??
           (descriptor && levels.get(descriptor)) ??
@@ -141,19 +174,30 @@ export function validateSarifRun(
   }
 }
 
+export function scannerPrimaryUrl(
+  value: unknown,
+  scanner: string,
+): string | null {
+  const url = text(value);
+  // The shared evidence contract validates bracketed hosts, including
+  // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+  if (url && !URL.canParse(url) && !/^https?:\/\/\[/iu.test(url.trimStart()))
+    throw new Error(`Invalid ${scanner} finding URL.`);
+  return url;
+}
+
 export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+export const isGuid = z.guid().validate;
+
+const awsTimestamp = z.iso.datetime({ offset: true });
+
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */
 export function awsTimestampSeconds(value: unknown): number {
   if (typeof value === "number") return value;
-  if (
-    typeof value === "string" &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(value)
-  )
-    return Date.parse(value) / 1000;
-  return NaN;
+  return awsTimestamp.validate(value) ? Date.parse(value) / 1000 : NaN;
 }
 
 export function concreteVersion(
@@ -241,6 +285,12 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
+/** A scanner may omit a line. An end line also needs a valid start. */
+export function locationLine(value: unknown, start: number | null = 1) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return start !== null && value >= start ? value : null;
+}
+
 /** Paths that cannot be attributed to a repository stay in original evidence. */
 export function relativePath(value: unknown): string | null {
   const path = text(value)?.replaceAll("\\", "/");
@@ -280,10 +330,45 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function readScannerInput(path: string | FileHandle) {
-  const bytes = await readFile(path);
+async function loadScannerInput(
+  path: string | FileHandle,
+  signal?: AbortSignal,
+) {
+  const bytes = await readFile(path, { signal });
+  signal?.throwIfAborted();
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
+}
+
+type ScannerSnapshot = {
+  path: string;
+  input?: Awaited<ReturnType<typeof loadScannerInput>>;
+};
+const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
+
+/** Keep detection and the selected reader on one decompressed input, including for pipes. */
+export async function withScannerInput<T>(
+  path: string,
+  prepare: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  const snapshot: ScannerSnapshot = {
+    path,
+    input: await abortable(() => loadScannerInput(path, signal), signal),
+  };
+  try {
+    return await activeReport.run(snapshot, prepare);
+  } finally {
+    // Detached tasks may keep the async context after preparation.
+    delete snapshot.input;
+  }
+}
+
+function readScannerInput(path: string | FileHandle) {
+  const snapshot = activeReport.getStore();
+  return snapshot?.path === path && snapshot.input
+    ? snapshot.input
+    : loadScannerInput(path);
 }
 
 export async function readScannerBytes(
@@ -390,35 +475,6 @@ const sarifArtifactLocationFields = new Set([
   "displayBase",
 ]);
 
-function sarifArtifactReferences(evidence: unknown) {
-  const locations: Record<string, unknown>[] = [];
-  let hasArtifactLink = false;
-  function visit(value: unknown): void {
-    if (typeof value === "string") {
-      // SARIF message links can refer to an artifact without an artifactLocation.
-      if (/sarif:/iu.test(value)) hasArtifactLink = true;
-    } else if (Array.isArray(value)) value.forEach(visit);
-    else if (isRecord(value))
-      for (const [key, child] of Object.entries(value)) {
-        if (key === "properties") continue;
-        if (sarifArtifactLocationFields.has(key) && isRecord(child))
-          locations.push(child);
-        if (
-          ["locations", "responseFiles", "analysisToolLogFiles"].includes(
-            key,
-          ) &&
-          Array.isArray(child)
-        )
-          locations.push(...child.filter(isRecord));
-        if (key === "originalUriBaseIds" && isRecord(child))
-          locations.push(...Object.values(child).filter(isRecord));
-        visit(child);
-      }
-  }
-  visit(evidence);
-  return { locations, hasArtifactLink };
-}
-
 const unresolvedUri = /[%:\\]|(?:^|\/)\.\.?(?:\/|$)/u;
 
 function artifactUriMatcher(artifacts: unknown[]) {
@@ -449,26 +505,52 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
   if (!Array.isArray(artifacts) || artifacts.length === 0)
     return () => runContext;
   let matchesUri: ReturnType<typeof artifactUriMatcher> | undefined;
-  return (...selectedEvidence: unknown[]) => {
-    const { locations, hasArtifactLink } = sarifArtifactReferences([
-      context,
-      ...selectedEvidence,
-    ]);
-    if (hasArtifactLink) return runContext;
-    for (const location of locations) {
-      const { index, uri, uriBaseId } = location;
-      if (typeof index === "number" && index >= 0) return runContext;
-      if (typeof uri === "string") {
-        matchesUri ??= artifactUriMatcher(artifacts);
-        if (matchesUri(uri, uriBaseId)) return runContext;
-      }
-    }
-    return context;
+  const matchesLocation = (value: unknown): boolean => {
+    if (!isRecord(value)) return false;
+    const { index, uri, uriBaseId } = value;
+    if (typeof index === "number" && index >= 0) return true;
+    if (typeof uri !== "string") return false;
+    matchesUri ??= artifactUriMatcher(artifacts);
+    return matchesUri(uri, uriBaseId);
   };
+
+  // Inspect wide lists in place. Spreading them into a call can exceed the
+  // engine's argument limit even when the last entry is the only match.
+  function referencesArtifact(value: unknown): boolean {
+    if (typeof value === "string") return /sarif:/iu.test(value);
+    if (Array.isArray(value)) return value.some(referencesArtifact);
+    if (!isRecord(value)) return false;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "properties") continue;
+      if (sarifArtifactLocationFields.has(key) && matchesLocation(child))
+        return true;
+      if (
+        Array.isArray(child) &&
+        ["locations", "responseFiles", "analysisToolLogFiles"].includes(key) &&
+        child.some(matchesLocation)
+      )
+        return true;
+      if (
+        key === "originalUriBaseIds" &&
+        isRecord(child) &&
+        Object.values(child).some(matchesLocation)
+      )
+        return true;
+      if (referencesArtifact(child)) return true;
+    }
+    return false;
+  }
+
+  // Every result in this run shares the same invocation and response files.
+  let keepRunArtifacts: boolean | undefined;
+  return (...selectedEvidence: unknown[]) =>
+    (keepRunArtifacts ??= referencesArtifact(context)) ||
+    selectedEvidence.some(referencesArtifact)
+      ? runContext
+      : context;
 }
 
-/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
-export function directSarifLocation(location: unknown, label: string) {
+export function physicalSarifLocation(location: unknown, label: string) {
   const physical = record(
     record(location, label)["physicalLocation"] ?? {},
     "Physical location",
@@ -477,6 +559,32 @@ export function directSarifLocation(location: unknown, label: string) {
     physical["artifactLocation"] ?? {},
     "Artifact location",
   );
+  return { physical, artifact };
+}
+
+export function directSarifArtifactPath(
+  { index, uri, uriBaseId }: SarifObject,
+  semgrepRun?: SarifObject,
+) {
+  if (index !== undefined) return null;
+  if (uriBaseId === undefined) {
+    const label = semgrepRun ? "Semgrep artifact URI" : "SARIF artifact URI";
+    return decodeURIComponent(requiredText(uri, label));
+  }
+
+  // Native Semgrep and OpenGrep emit literal paths under an implicit %SRCROOT%.
+  if (uriBaseId !== "%SRCROOT%" || !semgrepRun) return null;
+  const bases = record(
+    semgrepRun["originalUriBaseIds"] ?? {},
+    "SARIF URI bases",
+  );
+  if (bases[uriBaseId] !== undefined) return null;
+  return requiredText(uri, "Semgrep artifact URI");
+}
+
+/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
+export function directSarifLocation(location: unknown, label: string) {
+  const { physical, artifact } = physicalSarifLocation(location, label);
   if (artifact["index"] !== undefined || artifact["uriBaseId"] !== undefined)
     return;
   return { physical, uri: text(artifact["uri"]) };
@@ -517,7 +625,8 @@ export function readSarifResults(
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
-  return array(document["runs"], "SARIF runs").flatMap((value) => {
+  const runs = array(document["runs"], "SARIF runs");
+  return runs.flatMap((value, index) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -532,6 +641,14 @@ export function readSarifResults(
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
+    // endorctl emits only its driver identity when it has no findings.
+    if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
+      const { name: _name, semanticVersion, ...rest } = driverContext;
+      const extra = [runContext, toolContext, rest].some(
+        (fields) => Object.keys(fields).length,
+      );
+      if (!extra && !("rules" in driver) && text(semanticVersion)) return [];
+    }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
     const context = {
@@ -544,11 +661,8 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
-    const label = snyk ? "SARIF" : producer;
-    return optionalArray(run["results"], `${label} results`).map((result) => ({
-      result,
-      context,
-    }));
+    const path = `${producer} SARIF runs[${index}].results`;
+    return array(run["results"], path).map((result) => ({ result, context }));
   });
 }
 
@@ -624,6 +738,17 @@ export function resolveSarifResult(context: SarifContext, result: SarifObject) {
   };
 }
 
+export function exclusionReason(error: unknown): string {
+  // Cloning or serializing nested evidence can run out of stack at different
+  // rows on retry. Abort the import before it can save a partial batch.
+  if (
+    error instanceof RangeError &&
+    error.message.startsWith("Maximum call stack size exceeded")
+  )
+    throw error;
+  return errorMessage(error);
+}
+
 /** Append the evidence or its exclusion at the original input position. */
 export function appendFinding(
   result: ExternalFindings,
@@ -637,9 +762,29 @@ export function appendFinding(
     result.excluded.push({
       position,
       source_finding_id: id,
-      reason: errorMessage(error),
+      reason: exclusionReason(error),
     });
   }
+}
+
+/** Validate each scanner projection only after resolving ambiguous source identities. */
+export function normalizeScannerFindings<T>(
+  records: T[],
+  project: (
+    record: T,
+    id: string,
+  ) => Pick<ExternalFinding["evidence"], "title" | "severity">,
+  identify: (record: T) => string,
+  target: ExternalImportTarget,
+  options?: Pick<ExternalFindings, "report">,
+): ExternalFindings {
+  return normalizeRecords(
+    records,
+    (row, id) => validateExternalEvidence(project(row, id), target),
+    identify,
+    target,
+    options,
+  );
 }
 
 /** Exclude every colliding record: choosing the first could overwrite another occurrence. */
@@ -647,7 +792,7 @@ export function normalizeRecords<T>(
   records: T[],
   projectEvidence: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
-  target: "local" | "cloud" = "cloud",
+  target: ExternalImportTarget = "cloud",
   options: Pick<ExternalFindings, "report"> = {},
 ): ExternalFindings {
   const result: ExternalFindings = {
@@ -656,9 +801,8 @@ export function normalizeRecords<T>(
     excluded: [],
     ...(options.report === undefined ? {} : { report: options.report }),
   };
-  const identified: { position: number; value: T; id: string }[] = [];
   const counts = new Map<string, number>();
-  for (const [index, value] of records.entries()) {
+  const identified = Array.from(records.entries(), ([, value]) => {
     try {
       const id = identify(value);
       if (
@@ -671,28 +815,25 @@ export function normalizeRecords<T>(
             ? "Source finding ID must contain 1–512 UTF-8 bytes and no NUL characters."
             : "Source finding ID must be nonempty and contain no NUL characters.",
         );
-      identified.push({ position: index + 1, value, id });
       counts.set(id, (counts.get(id) ?? 0) + 1);
+      return { value, id };
     } catch (error) {
+      return { id: null, reason: exclusionReason(error) };
+    }
+  });
+  for (const [index, { value, id, reason }] of identified.entries()) {
+    if (id !== null && counts.get(id) === 1) {
+      appendFinding(result, index + 1, id, () => projectEvidence(value, id));
+    } else {
       result.excluded.push({
         position: index + 1,
-        source_finding_id: null,
-        reason: errorMessage(error),
-      });
-    }
-  }
-  for (const { position, value, id } of identified) {
-    if (counts.get(id)! > 1) {
-      result.excluded.push({
-        position,
         source_finding_id: id,
         reason:
-          "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
+          id === null
+            ? reason
+            : "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
       });
-      continue;
     }
-    appendFinding(result, position, id, () => projectEvidence(value, id));
   }
-  result.excluded.sort((a, b) => a.position - b.position);
   return result;
 }

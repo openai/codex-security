@@ -41,6 +41,15 @@ export function createApiTestFixtures(
   };
 }
 
+export function useTestDirectory(
+  afterEach: (cleanup: () => Promise<void>) => void,
+  ...options: Parameters<typeof createApiTestFixtures>
+) {
+  const { temporaryDirectory, cleanup } = createApiTestFixtures(...options);
+  afterEach(cleanup);
+  return temporaryDirectory;
+}
+
 export function temporaryDirectory(
   prefix: string,
   canonicalize = true,

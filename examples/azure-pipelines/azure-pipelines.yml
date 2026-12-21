@@ -30,7 +30,7 @@ resources:
 
 variables:
   # Review and test upgrades against a full scan, a committed diff, and SARIF export.
-  codexSecurityVersion: "0.1.27"
+  codexSecurityVersion: "0.15.1"
   awsServiceConnection: codex-security-bedrock
   awsRegion: us-east-1
   bedrockModelId: REPLACE_WITH_APPROVED_MODEL_ID
@@ -54,9 +54,6 @@ jobs:
       - task: UseNode@1
         inputs:
           version: "24.21.0"
-      - task: UsePythonVersion@0
-        inputs:
-          versionSpec: "3.14.7"
 
       # Check Bubblewrap on this Ubuntu agent before assuming the AWS role.
       # Runner setup: https://github.com/openai/codex-security/blob/main/docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner
@@ -73,9 +70,18 @@ jobs:
               --registry=https://registry.npmjs.org/ \
               "@openai/codex-security@$CODEX_SECURITY_VERSION"
             printf '##vso[task.prependpath]%s\n' "$CLI_DIRECTORY/node_modules/.bin"
+            if [[ -f "$CLI_DIRECTORY/node_modules/@openai/codex-security/_bundled_plugin/scripts/workbench_db.py" ]]; then
+              echo '##vso[task.setvariable variable=legacyCli]true'
+            fi
         env:
           CLI_DIRECTORY: $(Agent.TempDirectory)/codex-security-cli
           CODEX_SECURITY_VERSION: $(codexSecurityVersion)
+
+      - task: UsePythonVersion@0
+        displayName: Set up Python for older CLI releases
+        condition: and(succeeded(), eq(variables['legacyCli'], 'true'))
+        inputs:
+          versionSpec: "3.14.7"
 
       - checkout: target
         path: s/scan-target

@@ -1,6 +1,5 @@
 import { writeFileSync } from "node:fs";
 import {
-  copyFile,
   mkdir,
   readFile,
   realpath,
@@ -16,7 +15,7 @@ import { CodexSecurity } from "../src/api.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
 import { ScanResult } from "../src/index.js";
 import * as runtime from "../src/runtime.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
@@ -25,7 +24,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import { createPythonVenv, execNodePython } from "./support/python-probe.js";
+
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 
@@ -91,12 +90,8 @@ async function validationFixture(root: string) {
   await mkdir(scanDir, { mode: 0o700 });
   process.env["CODEX_HOME"] = join(root, "codex");
   process.env["CODEX_SECURITY_STATE_DIR"] = join(root, "state");
-  const python = await resolvePluginPython({
-    environment: process.env,
-    protectedRoot: repository,
-  });
+
   const workbench = {
-    python,
     pluginRoot: PLUGIN_ROOT,
     environment: process.env,
   };
@@ -104,7 +99,7 @@ async function validationFixture(root: string) {
     root,
     repository,
     scanDir,
-    python,
+
     workbench,
     async register(environment = process.env) {
       const scan = await runWorkbench(
@@ -131,7 +126,7 @@ async function validationFixture(root: string) {
   };
 }
 
-// The default CLI reads the host environment to select Python, Git and the state DB.
+// The default CLI reads the host environment to select Git and the state DB.
 function isolatedTest(
   name: string,
   run: (
@@ -195,7 +190,7 @@ isolatedTest(
     root,
     repository,
     scanDir,
-    python,
+
     register,
     validate,
     workbench,
@@ -212,7 +207,6 @@ isolatedTest(
       "cached-empty",
       process.env,
       runWorkbench,
-      python,
     );
     await workflow.bind({ repositoryPath: repository, scanId, scanDir });
     await workflow.complete("scan", {
@@ -232,7 +226,7 @@ isolatedTest(
       runWorkbench: (args: readonly string[], input?: string) =>
         runWorkbench(workbench, args, input),
     };
-    const args = ["--workflow-id", workflow.id, "--python", python];
+    const args = ["--workflow-id", workflow.id];
     const result = await validate(args, 0, deps);
     expect(result.manifest.scan.id).toBe(scanId);
     expect(result.validation).toEqual(complete);
@@ -264,23 +258,17 @@ isolatedTest(
   },
 );
 
-async function selectedInterpreter(
-  root: string,
-  python: string,
-  gitPath: string,
-) {
-  const executable = createPythonVenv(python, join(root, "python-runtime"));
-  const bin = dirname(executable);
+async function toolDirectory(root: string, tool: string, path: string) {
+  const bin = join(root, "bin-" + tool);
+  await mkdir(bin);
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const selected = join(bin, "selected-python" + suffix);
-  await copyFile(executable, selected);
-  await symlink(gitPath, join(bin, "git" + suffix), "file");
-  return selected;
+  await symlink(path, join(bin, tool + suffix), "file");
+  return bin;
 }
 
 isolatedTest(
-  "finds configured Python beside untrusted Git and honors global ignore rules",
-  async ({ root, repository, python, register, validate }) => {
+  "skips untrusted Git and honors global ignore rules with a legacy interpreter option",
+  async ({ root, repository, register, validate }) => {
     const source = await commitSource(repository);
     const globalConfig = join(root, "gitconfig");
     const ignoreFile = join(root, "ignore");
@@ -301,31 +289,29 @@ isolatedTest(
     await writeFile(repositoryGit, "Repository-controlled Git", {
       mode: 0o700,
     });
-    const selected = await selectedInterpreter(root, python, repositoryGit);
+    const bin = await toolDirectory(root, "git", repositoryGit);
     spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
       emptyScan(await register()),
     );
 
-    process.env["PATH"] = [dirname(selected), process.env["PATH"]].join(
-      delimiter,
-    );
+    process.env["PATH"] = [bin, process.env["PATH"]].join(delimiter);
     await writeFile(
       join(repository, "ignored.txt"),
       "added after registration\n",
     );
     expect(
-      (await validate(["--python", "selected-python"])).validation,
+      (await validate(["--python", "missing-runtime"])).validation,
     ).toEqual(complete);
     await writeFile(source, "changed\n");
     expect(
-      (await validate(["--python", selected], 2)).validation,
+      (await validate(["--python", repositoryGit], 2)).validation,
     ).toMatchObject(failed("Scan target contents changed"));
   },
 );
 
 isolatedTest(
   "excludes Git from a former enclosing checkout at the post-scan target check",
-  async ({ root, repository, python, register, validate, workbench }) => {
+  async ({ root, repository, register, validate, workbench }) => {
     const outer = join(root, "previous");
     const saved = join(outer, "component");
     await mkdir(saved, { recursive: true });
@@ -355,10 +341,7 @@ isolatedTest(
       process.env["PATH"] = hostPath;
       if (binding === undefined) delete process.env["CODEX_SECURITY_GIT"];
       else process.env["CODEX_SECURITY_GIT"] = binding;
-      const { validation } = await validate(
-        ["--python", python],
-        binding === "" ? 2 : 0,
-      );
+      const { validation } = await validate([], binding === "" ? 2 : 0);
       expect(validation.status).toBe(binding === "" ? "failed" : "complete");
       expect(await Bun.file(shim + ".ran").exists()).toBe(false);
     }
@@ -368,14 +351,15 @@ isolatedTest(
 
 for (const fallback of [false, true]) {
   isolatedTest(
-    `excludes knowledge-base Git while using its selected Python (host Git available: ${fallback})`,
-    async ({ root, repository, python, register, validate }) => {
+    `excludes knowledge-base Git from the validation environment (host Git available: ${fallback})`,
+    async ({ root, repository, register, validate }) => {
       await commitSource(repository);
       const knowledge = join(root, "knowledge");
       await mkdir(knowledge);
       await writeFile(join(knowledge, "policy.md"), "Policy\n");
       const hostGit = await realpath(Bun.which("git")!);
-      const selected = await selectedInterpreter(knowledge, python, hostGit);
+      const untrusted = await toolDirectory(knowledge, "git", hostGit);
+      const trusted = await toolDirectory(root, "node", Bun.which("node")!);
       const scanId = await register({
         ...process.env,
         CODEX_SECURITY_GIT: fallback ? hostGit : "",
@@ -385,14 +369,9 @@ for (const fallback of [false, true]) {
       );
       delete process.env["CODEX_SECURITY_GIT"];
       process.env["PATH"] = fallback
-        ? [dirname(selected), process.env["PATH"]].join(delimiter)
-        : dirname(selected);
-      const { validation } = await validate([
-        "--python",
-        selected,
-        "--knowledge-base",
-        knowledge,
-      ]);
+        ? [untrusted, process.env["PATH"]].join(delimiter)
+        : [untrusted, trusted].join(delimiter);
+      const { validation } = await validate(["--knowledge-base", knowledge]);
       expect(validation).toEqual(complete);
     },
   );
@@ -405,20 +384,31 @@ for (const [kind, cleanupFails, workbenchFails] of [
 ] as const) {
   isolatedTest(
     `uses selected ${kind} workbench and preserves its result (cleanup fails: ${cleanupFails}, check fails: ${workbenchFails})`,
-    async ({ root, repository, python, validate }) => {
+    async ({ root, repository, validate }) => {
       const plugin = join(root, kind === "zip" ? "plugin.zip" : "plugin");
       const marker = join(root, "workbench.json");
-      const script = "scripts/workbench_db.py";
+      const script = "mcp/helpers.mjs";
       const files = {
         ".codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "0.0.0-custom" }),
+          JSON.stringify({
+            name: "codex-security",
+            version: "0.0.0-custom",
+            codexSecurity: kind === "zip" ? { workbenchCli: 1 } : undefined,
+          }),
         ),
-        [script]: strToU8(`import json, os, sys
-from pathlib import Path
-assert sys.argv[1:] == ["get-scan", "--scan-id", "custom", "--check-target"]
-Path(${JSON.stringify(marker)}).write_text(json.dumps([__file__, sys.executable, os.environ["CODEX_SECURITY_STATE_DIR"]]))
-${workbenchFails ? 'raise RuntimeError("Custom target check failed")' : ""}
-print(json.dumps({"scan": {"targetPath": ${JSON.stringify(repository)}}}))
+        [script]: strToU8(`import assert from "node:assert/strict";
+import {readFileSync, writeFileSync} from "node:fs";
+assert.equal(process.argv[2],"workbench-cli");
+if (process.argv[3] === "--help") {
+  assert.equal(${JSON.stringify(kind)}, "directory");
+  console.log("Usage: workbench-cli < request.json");
+  process.exit(0);
+}
+const {args, stateDirectory} = JSON.parse(readFileSync(0,"utf8"));
+assert.deepEqual(args,["get-scan", "--scan-id", "custom", "--check-target"]);
+writeFileSync(${JSON.stringify(marker)}, JSON.stringify([import.meta.filename,process.execPath,stateDirectory]));
+${workbenchFails ? 'throw new Error("Custom target check failed")' : ""}
+console.log(JSON.stringify({scan:{targetPath:${JSON.stringify(repository)}}}));
 `),
       };
       if (kind === "zip") await writeFile(plugin, zipSync(files));
@@ -439,7 +429,7 @@ print(json.dumps({"scan": {"targetPath": ${JSON.stringify(repository)}}}))
           },
         );
       const { validation } = await validate(
-        ["--plugin-path", plugin, "--python", python],
+        ["--plugin-path", plugin],
         workbenchFails ? 2 : 0,
       );
       expect(validation).toMatchObject(
@@ -450,13 +440,7 @@ print(json.dumps({"scan": {"targetPath": ${JSON.stringify(repository)}}}))
       );
       expect(state).toBe(join(root, "state"));
       expect(await realpath(interpreter)).toBe(
-        await realpath(
-          execNodePython(
-            python,
-            ["-c", "import sys; print(sys.executable)"],
-            process.env,
-          ).trim(),
-        ),
+        await realpath(Bun.which("node")!),
       );
       if (kind === "directory")
         expect(await realpath(observedScript)).toBe(

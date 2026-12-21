@@ -2,6 +2,7 @@ import { runCli } from "./cli.js";
 import { errorMessage } from "./errors.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import { gitOutput } from "./targets.js";
+import { CLI_NAME } from "./version.js";
 
 // Working-tree inventories read files from disk. A scan of the checkout
 // cannot vouch for a different version staged at the same path.
@@ -21,7 +22,7 @@ async function checkStagedChanges(): Promise<void> {
       "-z",
     ],
     undefined,
-    index === undefined ? {} : { GIT_INDEX_FILE: index },
+    { overrides: index === undefined ? {} : { GIT_INDEX_FILE: index } },
   );
   // Disabling renames gives one XY status and path per entry. Git reports
   // a recreated staged deletion as separate deleted and untracked rows.
@@ -43,7 +44,7 @@ try {
   process.exitCode = await runCli();
 } catch (error) {
   process.stderr.write(
-    `codex-security: ${escapeTerminalText(errorMessage(error), true)}\n`,
+    `${CLI_NAME}: ${escapeTerminalText(errorMessage(error), true)}\n`,
   );
   process.exitCode = 2;
 }

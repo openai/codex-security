@@ -107,7 +107,17 @@ for (const stage of ["queued", "claim", "takeover"]) {
     }
   });
 }
-await test("shutdown preserves waiter detachment and cleanup joins", async () => {
+
+for (const reason of [
+  "mcp_transport_closed",
+  "cli_interrupted",
+  "cli_engine_closed",
+  "user_canceled_scan",
+])
+  test(`shutdown preserves waiter detachment and cleanup joins (${reason})`, () =>
+    checkShutdown(reason));
+
+async function checkShutdown(reason: string) {
   const fixture = await fixtureRun();
   const store = new FakeStore(fixture.run);
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -127,7 +137,7 @@ await test("shutdown preserves waiter detachment and cleanup joins", async () =>
     request.abort();
     await assert.rejects(detached, { name: "AbortError" });
     assert.equal(executor.runningDiscovery, 1);
-    registry.shutdown("fixture transport closed");
+    registry.shutdown(reason);
     assert.equal(registry.start(options), coordinator);
     const joined = await startOrJoinDeepScanCoordinator({
       run: fixture.run,
@@ -140,9 +150,17 @@ await test("shutdown preserves waiter detachment and cleanup joins", async () =>
     assert.equal(registry.get(fixture.run.scanId), undefined);
     assert.equal(executor.runningDiscovery, 0);
     assert.equal(store.run.status, "running");
+    const worker = store.workerUpdates.at(-1)!;
+    assert.equal(worker.status, "canceled");
+    assert.equal(
+      worker.error,
+      reason === "user_canceled_scan"
+        ? undefined
+        : `coordinator_shutdown: ${reason}`,
+    );
     assert.throws(() => registry.start(options), /coordinator host has closed/);
   } finally {
     registry.shutdown("fixture cleanup");
     await coordinator.settled();
   }
-});
+}

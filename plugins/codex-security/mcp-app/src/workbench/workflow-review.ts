@@ -1,5 +1,5 @@
+import { workflowReviewBindingSchema } from "../finding-store";
 import type { DatabaseSync } from "node:sqlite";
-import queries from "../../../shared/workbench-local-reviews.json";
 import {
   parseJson,
   requireFiniteNumbers,
@@ -13,25 +13,19 @@ export type ReviewRequest = { id: string; key: string } & (
       action: "save-review";
       replace?: boolean;
       result: unknown;
-      binding: {
-        version: number;
-        codexVersion: string;
-        source: {
-          repository: string;
-          revision: string;
-          refsDigest: string;
-          content: string;
-        };
-        scope: { repositoryId?: string; allRepositories?: boolean };
-        stage?: string;
-        model: string;
-        effort: string;
-        settingsDigest?: string;
-        promptDigest: string;
-        contractDigest: string;
-      };
+      binding: unknown;
     }
 );
+
+const saveReview = `INSERT INTO finding_workflow_reviews
+(workflow_id, review_key, review_contract_version, codex_version,
+ source_repository_path, source_revision, source_refs_digest, source_content_digest,
+ scope_repository_id, scope_all_repositories, model, effort, settings_digest,
+ prompt_digest, contract_digest, result_json, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(workflow_id, review_key) DO UPDATE SET
+result_json = excluded.result_json, created_at = excluded.created_at
+WHERE ? AND ? = 'scan-validation'`;
 
 export function workflowReview(database: DatabaseSync, request: ReviewRequest) {
   const { id, key } = request;
@@ -39,7 +33,11 @@ export function workflowReview(database: DatabaseSync, request: ReviewRequest) {
     throw new Error("workflowId must be a nonempty string.");
   requireSqliteText([id, key]);
   if (request.action === "get-review") {
-    const row = database.prepare(queries.get).get(id, key);
+    const row = database
+      .prepare(
+        "SELECT result_json FROM finding_workflow_reviews WHERE workflow_id = ? AND review_key = ?",
+      )
+      .get(id, key);
     const review = row ? parseJson(String(row.result_json)) : null;
     requireFiniteNumbers(review);
     return { review };
@@ -47,6 +45,8 @@ export function workflowReview(database: DatabaseSync, request: ReviewRequest) {
   if (request.action !== "save-review")
     throw new Error("Unknown workflow action.");
   const { binding, result } = request;
+  if (!workflowReviewBindingSchema.validate(binding))
+    throw new Error("Invalid workflow review binding.");
   const { source, scope } = binding;
   requireFiniteNumbers(result);
   const values = [
@@ -71,6 +71,6 @@ export function workflowReview(database: DatabaseSync, request: ReviewRequest) {
     binding.stage ?? null,
   ];
   requireSqliteText(values.filter((value) => typeof value === "string"));
-  database.prepare(queries.save.join("\n")).run(...values);
+  database.prepare(saveReview).run(...values);
   return {};
 }

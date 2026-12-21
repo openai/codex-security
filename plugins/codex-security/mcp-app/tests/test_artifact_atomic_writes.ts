@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { promises as fs, type PathLike } from "node:fs";
 import {
   open,
@@ -10,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { replaceArtifactText } = await importSource("src/artifact-io.ts");
@@ -118,4 +119,103 @@ for (const failure of ["write", "close", "write and close"]) {
     assert.equal(await readFile(destination, "utf8"), "original");
     assert.deepEqual(await readdir(root), ["result.json"]);
   });
+}
+
+const { writeExportFile } = await importSource("src/artifact-output.ts");
+const { exportScanArtifact } = await importSource("src/artifact-export.ts", {
+  define: bundledMcpDefine("helpers"),
+});
+
+for (const kind of ["directory", "symlink"]) {
+  test(
+    `refuses to overwrite a relocated scan after replacement by a ${kind}`,
+    { skip: process.platform !== "linux" },
+    async () => {
+      const root = await directories.create("export-swap-");
+      const scanDir = join(root, "scan");
+      const moved = join(root, "moved");
+      await fs.mkdir(scanDir);
+      const identity = await stat(scanDir, { bigint: true });
+      await writeFile(join(scanDir, "scan-manifest.json"), "original");
+      await rename(scanDir, moved);
+      if (kind === "directory") await fs.mkdir(scanDir);
+      else await fs.symlink(moved, scanDir);
+
+      const output = join(moved, "scan-manifest.json");
+      await assert.rejects(
+        writeExportFile(
+          { scanDir, format: "json", output },
+          "findings.json",
+          Buffer.from("replacement"),
+          identity,
+        ),
+        /Scan directory changed/,
+      );
+      assert.equal(await readFile(output, "utf8"), "original");
+    },
+  );
+}
+
+for (const race of [
+  "created",
+  "unsupported",
+  "unsupported pinned",
+  "changed manifest",
+]) {
+  test(
+    `exclusive findings export handles ${race} without replacing files or losing the manifest pin`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const root = await directories.create("exclusive-export-");
+      const scanDir = join(root, "scan");
+      await fs.cp(
+        join(import.meta.dirname, "../../examples/completed-scan"),
+        scanDir,
+        { recursive: true },
+      );
+      const output = join(root, "export");
+      const manifest = join(scanDir, "scan-manifest.json");
+      const expectedManifestDigest =
+        race === "changed manifest" || race === "unsupported pinned"
+          ? "sha256:" + hash("sha256", await readFile(manifest))
+          : undefined;
+      const link = fs.link;
+      const publish = t.mock.method(
+        fs,
+        "link",
+        async (from: PathLike, to: PathLike) => {
+          if (race === "created") {
+            await writeFile(output, "another export");
+            return link(from, to);
+          }
+          if (race === "changed manifest") await fs.appendFile(manifest, "\n");
+          throw Object.assign(new Error("Links unsupported"), {
+            code: "ENOTSUP",
+          });
+        },
+      );
+      const operation = exportScanArtifact({
+        scanDir,
+        format: "json",
+        output,
+        noClobber: true,
+        expectedManifestDigest,
+      });
+      if (race === "created") {
+        await assert.rejects(operation, /already exists/);
+        assert.equal(await readFile(output, "utf8"), "another export");
+      } else if (race.startsWith("unsupported")) {
+        await operation;
+        assert.deepEqual(
+          await readFile(output),
+          await readFile(join(scanDir, "findings.json")),
+        );
+      } else await assert.rejects(operation, /saved scan manifest changed/);
+      assert.equal(publish.mock.callCount(), 1);
+      assert.deepEqual(
+        (await readdir(root)).sort(),
+        race === "changed manifest" ? ["scan"] : ["export", "scan"],
+      );
+    },
+  );
 }

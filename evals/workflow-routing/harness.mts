@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { cp, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type {
@@ -10,9 +10,6 @@ import { deepScanPermissionProfileFallbackError } from "../secret-discovery/runt
 import { cases, routingPrompt, type RoutingCase } from "./cases.mts";
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security");
-export const sha256 = (text: string) =>
-  createHash("sha256").update(text).digest("hex");
-
 export interface Skill {
   name: string;
   sha256: string;
@@ -51,7 +48,12 @@ export async function prepareRoutingEval(root: string) {
     );
     if (!heading?.startsWith("# ") || !introduction)
       throw new Error(`Cannot identify production skill content: ${name}`);
-    skills.push({ name, sha256: sha256(source), heading, introduction });
+    skills.push({
+      name,
+      sha256: hash("sha256", source),
+      heading,
+      introduction,
+    });
   }
   return { repo, runtime, skills };
 }
@@ -188,7 +190,7 @@ export async function runRoutingCase(
       ...(error ? { error } : {}),
       elapsedMilliseconds: Math.round(performance.now() - started),
       usage: usage ?? null,
-      promptSha256: sha256(prompt),
+      promptSha256: hash("sha256", prompt),
     },
   };
 }

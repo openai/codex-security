@@ -16,7 +16,7 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import stringWidth from "string-width";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import {
-  meetsSeverity,
+  atOrAboveSeverity,
   REPORTABLE_SEVERITIES,
   SCAN_SEVERITIES,
 } from "./scan-settings.js";
@@ -504,14 +504,12 @@ export function PatchTui({
   const findingsColor = !detailsActive && draft === null ? accent : muted;
   const detailsColor = detailsActive && draft === null ? accent : muted;
   const currentInstructions = instructions[current.occurrenceId];
-  const presetMatches = useMemo(
-    () =>
-      findings.every(
-        (finding) =>
-          selected.has(finding.occurrenceId) === meetsSeverity(finding, preset),
-      ),
-    [findings, selected, preset],
-  );
+  const presetMatches = useMemo(() => {
+    const matches = atOrAboveSeverity(preset);
+    return findings.every(
+      (finding) => selected.has(finding.occurrenceId) === matches(finding),
+    );
+  }, [findings, selected, preset]);
 
   function complete(selection: PatchSelection | null) {
     finished.current = true;
@@ -595,7 +593,7 @@ export function PatchTui({
           preset: severity,
           selected: new Set(
             findings
-              .filter((finding) => meetsSeverity(finding, severity))
+              .filter(atOrAboveSeverity(severity))
               .map(({ occurrenceId }) => occurrenceId),
           ),
         });

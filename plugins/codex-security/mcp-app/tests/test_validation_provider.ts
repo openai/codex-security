@@ -11,7 +11,8 @@ import {
 } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource as bundle } from "./import-module.ts";
+import { bundledMcpDefine, importSource as bundle } from "./import-module.ts";
+import { installedPlugin } from "./support/commands.ts";
 import { finding as draftFinding } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -22,10 +23,8 @@ const runtime = join(import.meta.dirname, "../../../../sdk/typescript");
 function importSource(path: string) {
   return bundle(path, {
     define: {
-      __dirname: JSON.stringify(join(plugin, "mcp")),
-      "import.meta.url": JSON.stringify(
-        join(runtime, "_bundled_plugin/mcp/helpers.mjs"),
-      ),
+      __dirname: JSON.stringify(join(installedPlugin, "mcp")),
+      ...bundledMcpDefine("helpers"),
     },
     alias: {
       "#validation-runtime": join(runtime, "src/plugin-validation.ts"),
@@ -98,6 +97,24 @@ async function sealedScan(
   };
 }
 
+test("plugin completion cannot bind paid Tenzai validation", async (t) => {
+  await validationRoot(t);
+  await assert.rejects(
+    bindValidationProviderConfiguration(
+      "scan",
+      {
+        provider: "tenzai",
+        tenzai: {
+          application_id: "30000000-0000-4000-8000-000000000001",
+          target_url: "https://staging.example.test/",
+        },
+      },
+      true,
+    ),
+    /validate --scan/,
+  );
+});
+
 test("packaged and source-only runtimes read the same assessment version and home", async () => {
   const standalone = await import("../src/standalone-validation.ts");
   const oldState = process.env.CODEX_SECURITY_STATE_DIR;
@@ -140,6 +157,7 @@ test("assigned remediation strips a finding's self-reported verdict", async () =
   const forged = {
     ...pending,
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
   };
   const context = await withAssignedAssessment({
     scan: { findings: [forged] },
@@ -592,7 +610,10 @@ test("rejoining Deep Scan recovers an interrupted binding from saved setup", asy
     projectConfigPath: join(root, "selected.json"),
   };
   await mkdir(input.targetPath);
-  await writeFile(join(input.targetPath, "fixture.py"), "print('fixture')\n");
+  await writeFile(
+    join(input.targetPath, "fixture.ts"),
+    "console.log('fixture');\n",
+  );
   await writeFile(
     input.projectConfigPath,
     JSON.stringify({ scan: { validation: configuration } }),
@@ -679,9 +700,9 @@ esac
       const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
         "src/artifact-scan-draft.ts",
       );
-      const source = join(repository, "app.py");
-      await writeFile(source, "# synthetic source\n");
-      execFileSync("git", ["add", "app.py"], { cwd: repository });
+      const source = join(repository, "app.ts");
+      await writeFile(source, "// synthetic source\n");
+      execFileSync("git", ["add", "app.ts"], { cwd: repository });
       execFileSync(
         "git",
         [
@@ -719,7 +740,7 @@ esac
         {
           scanId,
           complete: true,
-          findings: [draftFinding("example", "app.py")],
+          findings: [draftFinding("example", "app.ts")],
           reviewState: {
             completeness: "complete",
             surfaces: [],
@@ -735,13 +756,17 @@ esac
         scanId,
       ]);
       await bindValidationProviderConfiguration(scanId, configuration, true);
-      await writeFile(source, "# edited source\n");
+      await writeFile(source, "// edited source\n");
       const changed = await validateCompletedScan(scan);
       assert.equal(changed?.status, "incomplete", JSON.stringify(changed));
       await assert.rejects(readFile(aws + ".created"), { code: "ENOENT" });
-      await writeFile(source, "# synthetic source\n");
+      await writeFile(source, "// synthetic source\n");
       const pending = await validateCompletedScan(scan);
-      assert.equal(pending?.retryable, true);
+      assert.equal(pending?.retryable, true, JSON.stringify(pending));
+      await assert.doesNotReject(
+        readFile(aws + ".created"),
+        String(pending?.report),
+      );
       // Reproduce the previous aggregate cache format on plugin upgrade.
       const cachePath = join(
         root,
@@ -756,10 +781,10 @@ esac
       cache.result.status = "complete";
       await writeFile(cachePath, JSON.stringify(cache));
       await writeFile(aws + ".ready", "");
-      await writeFile(source, "# edited source\n");
+      await writeFile(source, "// edited source\n");
       assert.equal((await readCompletedValidation(scan))?.status, "outdated");
       const result = await validateCompletedScan(scan);
-      assert.equal(result?.status, "complete");
+      assert.equal(result?.status, "complete", String(result?.report));
       assert.equal(result?.retryable, undefined);
       assert.match(String(result?.report), /DISCARDED/);
       assert.match(String(result?.report), /fixture rejection/);

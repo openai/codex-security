@@ -89,6 +89,27 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
+  test.each(["patch", "verify-fix", "publish scan"])(
+    "%s --scan latest refuses to fall back to a sibling worktree",
+    async (command) => {
+      const cli = createCliTest(main);
+      const args = [...command.split(" "), "--scan", "latest"];
+      if (command === "publish scan")
+        args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
+      const requests: string[][] = [];
+      const deps = dependencies({
+        onWorkbench: (args) => {
+          requests.push([...args]);
+          return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
+        },
+      });
+      expect(await cli.runCli(args, deps)).toBe(2);
+      expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
+      expect(requests[0]).toContain("--prefer-worktree");
+      expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
+    },
+  );
+
   test.each(["sync", "async"] as const)(
     "returns the saved result or history error after a %s stderr failure",
     async (kind) => {
@@ -220,24 +241,49 @@ describe("scan navigation", () => {
     "escapes terminal controls in saved %s output",
     async (format) => {
       const title = "before\u009d0;test\u009cafter";
-      const summary = '"quoted", \u001b]0;test\u0007 and \u009d0;test\u009c';
+      const summary =
+        '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
+      const preview = {
+        scanId: completedId,
+        uploadId: completedId,
+        destination: { type: "linear" as const, teamId: "team" },
+        created: [],
+        failed: [],
+        counts: { findings: 1, created: 0, failed: 0 },
+        issues: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            title,
+            description: summary,
+          },
+        ],
+        dryRun: true,
+      };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      const cli = createCliTest(main, { stdout: true });
-      expect(
-        await cli.runCli(
-          ["scans", "show", completedId, "--format", format],
-          deps,
-        ),
-      ).toBe(0);
-      const text = cli.stdout.text();
-      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
-      if (format === "yaml") expect(parseYaml(text)).toEqual(scan);
-      else if (format === "json" || format === "jsonl")
-        expect(JSON.parse(text)).toEqual(scan);
-      else if (format === "toon")
-        expect(text).toContain('"before\\u009d0;test\\u009cafter"');
-      else expect(text).toContain("\\u009d");
+      deps.publishScan = async () => preview;
+      const publish = ["publish", "scan", "completed-scan", "--dry-run"];
+      for (const [command, result] of [
+        [["scans", "show", completedId], scan],
+        [
+          ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
+          { scan },
+        ],
+        [[...publish, "--to", "linear", "--linear-team", "team"], preview],
+      ] as const) {
+        const cli = createCliTest(main, { stdout: true });
+        const args = [...command, "--format", format];
+        expect(await cli.runCli(args, deps)).toBe(0);
+        const text = cli.stdout.text();
+        expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+        if (format === "yaml") expect(parseYaml(text)).toEqual(result);
+        else if (format === "json" || format === "jsonl")
+          expect(JSON.parse(text)).toEqual(result);
+        else if (format === "toon")
+          expect(text).toContain('"before\\u009d0;test\\u009cafter"');
+        else expect(text).toContain("\\u009d");
+      }
     },
   );
 

@@ -1,3 +1,4 @@
+import { asRecord } from "./record.js";
 import { loadGitHubSdk } from "./integration-clients.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
@@ -149,10 +150,23 @@ export function githubImportError(
 ): CodexSecurityError {
   signal?.throwIfAborted();
   if (error instanceof CodexSecurityError) return error;
-  const status =
-    typeof error === "object" && error !== null && "status" in error
-      ? error.status
-      : undefined;
+  const failure = asRecord(error);
+  const status = failure?.["status"];
+  const response = asRecord(failure?.["response"]);
+  const headers = asRecord(response?.["headers"]);
+  const message = asRecord(response?.["data"])?.["message"];
+  const retry = headers?.["retry-after"];
+  if (
+    status === 429 ||
+    (status === 403 &&
+      (headers?.["x-ratelimit-remaining"] === "0" ||
+        (typeof message === "string" &&
+          /\bsecondary rate limit\b/iu.test(message)) ||
+        (typeof retry === "string" && /^\d+$/u.test(retry))))
+  )
+    return new CodexSecurityError(
+      "GitHub request was rate limited. Wait and retry.",
+    );
   switch (status) {
     case 401:
       return new CodexSecurityError("GitHub authentication failed.");
@@ -160,10 +174,6 @@ export function githubImportError(
       return new CodexSecurityError(messages.denied);
     case 404:
       return new CodexSecurityError(messages.notFound);
-    case 429:
-      return new CodexSecurityError(
-        "GitHub request was rate limited. Wait and retry.",
-      );
     default:
       return new CodexSecurityError(
         `GitHub ${messages.operation} request failed${typeof status === "number" ? ` (HTTP ${status})` : ""}: ${errorMessage(error)}`,

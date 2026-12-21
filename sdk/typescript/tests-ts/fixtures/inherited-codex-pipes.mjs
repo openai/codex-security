@@ -34,7 +34,7 @@ if (role === "holder") {
       // The holder must outlive the direct child on Windows.
       detached: process.platform === "win32",
       cwd: dirname(fileURLToPath(import.meta.url)),
-      stdio: ["ignore", 1, 2, "ipc"],
+      stdio: ["ignore", mode === "normal" ? "ignore" : 1, 2, "ipc"],
     },
   );
   await new Promise((resolve) => holder.once("message", resolve));

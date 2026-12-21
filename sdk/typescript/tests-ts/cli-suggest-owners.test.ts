@@ -4,18 +4,15 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import {
+  LEGACY_FINDINGS_PATH,
+  legacyFindings,
+  PLUGIN_ROOT,
+} from "./plugin-root.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { createCliTest } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("owner-cli-");
-afterEach(cleanup);
-const exported = join(
-  PLUGIN_ROOT,
-  "examples",
-  "legacy-completed-scan",
-  "findings.json",
-);
+const temporaryDirectory = useTestDirectory(afterEach, "owner-cli-");
 
 async function run(args: string[], deps = dependencies()) {
   const { stdout, stderr, runCli } = createCliTest(main);
@@ -31,8 +28,8 @@ test("resolves exported findings against the selected Git checkout and reports l
     CODEX_HOME: join(directory, "config"),
     PATH: process.env["PATH"],
   };
-  const report = JSON.parse(await readFile(exported, "utf8"));
-  const [finding] = report.findings;
+  const report = await legacyFindings();
+  const finding = report.findings[0]!;
   const other = {
     findingId: finding.findingId,
     occurrenceId: "occ_000000000000000000000002",
@@ -40,7 +37,7 @@ test("resolves exported findings against the selected Git checkout and reports l
   report.findings.push({
     ...finding,
     ...other,
-    locations: [{ ...finding.locations[0], path: "lost.py" }],
+    locations: [{ ...finding.locations[0]!, path: "lost.py" }],
   });
   const bytes = JSON.stringify(report);
   await writeFile(input, bytes);
@@ -111,7 +108,7 @@ test("rejects malformed finding input and extra paths before model execution", a
     throw new Error("lookup");
   });
   deps.suggestOwners = lookup;
-  for (const args of [["invalid.json"], [exported, "extra"]]) {
+  for (const args of [["invalid.json"], [LEGACY_FINDINGS_PATH, "extra"]]) {
     expect((await run(args, deps)).code).toBe(2);
   }
   expect(lookup).not.toHaveBeenCalled();
@@ -134,7 +131,7 @@ test.each([
       reason = options?.signal?.reason;
       throw new Error("Owner lookup failed.");
     };
-    const result = await run([exported], deps);
+    const result = await run([LEGACY_FINDINGS_PATH], deps);
     expect(result.code).toBe(code);
     expect(reason).toBe(signal ?? undefined);
     expect(result.stderr).toContain(

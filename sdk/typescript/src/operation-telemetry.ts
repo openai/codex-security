@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -49,7 +50,7 @@ export interface OperationTelemetryEvent {
     | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
-  mode?: "standard" | "deep";
+  mode?: "standard" | "deep" | "multi-pass";
   resumed: boolean;
   /** True when this call returned a saved result without starting new work. */
   reusedResult?: boolean;
@@ -184,8 +185,7 @@ export class OperationTelemetry {
           if (!hasOperation || !hasScope)
             throw new Error("Invalid scan telemetry binding.");
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-            this.#error(error);
+          if (nodeErrorCode(error) !== "ENOENT") this.#error(error);
         }
       }
     } catch (error) {

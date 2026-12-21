@@ -5,10 +5,9 @@ import { ScanResult } from "../src/result.js";
 import { writeScanOwnerSuggestions } from "../src/scan-owner-suggestions.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures("scan-owners-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "scan-owners-");
 
 async function fixture() {
   const root = await temporaryDirectory();
@@ -53,9 +52,20 @@ async function fixture() {
       join(result.scanDir, "findings.json"),
     ];
     await Promise.all(sealed.map((file) => writeFile(file, "Original bytes")));
-    const path = await writeScanOwnerSuggestions(repository, result, writer, {
+    const options = {
+      model: "recorded-model",
+      reasoningEffort: "recorded-effort",
+      environment: { ...process.env, CODEX_HOME: result.scanDir },
       codex,
-    });
+    };
+    // Sealed scans already have a resolved model and never read ambient inference settings.
+    await writeFile(join(result.scanDir, "config.toml"), "invalid = [");
+    const path = await writeScanOwnerSuggestions(
+      repository,
+      result,
+      writer,
+      options,
+    );
     expect(result.findings).toEqual(before);
     expect(codex.startThread).not.toHaveBeenCalled();
     expect(path).toBe(join(result.scanDir, "owner-suggestions.json"));
@@ -84,6 +94,8 @@ test("uses the diff head and service path to resolve colliding CODEOWNERS entrie
   target.headRevision = git(root, "rev-parse", "HEAD");
   expect(await write()).toMatchObject({
     schemaVersion: 2,
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
     revision: target.headRevision,
     results: [
       {

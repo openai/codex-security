@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
 import {
   classifySeverityRecords,
+  classifySeverityRecordsInputSchema,
   type ClassifySeverityRecordsInput,
   type ClassifySeverityRecordsOptions,
   type SeverityClassificationReviewRequest,
@@ -52,6 +53,17 @@ function answer(request: SeverityClassificationReviewRequest) {
     reviewTrigger: null,
   };
 }
+
+test("the records input schema checks the exact UTF-8 rubric bytes", () => {
+  const data = input();
+  data.rubric.markdown = "Sévérité\r\n";
+  data.rubric.sha256 = hash(data.rubric.markdown);
+  expect(classifySeverityRecordsInputSchema.parse(data)).toEqual(data);
+  data.rubric.markdown = "Sévérité\n";
+  expect(classifySeverityRecordsInputSchema.safeParse(data).success).toBe(
+    false,
+  );
+});
 
 const efforts = ["", " synthetic-effort "];
 test.each(efforts)("preserves UTF-8 records and effort %p", async (effort) => {

@@ -9,10 +9,9 @@
     "ghcr.io/devcontainers/features/docker-in-docker:4": { "moby": false },
     "ghcr.io/devcontainers/features/github-cli:1": {},
     "ghcr.io/devcontainers/features/node:2": {
-      "version": "22",
+      "version": "24",
       "pnpmVersion": "none"
-    },
-    "ghcr.io/devcontainers/features/python:1": { "version": "3.12" }
+    }
   },
   "onCreateCommand": "sh .devcontainer/install.sh"
 }

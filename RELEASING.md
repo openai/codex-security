@@ -1,16 +1,16 @@
 # Releasing Codex Security
 
 [GitHub Releases](https://github.com/openai/codex-security/releases) is the
-canonical changelog. Under the current process, each new release combines a
-short, reviewed summary with an expandable categorized list of merged pull
-requests.
-Historical releases may contain generated notes only. The release tag and npm
-package use the same stable version: `npm-vX.Y.Z` and
-`@openai/codex-security@X.Y.Z`. Releases whose source includes the GitHub Action
-also publish a companion `action-vX.Y.Z` GitHub Release, which installs that
-exact CLI version. The npm release contains the package archive and canonical
-changelog. The Action release contains its manifest and SBOM, links to that
-changelog, and lists the full distribution commit SHA for consumers to pin.
+canonical changelog. Each new release has a reviewed summary and an expandable,
+categorized list of merged pull requests. Historical releases may have generated
+notes only.
+
+The release tag and npm package use the same stable version: `npm-vX.Y.Z` and
+`@openai/codex-security@X.Y.Z`. The npm release contains the package archive and
+changelog. If the release source includes the GitHub Action, publication also
+creates an `action-vX.Y.Z` companion release that installs the exact CLI version.
+It contains the Action manifest and SBOM, links to the npm changelog, and lists
+the full distribution commit SHA for consumers to pin.
 
 ## Release checklist
 
@@ -56,7 +56,7 @@ title category.
 
 ## Dependency updates
 
-Dependabot checks npm packages, Python test dependencies, and GitHub Actions
+Dependabot checks npm packages and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
 releases must be at least seven days old. Security updates do not wait for the
 version-update cooldown.
@@ -68,10 +68,10 @@ groups their updates across all three projects, and the SDK tests reject
 mismatched pins or multiple locked SDK versions. The evals override Promptfoo's
 transitive Codex SDK to the direct SDK dependency so it follows the same update.
 
-Each pnpm project applies the same seven-day age policy to newly resolved
-dependencies, including transitive packages, with `openai` and `@openai/*` exempt.
-Committed lockfiles remain installable. The existing Socket release checks remain
-in place.
+Each pnpm project applies that seven-day policy to newly resolved dependencies,
+including transitive packages; `openai` and `@openai/*` are exempt. The policy
+does not prevent installation from committed lockfiles or replace Socket release
+checks.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
@@ -99,29 +99,29 @@ Review this policy before enabling automation for `1.x`.
 
 ## Rolling release PRs
 
-`node-release-pr` runs after pushes to `main` and can be dispatched manually.
-Newer pushes can replace pending pushes. Manual runs keep their own place.
-Previews and writes share one queue so a preview sees a consistent proposal.
-It defaults to a read-only preview. It does not merge, tag, publish, or change
-the existing publication gates.
+`node-release-pr` previews the proposal after a push to `main` unless
+`RELEASE_PR_ENABLED` is `true`. Manual runs preview by default. Disable
+**dry_run** to let a manual run create or update the PR. A maintainer merges
+the reviewed PR to start the protected release process.
 
-The updater opens one ready-for-review proposal on `release/next-<base-version>`
-once a change reaches `main` after the current package version. It recomputes
-the proposal's version from all changes since that package version first
-reached `main`. Squash-merge release PRs, as required by this
-repository's enabled merge method, so the whole proposal lands as one
-release boundary commit. Generated PR titles and commit subjects use
-`chore(release): X.Y.Z`, matching the proposed package version. Confirm the
-squash commit subject uses the current PR title when merging. A later breaking
-change updates the version and title on the same PR. Each update incorporates
-the latest `main` and appends a commit; the updater never force-pushes.
-A concurrent commit causes it to reread and
-retry. It requests Codex review when the proposal files change. Updates that
-only incorporate `main` keep CI current without repeating the same proposal
-review, even when the earlier request names an older commit. New suggestions
-for human-owned notes still appear in a comment.
-Before merging the proposal, check CI and request a final Codex review
-if the last review targets an older head.
+A newer push can replace a pending push. Each manual run keeps its place.
+Preview and update jobs share one queue so a preview sees a consistent proposal.
+
+After the first change reaches `main` following the current package version, the
+updater opens one ready-for-review proposal on `release/next-<base-version>`. It
+calculates the version from all changes since that package version first reached
+`main`. A later breaking change updates the version and title on the same PR.
+
+Each update incorporates the latest `main` and appends a commit. The updater
+never force-pushes; if another commit lands concurrently, it rereads the branch
+and retries. It requests Codex review when proposal files change. Updates that
+only incorporate `main` keep CI current without requesting the same review
+again. Suggestions for human-owned notes appear in a comment.
+
+Before merging, check CI and request a final Codex review if the last review
+targets an older head. Squash-merge the release PR so it lands as one release
+boundary commit. Confirm the squash commit subject matches the current PR title,
+`chore(release): X.Y.Z`.
 
 The proposal updates the SDK version and the Action version in
 `github-action/package.json` and `github-action/package-lock.json` together.
@@ -132,49 +132,52 @@ updates that pin and lockfile to the verified publication. This lets release
 PRs run CI while the next npm version is still unavailable; `node-ci` also
 tests the Action against the packed CLI candidate before publication.
 
-The standalone workflow in `examples/github-actions/codex-security.yml` also
-pins `CODEX_SECURITY_VERSION` to the proposed release version. Only that value
-changes; other workflow content comes from the latest `main`. After the release
-PR merges, this example can reference the new version before npm publication
-finishes. Wait for publication before using that pin.
+The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
+and `codexSecurityVersion` to the proposed release. The updater changes only
+those values. Invoice Desk takes its pin from the SDK manifest at the trusted
+workflow revision. After the release PR merges, wait for npm publication before
+running these workflows. For older CLI pins, the workflows set up Python only
+when the installed plugin contains the legacy database helper.
 
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.
 
-After updating an existing release branch and its title, the updater waits briefly
-if GitHub still shows the exact commit it just replaced. A different head or a
-newer `main` stops that review handoff; the next updater can use the current branches.
-If GitHub still has not exposed the updated PR head, manually
-rerun the updater with **dry_run** disabled after the PR catches up. This
-allows any deferred review request or note suggestions to be posted. Verify
-review on the current head before merging the proposal.
+GitHub may briefly show the old PR head after the updater changes the release
+branch and title. The updater waits for the expected replacement commit; an
+unexpected head or newer `main` stops the review handoff. If the PR still shows
+the old head, wait for it to catch up, then rerun the updater with **dry_run** disabled
+to post any deferred review request or note suggestions. Verify review on the
+current head before merging.
 
 When the release version merges, the updater waits for another change to
 reach `main` before opening the next proposal. An empty release cycle returns
 `action: "unchanged"` without creating a branch or PR. Publication of the
 previous version still has to complete and pass the verification steps below.
 
-The updater leaves another open `chore(release):` or legacy `release:` PR
-targeting `main`, including a manually prepared release, untouched and does not
-open a duplicate. Finish or close that PR before enabling the new flow.
-Closing an automated proposal
-pauses its cycle; reopen it to resume. Retargeting it away from `main` also
-pauses updates; restore its `main` base before resuming. Both ready proposals
-and existing drafts receive updates. Existing drafts can be marked ready
-without pausing the updater. Review the current head before merging if
-`main` has advanced. The updater rechecks pause conditions before advancing
-the branch. The updater also pauses for edits beyond the version in a package
-file, the citation, or the standalone example, and for edits to other files
-outside the release proposal. These intentional pauses return `action: "held"`
-and leave the workflow successful. Preserve or merge the additional changes,
-then rerun the updater to resume.
+If another open `chore(release):` or legacy `release:` PR targets `main`, the
+updater pauses to avoid a duplicate, including when the other PR was prepared
+manually. Finish or close that PR before enabling the flow. Closing an automated
+proposal or retargeting it away from `main` also pauses updates; reopen it or
+restore its `main` base to resume. Both drafts and ready proposals receive
+updates, and marking a draft ready does not pause them.
+
+The updater also pauses if you edit files outside the proposal or change more
+than the version in a package file, the citation, or the standalone example.
+You can edit the proposal’s notes and ownership state as described below.
+The updater checks again before advancing the branch. A paused run succeeds with
+`action: "held"`. Preserve or merge the additional changes, then rerun the
+updater. If `main` has advanced, review the current head before merging.
 
 ### Editing the release notes
 
-The committed `.github/release-notes.md` is authoritative. The updater
-collects candidate highlights from merged titles in a disclosure and puts marked breaking changes in a separate draft section. Before merging, select the changes users will notice. Replace each breaking title with the affected audience, previous behavior and required action. Link to the versioned procedure when the migration needs several steps.
+Edit the committed `.github/release-notes.md`; it is the source used for publication.
+The updater collects candidate highlights from merged PR titles in a disclosure
+and puts marked breaking changes in a separate draft section. Before merging,
+select the changes users will notice. For each breaking change, name the affected
+audience, previous behavior, and required action. Link to a versioned procedure
+if the migration needs several steps.
 
-Keep the published notes easy to scan:
+Write release notes for people deciding whether and how to upgrade:
 
 - Start with a short overview and the main user-facing highlights. Use bold
   topic labels to make the bullets easy to skim. Put secondary improvements
@@ -317,14 +320,23 @@ for that exact commit:
    version and integrity, and fetches the locked runtime through Socket Firewall
    with an empty cache before executing it. The lock retains public npm URLs.
    It builds and tests the distribution in a job with read-only repository
-   permissions. A fresh publisher checks out the same
-   source, downloads only the tested runtime lock by artifact ID, and rebuilds
-   and verifies the bundles without executing the CLI. It creates
+   permissions. A second read-only job downloads the tested runtime lock by
+   artifact ID and independently rebuilds and checks the distribution. A fresh
+   publisher downloads the rebuilt distribution by exact artifact ID, checks
+   its SHA-256 against the independent verifier before parsing it, checks its release/run identity, and
+   promotes only the matching distribution without installing build dependencies.
+   It revalidates the remote tag before publishing release metadata. It creates
    `action-vX.Y.Z` and publishes a companion GitHub Release with the Action
    manifest and SBOM attached before publication makes those assets immutable.
    The companion links to the `npm-vX.Y.Z` changelog and lists the full Action
-   distribution commit SHA. It is never marked Latest. A final status job
-   reports publication, installation smoke, Action, and container results.
+   distribution commit SHA. The workflow leaves the previous **Latest** release
+   in place while it prepares the Action. After publishing and verifying the
+   Action metadata, it rechecks npm and GitHub for newer stable versions. If
+   npm lists this version and it is still the newest stable version, the workflow
+   marks `action-vX.Y.Z` **Latest** so
+   Marketplace's **Use latest version** button selects the tested distribution.
+   A final status job reports publication, installation smoke, Action, and
+   container results.
 
 Recovery of an already published
 version uses the original npm archive.
@@ -351,19 +363,19 @@ provenance. Other registry errors fail immediately. If the wait expires,
 `sdk/typescript/_bundled_plugin/` directory is not a committed release input;
 do not prepare a release by editing or committing files there.
 
-The merged release PR receives one progress comment covering post-merge CI,
-release verification and approval, public-package provenance, installation
-checks, and Action and container publication. It links to any pending deployment.
-The main CI completion handler requests the first update for a merged release
-PR, including when CI fails. Subsequent updates link to the relevant workflows
-and track each publication stage. Each automatic release dispatch starts
-a separate observer using the returned run ID; this does not depend on chained
-`workflow_run` events from the built-in token. The observer checks release jobs
-every 30 seconds, including while protected approval is pending, and requests a refresh
-when a milestone changes. Reruns update the same comment using their latest
-results. Queued duplicates keep the active run and its approval link visible.
-Historical stages without a recorded run are marked **Not recorded**. Completion
-covers the automated workflows; Marketplace publication remains a separate step.
+A single progress comment on the merged release PR tracks post-merge CI,
+verification and approval, public-package provenance, installation checks, and
+Action and container publication. It links to pending deployments and relevant
+workflows. Main CI completion requests the first update even if CI failed.
+
+Each automatic release dispatch starts an observer with the returned run ID;
+it does not rely on chained `workflow_run` events from the built-in token. The
+observer checks release jobs every 30 seconds, including during protected approval
+waits, and requests a refresh when a milestone changes. Reruns update the same
+comment with their latest results; queued duplicates leave the active run and
+approval link visible. Historical stages without a recorded run appear as
+**Not recorded**. The comment covers automated workflows; Marketplace publication
+is a separate step.
 
 Observers are subject to GitHub's job time limit. To resume observation after a
 long approval wait, run `release-progress` on `main` with the release `run-id`
@@ -378,14 +390,12 @@ within the downstream resolver's 60-second completion wait. Progress-reporting
 failures do not block publication; workflow results remain authoritative.
 
 Monitor all three workflows and the final status in `node-github-release`.
-The automated release is complete when npm and GitHub publication, exact-version
-install checks, and applicable Action and container publication have succeeded.
-The final job summarizes each result and identifies Marketplace publication as a
-separate step. A successful workflow does not confirm a Marketplace listing.
-
-The npm package and CLI GitHub release become public before the installation and
-Action and container checks finish. Use the final workflow result before
-announcing that the automated release is complete.
+The npm package and CLI GitHub release become public before the installation,
+Action, and container checks finish. Announce the automated release as complete
+only after npm and GitHub publication, exact-version installation checks, and
+applicable Action and container publication have all succeeded. The final job
+summarizes each result. Marketplace publication is a separate step; a successful
+workflow does not confirm a Marketplace listing.
 
 For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
@@ -402,6 +412,61 @@ Releases from 0.5.0 with a Dockerfile but without coordinated Wolfi
 builds require only Debian. Earlier releases or releases without a Dockerfile
 skip containers. For retry instructions and independent Wolfi OS revisions, see
 [Container releases](docker/README.md#publishing).
+
+## Publish Daybreak alongside Codex Security
+
+By default, the npm release publishes only `@openai/codex-security`.
+Before enabling Daybreak, have an npm organization owner confirm that
+direct trusted publishing is permitted for both packages. If npm requires
+[dual-use declarations](https://docs.npmjs.com/policies/dual-use/), both
+packages need disclosure metadata and a root `DISCLOSURE` file. Keep
+pairing disabled until the workflow supports staged publication with
+provenance and npm two-factor approval.
+
+The name must exist before configuring [trusted publishing](https://docs.npmjs.com/trusted-publishers/).
+If direct publication is permitted and the name is new, have an
+authorized maintainer publish a reviewed public
+`0.0.0-bootstrap.0` prerelease with two-factor authentication under the
+`bootstrap` tag. Leave the intended stable version unused. Configure
+`@openai/daybreak` for this repository, `node-release.yml`, the protected
+`npm` environment and direct publication. Disallow publish tokens.
+Complete the first trusted publication within two days or recreate the
+expired configuration.
+
+Set the Actions repository variable `PUBLISH_DAYBREAK` to `true` before
+cutting a new release. The same deployment approval covers both packages.
+Review both verified artifacts before approving it. The archives carry
+the same version, commit, SDK exports and bundled runtime. Only the name,
+description, command map and README differ. Daybreak installs `daybreak`.
+The original package keeps `codex-security` and `cs`. The GitHub release,
+Action and containers keep using the original archive. Both packages
+remain supported.
+
+Check a pair locally from the repository root with build dependencies installed.
+
+```sh
+out="$(mktemp -d)"
+pnpm --dir sdk/typescript pack --pack-destination "$out"
+node sdk/typescript/scripts/check-package.mjs --pack-daybreak "$out/daybreak" "$out"/*.tgz plugins/codex-security/plugin-files.json
+node sdk/typescript/scripts/check-package.mjs --daybreak "$out"/daybreak/*.tgz plugins/codex-security/plugin-files.json
+node sdk/typescript/scripts/smoke-daybreak.mjs "$out"/*.tgz "$out"/daybreak/*.tgz
+```
+
+The protected workflow publishes Daybreak first and verifies its integrity
+and signed provenance before publishing Codex Security. Each publish sets
+that package's `latest` tag independently. There can be a brief version
+difference. The signing job records whether Daybreak was verified. For paired
+releases, `published-install-smoke` checks both packages at the exact version,
+including on GitHub release retries. To repeat these checks manually, select
+`paired` and supply `X.Y.Z`. Check both `latest` tags before announcing.
+
+If Daybreak succeeds and Codex Security fails, leave the variable enabled
+and rerun the failed jobs on the same `npm-vX.Y.Z` tag to reuse both verified
+artifacts. The signed Daybreak archive must match the candidate byte for byte.
+A different rebuild, a newer stable Daybreak version or a provenance mismatch
+stops the release. Resolve partial releases before tagging another version.
+Recovery of a published Codex Security release never adds Daybreak.
+Unset the variable to return future releases to Codex Security only.
 
 ## Publish to GitHub Marketplace
 
@@ -421,9 +486,10 @@ must publish the companion `action-vX.Y.Z` release to GitHub Marketplace.
 4. Select **Security** as the primary category and **Code review** as the
    optional secondary category. Confirm the security contact and complete any
    organization-owned Marketplace agreement requirements.
-5. Review the listing details, keep the Action release unmarked as **Latest**,
-   and choose **Update release**. Verify that the public Marketplace page links
-   to this repository and offers the intended `action-vX.Y.Z` version.
+5. Review the listing details, leave the workflow's **Latest** selection in
+   place, and choose **Update release**. On the public Marketplace page, verify
+   that **Use latest version** shows `uses: openai/codex-security@action-vX.Y.Z`
+   for the newest version. For a backfill, select the older version explicitly.
 
 Changing the Marketplace display name does not change the repository reference
 used by workflows or the npm package name. Existing releases retain their tagged
@@ -450,8 +516,10 @@ Check the published state before announcing the release:
   runtime lock identify the same CLI version and npm integrity.
 - For new releases with the Action, the public Marketplace listing offers the
   matching `action-vX.Y.Z` version.
-- The newest npm release is marked Latest. Action releases and historical
-  backfills are not.
+- GitHub's **Latest** release is `action-vX.Y.Z` for the newest stable version
+  with an Action. Only releases that predate the Action can mark `npm-vX.Y.Z`
+  **Latest**, and only if no newer stable version exists. Backfills leave the
+  newer release in place.
 - For releases created under this process, the reviewed highlights, category
   headings, documentation links, and full comparison link are correct.
   Historical releases may have generated notes only.
@@ -479,14 +547,19 @@ from the repository. Omit the version to check `latest`.
 
 ## Recover or repair a release
 
-Do not retarget a release tag or publish a second package under the same
-version. The workflows are designed to recover from partial publication while
-keeping the original tag and package identity.
+Do not retarget a release tag or replace a published package version.
+For each npm name, recover the original signed archive. See
+[paired npm releases](#publish-daybreak-alongside-codex-security) for a
+partial Daybreak release.
 
 `node-release` can recover only the highest stable version published on npm.
 A newer stable version stops recovery before approval. On eligible retries,
 **Verify existing npm release** requests **npm** approval to check the
-original archive and its signed provenance.
+original archive and its signed provenance. This recovery job has read-only
+access. Only the new-version publisher can request an npm publishing token.
+When updating the npm CLI in `.github/scripts/release-npm.sh`, update its
+version and SHA-512 digest together. The release jobs verify the archive
+before unpacking it.
 
 Container publication reuses the signing attempt’s combined approval.
 If none was recorded, the coordinator requests **container** approval before
@@ -503,7 +576,10 @@ lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
 Do not move that tag or regenerate the release from newer Action source.
 The workflow verifies existing Action release assets and can finish a partial
-draft before publishing it. It does not replace assets on a published release.
+draft before publishing it. It stops if the release is marked as a prerelease
+and never replaces assets on a published release. If only the **Latest** update
+failed, rerun the workflow for the same tag. It checks for newer versions again
+before promoting the Action.
 
 For example, if `npm-v0.4.0` is already immutable and its Action publication
 failed, rerun `node-github-release` from `main` with `tag: npm-v0.4.0`. The retry

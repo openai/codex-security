@@ -53,12 +53,13 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
-function docxBody(body: string): Uint8Array {
-  return zipSync({
-    "word/document.xml": strToU8(
-      `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
-    ),
-  });
+function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
+  const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
+  const bytes = utf16Order
+    ? Buffer.from("\uFEFF" + xml, "utf16le")
+    : Buffer.from(xml);
+  if (utf16Order === "BE") bytes.swap16();
+  return zipSync({ "word/document.xml": bytes });
 }
 
 function pdfContent(operators: string, form?: string): Uint8Array {
@@ -208,6 +209,28 @@ test("stages filenames across byte boundaries and a two-digit document index wit
   expect(await readFile(join(kb.path, "11-scope.md.txt"), "utf8")).toBe("11");
 });
 
+test("snapshot names must identify distinct files on the staging volume", async () => {
+  const root = await temporaryDirectory();
+  await source(root, "guide.txt", "probe");
+  const aliases = await Bun.file(join(root, "Guide.txt")).exists();
+  const snapshot = {
+    sources: [],
+    documents: { "guide.txt": "first", "Guide.txt": "second" },
+  };
+  const prepared = prepareKnowledgeBase(snapshot, undefined, root);
+  if (aliases) {
+    await expect(prepared).rejects.toMatchObject({ cause: { code: "EEXIST" } });
+    expect(await readdir(root)).toEqual(["guide.txt"]);
+  } else {
+    const staged = await prepared;
+    expect((await extractedDocuments(staged.path)).sort()).toEqual([
+      "first",
+      "second",
+    ]);
+    await staged.cleanup();
+  }
+});
+
 test("cancellation during directory traversal stops descent", async () => {
   const root = await temporaryDirectory();
   const child = join(root, "nested");
@@ -295,7 +318,32 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each(["LE", "BE"] as const)(
+  "reads UTF-16%s DOCX document XML",
+  async (order) => {
+    const path = await document(
+      "guide.docx",
+      docxBody("<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>", order),
+    );
+    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+  },
+);
+
 test.each([
+  [
+    "indented Word XML with a split word and a preserved space",
+    `
+      <w:p>
+        <w:r><w:t>auth</w:t></w:r>
+        <w:r>
+          <w:rPr><w:b/></w:rPr>
+          <w:t>orization</w:t>
+        </w:r>
+        <w:r><w:t xml:space="preserve"> </w:t><w:t>policy</w:t></w:r>
+      </w:p>
+    `,
+    "authorization policy\n",
+  ],
   [
     "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
     '<w:p><w:pPr><w:tabs>\n  <w:tab w:val="left" w:pos="1701"/>\n</w:tabs></w:pPr>' +
@@ -304,6 +352,13 @@ test.each([
       '<w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/>' +
       "<w:t>X</w:t><w:noBreakHyphen/><w:t>Frame</w:t></w:r></w:p>",
     "A\nB\nC\nD\tE\tF\tX-Frame\n",
+  ],
+  [
+    "a tracked deletion of a paragraph mark",
+    "<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>auth</w:t></w:r></w:p>" +
+      "<w:p><w:r><w:t>orization</w:t></w:r></w:p>" +
+      "<w:p><w:del><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:t>policy</w:t></w:r></w:p>",
+    "authorization\npolicy\n",
   ],
   [
     "deleted runs and tracked moves",
@@ -316,7 +371,7 @@ test.each([
       "<w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>" +
       "<w:r><w:t>Click here to enter text.</w:t></w:r></w:sdtContent></w:sdt></w:p>" +
       '<w:p><w:r><w:t xml:space="preserve">Data: </w:t></w:r>' +
-      '<w:sdt><w:sdtPr><w:showingPlcHdr w:val="0"/></w:sdtPr><w:sdtContent>' +
+      '<w:sdt><w:sdtPr><w:showingPlcHdr w:val=" 0 "/></w:sdtPr><w:sdtContent>' +
       "<w:r><w:t>Confidential</w:t></w:r>" +
       "</w:sdtContent></w:sdt></w:p>",
 
@@ -353,6 +408,33 @@ test.each([
       "</w:txbxContent></v:textbox></v:rect></w:pict></w:r>" +
       "<w:r><w:t>Main-after</w:t></w:r></w:p>",
     "Main-before First text-box guidance.\nSecond text-box guidance.\nMain-after\n",
+  ],
+  [
+    "direct hidden run properties and a disabled toggle",
+    "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" +
+      "<w:r><w:t>Require MFA.</w:t></w:r>" +
+      "<w:r><w:rPr><w:vanish/></w:rPr>\n<w:tab/><w:t>Draft exception.</w:t></w:r>" +
+      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
+    "Require MFA. Audit weekly.\n",
+  ],
+  [
+    "field markers in hidden runs",
+    '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
+      "<w:r><w:instrText>AUTHOR</w:instrText></w:r>" +
+      '<w:r><w:rPr><w:vanish/></w:rPr><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+      '<mc:Choice Requires="x"/><mc:Fallback><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></mc:Fallback></mc:AlternateContent></w:r>' +
+      "<w:r><w:t>Policy owner</w:t></w:r>" +
+      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>' +
+      "<w:r><w:t>.</w:t></w:r></w:p>",
+    "Policy owner.\n",
+  ],
+  [
+    "hidden run properties in Word and extension namespaces",
+    '<w:p xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:x="urn:vendor:extension">' +
+      "<w:r><w:rPr><x:vanish/></w:rPr><w:t>Enforce MFA.</w:t></w:r>" +
+      '<s:r><s:rPr><s:vanish x:val="0" s:val="1"/></s:rPr><s:t>Hidden.</s:t></s:r>' +
+      "<w:r><x:rPr><w:vanish/></x:rPr><w:t> Audit weekly.</w:t></w:r></w:p>",
+    "Enforce MFA. Audit weekly.\n",
   ],
   [
     "nested field results inside an unclosed field",
@@ -439,6 +521,54 @@ test.each([
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {
   const path = await document("guide.docx", docxBody(body));
   expect(await documents(path)).toEqual([expected]);
+});
+
+test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
+  const xml = "<document>visible</document>";
+  for (const level of [0, 8] as const) {
+    const archive = Buffer.from(
+      zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
+    );
+    const end = archive.length - 22;
+    const central = archive.readUInt32LE(end + 16);
+    // The prefix alone is valid XML, so a parser would accept truncated output.
+    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(size, central + 24);
+      modified.writeUInt32LE(size, 22);
+      const path = await document("size.docx", modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    archive.writeUInt16LE(2, end + 8);
+    archive.writeUInt16LE(2, end + 10);
+    const path = await document("count.docx", archive);
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  }
+});
+
+test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {
+  const archive = Buffer.from(
+    zipSync(
+      {
+        "word/document.xml": strToU8("<document>first</document>"),
+        "word/documen2.xml": strToU8("<document>other</document>"),
+      },
+      { level: 0 },
+    ),
+  );
+  const path = await document("parts.docx", archive);
+  expect(await documents(path)).toEqual(["first"]);
+  const duplicate = Buffer.from(archive);
+  for (const offset of [
+    duplicate.indexOf("word/documen2.xml"),
+    duplicate.lastIndexOf("word/documen2.xml"),
+  ])
+    duplicate.write("word/document.xml", offset);
+  await writeFile(path, duplicate);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  archive.write("other", archive.indexOf("first"));
+  await writeFile(path, archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
 test.each([
@@ -602,8 +732,20 @@ test.each([
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [
+    "hidden.docx",
+    docxBody(
+      "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r></w:p>",
+    ),
+    "no extractable text",
+  ],
+  [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
+    "Cannot extract text from knowledge base DOCX",
+  ],
+  [
+    "invalid-utf16.docx",
+    docxBody("<w:p><w:r><w:t>\uD800</w:t></w:r></w:p>", "LE"),
     "Cannot extract text from knowledge base DOCX",
   ],
   [
@@ -612,7 +754,7 @@ test.each([
     "Cannot extract text from knowledge base DOCX",
   ],
 ] as const)(
-  "diagnoses malformed knowledge in %s",
+  "diagnoses unusable knowledge in %s",
   async (name, bytes, message) => {
     const path = await document(name, bytes);
     const pending = prepareKnowledgeBase([path]);

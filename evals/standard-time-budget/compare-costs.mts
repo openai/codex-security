@@ -1,5 +1,5 @@
+import { readUsage } from "./usage.mts";
 import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
 import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 import { isValidAttempt } from "./experiment.mts";
@@ -25,13 +25,8 @@ function dollars(value: number) {
 
 function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   const missing = { usd: null, incomplete: true };
-  if (!usage || typeof usage !== "object") return missing;
-  const sample = usage as Record<string, unknown>;
-  const partial =
-    sample.coverage === "partial" || sample.coverage === "unavailable";
-  const raw = partial ? sample.knownUsage : sample;
-  if (!raw || typeof raw !== "object") return missing;
-  const counters = raw as Record<string, unknown>;
+  const { partial, counters } = readUsage(usage);
+  if (!counters) return missing;
   const { input_tokens, cached_input_tokens, output_tokens } = counters;
   const missingReads = cached_input_tokens == null;
   const writeRate = rates.cacheWrite ?? rates.input;
@@ -165,10 +160,7 @@ export function compareCosts(
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.filename === process.argv[1]) {
   if (process.argv.length !== 4 && process.argv.length !== 5)
     throw new Error(
       "Usage: compare-costs.mts runs.json prices.json [experiment.json]",

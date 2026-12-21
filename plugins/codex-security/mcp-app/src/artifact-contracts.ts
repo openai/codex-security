@@ -1,5 +1,5 @@
+import { VALIDATION_DISPOSITIONS } from "./finding-store.ts";
 import { threatModelSchemas } from "./threat-model-schema.ts";
-import { discoveryLocationRoles } from "./discovery-location-roles.js";
 import * as z from "zod/v4";
 import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 
@@ -7,7 +7,7 @@ import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 // live tools. Keep compatibility-export metadata separate from tools/list.
 export const artifactJsonMetadata = z.registry<Record<string, unknown>>();
 function integer(minimum: number, maximum?: number) {
-  const schema = z.number().int().min(minimum);
+  const schema = z.int().min(minimum);
   return (maximum === undefined ? schema : schema.max(maximum)).register(
     artifactJsonMetadata,
     { maximum },
@@ -20,7 +20,7 @@ function pattern(schema: z.ZodString, source: string) {
   });
 }
 
-// Match Python str.strip in both runtimes; \S differs on BOM and C0/NEL whitespace.
+// Preserve existing blank-text checks for BOM and C0/NEL whitespace.
 const nonEmptyText = z
   .string()
   .min(1)
@@ -29,16 +29,17 @@ const nonEmptyText = z
   );
 
 const scanId = z
-  .string()
-  .check(z.uuid())
+  .uuid()
+  .toLowerCase()
   .register(artifactJsonMetadata, { pattern: undefined });
+export const scanSchema = { scanId };
 
 const repositoryPath = pattern(
   z.string().min(1).max(4096),
   "^(?:\\./)?(?!/)(?![A-Za-z]:)(?![\\s\\S]*\\\\)(?![\\s\\S]*(?:^|/)\\.\\.?(/|$))(?![\\s\\S]*//)(?![\\s\\S]*[\\u0000-\\u001f\\u007f])(?![\\s\\S]*\\/$)[\\s\\S]+$",
 );
 
-// Reject blank IDs in both runtimes, including Python’s NEL and JavaScript’s BOM.
+// Reject blank IDs, including NEL and BOM.
 const candidateId = z
   .string()
   .min(1)
@@ -51,12 +52,21 @@ const page = z.strictObject({
 });
 
 const nonEmptyTextWithoutMinimum = z.string().regex(new RegExp("\\S"));
+const discoveryScanId = nonEmptyTextWithoutMinimum.toLowerCase();
 
 const cweId = z
   .string()
   .regex(new RegExp("^\\s*[Cc][Ww][Ee]-0*[1-9][0-9]*\\s*$"));
 
-const locationRole = z.enum(discoveryLocationRoles);
+const locationRole = z.enum([
+  "entrypoint",
+  "entrypoint/wrapper",
+  "source",
+  "root_control",
+  "sink",
+  "concrete_implementation",
+  "evidence",
+]);
 
 const rawDiscoveryLocation = z.strictObject({
   path: nonEmptyTextWithoutMinimum,
@@ -65,9 +75,12 @@ const rawDiscoveryLocation = z.strictObject({
   role: locationRole,
 });
 
-const normalizedDiscoveryLocation = rawDiscoveryLocation.extend({
-  end_line: integer(1),
-});
+const normalizedDiscoveryLocation = rawDiscoveryLocation
+  .extend({ end_line: integer(1) })
+  .refine(({ start_line, end_line }) => end_line >= start_line, {
+    error: "end_line must be greater than or equal to start_line",
+    path: ["end_line"],
+  });
 
 const rawDiscoveryCandidate = z.strictObject({
   cwe_ids: z.array(cweId),
@@ -79,17 +92,16 @@ const rawDiscoveryCandidate = z.strictObject({
 });
 
 const discoveryCandidate = z.looseObject({
-  candidate_id: z.string().regex(new RegExp("^(?!\\.{1,2}$)[^/\\\\]+$")),
+  candidate_id: z
+    .string()
+    .regex(new RegExp("^(?!\\.{1,2}$)[^/\\\\]+$"))
+    .refine((id) => /\S/u.test(id), "Must contain non-whitespace text"),
   ...rawDiscoveryCandidate.shape,
   cwe_ids: z.array(z.string().regex(new RegExp("^CWE-[1-9][0-9]*$"))),
   locations: z.array(normalizedDiscoveryLocation).min(1),
 });
 
-const recordDiscoveryCandidatesInput = z.strictObject({
-  candidates: z.array(rawDiscoveryCandidate),
-});
-
-const attackPath_attackPathFields = {
+const attackPathFields = {
   dataflow: nonEmptyText,
   reachability: nonEmptyText,
   counterevidence: nonEmptyText,
@@ -99,39 +111,37 @@ const attackPath_attackPathFields = {
   change_conditions: nonEmptyText,
 };
 const { severity_rationale, change_conditions, ...attackPathEvidence } =
-  attackPath_attackPathFields;
+  attackPathFields;
 
-const attackPath_reportableAttackPath = z.looseObject({
+const reportableAttackPath = z.looseObject({
   decision: z.literal("reportable"),
   ...attackPathEvidence,
   severity: z.enum(["critical", "high", "medium", "low"]),
   severity_rationale,
   change_conditions,
 });
-const attackPath_ignoredAttackPath = attackPath_reportableAttackPath.extend({
+const ignoredAttackPath = reportableAttackPath.extend({
   decision: z.literal("ignore"),
   severity: z.literal("ignore"),
 });
-const attackPath_deferredAttackPath = attackPath_reportableAttackPath.extend({
+const deferredAttackPath = reportableAttackPath.extend({
   decision: z.literal("deferred"),
   severity: z.enum(["critical", "high", "medium", "low", "unknown"]),
   proof_gap: nonEmptyText,
 });
 
-const attackPath_attackPath = z.xor([
-  attackPath_reportableAttackPath,
-  attackPath_ignoredAttackPath,
-  attackPath_deferredAttackPath,
+const attackPath = z.xor([
+  reportableAttackPath,
+  ignoredAttackPath,
+  deferredAttackPath,
 ]);
 
-const attackPath_attackPathUpdate = z.strictObject({
-  candidateId: candidateId,
-  attackPath: attackPath_attackPath,
-});
+const attackPathUpdate = z.strictObject({ candidateId, attackPath });
 
-const validation_validationRecord = z.looseObject({
+const evidence = z.union([nonEmptyText, z.array(nonEmptyText).min(1)]);
+const validationRecord = z.looseObject({
   disposition: z
-    .enum(["reportable", "suppressed", "not_applicable", "deferred"])
+    .enum(VALIDATION_DISPOSITIONS)
     .register(artifactJsonMetadata, { type: "string" }),
   method: nonEmptyText,
   confidence: z
@@ -143,48 +153,30 @@ const validation_validationRecord = z.looseObject({
     z.looseObject({}),
     z.array(z.union([nonEmptyText, z.looseObject({})])).min(1),
   ]),
-  evidence: z.union([nonEmptyText, z.array(nonEmptyText).min(1)]),
+  evidence,
   counterevidence_or_proof_gap: z.string(),
   remaining_uncertainty: z.string(),
   artifact_paths: z.array(nonEmptyText).optional(),
   source: nonEmptyText.optional(),
   control: nonEmptyText.optional(),
   sink: nonEmptyText.optional(),
-  preconditions: z
-    .union([nonEmptyText, z.array(nonEmptyText).min(1)])
-    .optional(),
+  preconditions: evidence.optional(),
 });
 
-const validation_validationUpdate = z.strictObject({
-  candidateId: candidateId,
-  validation: validation_validationRecord,
+const validationUpdate = z.strictObject({
+  candidateId,
+  validation: validationRecord,
 });
 
 const prepareInput = z.strictObject({
-  scanId: scanId,
+  scanId,
   handoffClaimToken: nonEmptyText.optional(),
 });
 
-const reviewItem = z.strictObject({
-  path: repositoryPath,
-});
+const details = findingDetailSchemas(nonEmptyText, repositoryPath, integer(1));
+const { textList, slug, identity, severity, confidence, location } = details;
 
-const {
-  textList: draft_textList,
-  slug,
-  identity: draft_identity,
-  severity: draft_severity,
-  confidence: draft_confidence,
-  location: draft_location,
-  codeEvidence,
-  findingAssessment: draft_findingAssessment,
-  textOrSummary: draft_textOrSummary,
-  findingReachability: draft_findingReachability,
-  findingValidation: draft_findingValidation,
-  findingAttackPath: draft_findingAttackPath,
-} = findingDetailSchemas(nonEmptyText, repositoryPath, integer(1));
-
-const draft_handoffClaimToken = z
+const handoffClaimToken = z
   .string()
   .regex(
     new RegExp(
@@ -192,16 +184,16 @@ const draft_handoffClaimToken = z
     ),
   );
 
-const draft_taxonomy = z.looseObject({
+const taxonomy = z.looseObject({
   category: nonEmptyText.describe(
     "The actual primary broken security control, not a CWE identifier.",
   ),
-  cwe: draft_textList.describe(
+  cwe: textList.describe(
     "Copy the reviewed candidate's exact cwe_ids array. Use an empty array when no CWE is established; do not invent one.",
   ),
 });
 
-const draft_codeEvidence = codeEvidence.extend({
+const codeEvidence = details.codeEvidence.extend({
   code: nonEmptyText.describe(
     "The genuine, nonempty source snippet at this evidence location.",
   ),
@@ -210,20 +202,20 @@ const draft_codeEvidence = codeEvidence.extend({
 // Zod applies uniqueItems to raw input before parsing each item.
 const uniqueArray = z.fromJSONSchema({ type: "array", uniqueItems: true });
 
-const draft_finding = z.looseObject({
+const finding = z.looseObject({
   findingId: z.never().optional(),
   occurrenceId: z.never().optional(),
   fingerprints: z.never().optional(),
   ruleId: slug.describe(
     "A stable lowercase vulnerability-family slug, such as prototype-pollution.json-patch; a CWE is taxonomy, not a rule ID.",
   ),
-  identity: draft_identity.optional(),
+  identity: identity.optional(),
   title: nonEmptyText,
   summary: nonEmptyText,
-  severity: draft_severity,
-  confidence: draft_confidence,
-  taxonomy: draft_taxonomy,
-  locations: z.array(draft_location).min(1),
+  severity,
+  confidence,
+  taxonomy,
+  locations: z.array(location).min(1),
   writeup: z
     .looseObject({
       reportPath: pattern(
@@ -232,7 +224,7 @@ const draft_finding = z.looseObject({
       ),
     })
     .optional(),
-  codeEvidence: z.array(draft_codeEvidence).optional(),
+  codeEvidence: z.array(codeEvidence).optional(),
   code_evidence: z.never().optional(),
   rootCause: z
     .union([
@@ -241,17 +233,17 @@ const draft_finding = z.looseObject({
         summary: nonEmptyText,
         code: z.never().optional(),
         language: z.never().optional(),
-        evidenceRefs: draft_textList.optional(),
+        evidenceRefs: textList.optional(),
         evidence_refs: z.never().optional(),
       }),
     ])
     .optional(),
   root_cause: z.never().optional(),
   remediation: nonEmptyText,
-  validation: z.union([draft_findingValidation, z.null()]).optional(),
-  attackPath: z.union([draft_findingAttackPath, z.null()]).optional(),
-  remediationTests: draft_textList.optional(),
-  preventiveControls: draft_textList.optional(),
+  validation: z.union([details.findingValidation, z.null()]).optional(),
+  attackPath: z.union([details.findingAttackPath, z.null()]).optional(),
+  remediationTests: textList.optional(),
+  preventiveControls: textList.optional(),
   provenance: z.looseObject({
     sourceFindingIds: z
       .transform((value, context) => {
@@ -281,20 +273,20 @@ const draft_finding = z.looseObject({
   extensions: z.looseObject({}).optional(),
 });
 
-const draft_scope = z.looseObject({
+const scope = z.looseObject({
   includePaths: z.never().optional(),
   excludePaths: z.never().optional(),
   summary: nonEmptyText.optional(),
-  artifactsReviewed: draft_textList.optional(),
+  artifactsReviewed: textList.optional(),
   runtimeStatus: nonEmptyText.optional(),
   validationMode: nonEmptyText.optional(),
   context: nonEmptyText.optional(),
-  limitations: draft_textList.optional(),
+  limitations: textList.optional(),
 });
 
 // Authored Markdown follows the scan manifest's \S rule, including for drafts.
-const { schema: draft_threatModel } = threatModelSchemas(
-  draft_textList,
+const { schema: threatModel } = threatModelSchemas(
+  textList,
   z.string().regex(/\S/u),
 );
 
@@ -306,7 +298,7 @@ export const surfaceDispositionSchema = z.enum([
   "needs_follow_up",
 ]);
 
-const draft_surface = z.looseObject({
+const surface = z.looseObject({
   id: z.string().regex(new RegExp("^[a-z0-9][a-z0-9._/-]*$")).optional(),
   label: nonEmptyText.describe(
     "The meaningful name of the reviewed security surface.",
@@ -326,7 +318,7 @@ const draft_surface = z.looseObject({
   notes: nonEmptyText.optional(),
 });
 
-const draft_coverage = z.looseObject({
+const reviewState = z.looseObject({
   documentType: z.never().optional(),
   schemaVersion: z.never().optional(),
   scanId: z.never().optional(),
@@ -335,7 +327,7 @@ const draft_coverage = z.looseObject({
   excludePaths: z.never().optional(),
   receiptRefs: z.never().optional(),
   inventoryStrategy: z.never().optional(),
-  surfaces: z.array(draft_surface),
+  surfaces: z.array(surface),
   explicitExclusions: z.array(
     z.looseObject({ pattern: nonEmptyText, reason: nonEmptyText }),
   ),
@@ -345,8 +337,8 @@ const draft_coverage = z.looseObject({
         id: nonEmptyText.optional(),
         candidateId: candidateId.optional(),
         reason: nonEmptyText,
-        paths: draft_textList.optional(),
-        surfaceIds: draft_textList.optional(),
+        paths: textList.optional(),
+        surfaceIds: textList.optional(),
       }),
     )
     .describe(
@@ -371,50 +363,45 @@ const draft_coverage = z.looseObject({
     .optional(),
 });
 
-const draft_scanDraftInput = z.strictObject({
+const scanDraftInput = z.strictObject({
   complete: z
     .boolean()
     .describe(
       "Set false to save progress without declaring this worker or parent audit finished. Omit or set true only for the terminal result. Put provisional candidates in reviewState.deferred, not findings.",
     )
     .optional(),
-  scanId: scanId,
-  handoffClaimToken: draft_handoffClaimToken.optional(),
-  scope: draft_scope.optional(),
-  threatModel: draft_threatModel.optional(),
-  findings: z.array(draft_finding),
-  reviewState: draft_coverage,
+  scanId,
+  handoffClaimToken: handoffClaimToken.optional(),
+  scope: scope.optional(),
+  threatModel: threatModel.optional(),
+  findings: z.array(finding),
+  reviewState,
 });
 
 /** Native tool contracts; JSON resources are generated compatibility exports. */
 export const artifactSchemaDocuments = {
   "definitions/artifact-common": {
-    $defs: {
-      nonEmptyText: nonEmptyText,
-      scanId: scanId,
-      repositoryPath: repositoryPath,
-      candidateId: candidateId,
-    },
+    $defs: { nonEmptyText, scanId, repositoryPath, candidateId },
   },
   "definitions/discovery-candidate": {
     $defs: {
       nonEmptyText: nonEmptyTextWithoutMinimum,
-      cweId: cweId,
-      locationRole: locationRole,
-      rawDiscoveryLocation: rawDiscoveryLocation,
-      normalizedDiscoveryLocation: normalizedDiscoveryLocation,
-      rawDiscoveryCandidate: rawDiscoveryCandidate,
-      discoveryCandidate: discoveryCandidate,
+      cweId,
+      locationRole,
+      rawDiscoveryLocation,
+      normalizedDiscoveryLocation,
+      rawDiscoveryCandidate,
+      discoveryCandidate,
     },
   },
   "tools/discovery-candidates": {
     $defs: {
       workbenchRecordDiscoveryCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
-        ...recordDiscoveryCandidatesInput.shape,
+        scanId: discoveryScanId,
+        candidates: z.array(rawDiscoveryCandidate),
       }),
       workbenchListCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
+        scanId: discoveryScanId,
         ...page.shape,
       }),
     },
@@ -424,15 +411,15 @@ export const artifactSchemaDocuments = {
     $ref: "#/$defs/input",
     $defs: {
       input: z.strictObject({
-        scanId: scanId,
-        attackPaths: z.array(attackPath_attackPathUpdate),
+        scanId,
+        attackPaths: z.array(attackPathUpdate),
       }),
-      attackPathUpdate: attackPath_attackPathUpdate,
-      attackPath: attackPath_attackPath,
-      attackPathFields: attackPath_attackPathFields,
-      reportableAttackPath: attackPath_reportableAttackPath,
-      ignoredAttackPath: attackPath_ignoredAttackPath,
-      deferredAttackPath: attackPath_deferredAttackPath,
+      attackPathUpdate,
+      attackPath,
+      attackPathFields,
+      reportableAttackPath,
+      ignoredAttackPath,
+      deferredAttackPath,
     },
   },
   "tools/candidate-validations": {
@@ -440,18 +427,18 @@ export const artifactSchemaDocuments = {
     $ref: "#/$defs/input",
     $defs: {
       input: z.strictObject({
-        scanId: scanId,
-        validations: z.array(validation_validationUpdate),
+        scanId,
+        validations: z.array(validationUpdate),
       }),
-      validationUpdate: validation_validationUpdate,
-      validationRecord: validation_validationRecord,
+      validationUpdate,
+      validationRecord,
     },
   },
   "tools/review-items": {
     $defs: {
-      prepareInput: prepareInput,
+      prepareInput,
       reviewItemsInput: prepareInput.extend(page.shape),
-      reviewItem: reviewItem,
+      reviewItem: z.strictObject({ path: repositoryPath }),
     },
   },
   "tools/scan-draft": {
@@ -459,30 +446,30 @@ export const artifactSchemaDocuments = {
     $ref: "#/$defs/scanDraftInput",
     $defs: {
       text: nonEmptyText,
-      textList: draft_textList,
-      scanId: scanId,
-      handoffClaimToken: draft_handoffClaimToken,
-      repositoryPath: repositoryPath,
-      location: draft_location,
-      identity: draft_identity,
-      severity: draft_severity,
-      confidence: draft_confidence,
-      taxonomy: draft_taxonomy,
-      codeEvidence: draft_codeEvidence,
-      findingAssessment: draft_findingAssessment,
-      textOrSummary: draft_textOrSummary,
-      findingReachability: draft_findingReachability,
-      findingValidation: draft_findingValidation,
-      findingAttackPath: draft_findingAttackPath,
-      finding: draft_finding,
-      scope: draft_scope,
-      threatModel: draft_threatModel,
-      surface: draft_surface,
-      reviewState: draft_coverage,
-      scanDraftInput: draft_scanDraftInput,
+      textList,
+      scanId,
+      handoffClaimToken,
+      repositoryPath,
+      location,
+      identity,
+      severity,
+      confidence,
+      taxonomy,
+      codeEvidence,
+      findingAssessment: details.findingAssessment,
+      textOrSummary: details.textOrSummary,
+      findingReachability: details.findingReachability,
+      findingValidation: details.findingValidation,
+      findingAttackPath: details.findingAttackPath,
+      finding,
+      scope,
+      threatModel,
+      surface,
+      reviewState,
+      scanDraftInput,
       completedScanInput: z.strictObject({
-        scanId: scanId,
-        handoffClaimToken: draft_handoffClaimToken.optional(),
+        scanId,
+        handoffClaimToken: handoffClaimToken.optional(),
       }),
     },
   },

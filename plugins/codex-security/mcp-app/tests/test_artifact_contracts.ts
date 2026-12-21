@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import Ajv2020 from "ajv/dist/2020.js";
-import { importSource } from "./import-module.ts";
+import { artifactSchemaDocuments } from "../src/artifact-contracts.ts";
 import { readJson } from "./support/json.ts";
 import { finding as fixtureFinding } from "./scan-draft-fixture.ts";
 
-const { artifactSchemaDocuments } = await importSource(
-  "src/artifact-contracts.ts",
-);
 const ajv = new Ajv2020({ strict: false, validateFormats: false });
 for (const path of Object.keys(artifactSchemaDocuments)) {
   ajv.addSchema(
@@ -22,13 +19,14 @@ function jsonSchema(path: string, name: string) {
 // Ledger readers expose only the first issue; preserve field precedence.
 const attackPaths =
   artifactSchemaDocuments["tools/candidate-attack-paths"].$defs;
-const attackPath = {
+const attackPath = (decision: string) => ({
   dataflow: "Request reaches the operation.",
   reachability: "The public handler calls it.",
   counterevidence: "No intervening control.",
   impact: "high",
   likelihood: "high",
-};
+  decision,
+});
 for (const [schema, input, field] of [
   [
     artifactSchemaDocuments["definitions/discovery-candidate"].$defs
@@ -42,15 +40,9 @@ for (const [schema, input, field] of [
     { scanId: 42, cursor: "bad" },
     "scanId",
   ],
-  ...[
-    [attackPaths.reportableAttackPath, "reportable"],
-    [attackPaths.ignoredAttackPath, "ignore"],
-    [attackPaths.deferredAttackPath, "deferred"],
-  ].map(([schema, decision]) => [
-    schema,
-    { ...attackPath, decision },
-    "severity",
-  ]),
+  [attackPaths.reportableAttackPath, attackPath("reportable"), "severity"],
+  [attackPaths.ignoredAttackPath, attackPath("ignore"), "severity"],
+  [attackPaths.deferredAttackPath, attackPath("deferred"), "severity"],
 ] as const) {
   const result = schema.safeParse(input);
   assert.equal(result.success, false);

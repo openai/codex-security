@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 import * as sdk from "../../sdk/typescript/dist/api.js";
@@ -11,7 +11,6 @@ import type { CodexSecurity as Client } from "../../sdk/typescript/src/api.js";
 import type { PreparedStandardEval } from "./fixtures.mts";
 import { gradeResult, type Result } from "./grade.mts";
 import {
-  hashText,
   StateCleanupError,
   type RunReport,
   type Variant,
@@ -29,7 +28,7 @@ export async function snapshotCodexExecutable(environment: NodeJS.ProcessEnv) {
     files: await Promise.all(
       paths.map(async (path) => ({
         path,
-        sha256: hashText(await readFile(path)),
+        sha256: hash("sha256", await readFile(path)),
       })),
     ),
   };

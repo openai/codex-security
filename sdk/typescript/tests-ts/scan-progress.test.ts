@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import {
   ScanProgressTracker,
   scanProgressFromWorkbench,
@@ -80,7 +80,7 @@ test("publishes saved phase and count changes without model progress markers", a
 });
 
 test.each(["throw", "reject"])(
-  "recovers on the next refresh after a progress read fails (%s)",
+  "reports one error for overlapping polls and recovers (%s)",
   async (failure) => {
     const error = new Error("workbench unavailable");
     const read = mock(async () => savedProgress("validation", 13, 13));
@@ -89,9 +89,21 @@ test.each(["throw", "reject"])(
       return Promise.reject(error);
     });
     const onProgress = mock();
-    const tracker = new ScanProgressTracker({ read, onProgress });
-    await expect(tracker.refresh()).rejects.toBe(error);
-    await tracker.refresh();
-    expect(onProgress.mock.calls).toMatchObject([[{ phase: "validation" }]]);
+    const onError = mock();
+    const tracker = new ScanProgressTracker({ read, onProgress, onError });
+    using timer = spyOn(globalThis, "setInterval");
+    tracker.start();
+    try {
+      const [tick] = timer.mock.calls[0]!;
+      tick();
+      await expect(tracker.refresh()).rejects.toBe(error);
+      expect(onError.mock.calls).toEqual([[error]]);
+      tick();
+      expect(read).toHaveBeenCalledTimes(2);
+      await tracker.refresh();
+      expect(onProgress.mock.calls).toMatchObject([[{ phase: "validation" }]]);
+    } finally {
+      tracker.stop();
+    }
   },
 );

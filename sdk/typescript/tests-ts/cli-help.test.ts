@@ -40,25 +40,91 @@ function option(helpText: string, flag: string): string {
 }
 
 describe("CLI help", () => {
-  test.each([undefined, "true", "1"])(
-    "registers the experimental dependency command only for the exact opt-in (%j)",
-    async (value) => {
-      const deps = dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
-      });
-      const enabled = value === "1";
-      const root = await expectCliExit(0, ["--help"], deps);
-      expect(/^  exploitability\s/mu.test(root.stdout)).toBe(enabled);
-      const group = await expectCliExit(
-        enabled ? 0 : 2,
-        ["exploitability", "--help"],
+  test("patch run exposes resumable steps alongside ordinary patching", async () => {
+    expect(await help(["patch", "--help"])).toContain("patch run <command>");
+    const schema = JSON.parse(
+      await help(["patch", "run", "init", "--schema", "--json"]),
+    );
+    expect(schema.options.required.sort()).toEqual(["input", "state"]);
+    expect(await help(["patch", "run", "--help"])).toContain("submit");
+  });
+
+  test("shows validate session by default and hides deprecated spellings", async () => {
+    const deps = dependencies();
+    const root = await expectCliExit(0, ["--help"], deps);
+    expect(root.stdout).toMatch(/^  validate\s/mu);
+    expect(root.stdout).not.toMatch(/^  exploitability\s/mu);
+    const validate = await expectCliExit(0, ["validate", "--help"], deps);
+    expect(validate.stdout).toContain("--package");
+    expect(validate.stdout).toMatch(/^  session\s/mu);
+    expect(validate.stdout).toContain("validate session <command>");
+    expect(validate.stdout).not.toMatch(/^  run\s/mu);
+    const hosted = await expectCliExit(
+      0,
+      ["validate", "session", "--help"],
+      deps,
+    );
+    expect(hosted.stdout).toMatch(/^  init\s/mu);
+    const alias = await expectCliExit(
+      0,
+      ["exploitability", "run", "--help"],
+      deps,
+    );
+    expect(alias.stdout).toBe(hosted.stdout);
+    expect(alias.stderr).toContain("deprecated. Use cs validate session");
+    for (const args of [["exploitability"], ["exploitability", "check"]]) {
+      const legacy = await expectCliExit(0, [...args, "--help"], deps);
+      expect(legacy.stdout).toBe(validate.stdout);
+      expect(legacy.stderr).toContain("deprecated");
+    }
+  });
+
+  test("report schemas advertise the HTML filename for the invoked command", async () => {
+    const deps = dependencies();
+    for (const command of [
+      ["validate"],
+      ["validate", "session", "draft"],
+      ["validate", "session", "finalize"],
+      ["exploitability", "check"],
+      ["exploitability", "run", "draft"],
+      ["exploitability", "run", "finalize"],
+    ]) {
+      const { stdout } = await expectCliExit(
+        0,
+        [...command, "--schema", "--json"],
         deps,
       );
-      if (enabled)
-        expect(group.stdout).toContain("Usage: codex-security exploitability");
-      else expect(group.stderr).toContain("Unknown command exploitability");
-    },
-  );
+      const { reportFile } = JSON.parse(stdout).options.properties;
+      const prefix =
+        command[0] === "validate" ? "validation" : "exploitability";
+      expect(reportFile.description).toContain(
+        `${prefix}_report_<timestamp>.html`,
+      );
+    }
+  });
+
+  test("hosted schema discovery keeps the validation and init inputs distinct", async () => {
+    const deps = dependencies();
+    const schema = async (...path: string[]) => {
+      const { stdout } = await expectCliExit(
+        0,
+        [...path, "--schema", "--json"],
+        deps,
+      );
+      return JSON.parse(stdout).options.properties;
+    };
+    const validate = await schema("validate");
+    expect(validate.package).toBeDefined();
+    expect(validate.state).toBeUndefined();
+    const init = await schema("validate", "session", "init");
+    expect(init.state).toBeDefined();
+    expect(init.vulnDescription).toBeDefined();
+    expect(init.package).toBeUndefined();
+    expect(await schema("exploitability", "run", "init")).toEqual(init);
+    expect(
+      await schema("exploitability", "--filter-output", "run", "run", "init"),
+    ).toEqual(init);
+  });
 
   test.each(["scan", "patch", "verify-fix"])(
     "%s advertises hosted mode without entering the protocol",
@@ -84,6 +150,7 @@ describe("CLI help", () => {
       "Integrations:",
       "bulk-scan",
       "install-hook",
+      "optimize-container",
       "--llms",
       "--llms-full",
     ])
@@ -134,7 +201,8 @@ describe("CLI help", () => {
       "--provider <provider>",
       "Concurrent repository scans.",
       "bundled plugin",
-      "PYTHON",
+      "--python <path>",
+      "Deprecated. Accepted for compatibility and ignored.",
       "codex-security bulk-scan repositories.csv",
     ])
       expect(text.replace(/\s+/gu, " ")).toContain(label);
@@ -149,6 +217,7 @@ describe("CLI help", () => {
     expect(option(text, "--codex")).toContain("<key=value>");
     expect(option(text, "--codex")).toMatch(/repeat/iu);
     expect(option(text, "--max-cost")).toContain("<usd>");
+    expect(option(text, "--chaining")).toContain("--no-chaining");
     expect(option(text, "--owner-suggestions")).toContain(
       "owner-suggestions.json",
     );
@@ -212,10 +281,12 @@ describe("CLI help", () => {
     expect(format).not.toMatch(/\bmd\b/u);
     if (command[0] === "scan") {
       expect(option(text, "--filter-output")).toBe("");
+    } else {
+      expect(option(text, "--filter-output")).toContain("<keys>");
     }
   });
 
-  test.each(["validate", "login", "logout"])(
+  test.each(["login", "logout"])(
     "%s does not promise unsupported JSON command output",
     async (command) => {
       const text = await help([command, "--help"]);
@@ -226,8 +297,21 @@ describe("CLI help", () => {
     },
   );
 
-  test("documents optional validation context and structured output", async () => {
+  test("documents investigation inputs, optional validation context and structured output", async () => {
     const text = await help(["validate", "--help"]);
+    for (const flag of [
+      "--package",
+      "--sources",
+      "--sinks",
+      "--progress-events",
+      "--report-file",
+      "--json",
+    ]) {
+      expect(option(text, flag)).not.toBe("");
+    }
+    expect(option(text, "--format")).toMatch(/\bjson\b/u);
+    expect(text).not.toContain("exploitability check");
+    expect(text).not.toContain("--vuln-description");
     expect(option(text, "--context")).toContain("<text>");
     expect(option(text, "--context-file")).toContain("<file>");
     expect(option(text, "--knowledge-base")).toContain("<path>");
@@ -244,6 +328,7 @@ describe("CLI help", () => {
     expect(text).toContain("threatmodel.md");
     expect(option(text, "--export-format")).toContain("<format>");
     expect(option(text, "--export-format")).toContain("sarif");
+    expect(option(text, "--export-format")).toContain("html");
     expect(text).toContain("--avit-template <file>");
     for (const flag of [
       "--format",
@@ -262,7 +347,7 @@ describe("CLI help", () => {
         properties: {
           artifact: { enum: ["findings", "threat-model"], default: "findings" },
           exportFormat: {
-            enum: ["csv", "json", "sarif", "md", "servicenow-avit"],
+            enum: ["csv", "html", "json", "sarif", "md", "servicenow-avit"],
           },
         },
       },
@@ -602,27 +687,24 @@ describe("CLI help", () => {
   });
 });
 
-test("HTML is a file format only on commands that produce an exploitability report", async () => {
-  const deps = dependencies({
-    environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-  });
+test("HTML is a file format only on commands that produce a validation report", async () => {
+  const deps = dependencies();
   const invoke = (code: number, args: string[]) =>
     expectCliExit(code, args, deps);
-  for (const path of [["check"], ["run", "finalize"]]) {
-    const result = await invoke(0, ["exploitability", ...path, "--help"]);
+  for (const path of [
+    ["validate"],
+    ["exploitability", "check"],
+    ["validate", "session", "finalize"],
+  ]) {
+    const result = await invoke(0, [...path, "--help"]);
     expect(option(result.stdout, "--format")).toContain("html");
-    const invalid = await invoke(2, [
-      "exploitability",
-      ...path,
-      "--format",
-      "pdf",
-    ]);
+    const invalid = await invoke(2, [...path, "--format", "pdf"]);
     expect(invalid.stderr).toContain("html");
     expect(option(result.stdout, "--report-file")).toContain(
-      "exploitability_report_<timestamp>.html",
+      "validation_report_<timestamp>.html",
     );
   }
-  for (const path of [["info"], ["exploitability", "run", "init"]]) {
+  for (const path of [["info"], ["validate", "session", "init"]]) {
     const result = await invoke(0, [...path, "--help"]);
     expect(option(result.stdout, "--format")).not.toContain("html");
     expect((await invoke(2, [...path, "--format=html"])).stderr).toContain(

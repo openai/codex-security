@@ -7,6 +7,7 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
+import { MAX_GRAPH_RESPONSE_BYTES } from "../src/dependency-trace/graph.ts";
 import type { TraceEvidence } from "../src/dependency-trace/types.ts";
 import { importSource } from "./import-module.ts";
 import {
@@ -57,6 +58,7 @@ const saveRequest = {
   max_hops: 0,
   time_budget_ms: 60000,
 };
+const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
 const hits = (r: Trace) =>
   r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
 
@@ -139,8 +141,8 @@ test(
       { path: "examples/helper.py", excludedBy: "examples" },
     ]);
     assert.equal(
-      boundTraceResponse(second).coverage.discovery_omissions,
-      undefined,
+      "discovery_omissions" in boundTraceResponse(second).coverage,
+      false,
     );
   },
 );
@@ -251,6 +253,25 @@ test(
     assert.deepEqual(hit?.evidence[0].lines, [3]);
   },
 );
+
+test("dependency tools preserve whitespace in exact checkout names", async (t) => {
+  const project = " app";
+  const path = project + "/package.json";
+  const { session: create } = await fixture(t, {
+    [path]: '{"dependencies":{"example":"1"}}',
+    "app/package.json": "{}",
+  });
+  const session = await create(true);
+  const request = { ...search, source_only: true };
+  for (const scope of [{ files: [path] }, { paths: [project] }]) {
+    const result = await run(session, { ...request, ...scope });
+    assert.deepEqual(hits(result), [path]);
+  }
+  const queued = await session.call(resolve, { paths: [path], project });
+  assert.deepEqual(queued.service_resolution.paths, [path]);
+  const lookup = await session.call(query, { node: path });
+  assert.equal(lookup.service_lookup, "pending");
+});
 
 test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
   const { checkout, session: create } = await fixture(t);
@@ -419,7 +440,6 @@ test("only host catalog results settle requested service lookups", async (t) => 
     "README.md": "example",
   });
   const session = await create(true);
-  const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
   const raw = await session.call("trace-code", search);
   assert.deepEqual(raw.trace, []);
   assert.deepEqual(raw.textMatches, [
@@ -574,4 +594,22 @@ test("reply grouping merges repeated citations while preserving scoped callers a
       ["app.js", "alias", [3]],
     ],
   );
+});
+
+test("oversized native text keeps its attribution in the bounded response", () => {
+  const result = trace();
+  const text = "x".repeat(MAX_GRAPH_RESPONSE_BYTES);
+  const hit = {
+    source: "app.js",
+    nativeRuleId: "lead",
+    ruleExecutionId: "rule-1",
+  };
+  result.scopes[0].textMatches = [{ ...hit, line: 9, text }];
+  const full = traceResponse(result);
+  const view = boundTraceResponse(full);
+  assert.deepEqual(view.textMatches, [
+    { ...hit, lines: [9], omitted_fields: ["text"] },
+  ]);
+  assert.equal(view.truncated, true);
+  assert.equal(full.textMatches[0].text, text);
 });

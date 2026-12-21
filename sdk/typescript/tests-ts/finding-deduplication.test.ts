@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import type {
   FindingNeighborhood,
   FindingSourceSnapshot,
@@ -22,15 +22,12 @@ import {
   deduplicateScanDirectoryInternal,
   deduplicateScanInternal,
 } from "../src/deduplication/scan.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { readJson } from "./support/json.js";
+import { legacyFindings } from "./plugin-root.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await legacyFindings();
 function entry(index: number): Finding {
   return {
     ...structuredClone(document.findings[0]!),
@@ -72,11 +69,11 @@ function merge(finding: Finding) {
   };
 }
 
-function ids(findings: readonly Finding[]) {
+function ids(findings: readonly Pick<Finding, "findingId">[]) {
   return findings.map((finding) => finding.findingId);
 }
 function screening(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   nominate: (a: string, b: string) => boolean = () => true,
 ) {
   const [anchor, ...neighbors] = ids(findings);
@@ -243,8 +240,11 @@ test("only selected anchors are screened, including one selected twice and an is
   const screen = mock(async (values: readonly Finding[]) => screening(values));
   const service = new FindingDeduplicator(
     {
-      potentialDuplicates: (id: string) =>
-        candidates(id === "d" ? [alone] : connected).potentialDuplicates(id),
+      // A service can include the requested finding in its search results.
+      potentialDuplicates: async (id: string) => ({
+        finding: id === "d" ? alone : connected[1]!,
+        potentialDuplicates: id === "d" ? [alone] : connected,
+      }),
     },
     { screen, reviewPair: async () => recommend },
   );

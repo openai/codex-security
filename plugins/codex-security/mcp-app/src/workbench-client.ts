@@ -1,20 +1,21 @@
+import { commands, type PayloadCommand } from "./workbench/cli-options.js";
 import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
 import {
-  missingPythonHelperMessage,
-  resolvePythonCommand,
-} from "./python_command.js";
-import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
-import { resolvedPathText } from "./helpers/helper-files.js";
+  unsupportedWorkbenchResponse,
+  type WorkbenchFields,
+} from "./workbench-arguments.js";
+import { preserveProfilePaths } from "./helpers/helper-files.js";
+import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
-// Use MCP's native environment lookup in both source and packaged builds.
-import { codexSecurityStateDirectory } from "./standalone-validation.js";
+import { environmentValue } from "./helpers/helper-files.js";
+import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
 const execFileAsync = promisify(execFile);
-const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
+const configuredScanRoot = environmentValue("CODEX_SECURITY_SCAN_ROOT");
 // A padded absolute or home-relative override must keep its original base.
 const CONFIGURED_SCAN_ROOT =
   process.platform !== "win32" &&
@@ -34,27 +35,13 @@ export async function scanRoot(): Promise<string> {
 }
 
 async function resolveScanRoot(): Promise<string> {
-  const windows = process.platform === "win32";
-  const home = windows ? process.env.USERPROFILE : process.env.HOME;
-  const override = CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR;
-  const base = override || process.env.CODEX_HOME || home;
-  // The workbench expands relative paths from PLUGIN_ROOT and follows links
-  // before '..'. Only handle normalized local absolute paths here.
-  if (
-    base &&
-    resolve(base) === base &&
-    !base.startsWith("\\") &&
-    usesLoadedWorkbench()
-  ) {
-    try {
-      const path = override || codexSecurityStateDirectory();
-      // Windows non-strict realpath cannot follow a dangling junction.
-      const directory = resolvedPathText(path, windows);
-      return CONFIGURED_SCAN_ROOT ? directory : join(directory, "scans");
-    } catch {
-      // Python allows blocked persistent roots when preparing temporary storage.
-    }
-  }
+  if (usesLoadedWorkbench())
+    return CONFIGURED_SCAN_ROOT
+      ? canonicalScanRoot(CONFIGURED_SCAN_ROOT, true, PLUGIN_ROOT)
+      : join(statePath(PLUGIN_ROOT).stateDirectory, "scans");
+  // An alternate workbench receives Unicode arguments over JSON.
+  if (CONFIGURED_SCAN_ROOT && !CONFIGURED_SCAN_ROOT.isWellFormed())
+    return CONFIGURED_SCAN_ROOT;
   const result = await runWorkbench([
     "resolve-scan-root",
     ...(CONFIGURED_SCAN_ROOT ? [`--scan-root=${CONFIGURED_SCAN_ROOT}`] : []),
@@ -64,28 +51,55 @@ async function resolveScanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
-interface WorkbenchOptions {
-  isolatedPython?: boolean;
-  signal?: AbortSignal;
+export async function savedScanCommand(
+  command: PayloadCommand,
+  fields: WorkbenchFields,
+  stdin?: string | Buffer,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  if (!usesLoadedWorkbench()) {
+    const [args, context] = workbenchRequest(command, fields);
+    return runWorkbench(args, context ?? stdin, { signal });
+  }
+  const { stateDirectory } = statePath(PLUGIN_ROOT);
+  if (!stateDirectory.isWellFormed())
+    throw new Error(
+      "The workbench state directory must resolve to a UTF-8 path.",
+    );
+  // Keep SQLite waits off the MCP event loop. Stdin preserves embedded NULs.
+  const input = JSON.stringify(
+    {
+      stateDirectory,
+      payload:
+        command === "set-finding-remediation" &&
+        fields.patchStdin &&
+        stdin !== undefined
+          ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
+          : fields,
+    },
+    (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
+  );
+  return executeWorkbench(command, input, signal);
 }
 
 export async function runWorkbench(
   args: string[],
   input?: string | Buffer,
-  options: WorkbenchOptions = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<JsonObject> {
-  const pythonCommand = await resolvePythonCommand({
-    workingDirectory: PLUGIN_ROOT,
-  });
-  try {
-    return await executeWorkbench(pythonCommand, args, input, options);
-  } catch (error) {
-    const message =
-      missingPythonHelperMessage(error, pythonCommand) ??
-      workbenchExitMessage(error, args[0]);
-    if (message) throw new Error(message, { cause: error });
-    throw error;
-  }
+  const { stateDirectory, configuredState } = statePath(PLUGIN_ROOT);
+  return executeWorkbench(
+    args,
+    JSON.stringify({
+      stateDirectory,
+      configuredState,
+      args: args.map((argument) => argument.toWellFormed()),
+      ...(Buffer.isBuffer(input)
+        ? { inputBase64: input.toString("base64") }
+        : { input }),
+    }),
+    options.signal,
+  );
 }
 
 function workbenchExitMessage(error: unknown, command: string) {
@@ -100,76 +114,54 @@ function workbenchExitMessage(error: unknown, command: string) {
     return `${operation} exited with code ${error.code}.`;
 }
 
-function workbenchTimeout(args: string[]): number {
-  const contextHandoff =
-    args[0] === "mark-handoff-delivered" && args.includes("--return-context");
-  const longRunningCommand = [
-    "begin-deep-scan",
-    "cancel-scan",
-    "fail-scan",
-    "record-deep-scan-iteration",
-    "complete-scan",
-    "export-findings",
-    "finish-deep-scan",
-    "finding-issues",
-    "get-scan",
-    "get-deep-scan",
-    "get-workspace",
-    "inspect-setup",
-    "list-findings",
-    "prepare-scan-draft",
-    "preserve-scan-results",
-    "recover-scan-results",
-    "request-finding-remediation",
-    "request-finding-remediation-action",
-    "save-workspace",
-    "set-finding-triage",
-    "set-finding-remediation",
-    "start-headless-standard-scan",
-    "start-prompt-only-scan",
-    "start-scan",
-    "upsert-deep-scan-worker",
-  ].includes(args[0] ?? "");
+function workbenchTimeout(command: string, returnsContext: boolean): number {
+  const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
+  const longRunningCommand =
+    Object.hasOwn(commands, command) && commands[command].longRunning;
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
 async function executeWorkbench(
-  pythonCommand: string,
-  args: string[],
-  input?: string | Buffer,
-  options: WorkbenchOptions = {},
+  request: PayloadCommand | string[],
+  input: string,
+  signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const timeout = workbenchTimeout(args);
+  const native = typeof request === "string";
+  const command = native ? request : request[0];
+  const timeout = workbenchTimeout(
+    command,
+    native || request.includes("--return-context"),
+  );
+  const env = {
+    ...process.env,
+    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
+    // The coordinator can outlive a plugin update. Use its compiled template.
+    _CODEX_SECURITY_DISCOVERY_DIGEST:
+      command === "upsert-deep-scan-worker"
+        ? (await import("./deep-scan/templates.js")).deepRoleDigests.discovery
+        : undefined,
+  };
+  preserveProfilePaths(env);
   const execution = execFileAsync(
-    pythonCommand,
+    process.execPath,
     [
-      ...(options.isolatedPython ? ["-I", "-X", "utf8"] : []),
-      "-B",
-      "-c",
-      WORKBENCH_PYTHON,
-      workbenchScriptPath(),
+      "--disable-warning=ExperimentalWarning",
+      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+      native ? request : "workbench-cli",
     ],
     {
       cwd: PLUGIN_ROOT,
       windowsHide: true,
-      env: {
-        ...process.env,
-        CODEX_MCP_NODE_PATH:
-          process.env.CODEX_MCP_NODE_PATH || process.execPath,
-      },
+      env,
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
-      signal: options.signal,
+      signal,
     },
   );
   execution.child.stdin!.on("error", () => {
     // The workbench may exit before consuming stdin; surface its process error.
   });
-  // Match native argv's UTF-8 encoding while framing NUL separately from stdin.
-  execution.child.stdin!.write(
-    `${JSON.stringify(args.map((argument) => argument.toWellFormed()))}\n`,
-  );
   execution.child.stdin!.end(input);
   const { stdout } = await execution.catch((error: unknown) => {
     if (
@@ -180,19 +172,21 @@ async function executeWorkbench(
       error.signal === "SIGTERM"
     ) {
       throw new Error(
-        `Codex Security workbench ${args[0]} timed out after ${timeout / 1000} seconds: ${error.message}`,
+        `Codex Security workbench ${command} timed out after ${timeout / 1000} seconds: ${error.message}`,
         { cause: error },
       );
     }
+    const message = workbenchExitMessage(error, command);
+    if (message) throw new Error(message, { cause: error });
     throw error;
   });
   const result = JSON.parse(stdout) as unknown;
   if (!isRecord(result)) {
     throw new Error("Codex Security workbench helper returned invalid JSON.");
   }
+  if (unsupportedWorkbenchResponse(result))
+    throw new Error(
+      "The Codex Security workbench does not support this operation on the saved state.",
+    );
   return result;
-}
-
-function workbenchScriptPath(): string {
-  return join(PLUGIN_ROOT, "scripts", "workbench_db.py");
 }

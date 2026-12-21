@@ -1,5 +1,10 @@
 import { continuumAssessmentVersion } from "../src/standalone-validation.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  helpersPath,
+  installedPlugin as pluginRoot,
+  serverPath,
+} from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { gitText } from "../scripts/git.mjs";
@@ -11,7 +16,6 @@ import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  chmod,
   mkdir,
   readFile,
   realpath,
@@ -49,10 +53,6 @@ const sdkRoot = path.resolve(mcpAppRoot, "../../../sdk/typescript");
 const includesSdkValidation =
   existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
   existsSync(path.join(sdkRoot, "node_modules"));
-const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.join(sdkRoot, "_bundled_plugin");
-const serverPath = path.join(pluginRoot, "mcp", "server.mjs");
 
 const windows = process.platform === "win32";
 const startDeep = "start_codex_security_deep_scan";
@@ -212,6 +212,7 @@ async function recordDraft(
   const primary = {
     ...finding("reflected", "src/a.py"),
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     remediationTests: remediationCriteria,
   };
   const secondary = {
@@ -269,9 +270,6 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "AWS_CONTAINER_CREDENTIALS_FULL_URI",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN",
       "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-      "PYTHON",
-      "PYTHONUTF8",
-      "CODEX_SECURITY_PYTHON_COMMAND",
       "CODEX_SECURITY_GIT",
       "CODEX_SECURITY_KNOWLEDGE_BASE",
       "CODEX_SECURITY_EXCLUDE_PATHS",
@@ -403,8 +401,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const field of ["query", "limit", "offset"])
       assert.ok(fields(name)[field], name + "." + field);
   }
-  for (const name of [listGlobalFindings, listFindings])
+  for (const name of [listGlobalFindings, listFindings, triage])
     assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
+  assert.deepEqual(fields(triage).closeReason.enum, [
+    "already_fixed",
+    "wont_fix",
+    "false_positive",
+  ]);
   assert.deepEqual(fields(listScans).status.enum, [
     "running",
     "complete",
@@ -760,7 +763,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   assert.equal(log.data.error.stack, undefined);
   assert.ok(!JSON.stringify(log.data).includes(choice.question));
 });
-test("the packaged launcher starts without a system runtime and finds Python installed later", async (t) => {
+test("the packaged launcher starts with only its managed Node runtime", async (t) => {
   const { root: emptyPath, connect } = await fixture(t);
   const launcherPath = path.join(
     pluginRoot,
@@ -798,8 +801,6 @@ test("the packaged launcher starts without a system runtime and finds Python ins
       CODEX_ELECTRON_RESOURCES_PATH: undefined,
       CODEX_MCP_NODE_PATH: windows ? process.execPath : undefined,
       CODEX_SECURITY_TEST_NODE: process.execPath,
-      PYTHON: undefined,
-      CODEX_SECURITY_PYTHON_COMMAND: undefined,
       PATH: emptyPath,
       XDG_CACHE_HOME: emptyPath,
     },
@@ -814,50 +815,130 @@ test("the packaged launcher starts without a system runtime and finds Python ins
     await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
     "bundled",
   );
-  const bundledPythonPath = path.join(
-    emptyPath,
-    "codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
-  );
-  await mkdir(path.dirname(bundledPythonPath), { recursive: true });
-  await writeFile(
-    bundledPythonPath,
-    "#!/bin/sh\necho late-managed-python >&2\nexit 1\n",
-    { mode: 0o755 },
-  );
-  await server.reject(
-    "inspect_codex_security_target",
-    { targetPath: emptyPath },
-    /late-managed-python/,
+  assert.deepEqual(
+    await server.read(
+      continuationQuestion.name,
+      continuationQuestion.arguments,
+    ),
+    { status: "unavailable" },
   );
 });
 
-test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
-  const { root, connect } = await fixture(t);
-  const python = path.join(root, "python");
-  const server = await connect({
-    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
+test("the bundled app lists, renames and updates a saved scan with an empty PATH", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const command = "rename_codex_security_scan";
+  const scanId = randomUUID();
+  const env = {
+    PATH: "",
+  };
+  await mkdir(stateDir);
+  const server = await connect({ env });
+  assert.deepEqual(await server.read(listScans), { scans: [] });
+  assert.deepEqual((await server.read(listRepositories)).repositories, []);
+  assert.deepEqual((await server.read(listGlobalFindings)).findings, []);
+  await server.reject(
+    command,
+    { scanId, name: "" },
+    /^Codex Security scan not found\.$/,
+  );
+  withDatabase(stateDir, (db) => {
+    db.exec(
+      "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','created','updated')",
+    );
+    db.prepare(
+      `
+      INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode,
+                         scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'w', '/repo', 'r', '.', 'standard', '/scan', 'complete',
+              'reporting', 'started', 'created', 'updated')
+    `,
+    ).run(scanId);
+    db.prepare(
+      "INSERT INTO scan_progress(scan_id,updated_at) VALUES (?, 'updated')",
+    ).run(scanId);
   });
+  const renamed = await server.call(command, {
+    scanId,
+    name: "--audit=λ\0\ud800\u0085",
+  });
+  const name = "--audit=λ\0\ufffd";
+  assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
+  assert.deepEqual(renamed.structuredContent, { scanId, name });
+  const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.scans[0].name, name);
+  assert.deepEqual(
+    (await server.read(listFindings, { scanId })).findingsPage.findings,
+    [],
+  );
+  const matches = await server.read(listScans, {
+    query: "--AUDIT=Λ",
+    sort: "name_asc",
+    limit: 1,
+  });
+  assert.deepEqual(matches, page);
+  await server.reject(
+    command,
+    { scanId, name: "\u001c " },
+    /^Scan name cannot be empty\.$/,
+  );
+  const alternate = await connect({
+    env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
+  });
+  await alternate.reject(
+    command,
+    { scanId, name: "other" },
+    /Cannot find module.*helpers\.mjs/i,
+  );
+  await alternate.reject(listScans, {}, /Cannot find module.*helpers\.mjs/i);
+  const handoffClaimToken = randomUUID();
+  withDatabase(stateDir, (db) => {
+    db.prepare(
+      "UPDATE scans SET status='running', phase='preflight', handoff_claim_token=? WHERE id=?",
+    ).run(handoffClaimToken, scanId);
+  });
+  const progress = { scanId, handoffClaimToken, phase: "discovery" };
+  await alternate.reject(
+    updateProgress,
+    progress,
+    /Cannot find module.*helpers\.mjs/i,
+  );
+  assert.equal(
+    (await server.read(updateProgress, progress)).scan.progress.phase,
+    "discovery",
+  );
+  withDatabase(stateDir, (db) => {
+    const row = db
+      .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
+      .get(scanId);
+    assert.equal(row?.bytes, Buffer.from(name).toString("hex").toUpperCase());
+  });
+});
+
+test("missing or broken helpers report their cause and a broken stdin pipe is recoverable", async (t) => {
+  const { root, connect } = await fixture(t);
+  const helper = path.join(root, "mcp/helpers.mjs");
+  await mkdir(path.dirname(helper), { recursive: true });
+  const server = await connect({ env: { CODEX_SECURITY_PLUGIN_ROOT: root } });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
-      "inspect_codex_security_target",
-      { targetPath: root },
+      "inspect_codex_security_setup",
+      {
+        targetPath: root,
+        scope: ".",
+        mode: "diff",
+        diffTarget: { kind: "working_tree" },
+      },
       pattern,
     );
     return result.content[0].text;
   };
-  const missingText = await inspect(/ENOENT/);
-  assert.ok(missingText.includes(`spawn ${python} ENOENT`), missingText);
-  assert.match(missingText, /could not start its Python 3 helper/);
-  assert.match(missingText, /bundled Python runtime/);
-  assert.match(missingText, /set the PYTHON environment variable/);
-
-  if (!windows) {
-    await writeFile(python, "#!/bin/sh\nexit 43\n", { mode: 0o600 });
-    const deniedText = await inspect(/EACCES/);
-    assert.ok(deniedText.includes(`spawn ${python} EACCES`), deniedText);
-    assert.doesNotMatch(deniedText, /Reinstall or update/);
-
-    await chmod(python, 0o755);
+  const missingText = await inspect(/Cannot find module/i);
+  assert.match(missingText, /helpers\.mjs/);
+  await writeFile(helper, 'throw new Error("Synthetic helper failure")');
+  await inspect(/Synthetic helper failure/);
+  {
+    await writeFile(helper, "process.exit(43);");
     await server.reject(
       updateContext,
       { scanId: randomUUID(), userContext: "x".repeat(2 * 1024 * 1024) },
@@ -867,6 +948,97 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
     await server.listTools();
   }
 });
+
+test(
+  "the bundled app inspects and submits setup with an empty PATH",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, stateDir, repository, connect } = await fixture(t);
+    const targetPath = await repository();
+    const server = await connect({
+      env: {
+        CODEX_SECURITY_GIT: "/usr/bin/git",
+        PATH: "",
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "settings.toml"),
+      },
+    });
+    const { target } = await server.read("inspect_codex_security_target", {
+      targetPath,
+    });
+    assert.equal(target.targetPath, targetPath);
+    const setup = { targetPath, mode: "deep", scope: "." };
+    await writeFile(
+      path.join(root, "settings.toml"),
+      "[deep_scan]\nsubagents = 0\n",
+    );
+    const inspected = await server.read("inspect_codex_security_setup", setup);
+    assert.equal(inspected.setup.deepScanConfig.sources.workers, "default");
+    assert.equal(inspected.setup.deepScanConfig.sources.subagents, "legacy");
+    assert.equal(inspected.setup.deepScanConfig.settings.subagents, 0);
+    const checkout = await repository("git");
+    const git = (...args: string[]) =>
+      execFileSync("/usr/bin/git", args, { cwd: checkout });
+    git("init", "-q");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qm",
+      "initial",
+    );
+    const diff = await server.read("inspect_codex_security_setup", {
+      targetPath: checkout,
+      mode: "diff",
+      scope: ".",
+      diffTarget: { kind: "working_tree" },
+    });
+    assert.match(
+      diff.setup.diffTarget.contentDigest,
+      /^codex-security-snapshot/,
+    );
+    await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
+      code: "ENOENT",
+    });
+    const userContext = "--data\nprivate context";
+    const { workspace } = await server.read(
+      openWorkspace,
+      { targetPath, userContext },
+      owner,
+    );
+    assert.equal(workspace.userContext, userContext);
+    const session = { sessionId: workspace.id };
+    const saved = await server.read(submitSetup, {
+      ...setup,
+      ...session,
+      userContext,
+    });
+    assert.deepEqual(
+      saved.workspace.deepScanConfig,
+      inspected.setup.deepScanConfig,
+    );
+    assert.deepEqual(
+      (await server.read(openWorkspace, session, owner)).workspace,
+      saved.workspace,
+    );
+    const pending = await server.read(
+      "start_codex_security_scan",
+      session,
+      owner,
+    );
+    assert.equal(pending.workspace.results.handoffStatus, "pending");
+    const args = { targetPath, userContext };
+    const started = await server.read(startStandard, args, other);
+    assert.equal(started.startDisposition, "created");
+    const joined = await server.read(startStandard, args, other);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.scanId, started.scanId);
+    assert.equal(joined.handoffClaimToken, started.handoffClaimToken);
+  },
+);
 
 test("workspace setup, prompt launch and inventory preserve literal scope and target paths", async (t) => {
   const { root, connect } = await fixture(t);
@@ -885,10 +1057,10 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   for (const name of new Set([scope, "-sub", " component", "component"])) {
     await mkdir(path.join(targetPath, name));
-    await writeFile(path.join(targetPath, name, "source.py"), "pass\n");
+    await writeFile(path.join(targetPath, name, "source.py"), "export {};\n");
   }
   await writeFile(path.join(targetPath, "SECURITY.md"), "Review this scope.");
-  await writeFile(path.join(targetPath, "outside.py"), "pass\n");
+  await writeFile(path.join(targetPath, "outside.py"), "export {};\n");
   const userContext = "--data\nUnicode Ä 日本語";
   const inspected = await server.read("inspect_codex_security_target", {
     targetPath: windows ? targetPath : alias,
@@ -949,7 +1121,7 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   const inventoryPath = path.join(root, "in_scope_files.txt");
   execFileSync(process.execPath, [
-    path.join(pluginRoot, "mcp", "helpers.mjs"),
+    helpersPath,
     "generate-in-scope-files",
     "--repo",
     canonicalTarget,
@@ -1892,6 +2064,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     generationRequest.actionToken,
   );
   assert.equal(original.continuumAssessment, undefined);
+  assert.equal(original.validationAssessments, undefined);
   assert.deepEqual(original.remediationTests, remediationCriteria);
   const modelAssessment = {
     itemId: occurrenceId,
@@ -1926,7 +2099,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   ]);
   assert.deepEqual(scoped.scan.findings, [
     includesSdkValidation
-      ? { ...original, continuumAssessment: modelAssessment }
+      ? { ...original, validationAssessments: [modelAssessment] }
       : original,
   ]);
   await reject(
@@ -1982,7 +2155,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const apply = await next("apply", 2);
   const assigned = (await context(apply)).scan.findings[0];
   assert.equal(assigned.triage.status, "open");
-  assert.equal(assigned.continuumAssessment, undefined);
+  assert.equal(assigned.validationAssessments, undefined);
   assert.equal(assigned.remediationState.patch, remediationPatch);
   const marked = await change(
     "mark_codex_security_finding_remediation_delivered",
@@ -2026,9 +2199,9 @@ test("remediation grants one finding, exposes trusted assessment only for genera
 
   const refreshed = (await context(verify)).scan.findings[0];
   assert.deepEqual(
-    refreshed.continuumAssessment,
+    refreshed.validationAssessments,
     includesSdkValidation
-      ? { ...modelAssessment, freshness: { stale: true } }
+      ? [{ ...modelAssessment, freshness: { stale: true } }]
       : undefined,
   );
   assert.deepEqual(refreshed.remediationTests, remediationCriteria);

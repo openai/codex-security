@@ -317,11 +317,7 @@ test.each(["stat", "readFile"] as const)(
     const nextPath = join(fixture.repository, secret.detections[0]!.file);
     using next = spyOn(fs, method === "stat" ? "readFile" : "stat");
     await expectLookupCancellation(method, path, controller, () =>
-      prepareNormalizedLocalImport(
-        findings,
-        { ...source, repository: fixture.repository },
-        { environment: fixture.environment, signal: controller.signal },
-      ),
+      fixture.prepareNormalized(findings, { signal: controller.signal }),
     );
     const unexpected = method === "stat" ? path : nextPath;
     expect(next.mock.calls.map(([file]) => file)).not.toContain(unexpected);

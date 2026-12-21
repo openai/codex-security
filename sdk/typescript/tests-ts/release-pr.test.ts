@@ -25,6 +25,7 @@ const actionPackagePath = "github-action/package.json";
 const actionLockPath = "github-action/package-lock.json";
 const citationPath = "CITATION.cff";
 const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
+const azurePipelinePath = "examples/azure-pipelines/azure-pipelines.yml";
 const notesPath = ".github/release-notes.md";
 type Sleep = (ms: number) => Promise<void>;
 type Proposal = {
@@ -82,6 +83,7 @@ function releaseMetadata(
     [actionLockPath]: JSON.stringify(lock, null, 2) + "\n",
     [runtimePath]: '{"dependencies":{"@openai/codex-security":"0.1.23"}}',
     [exampleWorkflowPath]: exampleWorkflowText(version, name),
+    [azurePipelinePath]: `variables:\n  codexSecurityVersion: "${version}" # CLI\n`,
     [citationPath]: `cff-version: 1.2.0\ntitle: ${name}\nversion: "${version}" # Software release\nreferences:\n  - version: "0.1.23"\n`,
   };
 }
@@ -776,22 +778,23 @@ describe("pre-1.0 release policy", () => {
     );
   });
 
-  test("updates only the CLI version pin in the shipped workflow", () => {
+  test.each([
+    [exampleWorkflowPath, "exampleWorkflowText", "CODEX_SECURITY_VERSION"],
+    [azurePipelinePath, "azurePipelineText", "codexSecurityVersion"],
+  ])("updates only the CLI version pin in %s", (path, field, key) => {
     const source = readFileSync(
-      new URL(`../../../${exampleWorkflowPath}`, import.meta.url),
+      new URL(`../../../${path}`, import.meta.url),
       "utf8",
     );
     const plan = createReleasePlan({
       ...history([change("fix: repair output")]),
-      exampleWorkflowText: source,
+      [field]: source,
     });
-    const pin = 'CODEX_SECURITY_VERSION: "0.1.24"';
-    const workflow = (plan.files as Record<string, string>)[
-      exampleWorkflowPath
-    ];
+    const pin = `${key}: "0.1.24"`;
+    const workflow = (plan.files as Record<string, string>)[path];
     expect(workflow).toContain(pin);
     expect(workflow).toBe(
-      source.replace(/CODEX_SECURITY_VERSION: "[^"]+"/u, pin),
+      source.replace(new RegExp(`${key}: "[^"]+"`, "u"), pin),
     );
   });
 
@@ -1380,6 +1383,7 @@ describe("release proposal pauses", () => {
       "example edits",
     ],
     [exampleWorkflowPath, null, "example edits"],
+    [azurePipelinePath, null, "example edits"],
   ] as const)(
     "pauses when a maintainer changes %s beyond its generated pin (%#)",
     async (path, text, reason) => {

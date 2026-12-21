@@ -1,9 +1,11 @@
+import { nodeErrorCode } from "./record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
 import {
   CodexSecurityError,
@@ -41,14 +43,17 @@ export const OPENAI_KEY_VARIABLES: readonly string[] = [
   "CODEX_API_KEY",
 ];
 
-/** @internal */
-export function withoutOpenAiApiKeys<Value>(
+/** @internal Copy the environment without OpenAI keys or the selected provider key. */
+export function withoutProviderKeys<Value>(
   environment: Record<string, Value>,
+  providerEnvKey?: string,
 ): Record<string, Value> {
+  const providerKey = providerEnvKey?.toUpperCase();
   return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) => !OPENAI_KEY_VARIABLES.includes(name.toUpperCase()),
-    ),
+    Object.entries(environment).filter(([name]) => {
+      const key = name.toUpperCase();
+      return key !== providerKey && !OPENAI_KEY_VARIABLES.includes(key);
+    }),
   );
 }
 
@@ -97,7 +102,7 @@ export async function readCodexHomeConfig(
     ) as JsonObject;
   } catch (error) {
     signal?.throwIfAborted();
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new CodexSecurityError(
       `Could not read the configured Codex provider from ${path}: ${errorMessage(error)}`,
       { cause: error },
@@ -145,7 +150,7 @@ export class CodexLoginHandle {
       executablePathForSpawn(command.command),
       [...(command.args ?? []), ...args],
       {
-        env: environment,
+        env: definedEnvironment(environment),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },
@@ -381,11 +386,14 @@ export async function prepareLoginConfig(
 }
 
 /** @internal Shared login recovery guidance for model commands. */
-export const NO_CREDENTIALS_MESSAGE =
-  "No credentials were found. Run 'codex-security login'. On a remote or headless " +
-  "machine, use 'codex-security login --device-auth' if your workspace allows it. " +
-  "If device auth is disabled, see 'codex-security login --help' for browser login over SSH. " +
-  "For CI, set OPENAI_API_KEY or CODEX_API_KEY.";
+export function noCredentialsMessage(cliName: string) {
+  return (
+    `No credentials were found. Run '${cliName} login'. On a remote or headless ` +
+    `machine, use '${cliName} login --device-auth' if your workspace allows it. ` +
+    `If device auth is disabled, see '${cliName} login --help' for browser login over SSH. ` +
+    "For CI, set OPENAI_API_KEY or CODEX_API_KEY."
+  );
+}
 
 function preferredAuthUrl(value: string): string | null {
   for (const match of plainTerminalText(value).matchAll(

@@ -1,25 +1,25 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
 import { addTokenUsage } from "../src/cost.js";
-import { dependencyTokenUsageSchema } from "../src/exploitability/reachability.js";
+import { dependencyTokenUsageSchema } from "../src/validation/reachability.js";
 import type { ScanTokenUsage } from "../src/cost-model.js";
 import {
   createDependencyCoordinatorSession,
   type DependencyCoordinatorRecovery,
   dependencyCoordinatorPermissionsMatch,
-} from "../src/exploitability/analyzers/repository/coordinator.js";
+} from "../src/validation/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
   createDependencyEvidenceCapture,
   isCommandEvidence,
   type DependencyEvidenceRecord,
-} from "../src/exploitability/evidence-sources.js";
-import { createDependencyLinkedResourceCapture } from "../src/exploitability/linked-resources.js";
+} from "../src/validation/evidence-sources.js";
+import { createDependencyLinkedResourceCapture } from "../src/validation/linked-resources.js";
 import {
   evidencePreviews,
   evidencePage,
-} from "../src/exploitability/investigation-session.js";
+} from "../src/validation/investigation-session.js";
 
 const profile = {
   filesystem: { ":root": "read" },

@@ -1,4 +1,5 @@
 // Add the verified scanner payload to apko's single-platform SPDX document.
+import { archiveChecksum, INSTALL, SCANNER } from "./payload/metadata.mts";
 import { hash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path/posix";
@@ -51,14 +52,6 @@ function library(item: unknown, licenseDeclared: string, purl?: string) {
   return { name, versionInfo, licenseDeclared, externalRefs: [reference] };
 }
 
-function archiveChecksum(integrity: string) {
-  const digest = Buffer.from(integrity.slice("sha512-".length), "base64");
-  const canonical = `sha512-${digest.toString("base64")}`;
-  if (digest.length !== 64 || integrity !== canonical)
-    throw new Error("Missing or invalid integrity");
-  return { algorithm: "SHA512", checksumValue: digest.toString("hex") };
-}
-
 function enrich(sbom: Sbom, components: Components) {
   const images = sbom.packages.filter((pkg) =>
     sbom.documentDescribes.includes(stringField(pkg, "SPDXID")),
@@ -72,7 +65,7 @@ function enrich(sbom: Sbom, components: Components) {
   );
   if (apks.length !== 1) throw new Error("Expected one local scanner APK");
   const apkId = apks[0]!.SPDXID;
-  const install = "/usr/lib/codex-security";
+  const install = "/" + INSTALL;
   const defaults = { filesAnalyzed: false, downloadLocation: "NOASSERTION" };
 
   function add(parentId: string | undefined, pkg: Package) {
@@ -100,7 +93,7 @@ function enrich(sbom: Sbom, components: Components) {
     npmIds.set(path, id);
   }
 
-  const scanner = npmIds.get(`${install}/node_modules/@openai/codex-security`);
+  const scanner = npmIds.get(install + "/" + SCANNER);
   const { bundled_tokenizer: tokenizer = [] } = components;
   for (const [i, item] of tokenizer.entries()) {
     const license = stringField(item.licenses[0].license, "id");

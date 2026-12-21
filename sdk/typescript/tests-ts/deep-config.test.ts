@@ -8,10 +8,9 @@ import {
   writeDeepScanConfig,
 } from "../src/deep-config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("deep-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "deep-config-");
 async function fixture(contents?: string) {
   const root = await temporaryDirectory();
   const ambient = join(root, "ambient");
@@ -45,13 +44,16 @@ test("validates positive finite minutes before deciding whether to use Deep mode
       "finite positive number",
     );
   }
+  expect(() =>
+    deepScanOptions({ mode: "deep", maxTimeMinutes: Number.MIN_VALUE }),
+  ).toThrow("maxTimeHours must be a positive number");
   expect(() => deepScanOptions({ mode: "deep", maxTimeMinutes: 0 })).toThrow(
     "finite positive number",
   );
 });
 
 test("Standard minutes accept fractions and large representable deadlines", () => {
-  for (const maxTimeMinutes of [0.5, 1e11]) {
+  for (const maxTimeMinutes of [Number.MIN_VALUE, 0.5, 1e11]) {
     expect(deepScanOptions({ maxTimeMinutes })).toEqual({});
   }
 });
@@ -109,6 +111,16 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
 
+test("does not rewrite malformed UTF-8 in unrelated ambient settings", async () => {
+  const { source } = await fixture();
+  const original = Buffer.from('[other]\nlabel = "café"\n', "latin1");
+  const resolved = await resolveDeepScanConfig({ workers: 2 }, source);
+  await writeFile(source, original);
+  const write = writeDeepScanConfig(source, resolved);
+  await expect(write).rejects.toThrow(`UTF-8: ${source}`);
+  expect(await readFile(source)).toEqual(original);
+});
+
 test("reports the TOML key and source file for an invalid ambient value", async () => {
   const input = await fixture("[deep_scan]\nstop_after_no_new = 0\n");
   await expect(resolveDeepScanConfig({}, input.source)).rejects.toThrow(
@@ -147,11 +159,31 @@ test("does not write a snapshot when source path resolution fails", async () => 
   await expect(readFile(destination)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+test("integral decimals in TOML preserve exact worker and stopping counts", async () => {
+  const { source } = await fixture(
+    "[deep_scan]\nworkers = 4.0\nsubagents = 2.0\nstop_after_no_new = 3.0\nstop_after_consecutive_errors = 5.0\nmax_discovery_runs = 8.0\n",
+  );
+  expect((await resolveDeepScanConfig({}, source)).settings).toMatchObject({
+    workers: 4,
+    subagents: 2,
+    stopAfterNoNew: 3,
+    stopAfterConsecutiveErrors: 5,
+    maxDiscoveryRuns: 8,
+  });
+});
+
 test.each([
   ["deep_scan = []\n", "TOML table"],
   ["deep_scan = 2026-01-01\n", "TOML table"],
   ["[deep_scan]\nworkers = true\n", "integer"],
-  ["[deep_scan]\nstop_after_consecutive_errors = 0\n", "integer"],
+  ...["0", "1.5", "true", "nan", '"4"'].map((value) => [
+    "[deep_scan]\nstop_after_consecutive_errors = " + value + "\n",
+    "integer",
+  ]),
+  ...["0", "96.5", "true", "nan", '"2"'].map((value) => [
+    "[deep_scan]\nmax_time_hours = " + value + "\n",
+    "no greater than 96",
+  ]),
   ["[deep_scan]\nmax_time_hours = 97\n", "no greater than 96"],
   ["[deep_scan]\nworkres = 2\n", "Unknown"],
   ["[deep_scan\n", "Cannot read"],

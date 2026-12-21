@@ -1,10 +1,10 @@
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import type { ScanProgress } from "../../src/worker-progress.js";
 import { jsonLines } from "./json.js";
-import { runNodePython } from "./python-probe.js";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
-import assert from "node:assert/strict";
 
 export const scanThreadId = "scan-thread";
 export const lowerUuid7Turn = "019f9e4d-b3ba-7000-8000-000000000001";
@@ -19,7 +19,7 @@ export const ownedSdkUsage = {
   reasoning_output_tokens: 0,
   total_tokens: 110,
 };
-export const ownedPythonUsage = {
+export const ownedPluginUsage = {
   inputTokens: 100,
   cachedInputTokens: 0,
   cacheWriteInputTokens: 0,
@@ -227,38 +227,34 @@ export function ownershipRollout(
   ];
 }
 
-export function readPythonRolloutUsage(
+export function readPluginRolloutUsage(
   pluginRoot: string,
   rolloutPath: string,
 ): unknown {
-  const python = Bun.which("python3") ?? Bun.which("python");
-  assert.notEqual(python, null);
-  const probe = [
-    "import json, sys",
-    "from datetime import datetime, timezone",
-    "from pathlib import Path",
-    "sys.path.insert(0, sys.argv[1])",
-    "import workbench_scan_usage",
-    "session = workbench_scan_usage.RolloutSession(sys.argv[3], sys.argv[4], Path(sys.argv[2]))",
-    "usage = workbench_scan_usage._read_rollout_usage(",
-    "    session,",
-    "    started_at=datetime(2026, 7, 26, 12, tzinfo=timezone.utc),",
-    "    completed_at=None,",
-    ")",
-    "print(json.dumps({'usage': usage.tokens, 'warnings': sorted(usage.warnings)}, sort_keys=True))",
-  ].join("\n");
-  const result = runNodePython(python!, [
-    "-c",
-    probe,
-    join(pluginRoot, "scripts"),
-    rolloutPath,
-    childUuid7Thread,
-    scanThreadId,
-  ]);
-
-  assert.equal(result.error, undefined);
-  assert.equal(result.status, 0, result.stderr);
-  return JSON.parse(result.stdout) as unknown;
+  const script = `
+    const [bundle,path,threadId,parentThreadId]=process.argv.slice(1);
+    const {readRolloutUsage,rolloutLines,usageTimestamp}=(await import(bundle)).default;
+    const {tokens,warnings}=await readRolloutUsage(rolloutLines(path),{
+      threadId,parentThreadId,startedAt:usageTimestamp("2026-07-26T12:00:00Z"),
+      isScanOwner:false,resumeOwner:false
+    });
+    console.log(JSON.stringify({usage:tokens,warnings:[...warnings].sort()},(_,value)=>typeof value==="bigint"?Number(value):value));
+  `;
+  return JSON.parse(
+    execFileSync(
+      "node",
+      [
+        "--input-type=module",
+        "-e",
+        script,
+        pathToFileURL(join(pluginRoot, "mcp", "helpers.mjs")).href,
+        rolloutPath,
+        childUuid7Thread,
+        scanThreadId,
+      ],
+      { encoding: "utf8" },
+    ),
+  );
 }
 
 type SessionParentField = "source" | "parent_thread_id" | "forked_from_id";

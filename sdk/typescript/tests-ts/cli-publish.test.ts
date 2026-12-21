@@ -16,7 +16,7 @@ import { copyCompletedScan } from "./plugin-root.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
 import { rejecting } from "./support/errors.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 import {
   failingOutput,
@@ -38,10 +38,11 @@ function linearPublishArgs(...args: string[]) {
   return ["publish", "scan", "completed-scan", ...DESTINATION_OPTIONS, ...args];
 }
 
-const { temporaryDirectory: publicationDirectory, cleanup } =
-  createApiTestFixtures("codex-security-cli-publication-", false);
-
-afterEach(cleanup);
+const publicationDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-cli-publication-",
+  false,
+);
 
 const CUSTOM_DESTINATION = [
   "--to",
@@ -50,6 +51,78 @@ const CUSTOM_DESTINATION = [
   "http://localhost:3000",
 ];
 const SCAN_ID = "scan_example_001";
+
+test.each([
+  [
+    "--to",
+    ["publish", "scan", "completed-scan", "--to=cloud", ...DESTINATION_OPTIONS],
+  ],
+  ["--linear-team", linearPublishArgs("--linearTeam=other")],
+  ["--dry-run", linearPublishArgs("--dry-run", "--no-dry-run")],
+  ["--dry-run", linearPublishArgs("--dry-run=false", "--dry-run")],
+  [
+    "--repository",
+    ["publish", "findings", "input.json", "--repository=a", "--repository=b"],
+  ],
+  ["--yes", ["import", "sonar", "input.json", "--yes", "--no-yes"]],
+] as const)("rejects conflicting %s before publication", async (flag, args) => {
+  const deps = dependencies();
+  const publish = mock(async () => publicationResult());
+  deps.publishScan = publish;
+  const { runCli, stderr } = createCliTest(main);
+  expect(await runCli([...args], deps)).toBe(2);
+  expect(publish).not.toHaveBeenCalled();
+  expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
+});
+
+test("negating a finding selector cannot erase earlier selections", async () => {
+  const deps = dependencies();
+  const publish = mock(async () => publicationResult());
+  deps.publishScan = publish;
+  const { runCli, stderr } = createCliTest(main);
+  expect(
+    await runCli(
+      linearPublishArgs(
+        "--finding-id=one",
+        "--no-finding-id",
+        "--finding-id=two",
+      ),
+      deps,
+    ),
+  ).toBe(2);
+  expect(publish).not.toHaveBeenCalled();
+  expect(stderr.text()).toContain("--finding-id cannot be negated");
+});
+
+test("keeps identical publication flags and repeated finding selectors", async () => {
+  const deps = dependencies();
+  const publish = mock(async () => publicationResult());
+  deps.publishScan = publish;
+  const { runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      [
+        "publish",
+        "scan",
+        ...DESTINATION_OPTIONS,
+        "--to=linear",
+        "--no-dry-run",
+        "--dry-run=false",
+        "--finding-id",
+        "one",
+        "--finding-id",
+        "two",
+        "--",
+        "--dry-run",
+      ],
+      deps,
+    ),
+  ).toBe(0);
+  expect(publish).toHaveBeenCalledWith(
+    expect.stringContaining("--dry-run"),
+    expect.objectContaining({ dryRun: false, findingIds: ["one", "two"] }),
+  );
+});
 
 test.each(["linear", "custom", "cloud"] as const)(
   "previews the selected %s scan only when its sealed identity matches history",
@@ -998,7 +1071,7 @@ describe("publish scan", () => {
             item: {
               id: "cmd",
               type: "command_execution",
-              command: "python -c 'write(PRIVATE_SOURCE)'",
+              command: "node -e 'write(PRIVATE_SOURCE)'",
             },
           },
           {
@@ -1115,6 +1188,25 @@ describe("publish scan", () => {
     expect(output.join("")).toContain("Publishing 1 finding to Linear.");
     expect(output.join("")).toContain("Published 1/1 finding.");
     expect(JSON.parse(stdout.text())).toEqual(publicationResult());
+  });
+
+  test("uses the default Linear team only when --linear-team is omitted", async () => {
+    const { runCli, stderr } = createCliTest(main);
+    const deps = dependencies({
+      environment: { CODEX_SECURITY_LINEAR_TEAM: "default-team" },
+    });
+    const publish = mock(async () => publicationResult());
+    deps.publishScan = publish;
+    const args = ["publish", "scan", "completed-scan", "--to", "linear"];
+    expect(await runCli([...args, "--linear-team", "   "], deps)).toBe(2);
+    expect(stderr.text()).toContain("--linear-team");
+    expect(publish).not.toHaveBeenCalled();
+
+    expect(await runCli(args, deps)).toBe(0);
+    expect(publish).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ teamId: "default-team" }),
+    );
   });
 
   test("requires an interactive terminal when no scan directory is supplied", async () => {

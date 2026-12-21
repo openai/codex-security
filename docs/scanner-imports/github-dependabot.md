@@ -41,9 +41,13 @@ Check that the connection returned complete REST objects and all selected pages.
 **With a REST client**, use a credential with Dependabot alerts read access.
 Request `GET /repos/OWNER/REPO/dependabot/alerts?per_page=100` on the selected
 host's API. Omit `state` and `classification` for all alerts the deployment
-exposes. Note any unknown malware coverage. Reject redirects and rebuild each
-page request on the same API origin and repository endpoint with the original
-filters. [Dependabot alerts endpoint](https://docs.github.com/en/rest/dependabot/alerts#list-dependabot-alerts-for-a-repository).
+exposes. If the response omits classification and you need to identify malware
+alerts, repeat the request with `classification=malware` when the deployment
+supports it, keeping the same repository and other filters. Keep these lookup
+pages separate from the report so each alert appears once. Match results by
+alert number and leave unresolved classifications unknown. Reject redirects and
+rebuild each page request on the same API origin and repository endpoint with
+the original filters. [Dependabot alerts endpoint](https://docs.github.com/en/rest/dependabot/alerts#list-dependabot-alerts-for-a-repository).
 
 ### Preview the report
 

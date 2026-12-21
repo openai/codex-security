@@ -1,6 +1,11 @@
-import { promises as fs } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { execFileSync } from "node:child_process";
+import { constants, promises as fs } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
+import { asRecord, isRecord } from "../record.js";
+import { readScanFile } from "../scan-read-root.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
 
@@ -33,11 +38,67 @@ export async function writePrivateFile(
   content: string,
 ): Promise<void> {
   await fs.mkdir(dirname(path), { recursive: true });
-  await fs.writeFile(path, content, {
-    encoding: "utf8",
-    mode: 0o600,
-    flag: "wx",
-  });
+  const handle = await fs.open(path, "wx", 0o600);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await fs.rm(path, { force: true });
+    throw error;
+  }
+}
+
+// Windows ignores mode 0600. Give the new file a protected DACL for the
+// owner, SYSTEM and administrators and verify it before copying any bytes.
+const createWindowsProfile = `
+$ErrorActionPreference = 'Stop'
+$path = $env:PROFILE_PATH
+$security = [System.Security.AccessControl.FileSecurity]::new()
+$access = [System.Security.AccessControl.AccessControlSections]::Access
+$security.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)')
+$file = [IO.FileStream]::new($path, 'CreateNew', [System.Security.AccessControl.FileSystemRights]::FullControl, 'None', 4096, 'None', $security)
+try {
+  try {
+    $actual = $file.GetAccessControl().GetSecurityDescriptorSddlForm($access)
+    if (($actual -replace '^D:PAI', 'D:P') -ne $security.GetSecurityDescriptorSddlForm($access)) {
+      throw 'Deep Scan requires a Codex home on a volume that supports private file permissions.'
+    }
+    [Console]::OpenStandardInput().CopyTo($file)
+    if ($file.Length -ne [long]$env:PROFILE_BYTES) { throw 'Incomplete worker profile.' }
+  } finally { $file.Dispose() }
+} catch {
+  [IO.File]::Delete($path)
+  throw
+}
+`;
+
+export async function writeWorkerProfile(path: string, content: string) {
+  if (process.platform !== "win32") return writePrivateFile(path, content);
+  await fs.mkdir(dirname(path), { recursive: true });
+  const system = process.env.SystemRoot!;
+  const cwd = join(system, "System32/WindowsPowerShell/v1.0");
+  const profile = userInfo().homedir;
+  execFileSync(
+    join(cwd, "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", createWindowsProfile],
+    {
+      cwd,
+      input: content,
+      windowsHide: true,
+      env: {
+        SystemRoot: system,
+        WINDIR: system,
+        PATH: join(system, "System32"),
+        USERPROFILE: profile,
+        LOCALAPPDATA: join(profile, "AppData", "Local"),
+        PSModulePath: join(cwd, "Modules"),
+        PSModuleAnalysisCachePath: "NUL",
+        PROFILE_PATH: path,
+        PROFILE_BYTES: String(Buffer.byteLength(content)),
+      },
+    },
+  );
 }
 
 export async function writeJsonAtomic(
@@ -48,72 +109,92 @@ export async function writeJsonAtomic(
   await replaceArtifactJson(path, payload);
 }
 
-export async function readJsonObject(
-  path: string,
-): Promise<Record<string, unknown>> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await fs.readFile(path, "utf8"));
-  } catch (error) {
-    throw new Error(
-      `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,
-    );
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Deep Scan JSON artifact must contain an object: ${path}`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-export async function requireRegularFile(
-  path: string,
-  root: string,
-  allowEmpty = false,
-): Promise<void> {
+async function checkedFile(path: string, root: string) {
   const rootPath = await fs.realpath(root);
   const resolvedPath = await fs.realpath(path);
-  const containmentMessage = `Deep Scan artifact escaped its scan directory: ${path}`;
-  const child = relative(rootPath, resolvedPath);
-  if (
-    child !== "" &&
-    (isAbsolute(child) || child === ".." || child.startsWith(`..${sep}`))
-  ) {
-    throw new Error(containmentMessage);
-  }
+  const child = relativeWithin(rootPath, resolvedPath);
+  if (child === undefined)
+    throw new Error(`Deep Scan artifact escaped its scan directory: ${path}`);
   if (relative(resolve(path), resolvedPath) !== "") {
     throw new Error(
       `Deep Scan artifact must use a canonical non-symlink path: ${path}`,
     );
   }
-  const [linkStat, fileStat] = await Promise.all([
-    fs.lstat(path),
-    fs.stat(path),
-  ]);
-  if (
-    linkStat.isSymbolicLink() ||
-    !fileStat.isFile() ||
-    (!allowEmpty && fileStat.size === 0)
-  ) {
-    throw new Error(`Deep Scan artifact is not a valid regular file: ${path}`);
+  return { rootPath, child, entry: await fs.lstat(path) };
+}
+
+export async function hasReceipt(root: string, ref: string) {
+  try {
+    return (await checkedFile(join(root, ref), root)).entry.isFile();
+  } catch {
+    return false;
   }
+}
+
+export async function readJsonObject(path: string, root: string) {
+  const { rootPath, child, entry } = await checkedFile(path, root);
+  if (!entry.isFile() || entry.size === 0)
+    throw new Error(`Deep Scan artifact is not a valid regular file: ${path}`);
+  let parsed: unknown;
+  try {
+    const { contents } = await readScanFile(
+      rootPath,
+      child.split(sep).join("/"),
+      (file) => file.readText(),
+    );
+    parsed = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(
+      `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,
+    );
+  }
+  if (!isRecord(parsed))
+    throw new Error(`Deep Scan JSON artifact must contain an object: ${path}`);
+  return parsed;
 }
 
 export async function archiveDirectory(
   source: string,
   destination: string,
+  resume = false,
 ): Promise<void> {
-  await fs.mkdir(dirname(destination), { recursive: true });
+  const isDraft = (name: string) =>
+    name === "result.json" || name === "checkpoints";
+  if (resume && !(await fs.readdir(source)).some(isDraft)) return;
+  const parent = dirname(destination);
+  await fs.mkdir(parent, { recursive: true });
+  if (!(await fs.lstat(parent)).isDirectory())
+    throw new Error("Expected a non-symlink worker archive directory.");
   await fs.rm(destination, { recursive: true, force: true });
   try {
     await fs.rename(source, destination);
   } catch (error) {
-    if (
-      !error ||
-      typeof error !== "object" ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      throw error;
+    if (asRecord(error)?.code !== "ENOENT") throw error;
   }
   await fs.mkdir(source, { recursive: true });
+  if (!resume) return;
+
+  // The next turn still needs its scratch files. Keep previous drafts only in
+  // the archive so their receipts resolve there even if the path is reused.
+  await fs.cp(destination, source, {
+    recursive: true,
+    preserveTimestamps: true,
+    async filter(path) {
+      const name = relative(destination, path);
+      if (isDraft(name) || name === "checkpoint-head.json") return false;
+      const entry = await fs.lstat(path);
+      if (!entry.isFile() && !entry.isDirectory()) return false;
+      try {
+        await fs.access(
+          path,
+          constants.R_OK | (entry.isDirectory() ? constants.X_OK : 0),
+        );
+        return true;
+      } catch (error) {
+        const code = asRecord(error)?.code;
+        if (code === "EACCES" || code === "EPERM") return false;
+        throw error;
+      }
+    },
+  });
 }

@@ -27,7 +27,9 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
-Run `python scripts/validate_scan_contract.py --scan-dir <scan-dir> --json-errors` from the plugin directory to get one JSON receipt on stdout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
+The standalone `finalize-scan-contract` helper exits with code 0 on success. A scan contract violation or malformed JSON exits with code 2 and writes a diagnostic to stderr. For example, a finding whose `endLine` precedes `startLine` needs a corrected range before you retry.
+
+From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. Build the plugin first when running from a source checkout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json
 {"status":"invalid","reason":"missing_required_field","location":"manifest.scan.completedAt"}
@@ -47,9 +49,13 @@ The optional `location` identifies a standard artifact or completion field. Cons
 
 ## Manifest Semantics
 
+When available, `scan.producer.instructionDigests` lists the Markdown bundles available to a native scan. Registration comes first, followed by distinct Deep Scan worker bundles in first-start order. Workers without a measurement are skipped. Missing registration measurements, imports and mocks omit the field. Existing seals keep their original producer data.
+
+To reproduce a digest, sort the UTF-8 plugin-relative paths of Markdown files (case-insensitive `.md`) under `skills/` and `references/` bytewise, using `/` separators. For each path, feed its bytes, a NUL byte and the raw 32-byte SHA-256 of the file into a single SHA-256 hash. For Deep Scan workers, use the compiled discovery template for `references/deep-scan/discovery.md`. Prefix the lowercase hex result with `sha256:`. This identifies the available instructions. It does not track reads, later edits, caller prompts or settings.
+
 The manifest records the terminal timestamp and a SHA-256 digest for each file listed in `scan.artifacts`. Each path appears exactly once. The current example lists `findings.json` alone. A legacy bundle also lists its referenced coverage file, and scans that retain immutable evidence receipts list those files too. The manifest carries these digests and does not hash itself. Adapters read the sealed files and write reports or exports separately from the seal.
 
-Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable on supported Python versions; parsing uses native microsecond precision. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
+Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
 
 `scan.status` records why the bundle was sealed:
 
@@ -61,14 +67,21 @@ Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format.
 | `interrupted` | The scan stopped before normal completion because execution was interrupted; retained artifacts may be partial. |
 
 Only `completed` supports a completed-scan conclusion. For every stopped outcome, consumers must preserve retained findings and review state while treating absence of findings as inconclusive.
+Reaching a configured scan cost limit is a stopped outcome, including when Deep Scan discovery finished before the limit was observed. The sealed bundle uses `failed` and retains validated findings. The local review checkpoint retains deferred candidates.
 
 Optional `scan.warnings` records run-level diagnostics available when the bundle is first sealed. SARIF exports include these messages alongside deferred-task reasons in `toolExecutionNotifications`; warnings do not change `executionSuccessful`, which follows `scan.status`. Missing or empty warnings add no notifications. Existing sealed bundles remain unchanged, and export or publication warnings discovered afterward remain separate operation diagnostics.
+
+Standard and Deep scans can warn when an in-scope finding location or code evidence path is missing, or when a line range extends past the end of a source file. The workbench checks the selected findings before sealing when it can verify the original checkout. The findings stay in the report. Review the cited file and range before acting on a warning. An absence of warnings does not verify quoted text or establish that a finding is valid.
 
 ### Stopped Result Recovery
 
 To validate and republish retained checkpoints for a failed, non-canceled workbench scan, run the [`recover-scan-results` command](skill-runtime.md) with the affected scan ID.
 
 Recovery can add only checkpoints that pass the stopped-scan source-integrity checks. It is not available for running, completed, or canceled scans. After cancellation, the owning continuation may retry publication only from the source set frozen at cancellation through `preserve-scan-results`; it cannot admit later checkpoints.
+
+A Deep scan with a separate `coverage.json` can stop after its findings are prepared but before they appear in scan history. Keep the original scan directory and workbench database together. If a required file changed, restore its exact original bytes before retrying publication. A canceled scan can only republish the original selection.
+
+Older workbenches recorded the reviewed surface count without a manifest digest for this layout. For a still-running scan, the workbench records the digest on the first verified resume or when the scan stops. Changes made before that point cannot be distinguished from the original files if all checksums were replaced together. A previously canceled scan with no saved selection cannot acquire one later.
 
 ## Target Snapshots
 
@@ -130,6 +143,8 @@ Use CWE taxonomy separately. Do not include file names, line numbers, scan IDs, 
 New scans publish `scan-manifest.json` and `findings.json`. The manifest owns scan identity, mode, and configured scope. `scan.review.excludedPaths` records exclusions for comparisons. `scan.review.deferredCount` counts active deferred items at publication. Older manifests without the count have unknown deferred work. A positive count appears in Markdown and SARIF without the checkpoint details. These values do not measure the percentage of files read.
 
 A Deep parent retains the configured paths and notes from accepted reviews. Worker IDs distinguish each review's surfaces and deferred items. Receipt references point to the original evidence. Merging duplicate findings preserves pending review work. If the discovery deadline arrives before a review finishes, the host preserves valid checkpoint findings and pending work with the deadline reason. See [stopped-result recovery](#stopped-result-recovery).
+
+When a Deep Scan worker retries on the same thread after saving a draft, the host archives the draft and its local receipts together. The worker can reuse a filename without changing the evidence for an earlier review. The host copies readable regular working files back for the retry and leaves links and special files in the archive.
 
 For file-authored drafts, put `reviewState` inside `scan` in the unsealed manifest. Finalization preserves recovery details in checkpoints and replaces the draft state with the small `scan.review` summary. For tool-authored drafts, pass `reviewState` to `record_codex_security_scan_draft`.
 

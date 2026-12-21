@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { GradeReport, Result } from "./grade.mts";
 import type { PreparedStandardEval } from "./fixtures.mts";
 import type {
@@ -107,42 +107,41 @@ export async function saveJson(path: string, value: unknown) {
   }
 }
 
-export function hashText(text: string | Uint8Array) {
-  return createHash("sha256").update(text).digest("hex");
+async function snapshot(directory: string, paths: string[]) {
+  const files = new Map<string, string>();
+  for (const path of paths)
+    files.set(path, hash("sha256", await readFile(join(directory, path))));
+  return Object.fromEntries(files);
 }
 
-export async function snapshotEvaluator(directory = import.meta.dirname) {
-  const files: Record<string, string> = {};
-  for (const path of [
+export function snapshotEvaluator(directory = import.meta.dirname) {
+  return snapshot(directory, [
     "run.mts",
     "production.mts",
     "experiment.mts",
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
-  ]) {
-    files[path] = hashText(await readFile(join(directory, path)));
-  }
-  return files;
+  ]);
 }
 
-export async function snapshotFiles(directory: string, prefix = "") {
-  const files: Record<string, string> = {};
-  const entries = await readdir(directory, { withFileTypes: true });
-  for (const entry of entries.sort((first, second) =>
-    first.name.localeCompare(second.name),
-  )) {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      Object.assign(files, await snapshotFiles(path, relative));
-    } else {
-      files[relative] = hashText(await readFile(path));
-    }
-  }
-  return files;
+export async function snapshotFiles(directory: string) {
+  const entries = await readdir(directory, {
+    recursive: true,
+    withFileTypes: true,
+  });
+  const paths = entries
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) =>
+      relative(directory, join(entry.parentPath, entry.name)).replaceAll(
+        sep,
+        "/",
+      ),
+    );
+  return snapshot(directory, paths.sort());
 }
 
 export async function runComparison({
@@ -204,7 +203,7 @@ export async function runComparison({
         promptSha256:
           observation.prompt === undefined
             ? null
-            : hashText(observation.prompt),
+            : hash("sha256", observation.prompt),
         sessions: observation.sessions ?? [],
         ...outcome,
         elapsedMs,

@@ -73,6 +73,131 @@ async function replay(
 }
 
 describe("CLI workbench", () => {
+  test("findings list pages a saved scan without imposing the repository status filter", async () => {
+    const result = await readHistory(
+      [
+        "findings",
+        "list",
+        "--scan",
+        "01234567",
+        "--query",
+        "api",
+        "--severity",
+        "high",
+        "--offset",
+        "4",
+        "--limit",
+        "2",
+      ],
+      {
+        onWorkbench: (args) => {
+          expect(args).toEqual([
+            "list-findings",
+            "--scan-id",
+            "01234567",
+            "--query",
+            "api",
+            "--severity",
+            "high",
+            "--offset",
+            "4",
+            "--limit",
+            "2",
+          ]);
+          return {
+            findingsPage: {
+              scanId: "scan-id",
+              findings: [],
+              offset: 4,
+              limit: 2,
+              nextOffset: null,
+            },
+          };
+        },
+      },
+    );
+    expect(result).toEqual({
+      scanId: "scan-id",
+      findings: [],
+      offset: 4,
+      limit: 2,
+      nextOffset: null,
+    });
+    expect(
+      await historyError(["findings", "list", ".", "--scan", "01234567"], {}),
+    ).toContain("repository argument");
+  });
+
+  test("findings list shows dismissed groups across repositories with a continuation offset", async () => {
+    const tty = captureCli(main, "stdout", true);
+    const deps = dependencies({
+      onWorkbench: (args) => {
+        expect(args).toEqual([
+          "list-global-findings",
+          "--status",
+          "closed",
+          "--limit",
+          "1",
+        ]);
+        return {
+          findings: [
+            {
+              occurrenceId: "occ_a",
+              title: "example",
+              status: "closed",
+              targetPath: "/repo",
+              severity: "medium",
+            },
+          ],
+          limit: 1,
+          nextOffset: 1,
+        };
+      },
+    });
+    expect(
+      await tty.run(
+        [
+          "findings",
+          "list",
+          "--all-repositories",
+          "--status",
+          "closed",
+          "--limit",
+          "1",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    for (const text of ["closed", "/repo", "--offset 1", "occ_a"])
+      expect(tty.text()).toContain(text);
+  });
+
+  test("findings show returns only the requested occurrence and prints its saved decision", async () => {
+    const finding = {
+      title: "Example",
+      occurrenceId: "occ_a",
+      scanId: "scan",
+      targetPath: "/repo",
+      severity: "high",
+      triage: { status: "closed", note: "Reviewed earlier" },
+    };
+    const deps = {
+      onWorkbench: (args: readonly string[]) => {
+        expect(args).toEqual(["get-finding", "--occurrence-id", "occ_a"]);
+        return { finding };
+      },
+    };
+    const args = ["findings", "show", "occ_a"];
+    expect(await readHistory(args, deps)).toEqual({ kind: "scan", finding });
+    const tty = captureCli(main, "stdout", true);
+    expect(await tty.run(args, dependencies(deps))).toBe(0);
+    expect(tty.text()).toContain("Reviewed earlier");
+    expect(
+      await historyError(["findings", "show", "different"], {
+        onWorkbench: () => ({ finding }),
+      }),
+    ).toContain("requested occurrence");
+  });
   test("findings list resolves parent paths for missing checkouts", async () => {
     await using temp = await scopedTemporaryDirectory("missing-checkout-");
     const moved = join(temp.path, "moved");
@@ -233,6 +358,7 @@ describe("CLI workbench", () => {
 
   test.each([
     { args: [], count: "2", beforeId: "previous" },
+    { args: ["--skip-model"], count: "2", beforeId: "previous" },
     { args: ["baseline"], count: "1", beforeId: "baseline" },
   ])(
     "selects the latest completed scans in this repository for compare $args",
@@ -264,8 +390,9 @@ describe("CLI workbench", () => {
           beforeId,
           "--after-scan-id",
           "latest",
-          "--include-matching-inputs",
-          "if-missing",
+          ...(args[0] === "--skip-model"
+            ? []
+            : ["--include-matching-inputs", "if-missing"]),
         ],
       ]);
     },
@@ -530,6 +657,9 @@ describe("CLI workbench", () => {
   });
 
   test.each([
+    [["compare", "--skip-model", "--force"], "cannot be combined"],
+    [["compare", "--skip-model", "--model", "m"], "cannot be combined"],
+    [["compare", "--skip-model", "--effort", "high"], "cannot be combined"],
     [["match", "before"], "requires two scan identifiers"],
     [["match", "--all=false"], "requires two scan identifiers"],
     [["match", "--all", "before"], "does not accept scan identifiers"],
@@ -587,7 +717,7 @@ describe("CLI workbench", () => {
       const files = ["~/source.ts", "~name", "nested/~", "with space"];
       for (const file of files)
         await writeFile(join(repository, file), "synthetic source\n");
-      const paths = ["~", ...files, "."];
+      const paths: [string, ...string[]] = ["~", ...files, "."];
       const target = await normalizeTarget(
         repository,
         paths.map((path) => `./${path}`),
@@ -700,6 +830,43 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
+  test("a rerun rejects a malformed parent identifier before launching", async () => {
+    const onRun = mock();
+    expect(
+      await historyError(["scans", "rerun", "saved"], {
+        onWorkbench: () => ({ ...savedRecipe(), scanId: 42 }),
+        onRun,
+      }),
+    ).toContain("invalid scan rerun context");
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  const inconsistentTargets: Array<[JsonObject, string]> = [
+    [{ kind: "paths", paths: [] }, "invalid target"],
+    [{ kind: "repository", paths: ["src"] }, "invalid target"],
+    [{ kind: "refs", paths: ["src"], base: "HEAD~" }, "invalid target"],
+    [{ kind: "working_tree", paths: ["src"] }, "invalid target"],
+    [{ kind: "paths", paths: [""] }, "invalid paths"],
+    [{ kind: "refs", paths: [], base: 17 }, "invalid Git base"],
+    [
+      { kind: "refs", paths: [], base: "main", headRef: false },
+      "invalid Git head",
+    ],
+  ];
+  test.each(inconsistentTargets)(
+    "rejects inconsistent saved scopes before rerunning %j",
+    async (target, message) => {
+      const saved = savedRecipe({}, target);
+      const onRun = mock();
+      const error = await historyError(["scans", "rerun", saved.scanId], {
+        onRun,
+        onWorkbench: () => saved,
+      });
+      expect(error).toContain(message);
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
   test("reruns legacy targets with original names, refs before SHAs, and no approvals", async () => {
     const cases: Array<[JsonObject, ScanOptions["target"]]> = [
       [{ kind: "paths", paths: ["~\\source.ts"] }, ["./~\\source.ts"]],

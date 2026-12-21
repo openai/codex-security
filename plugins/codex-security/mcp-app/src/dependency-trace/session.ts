@@ -13,6 +13,7 @@ import {
   traceHistory,
   traceResponse,
   traceSearch,
+  traceSummary,
 } from "./response.js";
 import {
   graphQuerySchema,
@@ -39,7 +40,7 @@ const dependencyGraphTools = {
   },
   "resolve-services": {
     description:
-      "Request service lookup for checkout-relative files through the configured service catalogs. A project by itself searches local configuration for source references.",
+      "Request a service lookup for checkout-relative files in the configured catalogs. Use query-graph to check its status. Supply a project alone to search local configuration for references to that project.",
     schema: serviceInputSchema,
     search: () => ({ source: "Service catalog resolution" }),
   },
@@ -172,8 +173,10 @@ export async function createDependencyGraphSession(
             trace: [result, catalogConfigured && !request.source_only],
             files,
           });
-          const response = reply(traceResponse(result));
-          return fullTraceReply ? response : boundTraceResponse(response);
+          const response = traceResponse(result);
+          return fullTraceReply
+            ? reply(response)
+            : boundGraphResponse(reply(traceSummary(response)));
         }
         case "resolve-services": {
           const { paths, project } = catalogInput(args);

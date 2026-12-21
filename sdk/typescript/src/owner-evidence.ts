@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
 import type { OwnerFinding } from "./suggest-owners.js";
@@ -9,10 +9,9 @@ import {
   enclosingGitWorktreeRoot,
   gitMetadataDirectories,
   normalizeRepository,
-  relativePathIsOutside,
   validatedGitEnvironment,
 } from "./targets.js";
-import { resolveTrustedExecutable } from "./trusted-executable.js";
+import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   codeownersForPath,
   parseCodeowners,
@@ -85,9 +84,7 @@ export async function ownerRepository(
   const metadataDirectories = [...new Set([gitDirectory, commonDirectory])];
   if (
     objectDirectories.some((path) =>
-      metadataDirectories.every((root) =>
-        relativePathIsOutside(relative(root, path)),
-      ),
+      metadataDirectories.every((root) => !isWithin(root, path)),
     )
   ) {
     throw new InvalidTargetError(
@@ -170,11 +167,7 @@ async function requireBoundMetadata(
     const entry = await lstat(path).catch(nullIfMissingFile);
     if (entry?.isSymbolicLink()) {
       const destination = await realpath(path);
-      if (
-        metadataDirectories.every((root) =>
-          relativePathIsOutside(relative(root, destination)),
-        )
-      ) {
+      if (metadataDirectories.every((root) => !isWithin(root, destination))) {
         throw new InvalidTargetError(
           "Git metadata is not bound to the selected checkout. Select the intended checkout or repair its Git metadata.",
         );

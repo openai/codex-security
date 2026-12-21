@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { startHeadDriftMonitor } from "../src/target-drift.js";
 import { repositoryRevision } from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { git } from "./git-fixture.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("target-drift-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "target-drift-");
 
 describe("head drift monitor", () => {
   test.each(["stop", "abort"] as const)(

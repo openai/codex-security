@@ -156,6 +156,33 @@ test("literal discovery recurses in scope and observes dirty and added files", a
   ]);
 });
 
+test("source discovery treats dollar signs in JavaScript calls literally", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const root = await traceDirectories(t).create("trace-symbol-");
+  const symbol = "$fs$rename$";
+  await writeSources(root, {
+    "consumer.js": `import api from 'image_lib';\napi.${symbol}();`,
+    "other.js": "import api from 'image_lib';\napi.rename();",
+    "unrelated.js": `api.${symbol}();`,
+  });
+  const result = await localProvider(root).run(
+    {
+      kind: "search",
+      package: "image_lib",
+      path: ".",
+      source_terms: ["image_lib"],
+      symbol,
+      rules: nativeRules(symbol, "javascript"),
+    },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.deepEqual(
+    result.next.map((scope) => scope.files),
+    [["consumer.js"]],
+  );
+});
+
 test("manifest fingerprints and declarations need no external tool", async (t) => {
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-manifest-");
@@ -191,7 +218,7 @@ test("manifest fingerprints and declarations need no external tool", async (t) =
     ["example.py", undefined],
   ] as const) {
     await writeFile(join(root, path), "image_lib\n");
-    const scope = { ...file, path, symbol, rules: undefined };
+    const scope: TraceScope = { ...file, path, symbol, rules: undefined };
     assert.equal(await provider.fingerprint!(scope, signal), undefined);
     const skipped = await provider.run(scope, signal);
     assert.deepEqual(skipped.evidence, []);

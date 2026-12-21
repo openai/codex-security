@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import cloudSchema from "../schemas/external-findings.schema.json" with { type: "json" };
+import { isCloudImportProvider } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
 import {
@@ -59,12 +59,6 @@ function reference({
   return { id, version, provider, sourceKey, sourceFindingId };
 }
 
-function cloudProvider(provider: string): provider is Provider {
-  return cloudSchema.$defs.ImportSource.properties.provider.enum.includes(
-    provider,
-  );
-}
-
 function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
@@ -122,7 +116,7 @@ function receiptRecorder(
     ]),
   );
   return async (
-    { accountId, cloudApiUrl, destination, requests, findings },
+    { accountId, cloudApiUrl, destination, findings },
     receipts,
     privateJobId,
   ) => {
@@ -135,22 +129,14 @@ function receiptRecorder(
           outcome: "private_job",
         });
     }
-    for (const [index, receipt] of receipts.entries()) {
-      const batch = new Map(
-        requests[index]!.items.map((item) => [
-          item.client_id,
-          pins.get(item.source_finding_id)!,
-        ]),
-      );
-      for (const item of receipt.results)
-        if (item.outcome !== "error")
-          entries.push({
-            ...batch.get(item.client_id)!,
-            receiptId: receipt.id,
-            outcome: item.outcome,
-            cloudFindingId: item.canonical_finding_id ?? undefined,
-          });
-    }
+    for (const { receipt, saved } of receipts)
+      for (const item of saved)
+        entries.push({
+          ...pins.get(item.expected.source_finding_id)!,
+          receiptId: receipt.id,
+          outcome: item.outcome,
+          cloudFindingId: item.canonical_finding_id,
+        });
     if (entries.length)
       await recordExternalFindingPublications(
         {
@@ -173,11 +159,13 @@ function prepareSource(
   metadata?: Metadata,
 ) {
   const references = [...(dependencies.sourceRepositories ?? [])];
-  const inspectorProjectMap = new Map<string, string>();
+  let inspectorProjectMap: Map<string, string> | undefined;
   for (const row of rows) {
     references.push(...(row.provenance?.sourceRepositories ?? []));
     for (const [arn, url] of row.provenance?.inspectorProjectMap ?? []) {
-      if (inspectorProjectMap.has(arn) && inspectorProjectMap.get(arn) !== url)
+      inspectorProjectMap ??= new Map();
+      const existing = inspectorProjectMap.get(arn);
+      if (existing !== undefined && existing !== url)
         throw new CodexSecurityError(
           "The selected findings disagree on the Inspector project repository.",
         );
@@ -186,13 +174,8 @@ function prepareSource(
   }
   const sourceRepositories = distinctSourceRepositories(references);
   return prepareNormalizedPublication(
-    cloudSelection(
-      rows,
-      sourceRepositories,
-      inspectorProjectMap.size ? inspectorProjectMap : undefined,
-      metadata,
-    ),
-    { ...options, ...(inspectorProjectMap.size && { inspectorProjectMap }) },
+    cloudSelection(rows, sourceRepositories, inspectorProjectMap, metadata),
+    { ...options, inspectorProjectMap },
     { ...dependencies, sourceRepositories },
     workbench,
   );
@@ -213,7 +196,7 @@ export async function prepareStoredFindingsPublication(
   );
   for (const rows of bySource.values()) {
     const { provider, sourceKey, repository } = rows[0]!;
-    if (!cloudProvider(provider)) {
+    if (!isCloudImportProvider(provider)) {
       const reason = `The Cloud import contract does not support provider ${JSON.stringify(provider)}.`;
       for (const row of rows) excluded.push({ ...reference(row), reason });
       continue;

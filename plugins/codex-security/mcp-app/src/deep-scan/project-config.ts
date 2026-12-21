@@ -89,6 +89,12 @@ export async function readSelectedProjectConfig(
       `The selected project configuration must use scan.mode: ${setupMode} or omit scan.mode.`,
     );
   }
+  // Provider settings alone do not authorize automatic validation. Keep
+  // manual destinations out of the workbench and its saved grants.
+  if (input.scan?.validation) {
+    const { provider, continuum } = input.scan.validation;
+    input.scan.validation = provider ? { provider, continuum } : undefined;
+  }
   return { path, input };
 }
 

@@ -7,11 +7,9 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { initGitFixture } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
 import { codexFactory, scanRuntimeDependencies } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("scan-mcp-startup-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "scan-mcp-startup-");
 
 test.each([
   ["standard", {}],

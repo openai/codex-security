@@ -1,3 +1,5 @@
+import { prepareDependencyReport } from "../../src/validation/report/model.js";
+import { summarizeDependencyReport } from "../../src/validation/report/text.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { main } from "../../src/cli.js";
 import { dependencies } from "../cli-fixtures.js";
@@ -8,12 +10,12 @@ import {
   assembleExploitabilityReport,
   completedVulnerability,
   type AnalyzerBatch,
-} from "../../src/exploitability/check-output.js";
-import type { ExploitabilityAnalysis } from "../../src/exploitability/report/schema.js";
+} from "../../src/validation/check-output.js";
+import type { ExploitabilityAnalysis } from "../../src/validation/report/schema.js";
 import type {
   DependencyReviewReference,
   ReviewedDependencyUse,
-} from "../../src/exploitability/reachability.js";
+} from "../../src/validation/reachability.js";
 type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
 type DependencyCoverageDisposition = Coverage["dispositions"][number];
 type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
@@ -40,11 +42,6 @@ export const sourceRef = (path = "src/handler.ts", line = 5): SourceRef => ({
   path,
   startLine: line,
   endLine: line,
-});
-export const receiptRef = (id: string, c = "a"): DependencyReviewReference => ({
-  kind: "receipt",
-  receiptId: id,
-  originalPayloadSha256: c.repeat(64),
 });
 export const place = (
   override: Partial<ReviewedDependencyUse["place"]> = {},
@@ -232,25 +229,6 @@ export function withExcerpts(
     claimEvidence: { sources, receipts: {} },
   };
 }
-export function zeroReport() {
-  const leads = ["stable", "canary"].map((variant, i) => {
-    const ref = receiptRef(variant);
-    const lead = unresolved(i + 1, {
-      handoff: {
-        verified: "Submitted bytes reach the parser entrypoint.",
-        missing: "Dispatch to the affected decoder is not bound.",
-      },
-      place: place({
-        kind: "job",
-        variant,
-        unresolvedQuestions: ["Which registered provider handles this field?"],
-      }),
-    });
-    lead.decidingEvidence!.push(ref);
-    return lead;
-  });
-  return report([], leads);
-}
 export function variantReport() {
   const amd = "sha256:" + "2".repeat(64),
     arm = "sha256:" + "3".repeat(64);
@@ -352,9 +330,7 @@ export async function checkReportSchema(report: unknown) {
   expect(
     await runCli(
       ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
+      dependencies(),
     ),
     stderr.text(),
   ).toBe(0);
@@ -363,4 +339,8 @@ export async function checkReportSchema(report: unknown) {
     validateFormats: false,
   }).compile(JSON.parse(stdout.text()).output);
   expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
+}
+
+export function terminalSummary(report: unknown) {
+  return summarizeDependencyReport(prepareDependencyReport(report));
 }

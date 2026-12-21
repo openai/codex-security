@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -33,11 +34,13 @@ export async function installManagedHook(
   try {
     await writeFile(hook, contents, { flag: "wx", mode: 0o755 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (nodeErrorCode(error) !== "EEXIST") throw error;
   }
 
   const refuse = () =>
-    new Error(`A pre-commit hook already exists at ${hook}.`);
+    new Error(
+      `A pre-commit hook already exists at ${hook}. Review it before installing another hook.`,
+    );
   const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
     header + unset + scan(command, level),
     header + previousUnset + scan(command, level),

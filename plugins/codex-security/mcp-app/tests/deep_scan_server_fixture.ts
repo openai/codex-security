@@ -2,10 +2,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { importModule } from "./import-module.ts";
+import { fileURLToPath } from "node:url";
+import {
+  bundledMcpDefine,
+  bundledMcpServerUrl,
+  importModule,
+} from "./import-module.ts";
 import { applicationRoot } from "./build-server.ts";
-
-const pluginRoot = join(applicationRoot, "..");
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 
 // Intercept the workbench command boundary so a real commit can be held before its response.
 export const {
@@ -34,13 +38,22 @@ export const {
           export const PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};
           export const workbench = {};
           export const runWorkbench = (...args) => workbench.run(...args);
+          import { workbenchRequest } from "./workbench-request.ts";
+          export const savedScanCommand = (command, fields, input) => {
+            const [args, context] = workbenchRequest(command, fields);
+            return runWorkbench(args, context ?? input);
+          };
           export const scanRoot = () => workbench.root;
         `,
         }));
       },
     },
   ],
-  define: { __dirname: JSON.stringify(applicationRoot) },
+  define: {
+    ...bundledMcpDefine("server"),
+    __dirname: JSON.stringify(join(pluginRoot, "mcp")),
+    __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)),
+  },
 });
 
 export const threadId = "fixture-owner";

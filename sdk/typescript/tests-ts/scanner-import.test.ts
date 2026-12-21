@@ -12,6 +12,42 @@ import {
   validateSarifRun,
 } from "../src/scanner-import.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { normalizeGitHubCodeScanningAlerts } from "../src/github-findings.js";
+import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
+import { normalizeWizJson } from "../src/wiz-findings.js";
+import { importedAlert } from "./support/github-import-fixtures.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+
+test("readers with custom row exclusions stop when retaining evidence exhausts the stack", () => {
+  const overflow = new RangeError("Maximum call stack size exceeded");
+  const nested = {
+    get value() {
+      throw overflow;
+    },
+  };
+  const alert = { ...importedAlert("refs/heads/other"), nested };
+  expect(() =>
+    normalizeGitHubCodeScanningAlerts([importedAlert(), alert], "local"),
+  ).toThrow(overflow);
+
+  const evidence = { title: "Synthetic", severity: "high" };
+  const rows = [
+    { source_finding_id: "first", evidence },
+    {
+      source_finding_id: "second",
+      evidence: { ...evidence, source_data: { nested } },
+    },
+  ];
+  expect(() => normalizeWizJson(rows, "local")).toThrow(overflow);
+
+  const input = opengrepJson();
+  const other = { ...input.results[0]!, check_id: "example.other", nested };
+  input.results.push(other);
+  const options = { sourceRepositoryUrl: "https://github.com/example/project" };
+  expect(() => normalizeOpenGrepFindings(input, options, "local")).toThrow(
+    overflow,
+  );
+});
 
 test("scanner readers detect gzip by content and preserve BOM handling", async () => {
   await using root = await scopedTemporaryDirectory("scanner-report-");
@@ -95,26 +131,39 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
     guid,
     defaultConfiguration: { level: "error" },
   };
+  const name = "coverage-pack";
+  const driver = { name: "scanner", notifications: [{ id: descriptor.id }] };
   const tool = {
-    extensions: [{ guid: componentGuid, notifications: [descriptor] }],
+    driver,
+    extensions: [{ name, guid: componentGuid, notifications: [descriptor] }],
   };
   const toolComponent = { guid: componentGuid.toUpperCase() };
   const notice = { message: { text: "missing coverage" } };
   const invocation = (ref: object, level?: string) => ({
     executionSuccessful: true,
     toolConfigurationNotifications: [
-      { ...notice, level, descriptor: { ...ref, toolComponent } },
+      { ...notice, level, descriptor: { toolComponent, ...ref } },
     ],
   });
   for (const ref of [
     { index: 0 },
     { id: "coverage" },
     { guid: guid.toUpperCase() },
+    { index: 0, toolComponent: { index: 0, name } },
   ])
     expect(() =>
       validateSarifRun({ tool, invocations: [invocation(ref)] }, "Snyk"),
     ).toThrow("missing coverage");
-  const ref = { index: 0, toolComponent: { index: 0 } };
+  const named = (level?: string) => {
+    const entry = invocation(
+      { id: descriptor.id, toolComponent: { name } },
+      level,
+    );
+    validateSarifRun({ tool, invocations: [entry] }, "Snyk");
+  };
+  expect(() => named()).toThrow("component name");
+  named("warning");
+  const ref = { index: 0, toolComponent: { index: 0, name } };
   const configuration = { level: "warning" };
   const check = (level?: string) => {
     const converted = {
@@ -124,6 +173,12 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
     validateSarifRun({ conversion: { tool, invocation: converted } }, "Snyk");
   };
   check();
+  ref.toolComponent.name = driver.name;
+  expect(() => check()).toThrow("component name");
+  check("warning");
+  ref.toolComponent.name = name;
+  driver.name = name;
+  named();
   expect(() => check("error")).toThrow("missing coverage");
   configuration.level = "error";
   descriptor.defaultConfiguration.level = "note";
@@ -247,6 +302,19 @@ test("retains original artifact indexes in nested evidence and run context", () 
     expect(
       sarifRunContextSelector({ ...context, artifacts })({})["artifacts"],
     ).toEqual(artifacts);
+});
+
+test("keeps an artifact referenced at the end of a wide SARIF response file list", () => {
+  const responseFiles = Array<{ uri: string }>(1_000_000).fill({
+    uri: "unrelated.ts",
+  });
+  responseFiles.push({ uri: "src/main.ts" });
+  const invocation = { executionSuccessful: true, responseFiles };
+  const selectRun = sarifRunContextSelector({
+    artifacts,
+    invocations: [invocation],
+  });
+  expect(selectRun({})["artifacts"]).toBe(artifacts);
 });
 
 test("retains inventory when URI resolution could identify a source artifact", () => {

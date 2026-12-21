@@ -61,13 +61,20 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         }
         result = { thread: { id: message.params.threadId, path: join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
-        result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        result = { config: { model: env.FAKE_CODEX_MODEL, default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        const daybreak = launch.argv.findLast(arg => arg.startsWith('daybreak='));
+        result.config.daybreak = daybreak ? daybreak === 'daybreak=true' : null;
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        preflight.requests.push({ method: message.method, ...message.params });
+        writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
+        result = { data: env.FAKE_CODEX_WRITER_CATALOG ? JSON.parse(env.FAKE_CODEX_WRITER_CATALOG) :
+          [{ name: 'cs_artifacts', tools: { record_codex_security_scan_draft: {} }, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {
-        result = { requirements: { allowedPermissionProfiles: { existing_profile: true } } };
+        result = { requirements: env.FAKE_CODEX_REQUIREMENTS ? JSON.parse(env.FAKE_CODEX_REQUIREMENTS) : { allowedPermissionProfiles: { existing_profile: true } } };
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
         return;
@@ -91,24 +98,19 @@ const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? p
 const configuration = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? readFileSync(process.env.CODEX_SECURITY_CONFIG_PATH ?? join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
 const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_BEDROCK_ENV_KEYS)) : undefined;
 const codexConfig = stdin.includes('CAPTURE_SYNTHETIC_CODEX_CONFIG') ? readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
-const runtimeEnvironment = pick('PATH', 'HOME', 'PYTHON', 'PYTHONUTF8', 'PYTHONIOENCODING',
+const runtimeEnvironment = pick('PATH', 'HOME',
   'CODEX_MCP_NODE_PATH', 'CODEX_BROWSER_USE_NODE_PATH', 'CODEX_ELECTRON_RESOURCES_PATH',
   'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH',
   'CODEX_SECURITY_STATE_DIR', 'RUNNER_TRACKING_ID');
 const toolProbe = stdin.includes('CAPTURE_SYNTHETIC_RG') ? spawnSync('rg', ['--version'], { encoding: 'utf8' }) : undefined;
 if (toolProbe && toolProbe.status !== 0) throw toolProbe.error ?? new Error(toolProbe.stderr);
-const pythonProbe = stdin.includes('CAPTURE_SYNTHETIC_PYTHON') ? spawnSync(process.env.PYTHON, ['-I', '-c', 'import json,os,sys; print(json.dumps([sys.prefix,os.environ.get("LD_LIBRARY_PATH")]))'], { encoding: 'utf8' }) : undefined;
-if (pythonProbe && pythonProbe.status !== 0) throw new Error(pythonProbe.stderr || String(pythonProbe.error));
-const pythonRuntime = pythonProbe ? JSON.parse(pythonProbe.stdout) : undefined;
 const knowledgePath = stdin.includes('synthetic worker configuration fixture') ? process.env.CODEX_SECURITY_KNOWLEDGE_BASE : undefined;
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
 writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
   ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
-  deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
-  bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],
-  pythonLibraryPath: pythonRuntime?.[1], scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
+  deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, bundledTool: toolProbe?.stdout.trim(), scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
   originator: env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
 }));
 if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
@@ -122,8 +124,7 @@ if (stdin.includes('ARTIFACT_MCP_STARTUP_TIMEOUT')) {
   console.error('Request blocked by cyberPolicy.');
   process.exit(1);
 }
-const resumeIndex = process.argv.indexOf('resume');
-const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
+const threadId = process.argv.includes('resume') ? process.argv.at(-1) : 'fixture-thread-id';
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
 if (stdin.includes('STREAM_EVENTS')) for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
 if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
@@ -168,21 +169,15 @@ export function workerGitEnvironment(root: string) {
   };
 }
 
-export function workerRuntimeEnvironment(root: string, virtualenv?: string) {
+export function workerRuntimeEnvironment(root: string) {
   return {
     PATH: [
-      virtualenv === undefined
-        ? path.join(root, "runner-tools")
-        : path.join(virtualenv, "bin"),
+      path.join(root, "runner-tools"),
       path.dirname(process.execPath),
     ].join(path.delimiter),
     CODEX_MCP_NODE_PATH: process.execPath,
     HOME: path.join(root, "home"),
-    PYTHON:
-      virtualenv === undefined
-        ? path.join(root, "tools", "python3")
-        : "python3",
-    PYTHONUTF8: "1",
+
     LD_LIBRARY_PATH:
       (process.env["LD_LIBRARY_PATH"] === undefined
         ? ""

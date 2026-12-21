@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  bindPolicyOutput,
   inspectSecurityPolicySources,
   readSecurityPolicySnapshot,
   resolveSecurityPolicyTarget,
@@ -18,13 +18,6 @@ import { createTemporaryDirectories } from "./temporary-directories.js";
 
 export const POLICY =
   "# Security Policy\n\n## Security Invariants\n\nRequests must be authorized before reading another account's records.\n";
-export const PYTHON = execFileSync(
-  process.env["PYTHON"] ??
-    (process.platform === "win32" ? "python" : "python3"),
-  ["-c", "import sys; print(sys.executable)"],
-  { encoding: "utf8" },
-).trim();
-
 export function policyGit(repository: string, ...args: string[]) {
   return git(repository, "-c", "commit.gpgsign=false", ...args);
 }
@@ -119,16 +112,18 @@ export function createPolicyTestFixtures() {
             target,
             options.signal,
           );
-          return await runSecurityPolicyStages({
+          const snapshot = await readSecurityPolicySnapshot(
             target,
-            snapshot: await readSecurityPolicySnapshot(
-              target,
-              options.signal,
-              sources.gitMetadataPaths,
-            ),
+            options.signal,
+            sources.gitMetadataPaths,
+          );
+          const output = await bindPolicyOutput(outputDir);
+          return runSecurityPolicyStages({
+            output,
+            target,
+            snapshot,
             policyPaths: sources.policyPaths,
             gitMetadataPaths: sources.gitMetadataPaths,
-            outputDir,
             pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
             guidance: "Synthetic inherited guidance",
             revision: null,
@@ -140,7 +135,7 @@ export function createPolicyTestFixtures() {
             answerQuestions: options.answerQuestions,
             onWarning: options.onWarning,
             cost: () => null,
-          });
+          }).finally(output.close);
         },
       };
     },

@@ -3,10 +3,10 @@ import type { readSavedScanLogs } from "./scan-logs.js";
 
 // Format records separately: a saved log document can exceed the runtime's
 // maximum string length even though each session and event fits comfortably.
-export async function* scanLogsJson(
+export function* scanLogsJson(
   logs: Awaited<ReturnType<typeof readSavedScanLogs>>,
   cta?: unknown,
-): AsyncGenerator<Uint8Array> {
+): Generator<Uint8Array> {
   yield Buffer.from(
     `{\n  "scanId": ${JSON.stringify(logs.scanId)},\n  "threadId": ${JSON.stringify(logs.threadId)}`,
   );

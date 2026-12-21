@@ -1,29 +1,25 @@
-import { execNodePython } from "./python-probe.js";
+import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { runWorkbench } from "../../src/runtime.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
 
-export function workbenchCommand(
-  python: string,
-  environment: string | (() => NodeJS.ProcessEnv),
-) {
-  if (typeof environment === "string")
-    return workbenchCommand(python, () => ({
-      PATH: process.env["PATH"],
-      CODEX_SECURITY_STATE_DIR: environment,
-    }));
-  return (args: readonly string[], input?: string) =>
-    runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment: environment() },
-      args,
-      input,
-    );
+export function workbenchCommand(source: string | NodeJS.ProcessEnv) {
+  return (args: readonly string[], input?: string) => {
+    const environment =
+      typeof source === "string"
+        ? { PATH: process.env["PATH"], CODEX_SECURITY_STATE_DIR: source }
+        : source;
+    return runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
+  };
 }
 
 export function scanRegistrationArguments(
   repository: string,
   scanDirectory: string,
   mode: "standard" | "deep" = "standard",
+  paths: string[] = [],
 ): string[] {
   return [
     "register-cli-scan",
@@ -36,56 +32,86 @@ export function scanRegistrationArguments(
       config: {},
       mode,
       repository,
-      target: { kind: "repository", paths: [] },
+      target: { kind: paths.length ? "paths" : "repository", paths },
     }),
   ];
 }
 
-const savedAliasFindings = String.raw`
-import sqlite3, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import workbench_db as workbench
-from filesystem_identity import serialize_filesystem_identity
-state, repository, alias = map(Path, sys.argv[2:5])
-state.mkdir(exist_ok=True)
-with sqlite3.connect(state / "workbench.sqlite3") as connection:
-    connection.row_factory = sqlite3.Row
-    workbench.apply_migrations(connection)
-    def insert(table, **values):
-        connection.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})", tuple(values.values()))
-    timestamp = "2026-08-01T00:00:00Z"
-    for name, target in (("canonical", repository), ("alias", alias)):
-        metadata = target.stat()
-        insert("security_targets", id=name, current_path=str(target), display_name=name, created_at=timestamp, updated_at=timestamp)
-        insert("workspaces", id=name, target_id=name, created_at=timestamp, updated_at=timestamp)
-        insert("scans", id=name, workspace_id=name, target_id=name, target_path=str(target), target_revision="unversioned", target_device=serialize_filesystem_identity(metadata.st_dev), target_inode=serialize_filesystem_identity(metadata.st_ino), scope=".", mode="standard", scan_dir=str(state / name), status="complete", phase="reporting", started_at=timestamp, completed_at=timestamp, created_at=timestamp, updated_at=timestamp)
-        insert("scan_progress", scan_id=name, updated_at=timestamp)
-        insert("findings", id=name, fingerprint=name, rule_id="synthetic-rule", identity_anchor=name, created_at=timestamp, updated_at=timestamp)
-        insert("finding_occurrences", id=name, finding_id=name, scan_id=name, title=name, summary="Synthetic finding", severity="high", confidence="high", remediation="Constrain the path", details_json="{}", created_at=timestamp)
-    if sys.argv[5] == "stale":
-        connection.execute("UPDATE scans SET target_inode = ? WHERE id = 'alias'", (serialize_filesystem_identity(alias.stat().st_ino + 1),))
-`;
+function aliasIdentity(path: string) {
+  if (process.platform !== "win32") return statSync(path, { bigint: true });
+  // Seed the volume and file IDs that the Node workbench reads. Bun can
+  // report different values for a Windows junction and its destination.
+  const [dev, ino] = execFileSync(
+    "node",
+    [
+      "-e",
+      'const {dev, ino} = require("node:fs").statSync(process.argv[1], {bigint: true}); console.log(String(dev), String(ino))',
+      path,
+    ],
+    { encoding: "utf8" },
+  )
+    .trim()
+    .split(" ");
+  return { dev: BigInt(dev!), ino: BigInt(ino!) };
+}
 
 export function seedAliasFindings(
-  python: string,
   state: string,
   repository: string,
   alias: string,
   stale = false,
 ) {
-  execNodePython(
-    python,
-    [
-      "-c",
-      savedAliasFindings,
-      join(PLUGIN_ROOT, "scripts"),
-      state,
-      repository,
-      alias,
-      stale ? "stale" : "current",
-    ],
-    process.env,
+  execFileSync(
+    "node",
+    [join(PLUGIN_ROOT, "scripts", "workbench_db.mjs"), "database-info"],
+    { env: { ...process.env, CODEX_SECURITY_STATE_DIR: state } },
   );
-  return workbenchCommand(python, state);
+  // Node 22.13 predates DatabaseSync[Symbol.dispose].
+  const db = new DatabaseSync(join(state, "workbench.sqlite3"));
+  try {
+    const timestamp = "2026-08-01T00:00:00Z";
+    const identity = (value: bigint) =>
+      value < 1n << 63n ? value : "stat:" + value.toString(16);
+    for (const [id, path] of [
+      ["canonical", repository],
+      ["alias", alias],
+    ] as const) {
+      const stat = aliasIdentity(path);
+      db.prepare(
+        "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
+      ).run(id, path, id, timestamp, timestamp);
+      db.prepare(
+        "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
+      ).run(id, id, timestamp, timestamp);
+      db.prepare(
+        `INSERT INTO scans(id,workspace_id,target_id,target_path,target_revision,target_device,target_inode,scope,mode,scan_dir,status,phase,started_at,completed_at,created_at,updated_at)
+      VALUES(?,?,?,?,'unversioned',?,?,'.','standard',?,'complete','reporting',?,?,?,?)`,
+      ).run(
+        id,
+        id,
+        id,
+        path,
+        identity(stat.dev),
+        identity(stat.ino + (stale && id === "alias" ? 1n : 0n)),
+        join(state, id),
+        timestamp,
+        timestamp,
+        timestamp,
+        timestamp,
+      );
+      db.prepare(
+        "INSERT INTO scan_progress(scan_id,updated_at) VALUES(?,?)",
+      ).run(id, timestamp);
+      db.prepare(
+        "INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at) VALUES(?,?,'synthetic-rule',?,?,?)",
+      ).run(id, id, id, timestamp, timestamp);
+      db.prepare(
+        `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      VALUES(?,?,?,?,'Synthetic finding','high','high','Constrain the path','{}',?)`,
+      ).run(id, id, id, id, timestamp);
+    }
+  } finally {
+    db.close();
+  }
+  return workbenchCommand(state);
 }

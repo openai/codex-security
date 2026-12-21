@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { ThreadEvent } from "@openai/codex-sdk";
+import type { ScanCost, ScanUsageMeasurement } from "../src/cost.js";
 import { ScanInterruptedError } from "../src/errors.js";
-import type { OperationTelemetryEvent } from "../src/operation-telemetry.js";
+import {
+  type OperationTelemetryEvent,
+  readOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import { createValidationFixtures } from "./support/validation.js";
 import { writeSession } from "./support/usage-rollout.js";
 
@@ -20,19 +24,24 @@ describe("standalone validation usage", () => {
   async function validationFixture({
     ending = "completed",
     child = childUsage,
+    model = "gpt-5.6-sol",
   }: {
+    model?: string;
     ending?: ValidationEnding;
     child?: Record<string, number>;
   } = {}) {
     const controller = new AbortController();
+    const observedParent = Promise.withResolvers<void>();
     const telemetry: Readonly<OperationTelemetryEvent>[] = [];
     async function* events(): AsyncGenerator<ThreadEvent> {
       const { codexHome } = fixture;
       await writeSession(codexHome, "validation-parent", parentUsage);
+      yield { type: "thread.started", thread_id: "validation-parent" };
+      // The parent alone initially looks complete, even if the child has no usage.
+      await observedParent.promise;
       await writeSession(codexHome, "validation-child", child, {
         parent: "validation-parent",
       });
-      yield { type: "thread.started", thread_id: "validation-parent" };
       if (ending === "canceled") {
         controller.abort();
         throw controller.signal.reason;
@@ -55,11 +64,26 @@ describe("standalone validation usage", () => {
       yield { type: "turn.completed", usage: parentUsage };
     }
     const fixture = await validationClient(events);
+    fixture.client.config.codexOverrides!["model"] = model;
     fixture.enableTelemetry();
+    const costs: ScanCost[] = [];
+    let latest: ScanUsageMeasurement | undefined;
     return {
       client: fixture.client,
+      stateDirectory: fixture.stateDirectory,
       options: {
         ...fixture.options,
+        // Mutations by either observer must stay out of the other and the journal.
+        onMeasurement(value: Readonly<ScanUsageMeasurement>) {
+          latest = structuredClone(value);
+          if (value.coverage === "complete") observedParent.resolve();
+          if (value.cost?.estimatedUsdRange)
+            value.cost.estimatedUsdRange.min = -1;
+        },
+        onCost(cost: Readonly<ScanCost>) {
+          costs.push(structuredClone(cost));
+          cost.estimatedUsdRange!.min = -2;
+        },
         signal: controller.signal,
         auth: "api-key" as const,
         onTelemetry: (event: Readonly<OperationTelemetryEvent>) =>
@@ -70,18 +94,39 @@ describe("standalone validation usage", () => {
           "attempt_started",
           "attempt_finished",
         ]);
-        return telemetry.at(-1)!;
+        const terminal = telemetry.at(-1)!;
+        expect(latest).toEqual(terminal.measurement);
+        const cost = latest?.coverage === "complete" ? latest.cost : null;
+        expect(costs).toEqual(cost ? [cost] : []);
+        return terminal;
       },
     };
   }
 
-  test("includes native child threads in the terminal measurement", async () => {
+  test("reports complete usage without a cost for an unpriced model", async () => {
+    const fixture = await validationFixture({ model: "unpriced" });
+    await using client = fixture.client;
+    await client.validate(fixture.options);
+    expect(fixture.terminal().measurement).toMatchObject({
+      coverage: "complete",
+      cost: null,
+    });
+  });
+
+  test("keeps the final parent and child cost isolated from observers", async () => {
     const fixture = await validationFixture();
     await using client = fixture.client;
     expect(await client.validate(fixture.options)).toMatchObject(assessment);
-    expect(fixture.terminal()).toMatchObject({
+    const terminal = fixture.terminal();
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    expect(
+      terminal.measurement?.cost?.estimatedUsdRange?.min,
+    ).toBeGreaterThanOrEqual(0);
+    expect(events.at(-1)?.measurement).toEqual(terminal.measurement);
+    expect(terminal).toMatchObject({
       outcome: "completed",
       measurement: {
+        cost: { model: "gpt-5.6-sol" },
         coverage: "complete",
         threadCount: 2,
         missingThreadCount: 0,
@@ -121,6 +166,7 @@ describe("standalone validation usage", () => {
         outcome: ending === "canceled" ? "canceled" : "failed",
         measurement: {
           coverage: "complete",
+          cost: { model: "gpt-5.6-sol" },
           threadCount: 2,
           missingThreadCount: 0,
           usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },

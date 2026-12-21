@@ -1,10 +1,10 @@
 import { renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
-import { sqliteFilename } from "../windows-path";
-import { requireSqliteText } from "./database";
+import { requireSqliteText, withReadOnlyDatabase } from "./database";
 import { findingTable, type Finding } from "./findings";
+import { tableColumns } from "./sqlite-rows";
 import { transaction } from "./transaction";
 
 const fields = {
@@ -68,10 +68,7 @@ export function assessments(
       : "scan_severity_assessments";
   const scope = scanId === undefined ? "" : "WHERE assessment.scan_id = ?";
   // JSON preserves embedded NULs across Node 22 SQLite TEXT results.
-  const hasRunCount = database
-    .prepare(`PRAGMA table_info(${table})`)
-    .all()
-    .some((column) => column.name === "classification_runs");
+  const hasRunCount = tableColumns(database, table).has("classification_runs");
   const projection = Object.entries(fields)
     .filter(([key]) => key !== "classificationRuns" || hasRunCount)
     .map(([key, column]) => `'${key}', assessment.${column}`)
@@ -290,12 +287,8 @@ export function readSeverityClassification(
   scanId: string,
 ): unknown {
   requireSqliteText([scanId]);
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
-    readOnly: true,
-  });
-  try {
-    database.exec("PRAGMA busy_timeout = 5000");
-    return transaction(database, "BEGIN", () => {
+  return withReadOnlyDatabase(databasePath, (database) =>
+    transaction(database, "BEGIN", () => {
       const tables = database
         .prepare(
           `SELECT name FROM sqlite_master WHERE type = 'table'
@@ -304,17 +297,14 @@ export function readSeverityClassification(
         .all()
         .map((row) => row.name);
       if (!tables.includes("scan_severity_classifications")) return {};
-      const columns = database
-        .prepare("PRAGMA table_info(scan_severity_classifications)")
-        .all()
-        .map((column) => column.name);
+      const columns = tableColumns(database, "scan_severity_classifications");
       const row = database
         .prepare(
           `SELECT json_object(
             'findingIds', json(finding_ids_json), 'assessedAt', assessed_at,
             'rubricSha256', rubric_sha256, 'knowledgeBaseSha256', knowledge_base_sha256
-            ${columns.includes("classification_runs") ? ", 'classificationRuns', classification_runs" : ""}
-            ${columns.includes("rubric_binding_json") ? ", 'rubric', json(rubric_binding_json)" : ""}
+            ${columns.has("classification_runs") ? ", 'classificationRuns', classification_runs" : ""}
+            ${columns.has("rubric_binding_json") ? ", 'rubric', json(rubric_binding_json)" : ""}
           ) AS value FROM scan_severity_classifications WHERE scan_id = ?`,
         )
         .get(scanId);
@@ -331,8 +321,6 @@ export function readSeverityClassification(
           tables.includes("scan_severity_assessments") ? scanId : undefined,
         ),
       };
-    });
-  } finally {
-    database.close();
-  }
+    }),
+  );
 }

@@ -490,7 +490,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
       let reads = 0;
       let failureCalls = 0;
       let observations = 0;
-      store.updateProgress = async () => {
+      store.startDiscovery = async () => {
         await progressWrite.pause();
         throw new Error(
           "Deep Scan coordinator lease belongs to a newer generation.",
@@ -704,7 +704,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
     await mkdir(root, { recursive: true });
     await writeFile(path.join(root, "prompt.md"), "previous worker\n");
     fixture.run.dispatchedCount = 2;
-    fixture.run.persistedWorkers = [
+    fixture.run.workers = [
       {
         id: randomUUID(),
         kind: "discovery",

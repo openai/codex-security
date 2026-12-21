@@ -40,36 +40,32 @@ function commit(repository: string, message: string, link?: string) {
 
 test("bundled helpers use the selected revisions for file types, deletions and source previews", () => {
   const { root, repository } = createRepository();
-  writeSource(repository, "src/guard.py", "allowed = True\n");
-  writeSource(repository, "src/handler.py", "value = 'base'\n");
-  writeSource(repository, "src/untouched.py", "unchanged = True\n");
+  writeSource(repository, "src/guard.py", "const allowed = true;\n");
+  writeSource(repository, "src/handler.py", "const value = 'base';\n");
+  writeSource(repository, "src/untouched.py", "const unchanged = true;\n");
   const base = commit(repository, "base", "src/deleted-link.py");
   rmSync(join(repository, "src/deleted-link.py"));
   rmSync(join(repository, "src/guard.py"));
   const binary = Buffer.from([0, 255, 1]);
-  writeSource(repository, "src/handler.py", "value = 'selected'\n");
-  writeSource(repository, "src/new 丁.py", "created = True\n");
+  writeSource(repository, "src/handler.py", "const value = 'selected';\n");
+  writeSource(repository, "src/new 丁.py", "const created = true;\n");
   writeSource(repository, "src/binary.py", binary);
-  writeSource(repository, "tests/example.py", "test_setup = True\n");
+  writeSource(repository, "tests/example.py", "const test_setup = true;\n");
   const head = commit(repository, "head", "src/added-link.py");
   writeSource(repository, "src/handler.py", binary);
   git(repository, "add", "src/handler.py");
   git(repository, "commit", "-qm", "different checkout");
   function run(command: string, flags: string[]) {
     const out = join(root, command);
-    execFileSync(
-      nodeCommand().command,
-      [
-        join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-        command,
-        "--repo",
-        repository,
-        ...flags,
-        "--out",
-        out,
-      ],
-      { env: { ...process.env, PYTHONUTF8: "0" } },
-    );
+    execFileSync(nodeCommand().command, [
+      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+      command,
+      "--repo",
+      repository,
+      ...flags,
+      "--out",
+      out,
+    ]);
     return readFileSync(out, "utf8");
   }
   const inventory = run("generate-in-scope-files", [
@@ -113,7 +109,6 @@ async function startMcp(root: string) {
         ...process.env,
         CODEX_SECURITY_SCAN_ROOT: join(root, "scans"),
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        PYTHONDONTWRITEBYTECODE: "1",
       } as Record<string, string>,
     },
     "compact-diff-test",
@@ -144,7 +139,7 @@ async function startMcp(root: string) {
 
 test("streams oversized option-like user context through the MCP workbench", async () => {
   const { root, repository } = createRepository();
-  writeSource(repository, "src/handler.py", "value = 1\n");
+  writeSource(repository, "src/handler.py", "const value = 1;\n");
   await using client = await startMcp(root);
   const userContext = `--${"é".repeat(64 * 1_024)}`;
   const selection = {
@@ -227,11 +222,11 @@ test.each(["object", "Markdown"])(
   "MCP seals the selected diff with its canonical %s model",
   async (format) => {
     const { root, repository } = createRepository();
-    writeSource(repository, "src/guard.py", "allowed = True\n");
-    writeSource(repository, "src/handler.py", "value = 1\n");
+    writeSource(repository, "src/guard.py", "const allowed = true;\n");
+    writeSource(repository, "src/handler.py", "const value = 1;\n");
     const baseRevision = commit(repository, "base");
     rmSync(join(repository, "src/guard.py"));
-    writeSource(repository, "src/handler.py", "value = 2\n");
+    writeSource(repository, "src/handler.py", "const value = 2;\n");
     const headRevision = commit(repository, "changed");
     await using client = await startMcp(root);
     const { call, tool } = client;

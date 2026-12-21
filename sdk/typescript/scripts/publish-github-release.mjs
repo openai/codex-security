@@ -23,6 +23,84 @@ function output(result) {
   }
   return result.stdout;
 }
+
+function publishedHistory(run, base, reachableTags = []) {
+  const githubReleaseTags = output(
+    run("gh", [
+      "api",
+      "--paginate",
+      `${base}/releases?per_page=100`,
+      "--jq",
+      ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+    ]),
+  ).split(/\r?\n/u);
+  const npmVersions = output(
+    run("npm", [
+      "view",
+      "@openai/codex-security",
+      "versions",
+      "--json",
+      "--prefer-online",
+      "--registry=https://registry.npmjs.org/",
+    ]),
+  );
+  return {
+    registryVersions: JSON.parse(npmVersions),
+    githubReleaseTags,
+    reachableTags,
+  };
+}
+
+const missingRelease = ({ status }) =>
+  status === undefined || status === 404 || status === "404";
+
+function latestStatus(run, base, tag, history) {
+  const latest = githubResource(
+    run,
+    `${base}/releases/latest`,
+    "Unable to resolve the current Latest GitHub Release.",
+    missingRelease,
+  );
+  if (
+    latest !== undefined &&
+    (typeof latest.tag_name !== "string" || latest.tag_name.length === 0)
+  )
+    throw new Error("Unable to resolve the current Latest GitHub Release.");
+  // A newer release can become Latest during pagination or notes generation.
+  const githubReleaseTags = [...history.githubReleaseTags];
+  if (latest) githubReleaseTags.push(latest.tag_name);
+  const { makeLatest } = releaseHistory(tag, { ...history, githubReleaseTags });
+  return { latest: latest?.tag_name, makeLatest };
+}
+
+export function promoteActionRelease(env, run = runCommand) {
+  const { GITHUB_REPOSITORY: repository, RELEASE_VERSION: version } = env;
+  const base = `repos/${repository}`;
+  const tag = `action-v${version}`;
+  // An Action job can be retried after a newer CLI has shipped.
+  const history = publishedHistory(run, base);
+  const { latest, makeLatest } = latestStatus(
+    run,
+    base,
+    `npm-v${version}`,
+    history,
+  );
+  if (!makeLatest || latest === tag) return;
+  if (!history.registryVersions.includes(version)) {
+    throw new Error(
+      `Cannot promote ${tag} until npm lists @openai/codex-security@${version}.`,
+    );
+  }
+  output(
+    run(
+      "gh",
+      ["release", "edit", tag, "--repo", repository, "--latest=true"],
+      "inherit",
+      "inherit",
+    ),
+  );
+}
+
 /** @param {Function} run */
 export function publishGitHubRelease(env, workspace, run = runCommand) {
   const {
@@ -33,24 +111,6 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
     RELEASE_ARCHIVE: archive,
   } = env;
   const base = `repos/${repository}`;
-  const npmVersions = output(
-    run("npm", [
-      "view",
-      "@openai/codex-security",
-      "versions",
-      "--json",
-      "--registry=https://registry.npmjs.org/",
-    ]),
-  );
-  const publishedTags = output(
-    run("gh", [
-      "api",
-      "--paginate",
-      `${base}/releases?per_page=100`,
-      "--jq",
-      ".[] | select(.draft == false and .prerelease == false) | .tag_name",
-    ]),
-  );
   const parent = `${sha}^`;
   let reachableTags = [];
   if (run("git", ["rev-parse", parent], "ignore", "ignore").status === 0) {
@@ -58,11 +118,8 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
       run("git", ["tag", "--merged", parent, "--list", "npm-v*"]),
     ).split("\n");
   }
-  const { previousTag, makeLatest } = releaseHistory(tag, {
-    registryVersions: JSON.parse(npmVersions),
-    githubReleaseTags: publishedTags.split("\n"),
-    reachableTags,
-  });
+  const history = publishedHistory(run, base, reachableTags);
+  const { previousTag } = releaseHistory(tag, history);
   const release = (action, args, assets = []) => {
     const result = run(
       "gh",
@@ -81,8 +138,6 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
       throw { status: 1 };
     }
   };
-  const missingRelease = ({ status }) =>
-    status === undefined || status === 404 || status === "404";
   const existing = githubResource(
     run,
     `${base}/releases/tags/${tag}`,
@@ -153,22 +208,16 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   );
   const notesFile = join(workspace, "published-notes.md");
   writeFileSync(notesFile, notes);
+  // Marketplace uses the repository's Latest release for its workflow snippet.
+  const hasAction = env.HAS_ACTION === "true";
+  const { latest, makeLatest } = hasAction
+    ? { makeLatest: false }
+    : latestStatus(run, base, tag, history);
   if (existing !== undefined) {
-    const latest = githubResource(
-      run,
-      `${base}/releases/latest`,
-      "Unable to resolve the current Latest GitHub Release.",
-      missingRelease,
-    );
-    if (
-      latest !== undefined &&
-      (typeof latest.tag_name !== "string" || latest.tag_name.length === 0)
-    )
-      throw new Error("Unable to resolve the current Latest GitHub Release.");
-    const currentlyLatest = latest?.tag_name === tag;
+    const changeLatest = (latest === tag) !== makeLatest;
     const notesChanged = !Buffer.from(existingNotes).equals(Buffer.from(notes));
-    if (notesChanged || currentlyLatest !== makeLatest) {
-      const args = [`--latest=${makeLatest}`];
+    if (notesChanged || changeLatest) {
+      const args = hasAction ? [] : [`--latest=${makeLatest}`];
       if (notesChanged) args.push("--notes-file", notesFile);
       verifyTag();
       release("edit", args);
@@ -176,7 +225,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
         console.log(
           "Updated existing GitHub Release with reviewed and generated notes.",
         );
-      if (currentlyLatest !== makeLatest)
+      if (changeLatest)
         console.log("Updated existing GitHub Release Latest status.");
     } else console.log("The verified GitHub Release already exists.");
     return;

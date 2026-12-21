@@ -1,5 +1,5 @@
 import type { Octokit } from "@octokit/core";
-import { CANONICAL_GHSA_ID, GHSA_ID } from "./github-identifiers.js";
+import { isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   connectGitHubImport,
@@ -48,20 +48,15 @@ export async function importGitHubAdvisories(
 ): Promise<ImportedGitHubAdvisory[]> {
   options.signal?.throwIfAborted();
   const { repository, requestParams } = githubImportRepository(options);
-  const ids = [
-    ...new Set(
-      (options.advisoryIds ?? []).map((id) =>
-        id
-          .trim()
-          .toLowerCase()
-          .replace(/^ghsa-/u, "GHSA-"),
-      ),
-    ),
-  ];
-  if (ids.some((id) => !CANONICAL_GHSA_ID.test(id)))
-    throw new CodexSecurityError(
-      "GitHub advisory IDs must use GHSA-xxxx-xxxx-xxxx form.",
-    );
+  const ids = new Set<string>();
+  for (const raw of options.advisoryIds ?? []) {
+    const id = raw.trim();
+    if (!isGhsaId(id))
+      throw new CodexSecurityError(
+        "GitHub advisory IDs must use GHSA-xxxx-xxxx-xxxx form.",
+      );
+    ids.add(`GHSA-${id.slice(5).toLowerCase()}`);
+  }
   const source = options.source ?? "repository";
   const state = options.state ?? "published";
   if (source !== "repository" && source !== "global")
@@ -70,18 +65,18 @@ export async function importGitHubAdvisories(
     );
   if (!GITHUB_ADVISORY_STATES.includes(state))
     throw new CodexSecurityError("GitHub advisory state is invalid.");
-  if (source === "global" && ids.length === 0)
+  if (source === "global" && ids.size === 0)
     throw new CodexSecurityError(
       "Select explicit GHSA IDs for global advisories; database-wide import is not supported.",
     );
-  if (ids.length > 0 && state !== "published")
+  if (ids.size > 0 && state !== "published")
     throw new CodexSecurityError(
       "--github-state only filters repository lists; omit it when selecting exact GHSA IDs.",
     );
   try {
     const { host, github } = await connectGitHubImport(options, dependencies);
     const advisories: Advisory[] = [];
-    if (ids.length > 0) {
+    if (ids.size > 0) {
       for (const id of ids) {
         options.signal?.throwIfAborted();
         advisories.push(
@@ -107,10 +102,7 @@ export async function importGitHubAdvisories(
             "GitHub returned an invalid advisory list.",
           );
         for (const advisory of response.data) {
-          if (
-            typeof advisory?.ghsa_id !== "string" ||
-            !GHSA_ID.test(advisory.ghsa_id)
-          )
+          if (!isGhsaId(advisory?.ghsa_id))
             throw new CodexSecurityError(
               "GitHub returned an invalid advisory ID.",
             );
@@ -167,10 +159,7 @@ async function fetchAdvisory(
           "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
           { ...params, ghsa_id: ghsaId },
         );
-  if (
-    typeof response.data?.ghsa_id !== "string" ||
-    response.data.ghsa_id.toLowerCase() !== ghsaId.toLowerCase()
-  )
+  if (!isGhsaId(response.data?.ghsa_id, ghsaId))
     throw new CodexSecurityError("GitHub returned a different advisory ID.");
   return response.data;
 }

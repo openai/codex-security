@@ -1,8 +1,9 @@
 # Hosted Standard scans (protocol v2)
 
-`codex-security scan --host` runs one scan using newline-delimited JSON-RPC on
-stdin/stdout. The only optional flag is `--diff REF`. Hosted scans perform no
-login, update check, local inference, or model fallback.
+`codex-security scan --host` runs one Standard scan with your host’s executor
+over newline-delimited JSON-RPC on stdin and stdout. The only optional flag is
+`--diff REF`. The CLI does not log in, check for updates, run inference locally,
+or fall back to another model.
 
 For hosted patch generation and verification, use the separate
 [hosted remediation API](hosted-remediation.md).
@@ -14,13 +15,14 @@ function to run one hosted Standard scan. `CodexSecurity.run()` retains its loca
 scan behavior; it does not accept a hosted executor. The CLI command is a thin
 JSON-RPC adapter around the same standalone function.
 
-The CLI owns scan registration, plugin lifecycle, target checks, finalization,
-report generation and sealed artifact validation. The host owns authorization,
-frozen checkout, execution, durable run state, replay, reconciliation, usage,
-billing and cleanup. It collects authoritative usage before cleanup and persists
-accepted output independently from inference. Findings ingestion and
-deduplication consume that accepted output separately. CLI workbench state
-remains scan-domain state; there is no hosted-attempt replay store.
+The CLI registers the scan, manages the plugin, checks the target, finalizes the
+scan, generates the report, and validates sealed artifacts. The host authorizes
+the run, freezes the checkout, executes the request, saves run state, handles
+replay and reconciliation, and tracks usage and billing. It collects authoritative
+usage before cleaning up execution state and saves accepted output separately
+from inference. Findings ingestion and deduplication use that accepted output
+independently. The CLI workbench stores scan state, not hosted-attempt replay
+state.
 
 In this TypeScript integration, `host` is your application's executor and
 receipt store. Substitute your authorized model, checkout and frozen revision.
@@ -150,18 +152,19 @@ for repository scans. After preparation, `execution.run` and the terminal
 receipt include the resolved `baseRevision`.
 The CLI verifies both commits in the sealed diff.
 
-Without a diff, omit `scope` to scan the entire repository.
-`{"paths":["."]}` also means the repository. An explicit empty list is invalid;
-root cannot be mixed with narrower paths. Each entry is one literal filename or
-directory: `app/[slug]/page.tsx` and `reports/a,b.ts` are not patterns or lists.
-Significant whitespace is preserved; `" service "` and `" "` do not select
-`"service"` or the repository. An explicit empty string is invalid. Paths use the
-ordinary CLI target resolver's filename semantics, with repository-relative
-paths required here. They are normalized, deduplicated and sorted without
-changing filename characters. Preparation also checks the existing output
-contract: scope paths must be valid UTF-8 and cannot contain control characters,
-backslashes, or start with a drive prefix such as `C:`. Incompatible filenames
-fail before executor dispatch, including on POSIX where those files may exist.
+Without a diff, omit `scope` or use `{"paths":["."]}` to scan the entire
+repository. An empty list is invalid, and root cannot be combined with narrower
+paths. Each entry names one literal repository-relative file or directory:
+`app/[slug]/page.tsx` and `reports/a,b.ts` are not patterns or lists. Whitespace
+is significant; `" service "` and `" "` do not select `"service"` or the
+repository. An empty string is invalid.
+
+The CLI uses its ordinary target resolver's filename semantics, then normalizes,
+deduplicates, and sorts the paths without changing filename characters. Scope
+paths must satisfy the output contract: valid UTF-8, no control characters or
+backslashes, and no drive prefix such as `C:`. Preparation rejects incompatible
+filenames before executor dispatch, including on POSIX where those files may
+exist.
 
 An optional `scope.excludePaths` array skips literal repository-relative files or
 folders and their descendants. It defaults to no exclusions; exclusions take
@@ -172,12 +175,18 @@ remain readable as context, but findings located only in excluded paths are
 removed. Hosts must support the added scope field before requesting exclusions;
 requests without exclusions retain the previous scope shape.
 
-Every included path must exist and remain inside
-the repository at the frozen revision before any execution request. Missing paths fail the whole
-request. Paths available only in the working tree are rejected. A detected
-checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
-are rejected with an actionable correction. Working-tree diffs, Deep, resume,
-mock, local workflow and post-scan execution are unsupported in this API.
+Repository and path scans can start with local changes at the requested commit.
+The manifest records a `git_worktree` target with the revision and snapshot
+digest when those changes affect the snapshot. If files change during the scan,
+the workbench saves a warning. The host can still receive a completed report
+when HEAD matches the requested commit. Findings may reflect local edits.
+Committed diff scans still require a clean checkout.
+
+Every included path must exist at the frozen revision and resolve inside the
+repository before execution. A missing path, including one that exists only in
+the working tree, fails the whole request. Canonical path aliases are rejected
+with an actionable correction. Working-tree diffs, Deep, resume, mock, local
+workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
 workbench, and sends one `execution.run` request. Its JSON-RPC ID equals the
@@ -187,7 +196,7 @@ required `params.requestId`. Params contain `version: 2`, normalized
 
 - `pluginRoot` and `pluginVersion`: the matching bundled plugin.
 - `stateDirectory` and `outputDirectory`: writable paths outside the repository.
-- `environment`: explicit runtime paths and interpreter settings, never host
+- `environment` carries runtime paths and settings. The executor supplies
   inference credentials.
 
 The CLI and executor must share these filesystem paths or explicitly transfer
@@ -202,7 +211,11 @@ the same state. This includes:
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
-  and output directories. The supplied interpreter paths must also resolve.
+  and output directories.
+
+Keep the supplied Node.js executable and plugin settings on the executor.
+Select executables from the trusted host environment and keep them outside
+the target checkout.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -226,18 +239,33 @@ State transfers include private inventories named
 `<scope-input-filename>.scoped-<24 lowercase hex digits>.jsonl`. Hosts can
 remove the request's private inventories after execution finishes.
 
-For repository and path scans, start a dedicated MCP server for the executor
-with the supplied runtime environment. Send the executor's Codex thread ID in
-MCP request metadata (`_meta["openai/threadId"]`). The first draft call binds
-that thread to the running scan if the host has not already bound one. Only
-expose this server to the intended executor. Other threads cannot take over
-the scan. The session ID returned after execution can differ from the thread ID.
+For repository and path scans, start a dedicated MCP server with the supplied
+runtime environment. Expose it only to the intended executor. Send the
+executor's thread ID in `_meta["openai/threadId"]`. Its first draft call
+claims an unassigned scan. The session ID can differ from the thread ID.
+
+Preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls.
+A subagent can write only to a scan already assigned to it. Have the parent
+save the final draft for its own scan.
 
 Before using the bundled diff review tools, the host must bind `scanId` to
-the executor's thread. Run
-`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-from `pluginRoot` with the supplied Python interpreter and environment. Send
-the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+the executor's thread. On Linux, run
+`scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`
+with the supplied environment. Pass the absolute state directory, registered
+scan ID and executor thread ID as JSON on standard input.
+
+```json
+{
+  "stateDirectory": "/path/to/state",
+  "payload": { "scanId": "ID", "threadId": "THREAD" }
+}
+```
+
+The equivalent command from the installed plugin directory is
+`node scripts/workbench_db.mjs set-scan-thread --scan-id ID --thread-id THREAD`.
+Confirm that the binding succeeded before using
+the tools. Send the same thread ID in MCP request metadata
+(`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied
@@ -325,14 +353,16 @@ with `{id: <original run RPC id>, event}`. Invalid optional event payloads are
 ignored; mismatched request IDs are rejected. Stdout contains JSON-RPC only.
 
 Send `{"jsonrpc":"2.0","method":"cancel","params":{"id":"run"}}` with the
-original run request ID. If canceled during checkout verification, the CLI returns
-a canceled receipt with the requested checkout, scope, and rubric before starting
+original run request ID. During checkout verification, cancellation returns a
+canceled receipt with the requested checkout, scope, and rubric without starting
 the executor. Invalid request fields still return a JSON-RPC error.
-After dispatch the CLI aborts its executor signal, emits
-`execution.cancel` with `{requestId}`, and waits for the host's outcome/usage
-before returning a canceled result. For a registered scan, the durable lifecycle
-and final scan receipt record cancellation even if the executor reports failure.
-The `execution` field retains that failure, its diagnostics, and any usage.
+
+After dispatch, the CLI aborts its executor signal, emits `execution.cancel`
+with `{requestId}`, and waits for the host's outcome, including any usage,
+before returning a canceled result. If a scan was registered, its durable
+lifecycle and final receipt record cancellation even if the executor reports
+failure. The `execution` field retains that failure, its diagnostics, and any usage.
+
 A caller deadline during checkout verification returns a failed result without
 registering a scan. After registration it records a failed scan, including
 when the executor acknowledges the deadline with a canceled execution.

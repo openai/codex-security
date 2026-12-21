@@ -7,6 +7,8 @@ description: Use when Codex is already in the validation phase of a security sca
 
 Determine whether each supplied candidate is supported by evidence. Follow [references/validation-guidance.md](references/validation-guidance.md) for evidence selection, instance coverage, and confidence. Use the caller's candidate set, reviewer feedback, and result contract. Preserve candidate identities and discovery fields. Before creating or retaining files, read `../../references/artifact-storage.md`.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Assess the candidates
 
 1. Identify the claimed attacker input, security boundary, relevant control, sensitive operation, and preconditions. Use supplied context and repository evidence; ask for missing information only when it prevents a meaningful assessment.

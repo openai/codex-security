@@ -1,6 +1,6 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import Papa from "papaparse";
-import { text } from "./scanner-import.js";
+import { scannerPrimaryUrl, text } from "./scanner-import.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import type { ExternalFinding } from "./external-findings.js";
@@ -104,7 +104,7 @@ export function wizCsvFinding(
           .join(" "),
         description: text(row["Description"]),
         severity: severity === "none" ? "unknown" : severity,
-        url: text(row["WizURL"]),
+        url: scannerPrimaryUrl(row["WizURL"], "Wiz"),
         advisory_ids: [name],
         packages: [
           {

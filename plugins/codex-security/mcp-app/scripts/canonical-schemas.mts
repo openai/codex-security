@@ -8,7 +8,7 @@ import {
 import { findingDetailSchemas } from "../src/finding-detail-schemas.ts";
 
 // Generator-only definitions: canonical runtime validation uses the selected
-// plugin's exported JSON Schemas in AJV and Python, including legacy type arrays.
+// plugin's exported JSON Schemas in AJV, including legacy type arrays.
 function typeArray<T extends z.ZodType>(schema: T): T {
   z.globalRegistry.add(schema, { ...schema.meta(), legacyTypeArray: true });
   return schema;
@@ -18,7 +18,7 @@ function pattern(source: string) {
 }
 
 const text = z.string().min(1);
-const line = z.number().int().min(1).meta({ maximum: undefined });
+const line = z.int().min(1).meta({ maximum: undefined });
 const {
   textList,
   slug,
@@ -189,7 +189,15 @@ const scanManifest = z.looseObject({
   scan: z
     .looseObject({
       id: text,
-      producer: z.looseObject({ name: text, version: text }),
+      producer: z.looseObject({
+        name: text,
+        version: text,
+        instructionDigests: z
+          .array(pattern("^sha256:[0-9a-f]{64}$").max(71))
+          .min(1)
+          .meta({ uniqueItems: true })
+          .optional(),
+      }),
       status: z.enum(["completed", "failed", "canceled", "interrupted"]),
       warnings: textList.optional(),
       startedAt: timestamp,
@@ -214,7 +222,7 @@ const scanManifest = z.looseObject({
       review: z
         .looseObject({
           excludedPaths: strings,
-          deferredCount: z.number().int().nonnegative().optional(),
+          deferredCount: z.int().nonnegative().optional(),
         })
         .optional(),
       reviewState: z.record(z.string(), z.unknown()).optional(),

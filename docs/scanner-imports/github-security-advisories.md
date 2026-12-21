@@ -1,8 +1,8 @@
 # Import GitHub Security Advisories
 
-Use the JSON array from `codex-security import github-advisories` to import
-repository disclosures or selected GitHub global advisories. Each advisory
-lists the packages and version ranges it affects.
+`codex-security import github-advisories` exports repository disclosures or
+selected GitHub global advisories as a JSON array. Each advisory lists the
+packages and version ranges it affects.
 
 ## Quick start
 

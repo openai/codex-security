@@ -220,7 +220,18 @@ test("reads fractional epoch seconds and zoned ISO timestamps", () => {
     expect(evidence({ ...native, updatedAt }).source_updated_at).toBe(
       1767503167,
     );
-  for (const updatedAt of ["2026-01-04T05:06:07", "1767503167", null])
+  expect(
+    evidence({ ...native, updatedAt: "2024-02-29T23:30:00-01:00" })
+      .source_updated_at,
+  ).toBe(Date.parse("2024-03-01T00:30:00Z") / 1000);
+  for (const updatedAt of [
+    "2026-01-04T05:06:07",
+    "2026-02-29T05:06:07Z",
+    "2026-04-31T05:06:07+02:00",
+    "2026-01-04T24:00:00Z",
+    "1767503167",
+    null,
+  ])
     expect(normalize([{ ...native, updatedAt }]).excluded[0]?.reason).toContain(
       "timestamp",
     );

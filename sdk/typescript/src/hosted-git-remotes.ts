@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { constants } from "node:fs";
 import { access, lstat, readdir, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
@@ -71,7 +72,7 @@ async function recognizedCurlHelper(
           if (file.isFile()) return file;
           if (suffix) return;
         } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
+          const code = nodeErrorCode(error);
           if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES")
             return;
         }
@@ -99,7 +100,7 @@ async function emptyLegacyRemotes(
       if (!(await lstat(dir)).isDirectory() || (await readdir(dir)).length)
         return false;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      if (nodeErrorCode(error) !== "ENOENT") return false;
     }
   }
   return true;
@@ -147,16 +148,12 @@ export async function readHostedGitRemotes(
           overrides[name] = undefined;
     return abortable(async () => {
       try {
-        const output = await gitOutput(
-          repository,
-          args,
-          signal,
+        const output = await gitOutput(repository, args, signal, {
           overrides,
-          undefined,
-          "buffer",
+          encoding: "buffer",
           protectedRoots,
-          environment,
-        );
+          sourceEnvironment: environment,
+        });
         // Keep a byte per character until Git's record boundaries and config keys have been matched.
         return output.toString("latin1").replace(/\n$/u, "");
       } catch (error) {

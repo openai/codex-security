@@ -1,14 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import zlib from "node:zlib";
 import { sessionLines } from "../src/session-lines.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("session-lines-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "session-lines-");
 
 // Native level-3 frame, also usable on Node versions without a compressor.
 const frame = Buffer.from(
@@ -17,26 +14,10 @@ const frame = Buffer.from(
 );
 const line = '{"type":"session_meta","payload":{"id":"compressed"}}';
 
-test("bundled Python reader helper works without native Zstandard", async () => {
+test("the session reader returns lines from every concatenated frame", async () => {
   const path = join(await temporaryDirectory(), "rollout.jsonl.zst");
   await writeFile(path, Buffer.concat([frame, frame]));
-  const output = execFileSync(
-    "node",
-    [
-      "--input-type=module",
-      "--eval",
-      `import zlib from "node:zlib";
-import { pathToFileURL } from "node:url";
-Object.defineProperty(zlib, "createZstdDecompress", { value: undefined });
-const [helper, rollout] = process.argv.slice(1);
-process.argv = [process.execPath, helper, rollout];
-await import(pathToFileURL(helper).href);`,
-      join(PLUGIN_ROOT, "scripts", "read_codex_session.mjs"),
-      path,
-    ],
-    { encoding: "utf8" },
-  );
-  expect(output).toBe(`${line}\n${line}\n`);
+  expect(await Array.fromAsync(sessionLines(path))).toEqual([line, line]);
 });
 
 test.skipIf(typeof zlib.zstdCompressSync !== "function")(

@@ -121,18 +121,16 @@ interface ComponentView {
 
 type DashboardActivityKind = ScanActivity["kind"] | "status" | "warning";
 
+interface InlineMark {
+  start: number;
+  text: string;
+  style: "code" | "bold" | { href: string };
+}
+
 interface DashboardActivityLine {
   text: string;
   kind: DashboardActivityKind | "path" | "code";
-  contentStart?: number;
-  links?: readonly DashboardActivityLink[];
-  code?: readonly string[];
-  bold?: readonly string[];
-}
-
-interface DashboardActivityLink {
-  label: string;
-  target: string;
+  markup?: InlineMark[];
 }
 
 const ACTIVITY_MARKERS: Record<DashboardActivityKind, string> = {
@@ -155,6 +153,18 @@ const LINE_STYLES: Record<DashboardActivityLine["kind"] | "title", string> = {
   status: "32",
   warning: "33",
 };
+
+// Relative to the top of a list. Scrollback counts from the bottom.
+function navigationOffset(key: string, page: () => number): number {
+  if (key === "\u001B[A") return -1;
+  if (key === "\u001B[B") return 1;
+  if (key === "\u001B[5~") return -page();
+  if (key === "\u001B[6~") return page();
+  if (key === "\u001B[H" || key === "\u001B[1~")
+    return -Number.MAX_SAFE_INTEGER;
+  if (key === "\u001B[F" || key === "\u001B[4~") return Number.MAX_SAFE_INTEGER;
+  return 0;
+}
 
 function beforeDeduplication(count = 0) {
   return `${formatItemCount(count, "finding")} before deduplication`;
@@ -342,7 +352,9 @@ export class ScanDashboard {
           else
             budget.error = `Enter a finite total above ${formatUsd(minimum)}.`;
         } else if (key === "\u007F" || key === "\b") {
-          budget.input = budget.input.slice(0, -1);
+          const segments = graphemes.segment(budget.input);
+          const last = segments.containing(budget.input.length - 1);
+          if (last) budget.input = budget.input.slice(0, last.index);
         } else if (key === "\u0015") {
           budget.input = "";
         } else if (!key.startsWith("\u001B") && key >= " ") {
@@ -379,28 +391,16 @@ export class ScanDashboard {
         this.#scrollOffset = 0;
         this.#refresh();
         lines = 0;
-      } else if (key === "\u001B[A") {
-        lines += 1;
-      } else if (key === "\u001B[B") {
-        lines -= 1;
-      } else if (key === "\u0015") {
-        lines += Math.max(1, Math.floor(this.#activityRows() / 2));
-      } else if (key === "\u0004") {
-        lines -= Math.max(1, Math.floor(this.#activityRows() / 2));
-      } else if (key === "\u001B[5~") {
-        lines += this.#activityRows();
-      } else if (key === "\u001B[6~") {
-        lines -= this.#activityRows();
-      } else if (
-        ["\u001B[H", "\u001B[F", "\u001B[1~", "\u001B[4~"].includes(key)
-      ) {
-        if (lines !== 0) this.scroll(lines);
-        this.scroll(
-          key === "\u001B[H" || key === "\u001B[1~"
-            ? Number.MAX_SAFE_INTEGER
-            : -Number.MAX_SAFE_INTEGER,
-        );
-        lines = 0;
+      } else if (key === "\u0015" || key === "\u0004") {
+        const halfPage = Math.max(1, Math.floor(this.#activityRows() / 2));
+        lines += key === "\u0015" ? halfPage : -halfPage;
+      } else {
+        const change = navigationOffset(key, () => this.#activityRows());
+        if (Math.abs(change) === Number.MAX_SAFE_INTEGER) {
+          if (lines !== 0) this.scroll(lines);
+          this.scroll(-change);
+          lines = 0;
+        } else lines -= change;
       }
     }
     if (lines !== 0) this.scroll(lines);
@@ -459,11 +459,15 @@ export class ScanDashboard {
         input.setRawMode?.(this.#inputWasRaw);
         input.pause?.();
       }
-      this.#stream.write(
-        `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
-      );
     } finally {
-      this.#terminalErrors.stop();
+      // Input can close during an interruption while output is still usable.
+      try {
+        this.#stream.write(
+          `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
+        );
+      } finally {
+        this.#terminalErrors.stop();
+      }
     }
   }
 
@@ -527,48 +531,25 @@ export class ScanDashboard {
       ({ receipt }) => receipt.id === event.componentId,
     )?.dashboard;
     if (dashboard === undefined) return;
-    switch (event.type) {
-      case "progress":
-        dashboard.setFiles(event.value);
-        dashboard.setStage(scanPhaseLabel(event.value.phase));
-        break;
-      case "deep-progress":
-        dashboard.#componentReviews = `${event.value.completed} done, ${event.value.active} active`;
-        dashboard.setStage(
-          event.value.consolidating ? "consolidating results" : "discovery",
-        );
-        dashboard.note(formatDeepScanReviews(event.value));
-        break;
-      case "activity":
-        dashboard.record(event.value);
-        break;
-      case "authentication":
-        dashboard.setChatGptAuth(
-          isChatGptAuthentication(event.value, requestedAuth),
-        );
-        break;
-      case "session":
-        dashboard.recordDetails(event.value);
-        break;
-      case "cost":
-        dashboard.setCost(event.value);
-        break;
-      case "usage":
-        dashboard.setUsage(event.value);
-        break;
-      case "measurement":
-        dashboard.setMeasurement(event.value);
-        break;
-      case "usage-observation":
-        dashboard.setUsageObservation(event.value);
-        break;
-      case "workers":
-        dashboard.setStage(scanPhaseLabel(event.value.phase));
-        break;
-      case "warning":
-        dashboard.note(event.value);
-        break;
-    }
+    const { type, value } = event;
+    if (type === "progress" || type === "workers") {
+      if (type === "progress") dashboard.setFiles(value);
+      dashboard.setStage(scanPhaseLabel(value.phase));
+    } else if (type === "deep-progress") {
+      dashboard.#componentReviews = `${value.completed} done, ${value.active} active`;
+      dashboard.setStage(
+        value.consolidating ? "consolidating results" : "discovery",
+      );
+      dashboard.note(formatDeepScanReviews(value));
+    } else if (type === "authentication") {
+      dashboard.setChatGptAuth(isChatGptAuthentication(value, requestedAuth));
+    } else if (type === "activity") dashboard.record(value);
+    else if (type === "session") dashboard.recordDetails(value);
+    else if (type === "cost") dashboard.setCost(value);
+    else if (type === "usage") dashboard.setUsage(value);
+    else if (type === "measurement") dashboard.setMeasurement(value);
+    else if (type === "usage-observation") dashboard.setUsageObservation(value);
+    else if (type === "warning") dashboard.note(value);
     this.#scheduleRefresh();
   }
 
@@ -673,63 +654,57 @@ export class ScanDashboard {
   }
 
   public record(activity: ScanActivity): void {
+    // Capture input before looking up the row. A callback can update history.
+    const entry = { ...activity, recordedAt: this.#options.clock.now() };
     const existing = this.#activities.findIndex(
-      (entry) =>
-        entry.id === activity.id ||
-        (entry.worker === activity.worker &&
-          isFileInventory(entry) &&
-          isFileInventory(activity)),
+      (row) =>
+        row.id === entry.id ||
+        (row.worker === entry.worker &&
+          isFileInventory(row) &&
+          isFileInventory(entry)),
     );
-    const recordedAt =
-      existing < 0
-        ? this.#options.clock.now()
-        : this.#activities[existing]!.recordedAt;
-    const entry = { ...activity, recordedAt };
+    const previous = this.#activities[existing];
+    if (previous) entry.recordedAt = previous.recordedAt;
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
-      const newRows = this.#summaryLines(width, [entry]).length;
-      if (existing < 0) {
+      const rows = (entries: TimedScanActivity[], limit?: number) =>
+        this.#summaryLines(width, entries, limit).length;
+      const newRows = rows([entry]);
+      if (!previous) {
         // Count the append before evicting the oldest entry.
         this.#scrollOffset += newRows;
       } else {
-        const oldRows = this.#summaryLines(width, [
-          this.#activities[existing]!,
-        ]).length;
-        if (newRows !== oldRows) {
-          const rowsAfter = this.#summaryLines(
-            width,
-            this.#activities.slice(existing + 1),
-          ).length;
-          const topFromEnd =
-            this.#scrollOffset +
-            this.#activityRows(this.#usageLayout().footer.length);
-          if (rowsAfter < topFromEnd) {
+        const change = newRows - rows([previous]);
+        if (change) {
+          const following = this.#activities.slice(existing + 1);
+          const viewportTop = () => this.#scrollOffset + this.#activityRows();
+          const limit = viewportTop();
+          let rowsAfter = rows(following, limit);
+          // A callback can scroll farther back while measuring the later entries.
+          if (rowsAfter === limit && viewportTop() > limit)
+            rowsAfter = rows(following);
+          const topFromEnd = viewportTop();
+          if (
+            this.#view === "activity" &&
+            this.#scrollOffset !== 0 &&
+            rowsAfter < topFromEnd
+          ) {
             // Changes above the viewport move its index but not its distance from the end.
             this.#scrollOffset = Math.max(
               0,
-              this.#scrollOffset +
-                Math.max(newRows - oldRows, rowsAfter - topFromEnd),
+              this.#scrollOffset + Math.max(change, rowsAfter - topFromEnd),
             );
           }
         }
       }
     }
-    if (existing < 0) {
-      this.#activities.push(entry);
-    } else {
-      this.#activities[existing] = entry;
-    }
-    if (this.#activities.length > MAX_HISTORY_ENTRIES) {
-      this.#activities.splice(0, this.#activities.length - MAX_HISTORY_ENTRIES);
-    }
+    if (previous) this.#activities[existing] = entry;
+    else this.#activities.push(entry);
+    if (this.#activities.length > MAX_HISTORY_ENTRIES) this.#activities.shift();
     this.#scheduleRefresh();
   }
 
   public recordDetails(session: ScanSessionEvent): void {
-    const previousRows =
-      this.#view === "details" && this.#scrollOffset !== 0
-        ? this.#activityLines(this.#width()).length
-        : 0;
     const timestamp = session.event["timestamp"];
     const recordedAt =
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
@@ -739,6 +714,11 @@ export class ScanDashboard {
         ? this.#options.clock.now()
         : recordedAt,
     };
+    const detailRows = () => this.#activityLines(this.#width()).length;
+    const previousRows =
+      this.#view === "details" && this.#scrollOffset !== 0
+        ? detailRows()
+        : undefined;
     const index = this.#details.findLastIndex(
       (event) => event.recordedAt <= entry.recordedAt,
     );
@@ -746,29 +726,22 @@ export class ScanDashboard {
     if (index + 1 < (this.#detailsCache?.count ?? 0)) {
       this.#detailsCache = null;
     }
-    if (this.#view === "details") {
-      if (this.#scrollOffset !== 0) {
-        this.#scrollOffset += Math.max(
-          0,
-          this.#activityLines(this.#width()).length - previousRows,
-        );
-      }
-      this.#scheduleRefresh();
+    if (previousRows !== undefined) {
+      const change = detailRows() - previousRows;
+      // Formatting an event can switch the view or return it to live.
+      if (this.#view === "details" && this.#scrollOffset !== 0)
+        this.#scrollOffset += Math.max(0, change);
     }
+    if (this.#view === "details") this.#scheduleRefresh();
   }
 
   public scroll(lines: number): void {
     const { footer, details } = this.#usageLayout();
-    const maximum = Math.max(
-      0,
-      this.#activityLines(this.#width()).length +
-        details.length -
-        this.#activityRows(footer.length),
-    );
-    this.#scrollOffset = Math.max(
-      0,
-      Math.min(maximum, this.#scrollOffset + lines),
-    );
+    const requested = Math.max(0, this.#scrollOffset + lines);
+    const rows = this.#activityRows(footer.length);
+    const history = this.#activityLines(this.#width(), requested + rows);
+    const maximum = Math.max(0, history.length + details.length - rows);
+    this.#scrollOffset = Math.min(maximum, requested);
     this.#refresh();
   }
 
@@ -788,6 +761,11 @@ export class ScanDashboard {
     });
   }
 
+  #elapsed(end: number | null = null): number {
+    const now = end ?? this.#options.clock.now();
+    return Math.max(0, Math.floor((now - this.#startedAt) / 1_000));
+  }
+
   #frame(): string {
     if (this.#options.presentation === "components") {
       return this.#showComponent
@@ -796,30 +774,14 @@ export class ScanDashboard {
     }
     const publication = this.#options.presentation === "publication";
     const verification = this.#options.presentation === "verification";
-    const findingProgress = publication || verification;
+    const findingProgress = this.#findingProgress;
     const width = this.#width();
     const { footer, details } = this.#usageLayout();
     const availableRows = this.#availableActivityRows(footer.length);
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
-    const elapsed = Math.max(
-      0,
-      Math.floor(
-        ((this.#finishedAt ?? this.#options.clock.now()) - this.#startedAt) /
-          1_000,
-      ),
-    );
-    const time = formatElapsed(elapsed);
-    const count = this.#files === null ? null : scanProgressCount(this.#files);
-    const files =
-      count === null
-        ? "waiting for inventory"
-        : count.label === "reviews"
-          ? `${formatCount(count.completed)} / ${formatCount(count.total)} completed`
-          : count.completed > 0
-            ? `${formatCount(count.completed)} / ${formatCount(count.total)} reviewed`
-            : `${formatCount(count.total)} in scope`;
-    let history = this.#activityLines(width);
+    const time = formatElapsed(this.#elapsed(this.#finishedAt));
+    let history = this.#activityLines(width, activityRows + this.#scrollOffset);
     if (details.length > 0) history = history.concat(details);
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
@@ -849,78 +811,87 @@ export class ScanDashboard {
     }
     if (this.#options.componentName !== undefined)
       scrollStatus = `Esc components · ${scrollStatus}`;
-    const model = this.#options.model;
+    const { model, componentName, repository, mode } = this.#options;
+    const title = ["  CODEX SECURITY"];
+    if (publication) title.push("PUBLISH");
+    if (verification) title.push("VERIFY-FIX");
+    title.push(basename(repository));
+    if (componentName !== undefined) title.push(componentName);
+    if (model !== undefined)
+      title.push(`${model.model} (${model.reasoningEffort})`);
+    if (this.#view === "details") {
+      const source =
+        typeof this.#source === "number"
+          ? `worker ${this.#source}`
+          : this.#source;
+      title.push(source === "all" ? "DETAILS" : `DETAILS · ${source}`);
+    }
 
-    return this.#formatFrame([
-      `  CODEX SECURITY  ·  ${publication ? "PUBLISH  ·  " : verification ? "VERIFY-FIX  ·  " : ""}${basename(this.#options.repository)}${this.#options.componentName === undefined ? "" : `  ·  ${this.#options.componentName}`}${model === undefined ? "" : `  ·  ${model.model} (${model.reasoningEffort})`}${this.#view === "details" ? `  ·  DETAILS${this.#source === "all" ? "" : ` · ${typeof this.#source === "number" ? `worker ${this.#source}` : this.#source}`}` : ""}`,
-      ...(availableRows > 0 ? [divider] : []),
-      ...activity,
-      ...(availableRows >= 0 ? [divider] : []),
-      ...(findingProgress
-        ? [
-            `  STAGE     ${this.#stage}`,
-            `  FINDINGS  ${this.#publicationProgress === null ? "waiting for findings" : `${formatCount(this.#publicationProgress.completed)} / ${formatCount(this.#publicationProgress.total)} processed`}`,
-          ]
-        : [
-            ...(this.#options.mode === "deep"
-              ? []
-              : [
-                  `  STAGE    ${this.#stage}`,
-                  `  ${count?.label === "reviews" ? "REVIEWS" : "FILES  "}  ${files}`,
-                ]),
-            ...footer,
-            ...(this.#budget === null
-              ? []
-              : [
-                  budgetField(this.#budget.input, width),
-                  width < 54
-                    ? this.#budget.error.replace(
-                        "Enter a finite total",
-                        "Total must be",
-                      ) || "Enter blank/Esc keeps limit"
-                    : `           ${this.#budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
-                ]),
-          ]),
-      this.#budget !== null && width < 45
+    const lines: (string | DashboardActivityLine)[] = [title.join("  ·  ")];
+    if (availableRows > 0) lines.push(divider);
+    for (const line of activity) lines.push(line);
+    if (availableRows >= 0) lines.push(divider);
+    const budget = this.#budget;
+    if (findingProgress) {
+      const progress = this.#publicationProgress;
+      lines.push(
+        `  STAGE     ${this.#stage}`,
+        `  FINDINGS  ${progress ? ratio(progress) + " processed" : "waiting for findings"}`,
+      );
+    } else {
+      if (mode !== "deep") {
+        const count = this.#files && scanProgressCount(this.#files);
+        const reviews = count?.label === "reviews";
+        let files = "waiting for inventory";
+        if (count)
+          files =
+            reviews || count.completed > 0
+              ? `${ratio(count)} ${reviews ? "completed" : "reviewed"}`
+              : `${formatCount(count.total)} in scope`;
+        lines.push(
+          `  STAGE    ${this.#stage}`,
+          `  ${reviews ? "REVIEWS" : "FILES  "}  ${files}`,
+        );
+      }
+      for (const line of footer) lines.push(line);
+      if (budget)
+        lines.push(
+          budgetField(budget.input, width),
+          width < 54
+            ? budget.error.replace("Enter a finite total", "Total must be") ||
+                "Enter blank/Esc keeps limit"
+            : `           ${budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
+        );
+    }
+    lines.push(
+      budget && width < 45
         ? "Enter apply · Ctrl+C exit"
-        : `  TIME     ${time}  ·  ${this.#budget === null ? scrollStatus : "Enter to apply · Ctrl+C to exit"}`,
-    ]);
+        : `  TIME     ${time}  ·  ${budget ? "Enter to apply · Ctrl+C to exit" : scrollStatus}`,
+    );
+    return this.#formatFrame(lines);
   }
 
   #formatFrame(lines: (string | DashboardActivityLine)[]): string {
     const width = this.#width();
-    return (
-      CURSOR_HOME +
-      lines
-        .map((line, index) => {
-          const text = typeof line === "string" ? line : line.text;
-          const clean = fitLine(terminalText(text), width);
-          const colored =
-            this.#options.color === true
-              ? styleLine(
-                  clean,
-                  typeof line === "string"
-                    ? index === 0
-                      ? "title"
-                      : undefined
-                    : line.kind,
-                  typeof line !== "string" && this.#view === "details",
-                )
-              : clean;
-          const formatted =
-            typeof line === "string"
-              ? colored
-              : linkActivity(
-                  this.#options.color === true
-                    ? styleInlineCode(colored, line)
-                    : colored,
-                  line.links,
-                  line.contentStart,
-                );
-          return `${ERASE_LINE}${formatted}`;
-        })
-        .join("\n")
-    );
+    const color = this.#options.color === true;
+    const format = (line: string | DashboardActivityLine, index: number) => {
+      const activity = typeof line !== "string";
+      const text = activity ? line.text : line;
+      let value = fitLine(terminalText(text), width);
+      if (activity && line.markup)
+        value = renderInline(
+          value,
+          line.markup,
+          color,
+          line.kind === "message",
+        );
+      if (color) {
+        const kind = activity ? line.kind : index === 0 ? "title" : undefined;
+        value = styleLine(value, kind, activity && this.#view === "details");
+      }
+      return ERASE_LINE + value;
+    };
+    return CURSOR_HOME + lines.map(format).join("\n");
   }
 
   #componentInput(keys: readonly string[]): void {
@@ -939,16 +910,7 @@ export class ScanDashboard {
       ) {
         this.#showComponent = true;
       } else {
-        const change =
-          key === "\u001B[A"
-            ? -1
-            : key === "\u001B[B"
-              ? 1
-              : key === "\u001B[5~"
-                ? -this.#componentRows()
-                : key === "\u001B[6~"
-                  ? this.#componentRows()
-                  : 0;
+        const change = navigationOffset(key, () => this.#componentPage().rows);
         this.#selectedComponent = Math.max(
           0,
           Math.min(
@@ -956,38 +918,62 @@ export class ScanDashboard {
             this.#selectedComponent + change,
           ),
         );
-        if (key === "\u001B[H" || key === "\u001B[1~")
-          this.#selectedComponent = 0;
-        if (key === "\u001B[F" || key === "\u001B[4~")
-          this.#selectedComponent = Math.max(0, this.#components.length - 1);
       }
     }
     this.#refresh();
   }
 
-  #compactComponents(costLines: string[]): boolean {
-    return (
-      this.#width() < 60 || (this.#stream.rows ?? 24) < 11 + costLines.length
-    );
+  #componentPage() {
+    const width = this.#width();
+    const height = Math.max(1, this.#stream.rows ?? 24);
+    const costLines = this.#componentCostLines(width);
+    const available = height - 10 - costLines.length;
+    const compact = width < 60 || available < 1;
+    return { width, height, costLines, compact, rows: compact ? 1 : available };
   }
 
-  #componentRows(costLines = this.#componentCostLines()): number {
-    return this.#compactComponents(costLines)
-      ? 1
-      : (this.#stream.rows ?? 24) - 10 - costLines.length;
+  #componentCostLines(width: number) {
+    if (!this.#showCost) return [];
+    const costs: Readonly<ScanCost>[] = [];
+    let partial = false;
+    let waiting = true;
+    for (const { receipt, dashboard } of this.#components) {
+      const coverage = dashboard.#usageCoverage;
+      const cost = dashboard.#cost;
+      if (cost !== null) costs.push(cost);
+      if (!receipt.notStarted && (cost === null || coverage !== "complete"))
+        partial = true;
+      const { status } = receipt;
+      if (coverage !== null || (status !== "pending" && status !== "started"))
+        waiting = false;
+    }
+    const summary = costs.length
+      ? formatScanCosts(costs) + (partial ? " (partial)" : "")
+      : waiting
+        ? "waiting for usage"
+        : "unavailable";
+    const lines = [summary, "component scans only"];
+    const limit = this.#options.maxTotalCostUsd;
+    if (limit !== undefined) lines.push(`${formatUsd(limit)} total limit`);
+    const perComponent = this.#components[0]?.receipt.maxCostUsd;
+    if (perComponent !== undefined)
+      lines.push(`up to ${formatUsd(perComponent)} per component`);
+    return wrapActivity("  COST     ", lines.join(" · "), width);
   }
 
   #componentFrame(): string {
-    const width = this.#width();
-    const costLines = this.#componentCostLines();
-    const rows = this.#componentRows(costLines);
-    const first = Math.max(
-      0,
-      Math.min(
-        this.#selectedComponent - Math.floor(rows / 2),
-        this.#components.length - rows,
-      ),
-    );
+    const { width, height, costLines, compact, rows } = this.#componentPage();
+    const counts = { started: 0, pending: 0, completed: 0, failed: 0 };
+    let notStarted = 0;
+    let total = 0;
+    for (const { receipt } of this.#components) {
+      counts[receipt.status]++;
+      if (receipt.notStarted) notStarted++;
+      total += receipt.findingCount ?? 0;
+    }
+    const index = this.#selectedComponent;
+    const start = index - Math.floor(rows / 2);
+    const first = Math.max(0, Math.min(start, this.#components.length - rows));
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
@@ -1002,12 +988,42 @@ export class ScanDashboard {
             : receipt.notStarted
               ? "Not started"
               : COMPONENT_STATUS[receipt.status];
-        return { receipt, status, progress };
+        return { receipt, status, progress, dashboard };
       });
-    const progressWidth = Math.max(
-      "Progress".length,
-      ...visible.map(({ progress }) => progress.length),
-    );
+    const selected = this.#components[index]?.receipt;
+    const findings = this.#componentSummary ?? beforeDeduplication(total);
+    const queue = `${counts.pending} queued · ${formatComponentFailures(counts.failed, notStarted)}`;
+    if (compact) {
+      const item = visible[0];
+      const lines = [
+        `COMPONENTS  ${counts.completed} done · ${counts.started} running`,
+        queue,
+      ];
+      if (item) {
+        const { receipt, status, progress, dashboard } = item;
+        lines.push(
+          `› ${first + 1}/${this.#components.length} ${receipt.name}`,
+          `${status} · ${progress}`,
+          `Findings: ${receipt.findingCount ?? "—"}`,
+        );
+        if (this.#showCost)
+          lines.push(`Cost: ${dashboard.#componentCostLabel()}`);
+        if (receipt.error) lines.push(receipt.error);
+      } else lines.push(this.#stage);
+      const scope = selected?.paths.join(", ") ?? "";
+      lines.push(...costLines, findings, scope, this.#stage);
+      const frame = lines.slice(0, height - 1);
+      while (frame.length < height - 1) frame.push("");
+      frame.push("↑↓ select · Enter view · Ctrl+C");
+      return this.#formatFrame(frame);
+    }
+    let progressWidth = "Progress".length;
+    let statusWidth = "Status".length;
+    for (const { progress, status } of visible) {
+      progressWidth = Math.max(progressWidth, progress.length);
+      statusWidth = Math.max(statusWidth, stringWidth(status));
+    }
+    // Offscreen prices still determine column widths in the full table.
     const costs = this.#showCost
       ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
       : [];
@@ -1016,93 +1032,43 @@ export class ScanDashboard {
       width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
     // When space is tight, share the original 35 status and progress columns
     // so adding the unit doesn't push the cost amount offscreen.
-    const statusWidth = Math.min(
-      Math.max(
-        "Status".length,
-        ...visible.map(({ status }) => stringWidth(status)),
-      ),
+    statusWidth = Math.min(
+      statusWidth,
       Math.max("Status".length, 35 - progressWidth, nameAndStatusWidth - 10),
     );
     const nameWidth = Math.max(10, nameAndStatusWidth - statusWidth);
-    const row = (
-      marker: string,
-      name: string,
-      status: string,
-      progress: string,
-      findings: string,
-      cost: string,
-    ): string =>
-      `  ${marker} ${fitCell(terminalText(name), nameWidth)} ${fitCell(terminalText(status), statusWidth)} ${progress.padStart(progressWidth)} ${findings.padStart(8)}${this.#showCost ? ` ${cost}` : ""}`;
-    const table = visible.map(({ receipt, status, progress }, index) =>
-      row(
-        first + index === this.#selectedComponent ? "›" : " ",
-        receipt.name,
-        status,
-        progress,
-        receipt.findingCount === undefined
-          ? "—"
-          : formatCount(receipt.findingCount),
-        costs[first + index] ?? "",
-      ),
-    );
+    const row = (item?: (typeof visible)[number], offset = 0) => {
+      const marker = item && first + offset === index ? "›" : " ";
+      const count = item?.receipt.findingCount;
+      const columns = [
+        `  ${marker}`,
+        fitCell(terminalText(item?.receipt.name ?? "Component"), nameWidth),
+        fitCell(terminalText(item?.status ?? "Status"), statusWidth),
+        (item?.progress ?? "Progress").padStart(progressWidth),
+        item
+          ? (count === undefined ? "—" : formatCount(count)).padStart(8)
+          : "Findings",
+      ];
+      if (this.#showCost) columns.push(item ? costs[first + offset]! : "Cost");
+      return columns.join(" ");
+    };
+    const table = visible.map(row);
     if (table.length === 0) table.push(`  ${this.#stage}…`);
     while (table.length < rows) table.push("");
-    const count = (status: ComponentReceipt["status"]) =>
-      this.#components.filter(({ receipt }) => receipt.status === status)
-        .length;
-    const notStarted = this.#components.filter(
-      ({ receipt }) => receipt.notStarted,
-    ).length;
-    const selected = this.#components[this.#selectedComponent]?.receipt;
-    const findings =
-      this.#componentSummary ??
-      beforeDeduplication(
-        this.#components.reduce(
-          (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
-          0,
-        ),
-      );
-    if (this.#compactComponents(costLines)) {
-      const height = Math.max(1, this.#stream.rows ?? 24);
-      const item = visible[0];
-      const heading = [
-        `COMPONENTS  ${count("completed")} done · ${count("started")} running`,
-        `${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
-        ...(item === undefined
-          ? [this.#stage]
-          : [
-              `› ${first + 1}/${this.#components.length} ${item.receipt.name}`,
-              `${item.status} · ${item.progress}`,
-              `Findings: ${item.receipt.findingCount ?? "—"}`,
-              ...(this.#showCost ? [`Cost: ${costs[first]}`] : []),
-              ...(item.receipt.error ? [item.receipt.error] : []),
-            ]),
-      ];
-      const detail = [
-        ...costLines,
-        findings,
-        selected?.paths.join(", ") ?? "",
-        this.#stage,
-      ];
-      const lines = [...heading, ...detail].slice(0, height - 1);
-      while (lines.length < height - 1) lines.push("");
-      lines.push("↑↓ select · Enter view · Ctrl+C");
-      return this.#formatFrame(lines);
-    }
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
+      `  ${counts.completed} complete · ${counts.started} running · ${queue}`,
       "",
-      row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
+      row(),
       ...table,
       divider,
       `  SCOPE    ${selected?.paths.join(", ") ?? "waiting for component plan"}`,
       `  STATUS   ${selected?.error ?? findings}`,
       ...costLines,
       `  STAGE    ${this.#stage}`,
-      `  TIME     ${formatElapsed(Math.max(0, Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000)))} · ↑↓ select · Enter activity · Ctrl+C cancel`,
+      `  TIME     ${formatElapsed(this.#elapsed())} · ↑↓ select · Enter activity · Ctrl+C cancel`,
     ]);
   }
 
@@ -1121,36 +1087,6 @@ export class ScanDashboard {
     return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
   }
 
-  #componentCostLines(): string[] {
-    if (!this.#showCost) return [];
-    const costs = this.#components.flatMap(({ dashboard }) =>
-      dashboard.#cost === null ? [] : [dashboard.#cost],
-    );
-    let summary: string;
-    if (costs.length) {
-      const partial = this.#components.some(
-        ({ dashboard, receipt }) =>
-          !receipt.notStarted &&
-          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
-      );
-      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
-    } else {
-      const waiting = this.#components.every(
-        ({ dashboard, receipt }) =>
-          dashboard.#usageCoverage === null &&
-          (receipt.status === "pending" || receipt.status === "started"),
-      );
-      summary = waiting ? "waiting for usage" : "unavailable";
-    }
-    const lines = [summary, "component scans only"];
-    if (this.#options.maxTotalCostUsd !== undefined)
-      lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
-    const perComponent = this.#components[0]?.receipt.maxCostUsd;
-    if (perComponent !== undefined)
-      lines.push(`up to ${formatUsd(perComponent)} per component`);
-    return wrapActivity("  COST     ", lines.join(" · "), this.#width());
-  }
-
   #width(): number {
     return Math.max(1, Math.min(this.#stream.columns ?? 88, 160));
   }
@@ -1160,10 +1096,8 @@ export class ScanDashboard {
   }
 
   #availableActivityRows(usageRows: number): number {
-    const findingProgress =
-      this.#options.presentation === "publication" ||
-      this.#options.presentation === "verification";
-    const stageRows = this.#options.mode === "deep" && !findingProgress ? 0 : 2;
+    const stageRows =
+      this.#options.mode === "deep" && !this.#findingProgress ? 0 : 2;
     return (
       (this.#stream.rows ?? 24) -
       FIXED_SCREEN_ROWS -
@@ -1173,13 +1107,13 @@ export class ScanDashboard {
     );
   }
 
+  get #findingProgress() {
+    const { presentation } = this.#options;
+    return presentation === "publication" || presentation === "verification";
+  }
+
   #usageLayout(): { footer: string[]; details: DashboardActivityLine[] } {
-    if (
-      this.#options.presentation === "publication" ||
-      this.#options.presentation === "verification"
-    ) {
-      return { footer: [], details: [] };
-    }
+    if (this.#findingProgress) return { footer: [], details: [] };
     const width = this.#width();
     // Short terminals can move the end of a reading into the details view.
     const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
@@ -1190,17 +1124,17 @@ export class ScanDashboard {
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
+    const freshness =
+      this.#tokens === null
+        ? null
+        : (this.#usageFreshness ?? USAGE_TIME_UNAVAILABLE);
+    const reading = (label: string, value: string | null) =>
+      value === null ? [] : wrapActivity(label, value, width);
     const lines = [
-      ...wrapActivity("  TOKENS   ", tokens, width),
-      ...this.#costLines(prefix),
-      ...(this.#tokens === null
-        ? []
-        : wrapActivity(
-            "  USAGE    ",
-            this.#usageFreshness ?? USAGE_TIME_UNAVAILABLE,
-            width,
-          )),
-      ...(limits === null ? [] : wrapActivity("  LIMITS   ", limits, width)),
+      ...reading("  TOKENS   ", tokens),
+      ...reading("  COST     ", this.#costText(prefix)),
+      ...reading("  USAGE    ", freshness),
+      ...reading("  LIMITS   ", limits),
     ];
     // Both dividers can give way, but one activity row must remain.
     const capacity = Math.max(0, this.#availableActivityRows(0) + 1);
@@ -1220,40 +1154,34 @@ export class ScanDashboard {
     return { footer, details: [] };
   }
 
-  #costLines(prefix: string): string[] {
-    if (!this.#showCost) return [];
-    const limit = this.#options.maxCostUsd;
-    let cost: string;
-    if (this.#cost === null) {
-      if (limit === undefined) {
-        if (
-          estimateScanCost(
-            this.#options.model?.model,
-            { input_tokens: 0, output_tokens: 0 },
-            this.#options.pricingContext,
-          ) === null
-        )
-          return [];
-        return wrapActivity(
-          "  COST     ",
-          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
-          this.#width(),
-        );
-      }
-      cost = `— / ${formatUsd(limit)}`;
-    } else {
-      cost = formatScanCost(this.#cost);
-      if (limit !== undefined)
-        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
+  #costText(prefix: string): string | null {
+    if (!this.#showCost) return null;
+    const { maxCostUsd: limit, model, pricingContext } = this.#options;
+    if (this.#cost === null && limit === undefined) {
+      const price = estimateScanCost(
+        model?.model,
+        { input_tokens: 0, output_tokens: 0 },
+        pricingContext,
+      );
+      if (price === null) return null;
+      return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }
-    return wrapActivity(
-      "  COST     ",
-      `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
-      this.#width(),
+    let cost = this.#cost === null ? "—" : formatScanCost(this.#cost);
+    if (limit !== undefined) {
+      if (this.#cost === null) cost += ` / ${formatUsd(limit)}`;
+      else {
+        const spent = this.#cost.estimatedUsd;
+        cost += `; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}`;
+      }
+    }
+    return (
+      prefix +
+      cost +
+      (this.#usageCoverage === "unavailable" ? " (usage unavailable)" : "")
     );
   }
 
-  #activityLines(width: number): DashboardActivityLine[] {
+  #activityLines(width: number, tailRows = Infinity): DashboardActivityLine[] {
     if (this.#view === "details") {
       let cache = this.#detailsCache;
       if (
@@ -1269,10 +1197,9 @@ export class ScanDashboard {
           summaries: new Map(),
         };
       }
-      if (cache.count === this.#details.length) return cache.lines;
-      const events = this.#details.slice(cache.count);
-      cache.count = this.#details.length;
-      for (const { threadId, worker, event, recordedAt } of events) {
+      while (cache.count < this.#details.length) {
+        const { threadId, worker, event, recordedAt } =
+          this.#details[cache.count++]!;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
@@ -1318,22 +1245,13 @@ export class ScanDashboard {
           `  [${formatLocalTime(recordedAt)}] ${source} · `,
           width,
         );
-        const code: string[] = [];
-        const bold: string[] = [];
-        if (prose) {
-          description = description.replaceAll(
-            /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu,
-            (_match: string, inline: string, strong: string) => {
-              const text = inline ?? strong;
-              (inline === undefined ? bold : code).push(text);
-              return text;
-            },
-          );
-        }
-        const paragraphs = description.split(/\r?\n/u);
+        const { text: content, markup } = prose
+          ? inlineMarkup(description, "details")
+          : { text: description };
+        const paragraphs = content.split(/\r?\n/u);
         const lines =
           paragraphs.length === 1
-            ? wrapActivity(prefix, description, width)
+            ? wrapActivity(prefix, content, width)
             : paragraphs.flatMap((line, index) =>
                 wrapCode(
                   index === 0 ? prefix : " ".repeat(prefix.length),
@@ -1345,32 +1263,26 @@ export class ScanDashboard {
           cache.lines.push({
             text,
             kind: "path",
-            code,
-            bold,
-            contentStart: prefix.length,
+            markup: markup?.(text, prefix.length),
           });
         }
       }
       return cache.lines;
     }
-    return this.#summaryLines(width, this.#activities);
+    return this.#summaryLines(width, this.#activities, tailRows);
   }
 
   #summaryLines(
     width: number,
     activities: readonly TimedScanActivity[],
+    tailRows = Infinity,
   ): DashboardActivityLine[] {
-    const elapsed = Math.max(
-      0,
-      Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000),
-    );
-    const runningIcon = ["◐", "◓", "◑", "◒"][elapsed % 4];
-    const lines: DashboardActivityLine[] = [];
+    const runningIcon = ["◐", "◓", "◑", "◒"][this.#elapsed() % 4];
     const append = (
+      lines: DashboardActivityLine[],
       prefix: string,
       value: string,
       kind: DashboardActivityLine["kind"],
-      generatedPrefix = "",
     ): void => {
       prefix = fitActivityPrefix(prefix, width);
       if (kind !== "message" && kind !== "reasoning") {
@@ -1388,45 +1300,26 @@ export class ScanDashboard {
           fenced = !fenced;
           continue;
         }
-        const links: DashboardActivityLink[] = [];
-        const code: string[] = [];
-        const description = fenced
-          ? source
-          : source.replaceAll(
-              /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu,
-              (
-                _match: string,
-                inline: string,
-                label: string,
-                target: string,
-              ) => {
-                if (inline !== undefined) {
-                  code.push(inline);
-                  return inline;
-                }
-                links.push({ label, target });
-                return label;
-              },
-            );
-        const wrapped = fenced
-          ? wrapCode(started ? continuation : prefix, description, width)
-          : wrapActivity(started ? continuation : prefix, description, width);
+        const { text: description, markup } = fenced
+          ? { text: source }
+          : inlineMarkup(source, "activity");
+        const wrap = fenced ? wrapCode : wrapActivity;
+        const wrapped = wrap(
+          started ? continuation : prefix,
+          description,
+          width,
+        );
         for (const text of wrapped) {
           lines.push({
             text,
             kind: fenced ? "code" : kind,
-            links,
-            code,
-            contentStart: prefix.length + generatedPrefix.length,
+            markup: markup?.(text, prefix.length),
           });
-          generatedPrefix = generatedPrefix
-            .slice(text.length - prefix.length)
-            .trimStart();
           started = true;
         }
       }
     };
-    for (const entry of activities) {
+    const render = (entry: TimedScanActivity) => {
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
             entry.description,
@@ -1441,26 +1334,28 @@ export class ScanDashboard {
             ? runningIcon
             : ACTIVITY_MARKERS[kind];
       const cached = this.#activityCache.get(entry);
-      if (cached?.width === width && cached.icon === icon) {
-        for (const line of cached.lines) lines.push(line);
-        continue;
-      }
-      const first = lines.length;
+      if (cached?.width === width && cached.icon === icon) return cached.lines;
+      const lines: DashboardActivityLine[] = [];
       const timestamp = `[${formatLocalTime(entry.recordedAt)}]`;
       const worker =
         entry.worker === undefined ? "" : `worker ${entry.worker} · `;
       const prefix = `  ${timestamp} ${icon} `;
-      append(prefix, `${worker}${entry.description}`, kind, worker);
+      append(lines, prefix, `${worker}${entry.description}`, kind);
       for (const path of entry.paths) {
-        append(" ".repeat(prefix.length), path, "path");
+        append(lines, " ".repeat(prefix.length), path, "path");
       }
-      this.#activityCache.set(entry, {
-        width,
-        icon,
-        lines: lines.slice(first),
-      });
+      this.#activityCache.set(entry, { width, icon, lines });
+      return lines;
+    };
+
+    // Scroll offsets count from the live end, so older rows cannot affect a full frame.
+    const rows: DashboardActivityLine[] = [];
+    for (let i = activities.length - 1; i >= 0 && rows.length < tailRows; i--) {
+      const lines = render(activities[i]!);
+      for (let j = lines.length - 1; j >= 0 && rows.length < tailRows; j--)
+        rows.push(lines[j]!);
     }
-    return lines;
+    return rows.reverse();
   }
 }
 
@@ -1506,13 +1401,17 @@ function detailsDescription(
     const name =
       typeof payload["name"] === "string" ? payload["name"] : "shell";
     const arguments_ = payload["arguments"] ?? payload["input"];
-    const text =
-      typeof arguments_ === "string"
-        ? arguments_
-        : arguments_ === undefined
-          ? ""
+    if (arguments_ === undefined || arguments_ === "") return `tool ${name}`;
+    try {
+      const text =
+        typeof arguments_ === "string"
+          ? arguments_
           : JSON.stringify(arguments_);
-    return `tool ${name}${text === "" ? "" : `: ${text}`}`;
+      return `tool ${name}: ${text}`;
+    } catch {
+      // Parsed session JSON can nest more deeply than JSON.stringify accepts.
+      return `tool ${name}: arguments unavailable`;
+    }
   }
   return itemType.replaceAll("_", " ");
 }
@@ -1527,69 +1426,74 @@ function detailsText(value: unknown): string {
     .join("\n");
 }
 
-function replaceVisibleText(
-  value: string,
-  search: string,
-  replacement: string,
-  contentStart = 0,
-): string {
-  let replaced = false;
+function inlineMarkup(source: string, view: "details" | "activity") {
+  const pattern =
+    view === "details"
+      ? /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu
+      : /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
+  const marks: InlineMark[] = [];
+  let text = "";
   let offset = 0;
-  return value
-    .split(/(\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][\s\S]*?(?:\u0007|\u001B\\))/gu)
-    .map((part, index) => {
-      if (index % 2 === 1) return part;
-      const start = Math.max(0, contentStart - offset);
-      offset += part.length;
-      if (replaced || start >= part.length) return part;
-      return (
-        part.slice(0, start) +
-        part.slice(start).replace(search, () => {
-          replaced = true;
-          return replacement;
-        })
-      );
-    })
-    .join("");
-}
-
-function styleInlineCode(value: string, line: DashboardActivityLine): string {
-  for (const text of line.bold ?? []) {
-    value = replaceVisibleText(
-      value,
-      text,
-      `\u001B[1m${text}\u001B[22m`,
-      line.contentStart,
-    );
+  for (const match of source.matchAll(pattern)) {
+    const [raw, code, label = "", target] = match;
+    text += stripAnsi(source.slice(offset, match.index));
+    const value = terminalText(code ?? label);
+    const href = target && safeHyperlinkTarget(target);
+    if (code || view === "details" || href)
+      marks.push({
+        start: text.length,
+        text: value,
+        style: href ? { href } : code ? "code" : "bold",
+      });
+    text += value;
+    offset = match.index + raw.length;
   }
-  for (const text of line.code ?? []) {
-    value = replaceVisibleText(
-      value,
-      text,
-      `\u001B[2m${text}\u001B[22m${line.kind === "message" ? "\u001B[1m" : ""}`,
-      line.contentStart,
-    );
-  }
-  return value;
-}
+  text += source.slice(offset);
+  if (!marks.length) return { text };
 
-function linkActivity(
-  value: string,
-  links: readonly DashboardActivityLink[] | undefined,
-  contentStart?: number,
-): string {
-  for (const { label, target } of links ?? []) {
-    const safe = safeHyperlinkTarget(target);
-    if (safe !== undefined) {
-      value = replaceVisibleText(
-        value,
-        label,
-        `\u001B]8;;${safe}\u0007${label}\u001B]8;;\u0007`,
-        contentStart,
-      );
+  // Wrapping can drop whitespace between rows. Locate the next row in source
+  // order so identical text never borrows a different occurrence's link.
+  const visible = terminalText(text);
+  let cursor = 0;
+  let next = 0;
+  function markup(line: string, prefix: number) {
+    const body = line.slice(prefix);
+    const start = visible.indexOf(body, cursor);
+    if (start < 0) return;
+    cursor = start + body.length;
+    const row: InlineMark[] = [];
+    for (
+      let mark = marks[next];
+      mark && mark.start < cursor;
+      mark = marks[++next]
+    ) {
+      if (mark.start >= start && mark.start + mark.text.length <= cursor)
+        row.push({ ...mark, start: prefix + mark.start - start });
     }
+    return row.length ? row : undefined;
   }
-  return value;
+  return { text, markup };
+}
+
+function renderInline(
+  value: string,
+  marks: InlineMark[],
+  color: boolean,
+  message: boolean,
+): string {
+  let output = "";
+  let cursor = 0;
+  for (const { start, text, style } of marks) {
+    if (!value.startsWith(text, start)) continue;
+    output += value.slice(cursor, start);
+    if (typeof style === "object")
+      output += `\u001B]8;;${style.href}\u0007${text}\u001B]8;;\u0007`;
+    else if (!color) output += text;
+    else if (style === "bold") output += `\u001B[1m${text}\u001B[22m`;
+    else output += `\u001B[2m${text}\u001B[22m${message ? "\u001B[1m" : ""}`;
+    cursor = start + text.length;
+  }
+  return output + value.slice(cursor);
 }
 
 function safeHyperlinkTarget(value: string): string | undefined {
@@ -1625,7 +1529,11 @@ function fitActivityPrefix(prefix: string, width: number): string {
   return width <= 2 ? "" : fitLine(terminalText(prefix), width - 2);
 }
 
-function wrapActivity(prefix: string, value: string, width: number): string[] {
+export function wrapActivity(
+  prefix: string,
+  value: string,
+  width: number,
+): string[] {
   prefix = fitActivityPrefix(prefix, width);
   const available = Math.max(1, width - stringWidth(prefix));
   const continuation = " ".repeat(prefix.length);
@@ -1650,37 +1558,22 @@ function wrapActivity(prefix: string, value: string, width: number): string[] {
     }
     const ascii = /^[\u0020-\u007E]*$/u.test(word);
     let parts = ascii ? undefined : wrappedWords.get(word);
-    if (!ascii && parts === undefined) {
+    if (!parts && (!ascii || word.length > available)) {
       parts = columnChunks(word, available, widths, segments, start);
-      wrappedWords.set(word, parts);
+      if (!ascii) wrappedWords.set(word, parts);
     }
-    const wordWidth = ascii
-      ? word.length
-      : parts!.length > 1
-        ? available + 1
-        : parts![0]!.columns;
-    if (wordWidth > available) {
-      if (current !== "") {
-        append(current);
-        current = "";
-      }
-      const chunks =
-        parts ?? columnChunks(word, available, widths, segments, start);
-      const last = chunks.at(-1)!;
-      current = last.text;
-      currentWidth = last.columns;
-      for (let index = 0; index < chunks.length - 1; index++)
-        append(chunks[index]!.text);
-    } else if (
-      current !== "" &&
-      currentWidth + stringWidth(separator) + wordWidth > available
-    ) {
-      append(current);
-      current = word;
-      currentWidth = wordWidth;
+    const last = parts?.at(-1);
+    const size = last?.columns ?? word.length;
+    const gap = current ? stringWidth(separator) : 0;
+    if ((parts && parts.length > 1) || currentWidth + gap + size > available) {
+      if (current) append(current);
+      if (parts)
+        for (let i = 0; i < parts.length - 1; i++) append(parts[i]!.text);
+      current = last?.text ?? word;
+      currentWidth = size;
     } else {
-      currentWidth += (current === "" ? 0 : stringWidth(separator)) + wordWidth;
-      current = current === "" ? word : `${current}${separator}${word}`;
+      currentWidth += gap + size;
+      current = current ? current + separator + word : word;
     }
     separator = "";
   }
@@ -1696,52 +1589,43 @@ function columnChunks(
   offset = 0,
 ): { text: string; columns: number }[] {
   const parts: { text: string; columns: number }[] = [];
-  let current = "";
+  let start = 0;
+  let cursor = 0;
   let columns = 0;
-  const append = (text: string, size: number): void => {
-    if (current !== "" && columns + size > width) {
-      parts.push({ text: current, columns });
-      current = "";
-      columns = 0;
-    }
-    current += text;
-    columns += size;
+  const flush = () => {
+    parts.push({ text: value.slice(start, cursor), columns });
+    start = cursor;
+    columns = 0;
   };
-  const appendGraphemes = (start: number, end: number): void => {
-    while (start < end) {
-      const next = segments.containing(offset + start)!;
+  const appendGraphemes = (end: number) => {
+    while (cursor < end) {
+      const next = segments.containing(offset + cursor)!;
       const boundary = Math.min(end, next.index + next.segment.length - offset);
-      const segment = value.slice(start, boundary);
+      const segment = value.slice(cursor, boundary);
       let size = widths.get(segment);
       if (size === undefined) {
         size = stringWidth(segment);
         widths.set(segment, size);
       }
-      append(segment, size);
-      start = boundary;
+      if (cursor > start && columns + size > width) flush();
+      columns += size;
+      cursor = boundary;
     }
   };
-  let cursor = 0;
   for (const match of value.matchAll(/[\u0020-\u007E]{2,}/gu)) {
-    // Keep edge characters with Unicode that can attach to their grapheme.
-    appendGraphemes(cursor, match.index + 1);
-    let start = match.index + 1;
+    // Only skip segmentation inside ASCII runs. Edge characters may
+    // belong to graphemes on either side.
+    appendGraphemes(match.index + 1);
     const end = match.index + match[0].length - 1;
-    while (start < end) {
-      if (columns >= width) {
-        parts.push({ text: current, columns });
-        current = "";
-        columns = 0;
-      }
-      const size = Math.min(width - columns, end - start);
-      append(value.slice(start, start + size), size);
-      start += size;
+    while (cursor < end) {
+      if (columns >= width) flush();
+      const size = Math.min(width - columns, end - cursor);
+      columns += size;
+      cursor += size;
     }
-    cursor = end;
   }
-  appendGraphemes(cursor, value.length);
-  if (current !== "" || parts.length === 0)
-    parts.push({ text: current, columns });
+  appendGraphemes(value.length);
+  if (cursor > start || !parts.length) flush();
   return parts;
 }
 
@@ -1807,6 +1691,10 @@ function styleLine(
     return `${prefix}\u001B[${style}m${marker}\u001B[39m${separator}${worker === undefined ? "" : `\u001B[36m${worker}\u001B[39m`}${kind === "message" ? `\u001B[1m${description}\u001B[22m` : description}`;
   }
   return `\u001B[${style}m${value}\u001B[0m`;
+}
+
+function ratio({ completed, total }: { completed: number; total: number }) {
+  return `${formatCount(completed)} / ${formatCount(total)}`;
 }
 
 function formatCount(value: number): string {

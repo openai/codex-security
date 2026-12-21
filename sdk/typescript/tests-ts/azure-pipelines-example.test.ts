@@ -9,7 +9,10 @@ import {
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { parse } from "yaml";
-import { runWorkflowScript } from "./support/workflow-script.js";
+import {
+  runCliInstallation,
+  runWorkflowScript,
+} from "./support/workflow-script.js";
 
 interface Step {
   name?: string;
@@ -47,6 +50,26 @@ const sarif = steps.find((step) => step.name === "exportSarif")!;
 const temporaryDirectories = createTemporaryDirectoriesSync();
 
 afterEach(temporaryDirectories.cleanup);
+
+test("sets up Python only for a legacy CLI", () => {
+  const install = steps.find((step) => step.name === "installCli")!;
+  const setup = steps.find((step) => step.task === "UsePythonVersion@0")!;
+  expect(steps.indexOf(setup)).toBeGreaterThan(steps.indexOf(install));
+  expect(setup.condition).toBe(
+    "and(succeeded(), eq(variables['legacyCli'], 'true'))",
+  );
+  for (const legacy of [false, true]) {
+    const result = runCliInstallation(
+      temporaryDirectories.create("azure install "),
+      String(install.inputs!["script"]),
+      legacy,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(
+      result.stdout.includes("##vso[task.setvariable variable=legacyCli]true"),
+    ).toBe(legacy);
+  }
+});
 
 function runStep(
   step: Step,

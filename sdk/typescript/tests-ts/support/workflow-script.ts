@@ -1,5 +1,35 @@
 import { spawnSync } from "node:child_process";
-import { workflowBashCommand } from "./shell.js";
+import { readFileSync } from "node:fs";
+import { workflowBashCommand, writeSource } from "./shell.js";
+
+// Model npm's installed package without making Python or any other tool available.
+export function runCliInstallation(
+  directory: string,
+  script: string,
+  legacy: boolean,
+) {
+  const root = directory.replaceAll("\\", "/");
+  const cli = root + "/codex-security-cli";
+  const plugin = "node_modules/@openai/codex-security/_bundled_plugin/";
+  const helper = legacy ? "scripts/workbench_db.py" : "mcp/helpers.mjs";
+  writeSource(cli, plugin + helper, "");
+  const result = runWorkflowScript(
+    directory,
+    `PATH=''
+npm() { [[ "$*" == *"@openai/codex-security@$CODEX_SECURITY_VERSION" ]]; }
+: > "$GITHUB_OUTPUT"
+${script}`,
+    {
+      RUNNER_TEMP: root,
+      CLI_DIRECTORY: cli,
+      CODEX_SECURITY_VERSION: "1.2.3",
+      GITHUB_OUTPUT: root + "/outputs",
+      GITHUB_PATH: root + "/path",
+    },
+    ["-e", "-o", "pipefail"],
+  );
+  return { ...result, output: readFileSync(root + "/outputs", "utf8") };
+}
 
 export function runWorkflowScript(
   directory: string,

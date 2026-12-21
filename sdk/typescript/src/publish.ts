@@ -4,7 +4,8 @@ import {
 } from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -75,15 +76,18 @@ import {
   type CodexCommand,
 } from "./runtime.js";
 
-export interface PublishScanOptions extends Pick<
+export type CheckScanPublicationOptions = Pick<
   PrepareScanPublicationOptions,
   "destination" | "teamId" | "projectId" | "signal"
-> {
+> & {
   findingIds?: PrepareScanPublicationOptions["findingIds"];
   classification?: PrepareScanPublicationOptions["classification"];
-  expectedScanId?: string;
   linearApiKey?: string;
   assigneeId?: string;
+};
+
+export interface PublishScanOptions extends CheckScanPublicationOptions {
+  expectedScanId?: string;
   dryRun?: boolean;
   skipExisting?: boolean;
   onProgress?: (event: PublishScanProgress) => void;
@@ -142,18 +146,6 @@ export interface PublishScanResult {
   telemetry?: PublicationTelemetry;
 }
 
-export type CheckScanPublicationOptions = Pick<
-  PublishScanOptions,
-  | "destination"
-  | "teamId"
-  | "projectId"
-  | "linearApiKey"
-  | "assigneeId"
-  | "signal"
-  | "findingIds"
-  | "classification"
->;
-
 export interface CheckScanPublicationResult {
   scanId: string;
   destination: LinearPublicationDestination;
@@ -191,25 +183,12 @@ export interface PublishScanDependencies {
   linearClient?: LinearClientFactory<"users" | "createIssue">;
   prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
-  runCodex?: (
-    command: CodexCommand,
-    args: readonly string[],
-    input: string,
-    environment: NodeJS.ProcessEnv,
-    onEvent?: (event: unknown) => void,
-    signal?: AbortSignal,
-  ) => Promise<PublicationCodexResult>;
+  runCodex?: typeof runPublicationCodex;
   inspectPublicationStore?: typeof inspectPublicationStore;
   preparePublicationStore?: typeof preparePublicationStore;
   recordPublishedIssues?: typeof recordPublishedIssues;
-  writeEvents?: (
-    directory: string,
-    events: readonly string[],
-  ) => Promise<string>;
-  writeReceipt?: (
-    result: PublishScanResult,
-    environment: NodeJS.ProcessEnv,
-  ) => Promise<void>;
+  writeEvents?: typeof writePublicationEvents;
+  writeReceipt?: typeof writePublicationReceipt;
 }
 
 type PublicationHandoffEvidence = {
@@ -247,26 +226,9 @@ export async function publishScanInternal(
   options: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "linear",
-    options.onTelemetry,
+  return recordPublication("linear", options, (telemetry) =>
+    publishScanAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    result.telemetry ??= telemetry.snapshot(
-      options.dryRun ? "preview" : "completed",
-    );
-    telemetry.notify(result.telemetry);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanAttempt(
@@ -913,9 +875,16 @@ async function publishLinearApiIssues(
   }
 }
 
+type IssueCompletion =
+  | { issueIdentifier: string; error?: never }
+  | { error: string; issueIdentifier?: never };
+
 function reportPublicationProgress(
   observer: PublishScanOptions["onProgress"],
-  event: PublishScanProgress,
+  event:
+    | Exclude<PublishScanProgress, { type: "issue_completed" }>
+    | (Extract<PublishScanProgress, { type: "issue_completed" }> &
+        IssueCompletion),
 ): void {
   if (observer === undefined) return;
   notify(() => observer(event));
@@ -1512,6 +1481,7 @@ function terminatePublicationProcess(
       "taskkill.exe",
     );
     const taskkill = spawn(command, ["/PID", String(child.pid), "/T", "/F"], {
+      env: definedEnvironment(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -1540,7 +1510,11 @@ function forceTerminatePublicationProcess(
     const args = ["/PID", String(child.pid), "/T", "/F"];
     const taskkill =
       dependencies.runTaskkill?.(command, args) ??
-      spawnSync(command, args, { stdio: "ignore", windowsHide: true });
+      spawnSync(command, args, {
+        env: definedEnvironment(process.env),
+        stdio: "ignore",
+        windowsHide: true,
+      });
     if (taskkill.error === undefined && taskkill.status === 0) return;
   }
   terminatePublicationProcessGroup(child, "SIGKILL");

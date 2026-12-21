@@ -72,11 +72,14 @@ export async function resolveTrustedExecutable(
   return { executable, environment: sanitizedEnvironment };
 }
 
+/** @internal A different volume produces an absolute path. The root itself is "". */
+export function relativeWithin(root: string, candidate: string) {
+  const path = relative(root, candidate);
+  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+    return path;
+}
+
 /** @internal */
 export function isWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return (
-    path === "" ||
-    (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-  );
+  return relativeWithin(root, candidate) !== undefined;
 }

@@ -1,44 +1,18 @@
-import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { renderFindingsCsv } from "../../../plugins/codex-security/mcp-app/src/findings-csv.js";
 import { expect, test } from "bun:test";
 import {
   bindImportedFindings,
   parseImportedFindings,
 } from "../src/findings-import.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { PYTHON } from "./support/security-policy.js";
-
-async function sourceDocument(): Promise<FindingsDocument> {
-  return JSON.parse(
-    await readFile(
-      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-      "utf8",
-    ),
-  );
-}
+import type { Finding } from "../src/models.js";
+import { legacyFindings, PLUGIN_ROOT } from "./plugin-root.js";
 
 function occurrenceId(index: number): string {
   return "occ_" + index.toString(16).padStart(24, "0");
 }
 
-function exportCsv(findings: Finding[], coverage = {}): string {
-  return execFileSync(
-    PYTHON,
-    [
-      "-c",
-      "import json, sys; sys.path.insert(0, sys.argv[1]); from finalize_scan_contract import build_csv_projection; sys.stdout.buffer.write(build_csv_projection(json.load(sys.stdin.buffer), json.loads(sys.argv[2])))",
-      join(PLUGIN_ROOT, "scripts"),
-      JSON.stringify(coverage),
-    ],
-    {
-      cwd: join(PLUGIN_ROOT, "scripts"),
-      input: JSON.stringify({ findings }),
-      encoding: "utf8",
-      maxBuffer: 2 * 1024 * 1024,
-    },
-  );
+function exportCsv(findings: Finding[], mode = "repository"): string {
+  return renderFindingsCsv(findings, mode).toString();
 }
 
 const parseCsv = (source: string) =>
@@ -57,14 +31,14 @@ test.each([false, true])(
   async (deep) => {
     // The first quoted cell closes after Papa's 1 MiB sample and contains embedded CRs.
     const summary = "A\rB\rC\r" + "x".repeat(1024 * 1024);
-    const [finding] = (await sourceDocument()).findings;
+    const [finding] = (await legacyFindings()).findings;
     const rows = [summary, "Following row."].map((text, index) => ({
       ...finding!,
       summary: text,
       occurrenceId: occurrenceId(index),
       extensions: { candidateId: index ? "second" : "\uFEFF" },
     }));
-    const csv = exportCsv(rows, deep ? { mode: "deep_repository" } : {});
+    const csv = exportCsv(rows, deep ? "deep_repository" : "repository");
     for (const newline of deep ? ["\r\n"] : ["\r\n", "\r", "\n"]) {
       const imported = await parseCsv(
         (deep ? "\uFEFF" : "") + csv.replaceAll("\r\n", newline),
@@ -85,7 +59,7 @@ test.each([false, true])(
 );
 
 test("auto-detects CR records following a CRLF header and skipped empty record", async () => {
-  const [finding] = (await sourceDocument()).findings;
+  const [finding] = (await legacyFindings()).findings;
   const rows = [1, 2].map((index) => ({
     ...finding!,
     occurrenceId: occurrenceId(index),
@@ -101,8 +75,8 @@ test("auto-detects CR records following a CRLF header and skipped empty record",
   ).rejects.toThrow("duplicate occurrence_id");
 });
 
-test("decodes the Python exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
-  const [finding] = (await sourceDocument()).findings;
+test("decodes the exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
+  const [finding] = (await legacyFindings()).findings;
   const values = [
     "'--no-verify' skips hooks",
     "''=literal",
@@ -250,7 +224,7 @@ test.each(["false_positive", "wont_fix"])(
 );
 
 test("accepts full findings documents with a byte order mark and empty service payloads", async () => {
-  const document = await sourceDocument();
+  const document = await legacyFindings();
   expect(await parseJson("\uFEFF" + JSON.stringify(document))).toEqual(
     document.findings,
   );
@@ -258,7 +232,7 @@ test("accepts full findings documents with a byte order mark and empty service p
 });
 
 test("binds separate occurrences from the service and treats the original report path as provenance", async () => {
-  const finding = (await sourceDocument()).findings[0]!;
+  const finding = (await legacyFindings()).findings[0]!;
   finding.writeup = { reportPath: "findings/source-report/source-report.md" };
   finding.extensions = {
     candidateId: "ISSUE-42",
@@ -298,7 +272,7 @@ test("binds separate occurrences from the service and treats the original report
 });
 
 test("rejects incompatible metadata, noncanonical shapes and repeated JSON occurrences", async () => {
-  const document = await sourceDocument();
+  const document = await legacyFindings();
   const [finding] = document.findings;
   for (const payload of [
     { ...document, schemaVersion: "2.0" },
@@ -326,7 +300,7 @@ test("reports the malformed JSON diagnostic with the original syntax error", asy
 });
 
 test("import rejects numbers that the seal cannot represent, including nested extensions", async () => {
-  const document = await sourceDocument();
+  const document = await legacyFindings();
   const findings = [
     { ...document.findings[0], extensions: { externalId: "9007199254740993" } },
   ];

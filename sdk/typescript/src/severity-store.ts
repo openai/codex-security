@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { randomUUID } from "node:crypto";
 import { rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -9,7 +10,6 @@ import {
 } from "./classify-severity.js";
 import type { ScanSeverityClassification } from "./classify-scan-severity.js";
 import type { JsonObject } from "./config.js";
-import { gitProtectionRoots } from "./targets.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   canonicalizeModelSafePath,
@@ -24,7 +24,7 @@ import {
 /** @internal */
 export class SeverityStore {
   private readonly reviewId = randomUUID();
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
 
   constructor(
     private readonly environment: NodeJS.ProcessEnv,
@@ -116,7 +116,7 @@ export class SeverityStore {
         ),
       );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if (nodeErrorCode(error) === "ENOENT") return undefined;
       throw error;
     }
     const saved = await this.run("read-severity-classification", { scanId });
@@ -158,9 +158,7 @@ export class SeverityStore {
     );
   }
 
-  private async resolveOptions(): Promise<
-    Omit<WorkbenchCommandOptions, "python">
-  > {
+  private async resolveOptions(): Promise<WorkbenchCommandOptions> {
     const environment = workbenchEnvironment(this.environment);
     requireOutputOutsideRepository(
       this.scanDirectory,
@@ -170,12 +168,7 @@ export class SeverityStore {
     return {
       pluginRoot: await bundledPluginRoot(),
       environment,
-      protectedRoot: [
-        this.scanDirectory,
-        ...this.protectedRoots,
-        ...(await gitProtectionRoots(process.cwd(), this.signal)),
-        ...(await gitProtectionRoots(this.scanDirectory, this.signal)),
-      ],
+      protectedRoot: [this.scanDirectory, ...this.protectedRoots],
       signal: this.signal,
       failureMessage: "Could not access severity assessments",
     };

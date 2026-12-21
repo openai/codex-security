@@ -6,15 +6,16 @@ import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
 import {
   artifactFixture,
   owner,
-  pluginRoot,
   type ArtifactClient,
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
-import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
+import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 
 type WorkspaceResult = {
@@ -61,7 +62,7 @@ const assess = "record_candidate_attack_paths";
 const updateProgress = "update_codex_security_scan_progress";
 const invalid = /Input validation error/;
 const missingClaim = /requires its current continuation claim/;
-const fixtureFile = "src/fixture.py";
+const fixtureFile = "src/fixture.ts";
 
 function workerEnvironment(repo: string, scanId: string, output: string) {
   return {
@@ -253,6 +254,44 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
+test("Standard context omits lead inputs while the app retains the replay recipe", async (t) => {
+  const { root, repo, connect, workbench } = await artifactFixture(t);
+  const scanDir = path.join(root, "scan");
+  await mkdir(scanDir, { mode: 0o700 });
+  const standard = {
+    config: {},
+    mode: "standard",
+    repository: repo,
+    target: { kind: "repository", paths: [] },
+  };
+  const recipe = {
+    ...standard,
+    leadSources: ["dependencies", path.join(root, "alerts.sarif")],
+    leadsSha256: "a".repeat(64),
+    dependencySourcesSha256: "b".repeat(64),
+    leadWorkers: 2,
+    onLeadResolutionFailure: "warn",
+  };
+  const { scanId } = workbench([
+    "register-cli-scan",
+    "--repository",
+    repo,
+    "--scan-dir",
+    scanDir,
+    "--recipe-json",
+    JSON.stringify(recipe),
+  ]);
+  workbench(["set-scan-thread", "--scan-id", scanId, "--thread-id", owner]);
+  const tools = await connect();
+  assert.deepEqual((await tools.call(getContext, { scanId })).recipe, standard);
+  const updated = await tools.call("update_codex_security_scan_context", {
+    scanId,
+    userContext: "Review the fixture",
+  });
+  assert.deepEqual(updated.recipe, standard);
+  const app = await tools.call("get_codex_security_scan", { scanId }, null);
+  assert.deepEqual(app.recipe, recipe);
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -361,7 +400,7 @@ test("a restarted worker resolves retained review tasks", async (t) => {
     {
       ...input,
       findings: [
-        { ...finding("fixture", "src/fixture.py"), findingId: "host-owned" },
+        { ...finding("fixture", "src/fixture.ts"), findingId: "host-owned" },
       ],
     },
   ]) {
@@ -525,13 +564,22 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
       { cwd: repoRoot },
     ).trim();
   git("init", "-q");
-  await writeFile(path.join(repoRoot, "src", "guard.py"), "allowed = True\n");
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 1\n");
+  await writeFile(
+    path.join(repoRoot, "src", "guard.py"),
+    "const allowed = true;\n",
+  );
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 1;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "base");
   const baseRevision = git("rev-parse", "HEAD");
   await rm(path.join(repoRoot, "src", "guard.py"));
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 2\n");
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 2;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "selected changes");
   const headRevision = git("rev-parse", "HEAD");
@@ -542,8 +590,8 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     mode: "diff",
     diffTarget: { kind: "range", baseRevision, headRevision },
   });
-  const { scanId } = claim;
-  await tools.call(getContext, claim);
+  const scanId = claim.scanId.toUpperCase();
+  await tools.call(getContext, { ...claim, scanId });
   for (const [name, page] of [
     [listItems, { cursor: "-1" }],
     [listCandidates, { cursor: "01" }],
@@ -551,7 +599,7 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     [listCandidates, { limit: 1001 }],
   ] as const)
     await tools.reject(name, { scanId, ...page }, invalid);
-  const inventory = await tools.call(prepareItems, claim);
+  const inventory = await tools.call(prepareItems, { scanId: claim.scanId });
   assert.equal(inventory.reviewItemsTotal, 2);
   const gone = await tools.call(listItems, { scanId, limit: 1 });
   assert.deepEqual(gone.items, [{ path: "src/guard.py" }]);
@@ -628,12 +676,14 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     },
   });
   const note = {
-    ...claim,
+    scanId,
     storage: "persistent",
     path: "artifacts/review-note.md",
   };
   const content = "Saved with the scan.\n";
-  await tools.call("save_codex_security_artifact", { ...note, content });
+  const save = "save_codex_security_artifact";
+  await tools.reject(save, { ...note, content }, missingClaim, "other");
+  await tools.call(save, { ...note, content });
   await tools.call(complete, claim);
   const manifest = path.join(scanDir, "scan-manifest.json");
   const sealed = await readFile(manifest);
@@ -669,12 +719,139 @@ const standardDenied: PhaseCall[] = [
   [validate, { validations: [] }],
   [assess, { attackPaths: [] }],
 ];
+test("standard corrections without anchors preserve triage through Stop, completion and restart", async (t) => {
+  for (const action of ["cancel_codex_security_scan", complete]) {
+    const { repo, state, connect } = await artifactFixture(t);
+    const tools = await connect();
+    const start = async (thread = owner) => {
+      const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+        "start_codex_security_standard_scan",
+        { targetPath: repo },
+        thread,
+      );
+      return { scanId, handoffClaimToken };
+    };
+    const rows = (swap: boolean, anchored: boolean) =>
+      [0, 1].map((i) => ({
+        ...finding("output", fixtureFile),
+        identity: anchored ? { anchor: "site-" + i } : undefined,
+        locations: [{ path: fixtureFile, startLine: i + 1 }],
+        provenance: {
+          source: "local_plugin",
+          candidateId: "c" + (swap ? 1 - i : i),
+        },
+      }));
+    const reviewState = {
+      surfaces: [{ label: "Output", disposition: "reported" }],
+      deferred: [],
+      explicitExclusions: [],
+    };
+    const first = await start(randomUUID());
+    await tools.call(recordDraft, {
+      ...first,
+      reviewState,
+      findings: rows(false, true),
+      complete: true,
+    });
+    await tools.call(complete, first);
+    const original = await tools.call<CompletedResult>(getCompleted, first);
+    const [a, b] = original.findings.findings;
+    await tools.call("set_codex_security_finding_triage", {
+      occurrenceId: a!.occurrenceId,
+      status: "closed",
+      closeReason: "false_positive",
+      note: "First site only.",
+    });
+    const second = await start();
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(true, true),
+      complete: false,
+    });
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(false, false),
+      complete: action === complete,
+    });
+    await tools.call(
+      action,
+      action === complete ? second : { scanId: second.scanId },
+    );
+    await tools.close();
+    const reopened = await connect();
+    const page = await reopened.call<{ findings: { findingId: string }[] }>(
+      "list_codex_security_global_findings",
+      { status: "open" },
+    );
+    assert.deepEqual(
+      page.findings.map((row) => row.findingId),
+      [b!.findingId],
+    );
+    const ids = withDatabase(state, (db) =>
+      db
+        .prepare(
+          "SELECT o.finding_id FROM finding_occurrences o JOIN finding_locations l ON l.occurrence_id = o.id WHERE o.scan_id = ? ORDER BY l.start_line",
+        )
+        .all(second.scanId),
+    );
+    assert.deepEqual(
+      ids.map((row) => row.finding_id),
+      [a!.findingId, b!.findingId],
+    );
+  }
+});
+
+test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  async function scan(titles: string[]) {
+    const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+      randomUUID(),
+    );
+    const claim = { scanId, handoffClaimToken };
+    await tools.call(recordDraft, {
+      ...claim,
+      reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      findings: titles.map((title) => ({
+        ...finding("output", fixtureFile),
+        identity: undefined,
+        title,
+      })),
+    });
+    await tools.call(complete, claim);
+    const result = await tools.call<CompletedResult>(getCompleted, claim);
+    return result.findings.findings;
+  }
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
+  const [first] = await scan([dismissed]);
+  await tools.call("set_codex_security_finding_triage", {
+    occurrenceId: first!.occurrenceId,
+    status: "closed",
+    closeReason: "false_positive",
+    note: "Only administrators can access this route.",
+  });
+  await scan([added, dismissed]);
+  const page = await tools.call<{ findings: { title: string }[] }>(
+    "list_codex_security_global_findings",
+    { status: "open" },
+  );
+  assert.deepEqual(
+    page.findings.map((row) => row.title),
+    [added],
+  );
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
   await writeFile(
     path.join(repo, fixtureFile),
-    "def execute(query):\n    return connection.execute(query)\n",
+    "export const execute = (query: string) =>\n  connection.execute(query);\n",
   );
   const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
     "start_codex_security_standard_scan",
@@ -696,7 +873,7 @@ test("standard checkpoints assign and retain task identities through phase chang
 
   const candidateId = "candidate-0123456789abcdef";
   const semanticFinding = {
-    ...finding("query", "src/fixture.py"),
+    ...finding("query", "src/fixture.ts"),
     ruleId: "sql-injection.query-execution",
     title: "Untrusted SQL",
     summary: "Untrusted input reaches execute().",
@@ -707,7 +884,7 @@ test("standard checkpoints assign and retain task identities through phase chang
     provenance: { source: "local_plugin", candidateId },
     extensions: { candidateId },
   };
-  const adapter = { reason: "Check adapter.", paths: ["src/fixture.py"] };
+  const adapter = { reason: "Check adapter.", paths: ["src/fixture.ts"] };
   const pending = { candidateId: "query", reason: "Trace query." };
   const owned = {
     id: "query",
@@ -879,7 +1056,7 @@ test("only the live continuation can read and update a deep scan's saved invento
     cwe_ids: ["CWE-89"],
     locations: [
       {
-        path: "src/fixture.py",
+        path: "src/fixture.ts",
         start_line: 1,
         end_line: 1,
         role: "sink",
@@ -894,7 +1071,7 @@ test("only the live continuation can read and update a deep scan's saved invento
   const originalLedger = [seededCandidate, second]
     .map((row) => JSON.stringify(row) + "\n")
     .join("");
-  const originalInventory = "./src/fixture.py\n";
+  const originalInventory = "./src/fixture.ts\n";
   await mkdir(discovery, { recursive: true });
   await writeFile(inventory, originalInventory);
   await writeFile(ledger, originalLedger);
@@ -940,7 +1117,7 @@ test("only the live continuation can read and update a deep scan's saved invento
     { scanId, candidates: [] },
     /only available for diff scans/,
   );
-  const items = [{ path: "./src/fixture.py" }];
+  const items = [{ path: "./src/fixture.ts" }];
   assert.deepEqual((await tools.call(listItems, { scanId })).items, items);
   assert.deepEqual(
     (await tools.call(listItems, claim, "delegate")).items,
@@ -1051,3 +1228,161 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
 });
+
+test("an independent client can resume a reviewed finding feed after revisions and sealing", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { workspace } = await tools.call<WorkspaceResult>(
+    "start_codex_security_prompt_only_scan",
+    {
+      targetPath: repo,
+      scope: ".",
+      mode: "standard",
+    },
+  );
+  const { scanId } = workspace.results;
+  type Update = {
+    title: string;
+    findingId: string;
+    kind: string;
+    changedFields?: string[];
+  };
+  type Page = {
+    status: string;
+    nextCursor: number;
+    hasMore: boolean;
+    updates: Update[];
+  };
+  let cursor = 0;
+  async function replay(status: string) {
+    const reader = await connect();
+    const updates: Update[] = [];
+    let more: boolean;
+    do {
+      const { text, value } = await reader.reply<Page>(
+        "list_codex_security_finding_updates",
+        { scanId, afterCursor: cursor, limit: 1 },
+        null,
+      );
+      assert.deepEqual(JSON.parse(text!), value);
+      assert.equal(value.status, status);
+      assert.equal(value.updates.length, 1);
+      assert.equal(value.nextCursor, ++cursor);
+      more = value.hasMore;
+      updates.push(...value.updates);
+    } while (more);
+    return updates;
+  }
+  const validation = {
+    method: "Static review",
+    summary: "Reviewed the source and caller.",
+  };
+  const kept = { ...finding("kept", fixtureFile), validation };
+  const removed = {
+    ...finding("removed", fixtureFile),
+    validation,
+    provenance: { source: "local_plugin", candidateId: "removed" },
+  };
+  const draft = { ...workerDraft([kept, removed]), scanId, complete: false };
+  await tools.call(recordDraft, draft);
+  const initial = await replay("running");
+  assert.deepEqual(
+    initial.map((u) => u.kind),
+    ["reviewed", "reviewed"],
+  );
+  const keptId = initial.find((u) => u.title === kept.title)!.findingId;
+  const removedId = initial.find((u) => u.title === removed.title)!.findingId;
+  const revision = {
+    ...draft,
+    findings: [{ ...kept, severity: { level: "medium" } }],
+    reviewState: {
+      ...draft.reviewState,
+      surfaces: [
+        {
+          label: "Reviewed second observation",
+          disposition: "rejected",
+          candidateId: "removed",
+          notes: "The second observation was rejected after review.",
+        },
+      ],
+    },
+  };
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, { ...revision, complete: true });
+  await tools.call(complete, { scanId });
+  const changes = await replay("complete");
+  assert.deepEqual(
+    changes.map((u) => [u.kind, u.findingId]),
+    [
+      ["updated", keptId],
+      ["withdrawn", removedId],
+      ["finalized", keptId],
+    ],
+  );
+  assert.deepEqual(changes[0].changedFields, ["severity"]);
+  const saved = await tools.call<CompletedResult>(getCompleted, { scanId });
+  assert.deepEqual(
+    saved.findings.findings.map((f) => f.findingId),
+    [keptId],
+  );
+});
+
+for (const present of [true, false]) {
+  test(`standard cancellation checks a rejection receipt before dropping the earlier finding (present=${present})`, async (t) => {
+    const { repo, connect, workbench, state } = await artifactFixture(t);
+    const client = await connect();
+    const { scanDir, scanId, handoffClaimToken } = await client.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+    );
+    const save = (id: string, surfaces: unknown[] = []) =>
+      client.call(recordDraft, {
+        scanId,
+        handoffClaimToken,
+        complete: false,
+        findings: [
+          {
+            ...finding(id, "src/fixture.py"),
+            provenance: { source: "local_plugin", candidateId: id },
+          },
+        ],
+        reviewState: { surfaces, deferred: [], explicitExclusions: [] },
+      });
+    await save("first");
+    const ref = "artifacts/review.txt";
+    await mkdir(path.join(scanDir, "artifacts"), { recursive: true });
+    await writeFile(path.join(scanDir, ref), "Checked the review.\n");
+    await save("late", [
+      { ...apiSurface("rejected", [ref]), candidateId: "first" },
+    ]);
+    if (!present) await rm(path.join(scanDir, ref));
+    workbench(["cancel-scan", "--scan-id", scanId, "--thread-id", owner]);
+    const expected = present ? ["late"] : ["first", "late"];
+    const { findings } = await readJson(scanDir, "findings.json");
+    const anchors = findings.map(({ identity }: Finding) => identity.anchor);
+    assert.deepEqual(anchors.sort(), expected);
+    withDatabase(state, (db) => {
+      const rows = db
+        .prepare(
+          "SELECT identity_anchor FROM findings JOIN finding_occurrences o ON findings.id=o.finding_id WHERE o.scan_id=? ORDER BY identity_anchor",
+        )
+        .all(scanId);
+      assert.deepEqual(
+        rows.map((row) => row.identity_anchor),
+        expected,
+      );
+      const scan = db
+        .prepare(
+          "SELECT seal_manifest_digest, completion_warnings_json FROM scans WHERE id=?",
+        )
+        .get(scanId)!;
+      assert.ok(scan.seal_manifest_digest);
+      if (!present)
+        assert.match(
+          String(scan.completion_warnings_json),
+          /missing scan artifact/,
+        );
+    });
+  });
+}

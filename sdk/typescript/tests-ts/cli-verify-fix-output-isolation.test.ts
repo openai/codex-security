@@ -9,7 +9,7 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 const sdkRoot = join(import.meta.dir, "..");
 const fixtures = join(import.meta.dir, "fixtures");
 const fixture = join(fixtures, "verify-fix-stderr-isolation.ts");
-const harness = join(fixtures, "verify_fix_stderr_harness.py");
+const harness = join(fixtures, "verify-fix-stderr-harness.ts");
 
 describe.skipIf(process.platform === "win32")("verification output", () => {
   let runtime: string;
@@ -38,8 +38,8 @@ describe.skipIf(process.platform === "win32")("verification output", () => {
     "delivers verdicts with %s on stderr",
     async (_, mode, flags) => {
       const result = await runCommand(
-        "python3",
-        ["-I", harness, module, mode, ...flags],
+        process.execPath,
+        [harness, module, mode, ...flags],
         {
           cwd: sdkRoot,
           timeout: 35_000,

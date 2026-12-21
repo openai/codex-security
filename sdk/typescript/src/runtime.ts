@@ -1,10 +1,10 @@
 import {
   configuredExecutableValue,
-  executablePathForSpawn,
   isExplicitPathWithTrailingWhitespace,
+  executablePathForSpawn,
   isExecutableFile,
 } from "./executable-path.js";
-import { retryWindowsRename } from "./retry-windows-rename.js";
+import { retryWindowsRename as retryWindowsDirectoryOperation } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
 import {
   contractHelper,
@@ -16,23 +16,21 @@ export {
   bundledPluginRoot,
 } from "./bundled-plugin.js";
 import {
-  PLUGIN_PYTHON_PROBE,
-  PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
-  PLUGIN_PYTHON_READY,
-} from "./plugin-python-probe.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+  definedEnvironment,
+  localToolEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
+  nullIfMissingFile,
   nullIfMissingPath,
   pathAncestors,
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
-  execFile as execFileCallback,
   spawn,
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
@@ -73,7 +71,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { createRequire } from "node:module";
+import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
+import {
+  unsupportedWorkbenchResponse,
+  workbenchArgs,
+} from "./workbench-arguments.js";
 import {
   basename,
   dirname,
@@ -86,6 +88,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
@@ -104,14 +107,14 @@ import {
   type ProtectedScanPathKind,
   SandboxUnavailableError,
   errorMessage,
-  abortReason,
+  throwIfAborted,
 } from "./errors.js";
 import {
   writeCodexConfig,
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -121,11 +124,8 @@ import {
 } from "./trusted-executable.js";
 import {
   isWindowsUnsafePathComponent,
-  sqliteFilename,
   windowsUnsafePathComponent,
 } from "./windows-path.js";
-
-const execFile = promisify(execFileCallback);
 
 export type StartCodex = (
   command: string,
@@ -154,8 +154,8 @@ const MARKETPLACE_MANIFEST = `${JSON.stringify(
 
 const MAX_ZIP_ENTRIES = 4_096;
 const MAX_ZIP_CENTRAL_DIRECTORY = 16 * 1024 * 1024;
-const MAX_ZIP_ENTRY_SIZE = 128 * 1024 * 1024;
-const MAX_ZIP_EXPANDED_SIZE = 512 * 1024 * 1024;
+export const MAX_ZIP_ENTRY_SIZE = 128 * 1024 * 1024;
+export const MAX_ZIP_EXPANDED_SIZE = 512 * 1024 * 1024;
 const MODEL_UNSAFE_PATH = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 const CREDENTIAL_LOCK_NAME = ".codex-security-scan.lock";
 const CREDENTIAL_LOCK_DATABASE = ".codex-security-scan.sqlite3";
@@ -166,39 +166,6 @@ const CREDENTIAL_LOCK_POLL_MILLISECONDS = 25;
 const INCOMPLETE_CREDENTIAL_LOCK_MILLISECONDS = 30_000;
 const MAX_PROCESS_ID = 2_147_483_647;
 const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
-const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-  // Existing installations may still export the retired provider's key.
-  "CHEAPER_INFERENCE_API_KEY",
-  "HF_TOKEN",
-]);
-const ARTIFACT_WRITER = `
-from pathlib import Path
-from runpy import run_path
-import json
-import sys
-
-module = run_path(sys.argv[1])
-root = Path(sys.argv[2])
-if len(sys.argv) == 3:
-    path, (dev, ino) = module["scan_root_identity"](root)
-    print(json.dumps([str(path), str(dev), str(ino)], ensure_ascii=False))
-    sys.exit()
-
-try:
-    module["write_scan_local_bytes"](
-        root,
-        sys.argv[5],
-        sys.stdin.buffer.read(),
-        expected_root_identity=(int(sys.argv[3]), int(sys.argv[4])),
-    )
-except (module["ContractError"], OSError) as error:
-    raise SystemExit(str(error))
-`.trim();
 
 export interface PluginInstall {
   pluginRoot: string;
@@ -223,10 +190,13 @@ interface CodexCommandResult {
 
 export type ProcessEnvironment = Record<string, string | undefined>;
 
+/** @deprecated Only used by the legacy resolvePluginPython helper. */
 export interface PluginPythonOptions {
   configuredPath?: string;
   environment?: ProcessEnvironment;
+  /** @deprecated Ignored. No managed runtime is searched. */
   homeDirectory?: string;
+  /** @deprecated Ignored. No managed runtime is searched. */
   managedRuntimeRoots?: readonly string[];
   protectedRoot?: string | readonly string[];
   /** @internal Additional roots excluded only from ambient interpreter discovery. */
@@ -238,11 +208,14 @@ export interface PluginPythonOptions {
 }
 
 export interface WorkbenchCommandOptions {
-  python: string;
+  instructionRoot?: string;
+  /** @internal Claim the bulk checkout when registration can first reach the helper. */
+  onRegistrationStart?: () => void;
   pluginRoot: string;
   environment: ProcessEnvironment;
   stateDirectory?: string;
   protectedRoot?: string | readonly string[];
+  allowPathLookup?: boolean;
   currentDirectory?: string;
   signal?: AbortSignal;
   failureMessage?: string;
@@ -401,49 +374,6 @@ export async function preparePolicyOutputDirectory(
   requireOutputDirectoryOwnership(await lstat(path), path);
 }
 
-export interface RuntimeDatabase {
-  exec(sql: string): unknown;
-  prepare(sql: string): {
-    all(...parameters: (string | number)[]): unknown[];
-    finalize?(): void;
-  };
-  close(): void;
-}
-
-export function sqliteDatabaseOpener(
-  access: "read-existing" | "read-write" = "read-write",
-) {
-  const require = createRequire(import.meta.url);
-  const bun = process.versions["bun"] !== undefined;
-  const Database = (
-    bun ? require("bun:sqlite").Database : require("node:sqlite").DatabaseSync
-  ) as new (filename: string, options?: object) => RuntimeDatabase;
-
-  return (path: string): RuntimeDatabase => {
-    const filename = sqliteFilename(path);
-    if (access === "read-write") return new Database(filename);
-    // Apple's SQLite requires write access to initialize missing WAL sidecars.
-    // The history reader sets PRAGMA query_only on this existing-file connection.
-    return new Database(
-      filename,
-      bun
-        ? {
-            readonly: process.platform !== "darwin",
-            readwrite: process.platform === "darwin",
-            create: false,
-          }
-        : { readOnly: true },
-    );
-  };
-}
-
-function sqliteBusy(error: unknown): boolean {
-  return (
-    isRecord(error) &&
-    (error["errcode"] === 5 || error["code"] === "SQLITE_BUSY")
-  );
-}
-
 export async function acquireScanExecutionLock(
   stateDirectory: string,
   scanDirectory: string,
@@ -452,19 +382,26 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const path = join(directory, `${identity}.sqlite3`);
-  const database = sqliteDatabaseOpener()(path);
+  return acquireSqliteExecutionLock(
+    join(directory, `${identity}.sqlite3`),
+    "This scan is already running in another CLI or SDK call.",
+  );
+}
+
+export async function acquireSqliteExecutionLock(
+  path: string,
+  busyMessage: string,
+): Promise<() => void> {
+  const database = openSqliteDatabase(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
     database.exec("PRAGMA busy_timeout = 0");
+    // The lock stores no data. Avoid leaving a journal after a crash.
+    database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) {
-      throw new CodexSecurityError(
-        "This scan is already running in another CLI or SDK call.",
-      );
-    }
+    if (sqliteBusy(error)) throw new CodexSecurityError(busyMessage);
     throw error;
   }
   return () => database.close();
@@ -490,7 +427,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
   signal?: AbortSignal,
 ): Promise<() => Promise<void>> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const homeMetadata = await requireSecureCredentialHome(codexHome);
   const checkHome = () =>
     requireSecureCredentialHome(codexHome, { expected: homeMetadata });
@@ -502,17 +439,15 @@ export async function acquireCodexSecurityCredentialHomeLock(
   const ownerPath = join(lock, "owner.json");
   const token = randomUUID();
   const databasePath = join(codexHome, CREDENTIAL_LOCK_DATABASE);
-  const existingDatabaseMetadata = await lstat(databasePath).catch(
-    nullIfMissingFileError,
-  );
+  const existingDatabaseMetadata =
+    await lstat(databasePath).catch(nullIfMissingFile);
   if (existingDatabaseMetadata !== null) {
     requireCredentialLockDatabaseFile(existingDatabaseMetadata, databasePath);
   }
-  const openDatabase = sqliteDatabaseOpener();
   // Let SQLite create a missing guard so no separate descriptor can close after
   // another connection acquires its process-owned POSIX lock. Keep the guard
   // across releases so every contender locks the same inode.
-  const database = openDatabase(databasePath);
+  const database = openSqliteDatabase(databasePath);
 
   try {
     // SQLite creates new databases with the process umask. Tighten or repair
@@ -534,7 +469,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       await checkHome();
       try {
         database.exec("BEGIN EXCLUSIVE");
@@ -551,7 +486,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     // Hold the SQLite transaction while acquiring the directory lease used by older clients.
     while (true) {
-      if ((await lstat(lock).catch(nullIfMissingFileError)) === null) {
+      if ((await lstat(lock).catch(nullIfMissingFile)) === null) {
         await checkHome();
         try {
           await mkdir(lock, { mode: 0o700 });
@@ -561,7 +496,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
         }
       }
       if (!(await recoverStaleCredentialHomeLock(lock))) await poll();
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       await checkHome();
     }
 
@@ -590,10 +525,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
       released = true;
       try {
         await checkHome();
-        const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
-          token?: unknown;
-        };
-        if (owner.token !== token) {
+        const owner: unknown = JSON.parse(await readFile(ownerPath, "utf8"));
+        if (!isRecord(owner) || owner["token"] !== token) {
           throw new PluginBootstrapError(
             "The Codex Security credential-home lock is no longer owned by this scan.",
           );
@@ -622,7 +555,7 @@ function requireCredentialLockDatabaseFile(
 }
 
 async function recoverStaleCredentialHomeLock(lock: string): Promise<boolean> {
-  const metadata = await lstat(lock).catch(nullIfMissingFileError);
+  const metadata = await lstat(lock).catch(nullIfMissingFile);
   if (metadata === null) return true;
   if (!metadata.isDirectory()) {
     throw new OutputDirectoryError(
@@ -713,7 +646,7 @@ async function hasSeparateAmbientLink(
 
 async function credentialHomeConfig(home: string): Promise<JsonObject> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   return parse(contents ?? "", { integersAsBigInt: "asNeeded" }) as JsonObject;
 }
@@ -726,16 +659,12 @@ async function credentialStore(home: string): Promise<unknown> {
 }
 
 async function hasCredentialFile(home: string): Promise<boolean> {
-  const file = await lstat(join(home, "auth.json")).catch(
-    nullIfMissingFileError,
-  );
+  const file = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
   return file?.isFile() === true;
 }
 
 function savedKeyringHistory(home: string) {
-  return readFile(join(home, KEYRING_LOGIN), "utf8").catch(
-    nullIfMissingFileError,
-  );
+  return readFile(join(home, KEYRING_LOGIN), "utf8").catch(nullIfMissingFile);
 }
 
 function canUseKeyring(store: unknown): boolean {
@@ -889,7 +818,7 @@ export async function codexSecurityCredentialAllowsAmbientImport(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const marker = await lstat(join(codexHome, CREDENTIAL_LOGOUT_MARKER)).catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   if (marker === null) return true;
   if (!marker.isFile()) {
@@ -905,7 +834,7 @@ export async function codexSecurityHasStoredFileCredentials(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const path = join(codexHome, "auth.json");
-  const metadata = await lstat(path).catch(nullIfMissingFileError);
+  const metadata = await lstat(path).catch(nullIfMissingFile);
   if (metadata === null) return false;
   if (!metadata.isFile()) {
     throw new OutputDirectoryError(
@@ -1023,7 +952,7 @@ export async function checkScanStorage(
 
     for (const name of ["scans", safePrefix(defaultOutputRepository)]) {
       root = join(root, name);
-      const metadata = await lstat(root).catch(nullIfMissingFileError);
+      const metadata = await lstat(root).catch(nullIfMissingFile);
       if (metadata !== null && !metadata.isDirectory()) {
         throw new OutputDirectoryError(
           `Persistent scan output must use real directories: ${root}`,
@@ -1044,7 +973,7 @@ export async function checkScanStorage(
 }
 
 async function requireWritableDirectoryOrParent(path: string): Promise<void> {
-  const metadata = await lstat(path).catch(nullIfMissingFileError);
+  const metadata = await lstat(path).catch(nullIfMissingFile);
   if (metadata === null) {
     const parent = dirname(path);
     if (parent === path)
@@ -1076,220 +1005,235 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
-async function bundledWorkbenchStateDirectory(
-  options: Omit<WorkbenchCommandOptions, "python">,
-  mode: "existing" | "create",
-): Promise<string | undefined> {
-  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
-  const state =
-    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const lookup = realpath(state, { encoding: "buffer" });
-  const path =
-    mode === "existing"
-      ? await lookup
-      : await lookup.catch(nullIfMissingFileError);
-  // Python can open state directories whose resolved POSIX names contain raw bytes.
-  if (path && !isUtf8(path)) return;
-  return path?.toString() ?? state;
+// Explicit executables must be outside the protected roots and any checkout.
+// PATH discovery must also exclude the caller's own directories.
+async function executableExclusions({
+  protectedRoot,
+  currentDirectory,
+  signal,
+}: Pick<
+  WorkbenchCommandOptions,
+  "protectedRoot" | "currentDirectory" | "signal"
+>) {
+  const cwd = process.cwd();
+  const callers = new Set([cwd, currentDirectory ?? cwd]);
+  const roots = new Set(
+    typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot,
+  );
+  for (const path of new Set([...callers, ...roots])) {
+    for (const checkout of await gitProtectionRoots(path, signal))
+      roots.add(checkout);
+  }
+  return { roots: [...roots], callers };
 }
 
-const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
-import json, sys
-sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
-`;
-const WORKBENCH_SCRIPT_PROGRAM = String.raw`
-import runpy, sys
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`;
+async function workbenchNode(options: WorkbenchCommandOptions) {
+  const { environment } = options;
+  if (!process.versions["bun"])
+    return { executable: process.execPath, environment };
+  if (options.allowPathLookup === false)
+    throw new Error(
+      "Could not establish the saved checkout boundary for Node.js discovery. Run this command with Node.js.",
+    );
+  const { roots, callers } = await executableExclusions(options);
+  for (const path of callers) if (dirname(path) !== path) roots.push(path);
+  // A caller can give the workbench helper a restricted PATH
+  // containing only Git. Discover Node on the host without forwarding its
+  // credentials or changing the helper's tool search path.
+  const selected = await inspectTrustedExecutable("node", environment, roots);
+  const executable =
+    selected.executable ??
+    (await resolveTrustedExecutable("node", process.env, roots))?.executable;
+  if (!executable)
+    throw new Error("Node.js is not available on a trusted PATH.");
+  return {
+    executable,
+    environment:
+      environmentValue(environment, "PATH", true) === undefined
+        ? environment
+        : selected.environment,
+  };
+}
 
-const WORKBENCH_REGISTRATION_PROGRAM = String.raw`
-import os, runpy, sys
-sys.argv = sys.argv[1:]
-def before_output_change():
-    with os.fdopen(3, "r+b", buffering=0) as control:
-        control.write(b"?")
-        if control.read(1) != b"!":
-            raise SystemExit("Scan registration canceled before changing the output.")
-sys._codex_security_before_output_change = before_output_change
-if "--archive-existing" in sys.argv[1:] and "--archived-scan-dir" not in sys.argv[1:]:
-    # Released workbenches accept this callback before moving an existing output.
-    runpy.run_path(sys.argv[0])["main"](before_archive=before_output_change)
-else:
-    # A selected plugin keeps its script entrypoint, argv, stdin and stdout.
-    runpy.run_path(sys.argv[0], run_name="__main__")
-`;
+export async function pluginCapabilities(pluginRoot: string) {
+  const source = await readFile(
+    join(pluginRoot, ".codex-plugin", "plugin.json"),
+    "utf8",
+  ).catch(nullIfMissingFile);
+  if (source === null) return undefined;
+  const manifest: unknown = JSON.parse(source);
+  const capabilities = isRecord(manifest)
+    ? manifest["codexSecurity"]
+    : undefined;
+  return isRecord(capabilities) ? capabilities : undefined;
+}
+
+/** Check the selected plugin before preparing a scan or retaining an import. */
+export async function requireWorkbenchCli(options: WorkbenchCommandOptions) {
+  const { pluginRoot, signal } = options;
+  signal?.throwIfAborted();
+  const version = (await pluginCapabilities(pluginRoot))?.["workbenchCli"];
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  if ((await stat(entry).catch(nullIfMissingPath))?.isFile()) {
+    if (version === 1) return;
+    if (version === undefined) {
+      // Early Node plugins supported the protocol before the manifest flag.
+      // Their help command needs neither a scan payload nor host credentials.
+      const node = await workbenchNode(options);
+      const result = await runCodexCommand(
+        { command: node.executable },
+        [entry, "workbench-cli", "--help"],
+        { SystemRoot: process.env["SystemRoot"] },
+        undefined,
+        signal,
+      );
+      if (result.success && /\bworkbench-cli\b/u.test(result.stdout)) return;
+    }
+  }
+  throw new LocalPluginBootstrapError(
+    "The selected plugin must support the Node.js workbench-cli protocol. Update the custom plugin or omit --plugin-path (SDK pluginPath) to use the bundled plugin.",
+  );
+}
+
+class NonCanonicalManifestError extends Error {}
+
+/** @internal The workbench rejected an unrecorded seal before writing any outputs. */
+export function isNonCanonicalManifestError(error: unknown): boolean {
+  return (
+    error instanceof CodexSecurityError &&
+    error.cause instanceof NonCanonicalManifestError
+  );
+}
 
 export async function runWorkbench(
-  options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
+  options: WorkbenchCommandOptions,
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  const script = join(options.pluginRoot, "scripts", "workbench_db.py");
-  const signal = options.signal;
-  // Explicitly selected external plugins retain their own workbench protocol.
-  const nativeLocalDedupe =
-    args[0] === "local-dedupe" &&
-    (await sameFile(options.pluginRoot, await bundledPluginRoot()));
-  const run = async (
-    arguments_: readonly string[],
-    input?: string,
-    registrationHandshake = false,
-  ): Promise<string> => {
-    const native =
-      nativeLocalDedupe ||
-      [
-        "database-info",
-        "store-findings",
-        "list-stored-findings",
-        "store-external-findings",
-        "read-external-findings",
-        "list-external-imports",
-        "record-external-finding-publications",
-        "list-external-finding-publications",
-        "find-potential-duplicates",
-        "store-dedupe-groups",
-        "list-dedupe-groups",
-        "dashboard",
-        "finding-workflow-review",
-        "severity-classification",
-        "read-severity-classification",
-      ].includes(arguments_[0] ?? "") ||
-      (arguments_[0] === "set-scan-thread" &&
-        arguments_.length === 1 &&
-        input !== undefined);
-    const node =
-      native && process.versions["bun"]
-        ? await resolveTrustedExecutable("node", options.environment, [
-            process.cwd(),
-            options.currentDirectory ?? process.cwd(),
-            ...(typeof options.protectedRoot === "string"
-              ? [options.protectedRoot]
-              : (options.protectedRoot ?? [])),
-          ])
-        : undefined;
-    if (node === null) {
-      throw new Error("Node.js is not available on a trusted PATH.");
+  const { signal, environment } = options;
+  signal?.throwIfAborted();
+  let stdout: string;
+  try {
+    const configuredState =
+      options.stateDirectory ?? codexSecurityStateDirectory(environment);
+    const path = await realpath(configuredState, { encoding: "buffer" }).catch(
+      nullIfMissingFile,
+    );
+    let stateDirectory = configuredState;
+    if (path && isUtf8(path)) stateDirectory = path.toString();
+    else if (path) {
+      // SQLite can open the configured Unicode alias. Compare the actual
+      // POSIX bytes first, without substituting U+FFFD for invalid sequences.
+      const roots = new Set(
+        typeof options.protectedRoot === "string"
+          ? [options.protectedRoot]
+          : options.protectedRoot,
+      );
+      const index = args.indexOf("--repository");
+      const repository = index < 0 ? undefined : args[index + 1];
+      if (repository) roots.add(repository);
+      // Commands addressed by scan or occurrence ID omit --repository.
+      // They can still open and migrate state inside the caller's checkout.
+      for (const caller of new Set([
+        process.cwd(),
+        options.currentDirectory,
+        repository,
+      ])) {
+        if (!caller) continue;
+        for (const checkout of await gitProtectionRoots(caller, signal, true))
+          roots.add(checkout);
+      }
+      const state = path.toString("latin1");
+      for (const root of roots) {
+        const resolved = await realpath(root, { encoding: "buffer" }).catch(
+          nullIfMissingFile,
+        );
+        if (!resolved) continue;
+        const checkout = resolved.toString("latin1");
+        if (isWithin(checkout, state) || isWithin(state, checkout))
+          throw new OutputInsideProtectedRootError(
+            configuredState,
+            root,
+            "state",
+          );
+      }
     }
-    const command = native
-      ? (node?.executable ?? process.execPath)
-      : (options.python ??= await resolvePluginPython({
-          environment: options.environment,
-          protectedRoot: options.protectedRoot,
-          currentDirectory: options.currentDirectory,
-          signal: options.signal,
-        }));
-    const stateDirectory = native
-      ? (options.stateDirectory ??
-        codexSecurityStateDirectory(options.environment))
-      : undefined;
+    const node = await workbenchNode(options);
+    const registrationHandshake =
+      signal !== undefined &&
+      args[0] === "register-cli-scan" &&
+      (process.platform === "win32" ||
+        args.length === 1 ||
+        (args.includes("--archive-existing") &&
+          !args.includes("--archived-scan-dir")));
+    let command = args[0];
+    let request: string;
+    if (command === "database-info" && args.length === 1) {
+      request = JSON.stringify(stateDirectory);
+    } else if (command && args.length === 1 && input !== undefined) {
+      // Validate exactly one document, then preserve numeric precision on the wire.
+      const payload = JSON.parse(input);
+      if (command === "finding-workflow") {
+        command = ["get-review", "save-review"].includes(payload?.action)
+          ? "finding-workflow-review"
+          : "finding-workflow-state";
+      }
+      request = `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input}}`;
+    } else {
+      // Keep long arguments, stdin documents and control characters out of argv.
+      command = "workbench-cli";
+      request = JSON.stringify({
+        stateDirectory,
+        configuredState,
+        args: args.map((value) => value.toWellFormed()),
+        input,
+        confirmOutput: registrationHandshake,
+      });
+    }
+    signal?.throwIfAborted();
+    const child = localToolEnvironment({
+      ...node.environment,
+      _CODEX_SECURITY_INSTRUCTION_ROOT:
+        args[0] === "register-cli-scan"
+          ? (options.instructionRoot ?? options.pluginRoot)
+          : undefined,
+      ...(args[0] === "list-unmatched-scan-pairs"
+        ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
+        : {}),
+    });
+    if (Object.values(child).some((value) => value.includes("\ufffd")))
+      (await contractHelper()).preserveProfilePaths(child);
     const result = await runCodexCommand(
-      { command },
-      native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
-        : [
-            "-I",
-            "-X",
-            "utf8",
-            "-B",
-            "-c",
-            WORKBENCH_ARGUMENTS_PROGRAM +
-              (registrationHandshake
-                ? WORKBENCH_REGISTRATION_PROGRAM
-                : WORKBENCH_SCRIPT_PROGRAM),
-            script,
-          ],
-      pluginHelperEnvironment({
-        ...(node?.environment ?? options.environment),
-        // Older plugins ignore this request and keep returning inline findings.
-        ...(arguments_[0] === "list-unmatched-scan-pairs"
-          ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
-          : {}),
-        // Python's compressed-rollout reader needs the selected Node even when
-        // this SDK was launched by absolute path without Node on PATH.
-        ...(!native &&
-        !process.versions["bun"] &&
-        environmentValue(options.environment, "CODEX_MCP_NODE_PATH") ===
-          undefined
-          ? { CODEX_MCP_NODE_PATH: process.execPath }
-          : {}),
-      }),
-      // The SDK owns configuration normalization; the helper receives its resolved location.
-      preserveJson
-        ? `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input ?? "null"}}`
-        : native
-          ? JSON.stringify(
-              arguments_[0] === "database-info"
-                ? stateDirectory
-                : {
-                    stateDirectory,
-                    payload:
-                      input === undefined ? undefined : JSON.parse(input),
-                  },
-            )
-          : input,
-      signal,
-      {
-        registrationHandshake,
-        // Frame Python arguments on stdin to preserve NUL and long diagnostics.
-        stdinPrefix: native
-          ? undefined
-          : `${JSON.stringify(arguments_.map((argument) => argument.toWellFormed()))}\n`,
-      },
+      { command: node.executable },
+      [
+        "--disable-warning=ExperimentalWarning",
+        join(options.pluginRoot, "mcp", "helpers.mjs"),
+        command,
+      ],
+      child,
+      request,
+      signal && args[0] === "register-cli-scan" && options.onRegistrationStart
+        ? () => {
+            // Campaign tool discovery is asynchronous, even after resolving Node.
+            signal.throwIfAborted();
+            options.onRegistrationStart?.();
+            return signal;
+          }
+        : signal,
+      { registrationHandshake },
     );
     if (!result.success) {
-      throw new Error(
+      const WorkbenchError =
+        args[0] === "prepare-scan-completion" && result.exitCode === 75
+          ? NonCanonicalManifestError
+          : Error;
+      throw new WorkbenchError(
         result.stderr.trim() ||
           result.stdout.trim() ||
           `Workbench exited with status ${result.exitCode}.`,
       );
     }
-    return result.stdout;
-  };
-  let preserveJson = nativeLocalDedupe || args[0] === "finding-workflow-review";
-  let stdout: string;
-  try {
-    // Validate one JSON document before framing its unchanged source as payload.
-    if (preserveJson && input !== undefined) JSON.parse(input);
-    if (
-      args[0] === "finding-workflow" &&
-      !process.versions["bun"] &&
-      input !== undefined &&
-      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
-    ) {
-      const stateDirectory = await bundledWorkbenchStateDirectory(
-        options,
-        "create",
-      );
-      if (stateDirectory !== undefined) {
-        options = { ...options, stateDirectory };
-        args = ["finding-workflow-review"];
-        preserveJson = true;
-      }
-    }
-    const registrationHandshake =
-      signal !== undefined &&
-      args[0] === "register-cli-scan" &&
-      (process.platform === "win32" ||
-        (args.includes("--archive-existing") &&
-          !args.includes("--archived-scan-dir")));
-    try {
-      stdout = await run(args, input, registrationHandshake);
-    } catch (error) {
-      const focusedIndex = args.indexOf("--after-scan-id");
-      if (
-        args[0] !== "list-unmatched-scan-pairs" ||
-        focusedIndex === -1 ||
-        !/unrecognized arguments: --after-scan-id(?:\s+\S+)?$/u.test(
-          processErrorDetail(error),
-        )
-      )
-        throw error;
-      options.signal?.throwIfAborted();
-      const legacyArgs = [...args];
-      legacyArgs.splice(focusedIndex, 2);
-      stdout = await run(legacyArgs, input, registrationHandshake);
-    }
+    stdout = result.stdout;
   } catch (error) {
     if (options.signal?.aborted) throw error;
     const detail = processErrorDetail(error);
@@ -1311,29 +1255,43 @@ export async function runWorkbench(
       "The Codex Security workbench returned an invalid response.",
     );
   }
+  if (unsupportedWorkbenchResponse(result))
+    throw new CodexSecurityError(
+      "The Codex Security workbench does not support this operation on the saved state.",
+    );
   return result as JsonObject;
 }
 
-export async function setScanThread(
-  workbench: typeof runWorkbench,
-  options: Parameters<typeof runWorkbench>[0],
-  binding: {
-    scanId: string;
-    threadId: string;
-    timeBudgetStartedAt?: string | undefined;
-  },
-): Promise<JsonObject> {
-  const command = "set-scan-thread";
-  const stateDirectory = process.versions["bun"]
-    ? undefined
-    : await bundledWorkbenchStateDirectory(options, "create");
-  return stateDirectory === undefined
-    ? workbench(options, workbenchArgs(command, binding))
-    : workbench(
-        { ...options, stateDirectory },
-        [command],
-        JSON.stringify(binding),
-      );
+export function scanRegistrationArgs(
+  repository: string,
+  scanDir: string,
+  options: { archiveExisting?: boolean; parentScanId?: string },
+) {
+  return workbenchArgs("register-cli-scan", {
+    repository,
+    scanDir,
+    registrationJsonStdin: true,
+    archiveExisting: Boolean(options.archiveExisting),
+    parentScanId: options.parentScanId,
+  });
+}
+
+export function registrationIds(
+  registration: JsonObject,
+  scanDir: string,
+  kind: "mock" | "import",
+) {
+  const { scanId, targetId } = registration;
+  if (
+    typeof scanId !== "string" ||
+    typeof targetId !== "string" ||
+    registration["scanDir"] !== scanDir
+  ) {
+    throw new CodexSecurityError(
+      `The workbench returned an invalid ${kind} scan registration.`,
+    );
+  }
+  return { scanId, targetId };
 }
 
 export async function resolveScanOutputPath(
@@ -1439,9 +1397,7 @@ export async function validateDirectoryLinks(
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
-      if (
-        (await lstat(directory).catch(nullIfMissingFileError))?.isSymbolicLink()
-      ) {
+      if ((await lstat(directory).catch(nullIfMissingFile))?.isSymbolicLink()) {
         const parent = await realpath(
           await resolveParentTraversal(dirname(directory)),
         );
@@ -1453,84 +1409,113 @@ export async function validateDirectoryLinks(
   }
 }
 
-export async function prepareScanArtifactRestorer(
-  options: WorkbenchCommandOptions,
-  scanDirectory: string,
-  purpose: "rollback" | "publish" = "rollback",
-): Promise<ScanArtifactRestorer> {
-  let helperPath: string;
-  let identity: [canonicalPath: string, dev: string, ino: string];
-  async function run(args: string[], contents?: Uint8Array) {
-    const setup = contents === undefined;
+// Bun on Windows ignores libuv's exclusive-open flag. Run the two in-process
+// artifact mutations with the same trusted Node executable as the workbench.
+export async function scanArtifactWriter(
+  directory: string,
+  options?: WorkbenchCommandOptions,
+) {
+  if (process.platform !== "win32" || !process.versions["bun"])
+    return contractHelper();
+  const pluginRoot = await bundledPluginRoot();
+  const node = await workbenchNode({
+    environment: process.env,
+    ...options,
+    pluginRoot,
+    protectedRoot: [directory, options?.protectedRoot ?? []].flat(),
+  });
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  async function invoke(
+    operation: "identify" | "restore" | "project",
+    args: readonly string[],
+    input?: Uint8Array,
+    signal?: AbortSignal,
+  ) {
     const result = await runCodexCommand(
-      { command: options.python },
-      ["-I", "-X", "utf8", "-B", "-c", ARTIFACT_WRITER, helperPath, ...args],
-      pluginHelperEnvironment(options.environment),
-      contents,
-      setup ? options.signal : undefined,
+      { command: node.executable },
+      [
+        "--input-type=module",
+        "-e",
+        `import {readFileSync} from "node:fs";
+         import {pathToFileURL} from "node:url";
+         const [operation, entry, path, device, inode, name] = process.argv.slice(1);
+         const {default: helper} = await import(pathToFileURL(entry).href);
+         if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(device === undefined ? path : [path, device, inode]));
+         else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
+        "--",
+        operation,
+        entry,
+        ...args,
+      ],
+      { SystemRoot: process.env["SystemRoot"] },
+      input,
+      signal,
     );
-    if (!result.success) {
-      throw new Error(
-        result.stderr.trim() ||
-          result.stdout.trim() ||
-          `Artifact restoration${setup ? " setup" : ""} exited with status ${result.exitCode}.`,
-      );
-    }
+    if (!result.success)
+      throw new Error(result.stderr || "Failed to write the scan artifact.");
     return result.stdout;
   }
+  return {
+    scanRestorationIdentity: async (path: string) =>
+      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    projectSavedModel: (
+      path: string | readonly string[],
+      signal?: AbortSignal,
+    ) =>
+      invoke(
+        "project",
+        typeof path === "string" ? [path] : path,
+        undefined,
+        signal,
+      ),
+    restoreScanArtifact: (
+      identity: readonly string[],
+      name: string,
+      contents: Uint8Array,
+    ) => invoke("restore", [...identity, name], contents),
+  };
+}
+
+export async function prepareScanArtifactRestorer(
+  scanDirectory: string,
+  options?: WorkbenchCommandOptions,
+): Promise<ScanArtifactRestorer> {
+  const signal = options?.signal;
   try {
-    // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    const root = await bundledPluginRoot();
-    helperPath = join(root, "scripts/finalize_scan_contract.py");
-    // Preflight the Python writer before a follow-up can change sealed files.
-    // Publishing a new artifact only needs to bind the destination directory.
-    const helper =
-      purpose === "publish"
-        ? await contractHelper(root).catch(() => null)
-        : null;
-    throwIfSignalAborted(options.signal);
-    const prepared: unknown =
-      helper?.scanRestorationIdentity(scanDirectory) ??
-      JSON.parse(await run([scanDirectory]));
-    const decimal = (part: unknown): part is string =>
-      typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
-    if (
-      !Array.isArray(prepared) ||
-      prepared.length !== 3 ||
-      !isNonEmptyString(prepared[0]) ||
-      !decimal(prepared[1]) ||
-      !decimal(prepared[2])
-    ) {
+    // Bind the SDK-owned writer to this directory before follow-up work
+    // can change any sealed files, even when using an external plugin.
+    const helper = await scanArtifactWriter(scanDirectory, options);
+    throwIfAborted(signal);
+    const identity = await helper.scanRestorationIdentity(scanDirectory);
+    if (!identity)
       throw new Error("Artifact restoration setup returned invalid output.");
-    }
-    identity = [prepared[0], prepared[1], prepared[2]];
+    return {
+      async restore(relativePath, contents) {
+        try {
+          await helper.restoreScanArtifact(identity, relativePath, contents);
+        } catch (error) {
+          throw new OutputDirectoryError(
+            "Could not safely restore a completed scan artifact.",
+            { cause: error },
+          );
+        }
+      },
+    };
   } catch (error) {
-    if (options.signal?.aborted) throw error;
+    if (signal?.aborted) throw error;
     throw new OutputDirectoryError(
       "Could not securely prepare completed scan artifact restoration.",
       { cause: error },
     );
   }
-
-  return {
-    async restore(relativePath, contents) {
-      try {
-        await run([...identity, relativePath], contents);
-      } catch (error) {
-        throw new OutputDirectoryError(
-          "Could not safely restore a completed scan artifact.",
-          { cause: error },
-        );
-      }
-    },
-  };
 }
 
 export async function planOutputArchive(
   outputDirectory: string | null,
 ): Promise<string | null> {
   if (outputDirectory === null) return null;
-  const entries = await readdir(outputDirectory).catch(nullIfMissingFileError);
+  const entries = await readdir(outputDirectory).catch(nullIfMissingFile);
   if (entries === null || entries.length === 0) return null;
   const id = randomUUID().slice(0, 8);
   const archive = `${outputDirectory}${outputArchiveSuffix(id)}`;
@@ -1627,6 +1612,48 @@ export async function prepareOutputDir(
   );
 }
 
+export async function publishExclusive(temporary: string, destination: string) {
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (
+      !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
+        nodeErrorCode(error) ?? "",
+      )
+    ) {
+      throw error;
+    }
+    await copyFile(temporary, destination, constants.COPYFILE_EXCL);
+  }
+}
+
+// An interrupted write must not leave a truncated manifest or findings file
+// for the workbench to interpret as a saved draft during failure handling.
+export async function writeScanDraft(
+  scanDir: string,
+  documents: { "scan-manifest.json": unknown; "findings.json": unknown },
+  signal?: AbortSignal,
+) {
+  for (const name of ["scan-manifest.json", "findings.json"] as const) {
+    signal?.throwIfAborted();
+    const temporary = join(scanDir, `.${randomUUID()}.tmp`);
+    const file = await open(temporary, "wx");
+    try {
+      try {
+        await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
+          signal,
+        });
+      } finally {
+        await file.close();
+      }
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, join(scanDir, name));
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
+
 /** Leave archival to the scan registration transaction. */
 export async function prepareScanRegistrationOutput(
   outputDirectory: string | undefined,
@@ -1694,7 +1721,7 @@ async function prepareOutputDirectory(
   validateLocation?.(path);
   let createdRoot: string | undefined;
   try {
-    let existing = await lstat(path).catch(nullIfMissingFileError);
+    let existing = await lstat(path).catch(nullIfMissingFile);
     if (existing !== null && existingOutput === "archive") {
       const archiveDir = await planOutputArchive(path);
       if (archiveDir !== null) {
@@ -1923,18 +1950,7 @@ async function copyAmbientAuth(
     await chmod(temporary, 0o600);
     await beforePublish?.(dirname(source), isolatedHome);
     try {
-      try {
-        await link(temporary, destination);
-      } catch (error) {
-        if (
-          !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
-            nodeErrorCode(error) ?? "",
-          )
-        ) {
-          throw error;
-        }
-        await copyFile(temporary, destination, constants.COPYFILE_EXCL);
-      }
+      await publishExclusive(temporary, destination);
     } catch (error) {
       if (
         nodeErrorCode(error) === "EEXIST" &&
@@ -1986,14 +2002,14 @@ async function extractValidatedPluginZip(
   );
   let publishingOnWindows = false;
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     let expandedSize = 0;
     const paths = new Set<string>();
     const checksums: Array<{ path: string; checksum: number }> = [];
     const zip = await openPluginZip(archivePath, signal);
     try {
       for await (const entry of zip.eachEntry()) {
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         if (zip.entryCount > MAX_ZIP_ENTRIES) {
           throw new PluginBootstrapError(
             `Plugin ZIP contains too many entries: ${zip.entryCount}.`,
@@ -2051,7 +2067,7 @@ async function extractValidatedPluginZip(
       zip.close();
     }
     for (const { path, checksum } of checksums) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       const bytes = await readFile(join(staging, ...path.split("/")));
       if (crc32(bytes) !== checksum) {
         throw new PluginBootstrapError(
@@ -2061,14 +2077,14 @@ async function extractValidatedPluginZip(
       digest?.update(createHash("sha256").update(bytes).digest());
     }
     const pluginRoot = await discoverPluginRoot(staging);
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const relativeRoot = relative(staging, pluginRoot);
     if (process.platform === "win32") {
       publishingOnWindows = true;
-      await retryWindowsRename(
+      await retryWindowsDirectoryOperation(
         async () => {
-          throwIfSignalAborted(signal);
-          if (await lstat(destination).catch(nullIfMissingFileError))
+          throwIfAborted(signal);
+          if (await lstat(destination).catch(nullIfMissingFile))
             throw new Error(`Destination already exists: ${destination}`);
           await rename(staging, destination);
         },
@@ -2087,7 +2103,7 @@ async function extractValidatedPluginZip(
         cleanupDiagnostic = `\nCould not remove staging directory ${staging}: ${errorMessage(cleanupError)}`;
       },
     );
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (publishingOnWindows)
       throw new PluginBootstrapError(
         `Could not publish extracted plugin ZIP: ${errorMessage(error)}${cleanupDiagnostic}`,
@@ -2235,7 +2251,7 @@ export async function resolvePluginSource(
       };
     }
     if (metadata?.isDirectory()) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       return { root: await validatePluginRoot(path) };
     }
     throw new PluginBootstrapError(
@@ -2256,17 +2272,15 @@ export async function prepareWindowsScanPluginZip(
   validateLocation: (path: string) => void,
   signal?: AbortSignal,
 ): Promise<{ workspace: string; root: string } | undefined> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const protectedPath = (path: string) =>
     protectedDirectories.some((directory) => isWithin(directory, path));
   if (protectedPath(source.path)) return;
-  const metadata = await lstat(source.path).catch(nullIfMissingFileError);
+  const metadata = await lstat(source.path).catch(nullIfMissingFile);
   if (metadata === null) return;
   const changed = "The selected plugin ZIP changed after runtime preparation.";
   if (!metadata.isFile()) throw new LocalPluginBootstrapError(changed);
-  const canonicalSource = await realpath(source.path).catch(
-    nullIfMissingFileError,
-  );
+  const canonicalSource = await realpath(source.path).catch(nullIfMissingFile);
   if (canonicalSource === null) return;
   if (protectedPath(canonicalSource))
     throw new LocalPluginBootstrapError(changed);
@@ -2283,7 +2297,7 @@ export async function prepareWindowsScanPluginZip(
   const length = (candidate: PromiseSettledResult<string>) =>
     candidate.status === "fulfilled" ? candidate.value.length : Infinity;
   for (const candidate of candidates.sort((a, b) => length(a) - length(b))) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     try {
       if (candidate.status === "rejected") throw candidate.reason;
       const canonical = candidate.value;
@@ -2313,7 +2327,7 @@ export async function prepareWindowsScanPluginZip(
   // Keep existing plugin handling where neither scan input location is usable.
   if (workspace === undefined) return;
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const digest = createHash("sha256");
     const root = await extractValidatedPluginZip(
       source.path,
@@ -2321,7 +2335,7 @@ export async function prepareWindowsScanPluginZip(
       signal,
       digest,
     );
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (digest.digest("hex") !== source.digest) {
       throw new LocalPluginBootstrapError(changed);
     }
@@ -2330,13 +2344,13 @@ export async function prepareWindowsScanPluginZip(
     try {
       await cleanupSdkDirectory(workspace);
     } catch (cleanupError) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       throw new LocalPluginBootstrapError(
         `${errorMessage(error)}\nCould not remove scan input directory ${workspace}: ${errorMessage(cleanupError)}`,
         { cause: error },
       );
     }
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const cause =
       error instanceof PluginBootstrapError ? error.cause : undefined;
     if (
@@ -2356,7 +2370,7 @@ export async function createMarketplace(
   signal?: AbortSignal,
 ): Promise<string> {
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const root = await realpath(pluginRoot);
     const marketplace = join(codexHome, "sdk-marketplace");
     const pluginDestination = join(marketplace, "plugins", PLUGIN_NAME);
@@ -2381,7 +2395,7 @@ async function writeMarketplaceManifest(
   marketplace: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const manifestPath = join(
     marketplace,
     ".agents",
@@ -2397,7 +2411,7 @@ async function writeMarketplaceManifest(
       mode: 0o600,
       signal,
     });
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     try {
       await rename(temporary, manifestPath);
     } catch (error) {
@@ -2405,7 +2419,7 @@ async function writeMarketplaceManifest(
       const published = await readFile(manifestPath, "utf8").catch(() => null);
       if (published !== MARKETPLACE_MANIFEST) throw error;
     }
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -2444,8 +2458,7 @@ async function pluginRuntimeProjection(
   const files = new Map<string, ProjectedFile>();
   const path = join(root, ".mcp.json");
   // Keep the source link checks ahead of any configuration read.
-  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile())
-    return files;
+  if (!(await lstat(path).catch(nullIfMissingFile))?.isFile()) return files;
   const configuration: unknown = JSON.parse(
     await readFile(path, { encoding: "utf8", signal }),
   );
@@ -2578,7 +2591,7 @@ export async function bootstrapPlugin(
     },
   );
   const marketplace = join(codexHome, "sdk-marketplace");
-  throwIfSignalAborted(options.signal);
+  throwIfAborted(options.signal);
   const command =
     options.codexCommand ?? resolveCodexCommand(options.environment);
   const environment = {
@@ -2586,7 +2599,7 @@ export async function bootstrapPlugin(
     CODEX_HOME: codexHome,
   };
   const run = options.runCodex ?? runPluginCommand;
-  const existing = await lstat(marketplace).catch(nullIfMissingFileError);
+  const existing = await lstat(marketplace).catch(nullIfMissingFile);
   if (existing !== null && !existing.isDirectory()) {
     throw new LocalPluginBootstrapError(
       `Codex Security plugin marketplace path must be a directory: ${marketplace}`,
@@ -2638,13 +2651,13 @@ export async function bootstrapPlugin(
     (await readFile(
       join(marketplace, ".agents", "plugins", "marketplace.json"),
       "utf8",
-    ).catch(nullIfMissingFileError)) !== MARKETPLACE_MANIFEST
+    ).catch(nullIfMissingFile)) !== MARKETPLACE_MANIFEST
   ) {
     await writeMarketplaceManifest(marketplace, options.signal);
   }
 
   const config = await readFile(join(codexHome, "config.toml"), "utf8").catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   const configuration = parse(config ?? "");
   const registration = asRecord(configuration["marketplaces"])?.[
@@ -2735,24 +2748,24 @@ export async function bootstrapPlugin(
     output = await addPlugin();
   } catch (first) {
     if (!isRolledBackPluginActivation(first)) throw first;
-    throwIfSignalAborted(options.signal);
+    throwIfAborted(options.signal);
     if (!(await isBundledPluginInstaller(command))) throw first;
     // The bundled CLI restored the old cache. A short-lived Windows reader
     // of the new tree can release it before a fresh installation attempt.
     try {
       await delay(100, undefined, { signal: options.signal });
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       if (!(await matchesSelected(stagedRoot))) {
         throw new LocalPluginBootstrapError(
           "The selected plugin or its marketplace changed before the native installation could be retried.",
           { cause: first },
         );
       }
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       output = await addPlugin();
       retried = true;
     } catch (second) {
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       throw isRolledBackPluginActivation(second) ? first : second;
     }
   }
@@ -2781,7 +2794,7 @@ export async function bootstrapPlugin(
   const hasSourceMigration =
     bundledInstaller &&
     (
-      await lstat(migratedCommands(root)).catch(nullIfMissingFileError)
+      await lstat(migratedCommands(root)).catch(nullIfMissingFile)
     )?.isDirectory() === true;
   const nativeCommandMigration = hasSourceMigration
     ? await nativeMigration(installedRoot)
@@ -2835,7 +2848,7 @@ async function verifiedCommandMigration(
   const record = (...fields: (string | number)[]) =>
     digest.update(JSON.stringify(fields)).update("\n");
   async function visit(path: string, name: string): Promise<boolean> {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const metadata = await lstat(path, { bigint: true });
     if (
       metadata.isSymbolicLink() ||
@@ -2877,9 +2890,9 @@ async function verifiedCommandMigration(
     }
     return true;
   }
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const installation = await lstat(installedRoot, { bigint: true }).catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   if (
     !installation?.isDirectory() ||
@@ -2896,16 +2909,16 @@ async function verifiedCommandMigration(
     )
       return;
     const root = await lstat(directory, { bigint: true }).catch(
-      nullIfMissingFileError,
+      nullIfMissingFile,
     );
     if (root && (!root.isDirectory() || !(await visit(directory, "")))) return;
     // Native activation replaces the installed directory even at the same version.
     if (!sameInode(installation, await lstat(installedRoot, { bigint: true })))
       return;
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     return root ? `sha256:${digest.digest("hex")}` : "absent";
   } catch (error) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (
       !["ENOENT", "ENOTDIR", "ELOOP", "EISDIR", "EACCES", "EPERM"].includes(
         nodeErrorCode(error) ?? "",
@@ -2942,7 +2955,7 @@ function pluginContentsMatch(
     const destination =
       path === "." ? installedRoot : join(installedRoot, path);
 
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const metadata = fromSource ? await lstat(source) : undefined;
     const installed = await lstat(destination).catch((error: unknown) => {
       const code = nodeErrorCode(error);
@@ -2980,14 +2993,12 @@ function pluginContentsMatch(
       // The installer removes old command output before regenerating it. Resolve
       // its source spelling on volumes that preserve case but ignore it on lookup.
       const commandsPath = join(source, basename(commandDirectory));
-      const original = await lstat(commandsPath).catch(nullIfMissingFileError);
+      const original = await lstat(commandsPath).catch(nullIfMissingFile);
       if (original?.isSymbolicLink()) return false;
       if (original) {
         entries.delete(basename(await realpath(commandsPath)));
       }
-      const commands = await lstat(commandDirectory).catch(
-        nullIfMissingFileError,
-      );
+      const commands = await lstat(commandDirectory).catch(nullIfMissingFile);
       if (commands && !commands.isDirectory()) return false;
       nativeOutputs = commands ? 1 : 0;
     }
@@ -3041,152 +3052,72 @@ export async function pluginMetadata(
   return { name: PLUGIN_NAME, version };
 }
 
+/** @deprecated The SDK no longer needs an interpreter. This helper only resolves
+ * configuredPath or PYTHON. It does not discover runtimes or verify that the
+ * selected executable is Python.
+ */
 export async function resolvePluginPython(
   options: PluginPythonOptions = {},
 ): Promise<string> {
+  throwIfAborted(options.signal);
   const environment = options.environment ?? process.env;
-  const cwd = process.cwd();
-  const requestedRoots = options.protectedRoot ?? cwd;
-  const protectedRoot =
-    typeof requestedRoots === "string" ? [requestedRoots] : [...requestedRoots];
-  const callerDirectories = new Set([cwd, options.currentDirectory ?? cwd]);
-  // Preserve target and enclosing-checkout protection for every interpreter.
-  for (const directory of new Set([...callerDirectories, ...protectedRoot])) {
-    for (const checkout of await gitProtectionRoots(directory, options.signal))
-      if (!protectedRoot.includes(checkout)) protectedRoot.push(checkout);
-  }
-  // Named interpreters are ambient PATH discovery, even when PYTHON names one.
-  // Explicit trusted paths and managed runtimes retain their existing precedence.
-  const discoveryRoots = [
-    ...protectedRoot,
-    ...(options.discoveryProtectedRoots ?? []),
-  ];
-  for (const directory of callerDirectories) {
-    const physical =
-      directory === cwd
-        ? cwd
-        : await realpath(directory).catch(() => undefined);
-    // A filesystem-root launch directory also contains the operator's installed tools.
-    // Explicit scan roots and enclosing checkouts are already in protectedRoot.
-    if (
-      protectedRoot.length === 0 ||
-      physical === undefined ||
-      dirname(physical) !== physical
-    )
-      discoveryRoots.push(directory);
-  }
-  const missingBoundaryMessage =
-    "Could not establish the saved checkout boundary for Python discovery. Set PYTHON to an absolute trusted interpreter.";
-  if (options.configuredPath !== undefined) {
-    if (
-      !isPythonPathCandidate(options.configuredPath) &&
-      options.allowPathLookup === false
-    )
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
-    return await requirePython(
-      options.configuredPath,
-      "configured plugin Python",
-      environment,
-      isPythonPathCandidate(options.configuredPath)
-        ? protectedRoot
-        : discoveryRoots,
-      options.signal,
+  const inherited =
+    options.configuredPath === undefined
+      ? environmentValue(environment, "PYTHON", true)
+      : undefined;
+  const candidate = options.configuredPath ?? inherited?.trim();
+  if (!candidate) {
+    throw new PluginPythonUnavailableError(
+      "No Python interpreter was configured.",
     );
   }
-  const inherited = environmentValue(environment, "PYTHON", true);
-  if (inherited) {
-    if (!isPythonPathCandidate(inherited) && options.allowPathLookup === false)
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
-    const roots = isPythonPathCandidate(inherited)
-      ? protectedRoot
-      : discoveryRoots;
-    // Check an explicit literal path with the same repository protections as the launch.
-    const candidate =
-      isExplicitPathWithTrailingWhitespace(inherited, process.platform) &&
-      (await resolveTrustedExecutable(
-        expandHomeForLookup(inherited, environment),
+  const explicit = candidate.includes("/") || candidate.includes("\\");
+  if (explicit || options.allowPathLookup !== false) {
+    const { roots, callers } = await executableExclusions({
+      ...options,
+      protectedRoot: options.protectedRoot ?? process.cwd(),
+    });
+    if (!explicit) {
+      // A filesystem-root launch directory also contains the installed tools.
+      const hasBoundary = roots.length > 0;
+      for (const path of callers) {
+        const physical = await realpath(path).catch(() => undefined);
+        if (!hasBoundary || !physical || dirname(physical) !== physical)
+          roots.push(path);
+      }
+      roots.push(...(options.discoveryProtectedRoots ?? []));
+    }
+    // A trailing space can be part of an explicit POSIX filename.
+    const candidates =
+      inherited &&
+      isExplicitPathWithTrailingWhitespace(inherited, process.platform)
+        ? [inherited, candidate]
+        : [candidate];
+    for (const name of candidates) {
+      const selected = await resolveTrustedExecutable(
+        explicit ? expandHomeForLookup(name, environment) : name.trim(),
         environment,
         roots,
-      ))
-        ? inherited
-        : inherited.trim();
-    return await requirePython(
-      candidate,
-      "PYTHON",
-      environment,
-      roots,
-      options.signal,
-    );
-  }
-
-  let managedRoots = options.managedRuntimeRoots;
-  if (managedRoots === undefined) {
-    try {
-      const cache =
-        environmentValue(environment, "XDG_CACHE_HOME", true) ||
-        join(options.homeDirectory ?? homedir(), ".cache");
-      managedRoots = [join(cache, "codex-runtimes", "codex-primary-runtime")];
-    } catch (error) {
-      // A numeric Linux UID can lack a home for the optional managed cache.
-      if (
-        process.platform !== "linux" ||
-        (error as { info?: NodeJS.ErrnoException }).info?.code !== "ENOENT"
-      )
-        throw error;
-      managedRoots = [];
-    }
-  }
-  const relativeCandidates =
-    process.platform === "win32"
-      ? [
-          join("dependencies", "python", "python.exe"),
-          join("dependencies", "python", "python", "python.exe"),
-          join("dependencies", "python", "bin", "python.exe"),
-        ]
-      : [
-          join("dependencies", "python", "bin", "python3"),
-          join("dependencies", "python", "bin", "python"),
-        ];
-  for (const root of managedRoots) {
-    for (const relativeCandidate of relativeCandidates) {
-      const candidate = join(root, relativeCandidate);
-      const resolved = await usablePython(
-        candidate,
-        environment,
-        protectedRoot,
-        options.signal,
       );
-      if (resolved !== null) return resolved;
+      throwIfAborted(options.signal);
+      if (selected) return selected.executable;
     }
-  }
-
-  if (options.allowPathLookup === false)
-    throw new PluginPythonUnavailableError(missingBoundaryMessage);
-  for (const candidate of process.platform === "win32"
-    ? ["python", "python3", "py"]
-    : ["python3", "python"]) {
-    const resolved = await usablePython(
-      candidate,
-      environment,
-      discoveryRoots,
-      options.signal,
-    );
-    if (resolved !== null) return resolved;
   }
   throw new PluginPythonUnavailableError(
-    "The bundled Codex Security plugin requires Python 3.10 or later (Python 3.10 also requires tomli), but no usable interpreter was found. " +
-      "Set pythonPath, --python, or PYTHON, install the Codex managed runtime, or add python3/python (py on Windows) to PATH.",
+    `The configured Python interpreter is unavailable: ${candidate}.`,
   );
 }
 
 export function pluginExecutionEnvironment(
-  python: string,
-  environment: ProcessEnvironment = process.env,
-): ProcessEnvironment {
+  environmentOrLegacyPath: ProcessEnvironment | string = process.env,
+  legacyEnvironment: ProcessEnvironment = process.env,
+): ProcessEnvironment & { CODEX_CLI_PATH: string } {
+  const environment =
+    typeof environmentOrLegacyPath === "string"
+      ? legacyEnvironment
+      : environmentOrLegacyPath;
   return {
-    ...pythonUtf8Environment(environment),
-    PYTHON: python,
-    CODEX_SECURITY_PYTHON_COMMAND: python,
+    ...environment,
     CODEX_CLI_PATH: resolveCodexCommand(environment).command,
   };
 }
@@ -3208,45 +3139,131 @@ export function environmentWithGit(
   return result;
 }
 
-export function pythonUtf8Environment(
-  environment: ProcessEnvironment,
-): ProcessEnvironment {
-  const normalized = { ...environment };
-  for (const name of Object.keys(normalized)) {
-    if (name.toUpperCase() === "PYTHONUTF8") delete normalized[name];
-  }
-  normalized["PYTHONUTF8"] = "1";
-  return normalized;
-}
-
-function pluginHelperEnvironment(
-  environment: ProcessEnvironment,
-): ProcessEnvironment {
-  return pythonUtf8Environment(
-    Object.fromEntries(
-      Object.entries(environment).filter(
-        ([name]) =>
-          !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-      ),
-    ),
+export async function cleanupSdkDirectory(path: string): Promise<void> {
+  // On Windows a child process can temporarily hold a directory handle
+  // after exiting. Bun does not implement the retry options on fs.rm.
+  await retryWindowsDirectoryOperation(() =>
+    rm(path, { recursive: true, force: true }),
   );
 }
 
-export async function cleanupSdkDirectory(path: string): Promise<void> {
-  await rm(path, { recursive: true, force: true });
+/** A turn/start reply must agree with any earlier turn/started notification. */
+export function appServerTurnId(payload: unknown, expected?: string) {
+  const id = asRecord(asRecord(payload)?.["turn"])?.["id"];
+  return isNonEmptyString(id) && (expected === undefined || id === expected)
+    ? id
+    : undefined;
 }
 
-// A child can finish or reject a request before the parent finishes writing it.
-export function isDisconnectedChildStdin(
-  error: NodeJS.ErrnoException,
-): boolean {
-  return [
-    "EPIPE",
-    "ECONNRESET",
-    "ENOTCONN",
-    "EOF",
-    "ERR_STREAM_DESTROYED",
-  ].includes(error.code ?? "");
+/** @internal Write requests without changing how each client sends notifications and replies. */
+export function appServerRequests<Params extends object>(
+  send: (message: {
+    id: string | number;
+    method: string;
+    params: Params;
+  }) => void,
+) {
+  return (id: string | number, method: string, params: Params) =>
+    send({ id, method, params });
+}
+
+/** @internal Own the pipes and shutdown of a private Codex app-server. */
+export function openCodexStdio(
+  child: ChildProcessWithoutNullStreams,
+  signal?: AbortSignal,
+  onDiagnostic?: (chunk: string) => void,
+) {
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const errors: { process?: Error; input?: Error; stderr: string } = {
+    stderr: "",
+  };
+  child.once("error", (error) => {
+    errors.process = error;
+    lines.close();
+  });
+  child.stdin.on("error", (error) => {
+    errors.input ??= error;
+    lines.close();
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    errors.stderr += chunk;
+    onDiagnostic?.(chunk);
+  });
+  const closed = new Promise<void>((resolve) =>
+    child.once("close", () => resolve()),
+  );
+  const running = () => child.exitCode === null && child.signalCode === null;
+  let closing = false;
+  const shutdown = () => {
+    if (!closing && !signal?.aborted) return;
+    lines.close();
+    // A descendant may still hold the pipes after the direct child exits.
+    if (running()) return;
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  signal?.addEventListener("abort", shutdown, { once: true });
+  child.once("exit", shutdown);
+  const send = (message: object) =>
+    child.stdin.write(`${JSON.stringify(message)}\n`);
+  return {
+    lines,
+    errors,
+    send,
+    sendRequest: appServerRequests(send),
+    async close() {
+      closing = true;
+      child.stdin.end();
+      shutdown();
+      if (running()) child.kill();
+      const timer = setTimeout(() => {
+        if (running()) child.kill("SIGKILL");
+      }, 1_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", shutdown);
+        child.removeListener("exit", shutdown);
+      }
+    },
+  };
+}
+
+const disconnectedCodes = [
+  "EPIPE",
+  "ECONNRESET",
+  "ENOTCONN",
+  "EOF",
+  "ERR_STREAM_DESTROYED",
+];
+
+/** Read the captured output and last error when the child emits close. */
+export function captureCommandOutput(
+  child: ChildProcessWithoutNullStreams,
+  control?: Duplex,
+) {
+  const output: { stdout: string; stderr: string; error?: Error } = {
+    stdout: "",
+    stderr: "",
+  };
+  // The child can reject a request before the parent finishes writing it.
+  const inputError = (error: NodeJS.ErrnoException) => {
+    if (!disconnectedCodes.includes(error.code ?? "")) output.error = error;
+  };
+  control?.on("error", inputError);
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    output.stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    output.stderr += chunk;
+  });
+  child.once("error", (error) => {
+    output.error = error;
+  });
+  child.stdin.on("error", inputError);
+  return output;
 }
 
 export async function runCodexCommand(
@@ -3257,11 +3274,9 @@ export async function runCodexCommand(
   launchSignal?: AbortSignal | (() => AbortSignal),
   {
     registrationHandshake = false,
-    stdinPrefix,
     cwd,
   }: {
     registrationHandshake?: boolean;
-    stdinPrefix?: string;
     cwd?: string;
   } = {},
 ): Promise<CodexCommandResult> {
@@ -3281,7 +3296,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],
@@ -3289,9 +3304,6 @@ export async function runCodexCommand(
       signal: commandSignal,
     },
   );
-  let stdout = "";
-  let stderr = "";
-  let processError: Error | undefined;
   const control = child.stdio[3] as Duplex | undefined;
   control?.once("data", () => {
     // The helper cannot change the output until the host allows the transaction.
@@ -3299,29 +3311,13 @@ export async function runCodexCommand(
     if (signal?.aborted) abort();
     else control.end("!");
   });
-  control?.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
+  const output = captureCommandOutput(child, control);
   const completion = new Promise<CodexCommandResult>((resolve, reject) => {
-    child.once("error", (error) => {
-      processError = error;
+    child.once("close", (exitCode) => {
+      const { stdout, stderr, error } = output;
+      if (error !== undefined) reject(error);
+      else resolve({ success: exitCode === 0, exitCode, stdout, stderr });
     });
-    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (!isDisconnectedChildStdin(error)) processError = error;
-    });
-    child.once("close", (exitCode) =>
-      processError === undefined
-        ? resolve({ success: exitCode === 0, exitCode, stdout, stderr })
-        : reject(processError),
-    );
   });
   let forceTermination: ReturnType<typeof setTimeout> | undefined;
   const settleCanceledChild = () => {
@@ -3344,7 +3340,6 @@ export async function runCodexCommand(
     if (signal?.aborted) abort();
   }
   try {
-    if (stdinPrefix !== undefined) child.stdin.write(stdinPrefix);
     child.stdin.end(input);
     return await completion;
   } finally {
@@ -3502,7 +3497,7 @@ export async function copyPluginTree(
       recursive: true,
       force: false,
       filter: async (path) => {
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         const metadata = await lstat(path);
         if (
           (!metadata.isDirectory() && !metadata.isFile()) ||
@@ -3512,7 +3507,7 @@ export async function copyPluginTree(
             `Plugin contains an unsafe source path: ${path}`,
           );
         }
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         return true;
       },
     });
@@ -3520,6 +3515,35 @@ export async function copyPluginTree(
     await rm(destination, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Render only the scan's private copy. Older plugins may lack these workflows. */
+export async function omitFindingChains(
+  pluginRoot: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const references = [
+    "references",
+    "skills/security-references/assets/references",
+  ];
+  for (const file of [
+    ...references.map((dir) => join(dir, "core-scan.md")),
+    "skills/finding-discovery/SKILL.md",
+    "skills/security-diff-scan/references/compact-phases.md",
+  ]) {
+    const path = join(pluginRoot, file);
+    const source = await readFile(path, { encoding: "utf8", signal }).catch(
+      nullIfMissingFile,
+    );
+    if (source === null) continue;
+    const workflow = source.replace(
+      /<!-- finding-chains -->.*?<!-- \/finding-chains -->(?:\r?\n){0,2}/gsu,
+      "",
+    );
+    if (workflow !== source) await writeFile(path, workflow, { signal });
+  }
+  for (const dir of references)
+    await rm(join(pluginRoot, dir, "chain-findings.md"), { force: true });
 }
 
 async function readExactly(
@@ -3531,7 +3555,7 @@ async function readExactly(
   const buffer = Buffer.alloc(length);
   let offset = 0;
   while (offset < length) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const { bytesRead } = await promisify(readCallback)(
       fd,
       buffer,
@@ -3566,63 +3590,6 @@ function safeArchivePath(value: string): string {
     );
   }
   return normalized;
-}
-
-async function requirePython(
-  candidate: string,
-  source: string,
-  environment: ProcessEnvironment,
-  protectedRoot: string | readonly string[],
-  signal?: AbortSignal,
-): Promise<string> {
-  const resolved = await usablePython(
-    candidate,
-    environment,
-    protectedRoot,
-    signal,
-  );
-  if (resolved !== null) return resolved;
-  throw new PluginPythonUnavailableError(
-    `The ${source} interpreter is unavailable or unusable: ${candidate}. ` +
-      "The bundled Codex Security plugin requires Python 3.10 or later for scan execution; Python 3.10 also requires tomli.",
-  );
-}
-
-async function usablePython(
-  candidate: string,
-  environment: ProcessEnvironment = process.env,
-  protectedRoot: string | readonly string[] = process.cwd(),
-  signal?: AbortSignal,
-): Promise<string | null> {
-  const command = await resolveTrustedExecutable(
-    isPythonPathCandidate(candidate)
-      ? expandHomeForLookup(candidate, environment)
-      : candidate,
-    environment,
-    protectedRoot,
-  );
-  if (command === null) return null;
-  try {
-    const { stdout } = await execFile(
-      command.executable,
-      ["-I", "-c", PLUGIN_PYTHON_PROBE],
-      {
-        env: command.environment,
-        encoding: "utf8",
-        timeout: PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
-        windowsHide: true,
-        signal,
-      },
-    );
-    return stdout.trim() === PLUGIN_PYTHON_READY ? command.executable : null;
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    return null;
-  }
-}
-
-export function isPythonPathCandidate(candidate: string): boolean {
-  return candidate.includes("/") || candidate.includes("\\");
 }
 
 /** @internal Compare filesystem identity without depending on path spelling. */
@@ -3667,13 +3634,13 @@ export async function resolveParentTraversal(
   const before =
     parts.slice(0, parent).join(sep) || (isAbsolute(path) ? sep : ".");
   const directory = await resolveParentTraversal(before, { allowMissing });
-  if (allowMissing && !(await lstat(directory).catch(nullIfMissingFileError)))
+  if (allowMissing && !(await lstat(directory).catch(nullIfMissingFile)))
     return join(dirname(directory), ...parts.slice(parent + 1));
 
   const physical = dirname(await realpath(directory));
   const prefix = parts.slice(0, parent + 1).join(sep);
   const check =
-    allowMissing && !(await stat(prefix).catch(nullIfMissingFileError))
+    allowMissing && !(await stat(prefix).catch(nullIfMissingFile))
       ? `${directory}${sep}..`
       : prefix;
   if (!(await sameFile(check, physical)))
@@ -3728,21 +3695,6 @@ function processErrorDetail(error: unknown): string {
   return String(error) || "unknown error";
 }
 
-function nodeErrorCode(error: unknown): string | undefined {
-  return isRecord(error) && typeof error["code"] === "string"
-    ? error["code"]
-    : undefined;
-}
-
-function throwIfSignalAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
-
-function nullIfMissingFileError(error: unknown): null {
-  if (nodeErrorCode(error) === "ENOENT") return null;
-  throw error;
-}
-
 /** @internal */
 export function workbenchEnvironment(environment: ProcessEnvironment) {
   return {
@@ -3750,7 +3702,3 @@ export function workbenchEnvironment(environment: ProcessEnvironment) {
     CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(environment),
   };
 }
-
-/** @internal */
-export const resolveWorkbenchRuntime = (options: PluginPythonOptions) =>
-  Promise.all([resolvePluginPython(options), bundledPluginRoot()]);

@@ -23,7 +23,7 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { storedReviews } from "./support/workflow-fixture.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -31,8 +31,7 @@ import { workflowFixture } from "./support/workflow-fixture.js";
 const fixture = fileURLToPath(
   new URL("fixtures/codex-review.mjs", import.meta.url),
 );
-const { temporaryDirectory, cleanup } = createApiTestFixtures("codex-review-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "codex-review-");
 const apiKey = "synthetic-review-key";
 const same = { decision: "SAME" };
 const distinct = { decision: "DISTINCT" };
@@ -126,7 +125,7 @@ async function reviewServer(
   } = {},
 ) {
   const root = await temporaryDirectory();
-  const home = join(root, "codex");
+  const home = join(root, "codex[1]");
   await mkdir(home);
   const configure = (config: JsonObject = {}) =>
     writeFile(
@@ -137,7 +136,10 @@ async function reviewServer(
       }),
     );
   await configure();
-  const gh = join(root, "gh.path-雪\u007f");
+  const gh = join(
+    root,
+    `gh${process.platform === "win32" ? "[2]" : "*?"}.path-雪\u007f`,
+  );
   const env: NodeJS.ProcessEnv = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
@@ -203,6 +205,7 @@ function thread(messages: Message[]) {
 function login(messages: Message[]) {
   return messages.find((m) => m.method === "account/login/start")?.params;
 }
+const literalDeny = { ".": "deny" };
 const policyReason = "The model refused the deduplication review.";
 const transportReason = "Codex review transport failed.";
 const modelReason = "Codex review turn failed.";
@@ -643,19 +646,17 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
   });
-  expect(
-    configArg(session.args, "permissions.codex_security_review"),
-  ).toMatchObject({
+  expect(configArg(session.args, "permissions.codex_security_review")).toEqual({
     extends: ":read-only",
     filesystem: {
-      [server.home]: "deny",
-      [server.gh]: "deny",
-      [session.cwd]: "deny",
-      [join(homedir(), ".ssh")]: "deny",
-      [join(server.root, "state", "codex-home")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3-wal")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3-shm")]: "deny",
+      [server.home]: literalDeny,
+      [server.gh]: literalDeny,
+      [session.cwd]: literalDeny,
+      [join(homedir(), ".ssh")]: literalDeny,
+      [join(server.root, "state", "codex-home")]: literalDeny,
+      [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
+      [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
+      [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
     },
   });
   const messages = session.messages();
@@ -800,7 +801,7 @@ test.skipIf(process.platform !== "win32")(
     expect(
       configArg(session.args, "permissions.codex_security_review"),
     ).toMatchObject({
-      filesystem: { [server.home]: "deny", [server.gh]: "deny" },
+      filesystem: { [server.home]: literalDeny, [server.gh]: literalDeny },
     });
   },
 );
@@ -841,7 +842,7 @@ test.each([
       expect(
         configArg(args, "permissions.codex_security_review"),
       ).toMatchObject({
-        filesystem: { [path]: "deny" },
+        filesystem: { [path]: literalDeny },
       });
       expect(existsSync(cwd)).toBe(false);
     }
@@ -963,12 +964,12 @@ test(emptyPaths, async () => {
   const permissions = configArg(args, "permissions.codex_security_review");
   expect(permissions).toMatchObject({
     filesystem: {
-      [join(homedir(), ".codex")]: "deny",
-      [join(homedir(), ".config", "gh")]: "deny",
+      [join(homedir(), ".codex")]: literalDeny,
+      [join(homedir(), ".config", "gh")]: literalDeny,
     },
   });
   expect(permissions).not.toMatchObject({
-    filesystem: { [process.cwd()]: "deny" },
+    filesystem: { [process.cwd()]: expect.anything() },
   });
 });
 

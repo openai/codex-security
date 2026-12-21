@@ -7,7 +7,7 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { captureCodexTurn } from "./codex.js";
 import { afterEach, beforeEach, mock, spyOn } from "bun:test";
 import type { JsonObject } from "../../src/config.js";
-import { resolvePluginPython, runWorkbench } from "../../src/runtime.js";
+import { runWorkbench } from "../../src/runtime.js";
 
 import { PLUGIN_ROOT } from "../plugin-root.js";
 import { TestClient } from "./api-client.js";
@@ -97,13 +97,10 @@ export function createValidationFixtures() {
     if (complete) yield completedTurn({ input_tokens: 10, output_tokens: 3 });
   }
 
-  let fixturePython: Promise<string> | undefined;
-
   async function validationClient(
     events: (signal: AbortSignal) => AsyncGenerator<ThreadEvent> = () =>
       validationEvents(),
     pluginRoot = PLUGIN_ROOT,
-    pythonPath = "/managed/python",
     fixtureRoot?: string,
     environmentOverrides: Record<string, string> = {},
   ) {
@@ -140,7 +137,6 @@ export function createValidationFixtures() {
     const client = new TestClient(
       {
         pluginPath: pluginRoot === PLUGIN_ROOT ? undefined : pluginRoot,
-        pythonPath,
         codexOverrides: {
           model: "test-model",
           model_reasoning_effort: "high",
@@ -153,7 +149,6 @@ export function createValidationFixtures() {
         createOperationTelemetry: (options) =>
           telemetryEnabled ? new OperationTelemetry(options) : null,
         prepareRuntime: async () => runtime,
-        resolvePluginPython: async ({ configuredPath } = {}) => configuredPath!,
         runWorkbench: workbench,
         createCodex,
       },
@@ -184,12 +179,10 @@ export function createValidationFixtures() {
     fixtureRoot?: string,
     environmentOverrides?: Record<string, string>,
   ) {
-    const python = await (fixturePython ??= resolvePluginPython());
     const model = mock(events ?? (() => validationEvents()));
     const fixture = await validationClient(
       model,
       pluginRoot,
-      python,
       fixtureRoot,
       environmentOverrides,
     );
@@ -204,16 +197,15 @@ export function createValidationFixtures() {
         workflowId,
         environment,
         runWorkbench,
-        python,
         {
-          workbenchOptions: { python, pluginRoot: PLUGIN_ROOT, environment },
+          workbenchOptions: { pluginRoot: PLUGIN_ROOT, environment },
         },
       );
       await workflow.bind({ repositoryPath: fixture.options.repositoryPath });
       const { repositoryPath, finding } = fixture.options;
       return { repositoryPath, finding, workflowId };
     }
-    return { ...fixture, python, model, workflowRequest };
+    return { ...fixture, model, workflowRequest };
   }
 
   return {

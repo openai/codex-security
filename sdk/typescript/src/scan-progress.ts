@@ -72,6 +72,7 @@ export class ScanProgressTracker {
   public start(): void {
     if (this.#timer !== null || this.#abortController.signal.aborted) return;
     const poll = () => {
+      if (this.#pending) return;
       void this.refresh().catch((error: unknown) => {
         this.#options.onError?.(error);
       });

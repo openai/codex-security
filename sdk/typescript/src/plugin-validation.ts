@@ -13,7 +13,7 @@ import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   supplementalValidationStatus,
   retryableAssessment,
-  unavailableAssessment,
+  assessBatch,
   type ValidationItemRecord,
   type ValidationProviderAssessment,
   type ValidationProviderConfiguration,
@@ -22,8 +22,8 @@ import {
 
 export { validationProviderFromConfiguration };
 export { codexSecurityStateDirectory } from "./runtime.js";
-export { continuumAssessmentVersion } from "./continuum-assessment-store.js";
-export { savedContinuumAssessments } from "./saved-continuum-assessment.js";
+export { continuumAssessmentVersion } from "./validation-assessment-store.js";
+export { savedValidationAssessments } from "./saved-validation-assessments.js";
 export { withPublicationLock } from "./publication-state.js";
 export type { ValidationProviderConfiguration };
 
@@ -233,21 +233,7 @@ export async function assessPluginFindings(
     (_, index) => !previous[index] || retryableAssessment(previous[index]),
   );
   const requestedAt = performance.timeOrigin + performance.now();
-  const updates = provider.validateBatch
-    ? await provider
-        .validateBatch(pending, context)
-        .catch((error: unknown) =>
-          pending.map(() => unavailableAssessment(provider, error)),
-        )
-    : await Promise.all(
-        pending.map(async (finding) => {
-          try {
-            return await provider.validate(finding, context);
-          } catch (error) {
-            return unavailableAssessment(provider, error);
-          }
-        }),
-      );
+  const updates = await assessBatch(provider, pending, context);
   let next = 0;
   const pins = verifiedAdmissions(legacyRecords, configuration);
   const polls = new Map(Object.entries(previousPolls));

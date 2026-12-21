@@ -46,14 +46,6 @@ function readResult() {
   }
 }
 
-// Retain the existing ASCII escapes in both the metrics and the summary scope.
-function json(value: unknown) {
-  return JSON.stringify(value, null, 2).replace(
-    /[\u007f-\uffff]/g,
-    (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
-}
-
 function tokenUsage(value: unknown) {
   if (value == null) return null;
   const usage = record(value);
@@ -89,7 +81,7 @@ function findingMetrics() {
 }
 
 const { includePaths = [], excludePaths = [] } = completed
-  ? readJson(join(scan, "coverage.json"))
+  ? record(record(readJson(join(scan, "scan-manifest.json"))["scan"])["scope"])
   : resultSection("coverage");
 
 const metrics = {
@@ -112,7 +104,10 @@ const metrics = {
   estimatedUsdRange: resultSection("cost")["estimatedUsdRange"] ?? null,
   seedRecall: null,
 };
-writeFileSync(join(root, "invoice-desk-metrics.json"), json(metrics) + "\n");
+writeFileSync(
+  join(root, "invoice-desk-metrics.json"),
+  JSON.stringify(metrics, null, 2) + "\n",
+);
 
 function outcome({ findings, findingsBySeverity, scope }: typeof metrics) {
   if (findings === null)
@@ -123,17 +118,16 @@ function outcome({ findings, findingsBySeverity, scope }: typeof metrics) {
   );
   return [
     `Scan completed. Reported findings: **${findings}**.`,
-    "Scope:\n\n```json\n" + json(scope) + "\n```",
+    "Scope:\n\n```json\n" + JSON.stringify(scope, null, 2) + "\n```",
     ["| Severity | Count |", "| --- | --- |", ...rows].join("\n"),
     "Download the report and metrics artifacts to compare distinct root causes with the ten seeded cases. Extra reports and duplicates need review; raw counts do not measure recall.",
   ].join("\n\n");
 }
-const cache = metrics.packageCacheReusedFromPreviousRun ? "True" : "False";
 const summary = [
   "## Invoice Desk security scan",
   `Source commit: \`${metrics.sourceSha}\`.`,
   ...(metrics.pullRequest ? [`Pull request: #${metrics.pullRequest}.`] : []),
-  `Scan elapsed: **${metrics.elapsedSeconds} seconds**. Package cache reused from an earlier run: **${cache}**.`,
+  `Scan elapsed: **${metrics.elapsedSeconds} seconds**. Package cache reused from an earlier run: **${metrics.packageCacheReusedFromPreviousRun}**.`,
   outcome(metrics),
   `Scanner: @openai/codex-security@${metrics.cliVersion}; OpenAI ${metrics.model}; ${metrics.mode} mode; ${metrics.effort} effort.`,
 ];

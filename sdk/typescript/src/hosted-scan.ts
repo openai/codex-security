@@ -1,4 +1,3 @@
-import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   digestScanFiles,
@@ -7,20 +6,26 @@ import {
 } from "./contract.js";
 import { isRecord } from "./record.js";
 import { VERSION } from "./version.js";
+import { notify } from "./value.js";
 import {
+  hostedExecutionSchema,
+  type HostedExecutionOptions,
   hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
+  type ScanExecutionOptions,
+  ScanExecutionResultSchema,
+  type ScanExecutionRequest,
   type ScanExecutionResult,
   type ScanExecutionEvent,
-  type ScanExecutionRequest,
+  ScanExecutionEventSchema,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, posix, relative, resolve, sep } from "node:path";
+import { isAbsolute, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
-import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
+import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
@@ -33,15 +38,11 @@ import {
   repositoryRevision,
   resolveGitRef,
 } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { relativeWithin } from "./trusted-executable.js";
 
-const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-
-export const HostedScanInputSchema = z.strictObject({
+export const HostedScanInputSchema = hostedExecutionSchema.extend({
   version: z.literal(2),
-  repository: z.string().min(1),
-  revision: commitId,
-  baseRevision: commitId.optional(),
+  baseRevision: hostedExecutionSchema.shape.revision.optional(),
   scope: z
     .strictObject({
       paths: z.array(z.string().min(1)).min(1),
@@ -50,20 +51,8 @@ export const HostedScanInputSchema = z.strictObject({
     .optional(),
   outputDirectory: z.string().min(1),
   stateDirectory: z.string().min(1),
-  model: z.string().min(1),
-  reasoningEffort: z.string(),
-  severityRubric: severityRubricSnapshotSchema
-    .refine(
-      ({ markdown, sha256 }) => hash("sha256", markdown) === sha256,
-      "Rubric SHA-256 does not match its exact UTF-8 Markdown.",
-    )
-    .optional(),
+  severityRubric: severityRubricSchema.optional(),
   ownerSuggestions: z.boolean().optional(),
-  identity: z.strictObject({
-    runId: z.string().min(1),
-    attemptId: z.string().min(1),
-    buildId: z.string().min(1),
-  }),
 });
 
 export type HostedScanInput = z.infer<typeof HostedScanInputSchema>;
@@ -193,14 +182,14 @@ async function prepareHostedRepository(
       signal,
     );
     if (target === null) throw missingScope(path);
-    if (!isWithin(repository, target))
+    const local = relativeWithin(repository, target);
+    if (local === undefined)
       throw new HostedScanPreparationError(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
     if (target !== selected) {
-      const canonical =
-        relative(repository, target).split(sep).join("/") || ".";
+      const canonical = local.split(sep).join("/") || ".";
       throw new HostedScanPreparationError(
         "scope_alias",
         `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
@@ -245,7 +234,7 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
   return environment;
 }
 
-export interface HostedScanOptions {
+export interface HostedScanOptions extends ScanExecutionOptions {
   executor: ScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
   ownerCodex?: {
@@ -256,11 +245,9 @@ export interface HostedScanOptions {
       ): Promise<{ finalResponse: string }>;
     };
   };
-  signal?: AbortSignal;
-  onEvent?: (event: ScanExecutionEvent) => void;
 }
 
-/** One invocation, with only scan-domain state. The host decides retry/reconciliation. */
+/** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
 export function runHostedScan(
   value: HostedScanInput,
   options: HostedScanOptions,
@@ -271,8 +258,15 @@ export function runHostedScan(
 /** @internal */
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
-  value: HostedScanInput,
-  options: HostedScanOptions & { diff?: string },
+  value: unknown,
+  options: Pick<HostedScanOptions, "signal" | "onEvent"> & {
+    executor: HostedExecutionOptions<
+      ScanExecutionRequest,
+      unknown,
+      unknown
+    >["executor"];
+    diff?: string;
+  },
 ) {
   const input = HostedScanInputSchema.parse(value);
   const baseRef = options.diff ?? input.baseRevision;
@@ -299,7 +293,7 @@ export async function runHostedScanInternal(
       "Hosted diff scans cannot be combined with a path scope.",
     );
   let execution: ScanExecutionResult | undefined;
-  let request: ScanExecutionRequest | undefined;
+  let pluginVersion: string | undefined;
   let scanId: string | undefined;
   let stoppedStatus: "canceled" | "failed" | undefined;
   let outputDirectory = resolve(input.outputDirectory);
@@ -308,17 +302,11 @@ export async function runHostedScanInternal(
     ...context,
     outputDirectory,
     ...(scanId === undefined ? {} : { scanId }),
-    ...(request === undefined
-      ? {}
-      : {
-          pluginVersion: request.runtime.pluginVersion,
-        }),
+    ...(pluginVersion === undefined ? {} : { pluginVersion }),
     provenance: {
       cliVersion: VERSION,
       buildId: input.identity.buildId,
-      ...(request === undefined
-        ? {}
-        : { pluginVersion: request.runtime.pluginVersion }),
+      ...(pluginVersion === undefined ? {} : { pluginVersion }),
     },
     ...(execution === undefined ? {} : { execution }),
   });
@@ -353,11 +341,8 @@ export async function runHostedScanInternal(
     }
     throw error;
   }
-  const onEvent = (event: ScanExecutionEvent): void => {
-    void Promise.resolve()
-      .then(() => options.onEvent?.(event))
-      .catch(() => {});
-  };
+  const onEvent = (event: ScanExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   const client = new CodexSecurity(
     {
       codexOverrides: {
@@ -371,8 +356,16 @@ export async function runHostedScanInternal(
         context,
         executor: {
           async run(value, runOptions) {
-            request = value;
-            execution = await options.executor.run(value, runOptions);
+            pluginVersion = value.runtime.pluginVersion;
+            execution = ScanExecutionResultSchema.parse(
+              await options.executor.run(value, {
+                ...runOptions,
+                onEvent(event) {
+                  const parsed = ScanExecutionEventSchema.safeParse(event);
+                  if (parsed.success) runOptions.onEvent?.(parsed.data);
+                },
+              }),
+            );
             return execution;
           },
         },
@@ -386,11 +379,7 @@ export async function runHostedScanInternal(
   );
   try {
     const { baseRevision, revision } = context;
-    let targetWarning: string | undefined;
     const result = await client.run(context.repository, {
-      onWarning(warning, details) {
-        if (details?.kind === "target_changed") targetWarning ??= warning;
-      },
       target: baseRevision
         ? DiffTarget.refs({ base: baseRevision, head: revision })
         : context.scope.paths[0] === "."
@@ -423,15 +412,10 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
-    if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
-    if (target.kind === "git_worktree")
-      throw new Error("Checkout contents differ from the frozen revision.");
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {
         kind: "refs",
-        paths: [],
-        base: baseRevision,
         head: revision,
       });
     if (

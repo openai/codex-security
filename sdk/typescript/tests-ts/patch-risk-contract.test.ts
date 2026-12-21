@@ -6,7 +6,7 @@ import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runCommand } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   hasWindowsLoopbackShare,
   windowsLoopbackPath,
@@ -22,15 +22,14 @@ const source = new URL(
 const { validatePatchRiskAssessment: errors } = (await import(source.href)) as {
   validatePatchRiskAssessment(input: unknown): string[];
 };
-const { temporaryDirectory, cleanup } = createApiTestFixtures("patch-risk-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch-risk-");
 
 function validateText(input: string | Buffer, cwd = PLUGIN_ROOT, args = ["-"]) {
   return spawnSync(node, [helper, "validate-patch-risk-assessment", ...args], {
     cwd,
     encoding: "utf8",
     input,
-    env: { ...process.env, PATH: "", PYTHON: join(cwd, "unavailable-python") },
+    env: { ...process.env, PATH: "" },
     maxBuffer: Infinity,
   });
 }
@@ -295,7 +294,7 @@ test("escapes terminal controls in syntax and filesystem errors", () => {
   }
 });
 
-test("the installed helper reads a literal file from another directory without Python", async () => {
+test("the installed helper reads a literal file from another directory", async () => {
   const outside = await temporaryDirectory();
   const marked =
     "\uFEFF" + JSON.stringify(assessment(), null, 2).replaceAll("\n", "\r\n");

@@ -6,12 +6,12 @@ import { parse } from "smol-toml";
 import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-api-login-",
 );
-afterEach(cleanup);
 
 test("closing during login preparation prevents the native child from starting", async () => {
   const root = await temporaryDirectory();

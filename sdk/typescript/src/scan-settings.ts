@@ -10,6 +10,8 @@ export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
+export const DEFAULT_LEAD_WORKERS = 1;
+export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "warn";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -19,7 +21,7 @@ export const REPORTABLE_SEVERITIES = [
 export const SCAN_SEVERITIES = [
   ...REPORTABLE_SEVERITIES,
   "informational",
-] as const;
+] as const satisfies readonly SeverityLevel[];
 export const FailureSeveritySchema = z.enum(REPORTABLE_SEVERITIES);
 export type FailureSeverity = z.infer<typeof FailureSeveritySchema>;
 
@@ -27,12 +29,10 @@ export { DEEP_SCAN_SETTINGS } from "./deep-scan-defaults.js";
 
 const positiveIntegerError = "must be a positive integer";
 const positiveInteger = z
-  .number({ error: positiveIntegerError })
   .int({ error: positiveIntegerError })
   .positive({ error: positiveIntegerError });
 const nonnegativeIntegerError = "must be a non-negative integer";
 const nonnegativeInteger = z
-  .number({ error: nonnegativeIntegerError })
   .int({ error: nonnegativeIntegerError })
   .nonnegative({ error: nonnegativeIntegerError });
 const maximumHours = 96;
@@ -77,16 +77,27 @@ export type DeepScanOptions = z.infer<typeof DeepScanSettingsSchema>;
 
 const inputPath = z.string().min(1);
 
+const validationOptions = {
+  wait_minutes: z.number().positive().max(240).optional(),
+  console_base_url: z.string().min(1).optional(),
+};
+
 export const ValidationProviderSettingsSchema = z.strictObject({
-  provider: z.string().min(1),
+  provider: z.string().min(1).optional(),
   continuum: z
     .strictObject({
       environment_id: z.string().min(1),
       aws_profile: z.string().min(1).optional(),
       aws_region: z.string().min(1).optional(),
       include_local_validation: z.boolean().optional(),
-      wait_minutes: z.number().positive().max(240).optional(),
-      console_base_url: z.string().min(1).optional(),
+      ...validationOptions,
+    })
+    .optional(),
+  tenzai: z
+    .strictObject({
+      target_url: z.string().min(1),
+      application_id: z.string().min(1),
+      ...validationOptions,
     })
     .optional(),
 });
@@ -104,6 +115,28 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  chaining: z.boolean().optional().meta({
+    default: true,
+    description:
+      "By default, check whether one finding makes another exploitable. Use --no-chaining to skip this review.",
+  }),
+  leadSources: z
+    .array(inputPath)
+    .optional()
+    .describe(
+      "List SARIF 2.1.0 files. Include 'dependencies' to check local package versions against OSV.",
+    ),
+  dependencySources: z.array(inputPath).optional(),
+  leadWorkers: positiveInteger.optional().meta({
+    default: DEFAULT_LEAD_WORKERS,
+    description:
+      "Maximum concurrent lead reviewers, including the coordinator (default 1).",
+  }),
+  onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
+    default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
+    description:
+      "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --include-dependencies or dependencies in scan.inputs.",
+  }),
   maxTimeMinutes: z
     .number()
     .positive()
@@ -141,6 +174,8 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
+  leadSources?: (AbsolutePath | "dependencies")[];
+  dependencySources?: AbsolutePath[];
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;
@@ -157,34 +192,29 @@ export type ScanPromptSettings = Pick<
   | "postScanPromptFile"
 >;
 
+const settingKeys: (keyof ScanSettings)[] = [
+  "target",
+  ...ScanSettingsSchema.keyof().options,
+];
+
 /** Pick defined scan settings without copying callbacks or workflow controls. */
 export function pickScanSettings(settings: ScanSettings): ScanSettings {
-  const keys = [
-    "target",
-    ...Object.keys(ScanSettingsSchema.shape),
-  ] as (keyof ScanSettings)[];
-  return Object.fromEntries(
-    keys
-      .filter((key) => settings[key] !== undefined)
-      .map((key) => [key, settings[key]]),
-  ) as ScanSettings;
+  const selected: ScanSettings = {};
+  settingKeys.forEach(<K extends keyof ScanSettings>(key: K) => {
+    const value = settings[key];
+    if (value !== undefined) selected[key] = value;
+  });
+  return selected;
 }
 
-export function meetsSeverity(
-  finding: Pick<Finding, "severity">,
-  threshold: SeverityLevel,
-): boolean {
-  const thresholdRank = severityThresholdRank(threshold);
-  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
-  return severity >= 0 && severity <= thresholdRank;
-}
-
-export function severityThresholdRank(threshold: SeverityLevel): number {
+export function atOrAboveSeverity(threshold: SeverityLevel) {
   const rank = SCAN_SEVERITIES.indexOf(threshold);
-  if (rank < 0) {
+  if (rank < 0)
     throw new ConfigurationError(
       `Unknown severity threshold: ${String(threshold)}.`,
     );
-  }
-  return rank;
+  return ({ severity }: Pick<Finding, "severity">) => {
+    const current = SCAN_SEVERITIES.indexOf(severity.level);
+    return current >= 0 && current <= rank;
+  };
 }

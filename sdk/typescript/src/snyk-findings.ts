@@ -1,15 +1,15 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import type { ImportedPackage } from "./external-import-models.js";
 import type { SnykIssuesFindings } from "./snyk-rest-findings.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   optionalArray,
   readScannerJson,
   record,
@@ -23,6 +23,10 @@ import {
   resolveSarifResult,
   text,
 } from "./scanner-import.js";
+
+function advisoryIds(id: string, aliases: unknown) {
+  return [...new Set([id, ...strings(aliases)])];
+}
 
 function snykIdentity(value: unknown, project: string | null): string {
   const result = record(value, "SARIF result");
@@ -79,7 +83,7 @@ export function normalizeSnykFindingsExport(
   const collection = record(document["collection"], "Snyk collection");
   const sourceTarget = record(collection["target"], "Snyk target");
   const { findings, ...context } = document;
-  const parsed = normalizeRecords(
+  const parsed = normalizeScannerFindings(
     array(findings, "Snyk findings"),
     (value) => {
       const finding = record(value, "Snyk plugin finding");
@@ -102,40 +106,35 @@ export function normalizeSnykFindingsExport(
         "Snyk remediation",
       );
       const revision = text(sourceTarget["revision"]);
-      return validateExternalEvidence(
-        {
-          title: requiredText(finding["title"], "Snyk title"),
-          description: text(
-            record(finding["description"] ?? {}, "Snyk description")["text"],
-          ),
-          severity: reportableScannerSeverity(
-            record(finding["severity"], "Snyk severity")["value"],
-          ),
-          advisory_ids: [
-            ...new Set([
-              requiredText(rule["id"], "Snyk advisory ID"),
-              ...strings(aliases["cve"]),
-            ]),
-          ],
-          packages: [
-            {
-              name: requiredText(pkg["name"], "Snyk package name"),
-              ecosystem: text(pkg["ecosystem"]),
-              installed_version: text(pkg["version"]),
-              // Plugin v1 manifests are target-relative, without a Git-root offset.
-              manifest_path: null,
-              fixed_versions: strings(remediation["fixedIn"]),
-            },
-          ],
-          locations: [],
-          code_revision:
-            sourceTarget["workingTreeDirty"] === false && revision !== "unknown"
-              ? revision
-              : null,
-          source_data: structuredClone({ ...context, finding }),
-        },
-        target,
-      );
+      return {
+        title: requiredText(finding["title"], "Snyk title"),
+        description: text(
+          record(finding["description"] ?? {}, "Snyk description")["text"],
+        ),
+        severity: reportableScannerSeverity(
+          record(finding["severity"], "Snyk severity")["value"],
+        ),
+        advisory_ids: advisoryIds(
+          requiredText(rule["id"], "Snyk advisory ID"),
+          aliases["cve"],
+        ),
+        packages: [
+          {
+            name: requiredText(pkg["name"], "Snyk package name"),
+            ecosystem: text(pkg["ecosystem"]),
+            installed_version: text(pkg["version"]),
+            // Plugin v1 manifests are target-relative, without a Git-root offset.
+            manifest_path: null,
+            fixed_versions: strings(remediation["fixedIn"]),
+          },
+        ],
+        locations: [],
+        code_revision:
+          sourceTarget["workingTreeDirty"] === false && revision !== "unknown"
+            ? revision
+            : null,
+        source_data: structuredClone({ ...context, finding }),
+      };
     },
     pluginIdentity,
     target,
@@ -212,7 +211,7 @@ export function emptySnykReportRepositories(input: unknown): { url: string }[] {
 
 /** @internal Repository claims retained in original Snyk evidence. */
 export function snykRepositoryUrls(
-  sourceData: unknown,
+  source: unknown,
   {
     normalizeGitRemote = true,
     cloudRepositoryUrl,
@@ -222,13 +221,7 @@ export function snykRepositoryUrls(
     cloudRepositoryUrl?: string;
   } = {},
 ): string[] {
-  if (
-    !sourceData ||
-    typeof sourceData !== "object" ||
-    Array.isArray(sourceData)
-  )
-    return [];
-  const source = sourceData as Record<string, unknown>;
+  if (!isRecord(source)) return [];
   if (source["format"] === "snyk-findings-export/v1") {
     const collection = record(source["collection"], "Snyk collection");
     const target = record(collection["target"], "Snyk target");
@@ -284,7 +277,7 @@ export function normalizeSnykSarif(
     },
     snykSarifProject,
   );
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "SARIF result");
@@ -302,10 +295,9 @@ export function normalizeSnykSarif(
         record(rule?.["shortDescription"], "Rule shortDescription")["text"],
         "Rule title",
       );
-      const severity =
-        /^(Critical|High|Medium|Low) severity - /u
-          .exec(title)?.[1]
-          ?.toLowerCase() ?? "unknown";
+      const severity = reportableScannerSeverity(
+        /^(Critical|High|Medium|Low) severity - /u.exec(title)?.[1],
+      );
       const message = requiredText(
         record(result["message"], "Result message")["text"],
         "Result message text",
@@ -314,13 +306,7 @@ export function normalizeSnykSarif(
         result["locations"] ?? [],
         "Result locations",
       ).map((v) => record(v, "Location"));
-      const packages: {
-        name: string;
-        ecosystem: string;
-        installed_version: string | null;
-        manifest_path: string | null;
-        fixed_versions: string[];
-      }[] = [];
+      const packages: ImportedPackage[] = [];
       for (const location of locations) {
         for (const logical of array(
           location["logicalLocations"] ?? [],
@@ -343,29 +329,22 @@ export function normalizeSnykSarif(
       }
       const description = [message, help].join("\n\n");
       // Use the project, advisory group, and literal manifest set within the caller's namespace.
-      return validateExternalEvidence(
-        {
-          title,
-          description,
-          severity,
-          advisory_ids: [
-            ...new Set([
-              ruleId,
-              ...(text(
-                record(rule?.["fullDescription"] ?? {}, "Full description")[
-                  "text"
-                ],
-              )?.match(/\bCVE-\d{4}-\d+\b/gu) ?? []),
-            ]),
-          ],
-          packages,
-          // Snyk emits target-relative paths without a Git-root offset and may
-          // synthesize startLine=1. Keep both only in the original evidence.
-          locations: [],
-          source_data: sourceData(),
-        },
-        target,
-      );
+      return {
+        title,
+        description,
+        severity,
+        advisory_ids: advisoryIds(
+          ruleId,
+          text(
+            record(rule?.["fullDescription"] ?? {}, "Full description")["text"],
+          )?.match(/\bCVE-\d{4}-\d+\b/gu),
+        ),
+        packages,
+        // Snyk emits target-relative paths without a Git-root offset and may
+        // synthesize startLine=1. Keep both only in the original evidence.
+        locations: [],
+        source_data: sourceData(),
+      };
     },
     ({ result, context }) => snykIdentity(result, context.project),
     target,
@@ -382,8 +361,15 @@ export function normalizeSnykJson(
     throw new Error("The Snyk report contains no scanned projects.");
   const entries = projects.flatMap((value) => {
     const project = record(value, "Snyk Open Source project");
-    if (project["error"])
-      throw new Error(`Snyk scan failed: ${String(project["error"])}`);
+    const error = project["error"];
+    if (error) {
+      const message = text(isRecord(error) ? error["message"] : error);
+      throw new Error(
+        message
+          ? `Snyk scan failed: ${message}`
+          : "Snyk scan failed without an error message.",
+      );
+    }
     if (project["docker"] || project["applications"])
       throw new Error(
         "Snyk Container JSON is unsupported; use Open Source SCA results.",
@@ -412,7 +398,7 @@ export function normalizeSnykJson(
       manifest,
     }));
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ value, context, manager }) => {
       const vulnerability = record(value, "Snyk vulnerability");
@@ -424,38 +410,30 @@ export function normalizeSnykJson(
         vulnerability["identifiers"] ?? {},
         "Snyk identifiers",
       );
-      return validateExternalEvidence(
-        {
-          title: requiredText(
-            vulnerability["title"],
-            "Snyk vulnerability title",
-          ),
-          description: text(vulnerability["description"]),
-          severity: reportableScannerSeverity(vulnerability["severity"]),
-          advisory_ids: [
-            ...new Set([
-              requiredText(vulnerability["id"], "Snyk advisory ID"),
-              ...strings(identifiers["CVE"]),
-            ]),
-          ],
-          packages: [
-            {
-              name: requiredText(
-                vulnerability["name"] ?? vulnerability["packageName"],
-                "Snyk package name",
-              ),
-              ecosystem: manager,
-              installed_version: text(vulnerability["version"]),
-              // Native test paths are scan-target-relative, without a Git-root offset.
-              manifest_path: null,
-              fixed_versions: strings(vulnerability["fixedIn"]),
-            },
-          ],
-          locations: [],
-          source_data: structuredClone({ project: context, vulnerability }),
-        },
-        target,
-      );
+      return {
+        title: requiredText(vulnerability["title"], "Snyk vulnerability title"),
+        description: text(vulnerability["description"]),
+        severity: reportableScannerSeverity(vulnerability["severity"]),
+        advisory_ids: advisoryIds(
+          requiredText(vulnerability["id"], "Snyk advisory ID"),
+          identifiers["CVE"],
+        ),
+        packages: [
+          {
+            name: requiredText(
+              vulnerability["name"] ?? vulnerability["packageName"],
+              "Snyk package name",
+            ),
+            ecosystem: manager,
+            installed_version: text(vulnerability["version"]),
+            // Native test paths are scan-target-relative, without a Git-root offset.
+            manifest_path: null,
+            fixed_versions: strings(vulnerability["fixedIn"]),
+          },
+        ],
+        locations: [],
+        source_data: structuredClone({ project: context, vulnerability }),
+      };
     },
     ({ value, manager, manifest }) => {
       const vulnerability = record(value, "Snyk vulnerability");

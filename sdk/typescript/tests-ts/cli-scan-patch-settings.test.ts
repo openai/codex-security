@@ -14,6 +14,7 @@ import {
   fakePreflight,
   resultWithFindings,
   completePatch,
+  savedScan,
 } from "./cli-fixtures.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
 import { prepareCodexSecurityCredentialHome } from "../src/runtime.js";
@@ -30,7 +31,8 @@ async function patchSettings(
   options: {
     home?: JsonObject;
     standalone?: boolean;
-    candidate?: Record<string, unknown> | "error";
+    saved?: string[];
+    candidate?: Record<string, unknown> | Record<string, unknown>[] | "error";
     model?: string | null;
     auth?: "api-key" | "chatgpt";
     flags?: string[];
@@ -76,7 +78,9 @@ async function patchSettings(
     [
       ...(options.standalone
         ? ["patch", "Synthetic finding"]
-        : ["scan", repository, "--patch"]),
+        : options.saved
+          ? ["patch", ...options.saved]
+          : ["scan", repository, "--patch"]),
       "--auth",
       options.auth ?? "api-key",
       ...(options.model === null
@@ -93,7 +97,16 @@ async function patchSettings(
     ],
     dependencies({
       onValidate: options.onValidate,
-      onRepositoryCommand: options.standalone ? undefined : () => "",
+      onWorkbench: ([command]) =>
+        command === "list-global-findings"
+          ? {
+              findings: [
+                { scanId: "scan-1", occurrenceId: "occ_1", findingId: "csf_1" },
+              ],
+            }
+          : savedScan(result, "scan-1", repository),
+      onRepositoryCommand: (_command, args) =>
+        args.includes("--name-only") ? "app.ts\0" : "",
       currentDirectory: repository,
       environment,
       result,
@@ -115,7 +128,7 @@ async function patchSettings(
         );
         if (status === 0) {
           if (options.standalone) output!.stdout.write("Patch complete.");
-          else completePatch(output, { status: "no_change", files: [] });
+          else completePatch(output, { files: ["app.ts"] });
         }
         return status;
       },
@@ -139,6 +152,50 @@ describe("patch model selection", () => {
     availableAccessPrograms: { cyber, daybreakAvailability },
   });
   const candidate = advertised("available");
+
+  test.each([
+    [candidate.model, candidate],
+    [fallback, advertised("available", ["standard"])],
+  ] as const)(
+    "patch --scan prefers Blue before choosing a compatible patch model (%s)",
+    async (expected, entry) => {
+      const child = await patchSettings(
+        {},
+        {
+          saved: ["--scan", "scan-1"],
+          auth: "chatgpt",
+          model: null,
+          candidate: [{ ...candidate, model: fallback }, entry],
+        },
+      );
+      expect(child.thread.model ?? child.config.model).toBe(expected);
+      expect(child.program).toBe("daybreakBlue");
+    },
+  );
+
+  test.each([
+    [{}, ["standard", "daybreakRed"], "standard"],
+    [{ daybreak: true }, ["standard", "daybreakRed"], "daybreakRed"],
+    [{ daybreak: false }, ["daybreakRed"], "standard"],
+  ] as const)(
+    "issue text patch requires opt-in for Red when Blue is absent (%o)",
+    async (overrides, programs, expected) => {
+      const child = await patchSettings(overrides, {
+        standalone: true,
+        model: candidate.model,
+        candidate: advertised("available", [...programs]),
+      });
+      expect(child.program).toBe(expected);
+    },
+  );
+
+  test.each(["occ_1", "csf_1"])(
+    "patch %s prefers Blue on a pinned model",
+    async (id) => {
+      const child = await patchSettings({}, { saved: [id] });
+      expect(child.program).toBe("daybreakBlue");
+    },
+  );
 
   test.each([
     ["project", false],
@@ -176,11 +233,15 @@ describe("patch model selection", () => {
       const methods = result.requests.map(({ method }) => method);
       if (type === "sessionFlags") {
         expect(result.status, result.stderr).toBe(0);
-        expect(methods.slice(2, 5)).toEqual([
+        expect(methods.slice(2, 4)).toEqual([
           "config/read",
           "account/login/start",
-          "model/list",
         ]);
+        expect(methods.indexOf("model/list")).toBeGreaterThan(3);
+        expect(
+          result.requests.find(({ method }) => method === "turn/start")?.params
+            ?.cyberAccessProgram,
+        ).toBe("standard");
         return;
       }
       expect(methods).toEqual(["initialize", "initialized", "config/read"]);
@@ -434,6 +495,8 @@ test.each([
 );
 
 test.each([
+  [{}, {}, "daybreakBlue", null],
+  [{}, { daybreak: false }, "standard", null],
   [{}, { daybreak: true }, "daybreakBlue", true],
   [{ daybreak: false }, { daybreak: true }, "standard", null],
   [{ daybreak: true }, { features: { cli_daybreak: false } }, null, true],
@@ -528,6 +591,16 @@ test("a profile-only external provider retains its defaults with partial overrid
       },
     },
   });
+});
+
+test("inline patches keep preset command auth without adding an API key", async () => {
+  const child = await patchSettings(
+    { "model_providers.fireworks.auth.command": "synthetic-helper" },
+    { flags: ["--provider", "fireworks"] },
+  );
+  const provider = child.config.model_providers.fireworks;
+  expect(provider.auth.command).toBe("synthetic-helper");
+  expect(provider.env_key).toBeNull();
 });
 
 test.each([false, true])(

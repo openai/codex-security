@@ -243,3 +243,58 @@ test("numeric and text aliases for the same ArmorCode ID exclude both rows", asy
     { source_finding_id: "42", position: 2 },
   ]);
 });
+
+test.each(["local", "cloud"] as const)(
+  "normalizes ArmorCode paths and CVEs without losing %s source records",
+  (target) => {
+    const cve = "CVE-2026-0101";
+    const longId = "é".repeat(257);
+    const longPath = "a".repeat(2049);
+    const link = "https://armorcode.example/1";
+    const rows = [
+      { locations: [], filePath: "src\\a.ts", lineNumber: 27, cve },
+      {
+        locations: [
+          { path: "../outside" },
+          { path: "C:\\app\\web.config" },
+          { path: "./deploy/nginx.yaml", line: 8 },
+          { path: "/build/b.ts", filePath: "b.ts", line: 0, startLine: 9 },
+        ],
+        filePath: "fallback.ts",
+        cve: ["", "   ", cve, " " + cve],
+      },
+      { locations: [{ path: "deploy/." }], location: { file: "src/c.ts" } },
+      { location: { path: "https://app.example/status" }, filePath: "d.ts" },
+      { location: { path: "/etc/service.conf" } },
+      { filePath: "e.ts", cve: longId, url: " ", findingUrl: link },
+      { locations: [], filePath: longPath, cve },
+    ].map((row, id) => ({ title: "Example", id, ...row }));
+    const { findings, excluded } = normalizeArmorCodeFindings(rows, target);
+    expect(excluded).toEqual([]);
+    const evidence = findings.map((f) => f.evidence);
+    expect(evidence.map((e) => e.source_data)).toEqual(rows);
+    const local = target === "local";
+    expect(evidence.map((e) => e.locations)).toEqual([
+      [{ path: "src/a.ts", line: 27 }],
+      [
+        { path: "deploy/nginx.yaml", line: 8 },
+        { path: "b.ts", line: 9 },
+      ],
+      [{ path: "src/c.ts", line: null }],
+      [{ path: "d.ts", line: null }],
+      [],
+      [{ path: "e.ts", line: null }],
+      local ? [{ path: longPath, line: null }] : [],
+    ]);
+    expect(evidence.map((e) => e.advisory_ids)).toEqual([
+      [cve],
+      [cve],
+      [],
+      [],
+      [],
+      local ? [longId] : [],
+      [cve],
+    ]);
+    expect(evidence[5]?.url).toBe(link);
+  },
+);

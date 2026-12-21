@@ -12,7 +12,7 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
-import { traceDirectories } from "./support/dependency-trace.ts";
+import { trace, traceDirectories } from "./support/dependency-trace.ts";
 
 const basic = (pattern: string, id = "model.arbitrary.operation") => ({
   id,
@@ -474,4 +474,59 @@ if(process.argv.includes("--version")) {
     "output-limit",
     "a completed native attempt retains configuration even when output is too large",
   );
+});
+
+test("a grouped call identifies only rule metadata common to every match", () => {
+  const execution = {
+    id: "run",
+    configSha256: "0".repeat(64),
+    config: { rules: [{ id: "A" }, { id: "B" }] },
+    engine: "opengrep",
+    taintIntrafile: false,
+  };
+  function call(nativeRuleId: string, offset: number, ruleExecutionId = "run") {
+    const provenance = { nativeRuleId, ruleExecutionId };
+    return {
+      source: "consumer.py",
+      step: {
+        ...provenance,
+        from: { kind: "file", name: "consumer.py" },
+        relation: "candidate_call",
+        calleeText: "decode",
+      },
+      match: {
+        ...provenance,
+        start: { line: 1, col: offset + 1, offset },
+        end: { line: 1, col: offset + 7, offset: offset + 6 },
+      },
+    };
+  }
+  const a = call("A", 0);
+  const b = call("B", 8);
+  for (const evidence of [
+    [a, b],
+    [b, a],
+  ]) {
+    const result = trace(...evidence);
+    result.scopes[0]!.ruleExecution = execution;
+    const full = traceResponse(result);
+    const view = boundTraceResponse(full);
+    assert.equal(view.trace.length, 1);
+    const [row] = view.trace;
+    assert.equal(row.ruleExecutionId, "run");
+    assert.equal(row.nativeRuleId, undefined);
+    assert.deepEqual(
+      row.evidence[0].matches,
+      evidence.map((item) => item.match),
+    );
+    assert.deepEqual(view.ruleExecutions?.[0].ruleIds, ["A", "B"]);
+    // @ts-expect-error Only the full response has a configuration.
+    assert.equal(view.ruleExecutions?.[0].config, undefined);
+    assert.deepEqual(full.ruleExecutions?.[0].config, execution.config);
+    assert.equal(a.step.nativeRuleId, "A");
+    assert.equal(b.step.nativeRuleId, "B");
+  }
+  const [row] = traceResponse(trace(a, call("A", 8, "other"))).trace;
+  assert.equal(row.nativeRuleId, "A");
+  assert.equal(row.ruleExecutionId, undefined);
 });

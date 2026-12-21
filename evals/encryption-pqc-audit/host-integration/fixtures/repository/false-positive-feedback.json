@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "prior_revision": "fixture-r1",
+  "dismissals": [
+    {
+      "path": "examples/records/client.py",
+      "reason": "Previous revision used verify=True."
+    }
+  ],
+  "current_revision": "fixture-r2"
+}

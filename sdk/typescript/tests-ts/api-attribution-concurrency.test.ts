@@ -118,7 +118,7 @@ test.each([
       await symlink(hostGit, git);
       let recipe: unknown;
       async function observe(
-        options: CodexOptions,
+        options: CodexOptions & { nativeProfile?: string },
         thread: ThreadOptions,
         turn?: TurnOptions,
       ) {
@@ -150,7 +150,21 @@ test.each([
         expect(thread.model ?? options.config?.["model"]).toBe(model);
         expect(turn?.cyberAccessProgram).toBe(program);
         expect(options.config).toMatchObject(telemetry);
-        expect(options.config?.["openai_base_url"]).toBe(endpoint);
+        if (mode === "deep") {
+          expect(options.config).not.toHaveProperty("openai_base_url");
+          expect(options.configOverrides?.join("\n")).not.toContain(
+            "private-password",
+          );
+          const profile = options.nativeProfile
+            ? parseToml(
+                await readFile(
+                  join(credentialHome, `${options.nativeProfile}.config.toml`),
+                  "utf8",
+                ),
+              )
+            : undefined;
+          expect(profile?.["openai_base_url"]).toBe(endpoint);
+        } else expect(options.config?.["openai_base_url"]).toBe(endpoint);
         expect(options.config).not.toHaveProperty("responses_api_metadata");
         const metadata = requestMetadata(options.configOverrides) as Record<
           string,
@@ -246,7 +260,6 @@ test.each([
             CODEX_SECURITY_SURFACE: "spoofed",
             ...(stored ? {} : { OPENAI_API_KEY: key }),
           },
-          resolvePluginPython: async () => "/managed/python",
           probeCodexSandbox: async () => {},
           repositoryRevision: async () => "deadbeef",
           runWorkbench: async (

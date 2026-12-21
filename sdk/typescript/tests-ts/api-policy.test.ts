@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync, renameSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
   chmod,
@@ -15,7 +16,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import Ajv, { type AnySchema } from "ajv";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -39,7 +40,6 @@ import * as runtime from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   POLICY,
-  PYTHON,
   addPolicySubmodule,
   createPolicyTestFixtures,
   createPolicyWorktree,
@@ -318,6 +318,113 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
+  function hideProcfs() {
+    const original = filesystem.realpath;
+    return spyOn(filesystem, "realpath").mockImplementation((async (
+      ...args: Parameters<typeof original>
+    ) => {
+      if (String(args[0]).startsWith("/proc/self/fd/"))
+        throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
+      return original(...args);
+    }) as typeof original);
+  }
+
+  test("the output guard also detects a replaced directory without procfs", async () => {
+    const files = await fixture();
+    using _realpath = hideProcfs();
+    await using f = createPolicyClient(files);
+    await expect(
+      f.generate({
+        onStage(stage) {
+          if (stage !== "policy") return;
+          renameSync(files.outputDir, join(files.root, "archived"));
+          mkdirSync(files.outputDir, { mode: 0o700 });
+        },
+      }),
+    ).rejects.toThrow("Policy output directory changed");
+    expect(await readdir(files.outputDir)).toEqual([]);
+  });
+
+  test.each(["announcement", "stage callback", "policy turn"])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy" && when === "policy turn") substitute();
+          yield* policyEvents(stage, stageResult(stage));
+        },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
+        onStage: (stage) => {
+          if (when === "stage callback" && stage === "policy") substitute();
+        },
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
+    },
+  );
+
+  const modes = ["native", "no procfs"];
+  test.each(modes)("rechecks a staged checkpoint (%s)", async (mode) => {
+    await using f = await setup();
+    using _realpath = mode === "no procfs" ? hideProcfs() : null;
+    const archived = join(f.root, "archived");
+    const context = join(f.root, "architecture.md");
+    await writeFile(context, "Private context");
+    let stagedPath = "";
+    let knowledge = "";
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        const file = await open(...args);
+        if (String(args[0]).includes(".policy-draft-")) {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            renameSync(f.outputDir, archived);
+            mkdirSync(f.outputDir, { mode: 0o700 });
+            stagedPath = String(args[0]);
+            await writeFile(join(f.outputDir, basename(stagedPath)), "keep");
+            knowledge = basename(
+              f.configuration().env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!,
+            );
+            await mkdir(join(f.outputDir, knowledge));
+            await writeFile(join(f.outputDir, knowledge, "sentinel"), "keep");
+          };
+        }
+        return file;
+      },
+    );
+    await expect(f.generate({ knowledgeBasePaths: [context] })).rejects.toThrow(
+      "Policy output directory changed",
+    );
+    const name = basename(stagedPath);
+    expect((await readdir(f.outputDir)).sort()).toEqual([name, knowledge]);
+    expect(await readFile(join(f.outputDir, name), "utf8")).toBe("keep");
+    expect(
+      await readFile(join(f.outputDir, knowledge, "sentinel"), "utf8"),
+    ).toBe("keep");
+    if (stagedPath.startsWith("/proc/self/fd/")) {
+      expect(await readdir(archived)).not.toContain(name);
+      expect(await readdir(archived)).not.toContain(knowledge);
+    }
+    expect(await readdir(archived)).toContain("project-spec.md");
+  });
+
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
     const scope = `component-${marker}`;
@@ -344,7 +451,7 @@ describe("CodexSecurity policy API", () => {
     expect(draft.reviewNotes).toContain(marker);
   });
 
-  test("renders preview controls without resolving the client's Python", async () => {
+  test("renders preview controls and omits legacy options from the draft", async () => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
       config: { pythonPath: "configured-policy-python" },
@@ -352,29 +459,11 @@ describe("CodexSecurity policy API", () => {
         yield* policyEvents(stage, stageResult(stage, content));
       },
     });
-    const python = spyOn(runtime, "resolvePluginPython");
-    let draft;
-    try {
-      draft = await f.generate();
-      expect(python).toHaveBeenCalled();
-      for (const [selection] of python.mock.calls)
-        expect(selection).toMatchObject({
-          configuredPath: PYTHON,
-          protectedRoot: f.repository,
-        });
-    } finally {
-      python.mockRestore();
-    }
+    const draft = await f.generate();
     const preview = await f.security.previewPolicy(draft);
-    expect(f.pythonSelections).toHaveLength(1);
-    for (const selection of f.pythonSelections)
-      expect(selection).toMatchObject({
-        configuredPath: "configured-policy-python",
-        protectedRoot: f.repository,
-      });
     expect(preview).not.toMatch(/[\u001b\u0007\p{Bidi_Control}]/u);
     expect(preview).toContain("\\u001b]52;c;c3ludGhldGlj\\u0007\\u202e");
-    expect(await securityPolicyDiff(draft, PYTHON)).toContain(
+    expect(await securityPolicyDiff(draft)).toContain(
       "\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note",
     );
     expect(await readFile(draft.draftPath, "utf8")).toBe(content);
@@ -928,7 +1017,7 @@ describe("CodexSecurity policy API", () => {
       const generated = await f.security.generatePolicy(f.repository, options);
       expect(generated.scope).toBe(scope);
       expect(f.prompts[0]).toContain("Inherited guidance.");
-      expect(await securityPolicyDiff(generated, PYTHON)).toContain(
+      expect(await securityPolicyDiff(generated)).toContain(
         `b/${scope}/SECURITY.md`,
       );
       expect(await readdir(component)).toEqual([]);

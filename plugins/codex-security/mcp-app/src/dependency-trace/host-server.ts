@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { once } from "node:events";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -14,7 +19,10 @@ export async function startDependencyToolServer(
   call: (name: string, args: unknown) => Promise<unknown>,
 ) {
   const path = "/" + randomUUID();
-  const http = createServer(async (request, response) => {
+  async function handleRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ) {
     if (request.url !== path) {
       response.writeHead(404).end();
       return;
@@ -51,20 +59,18 @@ export async function startDependencyToolServer(
     try {
       await server.connect(transport);
       await transport.handleRequest(request, response);
-    } catch {
-      if (!response.headersSent) response.writeHead(500);
-      response.end();
     } finally {
       await server.close();
     }
-  });
-  await new Promise<void>((resolve, reject) => {
-    http.once("error", reject);
-    http.listen(0, "127.0.0.1", () => {
-      http.removeListener("error", reject);
-      resolve();
+  }
+  const http = createServer((request, response) => {
+    handleRequest(request, response).catch(() => {
+      if (response.writableEnded || response.destroyed) return;
+      if (response.headersSent) response.destroy();
+      else response.writeHead(500).end();
     });
   });
+  await once(http.listen(0, "127.0.0.1"), "listening");
   const address = http.address();
   if (!address || typeof address === "string")
     throw new Error("Investigation tool server has no local address.");

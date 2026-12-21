@@ -66,8 +66,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
   const repoRoot = await temporaryDirectory("empty-policy-");
   t.after(() => rm(repoRoot, { recursive: true, force: true }));
   const path = "policy.conf";
-  const scopePath = join(repoRoot, "inventory.txt");
-  await writeFile(scopePath, path);
+  const inventory = Buffer.from(path);
   await writeFile(join(repoRoot, path), "");
   for (const sources of [
     undefined,
@@ -76,7 +75,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
     const submit = (line: number) =>
       normalizeCandidateBatch({
         repoRoot,
-        scopePath,
+        inventory,
         sources,
         allowMissing: false,
         candidates: [
@@ -96,8 +95,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
 test("reports the candidate field that invalidates the second batch row", async (t) => {
   const root = await temporaryDirectory("normalize-candidates-");
   t.after(() => rm(root, { recursive: true, force: true }));
-  const scopePath = join(root, "inventory.txt");
-  await writeFile(scopePath, "source.ts\n");
+  const inventory = Buffer.from("source.ts\n");
   await writeFile(join(root, "source.ts"), "one\ntwo\n");
   const location = { path: "source.ts", start_line: 2, role: "entrypoint" };
   const valid = {
@@ -148,7 +146,7 @@ test("reports the candidate field that invalidates the second batch row", async 
       () =>
         normalizeCandidateBatch({
           repoRoot: root,
-          scopePath,
+          inventory,
           allowMissing: false,
           candidates: [valid, { ...valid, ...change }],
         }),
@@ -156,3 +154,40 @@ test("reports the candidate field that invalidates the second batch row", async 
     );
   }
 });
+
+test(
+  "POSIX inventories distinguish CRLF from a literal trailing carriage return",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const repoRoot = await temporaryDirectory("scope-endings-");
+    t.after(() => rm(repoRoot, { recursive: true, force: true }));
+    for (const name of ["file", "file\r", "plain", "literal\r"])
+      await writeFile(join(repoRoot, name), "one\n");
+    const normalize = (inventory: string, path: string, allowMissing = false) =>
+      normalizeCandidateBatch({
+        repoRoot,
+        inventory: Buffer.from(inventory),
+        allowMissing,
+        candidates: [
+          {
+            cwe_ids: ["CWE-20"],
+            locations: [{ path, start_line: 1, role: "entrypoint" }],
+            summary: "Synthetic candidate",
+            evidence: "Synthetic evidence",
+          },
+        ],
+      });
+    const ambiguous = /in-scope file row 1: ambiguous carriage-return paths/;
+    assert.throws(() => normalize("file\r\n", "file"), ambiguous);
+    assert.throws(() => normalize("literal\r\n", "literal\r", true), ambiguous);
+    assert.doesNotThrow(() => normalize("file\r\nplain\r\n", "file"));
+    assert.doesNotThrow(() => normalize("file\r\nliteral\r\n", "file\r"));
+    assert.throws(
+      () => normalize("file\r\nplain\r\nliteral\r\n", "file"),
+      ambiguous,
+    );
+    assert.doesNotThrow(() => normalize("file\r", "file\r"));
+  },
+);

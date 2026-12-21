@@ -1,0 +1,6 @@
+interface:
+  display_name: "Encryption and PQC Audit"
+  short_description: "Review encryption evidence and migration needs"
+  default_prompt: "Use $codex-security:encryption-pqc-audit to audit my selected repository or directory. Save verified vulnerabilities in Findings and give me a separate report on key management, evidence gaps and post-quantum migration."
+policy:
+  allow_implicit_invocation: true

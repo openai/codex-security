@@ -1,4 +1,4 @@
-import { lstat, readdir } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
 import { z } from "zod";
@@ -15,24 +15,26 @@ import {
   gitOutput,
   normalizeRepository,
   normalizeTarget,
+  readTargetDirectory,
   resolveTargetPath,
+  targetNameBytes,
   validatedGitEnvironment,
 } from "./targets.js";
 
+const componentSchema = z.strictObject({
+  name: z.string().trim().min(1),
+  paths: z.array(z.string().min(1)).min(1),
+});
+
+export type PlannedComponent = z.infer<typeof componentSchema>;
+
 /** @internal */
 export const componentPlanSchema = z.strictObject({
-  components: z
-    .array(
-      z.strictObject({
-        name: z.string().trim().min(1),
-        paths: z.array(z.string().min(1)).min(1),
-      }),
-    )
-    .min(1),
+  components: z.array(componentSchema).min(1),
 });
 
 export interface ComponentPlan {
-  components: Array<{ name: string; paths: string[] }>;
+  components: PlannedComponent[];
 }
 
 export interface ComponentPlanningOptions extends Pick<
@@ -305,9 +307,7 @@ async function inventoryFiles(
         ".",
       ],
       signal,
-      undefined,
-      undefined,
-      "buffer",
+      { encoding: "buffer" },
     );
     const files: string[] = [];
     for (const path of stdout.toString("latin1").split("\0").filter(Boolean)) {
@@ -330,29 +330,15 @@ async function inventoryFiles(
   while (pending.length > 0) {
     signal?.throwIfAborted();
     const directory = pending.pop()!;
-    const directoryPath = join(repository, directory);
-    // Bun's buffer encoding omits Dirent metadata even with withFileTypes.
-    const entries = process.versions["bun"]
-      ? await readdir(directoryPath, {
-          withFileTypes: true,
-          encoding: process.platform === "win32" ? "utf8" : "latin1",
-        })
-      : await readdir(directoryPath, {
-          withFileTypes: true,
-          encoding: "buffer",
-        });
-    for (const entry of entries) {
+    for (const entry of await readTargetDirectory(
+      join(repository, directory),
+    )) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
-      const name =
-        typeof entry.name === "string"
-          ? process.platform === "win32"
-            ? entry.name
-            : utf8.decode(Buffer.from(entry.name, "latin1"))
-          : utf8.decode(entry.name);
+      const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
       if (entry.isDirectory()) pending.push(path);
-      else if (entry.isFile()) files.push(path);
+      else files.push(path);
     }
   }
   return files.sort();

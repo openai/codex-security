@@ -15,7 +15,7 @@ test("workbench publication gets five minutes and timeout errors retain the help
   let timeout: number | undefined;
   const launch = Object.assign(() => {}, {
     [promisify.custom]: (
-      _python: string,
+      _node: string,
       _args: string[],
       options: { timeout?: number },
     ) => {

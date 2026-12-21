@@ -30,7 +30,7 @@ import {
   type PublishScanResult,
 } from "../src/publish.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
-import { execNodePython } from "./support/python-probe.js";
+import { execFileSync } from "node:child_process";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
@@ -713,18 +713,11 @@ describe("database-backed Linear publication integration", () => {
           publisherPid = await readPid(worker.parentPath);
         }
         expect(publisherPid).toBeGreaterThan(1);
-        const groups = execNodePython(
-          completed.python,
-          [
-            "-c",
-            "import os, sys\nfor pid in sys.argv[1:]:\n    print(os.getpgid(int(pid)))",
-            String(process.pid),
-            String(publisherPid),
-          ],
-          completed.environment,
-        )
-          .trim()
-          .split(/\s+/u);
+        const groups = [process.pid, publisherPid].map((pid) =>
+          execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], {
+            encoding: "utf8",
+          }).trim(),
+        );
         expect(groups).toHaveLength(2);
         expect(new Set(groups).size).toBe(1);
         forceTerminatePublicationProcesses({

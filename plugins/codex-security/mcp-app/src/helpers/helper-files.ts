@@ -1,45 +1,54 @@
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { escapeControls } from "./json";
+import { dirname, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  decodePosixBytes,
+  encodePosixPath,
+  normalizePosixPath,
+  resolvePosixPath,
+} from "./posix-path.ts";
+import { escapeControls } from "./json.ts";
 import {
   parsedPath,
   resolvedPath,
   windowsPathForFs,
-} from "./resolve-security-md";
-import { decodeUtf8 } from "./utf8";
+} from "./resolve-security-md.ts";
+import { decodeUtf8 } from "./utf8.ts";
+
+// The packaged helper replaces import.meta.url with its CommonJS filename.
+export function defaultPluginRoot() {
+  const file = import.meta.url.startsWith("file:")
+    ? fileURLToPath(import.meta.url)
+    : import.meta.url;
+  return dirname(dirname(file));
+}
 
 export function filesystemErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   // Keep terminal controls in filesystem diagnostics escaped.
-  return error instanceof Error && ("errno" in error || "winerror" in error)
+  return error instanceof Error && "errno" in error
     ? escapeControls(message)
     : message;
 }
 
 export function normalizePath(path: string): string {
   if (process.platform === "win32") return parsedPath(path);
-  const prefix =
-    path.startsWith("//") && !path.startsWith("///")
-      ? "//"
-      : path.startsWith("/")
-        ? "/"
-        : "";
-  // Remove empty/dot components without changing symlink-sensitive "..".
-  return (
-    prefix +
-      path
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || "."
-  );
+  return normalizePosixPath(path);
 }
+
+// Preserve link/.. until the OS resolves the parent directory.
+export const append = (parent: string, child: string) =>
+  `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
 
 export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
@@ -48,6 +57,15 @@ export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
     return resolvedPath(Buffer.from(path), strict).toString();
   return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
+}
+
+export function resolvedStoragePath(
+  path: string,
+  kind: "directory" | "snapshot",
+) {
+  if (process.platform === "win32") return resolvedPathText(path, false);
+  if (kind === "directory") path = normalizePosixPath(path);
+  return decodePosixBytes(resolvePosixPath(encodePosixPath(path), false, kind));
 }
 
 // child_process.spawnSync serializes process.env through UTF-8, which loses
@@ -82,14 +100,38 @@ function inheritedLinuxValue(name: string): Buffer | undefined {
     return Buffer.from(entry.slice(prefix.length), "latin1");
 }
 
+// Child processes get UTF-8 strings. Carry the original bytes privately only
+// for inherited profile paths that would otherwise name a different file.
+const rawProfile = "_CODEX_SECURITY_RAW_";
+const profileKeys = [
+  "HOME",
+  "CODEX_HOME",
+  "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
+  "CODEX_SQLITE_HOME",
+  "CODEX_STATE_DB",
+];
+export function preserveProfilePaths(env: NodeJS.ProcessEnv) {
+  for (const name of profileKeys) {
+    const value = env[name];
+    delete env[rawProfile + name];
+    if (!value?.includes("\ufffd") || value !== process.env[name]) continue;
+    const original = environmentValue(name);
+    if (original && !original.isWellFormed())
+      env[rawProfile + name] = encodePosixPath(original).toString("base64");
+  }
+}
+
 export function environmentValue(name: string): string | undefined {
   const value = process.env[name];
   if (!value?.includes("\ufffd")) return value;
   // A replacement character can also be literal. Only recover bytes
   // that decode to the value observed by this caller.
+  const inherited =
+    profileKeys.includes(name) && process.env[rawProfile + name];
   let original: Buffer | undefined;
-  if (process.platform === "linux") original = inheritedLinuxValue(name);
-  if (process.platform === "darwin") original = inheritedMacValue(name);
+  if (inherited) original = Buffer.from(inherited, "base64");
+  else if (process.platform === "linux") original = inheritedLinuxValue(name);
+  else if (process.platform === "darwin") original = inheritedMacValue(name);
   return original?.toString() === value ? decodePosixBytes(original) : value;
 }
 
@@ -99,20 +141,26 @@ export function isMissingPathError(error: unknown): boolean {
   );
 }
 
-function readError(error: unknown, path: string, label?: string): never {
-  // Preserve pathlib.exists() diagnostics only for callers with missing-file labels.
-  if (label !== undefined && isMissingPathError(error))
-    throw new Error(`${label} missing: ${path}`);
-  throw error;
+export function readFile(path: string | number): Buffer {
+  return readFileSync(typeof path === "number" ? path : fsPath(path));
 }
 
-export function readFile(path: string | number, label?: string): Buffer {
-  if (typeof path === "number") return readFileSync(path);
+export function loadScopes(path: string): string[] {
+  let scopes: unknown;
   try {
-    return readFileSync(fsPath(path));
-  } catch (error) {
-    return readError(error, path, label);
+    scopes = JSON.parse(decodeUtf8(readFile(path)));
+  } catch {
+    throw new Error(`Unable to read scopes file: ${path}`);
   }
+  if (
+    !Array.isArray(scopes) ||
+    !scopes.length ||
+    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
+  )
+    throw new Error(
+      `Scopes file must contain a non-empty JSON string array: ${path}`,
+    );
+  return scopes as string[];
 }
 
 export function* readChunks(
@@ -130,7 +178,9 @@ export function* readChunks(
       yield chunk.subarray(0, length);
     }
   } catch (error) {
-    readError(error, path, label);
+    if (label !== undefined && isMissingPathError(error))
+      throw new Error(`${label} missing: ${path}`);
+    throw error;
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
@@ -164,19 +214,42 @@ export function mkdir(path: string): void {
   mkdirSync(fsPath(path), { recursive: true });
 }
 
-export function writeFile(
-  path: string,
-  chunks: Iterable<Buffer>,
-  exclusive = false,
-): void {
-  const descriptor = openSync(
-    fsPath(path),
-    exclusive ? "wx" : "w",
-    exclusive ? 0o600 : undefined,
-  );
+type Chunks = Iterable<Buffer | string>;
+
+function writeChunks(descriptor: number, chunks: Chunks): void {
   try {
     for (const chunk of chunks) writeFileSync(descriptor, chunk);
   } finally {
     closeSync(descriptor);
+  }
+}
+
+export function writeFile(path: string, chunks: Chunks): void {
+  mkdir(dirname(path));
+  writeChunks(openSync(fsPath(path), "w"), chunks);
+}
+
+export function replaceFile(path: string, chunks: Chunks): void {
+  const parent = dirname(path);
+  mkdir(parent);
+  const temporary = fsPath(
+    append(parent, "." + randomBytes(12).toString("base64url") + ".tmp"),
+  );
+  const descriptor = openSync(temporary, "wx", 0o600);
+  try {
+    writeChunks(descriptor, chunks);
+    renameSync(temporary, fsPath(path));
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch (cleanup) {
+      console.error(
+        "Could not remove temporary file:",
+        escapeControls(
+          cleanup instanceof Error ? cleanup.message : String(cleanup),
+        ),
+      );
+    }
+    throw error;
   }
 }

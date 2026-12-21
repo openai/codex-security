@@ -1,33 +1,19 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { hash } from "node:crypto";
-import {
-  chmod,
-  link,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  realpath,
-  rename,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as gitMetadata from "../src/local-git-metadata.js";
-import * as filesystem from "node:fs/promises";
 import type { ValidationItemRecord } from "../src/validation-provider.js";
-import { continuumAssessmentVersion } from "../src/continuum-assessment-store.js";
+import { continuumAssessmentVersion } from "../src/validation-assessment-store.js";
 import {
   continuumObservations,
   type ContinuumObservation,
 } from "../src/continuum-validation-evidence.js";
 import {
-  saveCliContinuumAssessments,
-  savedContinuumAssessments,
-} from "../src/saved-continuum-assessment.js";
+  saveValidationAssessments,
+  savedValidationAssessments,
+} from "../src/saved-validation-assessments.js";
 
 import { assessPluginFindings } from "../src/plugin-validation.js";
 const config = { provider: "continuum", continuum: { environment_id: "env" } };
@@ -64,7 +50,6 @@ const expected = {
 const completed = {
   ...conclusion,
   resultScope: "finding" as const,
-  claimMatch: "unknown" as const,
   verdict: "EXPLOITABLE",
   issueFindingCount: 1,
   joinedValidatedIssue: false,
@@ -150,20 +135,23 @@ let root: string;
 let repo: string;
 let path: string;
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "saved-conclusion-"));
+  root = await fs.mkdtemp(join(tmpdir(), "saved-conclusion-"));
   repo = join(root, "repository");
-  await mkdir(repo);
-  await mkdir(join(root, "validation-providers"));
+  await fs.mkdir(repo);
+  await fs.mkdir(join(root, "validation-providers"));
   path = join(root, "validation-providers", "scan.json");
-  await writeFile(path, JSON.stringify(config));
+  await fs.writeFile(path, JSON.stringify(config));
 });
-afterEach(() => rm(root, { recursive: true, force: true }));
-const read = (scan = "scan") =>
-  savedContinuumAssessments({ CODEX_SECURITY_STATE_DIR: root }, scan, repo, [
-    "occ_a",
-  ]);
+afterEach(() => fs.rm(root, { recursive: true, force: true }));
+const read = ({ scan = "scan", ids = ["occ_a"], repository = repo } = {}) =>
+  savedValidationAssessments(
+    { CODEX_SECURITY_STATE_DIR: root },
+    scan,
+    repository,
+    ids,
+  );
 function save(items: unknown[], overrides: object = {}) {
-  return writeFile(
+  return fs.writeFile(
     path + ".result",
     JSON.stringify({
       schemaVersion: continuumAssessmentVersion,
@@ -177,7 +165,7 @@ function save(items: unknown[], overrides: object = {}) {
   );
 }
 async function cliDirectory() {
-  const name = (await readdir(root)).find((name) =>
+  const name = (await fs.readdir(root)).find((name) =>
     name.startsWith("cli-continuum-"),
   );
   if (!name) throw new Error("Missing CLI assessment directory");
@@ -211,7 +199,7 @@ function saveCli(
   environment = "env",
   state = root,
 ) {
-  return saveCliContinuumAssessments(
+  return saveValidationAssessments(
     { CODEX_SECURITY_STATE_DIR: state },
     repo,
     "scan",
@@ -257,8 +245,14 @@ async function pollPlugin(item: Item | Error, occurrences = ["occ_a"]) {
   return result;
 }
 
-const selected = async () => (await read()).get("occ_a");
+const selected = async () =>
+  (await read()).get("occ_a")?.find((item) => item.provider === "continuum");
 const other = { ...conclusion, itemId: "occ_b" };
+const otherEnvironment = {
+  ...conclusion,
+  findingArn: conclusion.findingArn.replace("/env/", "/other/"),
+  issueArn: conclusion.issueArn.replace("/env/", "/other/"),
+};
 const resubmitted = { ...completed, submittedAt: "2026-11-21T01:20:00Z" };
 const foreign = {
   ...completed,
@@ -275,11 +269,11 @@ const failure = {
 };
 
 test("only the requested bound conclusion reaches the model, stripped of provider text and identifiers", async () => {
-  await writeFile(join(repo, "validation.json"), JSON.stringify(conclusion));
+  await fs.writeFile(join(repo, "validation.json"), JSON.stringify(conclusion));
   expect(await selected()).toBeUndefined();
   await save([{ ...conclusion, proofBody: "private" }, other]);
-  expect([...(await read())]).toEqual([["occ_a", expected]]);
-  expect((await read("other-scan")).size).toBe(0);
+  expect([...(await read())]).toEqual([["occ_a", [expected]]]);
+  expect((await read({ scan: "other-scan" })).size).toBe(0);
 });
 
 test("a failed submission permits a single CLI admission until receipts conflict", async () => {
@@ -309,13 +303,7 @@ test("neither a malformed cache nor an ambiguous identity frees the occurrence f
     [{ ...conclusion, issueId: "other" }],
     [{ ...conclusion, findingId: "other" }],
     [{ ...conclusion, provider: "other" }],
-    [
-      {
-        ...conclusion,
-        findingArn: conclusion.findingArn.replace("/env/", "/other/"),
-        issueArn: conclusion.issueArn.replace("/env/", "/other/"),
-      },
-    ],
+    [otherEnvironment],
   ]) {
     await save(items);
     expect(await selected(), JSON.stringify(items)).toBeUndefined();
@@ -330,16 +318,16 @@ test("protects Git metadata resolved with the caller's environment in both store
   const environment = { CODEX_SECURITY_STATE_DIR: root, "=D:": root };
   using roots = spyOn(gitMetadata, "commandGitProtectionRoots");
   roots.mockImplementation(async (_repository, env) =>
-    env["=D:"] === root ? [await realpath(root)] : [],
+    env["=D:"] === root ? [await fs.realpath(root)] : [],
   );
   const load = () =>
-    savedContinuumAssessments(environment, "scan", repo, ["occ_a"]);
+    savedValidationAssessments(environment, "scan", repo, ["occ_a"]);
   expect((await load()).size).toBe(0);
-  await rm(path);
+  await fs.rm(path);
   expect((await load()).size).toBe(0);
   await expect(
-    saveCliContinuumAssessments(environment, repo, "scan", config, [
-      { ...conclusion, severityBefore: "high", severityAfter: "high" },
+    saveValidationAssessments(environment, repo, "scan", config, [
+      observation(conclusion),
     ]),
   ).rejects.toThrow();
 });
@@ -348,69 +336,62 @@ test("rejects an otherwise valid plugin result accessible through a checkout lin
   await save([completed]);
   const file = path + ".result";
   const alias = join(repo, "alias.json");
-  await link(file, alias);
+  await fs.link(file, alias);
   expect(await selected()).toBeUndefined();
-  await rm(file);
-  await symlink(alias, file);
+  await fs.rm(file);
+  await fs.symlink(alias, file);
   expect(await selected()).toBeUndefined();
 });
 test.skipIf(process.platform === "win32")(
   "accepts read-only sharing but rejects writable plugin files and ancestors",
   async () => {
     await save([conclusion]);
-    await chmod(dirname(path), 0o775);
+    await fs.chmod(dirname(path), 0o775);
     expect((await read()).size).toBe(0);
-    await chmod(dirname(path), 0o755);
+    await fs.chmod(dirname(path), 0o755);
     for (const file of [path, path + ".result"]) {
-      await chmod(file, 0o664);
+      await fs.chmod(file, 0o664);
       expect(await selected()).toBeUndefined();
-      expect((await lstat(file)).mode & 0o777).toBe(0o664);
-      await chmod(file, 0o644);
+      expect((await fs.lstat(file)).mode & 0o777).toBe(0o664);
+      await fs.chmod(file, 0o644);
     }
     expect(await selected()).toEqual(expected);
-    await chmod(root, 0o777);
+    await fs.chmod(root, 0o777);
     expect(await selected()).toBeUndefined();
   },
 );
 
 test("a writer can populate the assessment directory after another observes it empty", async () => {
-  const list = filesystem.readdir;
-  using listing = spyOn(filesystem, "readdir");
+  const list = fs.readdir;
+  using listing = spyOn(fs, "readdir");
   listing.mockImplementation(async (...args) => {
-    const entries = await Reflect.apply(list, filesystem, args);
+    const entries = await Reflect.apply(list, fs, args);
     const directory = String(args[0]);
     if (
       entries.length === 0 &&
       basename(directory).startsWith("cli-continuum-")
     ) {
       // Interleave another writer's temporary file with any emptiness check.
-      await writeFile(join(directory, "concurrent.tmp"), "");
+      await fs.writeFile(join(directory, "concurrent.tmp"), "");
     }
     return entries;
   });
   await saveCli([conclusion]);
-  expect((await read()).get("occ_a")).toEqual(expected);
+  expect(await selected()).toEqual(expected);
 });
 
 test("loads only the requested occurrences from concurrent partial CLI batches", async () => {
-  await rm(path);
-  const other = { ...conclusion, itemId: "occ_b" };
+  await fs.rm(path);
   await Promise.all([
     saveCli([conclusion, { ...other, verdict: "UNAVAILABLE" }]),
     saveCli([{ ...conclusion, issueUrl: "https://console.example/issue" }]),
     saveCli([other]),
   ]);
-  expect([...(await read()).entries()]).toEqual([["occ_a", expected]]);
-  const env = { CODEX_SECURITY_STATE_DIR: root };
-  expect(
-    (
-      await savedContinuumAssessments(env, "scan", repo, ["occ_a", "occ_b"])
-    ).get("occ_b"),
-  ).toEqual({ ...expected, itemId: other.itemId });
-  expect((await read("other")).size).toBe(0);
-  expect(
-    (await savedContinuumAssessments(env, "scan", root, ["occ_a"])).size,
-  ).toBe(0);
+  expect([...(await read()).entries()]).toEqual([["occ_a", [expected]]]);
+  const both = await read({ ids: ["occ_a", "occ_b"] });
+  expect(both.get("occ_b")).toEqual([{ ...expected, itemId: other.itemId }]);
+  expect((await read({ scan: "other" })).size).toBe(0);
+  expect((await read({ repository: root })).size).toBe(0);
 });
 
 test.skipIf(process.platform === "win32")(
@@ -431,34 +412,24 @@ test.skipIf(process.platform === "win32")(
   async () => {
     await saveCli([conclusion]);
     const directory = await cliDirectory();
-    await chmod(directory, 0o770);
+    await fs.chmod(directory, 0o770);
     expect(await selected()).toBeUndefined();
     await expect(saveCli([conclusion])).rejects.toThrow();
-    expect((await lstat(directory)).mode & 0o777).toBe(0o770);
+    expect((await fs.lstat(directory)).mode & 0o777).toBe(0o770);
   },
 );
 
 test("plugin binding restricts an ambiguous CLI selection to its destination", async () => {
-  const other = {
-    ...conclusion,
-    findingArn: conclusion.findingArn.replace("/env/", "/other/"),
-    issueArn: conclusion.issueArn.replace("/env/", "/other/"),
-  };
-  await saveCli([other], undefined, "other");
+  await saveCli([otherEnvironment], undefined, "other");
   expect(await selected()).toBeUndefined();
   await saveCli([conclusion]);
   expect(await selected()).toEqual(expected);
-  await writeFile(path, "{");
+  await fs.writeFile(path, "{");
   expect(await selected()).toBeUndefined();
-  await writeFile(
-    path,
-    JSON.stringify({
-      provider: "continuum",
-      continuum: { environment_id: "env", aws_region: "other" },
-    }),
-  );
+  const continuum = { ...config.continuum, aws_region: "other" };
+  await fs.writeFile(path, JSON.stringify({ ...config, continuum }));
   expect(await selected()).toBeUndefined();
-  await rm(path);
+  await fs.rm(path);
   expect(await selected()).toBeUndefined();
 });
 
@@ -467,42 +438,41 @@ test("keeps CLI storage outside repository control for writes and reloads", asyn
   await saveCli([conclusion]);
   const dir = await cliDirectory();
   const moved = join(repo, "state");
-  await rename(dir, moved);
-  await symlink(moved, dir, process.platform === "win32" ? "junction" : "dir");
+  await fs.rename(dir, moved);
+  await fs.symlink(
+    moved,
+    dir,
+    process.platform === "win32" ? "junction" : "dir",
+  );
   expect(await selected()).toBeUndefined();
   await expect(saveCli([conclusion])).rejects.toThrow();
 });
 
 test("rejects an external state path routed through a repository link before creating it", async () => {
   const destination = join(root, "destination");
-  await mkdir(destination);
+  await fs.mkdir(destination);
   const relay = join(repo, "relay");
   const alias = join(root, "alias");
   const type = process.platform === "win32" ? "junction" : "dir";
-  await symlink(destination, relay, type);
-  await symlink(relay, alias, type);
+  await fs.symlink(destination, relay, type);
+  await fs.symlink(relay, alias, type);
   await expect(
     saveCli([conclusion], undefined, "env", join(alias, "new-state")),
   ).rejects.toThrow();
-  expect(await readdir(destination)).not.toContain("new-state");
+  expect(await fs.readdir(destination)).not.toContain("new-state");
 });
 
 test("a corrupted newer snapshot invalidates only its own occurrence across caches", async () => {
   await save([completed]);
   await saveCli([newerValidation]);
   const dir = await cliDirectory();
-  const name = (await readdir(dir)).find((name) => name.endsWith(".json"))!;
+  const name = (await fs.readdir(dir)).find((name) => name.endsWith(".json"))!;
   const file = join(dir, name);
-  const raw = await readFile(file, "utf8");
+  const raw = await fs.readFile(file, "utf8");
   await saveCli([other]);
-  await writeFile(file, raw.replace('"EXPLOITABLE"', '"NOT_EXPLOITABLE"'));
-  const results = await savedContinuumAssessments(
-    { CODEX_SECURITY_STATE_DIR: root },
-    "scan",
-    repo,
-    ["occ_a", "occ_b"],
-  );
-  expect([...results]).toEqual([["occ_b", { ...expected, itemId: "occ_b" }]]);
+  await fs.writeFile(file, raw.replace('"EXPLOITABLE"', '"NOT_EXPLOITABLE"'));
+  const results = await read({ ids: ["occ_a", "occ_b"] });
+  expect([...results]).toEqual([["occ_b", [{ ...expected, itemId: "occ_b" }]]]);
 });
 
 test("each readable legacy plugin version pins the original submission without admitting its verdict", async () => {
@@ -521,13 +491,13 @@ test("each readable legacy plugin version pins the original submission without a
 
 test("v6 CLI snapshots remain untouched and cannot mask a refreshed assessment", async () => {
   // #2794 wrote version 6 in a separate directory.
-  const repositoryPath = await realpath(repo);
+  const repositoryPath = await fs.realpath(repo);
   const digest = (value: string) => hash("sha256", value);
   const directory = join(
     root,
     "cli-continuum-v6-" + digest(JSON.stringify([repositoryPath, "scan"])),
   );
-  await mkdir(directory, { mode: 0o700 });
+  await fs.mkdir(directory, { mode: 0o700 });
   const entries = [{ environmentId: "env", record: completed }];
   const raw = JSON.stringify({
     schemaVersion: 6,
@@ -540,21 +510,21 @@ test("v6 CLI snapshots remain untouched and cannot mask a refreshed assessment",
     directory,
     [completed.itemId, "env"].map(digest).join(".") + ".json",
   );
-  await writeFile(file, raw);
+  await fs.writeFile(file, raw);
   expect(await selected()).toBeUndefined();
   await saveCli([conclusion]);
   expect(await selected()).toEqual(expected);
-  expect(await readFile(file, "utf8")).toBe(raw);
+  expect(await fs.readFile(file, "utf8")).toBe(raw);
 });
 
 test("an explicit CLI retry supersedes a plugin timeout only for the same admission", async () => {
   await save([timeout], { retry: [timeout] });
-  const previous = await readFile(path + ".result", "utf8");
+  const previous = await fs.readFile(path + ".result", "utf8");
   expect(await saveCli([resubmitted, foreign])).toContain("occ_a");
   expect((await selected())?.verdict).toBe("UNAVAILABLE");
   await saveCli([completed]);
   expect(await selected()).toEqual(expectedCompleted);
-  expect(await readFile(path + ".result", "utf8")).toBe(previous);
+  expect(await fs.readFile(path + ".result", "utf8")).toBe(previous);
 });
 
 test("validation selection needs a unique newest artifact across stores at microsecond precision", async () => {
@@ -602,8 +572,8 @@ test("retains a terminal decline that has no issue across transport failures", a
 });
 
 test("CLI-only admission follows request order through opt-in and late duplicate receipts within one account", async () => {
-  await rm(path);
-  await saveCliContinuumAssessments(
+  await fs.rm(path);
+  await saveValidationAssessments(
     { CODEX_SECURITY_STATE_DIR: root },
     repo,
     "scan",
@@ -661,19 +631,19 @@ test("workbench bindings follow CODEX_HOME and explicit state overrides", async 
   const home = join(root, "home");
   const otherHome = join(root, "other");
   const state = join(home, "state/plugins/codex-security");
-  await mkdir(state, { recursive: true });
+  await fs.mkdir(state, { recursive: true });
   await save([completed]);
-  await rename(dirname(path), join(state, "validation-providers"));
+  await fs.rename(dirname(path), join(state, "validation-providers"));
   const readHome = (CODEX_HOME: string, CODEX_SECURITY_STATE_DIR?: string) =>
-    savedContinuumAssessments(
+    savedValidationAssessments(
       { CODEX_HOME, CODEX_SECURITY_STATE_DIR },
       "scan",
       repo,
       ["occ_a"],
     );
-  expect((await readHome(home)).get("occ_a")).toEqual(expectedCompleted);
+  expect((await readHome(home)).get("occ_a")?.[0]).toEqual(expectedCompleted);
   expect((await readHome(otherHome)).size).toBe(0);
-  expect((await readHome(otherHome, state)).get("occ_a")).toEqual(
+  expect((await readHome(otherHome, state)).get("occ_a")?.[0]).toEqual(
     expectedCompleted,
   );
 });
@@ -708,14 +678,7 @@ test.each(["duplicate", "invalid"])(
     };
     const legacy =
       kind === "duplicate"
-        ? [
-            completed,
-            {
-              ...completed,
-              findingId: "other",
-              findingArn: prefix + "/code-findings/other",
-            },
-          ]
+        ? [completed, foreign]
         : [{ ...completed, findingId: "wrong" }];
     await save(legacy, { schemaVersion: kind === "duplicate" ? 4 : 3 });
     await saveCli([third]);
@@ -731,7 +694,7 @@ test.each(["duplicate", "invalid"])(
 );
 
 test("a confirmed issue move supersedes the old verdict and score in CLI request order", async () => {
-  await rm(path);
+  await fs.rm(path);
   // The old poll finishes late and has newer evidence for a different issue.
   await saveCli([moved], 2);
   expect(await saveCli([scored], 1)).toContain("occ_a");
@@ -741,11 +704,11 @@ test("a confirmed issue move supersedes the old verdict and score in CLI request
   expect(active?.issueReachableFromAttacker).toBeUndefined();
 
   // A failed lookup on the way back cannot revive either verdict.
-  await saveCli([{ ...completed, verdict: "UNAVAILABLE" }], 3);
+  await saveCli([timeout], 3);
   expect(await selected()).toBeUndefined();
   expect(await saveCli([pendingScore], 4)).toBeUndefined();
   expect(await selected()).toEqual(expectedPending);
-  await writeFile(path, JSON.stringify(config));
+  await fs.writeFile(path, JSON.stringify(config));
   await save([scored]);
   expect((await selected())?.issueSeverity).toBeUndefined();
 });
@@ -798,7 +761,7 @@ test("a confirmed unlink suppresses previous verdicts until the issue is establi
   await saveCli([completed]);
   await save([unlinked]);
   expect(await selected()).toBeUndefined();
-  await rm(path + ".result");
+  await fs.rm(path + ".result");
   await saveCli([unlinked]);
   expect((await selected())?.verdict).toBe("UNAVAILABLE");
   await saveCli([moved]);
@@ -947,7 +910,7 @@ test("a workbench batch spanning a CLI unlink cannot confirm the return", async 
     polls: { occ_a: { requestedAt: 1, changedAt: 4 } },
   });
   await saveCli([unlinked], 2);
-  await saveCli([{ ...completed, verdict: "UNAVAILABLE" }], 3);
+  await saveCli([timeout], 3);
   expect(await selected()).toBeUndefined();
 });
 

@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -137,49 +137,46 @@ describe("integration command dispatch", () => {
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
-    ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["bash", "cs exploitability check --format ht", undefined, ""],
+    ["bash", "cs expl", undefined, ""],
+    ["fish", "cs validate s", undefined, "session\t"],
+    ["bash", "cs validate session init --format=h", undefined, ""],
     ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
     ["bash", "cs info --format=ya", undefined, "--format=yaml"],
     ["bash", "cs scan --mode =", 3, "standard\vdeep"],
     ["bash", "cs info --format = ya", 4, "yaml"],
     ["bash", "cs --token-limit = 50 scan --format m", undefined, ""],
-    [
-      "bash",
-      "cs --token-limit = 50 exploitability check --format h",
-      undefined,
-      "html",
-    ],
-    [
-      "bash",
-      "cs --format = h --token-limit = 50 exploitability check",
-      3,
-      "html",
-    ],
+    ["bash", "cs --token-limit = 50 validate --format h", undefined, "html"],
+    ["bash", "cs --format = h --token-limit = 50 validate", 3, "html"],
     ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
     ["bash", "cs scan --format=m", undefined, ""],
+    ["bash", "cs scan --schema --format m", undefined, "md"],
+    ["bash", "cs scan --format m -- --schema", 3, ""],
     ["bash", "cs scans rerun --format m", undefined, ""],
     ["bash", "cs scans --format m resume", 3, ""],
     ["bash", "cs scan -- --format=j", undefined, ""],
     [
       "bash",
-      "cs exploitability --filter-output check run start --format h",
+      "cs validate --filter-output check session init --format h",
       undefined,
       "",
     ],
     [
       "bash",
-      "cs exploitability run finalize --format=h",
+      "cs validate session finalize --format=h",
       undefined,
       "--format=html",
     ],
     ["bash", "cs --format m scan .", 2, ""],
-    ["bash", "cs --format h exploitability check", 2, "html"],
+    ["bash", "cs --format h validate", 2, "html"],
     ["bash", "cs validate --format j --scan saved", 3, "json\vjsonl"],
-    ["bash", "cs validate --format j -- --scan", 3, ""],
+    ["bash", "cs validate --format j -- --scan", 3, "json\vjsonl"],
+    ["bash", "cs validate --format ht", undefined, "html"],
+    ["bash", "cs validate --scan saved --format ht", undefined, ""],
     ["bash", "cs logout --format j", undefined, ""],
     ["bash", "cs login --format=js", undefined, ""],
     ["bash", "cs login status --format j", undefined, "json\vjsonl"],
-    ["bash", "cs validate --format js", undefined, ""],
+    ["bash", "cs validate --format js", undefined, "json\vjsonl"],
     ["bash", "cs validate --scan saved --format js", undefined, "json\vjsonl"],
     ["bash", "cs --unknown = sk", 3, ""],
     ["nushell", "cs --unknown=sk", undefined, "[]"],
@@ -195,7 +192,6 @@ describe("integration command dispatch", () => {
         COMPLETE: shell,
         _COMPLETE_INDEX: index?.toString(),
         PATH: join(temp.path, "no-package-runners"),
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
@@ -244,19 +240,18 @@ describe("integration command dispatch", () => {
       "cli-integration-discovery-",
     );
     const { home, project, run } = await isolatedCli(temp.path);
-    const manifest = await run("--llms", "--json");
+    const manifest = await run("--llms-full", "--json");
     expect(manifest.status).toBe(0);
-    const commands = JSON.parse(manifest.stdout).commands.map(
-      (entry: { name: string }) => entry.name,
+    const { commands } = JSON.parse(manifest.stdout);
+    for (const name of ["completions", "mcp add", "skills add", "skills list"])
+      expect(commands).toContainEqual(expect.objectContaining({ name }));
+    const doctor = await run("mcp", "doctor", "--schema", "--json");
+    expect(doctor.status).toBe(0);
+    const schema = JSON.parse(doctor.stdout);
+    expect(schema.options.properties).toEqual({});
+    expect(commands).toContainEqual(
+      expect.objectContaining({ name: "mcp doctor", schema }),
     );
-    for (const command of [
-      "completions",
-      "mcp add",
-      "mcp doctor",
-      "skills add",
-      "skills list",
-    ])
-      expect(commands).toContain(command);
     expect(await readdir(home)).toEqual([]);
     expect(await readdir(project)).toEqual([]);
   });
@@ -265,6 +260,7 @@ describe("integration command dispatch", () => {
     await using temp = await scopedTemporaryDirectory("cli-project-clients-");
     const { home, project, run } = await isolatedCli(temp.path, {
       PATH: join(temp.path, "no-executables"),
+      XDG_CONFIG_HOME: join(temp.path, "home", ".config"),
       npm_config_user_agent: "pnpm/11",
       npm_execpath: join(temp.path, "unavailable-pnpm.cjs"),
     });
@@ -308,6 +304,8 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+    const detected = await run("mcp", "add", "--json");
+    expect(JSON.parse(detected.stdout).agents).toEqual(["Amp"]);
   });
 
   test("refreshes a user registration and starts the same CLI in another directory", async () => {
@@ -363,8 +361,10 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
       "--json",
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).agents).toContain("Cursor");
-    expect(JSON.parse(result.stdout).agents.length).toBeGreaterThan(1);
+    const { agents } = JSON.parse(result.stdout);
+    expect(agents).toContain("Cursor");
+    expect(agents).not.toContain("Amp");
+    expect(agents.length).toBeGreaterThan(1);
     expect(await readdir(home)).toEqual([]);
   });
 
@@ -471,19 +471,27 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
-  test.each(["mcp_servers", "mcp_servers.codex-security"])(
-    "Codex registration does not overwrite a non-table %s",
-    async (key) => {
+  test.each([
+    ["amp", '{"label":"café"}', "UTF-8"],
+    ["codex", 'label = "café"', "UTF-8"],
+    ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
+    ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
+  ])(
+    "%s refuses to overwrite invalid settings (%s)",
+    async (agent, text, message) => {
       await using temp = await scopedTemporaryDirectory("mcp-invalid-");
       const { env, run } = await isolatedCli(temp.path);
-      await mkdir(env.CODEX_HOME);
-      const config = join(env.CODEX_HOME, "config.toml");
-      const original = `${key} = 2026-01-01\n`;
+      const config =
+        agent === "amp"
+          ? join(env.HOME, ".config", "amp", "settings.json")
+          : join(env.CODEX_HOME, "config.toml");
+      await mkdir(dirname(config), { recursive: true });
+      const original = Buffer.from(text, "latin1");
       await writeFile(config, original);
-      const result = await run("mcp", "add", "--agent=codex");
+      const result = await run("mcp", "add", "--agent=" + agent);
       expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("Invalid Codex MCP");
-      expect(await readFile(config, "utf8")).toBe(original);
+      expect(result.stderr).toContain(message);
+      expect(await readFile(config)).toEqual(original);
     },
   );
 

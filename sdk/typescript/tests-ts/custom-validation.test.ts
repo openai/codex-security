@@ -635,8 +635,6 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -660,11 +658,15 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
-    const workbench = (args: readonly string[], input?: string) =>
+    const workbench = (
+      args: readonly string[],
+      input?: string,
+      instructionRoot?: string,
+    ) =>
       runWorkbench(
         {
-          python: python!,
           pluginRoot: PLUGIN_ROOT,
+          instructionRoot,
           environment: {
             PATH: process.env["PATH"],
             CODEX_SECURITY_STATE_DIR: stateDir,
@@ -700,7 +702,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {
@@ -737,9 +738,9 @@ describe("custom validation", () => {
             };
           },
         }),
-        runWorkbench: async (_options, args, input) => {
+        runWorkbench: async (options, args, input) => {
           commands.push(args[0]!);
-          const value = await workbench(args, input);
+          const value = await workbench(args, input, options.instructionRoot);
           if (args[0] === "register-cli-scan") scanId = String(value["scanId"]);
           if (args[0] === "get-scan-feedback")
             value["falsePositives"] = feedback;
@@ -982,7 +983,8 @@ describe("custom validation", () => {
 
   test("completes empty discovery without a validation turn", async () => {
     await using f = await validationScan({ count: 0 });
-    const completed = await f.run();
+    const completed = await f.run({ chaining: false });
+    expect(completed.manifest.scan.producer.instructionDigests).toHaveLength(1);
     expect(f.turns).toHaveLength(1);
     expect(await f.receipt()).toMatchObject({
       status: "complete",
@@ -1075,6 +1077,18 @@ describe("custom validation", () => {
       "must not be empty",
     );
     await client.close();
+  });
+
+  test("custom discovery records the digest of the workflow it reads", async () => {
+    const { sourceDigests } = await customDiscoveryPrompt(
+      PLUGIN_ROOT,
+      "security-scan",
+      true,
+    );
+    const source = "references/core-scan.md";
+    expect(sourceDigests[source]).toBe(
+      sha256(await readFile(join(PLUGIN_ROOT, source))),
+    );
   });
 
   test("a changed diff workflow requires a compatible SDK", async () => {

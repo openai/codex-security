@@ -1,3 +1,9 @@
+import {
+  WORKER_DRAFT_TOOL,
+  effectiveWriterSettings,
+  readWriterModel,
+  type WriterUnavailable,
+} from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { asRecord as record } from "../record.js";
@@ -9,7 +15,15 @@ import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
-import { isPermissionProfileFallbackWarning } from "../../../scripts/codex_profile.mjs";
+import {
+  isPermissionProfileFallbackWarning,
+  profileConfigOverrides,
+} from "../../../scripts/codex_profile.mjs";
+
+export {
+  createTemporaryProfile,
+  takePrivateProfile,
+} from "./private-profile.js";
 
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
@@ -34,6 +48,14 @@ export interface DeepScanPermissionProfilePreflightOptions {
   readonly allowOpenAiApiKeyFallback?: boolean;
   /** The injected profile before app-server expands omitted options to null. */
   readonly expectedProfile: Readonly<Record<string, unknown>>;
+  /** Only the Deep Scan executor can apply managed approval settings to exec. */
+  readonly worker?: { model?: string };
+  /** Only discovery workers with a coordinator-bound result directory need this tool. */
+  readonly artifactWriter?: {
+    registration: JsonRecord;
+    profileSettings?: JsonRecord;
+    verifyExecutable: () => Promise<void>;
+  };
   readonly signal: AbortSignal;
   /** Internal SDK helper context changes the wrapper-owned subject label. */
   readonly context?: "helper";
@@ -104,16 +126,10 @@ export async function readDeepScanRuntimeConfig(
     }
     if (!inspect) return config;
     return inspect(config, async (serverName) => {
-      const result = await client
-        .request("mcpServerStatus/list", {
-          serverName,
-          detail: "toolsAndAuthOnly",
-        })
+      const match = await client
+        .mcpServerStatus(serverName)
         .catch(() => undefined);
       options.signal.throwIfAborted();
-      const match = Array.isArray(result?.data)
-        ? result.data.map(record).find((entry) => entry?.name === serverName)
-        : undefined;
       const tools = record(match?.tools);
       // Native status applies tool filters before it returns the catalog.
       return (
@@ -160,6 +176,9 @@ export async function workerTurnWasRefused(
     return (
       error.codexErrorInfo === "cyberPolicy" ||
       error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "inferenceHookDenied" ||
+      // Native token refresh failed. A generic HTTP 401 has httpConnectionFailed.
+      error.codexErrorInfo === "unauthorized" ||
       error.codexErrorInfo === "misalignmentPolicyViolation"
     );
   });
@@ -283,6 +302,8 @@ async function readParentRollout(
   await outcome;
   const program = context?.cyber_access_program;
   return {
+    // Only a matching turn can tell us the host left selection to the server.
+    useServerDefault: context !== undefined && program == null,
     cyberAccessProgram:
       typeof program === "string" ? (program as CyberAccessProgram) : undefined,
     readRefusal: watchRefusal ? () => (outcome ??= refresh()) : undefined,
@@ -372,11 +393,19 @@ export async function prepareCliDeepScanSession(
  */
 export async function preflightDeepScanWorkerPermissionProfile(
   options: DeepScanPermissionProfilePreflightOptions,
-): Promise<{ useOpenAiApiKey: boolean; mcpServerNames: string[] }> {
-  return withPreflightClient(options, async (client) => {
+): Promise<{
+  useOpenAiApiKey: boolean;
+  hasDaybreakSetting: boolean;
+  mcpServerNames: string[];
+  writerUnavailable?: WriterUnavailable;
+  approvals?: WorkerApprovals;
+}> {
+  const writer = options.artifactWriter;
+  const probe = writer ? withWriter(options, writer.registration) : options;
+  return withPreflightClient(probe, async (client) => {
     const configResponse = await client.request("config/read", {
       cwd: options.cwd,
-      includeLayers: false,
+      includeLayers: !!writer,
     });
     if (!(await client.workerProfileAllowed(options.cwd))) {
       const requirements =
@@ -386,24 +415,148 @@ export async function preflightDeepScanWorkerPermissionProfile(
         : managedPolicyRejectedError(options.context);
     }
     const config = verifiedWorkerConfig(options, configResponse);
-    const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
-    if (
-      !options.allowOpenAiApiKeyFallback ||
-      config.forced_login_method === "chatgpt"
-    ) {
-      return { useOpenAiApiKey: false, mcpServerNames };
-    }
-    // Reuse Codex's selected credential store, including keyring, instead of
-    // interpreting auth.json here. Custom provider auth is loaded privately by exec.
-    const account = await client.request("account/read", {
-      refreshToken: false,
-    });
+    const model =
+      options.worker?.model ||
+      (typeof config.model === "string" ? config.model : undefined);
+    const approvals =
+      options.worker &&
+      workerApprovals(
+        await client.request("configRequirements/read"),
+        config.approvals_reviewer,
+        model,
+      );
+    const writerUnavailable = await checkWorkerWriter(
+      client,
+      options,
+      configResponse,
+      model,
+    );
+    // Let Codex check its selected credential store, including the keyring.
+    const account =
+      !writerUnavailable &&
+      options.allowOpenAiApiKeyFallback &&
+      config.forced_login_method !== "chatgpt"
+        ? await client.request("account/read", { refreshToken: false })
+        : undefined;
     return {
-      mcpServerNames,
+      approvals,
+      hasDaybreakSetting:
+        config.daybreak != null ||
+        record(config.features)?.cli_daybreak != null,
+      mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
+      writerUnavailable,
       useOpenAiApiKey:
-        account.requiresOpenaiAuth === true && account.account === null,
+        account?.requiresOpenaiAuth === true && account.account === null,
     };
   });
+}
+
+type WorkerApprovals =
+  | { approval_policy: "never"; approvals_reviewer?: unknown }
+  | { approval_policy: "on-request"; approvals_reviewer: "user" };
+
+function requirementList(value: unknown): unknown[] | undefined {
+  if (value == null) return;
+  if (!Array.isArray(value)) throw malformedPreflightError();
+  return value;
+}
+
+function workerApprovals(
+  response: JsonRecord,
+  reviewer: unknown,
+  model: string | undefined,
+): WorkerApprovals {
+  // config/read can echo the requested settings before Codex applies requirements.
+  const requirements = record(response.requirements);
+  if (!requirements && response.requirements !== null)
+    throw malformedPreflightError();
+  const policies = requirementList(requirements?.allowedApprovalPolicies);
+  const reviewers = requirementList(requirements?.allowedApprovalsReviewers);
+  const requiredModels = requirementList(
+    record(requirements?.autoReview)?.requiredOnModels,
+  );
+  if (!policies || policies.includes("never")) {
+    if (reviewers?.length && !reviewers.includes(reviewer))
+      return { approval_policy: "never", approvals_reviewer: reviewers[0] };
+    return { approval_policy: "never" };
+  }
+
+  // Non-interactive exec denies user requests. Pin that reviewer even on resume.
+  // Native auto-review rules match the model without its provider prefix.
+  const modelAllowsUser =
+    !requiredModels?.length ||
+    (model && !requiredModels.includes(model.replace(/^[\w-]+\//u, "")));
+  if (
+    policies.includes("on-request") &&
+    (reviewers == null || reviewers.includes("user")) &&
+    modelAllowsUser
+  )
+    return { approval_policy: "on-request", approvals_reviewer: "user" };
+  throw new DeepScanNonRetryableError(
+    "Deep Scan cannot start a read-only worker under the managed approval settings. " +
+      'Workers need approval_policy="never" or "on-request" with approvals_reviewer="user" so execution cannot approve extra permissions. ' +
+      `Allowed policies: ${JSON.stringify(policies)}. ` +
+      (reviewers ? `Allowed reviewers: ${JSON.stringify(reviewers)}. ` : "") +
+      (modelAllowsUser
+        ? ""
+        : "Could not confirm that the model permits user review. ") +
+      "Ask your Codex administrator to review these settings or use a Standard scan.",
+  );
+}
+
+function withWriter(
+  options: RuntimeConfigReadOptions,
+  registration: JsonRecord,
+) {
+  const mcp_servers = { cs_artifacts: registration };
+  return {
+    ...options,
+    configOverrides: [
+      ...options.configOverrides,
+      ...profileConfigOverrides({ mcp_servers }),
+    ],
+  };
+}
+
+async function checkWorkerWriter(
+  client: AppServerPreflightClient,
+  options: DeepScanPermissionProfilePreflightOptions,
+  response: JsonRecord,
+  model: string | undefined,
+) {
+  const writer = options.artifactWriter;
+  if (!writer) return;
+  options.signal.throwIfAborted();
+  const { filters, unavailable } = await effectiveWriterSettings(
+    response,
+    writer.profileSettings,
+    () => readWriterModel(options, model),
+  );
+  if (unavailable) return unavailable;
+  if (!Object.keys(filters).length) return checkWriterCatalog(client);
+
+  // Threadless status uses global config. Replay scoped filters only for the probe.
+  await writer.verifyExecutable();
+  return withPreflightClient(
+    withWriter(options, { ...writer.registration, ...filters }),
+    checkWriterCatalog,
+  );
+}
+
+async function checkWriterCatalog(
+  client: AppServerPreflightClient,
+): Promise<WriterUnavailable | undefined> {
+  const writer = await client.mcpServerStatus("cs_artifacts");
+  if (typeof writer?.toolsError === "string")
+    throw new Error(
+      `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
+    );
+  const tools = record(writer?.tools);
+  if (writer && !tools)
+    throw new Error("Codex returned an invalid cs_artifacts tool catalog.");
+  return tools && Object.hasOwn(tools, WORKER_DRAFT_TOOL)
+    ? undefined
+    : "missing";
 }
 
 export async function withPreflightClient<T>(
@@ -518,6 +671,18 @@ class AppServerPreflightClient {
     });
     if (this.terminalError) throw this.terminalError;
     this.write({ jsonrpc: "2.0", method: "initialized", params: {} });
+  }
+
+  async mcpServerStatus(serverName: string): Promise<JsonRecord | undefined> {
+    const result = await this.request("mcpServerStatus/list", {
+      serverName,
+      detail: "toolsAndAuthOnly",
+    });
+    // Confirm availability before cleanup, which can outlast the discovery deadline.
+    this.options.signal.throwIfAborted();
+    if (!Array.isArray(result.data))
+      throw malformedPreflightError(this.options.context);
+    return result.data.map(record).find((entry) => entry?.name === serverName);
   }
 
   async workerProfileAllowed(cwd: string): Promise<boolean> {
@@ -897,25 +1062,38 @@ function codexExecutableFailureMessage(
   return `${executableFailurePrefix(options)} ${detail}. Check that the named executable runs with --version, and check CODEX_CLI_PATH/PATH, then retry. ${subject(context)} did not run.`;
 }
 
-/**
- * Recognize the precise late startup warning emitted when requirements reject
- * the selected Deep Scan profile. This is defense in depth for the accepted
- * preflight-to-exec race: stopping and discarding output cannot undo work that
- * the runtime may already have started under the fallback profile.
- */
+/** Stop on a late policy change before accepting output. This cannot undo
+ * work that may already have started under the fallback profile. */
 export function deepScanPermissionProfileFallbackError(
   message: unknown,
+  approvals?: WorkerApprovals,
 ): DeepScanNonRetryableError | undefined {
-  if (typeof message !== "string") return undefined;
+  if (typeof message !== "string") return;
   if (
-    !isPermissionProfileFallbackWarning(
+    isPermissionProfileFallbackWarning(
       message,
       DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
     )
   )
-    return undefined;
+    return new DeepScanNonRetryableError(
+      `Deep Scan stopped a worker because organization policy rejected the required \`${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}\` permission profile after the turn started. The worker was stopped and its results were discarded. Ask your Codex administrator to define this read-only stub in a normal config layer:\n\n[permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}]\nextends = ":read-only"\n\nand add this entry to your existing allowlist in requirements.toml:\n\n[allowed_permission_profiles]\n${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID} = true\n${message}`,
+    );
+  if (!approvals) return;
+  const fallback =
+    /^Configured value for `(approval_policy|approvals_reviewer)` is disallowed by requirements; falling back to required value (.+?)\. Details: /u.exec(
+      message,
+    );
+  if (!fallback) return;
+  const [, field, value] = fallback;
+  if (field === "approval_policy" && value === "Never") return;
+  if (
+    field === "approvals_reviewer" &&
+    (approvals.approval_policy === "never" || value === "User")
+  )
+    return;
   return new DeepScanNonRetryableError(
-    `Deep Scan stopped a worker because organization policy rejected the required \`${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}\` permission profile after the turn started. The worker was stopped and its results were discarded. Ask your Codex administrator to define this read-only stub in a normal config layer:\n\n[permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}]\nextends = ":read-only"\n\nand add this entry to your existing allowlist in requirements.toml:\n\n[allowed_permission_profiles]\n${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID} = true\n${message}`,
+    "Deep Scan stopped a worker and discarded its results because managed approval settings changed after preflight. Check the approval policy and reviewer with your Codex administrator.\n" +
+      message,
   );
 }
 

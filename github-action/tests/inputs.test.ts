@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
 
 const parse = (values: Record<string, string> = {}) => parseInputs(key => values[key] ?? '', '/checkout');
-const argsFor = (values: Record<string, string>) => scanArguments(parse(values), {repository:'/checkout'}, '/results');
+const argsFor = (values: Record<string, string>) => scanArguments(parse(values), {repository:'/checkout', scannedSha:'head-sha'}, '/results');
 
 test('defaults request a verbose, report-only repository scan', () => {
   const input = parse();
@@ -29,7 +29,7 @@ test('provider and dry-run select authentication independently', () => {
     ['openrouter', 'false', 'api-key'],
     ['amazon-bedrock', 'false', 'auto'],
     ['fireworks', 'true', 'auto'],
-  ]) {
+  ] as const) {
     const args = argsFor({provider, 'dry-run':dryRun, model:'  '});
     assert.equal(args[args.indexOf('--provider') + 1], provider);
     assert.equal(args[args.indexOf('--auth') + 1], auth);
@@ -109,7 +109,7 @@ test('diff arguments use the verified checkout and resolved comparison revisions
   const input = parse({repository:'component', scope:'diff', 'diff-base':'main'});
   assert.equal(input.repository, 'component');
   assert.equal(input.diffBase, 'main');
-  const args = scanArguments(input, {repository:'/checkout/component', diffBase:'base-sha', diffHead:'head-sha'}, '/results');
+  const args = scanArguments(input, {repository:'/checkout/component', diffBase:'base-sha', scannedSha:'head-sha'}, '/results');
   assert.equal(args[1], '/checkout/component');
   assert.equal(args[args.indexOf('--diff') + 1], 'base-sha');
   assert.equal(args[args.indexOf('--head') + 1], 'head-sha');

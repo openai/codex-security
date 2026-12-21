@@ -33,19 +33,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - &setup-release-firewall
-        name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
-        with:
-          mode: firewall-free
-          firewall-version: "1.15.4"
-
       - &setup-release-node
         name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.13.0"
+          node-version: "22.22.2"
           package-manager-cache: false
+
+      - &setup-release-firewall
+        name: Set up Socket Firewall
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
 
       - &activate-release-firewall
         name: Activate Socket Firewall
@@ -137,11 +136,12 @@ jobs:
     env: *release-environment
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      paired: ${{ steps.upload-daybreak.outcome == 'success' }}
+      daybreak-artifact-id: ${{ steps.upload-daybreak.outputs.artifact-id }}
       mode: ${{ needs.eligibility.outputs.mode }}
       version: ${{ needs.eligibility.outputs.version }}
     steps:
       - *checkout-release
-      - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
       - &setup-release-bun
@@ -156,6 +156,7 @@ jobs:
         shell: bash
         run: corepack enable && corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
 
+      - *setup-release-firewall
       - &install-release-dependencies
         name: Install dependencies
         run: |
@@ -192,7 +193,11 @@ jobs:
         shell: bash
         env:
           CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
-        run: pnpm run check:package ../../dist/*.tgz
+          PACK_DAYBREAK: &pack-daybreak ${{ vars.PUBLISH_DAYBREAK == 'true' && needs.eligibility.outputs.mode == 'publish' }}
+        run: |
+          args=()
+          if [[ "$PACK_DAYBREAK" == true ]]; then args=(--pack-daybreak ../../dist/daybreak); fi
+          pnpm run check:package "${args[@]}" ../../dist/*.tgz
 
       - name: Recover the published npm release archive
         if: needs.eligibility.outputs.mode == 'recover'
@@ -252,8 +257,36 @@ jobs:
           "$consumer/node_modules/.bin/cs" --version
           "$consumer/node_modules/.bin/cs" --help
 
+      - name: Set up Action Node.js runtime
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # The new Node installation changes PATH. Refresh the package manager shims.
+      - *setup-release-firewall
       - name: Check Action against the release candidate
         uses: ./.github/actions/check-action-candidate
+
+      # Only new releases can opt in. Historical recovery stays on its original package.
+      - name: Verify Daybreak and side-by-side installation
+        if: *pack-daybreak
+        shell: bash
+        env:
+          CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
+        run: |
+          node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz plugins/codex-security/plugin-files.json
+          node sdk/typescript/scripts/smoke-daybreak.mjs --audit dist/*.tgz dist/daybreak/*.tgz
+
+      - name: Upload verified Daybreak package
+        if: *pack-daybreak
+        id: upload-daybreak
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daybreak-release-tarball
+          path: dist/daybreak/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
       - name: Upload verified package
         id: upload
@@ -278,11 +311,11 @@ jobs:
         suite: [1, 2, 3, mcp]
     steps:
       - *checkout-release
-      - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
       - *setup-release-bun
       - *setup-release-pnpm
+      - *setup-release-firewall
       - *install-release-dependencies
       - *install-release-ripgrep
       - name: Build the plugin for TypeScript tests
@@ -315,14 +348,18 @@ jobs:
   macos-review-items:
     name: release tests / packaged macOS review items
     needs: verify
-    if: >-
-      !cancelled() && needs.verify.result == 'success' &&
-      needs.verify.outputs.mode == 'publish' && needs.verify.outputs.artifact-id != ''
+    if: needs.verify.outputs.mode == 'publish'
     runs-on: macos-15
     permissions:
       contents: read
     steps:
       - *checkout-release
+      # An empty ID downloads every artifact and a comma-separated list merges packages.
+      - &require-verified-package
+        name: Require the verified package ID
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
+        run: &check-package-id '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - &download-verified-package
         name: Download verified package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -337,12 +374,8 @@ jobs:
 
   publish:
     needs: [verify, test, macos-review-items]
-    if: >-
-      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.artifact-id != '' &&
-      needs.test.result == 'success' &&
-      ((needs.verify.outputs.mode == 'publish' && needs.macos-review-items.result == 'success') ||
-       (needs.verify.outputs.mode == 'recover' && needs.macos-review-items.result == 'skipped'))
-    name: ${{ needs.verify.outputs.mode == 'recover' && 'Verify existing npm release' || 'Publish npm and container images' }}
+    if: needs.verify.outputs.mode == 'publish'
+    name: Publish npm and container images
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -350,78 +383,103 @@ jobs:
       id-token: write
 
     steps:
-      - name: Checkout release verification source
+      - &checkout-npm-source
+        name: Checkout release verification source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Set up release npm
+      - &setup-release-npm
+        name: Set up release npm
         uses: ./.github/actions/setup-release-npm
 
+      - *require-verified-package
       - *download-verified-package
 
-      - name: Verify recovered npm release provenance
-        if: needs.verify.outputs.mode == 'recover'
+      # Publish Daybreak first. If the second publish fails, the original tag
+      # remains eligible for publication and Daybreak can be verified on retry.
+      - name: Require the verified Daybreak package ID
+        if: &with-daybreak needs.verify.outputs.paired == 'true'
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.daybreak-artifact-id }}
+        run: *check-package-id
+
+      - name: Download verified Daybreak package
+        if: *with-daybreak
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.daybreak-artifact-id }}
+          path: dist/daybreak
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Check Daybreak publication history
+        id: daybreak
+        if: *with-daybreak
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          # A 0.0.0 bootstrap prerelease may have no latest tag.
+          versions="$(npm view '@openai/daybreak@>=0.0.0-0' version --json --prefer-online --registry=https://registry.npmjs.org/)"
+          versions="$(jq -ce 'if type == "string" then [.] else . end | select(length > 0)' <<< "$versions")"
+          mode="$(node sdk/typescript/scripts/release-automation.mjs release-mode "$RELEASE_VERSION" <<< "$versions")"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-          release_version="$RELEASE_VERSION"
-          archives=(dist/*.tgz)
-          if (( ${#archives[@]} != 1 )); then
-            echo "Expected exactly one recovered npm release tarball." >&2
-            exit 1
-          fi
-          archive="${archives[0]}"
+      - name: Revalidate protected tag for Daybreak
+        if: &new-daybreak steps.daybreak.outputs.mode == 'publish'
+        uses: $/.github/actions/revalidate-release-tag
 
-          metadata="$(
-            npm view "@openai/codex-security@$release_version" \
-              name version gitHead dist.integrity dist.attestations \
-              --json \
-              --registry=https://registry.npmjs.org/
-          )"
-          printf '%s\n' "$metadata" |
-            node sdk/typescript/scripts/release-automation.mjs \
-              verify-publication "$archive" "$release_version" "$GITHUB_SHA"
+      - name: Publish Daybreak using trusted publishing
+        if: *new-daybreak
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: npm publish "./dist/daybreak/openai-daybreak-$RELEASE_VERSION.tgz" --provenance --access public --tag latest
 
-          consumer="$(mktemp -d)"
-          trap 'rm -rf "$consumer"' EXIT
-          npm install \
-            --prefix "$consumer" \
-            --ignore-scripts \
-            --omit=optional \
-            --no-audit \
-            --no-fund \
-            --registry=https://registry.npmjs.org/ \
-            "@openai/codex-security@$release_version"
-          npm audit signatures \
-            --prefix "$consumer" \
-            --registry=https://registry.npmjs.org/ \
-            --json \
-            --include-attestations |
-            node sdk/typescript/scripts/release-automation.mjs \
-              verify-recovered-provenance \
-              "$archive" \
-              "$release_version" \
-              "$GITHUB_SHA" \
-              "$GITHUB_REPOSITORY"
+      - name: Verify Daybreak publication and provenance
+        if: *with-daybreak
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_MODE: ${{ steps.daybreak.outputs.mode }}
+        run: bash .github/scripts/verify-npm-release.sh daybreak "$RELEASE_MODE" dist/daybreak/*.tgz
 
       - name: Revalidate protected release tag
-        if: needs.verify.outputs.mode == 'publish'
         uses: $/.github/actions/revalidate-release-tag
 
       - name: Publish to npm using trusted publishing
-        if: needs.verify.outputs.mode == 'publish'
         run: npm publish ./dist/*.tgz --provenance --access public --tag latest
 
+  recover:
+    needs: [verify, test]
+    if: needs.verify.outputs.mode == 'recover'
+    name: Verify existing npm release
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+
+    steps:
+      - *checkout-npm-source
+      - *setup-release-npm
+      - *require-verified-package
+      - *download-verified-package
+
+      - name: Verify recovered npm release provenance
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: bash .github/scripts/verify-npm-release.sh codex-security recover dist/*.tgz
+
   dispatch-github-release:
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: >-
+      !cancelled() &&
+      ((needs.publish.result == 'success' && needs.recover.result == 'skipped') ||
+       (needs.publish.result == 'skipped' && needs.recover.result == 'success'))
     name: dispatch GitHub release
-    needs: publish
+    needs: [publish, recover]
     runs-on: ubuntu-latest
     permissions:
       actions: write

@@ -3,7 +3,7 @@ import { nonblank, pathText, text } from "./threat-model-format.js";
 import { threatModelSchemas } from "./threat-model-schema.js";
 import * as z from "zod/v4";
 
-const sections = [
+export const sections = [
   ["Assets", "assets"],
   ["Trust Boundaries", "trustBoundaries"],
   ["Attacker Capabilities", "attackerCapabilities"],
@@ -45,7 +45,7 @@ function markdownContent(model: Record<string, unknown>): string | undefined {
 // Match report_projection._escape_block_marker, including padded legacy fields.
 const blockMarker =
   /^[ \t\r\n]*(?:#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)])[ \t\r\n]*$/u;
-function escapeMarker(value: string): string {
+export function escapeMarker(value: string): string {
   return blockMarker.test(value)
     ? value.replace(/[^0-9 \t\r\n]/u, "\\$&")
     : value;
@@ -128,7 +128,8 @@ function scopeLines(
   if (!isRecord(scope) || !isPathList(scope.includePaths))
     return [`- ${label}: not recorded`];
   const { includePaths, excludePaths } = scope;
-  const paths = (items: string[]) => items.map(pathText).join(", ") || "none";
+  const paths = (items: string[]) =>
+    items.map((value) => pathText(value)).join(", ") || "none";
   const lines = [`- ${label}: ${paths(includePaths)}`];
   if (isPathList(excludePaths) && excludePaths.length)
     lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);

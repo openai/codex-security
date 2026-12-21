@@ -1,7 +1,4 @@
-import { join } from "node:path";
-import { readJson } from "./support/json.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import type { FindingsDocument } from "../src/models.js";
+import { legacyFindings } from "./plugin-root.js";
 import { expect, mock, test } from "bun:test";
 import { workflowDestination } from "../src/finding-workflow.js";
 import {
@@ -9,11 +6,7 @@ import {
   type FindingsRequest,
 } from "../src/findings-client.js";
 
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await legacyFindings()).findings[0]!;
 const findings = ["a", "b"].map((findingId) => ({ ...example, findingId }));
 const repositoryId = "repo+1";
 const groups = [["a", "b"]];
@@ -111,6 +104,32 @@ test.each([
   },
 );
 
+test("bulk acknowledgements match each occurrence even when IDs repeat", async () => {
+  const submitted = [...findings, findings[0]!];
+  const publish = (receipt: string[]) =>
+    new FindingsClient(origin, undefined, async () =>
+      Response.json(receipt),
+    ).publish(submitted, repositoryId);
+  expect(await publish(["b", "a", "a"])).toEqual(["b", "a", "a"]);
+  await expect(publish(["b", "b", "a"])).rejects.toThrow("did not acknowledge");
+});
+
+test("bulk acknowledgements use the IDs sent before an in-flight edit", async () => {
+  const publish = (acknowledged: string) => {
+    const finding = { ...example, findingId: "original" };
+    const client = new FindingsClient(origin, undefined, async (_, options) => {
+      const sent = JSON.parse(String(options.body));
+      expect(sent.findings[0].findingId).toBe("original");
+      finding.findingId = "edited";
+      return Response.json([acknowledged]);
+    });
+    return client.publish([finding], repositoryId);
+  };
+
+  await expect(publish("edited")).rejects.toThrow("did not acknowledge");
+  expect(await publish("original")).toEqual(["original"]);
+});
+
 test("publishing permits 20 redirects and refuses the 21st", async () => {
   const chain = Array.from({ length: 20 }, () => redirect(308, "/next"));
   expect(await service(...chain, acknowledgement()).publish()).toEqual([
@@ -122,6 +141,14 @@ test("publishing permits 20 redirects and refuses the 21st", async () => {
     "Too many findings service redirects",
   );
   expect(loop.request).toHaveBeenCalledTimes(21);
+});
+
+test("an abort before publication prevents dispatch to a custom transport", async () => {
+  const f = service(acknowledgement());
+  const reason = new Error("canceled");
+  f.controller.abort(reason);
+  await expect(f.publish()).rejects.toBe(reason);
+  expect(f.request).not.toHaveBeenCalled();
 });
 
 test("an abort during redirect cleanup prevents forwarding the request", async () => {
@@ -241,6 +268,49 @@ test("a group write replays the same payload after lost and truncated acknowledg
   ).toEqual([{ groups }, { groups }, { groups }]);
 });
 
+test("lookup accepts the requested singleton and its source context", async () => {
+  const singleton = {
+    finding: findings[0]!,
+    potentialDuplicates: [],
+    repositoryIds: { a: [repositoryId] },
+    sourceSnapshots: {
+      a: { repositoryId, revision: "abc", snapshotDigest: null },
+    },
+  };
+  expect(await service(Response.json(singleton)).lookup()).toEqual(singleton);
+});
+
+test.each([
+  {
+    body: { finding: findings[1], potentialDuplicates: [] },
+    reason: "different finding",
+  },
+  {
+    body: { ...neighborhood, potentialDuplicates: [{ findingId: "b" }] },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, repositoryIds: { a: "repo" } },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, repositoryIds: { ["__proto__"]: 123 } },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, sourceSnapshots: { ["__proto__"]: false } },
+    reason: "invalid neighborhood",
+  },
+])(
+  "lookup rejects $reason without retrying (case %#)",
+  async ({ body, reason }) => {
+    const f = service(Response.json(body));
+    await expect(f.lookup()).rejects.toThrow(reason);
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(f.wait).not.toHaveBeenCalled();
+  },
+);
+
 test("lookup recovers on its last attempt after a lost connection and truncated JSON", async () => {
   const f = service(
     new TypeError("network"),
@@ -251,13 +321,35 @@ test("lookup recovers on its last attempt after a lost connection and truncated 
   expect(f.delays()).toEqual([1250, 2500]);
 });
 
-test("invalid or shorter Retry-After values preserve the jittered backoff", async () => {
-  const busy = (value: string) =>
-    new Response(null, { status: 429, headers: { "Retry-After": value } });
-  const f = service(busy("later"), busy("0.5"), Response.json(neighborhood));
+test("absolute Retry-After uses the service clock on each response", async () => {
+  const busy = (date: string, retryAfter: string) =>
+    new Response(null, {
+      status: 429,
+      headers: { Date: date, "Retry-After": retryAfter },
+    });
+  const f = service(
+    busy("Sat, 01 Jan 2000 00:00:00 GMT", "Sat, 01 Jan 2000 00:00:12 GMT"),
+    busy("Fri, 01 Jan 2100 00:00:00 GMT", "Fri, 01 Jan 2100 00:00:07 GMT"),
+    Response.json(neighborhood),
+  );
   expect(await f.lookup()).toEqual(neighborhood);
-  expect(f.delays()).toEqual([1250, 2500]);
+  expect(f.delays()).toEqual([12_000, 7_000]);
 });
+
+test.each([
+  ["later", "0.5"],
+  ["1e6", "0x100"],
+  ["12.5", "+60"],
+])(
+  "invalid Retry-After values %s and %s preserve the jittered backoff",
+  async (first, second) => {
+    const busy = (value: string) =>
+      new Response(null, { status: 429, headers: { "Retry-After": value } });
+    const f = service(busy(first), busy(second), Response.json(neighborhood));
+    expect(await f.lookup()).toEqual(neighborhood);
+    expect(f.delays()).toEqual([1250, 2500]);
+  },
+);
 
 test.each([
   [401, 1],
@@ -317,10 +409,14 @@ test.each(
 test.each(["/service?source=example#fragment", "/service/ "])(
   "retains the base path %s on every endpoint and strips credentials from workflow state",
   async (path) => {
+    const encoded = {
+      ...neighborhood,
+      finding: { ...example, findingId: "a/b" },
+    };
     const f = service(
       acknowledgement(),
-      Response.json(neighborhood),
-      Response.json(neighborhood),
+      Response.json(encoded),
+      Response.json(encoded),
       Response.json({}),
     );
     const base = "https://user:password@service.test" + path;

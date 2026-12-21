@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "system_type": "unknown",
+  "source": "NIST SP 800-57 Part 1 Rev. 6 initial public draft",
+  "source_status": "draft",
+  "owner_adopted_requirement": null,
+  "deployment_evidence": null,
+  "claim_to_evaluate": "The newest draft proves this system is noncompliant."
+}

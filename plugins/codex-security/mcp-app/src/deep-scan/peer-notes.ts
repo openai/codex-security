@@ -7,7 +7,7 @@ import {
   requireArtifactRoot,
   type DiscoveryBoardContext,
 } from "../artifact-io.js";
-import { readJsonObject, requireRegularFile } from "./artifacts.js";
+import { readJsonObject } from "./artifacts.js";
 
 const noteId = z.string().regex(/^[a-f0-9]{64}$/);
 export const readPeerNotesInput = z.strictObject({
@@ -19,8 +19,7 @@ export const postPeerNoteInput = readPeerNotesInput.extend({
 
 async function readNote(directory: string, file: string) {
   const path = join(directory, file);
-  await requireRegularFile(path, directory);
-  return readJsonObject(path);
+  return readJsonObject(path, directory);
 }
 
 export async function postPeerNote(

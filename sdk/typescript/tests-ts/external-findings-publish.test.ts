@@ -1,3 +1,4 @@
+import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
   createPublicationFixture,
@@ -32,18 +33,12 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
 import { expect, spyOn, test, mock } from "bun:test";
 import {
@@ -273,12 +268,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   );
   const parsed = await readVendorFindings(f.file);
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
@@ -379,6 +371,22 @@ for (const [provider, report, expected] of [
   });
 }
 
+test("Dependabot checks projected repository paths before case folding", async () => {
+  const f = await hostedFixture(
+    "github",
+    [githubDependabotAlert(17, "example/kit")],
+    "https://github.com/example/kit",
+  );
+  const rows = await readGitHubFindings(f.file);
+  const repository = { url: "https://github.com/example/Kit" };
+  rows.findings[0]!.evidence.details = { kind: "sast", repository };
+  await expect(f.prepareNormalized(rows)).rejects.toThrow(
+    "does not match the selected Cloud repository",
+  );
+  repository.url = "https://github.com/Example/Kit";
+  expect((await f.prepareNormalized(rows)).preview.requests).toHaveLength(1);
+});
+
 test("Dependabot authenticates the alert ID and URL when projecting evidence", async () => {
   const f = await hostedFixture("github", [dependabot], otherRepository);
   const alert = (await readGitHubFindings(f.file)).findings[0]!;
@@ -390,18 +398,22 @@ test("Dependabot authenticates the alert ID and URL when projecting evidence", a
   alert.source_finding_id = id;
   alert.evidence.url = githubDependabotAlert(2).html_url;
   await expect(select()).rejects.toThrow(/alert URL/i);
-  alert.evidence.url = dependabot.html_url;
-
   delete alert.evidence.source_data;
+  alert.evidence.url = dependabot.url.replace("project", "%70roject");
   await expect(select()).rejects.toThrow(/does not match/i);
   f.state.repositoryUrl = exampleRepository;
   expect((await select()).preview.requests).toHaveLength(1);
+
+  alert.source_finding_id = "alert-1";
+  f.state.repositoryUrl = otherRepository;
+  alert.evidence.url = dependabot.url + "/?page=1";
+  await expect(select()).rejects.toThrow(/does not match/i);
+  alert.evidence.url = dependabot.url.replace("https:", "http:");
+  await expect(select()).rejects.toThrow("HTTPS");
   alert.evidence.url = dependabot.url;
   alert.evidence.source_data = {
     security_vulnerability: dependabot.security_vulnerability,
   };
-  alert.source_finding_id = "alert-1";
-  f.state.repositoryUrl = otherRepository;
   await expect(select()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   f.state.repositoryUrl = exampleRepository;
@@ -814,10 +826,16 @@ test("an empty monitored Snyk capture finishes without an upload after catalog l
   const report = snykRestFixture("open-source");
   report.pages = [{ startingAfter: null, responseJson: '{"data":[]}' }];
   const f = await fixture(report, report.sourceRepositoryUrl);
-  expect(await runJson(f.commandFor("snyk"), f.cliDeps)).toMatchObject({
-    status: "empty",
-    published: false,
-  });
+  const explicit = f.commandFor("snyk");
+  const detected = [...explicit];
+  detected.splice(detected.indexOf("--provider"), 2);
+  for (const command of [explicit, detected]) {
+    expect(await runJson(command, f.cliDeps)).toMatchObject({
+      status: "empty",
+      published: false,
+      source: { provider: "snyk", source_key: options.sourceKey },
+    });
+  }
   expect(f.posts).toHaveLength(0);
 });
 
@@ -876,6 +894,82 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(count.meta.tokenCount).toBeGreaterThan(5);
   expect(count).not.toHaveProperty("data");
   expect(f.posts).toHaveLength(0);
+});
+
+test("normalized imports reject inconsistent counts and exclusion positions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const exclusion = {
+    position: 1,
+    source_finding_id: null,
+    reason: "Excluded row",
+  };
+  const valid = selectedRows(localFinding());
+  for (const [selection, error] of [
+    [{ ...valid, read: 0 }, "Every source record"],
+    [
+      { ...valid, read: 3, excluded: [exclusion, exclusion] },
+      "excluded position",
+    ],
+    [
+      { ...valid, read: 2, excluded: [{ ...exclusion, position: 3 }] },
+      "excluded position",
+    ],
+  ] satisfies [ExternalFindings, string][]) {
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(error);
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(error);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized imports check the serialized report and exclusions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const valid = selectedRows(localFinding());
+  const exclusion = {
+    position: 2,
+    source_finding_id: null,
+    reason: "Excluded",
+  };
+  for (const [fields, message] of [
+    [{ report: 42 }, "Report metadata"],
+    [{ excluded: [{ ...exclusion, reason: 42 }] }, "reason"],
+    [
+      { excluded: [{ ...exclusion, source_finding_id: false }] },
+      "source_finding_id",
+    ],
+    [{ excluded: "" }, "excluded"],
+  ] as const) {
+    const selection = {
+      ...valid,
+      toJSON: () => ({ ...valid, read: 2, ...fields }),
+    };
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(message);
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(message);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized Cloud publication requires a Cloud provider before authentication", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      {
+        ...options,
+        // @ts-expect-error A JavaScript caller can supply an unsupported provider.
+        provider: "invalid",
+      },
+      deps,
+    ),
+  ).rejects.toThrow("Unsupported Cloud import provider");
+  expect(deps.credentials).not.toHaveBeenCalled();
 });
 
 test("normalized SDK callers can distinguish an empty report from exclusions without authenticating", async () => {
@@ -1119,6 +1213,7 @@ async function privateUploadFixture<
     interruptUpload: true,
     recoverUpload: false,
     status: "completed",
+    retryAfter: "0",
     sourceCheckpoint: undefined as string | undefined,
   };
   const uploads: { id: string; bytes: string }[] = [];
@@ -1128,7 +1223,10 @@ async function privateUploadFixture<
     "import_" + hash("sha256", jobs.at(-1)!.request_id).slice(0, 32);
   const receipt = (status: string) =>
     Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
-      headers: { "Retry-After": "0" },
+      headers: {
+        Date: "Sat, 01 Jan 2000 00:00:00 GMT",
+        "Retry-After": inbox.retryAfter,
+      },
     });
   const fileId = "aifile_" + "a".repeat(32);
   const deps = {
@@ -1497,7 +1595,7 @@ test("an undefined optional Snyk context permits generic SDK evidence", async ()
   ).rejects.toThrow("Expected a versioned Snyk REST report context");
 });
 
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1511,17 +1609,12 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     },
   };
   const f = await hostedFixture("semgrep", report, capture.sourceRepositoryUrl);
-  const row = (await f.prepareFile()).preview.findings[0]!;
+  const initial = await f.prepareFile();
+  const row = initial.preview.findings[0]!;
   expect(row.evidence.source_data?.["finding"]).toMatchObject({
     id,
     issueType: "sca",
   });
-  f.state.repositoryUrl = "https://github.com/other/project";
-  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
-  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
-    /repository/iu,
-  );
-  f.state.repositoryUrl = capture.sourceRepositoryUrl;
   const missing = structuredClone(row);
   delete missing.evidence.source_data!["sourceRepositoryUrl"];
   await expect(f.prepareNormalized(selectedRows(missing))).rejects.toThrow(
@@ -1540,8 +1633,26 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     ),
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
-  const published = await (await f.prepareFile()).publish();
-  expect(published.verified).toBe(1);
+  await f.loseResponse(initial);
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
+    /repository/iu,
+  );
+  await f.verifyReplay(await f.prepareFile());
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
+});
+
+test("Guardian rows without a report header can replay their own approved request after a rename", async () => {
+  const report = await guardianCapture();
+  const f = await hostedFixture("semgrep", report, report.sourceRepositoryUrl);
+  const rows = selectedRows(
+    ...normalizeSemgrepFindings(report, {}, "cloud").findings,
+  );
+  const prepare = () => f.prepareNormalized(rows);
+  await f.loseResponse(await prepare());
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await f.verifyReplay(await prepare());
+  await expect(prepare()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
@@ -1829,7 +1940,7 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   const { semgrepPlatformScope, ...normalized } =
     normalizeSemgrepPlatformFindings(report, {}, "cloud");
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!, {
+  Object.assign(sarif.runs[0], {
     versionControlProvenance: [{ repositoryUri: url, branch: "other" }],
   });
   const findings = normalized.findings.concat(
@@ -1910,11 +2021,12 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   ).toBeUndefined();
   const other = "https://scm.example.test/Other/Project";
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, { versionControlProvenance: [{ repositoryUri: other }] });
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
   mixed.findings.push(...first.preview.findings);
+  mixed.read += first.preview.findings.length;
   await expect(f.prepareNormalized(mixed)).rejects.toThrow(/does not match/);
   const prepareSarif = (repositoryUri: string) => {
     mixed.findings[0]!.evidence.source_data!["runContext"] = {
@@ -1973,6 +2085,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
       source_data: { sourceRepositoryUrl: url.toLowerCase() },
     },
   });
+  strict.read++;
   await expect(f.prepareNormalized(strict)).rejects.toThrow(/does not match/);
   f.state.repositoryUrl = url.replace(
     "scm.example.test/",
@@ -3096,7 +3209,11 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   opaque.evidence.details = { kind: "sast", repository: { url: other } };
   await expect(
     f.prepareNormalized(
-      { ...prepared.preview, findings: [row, opaque] },
+      {
+        ...prepared.preview,
+        read: prepared.preview.read + 1,
+        findings: [row, opaque],
+      },
       inspectorOptions,
     ),
   ).rejects.toThrow(/typed-only.*does not match/i);
@@ -3578,8 +3695,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });
@@ -3724,6 +3840,20 @@ test("canceling before acquiring a new publication lock reports no saved work", 
       await readdir(join(f.root, "state", "external-finding-publications"))
     ).filter((name) => name.endsWith(".pending.json")),
   ).toEqual([]);
+});
+
+test("a saved severity string cannot admit findings by substring", async () => {
+  const f = await fixture();
+  await f.loseResponse(await f.prepareFile());
+  const path = await f.pendingPath();
+  const bytes = JSON.stringify({
+    ...JSON.parse(await readFile(path, "utf8")),
+    repositorySeverities: "not-high",
+  });
+  await writeFile(path, bytes);
+  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
+  expect(await readFile(path, "utf8")).toBe(bytes);
+  expect(f.posts).toHaveLength(1);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {
@@ -4035,6 +4165,14 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expect(submit(0)).rejects.toThrow("Slow down");
   const path = await f.pendingPath();
   const staged = await readFile(path, "utf8");
+  const completedPath = path.replace(/\.pending\.json$/, ".result.json");
+  const savedResult = await readFile(completedPath, "utf8");
+  await writeFile(
+    completedPath,
+    JSON.stringify({ ...completed, verified: "101" }),
+  );
+  expect((await publicationFailure(held)).result.status).toBe("interrupted");
+  await writeFile(completedPath, savedResult);
   expect(await held.publish()).toEqual(completed);
   expect(await readFile(path, "utf8")).toBe(staged);
   expect(f.posts).toHaveLength(4);
@@ -4102,12 +4240,7 @@ test.each(["write", "sync"])(
 
 test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", async () => {
   const f = await fixture();
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".import-parser-"));
-  cleanups.push(() => rm(bundle, { recursive: true, force: true }));
-  const invocation = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const invocation = await buildNodeModule("src/cli.ts");
   for (const prefix of ["", "{}\n"]) {
     await writeFile(f.file, prefix + "\u001b[2Jmalformed");
     const child = Bun.spawn(
@@ -4758,7 +4891,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const count = 9;
   const ids = Array.from({ length: count }, (_, i) => "vendor-" + i);
   const f = await fixture(ids.map((id) => normalized(id)));
-  const phases = new Map<string, ExternalPublicationProgress>();
+  const progress: ExternalPublicationProgress[] = [];
   let active = 0,
     peak = 0;
   const checkBound = () => {
@@ -4770,7 +4903,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const prepared = await prepareExternalPublication(f.file, options, {
     ...f.deps,
     onProgress: (event) => {
-      phases.set(event.phase, event);
+      progress.push(event);
       if (event.phase === "reading")
         return Promise.reject(new Error("Optional async observer failed"));
       throw Error("Optional observer failed");
@@ -4790,16 +4923,21 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   ).toEqual(ids);
   expect((await prepared.publish()).verified).toBe(count);
   checkBound();
-  expect([...phases.keys()]).toEqual([
-    "reading",
-    "discovering",
-    "preparing",
-    "waiting",
-    "uploading",
-    "verifying",
+  const steps = (phase: ExternalPublicationProgress["phase"]) =>
+    Array.from({ length: count + 1 }, (_, completed) => ({
+      phase,
+      completed,
+      total: count,
+    }));
+  expect(progress).toStrictEqual([
+    { phase: "reading", completed: 0 },
+    { phase: "discovering", completed: 0 },
+    ...steps("preparing"),
+    { phase: "waiting", completed: 0 },
+    { phase: "uploading", completed: 0, total: count },
+    { phase: "uploading", completed: count, total: count },
+    ...steps("verifying"),
   ]);
-  for (const phase of ["preparing", "uploading", "verifying"])
-    expect(phases.get(phase)).toMatchObject({ completed: count, total: count });
 });
 
 test("human previews stay compact while JSON previews retain complete evidence", async () => {
@@ -4854,6 +4992,79 @@ test("publication requires an affirmative confirmation to write findings", async
   expect(headless.stderr.text()).toContain("needs confirmation");
   expect(f.posts).toHaveLength(0);
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
+});
+
+test.each(["repository", "private"])(
+  "a prepared %s publication keeps its account and selection through a retry",
+  async (transport) => {
+    const { f, deps, inbox } = await privateUploadFixture([], "wiz");
+    if (transport === "repository") {
+      delete f.state.catalogHeaders[privateProvidersHeader];
+      f.state.brokenReadback = true;
+    }
+    const input = {
+      read: 2,
+      findings: [localFinding()],
+      excluded: [
+        { position: 2, source_finding_id: null, reason: "Unsupported row" },
+      ],
+      report: { scanner: "example" },
+    };
+    const credentials = {
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    };
+    const prepared = await prepareNormalizedExternalPublication(
+      input,
+      options,
+      {
+        ...deps,
+        credentials: async () => credentials,
+        onProgress({ phase }) {
+          if (phase === "uploading") {
+            credentials.account_id = "another-account";
+            credentials.access_token = "another-token";
+          }
+        },
+      },
+    );
+    expect(prepared.preview.accountId).toBe(f.state.accountId);
+    const failure = await publicationFailure(prepared);
+    expect(failure.message).toContain(
+      transport === "repository"
+        ? "Readback unavailable"
+        : "Interrupted private upload",
+    );
+    failure.result.excluded.length = 0;
+    failure.result.report!["scanner"] = "changed";
+    f.state.brokenReadback = false;
+    inbox.recoverUpload = true;
+    expect(await prepared.publish()).toMatchObject({
+      status: "partial",
+      excluded: input.excluded,
+      report: input.report,
+    });
+  },
+);
+
+test("invalid supplied credentials fail before discovery without reflecting their contents", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        ...deps,
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: " ",
+        }),
+      },
+    ),
+  ).rejects.toMatchObject({
+    message: "Cloud publication requires an access token and account ID.",
+  });
+  expect(deps.fetch).not.toHaveBeenCalled();
 });
 
 test("normalized SDK publication preserves caller evidence and exclusion accounting", async () => {
@@ -6067,8 +6278,7 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
-  const input = opengrepJson();
-  input.results = [];
+  const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
   await expect(
     f.prepareFile({
@@ -6076,7 +6286,7 @@ test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading"
       provider: "opengrep",
       sourceRepositoryUrl: "https://github.com/example/project",
     }),
-  ).rejects.toThrow(input.errors[0]!.message);
+  ).rejects.toThrow(input.errors[0].message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6140,11 +6350,12 @@ test("Semgrep native percent paths retain CE records through JSON-to-SARIF publi
 });
 
 test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input: any = semgrepSarif();
-  const run = input.runs[0];
+  const input = semgrepSarif();
+  const run = Object.assign(input.runs[0], {
+    originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
+  });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  run.originalUriBaseIds = { ROOT: { uri: "file:///outside/" } };
   const f = await fixture(input);
   const settings = {
     ...options,
@@ -6549,6 +6760,35 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   expect(uploads).toHaveLength(0);
   expect(f.posts).toHaveLength(0);
 });
+
+test.each([
+  ["Sat, 01 Jan 2000 00:00:12 GMT", [12_000]],
+  ["2147484", [2_147_483_647, 353]],
+  ["later", [1_000]],
+] as const)(
+  "private import polling respects Retry-After %s",
+  async (hint, expected) => {
+    const { inbox, prepareFile, polls } = await privateUploadFixture(
+      sonarReport,
+      "sonar",
+      undefined,
+      3,
+    );
+    inbox.interruptUpload = false;
+    inbox.status = "queued";
+    inbox.retryAfter = hint;
+    const prepared = await prepareFile({
+      sourceRepositoryUrl: exampleRepository,
+    });
+    const wait = timers.setTimeout;
+    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+      wait(0, value),
+    );
+    const result = await prepared.publish();
+    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
+    expect(polls).toEqual([result.privateJob!.id]);
+  },
+);
 
 test("a private import recovers lost upload and job responses on the original versioned route", async () => {
   const { f, inbox, uploads, jobs, polls, prepareFile } =

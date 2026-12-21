@@ -14,5 +14,8 @@
   "@openai/codex@0.171.0-linux-x64": "https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e",
   "@openai/codex@0.172.0-linux-x64": "https://github.com/openai/codex/tree/3d86e43b075adeba2193ec5c22ac92f55afd82e6",
   "@openai/codex@0.174.0-linux-x64": "https://github.com/openai/codex/tree/2d42293d1d32079068f1e4ed8aa70fdbf146ec01",
-  "@openai/codex@0.175.0-linux-x64": "https://github.com/openai/codex/tree/e238de1bcd1053af0d24da373a37391f5dd4df63"
+  "@openai/codex@0.175.0-linux-x64": "https://github.com/openai/codex/tree/e238de1bcd1053af0d24da373a37391f5dd4df63",
+  "@openai/codex@0.177.4-linux-x64": "https://github.com/openai/codex/tree/50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+  "@openai/codex@0.178.0-linux-x64": "https://github.com/openai/codex/tree/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d",
+  "@openai/codex@0.179.0-linux-x64": "https://github.com/openai/codex/tree/def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
 }

@@ -45,7 +45,7 @@ test.each([
     const proof = classifier.steps!.find(
       ({ name }) => name === "Verify pull request source",
     )!;
-    expect(expression(proof.if!, context)).toBe(!sourceEvent);
+    expect(expression(proof.if!, context)).toBe(action === "edited");
     const gate = ci.jobs["ci"]!;
     expect(gate.name).toBe("ci");
     expect(expression(gate.if!, context)).toBe(true);
@@ -53,7 +53,7 @@ test.each([
     expect(confirmation.run).toBe(
       "node .github/scripts/verify-pr-source.mjs confirm-target",
     );
-    expect(expression(confirmation.if!, context)).toBe(!sourceEvent);
+    expect(expression(confirmation.if!, context)).toBe(action === "edited");
     const group = interpolate(ci.concurrency!.group, context);
     expect(group).toBe(
       action === "push"
@@ -196,7 +196,7 @@ test("title corrections validate independently on every target branch", () => {
   expect(pull_request!.types).toEqual(ci.on.pull_request!.types);
 });
 
-test("classification uses the PR merge diff and validates retargeted merge parents", async () => {
+test("classification uses the merge diff for source changes and all checks for retargets", async () => {
   const scope = ci.jobs["classify-changes"]!.steps!.find(
     (step) => step.name === "Select required checks",
   )!;
@@ -258,40 +258,8 @@ test("classification uses the PR merge diff and validates retargeted merge paren
     "workflow-quality": false,
   });
 
-  const base = git("rev-parse", "HEAD^1");
-  const head = git("rev-parse", "docs");
-  const old = git("rev-parse", "HEAD^1^1");
-  const eventPath = join(directory, "event.json");
-  const baseEdit = { base: { ref: { from: "previous" } } };
-  for (const [changes, expectedBase, expectedHead, valid] of [
-    [baseEdit, base, head, true],
-    [baseEdit, old, head, false],
-    [baseEdit, base, old, false],
-    [{ title: { from: "Previous title" } }, old, head, true],
-  ] as const) {
-    await writeFile(
-      eventPath,
-      JSON.stringify({
-        changes,
-        pull_request: {
-          base: { ref: "main", sha: expectedBase },
-          head: { sha: expectedHead },
-        },
-      }),
-    );
-    await writeFile(output, "");
-    const retarget = classify({
-      BASE_CHANGED: "true",
-      GITHUB_EVENT_PATH: eventPath,
-    });
-    expect(retarget.status, retarget.stderr).toBe(valid ? 0 : 1);
-    const selection = await readFile(output, "utf8");
-    if (valid) expect(selection).toContain('"workflow-quality":true');
-    else {
-      expect(retarget.stderr).toContain(base);
-      expect(retarget.stderr).toContain(head);
-      expect(retarget.stderr).toContain("Stale test merge");
-      expect(selection).toBe("");
-    }
-  }
+  await writeFile(output, "");
+  const retarget = classify({ BASE_CHANGED: "true" });
+  expect(retarget.status, retarget.stderr).toBe(0);
+  expect(await readFile(output, "utf8")).toContain('"workflow-quality":true');
 });

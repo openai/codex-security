@@ -192,6 +192,71 @@ test("allows backfills only from main for the exact npm tag and package", () => 
   expect(check({ GITHUB_REF_PROTECTED: "false" }).status).not.toBe(0);
 }, 30000);
 
+test("Wolfi backfills run the workflow revision's converters without replacing the release recipe", () => {
+  const { dir, run } = runner({});
+  const git = (...args: string[]) =>
+    gitText(args, { cwd: dir, stdio: "pipe" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "release");
+  git("config", "user.email", "release@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  writeSource(dir, "docker/wolfi/to-oci.py", "old recipe");
+  git("add", "docker");
+  git("commit", "-m", "original release");
+  const original = git("rev-parse", "HEAD");
+  writeSource(
+    dir,
+    "docker/wolfi/to-oci.mts",
+    `import "../../sdk/typescript/scripts/package-smoke-npm.mjs"; console.log("${wolfiDigest}");`,
+  );
+  writeSource(dir, "sdk/typescript/scripts/package-smoke-npm.mjs", "");
+  writeSource(
+    dir,
+    "docker/wolfi/release-sbom.mts",
+    `import "../../sdk/typescript/src/record.ts";
+    import { writeFileSync } from "node:fs";
+    writeFileSync(process.argv[4], '{"packages":[{"externalRefs":[{"referenceLocator":"pkg:npm/pdfjs-dist@1"}]}]}');`,
+  );
+  writeSource(dir, "sdk/typescript/src/record.ts", "export {};");
+  git("add", "docker", "sdk");
+  git("commit", "-m", "workflow with Node converters");
+  const workflowSha = git("rev-parse", "HEAD");
+  git("checkout", "--detach", original);
+  writeSource(
+    dir,
+    "wolfi/public-components.json",
+    JSON.stringify({
+      installed_npm: [
+        {
+          path: "node_modules/@openai/codex-security",
+          version,
+          integrity: "sha512-tested",
+        },
+        { path: "node_modules/pdfjs-dist", version: "1" },
+      ],
+    }),
+  );
+  const result = run(
+    workflow("wolfi-build"),
+    "build",
+    "prepare",
+    {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_SHA: workflowSha,
+      NODE_OPTIONS: "--experimental-strip-types",
+      SCANNER_VERSION: version,
+      SCANNER_INTEGRITY: "sha512-tested",
+      SCANNER_SHA: source,
+      MANIFEST: wolfiManifest,
+    },
+    `skopeo() { printf '%s' "$MANIFEST"; }
+docker() { echo "https://github.com/openai/codex-security/tree/$SCANNER_SHA"; }
+if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi`,
+  );
+  expect(outputs(result)["digest"]).toBe(wolfiDigest);
+  expect(git("rev-parse", "HEAD")).toBe(original);
+});
+
 function enabled(
   flow: Workflow,
   name: string,

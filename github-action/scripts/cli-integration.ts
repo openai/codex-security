@@ -10,8 +10,10 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
+import { asRecord, isRecord } from '../src/json.ts';
+import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkPython, checkSandbox, resolveTool, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeRuntimeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, prepareLegacyCli, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
 
@@ -29,26 +31,20 @@ const root = await mkdtemp(join(await realpath(tmpdir()), 'codex-action-cli-test
 try {
   const repository = join(root, 'repository');
   const home = join(root, 'home');
-  // Preserve the runner-selected virtualenv through Action preflight and the
-  // pinned CLI's resolver, which otherwise canonicalizes explicit Python paths.
-  const python = await resolveTool('python3');
-  const venv = join(root, 'venv');
-  execFileSync(python, ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
-  const venvPython = join(venv, 'bin', 'python3');
-  const runnerPath = captureRunnerPath(['venv/bin', '', process.env.PATH ?? '/usr/bin:/bin'].join(delimiter), root);
-  assert.equal(await resolveTool('python3', runnerPath), venvPython);
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), repository);
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + join(root, "loader 'quoted' $literal");
   await mkdir(join(root, 'bin'));
   await mkdir(join(root, 'tmp'));
-  const pythonLauncher = join(root, 'bin', 'python3');
-  await writeRuntimeLauncher(pythonLauncher, venvPython, 'LD_LIBRARY_PATH', libraryPath);
   const nodeLauncher = join(root, 'bin', 'node');
-  await writeRuntimeLauncher(nodeLauncher, process.execPath, 'RUNNER_TRACKING_ID', 'synthetic-cli-job');
+  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job');
   function runtimePaths(home: string) {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
   }
-  const runtime = runtimePaths(home);
+  const pathsForInstall = runtimePaths(home);
+  const legacyPython = await prepareLegacyCli(cliPackage, repository, pathsForInstall, runtimeEnvironment(pathsForInstall));
+  if (candidatePackage !== undefined) assert.equal(legacyPython, false);
+  const runtime = {...pathsForInstall, legacyPython};
   const env = runtimeEnvironment(runtime);
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
@@ -68,14 +64,14 @@ try {
   }
   git('add', '.');
   git('commit', '-m', 'Literal paths');
-  const diffHead = git('rev-parse', 'HEAD');
+  const scannedSha = git('rev-parse', 'HEAD');
   const scopes = ['--help', 'src/[slug]', ...literalFiles.slice(2)];
   const paths = scopes.join('\n');
 
   type Values = Record<string, string>;
   function scan(values: Values, output: string) {
     const inputs = parseInputs(name => values[name] ?? '', repository);
-    const target = inputs.scope === 'diff' ? {repository, diffBase, diffHead} : {repository};
+    const target = {repository, scannedSha, ...(inputs.scope === 'diff' && {diffBase})};
     return scanArguments(inputs, target, output);
   }
   function run(args: string[], exitCode = 0, environment: NodeJS.ProcessEnv = env) {
@@ -93,27 +89,33 @@ try {
     const values: Values = {'fail-on-severity': policy};
     if (policy === 'high') Object.assign(values, {paths, 'cyber-access-program': 'standard'});
     const stdout = run([...scan(values, resultsDirectory), '--mock'], exitCode);
-    const report = JSON.parse(stdout);
-    assert.equal(report.turn.mock, true);
+    const report = asRecord(JSON.parse(stdout));
+    assert.ok(report);
+    assert.equal(asRecord(report.turn)?.mock, true);
     assert.equal(report.sarifPath, join(resultsDirectory, 'exports/results.sarif'));
     if (policy === 'high') {
-      assert.deepEqual(report.manifest.scan.scope.includePaths, scopes);
+      const scan = asRecord(report.manifest)?.scan;
+      assert.ok(isRecord(scan));
+      assert.deepEqual(asRecord(scan.scope)?.includePaths, scopes);
       await rm(report.sarifPath);
       run(['export', resultsDirectory, '--export-format', 'sarif', '--source-root', repository, '--output', report.sarifPath]);
     }
-    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha: diffHead});
+    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha});
     assert.equal(result.scanStatus, 'completed', result.errors.join('\n'));
     assert.equal(result.policyStatus, policy === 'none' ? 'passed' : 'failed');
     assert.equal(result.reportStatus, 'ready');
     assert.equal(result.sarifUploadReady, true);
-    const sarif = JSON.parse(await readFile(result.paths.sarifPath, 'utf8'));
-    const findings = report.findings.findings;
-    const ids = findings.map((f: any) => [f.occurrenceId, f.ruleId]);
-    assert.ok(ids.length && ids.flat().every((id: unknown) => typeof id === 'string' && id.length));
-    assert.deepEqual(sarif.runs.flatMap((run: any) => run.results.map((r: any) =>
-      [r.properties?.occurrenceId, r.ruleId])).sort(), ids.sort());
-    assert.ok(sarif.runs.every((run: any) => run.automationDetails === undefined));
-    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map((f: any) => [f.title, f.severity.level]));
+    const sarif = parseSarif(await readFile(result.paths.sarifPath));
+    const findings = asRecord(report.findings)?.findings;
+    assert.ok(Array.isArray(findings) && findings.every(isRecord));
+    const ids = findings.map(f => [f.occurrenceId, f.ruleId]);
+    assert.ok(ids.length && ids.flat().every(id => typeof id === 'string' && id.length));
+    assert.deepEqual(sarif.runs.flatMap(run => {
+      assert.ok(Array.isArray(run.results) && run.results.every(isRecord));
+      return run.results.map(r => [asRecord(r.properties)?.occurrenceId, r.ruleId]);
+    }).sort(), ids.sort());
+    assert.ok(sarif.runs.every(run => run.automationDetails === undefined));
+    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map(f => [f.title, asRecord(f.severity)?.level]));
     assert.equal(result.estimatedCost, 0);
     assert.equal(result.estimatedCostRange?.min, 0);
     assert.equal(result.estimatedCostRange?.max, 0);
@@ -141,12 +143,12 @@ try {
   const diff = await example('pull-request', {'cyber-access-program': 'daybreak_red'});
   assert.equal(diff.mode, 'standard');
   assert.equal(diff.target.base, diffBase);
-  assert.equal(diff.target.head, diffHead);
+  assert.equal(diff.target.head, scannedSha);
   git('commit', '--allow-empty', '-m', 'Checkout advances past requested diff');
   const stale = scan({scope: 'diff', 'dry-run': 'true'}, join(root, 'stale'));
   const {message} = JSON.parse(run(stale, 2));
-  assert.ok(message.includes(diffHead) && message.includes(git('rev-parse', 'HEAD')), message);
-  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']]) {
+  assert.ok(message.includes(scannedSha) && message.includes(git('rev-parse', 'HEAD')), message);
+  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']] as const) {
     const result = dryRun({provider, mode, model: 'synthetic/model', effort: 'medium'});
     assert.equal(result.mode, mode);
     assert.equal(result.model, 'synthetic/model');
@@ -159,7 +161,7 @@ try {
 
   // Exercise Action arguments through the installed CLI and native request serializer.
   // A terminal fixture error stops each scan before any model output or tool execution.
-  const requests: Array<{headers: IncomingHttpHeaders; body: any}> = [];
+  const requests: Array<{headers: IncomingHttpHeaders; body: unknown}> = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -180,7 +182,7 @@ try {
     const endpoint = `http://127.0.0.1:${address.port}`;
     for (const provider of ['openai', 'amazon-bedrock'] as const) {
       requests.length = 0;
-      const paths = runtimePaths(join(root, 'home-' + provider));
+      const paths = {...runtimePaths(join(root, 'home-' + provider)), legacyPython};
       await mkdir(paths.codexHome, {recursive: true, mode: 0o700});
       const credentials = scanCredentials(provider, {
         OPENAI_API_KEY: 'synthetic-openai', CODEX_API_KEY: 'synthetic-fallback',
@@ -200,12 +202,14 @@ try {
       }).then(() => assert.fail('The synthetic request must fail'), error => error);
       assert.equal(failure.code, 2, failure.stderr);
       assert.equal(requests.length, 1, failure.stderr);
-      const request = requests[0];
+      const [request] = requests;
+      assert.ok(request);
       assert.equal(request.headers.authorization, 'Bearer synthetic-' + provider);
-      for (const metadata of [
-        JSON.parse(String(request.headers['x-codex-turn-metadata'])),
-        JSON.parse(request.body.client_metadata['x-codex-turn-metadata']),
-      ]) {
+      assert.ok(isRecord(request.body) && isRecord(request.body.client_metadata));
+      for (const raw of [request.headers['x-codex-turn-metadata'], request.body.client_metadata['x-codex-turn-metadata']]) {
+        assert.ok(typeof raw === 'string');
+        const metadata = asRecord(JSON.parse(raw));
+        assert.ok(metadata);
         assert.equal(metadata.codex_security_integration, 'github_action');
         assert.equal(metadata.codex_security_provider, provider);
         assert.equal(metadata.analytics_enabled, false);
@@ -247,14 +251,8 @@ try {
   assert.equal(mcpEnv.CODEX_MCP_NODE_PATH, nodeLauncher);
   const mcpResult = JSON.parse(execFileSync(mcpLauncher, mcpConfig.args, {cwd:repository, env:mcpEnv, encoding:'utf8'}));
   assert.deepEqual(mcpResult, {tracking:'synthetic-cli-job', child:'synthetic-cli-job'});
-  await checkPython(venvPython, root, env);
-  const {resolvePluginPython, resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);
+  const {resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);
   const {command: codex} = resolveCodexCommand(env);
-  const selectedPython = await resolvePluginPython({environment: env, protectedRoot: repository});
-  assert.equal(selectedPython, pythonLauncher);
-  const inspectPython = 'import json,os,sys; print(json.dumps([sys.prefix, os.environ.get("LD_LIBRARY_PATH")]))';
-  const pythonDetails = execFileSync(selectedPython, ['-I', '-c', inspectPython], {env: stripped, encoding: 'utf8'});
-  assert.deepEqual(JSON.parse(pythonDetails), [venv, libraryPath]);
 
   const nativeProbe = join(root, 'native-probe');
   const nativeEnv = {...probeEnv, CODEX_CLI_PATH:nativeProbe, PROBE_CODEX:codex};
@@ -325,13 +323,13 @@ try {
   assert.equal(deep.maxTimeHours, 0.25);
   assert.equal(deep.maxTimeMinutes, 15);
 
-  // Exercise the inventory generator shipped by this CLI with the paths it selected.
+  // Exercise the shipped inventory helper on both the development pin and the candidate.
   const scopesFile = join(root, 'scopes.json');
   const inventory = join(root, 'source.jsonl');
   await writeFile(scopesFile, JSON.stringify(deep.target.paths));
   const legacy = join(cliPackage, '_bundled_plugin/scripts/generate_rank_input.py');
   const [cmd, script] = existsSync(legacy)
-    ? [selectedPython, legacy]
+    ? [join(root, 'bin', 'python3'), legacy]
     : [nodeLauncher, join(cliPackage, '_bundled_plugin/mcp/helpers.mjs')];
   execFileSync(cmd, [script, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
     {cwd: repository, env: stripped});
@@ -343,14 +341,14 @@ try {
   const stdout = run([...scan({}, resultsDirectory), '--mock'], 2);
   const cliError = JSON.parse(stdout);
   assert.equal(cliError.status, 'failed');
-  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha: diffHead });
+  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha });
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.policyStatus, 'not-evaluated');
   assert.equal(result.sarifUploadReady, false);
   assert.match(cliError.message, /inside .*protected .*root/i);
   assert.equal(existsSync(resultsDirectory), false);
   assert.deepEqual(result.errors, [cliError.message]);
-  console.log(`${candidatePackage === undefined ? 'Pinned' : 'Candidate'} CLI ${installed.version}: real JSON results, severity exits, SARIF export, Deep Scan, literal-path and virtualenv preflights, sandbox readiness and filesystem enforcement, MCP runner tracking, request attribution and analytics opt-outs, and failures passed without external model calls.`);
+  console.log(`${candidatePackage === undefined ? 'Pinned' : 'Candidate'} CLI ${installed.version}: real JSON results, severity exits, SARIF export, Deep Scan, literal paths, sandbox readiness and filesystem enforcement, MCP runner tracking, request attribution and analytics opt-outs, and failures passed without external model calls.`);
 } finally {
   await rm(root, { recursive: true, force: true });
 }

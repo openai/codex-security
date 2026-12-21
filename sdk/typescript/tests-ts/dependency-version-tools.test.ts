@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { versionTools } from "../src/exploitability/version-tools.js";
+import { versionTools } from "../src/validation/version-tools.js";
 
 const tool = (name: string) => versionTools.find((t) => t.name === name)!.run;
 

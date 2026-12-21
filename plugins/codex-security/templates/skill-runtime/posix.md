@@ -2,14 +2,8 @@ Replace placeholders inside single quotes with literal values. Write each apostr
 
 ## build-explorer
 
-Build the standalone explorer using a local Python 3.12+ interpreter. The command honors `PYTHON`, otherwise uses `python3` when it meets the version requirement and falls back to `python3.12`.
-
 ```sh
-explorer_python=${PYTHON:-python3}
-if [ -z "${PYTHON:-}" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
-  explorer_python=python3.12
-fi
-"$explorer_python" '<skill-directory>/scripts/build_explorer.py' '<model.json>' --assessment '<threat-model.md>' --output '<explorer.html>'
+'<plugin_dir>/scripts/launch_codex_security_mcp' --helper build-explorer '<model.json>' --assessment '<threat-model.md>' --output '<explorer.html>'
 ```
 
 ## copy-worklist
@@ -60,10 +54,10 @@ Use `-` for standard output. The helper expands a leading tilde in the repositor
 
 ## recover-scan-results
 
-Recover retained checkpoints for the selected stopped scan. Use `CODEX_SECURITY_PYTHON_COMMAND` when set, then `PYTHON`, then `python3`.
+Recover retained checkpoints for the selected stopped scan. Use `CODEX_MCP_NODE_PATH` when set, then `node`.
 
 ```sh
-"${CODEX_SECURITY_PYTHON_COMMAND:-${PYTHON:-python3}}" '<plugin_dir>/scripts/workbench_db.py' recover-scan-results --scan-id '<scan_id>'
+"${CODEX_MCP_NODE_PATH:-node}" '<plugin_dir>/scripts/workbench_db.mjs' recover-scan-results --scan-id '<scan_id>'
 ```
 
 ## scope-binding

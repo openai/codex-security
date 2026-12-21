@@ -22,8 +22,12 @@ import {
 const { recordCodexSecurityWorkerScanDraft } = await importSource(
   "src/artifact-scan-draft.ts",
 );
-const { parseScanUnion, persistedScanUnion, scanUnionToDraft } =
-  await importSource("src/deep-scan/artifact-validation.ts");
+const {
+  allocatePublicationIdentities,
+  parseScanUnion,
+  persistedScanUnion,
+  scanUnionToDraft,
+} = await importSource("src/deep-scan/artifact-validation.ts");
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
 after(() => temporaryDirectories.cleanup());
 
@@ -135,6 +139,7 @@ async function merge(
 ): Promise<number[]> {
   const inputs = Object.entries(workers).map(([id, findings]) => ({
     id,
+    attempt: 1,
     resultPath: join("/tmp", id, "result.json"),
     result: {
       ...standardScanDraft(result.scanId, undefined, id),
@@ -342,15 +347,24 @@ test("an instance named only in one description distinguishes reports with diffe
     title: "Iterator entries skipped",
     identity: { anchor: "walk", instance: "non-enumerated-entries" },
   };
-  const packet = {
-    ...base,
-    title: "Packet bytes pass through unchanged",
-    identity: { anchor: "dispatch", instance: "packet" },
-  };
-  assert.deepEqual(
-    await merge(empty(), { one: [entries], two: [packet] }),
-    [1, 1],
-  );
+  for (const [instance, title, added] of [
+    ["packet", "Packet bytes pass through unchanged", 1],
+    ["raw-packet", "Raw-packet bytes pass through unchanged", 1],
+    ["raw.packet/id", "Leaks raw.packet/id.", 1],
+    ["raw-packet", "Input is raw. Packet leaks", 0],
+    ["raw-packet", "Draw-packet or raw-packets", 0],
+  ] as const) {
+    const packet = {
+      ...base,
+      title,
+      identity: { anchor: "dispatch", instance },
+    };
+    assert.deepEqual(
+      await merge(empty(), { one: [entries], two: [packet] }),
+      [1, added],
+      title,
+    );
+  }
 });
 
 const site = (path: string, role = "sink") => ({ path, startLine: 1, role });
@@ -701,6 +715,30 @@ test("a report too large for even pairwise comparison cannot block later merges"
   assert.match(result.scope?.limitations?.join(" ") ?? "", /context window/);
 });
 
+test("a failed smaller assignment keeps earlier matches and explains the interrupted retry", async () => {
+  const result = empty();
+  await merge(
+    result,
+    { worker: [read, alias, broad] },
+    {
+      grade(rows) {
+        if (rows.length === 3 && rows[0].title === read.title) throw tooLarge;
+        if (rows[0].title === broad.title) throw unavailable;
+        return all(rows);
+      },
+      review: () => [],
+    },
+  );
+  assert.deepEqual(sourceTitles(result), [
+    [read.title, alias.title],
+    [broad.title],
+  ]);
+  assert.match(
+    result.scope?.limitations?.join(" ") ?? "",
+    /Smaller comparisons stopped: comparison unavailable/,
+  );
+});
+
 async function mergedCheckpoint() {
   const result = empty();
   assert.deepEqual(
@@ -944,3 +982,27 @@ for (const partial of [0, 1]) {
     );
   });
 }
+
+test("a legacy finding keeps its published identity after adoption and a collision", async () => {
+  const first = {
+    ...lookup,
+    title: "First",
+    identity: undefined,
+    provenance: { ...lookup.provenance, candidateId: "shared" },
+  };
+  const result = parseScanUnion({ scanId: randomUUID(), findings: [first] });
+  allocatePublicationIdentities(result.findings);
+  await merge(
+    result,
+    { w2: [first, { ...first, title: "Second" }] },
+    { grade: uncertain },
+  );
+  allocatePublicationIdentities(result.findings);
+  const restored = restore(result);
+  assert.ok(restored.findings.every((f: Finding) => !f.identity));
+  allocatePublicationIdentities(restored.findings);
+  assert.deepEqual(
+    scanUnionToDraft(restored).findings.map((f: Finding) => f.identity),
+    [{ anchor: "shared" }, { anchor: "shared", instance: "second" }],
+  );
+});

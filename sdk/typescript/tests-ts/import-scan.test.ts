@@ -10,8 +10,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { readJson, writeJson } from "./support/json.js";
-import { basename, join } from "node:path";
+import { writeJson } from "./support/json.js";
+import { basename, delimiter, join } from "node:path";
 import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { loadContract } from "../src/contract.js";
 
@@ -25,14 +25,11 @@ import type { FindingsDocument } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { runWorkbench } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
+import { legacyFindings, PLUGIN_ROOT } from "./plugin-root.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import { TestClient } from "./support/api-client.js";
-
-const pythonExecutable = useTestPython();
 
 const { temporaryDirectories: roots, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
@@ -76,8 +73,6 @@ function csvSource(paths = ["src/extract.ts", "src/extract.ts"]): string {
 
 async function fixture(format: "csv" | "json" = "csv") {
   const root = await roots.create("import-scan-test-");
-  const python = pythonExecutable();
-  expect(python).not.toBeNull();
   const stateDirectory = join(root, "state");
   const environment = {
     PATH: process.env["PATH"],
@@ -87,9 +82,7 @@ async function fixture(format: "csv" | "json" = "csv") {
   };
   let source = csvSource();
   if (format === "json") {
-    const example = await readJson<FindingsDocument>(
-      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-    );
+    const example = await legacyFindings();
     const finding = example.findings[0]!;
     source = JSON.stringify({
       ...example,
@@ -105,16 +98,14 @@ async function fixture(format: "csv" | "json" = "csv") {
   const options: ImportScanOptions = {
     sourcePath,
     format,
-    config: { pluginPath: PLUGIN_ROOT, pythonPath: python! },
+    config: { pluginPath: PLUGIN_ROOT },
   };
   const workbenchOptions = {
-    python: python!,
     pluginRoot: PLUGIN_ROOT,
     environment,
   };
   const dependencies = {
     environment,
-    resolvePluginPython: async () => python!,
   };
   const run = (
     patch: Partial<ImportScanOptions> = {},
@@ -171,12 +162,48 @@ const reload = (scanDir: string) =>
   loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
 const missing = (path: string) =>
   expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+
+test("incompatible plugins cannot retain sources or archive existing output", async () => {
+  const { root, run, stateDirectory, dependencies } = await fixture();
+  const pluginPath = join(root, "old-plugin");
+  const outputDir = await roots.create("import-existing-output-");
+  await mkdir(join(pluginPath, ".codex-plugin"), { recursive: true });
+  await writeJson(join(pluginPath, ".codex-plugin", "plugin.json"), {
+    name: "codex-security",
+    version: "0.1.95",
+  });
+  await mkdir(join(pluginPath, "mcp"));
+  const calls = join(root, "calls");
+  await writeFile(
+    join(pluginPath, "mcp", "helpers.mjs"),
+    `import {appendFileSync} from 'node:fs';
+     appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');
+     console.error("Usage: launch_codex_security_mcp --helper ...");
+     process.exitCode = 2;`,
+  );
+  if (process.platform !== "win32") {
+    await writeFile(join(outputDir, "node"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o700,
+    });
+    dependencies.environment.PATH = [outputDir, process.env["PATH"]].join(
+      delimiter,
+    );
+  }
+  await writeFile(join(outputDir, "existing"), "old results");
+  await expect(
+    run({ config: { pluginPath }, outputDir, archiveExisting: true }),
+  ).rejects.toThrow(/workbench-cli.*Update the custom plugin.*bundled plugin/);
+  expect(await readFile(calls, "utf8")).toBe("workbench-cli --help\n");
+  expect(await readFile(join(outputDir, "existing"), "utf8")).toBe(
+    "old results",
+  );
+  await missing(stateDirectory);
+});
+
 const linkDirectory = (path: string, alias: string) =>
   symlink(path, alias, process.platform === "win32" ? "junction" : "dir");
 const isolated = (name: string) =>
-  runTestInSubprocess(import.meta.path, name, {
-    PYTHON: pythonExecutable() ?? undefined,
-  });
+  runTestInSubprocess(import.meta.path, name, {});
 
 test.each(["completed", "failed", "interrupted", "preview"] as const)(
   "scratch cleanup failure preserves the %s import outcome",
@@ -262,6 +289,48 @@ test.each(["completed", "failed", "interrupted", "preview"] as const)(
   },
 );
 
+test("an interrupted source write leaves the same import retryable", async () => {
+  if (isolated("an interrupted source write leaves the same import retryable"))
+    return;
+  const context = await fixture();
+  const controller = new AbortController();
+  const reason = new Error("Interrupted after a partial write");
+  const write = filesystem.writeFile;
+  {
+    using _writing = spyOn(filesystem, "writeFile").mockImplementation(
+      async (...args) => {
+        if (basename(String(args[0])) !== "source.csv") return write(...args);
+        await write(args[0], "partial", args[2]);
+        controller.abort(reason);
+        throw reason;
+      },
+    );
+    const remove = filesystem.rm;
+    using _cleanup = spyOn(filesystem, "rm").mockImplementation(
+      async (...args) => {
+        await remove(...args);
+        if (basename(String(args[0])).startsWith(".import-"))
+          throw new Error("Staging cleanup failed");
+      },
+    );
+    const onWarning = mock((_message: string) => {});
+    await expect(
+      context.run({ signal: controller.signal }, { onWarning }),
+    ).rejects.toMatchObject({
+      name: "ScanInterruptedError",
+      cause: reason,
+    });
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(onWarning.mock.calls[0]![0]).toContain("Staging cleanup failed");
+  }
+  await context.save();
+  const retained = join(storedScans(context)[0]!.target_path, "source.csv");
+  expect(await readFile(retained, "utf8")).toBe(context.source);
+  expect(
+    await filesystem.readdir(join(context.stateDirectory, "imports")),
+  ).toHaveLength(1);
+});
+
 test.each(["csv", "json"] as const)(
   "%s import seals every source occurrence and indexes a separate dataset scan",
   async (format) => {
@@ -346,6 +415,15 @@ test.each(["csv", "json"] as const)(
       retained.sourcePath,
     ])
       expect(await readFile(path, "utf8")).toBe(context.source);
+    await writeFile(retained.sourcePath, "changed");
+    await expect(context.run()).rejects.toThrow(
+      "retained import source has changed",
+    );
+    expect(await readFile(retained.sourcePath, "utf8")).toBe("changed");
+    await rm(retained.sourcePath);
+    await symlink(context.sourcePath, retained.sourcePath, "file");
+    await expect(context.run()).rejects.toThrow("must be a regular file");
+    expect(storedScans(context)).toEqual(stored);
   },
 );
 test("CSV import retains literal fields without replaying source decisions", async () => {
@@ -410,6 +488,16 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   });
   expect(findings.findings).toEqual([]);
   expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
+  const sarif = await Bun.file(join(scanDir, "exports/results.sarif")).json();
+  expect(sarif.runs[0].results).toEqual([]);
+  expect(sarif.runs[0].invocations).toMatchObject([
+    {
+      executionSuccessful: true,
+      toolExecutionNotifications: [
+        { level: "warning", message: { text: manifest.scan.scope.summary } },
+      ],
+    },
+  ]);
   expect(storedScans(context)).toMatchObject([
     { status: "complete", occurrence_count: 0 },
   ]);
@@ -433,15 +521,12 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   );
 });
 
-test("preview validates the actual UTF-8 source before any workbench or Python access", async () => {
+test("preview validates the actual UTF-8 source before any workbench access", async () => {
   const { run, source, sourcePath, stateDirectory } = await fixture();
   const bytes = Buffer.from("\uFEFF" + source);
   const unexpected = rejecting("Unexpected persistence");
   const check = (dryRun = true) =>
-    run(
-      { dryRun },
-      { resolvePluginPython: unexpected, runWorkbench: unexpected },
-    );
+    run({ dryRun }, { runWorkbench: unexpected });
   await writeFile(sourcePath, bytes);
   expect(await check()).toEqual({
     dryRun: true,
@@ -566,7 +651,7 @@ test.each([
     await expect(
       run(
         { outputDir, dryRun: label === "legacy root cause" },
-        { resolvePluginPython: unexpected, runWorkbench: unexpected },
+        { runWorkbench: unexpected },
       ),
     ).rejects.toThrow("current scan-draft finding");
     await missing(stateDirectory);

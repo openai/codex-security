@@ -2,9 +2,8 @@ import type { Readable } from "node:stream";
 import { runHostProtocol } from "./host-protocol.js";
 import {
   HostedRemediationPreparationError,
-  runHostedRemediation,
+  runHostedRemediationInternal,
   type HostedRemediationInput,
-  type RemediationExecutionResult,
 } from "./hosted-remediation.js";
 import { isRecord } from "./record.js";
 
@@ -36,14 +35,14 @@ export async function runHostedRemediationProtocol(
             `Hosted ${operation} requires operation "${operation}".`,
           );
         }
-        return await runHostedRemediation(params as HostedRemediationInput, {
+        return await runHostedRemediationInternal(params, {
           signal,
           onEvent,
           executor: {
-            run: async (request, options) =>
-              (await execute(request.requestId, request, (event) => {
+            run: (request, options) =>
+              execute(request.requestId, request, (event) => {
                 if (isRecord(event)) options.onEvent?.(event);
-              })) as RemediationExecutionResult,
+              }),
           },
         });
       },

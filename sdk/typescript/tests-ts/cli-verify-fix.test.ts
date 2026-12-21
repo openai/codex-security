@@ -16,6 +16,7 @@ import {
   dependencies,
   FakeSignals,
   fakeResult,
+  resultWithFindings,
   savedScan,
   type OnCodex,
 } from "./cli-fixtures.js";
@@ -23,10 +24,9 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { errorMonitor } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("verify-fix-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "verify-fix-");
 
 function verdicts(...results: unknown[]) {
   return JSON.stringify({ results });
@@ -95,6 +95,32 @@ function largeScan(oversized = false) {
 }
 
 describe("read-only finding verification", () => {
+  test("requires every explicit saved ID to survive triage and severity filters", async () => {
+    const result = resultWithFindings(["high", "low", "high"]);
+    Object.assign(result.findings.findings[2]!, {
+      triage: { status: "closed" },
+    });
+    const onCodex = mock(answer({ ...fixed, id: "occ_1" }));
+    const run = (...args: string[]) =>
+      verify(["--scan", "scan", "--json", ...args], {
+        result,
+        onWorkbench: () => savedScan(result, "scan"),
+        onCodex,
+      });
+
+    const closed = await run("occ_3");
+    expect(closed.status).toBe(2);
+    expect(JSON.parse(closed.stdout).message).toContain("occ_3");
+    const mixed = await run("occ_1", "csf_2", "--severity", "high");
+    expect(mixed.status).toBe(2);
+    expect(JSON.parse(mixed.stdout).message).toContain("csf_2");
+
+    const empty = await run("--severity", "critical");
+    expect(empty.status).toBe(0);
+    expect(JSON.parse(empty.stdout).results).toEqual([]);
+    expect(onCodex).not.toHaveBeenCalled();
+  });
+
   test("verifies both Linear issues in one read-only turn without exposing their credentials", async () => {
     const results = [
       {

@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { isNonEmptyString } from "./value.js";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -17,7 +18,14 @@ export const CODEX_SDK_VERSION = PACKAGE_VERSIONS.sdk;
 export const CODEX_EXECUTABLE_VERSION = PACKAGE_VERSIONS.executable;
 export const BUNDLED_PLUGIN_VERSION = "0.1.95" as const;
 
-const PACKAGE_NAME = "@openai/codex-security";
+// The two npm packages share a build. Always update the package that owns
+// this module, even when both commands are installed or invoked via npx.
+export const CLI_NAME = PACKAGE_VERSIONS.daybreak
+  ? "daybreak"
+  : "codex-security";
+export const PACKAGE_NAME = `@openai/${CLI_NAME}` as const;
+export const SHORT_CLI_NAME = PACKAGE_VERSIONS.daybreak ? CLI_NAME : "cs";
+const productName = PACKAGE_VERSIONS.daybreak ? "Daybreak" : "Codex Security";
 const LATEST_PACKAGE = `${PACKAGE_NAME}@latest`;
 const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
 
@@ -31,8 +39,12 @@ export function updateNoticeEnabled(environment: NodeJS.ProcessEnv): boolean {
   return (
     environment["CODEX_SECURITY_NO_UPDATE_NOTICE"] === undefined &&
     environment["NO_UPDATE_NOTIFIER"] === undefined &&
-    environment["npm_config_update_notifier"] !== "false" &&
-    environment["CI"] === undefined
+    environment["CI"] === undefined &&
+    !Object.keys(environment).some(
+      (key) =>
+        key.toLowerCase() === "npm_config_update_notifier" &&
+        environment[key] === "false",
+    )
   );
 }
 
@@ -45,6 +57,17 @@ export function invokedWithNpx(
     environment["npm_command"] === "exec" ||
     environment["npm_lifecycle_event"] === "npx" ||
     path.includes("/_npx/")
+  );
+}
+
+function npmConfig(environment: NodeJS.ProcessEnv, setting: string) {
+  const key = `npm_config_${setting}`;
+  return (
+    environment[key] ??
+    environment[key.toUpperCase()] ??
+    Object.entries(environment).findLast(
+      ([name, value]) => value !== undefined && name.toLowerCase() === key,
+    )?.[1]
   );
 }
 
@@ -67,7 +90,8 @@ function resolveUpdate(
   }
   if (path.includes("/.install/node_modules/")) {
     return {
-      command: "download and extract the latest Codex Security release",
+      command:
+        "download and extract the latest Codex Security CLI archive (npm-vX.Y.Z)",
     } as const;
   }
 
@@ -85,11 +109,10 @@ function resolveUpdate(
   let manifest: Record<string, unknown> | undefined;
   if (modules >= 0) {
     try {
-      manifest = JSON.parse(
-        readFileSync(join(directory, "package.json"), "utf8"),
-      );
+      const text = readFileSync(join(directory, "package.json"), "utf8");
+      manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (nodeErrorCode(error) !== "ENOENT") throw error;
     }
   }
   const fields = [
@@ -113,7 +136,11 @@ function resolveUpdate(
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
-      path.startsWith(`${nodeModulesDirectory}/`));
+      (path.startsWith(`${nodeModulesDirectory}/`) ||
+        // A custom npm prefix on Windows keeps command shims beside node_modules.
+        (modules >= 0 &&
+          manifest === undefined &&
+          existsSync(join(directory, `${CLI_NAME}.cmd`)))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
@@ -129,6 +156,7 @@ function resolveUpdate(
       ["yarn.lock", "yarn"],
       ["bun.lock", "bun"],
       ["bun.lockb", "bun"],
+      ["npm-shrinkwrap.json", "npm"],
       ["package-lock.json", "npm"],
     ] as const;
     const selected =
@@ -136,7 +164,7 @@ function resolveUpdate(
         ? packageManager.split("@")[0]
         : undefined) ??
       locks.find(([file]) => existsSync(join(directory, file)))?.[1] ??
-      environment["npm_config_user_agent"]?.toLowerCase().split("/")[0];
+      npmConfig(environment, "user_agent")?.toLowerCase().split("/")[0];
     manager = managers.find((name) => name === selected);
   }
   manager ??= "npm";
@@ -301,8 +329,7 @@ export async function checkForUpdate({
   try {
     const registry =
       environment["CODEX_SECURITY_NPM_REGISTRY"] ??
-      environment["npm_config_registry"] ??
-      environment["NPM_CONFIG_REGISTRY"] ??
+      npmConfig(environment, "registry") ??
       PUBLIC_REGISTRY;
     const timeout = AbortSignal.timeout(3_000);
     const response = await fetchLatest(
@@ -340,7 +367,7 @@ export async function checkForUpdate({
 
 export function formatUpdateNotice(notice: UpdateNotice): string {
   const lines = [
-    `Codex Security update available: ${notice.currentVersion} → ${notice.latestVersion}`,
+    `${productName} update available: ${notice.currentVersion} → ${notice.latestVersion}`,
     `Run: ${notice.command}`,
   ];
   const width = Math.max(...lines.map((line) => line.length));
@@ -380,7 +407,12 @@ function packageVersions(url: URL) {
     if (!isNonEmptyString(sdk) || !isNonEmptyString(executable)) {
       throw new Error("Codex dependencies must have non-empty versions");
     }
-    return { package: manifest.version, sdk, executable };
+    return {
+      daybreak: "name" in manifest && manifest.name === "@openai/daybreak",
+      package: manifest.version,
+      sdk,
+      executable,
+    };
   } catch (error) {
     throw new Error("Unable to read Codex Security package versions.", {
       cause: error,

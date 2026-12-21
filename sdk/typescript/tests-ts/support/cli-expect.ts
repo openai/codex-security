@@ -6,7 +6,7 @@ import { createCliTest } from "./cli-run.js";
 export async function expectCliExit(
   expectedExitCode: number,
   args: readonly string[],
-  dependencies: Parameters<typeof main>[3],
+  dependencies?: Parameters<typeof main>[3],
 ) {
   const { runCli, stdout, stderr } = createCliTest(main);
   const exitCode = await runCli(args, dependencies);

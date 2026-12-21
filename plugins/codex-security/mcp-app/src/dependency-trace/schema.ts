@@ -3,6 +3,8 @@ import * as z from "zod/v4";
 const text = z.string().trim().min(1);
 const path = z.string().regex(/\S/u, "Expected a nonblank path.");
 
+const searchPaths = z.array(path).min(1).optional();
+
 export const traceInputSchema = z
   .strictObject({
     package: text.describe("Affected component, not its parent artifact."),
@@ -15,13 +17,9 @@ export const traceInputSchema = z
       .describe(
         "Known bare name of a local input-producing call; with symbol, check candidate flow to that sink within one file.",
       ),
-    paths: z
-      .array(path)
-      .min(1)
-      .optional()
-      .describe(
-        "Checkout-relative directories to search recursively. Defaults to the checkout when neither paths nor files is supplied.",
-      ),
+    paths: searchPaths.describe(
+      "Checkout-relative directories to search recursively. Defaults to the checkout when neither paths nor files is supplied.",
+    ),
     source_terms: z
       .array(text)
       .min(1)
@@ -30,13 +28,9 @@ export const traceInputSchema = z
       .describe(
         "Literal source import or wrapper names. Search directories for any term and the operation, then pass those files to OpenGrep in batches. This is initial source discovery even at zero hops.",
       ),
-    files: z
-      .array(path)
-      .min(1)
-      .optional()
-      .describe(
-        "Exact checkout-relative source files or dependency manifests to analyze directly. With a symbol, start structural call or flow matching in these files even at zero hops.",
-      ),
+    files: searchPaths.describe(
+      "Exact checkout-relative source files or dependency manifests to analyze directly. With a symbol, start structural call or flow matching in these files even at zero hops.",
+    ),
     rules: z
       .array(z.record(z.string(), z.unknown()))
       .optional()
@@ -50,13 +44,11 @@ export const traceInputSchema = z
         "Record source evidence and candidates without requesting service or runtime lookups. Resolve selected consumers separately.",
       ),
     time_budget_ms: z
-      .number()
       .int()
       .positive()
       .max(600_000)
       .describe("Wall-clock budget for this invocation in milliseconds."),
     max_hops: z
-      .number()
       .int()
       .min(0)
       .max(8)
@@ -66,27 +58,26 @@ export const traceInputSchema = z
   })
   .refine((request) => !request.source_terms || !!request.symbol, {
     path: ["source_terms"],
-    message: "An operation symbol is required with source_terms.",
+    error: "An operation symbol is required with source_terms.",
   })
   .refine((request) => !request.source_terms || !request.files, {
     path: ["source_terms"],
-    message: "Use source_terms with directories, or supply exact files.",
+    error: "Use source_terms with directories, or supply exact files.",
   })
   .refine((request) => !request.source_symbol || !!request.symbol, {
     path: ["symbol"],
-    message: "A sink symbol is required with source_symbol.",
+    error: "A sink symbol is required with source_symbol.",
   });
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
 
-const graphName = text.max(4096);
+const graphName = path.max(4096);
+const optionalGraphName = graphName.optional();
 export const serviceInputSchema = z
   .strictObject({
-    project: graphName
-      .optional()
-      .describe(
-        "Checkout-relative project directory or build file. With paths, provide context for the catalog lookup. On its own, search local configuration for references to the project.",
-      ),
+    project: optionalGraphName.describe(
+      "Checkout-relative project directory or build file. With paths, provide context for the catalog lookup. On its own, search local configuration for references to the project.",
+    ),
     paths: z
       .array(graphName)
       .min(1)
@@ -97,23 +88,20 @@ export const serviceInputSchema = z
       ),
   })
   .refine(({ project, paths }) => project || paths, {
-    message: "Supply paths to resolve or a project to search.",
+    error: "Supply paths to resolve or a project to search.",
   });
 
 export const graphQuerySchema = z.strictObject({
-  node: graphName
-    .optional()
-    .describe(
-      "Exact node name or graph ID. Omit for counts, services, and sampled witness summaries.",
-    ),
-  witness: graphName
+  node: optionalGraphName.describe(
+    "Exact node name or graph ID. Omit for counts, services, and sampled witness summaries.",
+  ),
+  witness: text
+    .max(4096)
     .optional()
     .describe(
       "Graph witness ID (summary.id, not native_id). With a node, return only that witness's adjacent observed calls; alone, return its root-first frames.",
     ),
-  search: graphName
-    .optional()
-    .describe(
-      "Case-sensitive substring of a node name. Returns matching scoped nodes and their sampled witness IDs.",
-    ),
+  search: optionalGraphName.describe(
+    "Case-sensitive substring of a node name. Returns matching scoped nodes and their sampled witness IDs.",
+  ),
 });

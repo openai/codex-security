@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import fs from "node:fs";
 import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  createSourceSampler,
+  PREVIEW_READ_BYTES,
+  renderTextPreview,
+  sampleFile,
+} from "../src/helpers/source-preview.ts";
+import {
+  bundledMcpDefine,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
 const { blobPreviews, runTool } = await importSource(
@@ -22,13 +31,94 @@ function directory(t: TestContext) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-function publishMock(t: TestContext) {
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
+
+test(
+  "scoped Git inventories reject ambiguous case changes only inside the selection",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { generateInventory } = await importSource(
+      "src/helpers/generate-inventory.ts",
+      { define },
+    );
+    const root = directory(t);
+    const repo = join(root, "repo");
+    const scopesFile = join(root, "scopes.json");
+    const out = join(root, "files.jsonl");
+    const git = (...args: string[]) =>
+      childProcess.execFileSync("git", args, { cwd: repo });
+    fs.mkdirSync(join(repo, "src"), { recursive: true });
+    fs.mkdirSync(join(repo, "Équipe"));
+    fs.writeFileSync(join(repo, "Équipe/normal.ts"), "selected");
+    fs.writeFileSync(join(repo, "src/Routes.ts"), "original");
+    git("init", "-q");
+    git("config", "core.ignorecase", "true");
+    git("add", ".");
+    fs.renameSync(join(repo, "src/Routes.ts"), join(repo, "src/routes.ts"));
+    fs.writeFileSync(join(repo, "src/ROUTES.ts"), "other");
+
+    async function inventory(
+      scope: string,
+      excludePaths: string[] = [],
+      hosted = false,
+    ) {
+      fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+      await generateInventory(
+        hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
+        { repo, scopesFile, out, excludePaths },
+      );
+      return JSON.parse(fs.readFileSync(out, "utf8"));
+    }
+
+    const expected = { path: "Équipe/normal.ts" };
+    assert.deepEqual(await inventory("Équipe"), expected);
+    assert.deepEqual(await inventory("Équipe", [], true), expected);
+    assert.deepEqual(await inventory(".", ["src"]), expected);
+    assert.deepEqual(
+      await inventory(".", ["src/ROUTES.ts", "src/routes.ts"]),
+      expected,
+    );
+    assert.deepEqual(await inventory("src/routes.ts"), {
+      path: "src/routes.ts",
+    });
+    await assert.rejects(inventory("src"), /Ambiguous Git working tree path/);
+    await assert.rejects(
+      inventory(".", ["src/ROUTES.ts"]),
+      /Ambiguous Git working tree path/,
+    );
+
+    fs.renameSync(join(repo, "src"), join(repo, "Src"));
+    fs.mkdirSync(join(repo, "SRC"));
+    assert.deepEqual(await inventory("Équipe"), expected);
+    await assert.rejects(inventory("Src"), /Ambiguous Git working tree path/);
+  },
+);
+
+test("inventory keeps a competing writer's temporary file", async (t) => {
+  const { generateInventory } = await importSource(
+    "src/helpers/generate-inventory.ts",
+    { define },
+  );
+  const repo = directory(t);
+  const options = { repo, scope: ".git", out: join(repo, "inventory") };
+  fs.mkdirSync(join(repo, options.scope));
+  fs.writeFileSync(options.out, "old");
+  const open = fs.openSync;
+  let occupied: fs.PathLike | undefined;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[1] === "wx") {
+      occupied = args[0];
+      fs.writeFileSync(occupied, "other writer");
+    }
+    return open(...args);
   });
-}
+  syncBuiltinMocks(t);
+  await assert.rejects(generateInventory("generate-in-scope-files", options), {
+    code: "EEXIST",
+  });
+  assert.equal(fs.readFileSync(options.out, "utf8"), "old");
+  assert.ok(occupied);
+  assert.equal(fs.readFileSync(occupied, "utf8"), "other writer");
+});
 
 test(
   "both named and numeric exec-format errors dispatch text through the shell",
@@ -51,7 +141,7 @@ test(
         return original(...args);
       },
     );
-    publishMock(t);
+    syncBuiltinMocks(t);
     const argument = "spaces 'quoted' $literal\n";
     for (const [code, errno, status] of [
       ["ENOEXEC", undefined, "127"],
@@ -174,11 +264,6 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { renderTextPreview, sampleFile, PREVIEW_READ_BYTES } =
-  await importSource("src/helpers/source-preview.ts", {
-    define,
-  });
-
 test("single-line previews keep indentation and respect UTF-8 byte limits after trimming blank lines", () => {
   const line = "  single source line 😀";
   const padding = " ".repeat(PREVIEW_READ_BYTES - 64);
@@ -198,7 +283,7 @@ test("distinct inode numbers above the double precision limit remain distinct", 
     const ino = String(path) === "left" ? 9007199254740992n : 9007199254740993n;
     return options?.bigint ? { dev: 1n, ino } : { dev: 1, ino: Number(ino) };
   });
-  publishMock(t);
+  syncBuiltinMocks(t);
   const { sameFile } = await importSource("src/helpers/inventory-paths.ts", {
     define: { ...define, "process.platform": '"linux"' },
   });
@@ -206,11 +291,7 @@ test("distinct inode numbers above the double precision limit remain distinct", 
   assert.equal(sameFile("left", "left"), true);
 });
 
-test("source sampling keeps split UTF-16 units when input buffers are reused", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("source sampling keeps split UTF-16 units when input buffers are reused", () => {
   const sampler = createSourceSampler();
   const chunk = Buffer.from([0xff, 0xfe, 0x61]);
   sampler.consume(chunk);
@@ -222,11 +303,7 @@ test("source sampling keeps split UTF-16 units when input buffers are reused", a
   ]);
 });
 
-test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("UTF-16 binary checks ignore zeros across code unit boundaries", () => {
   // An odd first read keeps a split unit across subsequent even reads.
   const sampler = createSourceSampler();
   const prefix = Buffer.alloc(PREVIEW_READ_BYTES + 1, 1);
@@ -284,7 +361,7 @@ test(
         );
       },
     );
-    publishMock(t);
+    syncBuiltinMocks(t);
     for (const data of [
       Buffer.from([0xff]),
       Buffer.from([0xfe, 0xff, 0]),
@@ -312,11 +389,7 @@ test(
   },
 );
 
-test("binary-only sampling retains just the BOM prefix and checks late NULs", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("binary-only sampling retains just the BOM prefix and checks late NULs", () => {
   for (const binary of [false, true]) {
     const sampler = createSourceSampler({ preview: false });
     sampler.consume(utf16.subarray(0, 1));

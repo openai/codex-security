@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { appendFile, open, readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
@@ -32,13 +33,28 @@ if (process.argv[1] === process.env.CANARY_CLI) {
   await probe('scanner');
   // Model an installed dependency launching Node with its inherited environment.
   await promisify(execFile)(process.execPath, [import.meta.filename, 'dependency-child'], {timeout: 10000});
+  // Preload this probe inside bundled Node helpers. Keep the scanner's
+  // chosen executable, child environment, stdin and helper arguments intact.
+  const { spawn } = childProcess;
+  childProcess.spawn = (command, args, options) => {
+    if (command === process.execPath && Array.isArray(args) &&
+        args.find(arg => !arg.startsWith('-'))?.endsWith('/mcp/helpers.mjs')) {
+      return spawn(command, ['--import', import.meta.url, ...args], options);
+    }
+    // The pinned release also starts external helpers. Probe them in the same
+    // process before replacing it with the SDK's original executable and argv.
+    if (Array.isArray(args) && args.some(arg => arg.includes('/_bundled_plugin/scripts/'))) {
+      return spawn(process.execPath, [import.meta.filename, 'external-helper', command, ...args], options);
+    }
+    return spawn(command, args, options);
+  };
+  syncBuiltinESMExports();
+} else if (process.argv[1]?.endsWith('/mcp/helpers.mjs')) {
+  await probe('workbench-helper');
+} else if (process.argv[2] === 'external-helper') {
+  await probe('workbench-helper');
+  const [command, ...args] = process.argv.slice(3);
+  process.execve(command, [command, ...args], process.env);
 } else if (process.argv[2] === 'dependency-child') {
   await probe('dependency-child');
-} else {
-  // The SDK invokes this fixture as python3. Identify the bundled workbench
-  // by its script path so its arguments and stdin pass through untouched.
-  const args = process.argv.slice(2);
-  if (args.some(arg => arg.endsWith('/workbench_db.py'))) await probe('workbench-helper');
-  const python = '/usr/bin/python3';
-  process.execve(python, [python, ...args], process.env);
 }

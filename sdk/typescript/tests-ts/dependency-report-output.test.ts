@@ -2,23 +2,27 @@ import { expect, test } from "bun:test";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  assembleExploitabilityReport,
+  completedVulnerability,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
-} from "../src/exploitability/check-output.js";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
-import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+} from "../src/validation/check-output.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesis.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   partialSearch,
   repositoryReport,
   repositoryBatch,
+  reviewedBatch,
+  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -35,6 +39,40 @@ const search = partialSearch({
   startedAt,
   details: [searchDetail, " quoted path "],
   evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
+});
+
+test("batch assembly preserves first-seen order and separates matching advisory IDs and descriptions", () => {
+  const batch = repositoryBatch(report([]));
+  const advisory = batch.vulnerabilities[0]!;
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "CVE-2099-44001" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const second = { ...batch, vulnerabilities: [hypothesis, advisory] };
+  batch.vulnerabilities.push(hypothesis);
+  const result = assembleExploitabilityReport("npm:sample", [batch, second]);
+  expect(result.vulnerabilities.map((v) => v.kind)).toEqual([
+    "advisory",
+    "hypothesis",
+  ]);
+  for (const issue of result.vulnerabilities)
+    expect(issue.analyses).toHaveLength(2);
+  expect(advisory.analyses).toHaveLength(1);
+});
+
+test("an unrecognized analyzer entry stays visible to report validation", () => {
+  const batch = repositoryBatch(report([]));
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "unknown dependency" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const invalid = structuredClone(hypothesis);
+  Reflect.set(invalid, "kind", "unknown");
+  batch.vulnerabilities = [hypothesis, invalid, invalid];
+  const draft = assembleExploitabilityReport("npm:sample", [batch]);
+  expect(draft.vulnerabilities).toEqual([hypothesis, invalid, invalid]);
 });
 
 test("Markdown retains repository and stack searches separately from report limitations", () => {
@@ -289,21 +327,19 @@ test("an oversized proposal is pageable even when the original findings fit", as
   expect(result.review.status).toBe("approved");
 });
 
-test("synthesis cannot discard an exploitable finding or publish a rejected result", async () => {
-  const native = report([reviewed(1, { verdict: "exploitable" })]);
-  const entry = repositoryBatch(native).vulnerabilities[0]!;
-  const proposal = {
-    verdict: "exploitable",
-    reason: "Attacker input reaches decode.",
-    questions: [],
-    findingRefs: [0],
-  };
-  for (const [verdict, reason] of [
-    ["ruled_out", /contradicts/u],
-    ["exploitable", /rejected.*Wrong copy/u],
-  ] as const) {
+test.each([
+  ["exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "unknown", /contradicts/u, 1],
+  ["potentially_exploitable", "potentially_exploitable", /rejected/u, 0],
+  ["exploitable", "exploitable", /rejected.*Wrong copy/u, 0],
+] as const)(
+  "synthesis checks finding %s against proposal %s",
+  async (finding, verdict, reason, remaining) => {
+    const native = report([reviewed(1, { verdict: finding })]);
+    const entry = repositoryBatch(native).vulnerabilities[0]!;
     const responses = [
-      { ...proposal, verdict },
+      { verdict, reason: "Review the codec.", questions: [], findingRefs: [0] },
       { status: "rejected", reason: "Wrong copy." },
     ];
     await expect(
@@ -317,9 +353,9 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
         },
       }),
     ).rejects.toThrow(reason);
-    expect(responses.length).toBe(verdict === "ruled_out" ? 1 : 0);
-  }
-});
+    expect(responses).toHaveLength(remaining);
+  },
+);
 
 test("report and progress aliases are rejected before investigation", async () => {
   await using dir = await scopedTemporaryDirectory("report-progress-");
@@ -415,5 +451,124 @@ test("a deployed revision cannot stand in for the checkout in report headers", (
     expect(text).toContain(checkout.repository);
     expect(text).toContain(checkout.sha);
     expect(text).not.toContain(deployed);
+  }
+});
+
+test("the terminal clears a missed MCP source after a successful lookup", async () => {
+  const gap = "No evidence from the configured sources.";
+  const input = report([]);
+  const failed: (typeof input.searches)[number] = {
+    source: "builds",
+    tool: "MCP startup",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "not_run",
+    completeness: "unavailable",
+    details: ["Startup failed."],
+    evidenceReferences: [],
+  };
+  const lookup = { ...failed, tool: "lookup", details: [] };
+  input.searches.push(
+    { ...failed, details: ["Earlier startup failure."] },
+    failed,
+    {
+      ...failed,
+      source: "deployments",
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["No lookup."],
+    },
+    { ...lookup, result: "unknown", completeness: "error" },
+    {
+      ...failed,
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["Skipped after the startup failure."],
+    },
+  );
+  const batch = repositoryBatch({ ...input, limitations: [gap] });
+  const original = structuredClone(input.searches);
+  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  expect(first).toContain(gap);
+  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+  expect(first).not.toContain("Earlier startup failure.");
+  expect(first).toContain("Startup failed.");
+  expect(first).not.toContain("Skipped after the startup failure.");
+  expect(first).toContain("deployments · skipped · No lookup.");
+
+  for (const result of ["returned", "matches", "no_match"] as const) {
+    const later = repositoryBatch({
+      ...input,
+      claimEvidence: {
+        sources: {},
+        receipts: { reply: { server: lookup.source, tool: lookup.tool } },
+      },
+      searches: [
+        {
+          ...lookup,
+          finishedAt: "2099-02-01T01:00:00.000001Z",
+          result,
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        },
+      ],
+    });
+    const raw = await runPreparedAnalyzers(
+      [batch, later].map((value) => ({
+        name: "repository" as const,
+        run: async () => value,
+      })),
+      input.cve,
+      () => {},
+      signal,
+      {
+        async synthesize() {
+          throw new Error("Synthesis unavailable");
+        },
+      },
+    );
+    const blocked = terminalSummary(raw);
+    expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
+    expect(blocked).not.toContain("builds");
+    expect(blocked).toContain("deployments · skipped · No lookup.");
+    expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
+      original,
+    );
+    raw.vulnerabilities[0]!.analyses.reverse();
+    expect(terminalSummary(raw)).toEqual(blocked);
+  }
+});
+
+test("an unrelated or failed receipt cannot clear an unavailable evidence source", () => {
+  const source = "builds",
+    tool = "lookup";
+  const failure = partialSearch({
+    source,
+    tool: "MCP startup",
+    result: "not_run",
+    completeness: "unavailable",
+  });
+  const replies: Record<string, string>[] = [
+    { server: "catalog", tool },
+    { server: source, tool: "other" },
+    { server: source, tool, hostStatus: "failed" },
+  ];
+  for (const reply of replies) {
+    const raw = repositoryReport({
+      ...report([]),
+      claimEvidence: { sources: {}, receipts: { reply } },
+      searches: [
+        failure,
+        partialSearch({
+          source,
+          tool,
+          result: "returned",
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        }),
+      ],
+    });
+    expect(terminalSummary(raw)).toContain("builds · unavailable at startup");
   }
 });

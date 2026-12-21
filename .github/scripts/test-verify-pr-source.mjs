@@ -32,6 +32,7 @@ before(() => {
   );
   pr = {
     number: 42,
+    state: "open",
     base: { ref: "main", sha: base, repo: { id: 1 } },
     head: { ref: "feature", sha: head, repo: { id: 2 } },
   };
@@ -89,7 +90,7 @@ function routes(history, options = {}) {
   };
 }
 function fixture(history, options = {}) {
-  const pages = routes(history, options);
+  const pages = { ...routes(history, options), ...options.pages };
   function api(path) {
     const replies = pages[path];
     if (!replies?.length) throw new Error("Unexpected path: " + path);
@@ -98,7 +99,16 @@ function fixture(history, options = {}) {
     return result;
   }
   const { base = pr.base.sha, attempt = 1, wait = false } = options;
-  const input = { pr, sha, base, runId: 99, runAttempt: attempt, api };
+  const input = {
+    pr: options.pull ?? pr,
+    sha,
+    base,
+    baseRef: options.baseRef,
+    retarget: options.retarget,
+    runId: 99,
+    runAttempt: attempt,
+    api,
+  };
   return {
     check: () => verifyEdit(input, () => wait),
     finish: (id, classified = attempt) => confirmEdit(input, id, classified),
@@ -273,6 +283,155 @@ test("a newer test-merge base requires confirmation from the named branch before
   }
 });
 
+test("stack edits verify the previous preview but identify runs by the stack destination", async () => {
+  const stack = { number: 7, position: 2, base: { ref: "main", sha: "main" } };
+  const branch = { ...pr.base, ref: "topic/first", sha: "first-head" };
+  const pull = { ...pr, stack, base: branch };
+  const live = { ...pr, base: branch, merge_commit_sha: sha };
+  const previous = {
+    number: 31,
+    state: "open",
+    head: branch,
+    base: stack.base,
+  };
+  const entries = {
+    number: 7,
+    base: { ref: "main" },
+    open: true,
+    pull_requests: [previous, pull],
+  };
+  const preview = { sha: pr.base.sha, parents: [{ sha: "main" }, branch] };
+  const ref = "commits/refs%2Fpull%2F31%2Fmerge?per_page=1";
+  const tip = "git/ref/heads/topic%2Ffirst";
+  const original = source({ pull_requests: [pull] });
+  function check(rows = [original], pages = {}, options = {}) {
+    return fixture([rows], {
+      pull,
+      baseRef: "main",
+      targets: [live],
+      pages: {
+        "stacks/7": [entries],
+        "git/ref/heads/main": [{ object: stack.base }],
+        [ref]: [preview],
+        [tip]: [{ object: branch }],
+        ...pages,
+      },
+      ...options,
+    });
+  }
+  const inline = check([original], { "pulls/42": [{ ...live, stack }] });
+  assert.equal(await inline.check(), 2);
+  const root = fixture([[source()]], {
+    pull: { ...pr, stack: { number: 7, base: pr.base } },
+    baseRef: "main",
+    pages: {
+      "stacks/7": [{ ...entries, pull_requests: [pr] }],
+      "git/ref/heads/main": [{ object: pr.base }],
+    },
+  });
+  assert.equal(await root.check(), 2);
+  await root.finish(2);
+  const bottom = { ...branch, ref: "bottom", sha: "bottom-head" };
+  const first = { ...previous, number: 30, head: bottom };
+  const merge = { sha: "bottom-preview", parents: [stack.base, bottom] };
+  const chain = check([original], {
+    "stacks/7": [
+      {
+        ...entries,
+        pull_requests: [first, { ...previous, base: bottom }, pull],
+      },
+    ],
+    [ref]: [{ ...preview, parents: [{ sha: merge.sha }, branch] }],
+    "git/ref/heads/bottom": [{ object: bottom }],
+    "commits/refs%2Fpull%2F30%2Fmerge?per_page=1": [merge],
+  });
+  assert.equal(await chain.check(), 2);
+  // The middle preview still references the old bottom preview.
+  merge.sha = "new-preview";
+  await assert.rejects(chain.finish(2), /Stale test merge/);
+  await assert.rejects(chain.check(), /Stale test merge/);
+  const valid = check([original, { ...edit(3), pull_requests: [pull] }]);
+  assert.equal(await valid.check(), 2);
+  await valid.finish(2);
+  assert.equal(
+    await check([{ ...original, conclusion: "failure" }]).check(),
+    "failed",
+  );
+  assert.equal(await check([original, original]).check(), "full");
+  const cancelled = {
+    ...original,
+    id: 1,
+    run_number: 4,
+    conclusion: "cancelled",
+    updated_at: "2026-01-01T00:01:00Z",
+  };
+  const replacement = { ...original, created_at: "2026-01-01T00:00:30Z" };
+  const concurrent = check([cancelled, replacement]);
+  assert.equal(await concurrent.check(), 2);
+  await concurrent.finish(2);
+  assert.equal(
+    await check([cancelled, { ...replacement, conclusion: "failure" }]).check(),
+    "failed",
+  );
+  for (const earlier of [
+    { ...cancelled, updated_at: "2026-01-01T00:00:10Z" },
+    { ...cancelled, conclusion: "failure" },
+    { ...cancelled, run_attempt: 2 },
+    { ...cancelled, referenced_workflows: [] },
+    { ...cancelled, pull_requests: [pr] },
+  ])
+    assert.equal(await check([earlier, replacement]).check(), "full");
+  assert.equal(await check([original], {}, { retarget: true }).check(), "full");
+  assert.equal(
+    await check([
+      { ...original, display_title: "Source CI · PR #42 → topic/first" },
+    ]).check(),
+    "full",
+  );
+  assert.equal(
+    await check([{ ...original, pull_requests: [pr] }]).check(),
+    "full",
+  );
+
+  for (const pages of [
+    { "pulls/42": [target] },
+    { "pulls/42": [{ ...live, state: "closed" }] },
+    {
+      "pulls/42": [
+        {
+          ...live,
+          stack: { ...stack, base: { ...stack.base, sha: "new-main" } },
+        },
+      ],
+    },
+    { "git/ref/heads/main": [{ object: { sha: "new-main" } }] },
+    { "stacks/7": [{ ...entries, open: false }] },
+    { "stacks/7": [{ ...entries, number: 8 }] },
+    { "stacks/7": [{ ...entries, base: { ref: "other" } }] },
+    { "stacks/7": [{ ...entries, pull_requests: [previous] }] },
+    { "stacks/7": [{ ...entries, pull_requests: [pull] }] },
+    {
+      "stacks/7": [
+        { ...entries, pull_requests: [{ ...previous, head: pr.base }, pull] },
+      ],
+    },
+    { [ref]: [{ ...preview, sha: "other-preview" }] },
+    { [ref]: [{ ...preview, parents: [{ sha: "old-main" }, branch] }] },
+    {
+      [ref]: [{ ...preview, parents: [{ sha: "main" }, { sha: "old-head" }] }],
+    },
+    { [tip]: [{ object: { sha: "new-head" } }] },
+  ]) {
+    await assert.rejects(check([original], pages).check(), /changed/);
+    await assert.rejects(check([original], pages).finish(2), /changed/);
+    await assert.rejects(check([], pages).finish(), /changed/);
+  }
+  await assert.rejects(
+    check([], { [ref]: [preview, { ...preview, sha: "moved" }] }).check(),
+    /Stale test merge/,
+  );
+});
+
 test("the classifier and gate qualify a depth-one merge, publish only verified IDs and link failed source checks", () => {
   const gh = join(root, "gh.cjs");
   const event = join(root, "event");
@@ -303,8 +462,14 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   );
   const other = source({ id: 8, pull_requests: [{ ...pr, number: 12 }] });
   const good = [edit(5), edit(1), other, source({ id: 7 })];
-  function run({ history = good, pull = pr, merge = sha, confirm } = {}) {
-    writeFileSync(event, JSON.stringify({ pull_request: pull }));
+  function run({
+    history = good,
+    pull = pr,
+    merge = sha,
+    confirm,
+    changes,
+  } = {}) {
+    writeFileSync(event, JSON.stringify({ pull_request: pull, changes }));
     writeFileSync(out, "");
     const args = confirm === undefined ? [] : ["confirm-target"];
     const result = spawnSync(
@@ -316,6 +481,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
         env: {
           ...process.env,
           GITHUB_REPOSITORY: "test/app",
+          GITHUB_BASE_REF: "main",
           GITHUB_SHA: merge,
           GITHUB_EVENT_PATH: event,
           GITHUB_RUN_ID: "99",
@@ -323,7 +489,12 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
           GITHUB_OUTPUT: out,
           CLASSIFIER_ATTEMPT: "1",
           VERIFIED_SOURCE_RUN: confirm,
-          PAGES: JSON.stringify(routes([history], { id: 7 })),
+          PAGES: JSON.stringify(
+            routes([history], {
+              id: 7,
+              targets: [{ ...pull, merge_commit_sha: sha }],
+            }),
+          ),
         },
       },
     );
@@ -346,6 +517,10 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   const fallback = run({ history: [] });
   assert.equal(fallback.status, 0, fallback.stderr);
   assert.equal(fallback.output, "edit-attempt=1\n");
+  const changes = { base: { ref: { from: "old-target" } } };
+  const retarget = run({ changes });
+  assert.equal(retarget.status, 0, retarget.stderr);
+  assert.equal(retarget.output, "edit-attempt=1\n");
   const failed = run({
     history: [edit(8, "failure"), source({ conclusion: "failure" })],
   });
@@ -359,6 +534,8 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   for (const bad of [
     { merge: pr.base.sha },
     { pull: { ...pr, head: pr.base } },
+    { changes, pull: { ...pr, base: { ...pr.base, sha: "old" } } },
+    { changes, pull: { ...pr, head: pr.base } },
   ]) {
     const stale = run(bad);
     assert.equal(stale.status, 1);

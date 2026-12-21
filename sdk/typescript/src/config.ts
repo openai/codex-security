@@ -1,10 +1,18 @@
+import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify, TomlError } from "smol-toml";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import { z } from "zod";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
+import { readUtf8File } from "./utf8.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -15,6 +23,7 @@ export interface JsonObject {
 export interface CodexSecurityConfig {
   pluginPath?: string;
   codexOverrides?: JsonObject;
+  /** @deprecated Ignored by the Node.js runtime. */
   pythonPath?: string;
 }
 
@@ -65,7 +74,7 @@ export const MODEL_FILE_SETTINGS = [
   "experimental_compact_prompt_file",
 ] as const;
 
-export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
+export { PREFERRED_PATCH_MODEL } from "./cli-daybreak.js";
 
 export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   approval_policy: "on-request",
@@ -123,8 +132,7 @@ export async function readCodexAuthConfig(
       integersAsBigInt: "asNeeded",
     }) as JsonObject;
   } catch (error) {
-    if (!required || (error as NodeJS.ErrnoException).code === "ENOENT")
-      return {};
+    if (!required || nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
       `Could not read Codex sign-in settings from ${join(home, "config.toml")}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
@@ -373,10 +381,34 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const configured = selectedSetting(config, "approval_policy");
-  return configured === "never" ? "never" : "on-request";
+  const policy = selectedSetting(config, "approval_policy") ?? "on-request";
+  if (policy === "never" || policy === "on-request") return policy;
+  onWarning?.(
+    `Ignoring ${approvalSetting(config, policy)}. Local scans will use on-request.`,
+  );
+  return "on-request";
 }
+
+function approvalSetting(config: Readonly<JsonObject>, policy: JsonValue) {
+  const profile = config["profile"];
+  const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+  return `approval_policy=${inspect(policy)}${context}`;
+}
+
+const scanPolicy = z.union([
+  z.enum(["never", "on-request", "on-failure"]),
+  z.strictObject({
+    granular: z.strictObject({
+      sandbox_approval: z.boolean(),
+      rules: z.boolean(),
+      mcp_elicitations: z.boolean(),
+      request_permissions: z.boolean().optional(),
+      skill_approval: z.boolean().optional(),
+    }),
+  }),
+]);
 
 /** @internal */
 export function selectedScanProfile(
@@ -395,17 +427,46 @@ export function selectedScanProfile(
 
 // Match native Codex's whitespace handling for the flags we read before
 // launch. Literal keys inside provider definitions and other tables stay intact.
+function scanFlagName(key: string): string {
+  return key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 function normalizeScanFlags(
   table: JsonObject,
   names: readonly string[],
   target = table,
-): void {
+): number {
+  let count = 0;
   for (const [key, value] of Object.entries(table)) {
-    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    const name = scanFlagName(key);
     if (!names.includes(name)) continue;
     if (key !== name || table !== target) delete table[key];
     target[name] = value;
+    count++;
   }
+  return count;
+}
+
+/** @internal The recipe owns the effective policy. Older private snapshots
+ * can repeat it under a whitespace-padded key or retain an explicit clear. */
+export function removeReplayApprovalPolicy(
+  overrides: JsonObject,
+  recipe: JsonObject,
+): void {
+  const key = "approval_policy";
+  if (!Object.hasOwn(recipe, key)) return;
+  const saved: JsonObject = {};
+  const count = normalizeScanFlags(overrides, [key], saved);
+  const policy = saved[key];
+  if (
+    count > 1 ||
+    (policy != null &&
+      (!scanPolicy.safeParse(policy).success ||
+        scanApprovalPolicy(saved) !== recipe[key]))
+  )
+    throw new ConfigurationError(
+      "Conflicting approval_policy settings in the saved scan. Start a new scan with an explicit policy.",
+    );
 }
 
 // TOML emits literal scalar flags before nested tables. Fold these per layer
@@ -436,15 +497,17 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
   const nested = [layer["model_providers"]];
   const providerTables: JsonObject[] = [];
   for (const [key, value] of Object.entries(layer)) {
-    const [table, id, ...fields] = key
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-      .split(".");
+    const [table, id, ...fields] = scanFlagName(key).split(".");
     if (table !== "model_providers" || key === table) continue;
     if (id === undefined) {
       if (!isObject(value)) nested.length = 0;
@@ -454,9 +517,9 @@ function normalizeCyberSettings(layer: JsonObject): void {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
       deepMerge(providerFields, field);
-    } else if (isObject(value)) {
+    } else {
       providerTables.push({ [id]: value });
-    } else continue;
+    }
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
@@ -549,13 +612,14 @@ export async function readCodexFileProfile(
   }
   let nativeProfile: JsonObject;
   try {
-    nativeProfile = parse(
-      await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
-    ) as JsonObject;
+    const path = join(profileHome, `${profileName}.config.toml`);
+    nativeProfile = parse(await readUtf8File(path)) as JsonObject;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
-      `Could not read Codex profile ${profileName}.`,
+      error instanceof CodexSecurityError
+        ? error.message
+        : `Could not read Codex profile ${profileName}.`,
       { cause: error },
     );
   }
@@ -626,7 +690,7 @@ export function resolveNestedConfigPaths(
 export async function mergedCodexConfig(
   config: CodexSecurityConfig,
   profileHome?: string,
-  purpose: "scan" | "login" = "scan",
+  purpose?: "scan" | "login",
 ): Promise<JsonObject> {
   return (await loadCodexConfig(config, profileHome, purpose)).config;
 }
@@ -635,7 +699,7 @@ export async function mergedCodexConfig(
 export async function loadCodexConfig(
   config: CodexSecurityConfig,
   profileHome?: string,
-  purpose: "scan" | "login" = "scan",
+  purpose?: "scan" | "login",
 ) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
@@ -644,6 +708,22 @@ export async function loadCodexConfig(
   const overrides = structuredClone(config.codexOverrides ?? {});
   prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
+  if (purpose === "scan") {
+    // Resolve the whole policy before merging other settings, including tables.
+    const key = "approval_policy";
+    const selected = selectedScanProfile(overrides) ?? {};
+    const profile = normalizeScanFlags(selected, [key]);
+    const root = normalizeScanFlags(overrides, [key]);
+    const file = normalizeScanFlags(nativeProfile, [key]);
+    if (profile > 1 || (selected[key] == null && (root || file) > 1))
+      throw new ConfigurationError("Duplicate approval_policy setting.");
+    if (root) delete nativeProfile[key];
+    const policy = selected[key] ?? overrides[key] ?? nativeProfile[key];
+    if (policy != null && !scanPolicy.safeParse(policy).success)
+      throw new ConfigurationError(
+        `Invalid ${approvalSetting(overrides, policy)}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
+      );
+  }
   const defaults: JsonObject = structuredClone(DEFAULT_CODEX_CONFIG);
   // Native login keeps the credential home's existing store unless one was requested.
   if (purpose === "login") delete defaults["cli_auth_credentials_store"];
@@ -835,6 +915,35 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
           : "features.multi_agent_v2 must remain a table with enabled = true.";
     throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve providers within a source and discard policies replaced by the CLI.
+export function nativeOverrideLayer(
+  source: JsonObject = {},
+  higher: JsonObject = {},
+): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  function normalize(table: JsonObject, override?: JsonValue) {
+    normalizeProviderTables(table);
+    if (
+      isObject(override) &&
+      Object.keys(override).some(
+        (key) => scanFlagName(key) === "approval_policy",
+      )
+    )
+      normalizeScanFlags(table, ["approval_policy"], {});
+  }
+  normalize(layer, higher);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    const overrides = higher["profiles"];
+    for (const [name, profile] of Object.entries(profiles))
+      if (isObject(profile))
+        normalize(profile, isObject(overrides) ? overrides[name] : undefined);
+  }
+  return layer;
 }
 
 export function mergeCodexOverrides(

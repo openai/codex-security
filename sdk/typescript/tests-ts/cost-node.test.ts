@@ -6,17 +6,17 @@ import { promisify } from "node:util";
 import { constants, zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   writeSession,
   basicUsage,
   responseMessage,
 } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cost-node-",
 );
-afterEach(cleanup);
 
 let moduleSource: string;
 beforeAll(async () => {
@@ -46,17 +46,10 @@ async function runCostModule(
   return stdout.trim();
 }
 
-for (const capabilities of ["native", "without zstd"]) {
-  test.each([
-    ["complete", false],
-    ["complete", true],
-    ["truncated", false],
-    ["truncated", true],
-    ["bad checksum", false],
-    ["bad checksum", true],
-  ] as const)(
-    `accounts for every compressed frame in Node with ${capabilities} capabilities (%s; session events=%p)`,
-    async (tail, observeSessionEvents) => {
+for (const observeSessionEvents of [false, true]) {
+  test.each(["complete", "truncated", "bad checksum"] as const)(
+    `accounts for every compressed frame in Node (%s; session events=${observeSessionEvents})`,
+    async (tail) => {
       const root = await temporaryDirectory();
       const home = join(root, "home");
       await writeSession(home, "parent", {
@@ -112,10 +105,6 @@ for (const capabilities of ["native", "without zstd"]) {
       const stdout = await runCostModule(
         root,
         `
-            import zlib from "node:zlib";
-            if (${JSON.stringify(capabilities)} === "without zstd") {
-              delete zlib.createZstdDecompress;
-            }
             const { ScanCostTracker } = await import(moduleUrl);
             let measurement;
             const tracker = new ScanCostTracker({

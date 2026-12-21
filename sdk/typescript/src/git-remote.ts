@@ -56,8 +56,8 @@ export function azureReposHttpsUrl(url: URL, path: string): string | undefined {
     url.password ||
     (url.port && url.port !== "22")
   )
-    return;
+    return undefined;
   const match = /^v3\/([^/]+)\/([^/]+)\/([^/]+)$/u.exec(path);
-  if (match)
-    return `https://dev.azure.com/${match[1]}/${match[2]}/_git/${match[3]}`;
+  if (!match) return undefined;
+  return `https://dev.azure.com/${match[1]}/${match[2]}/_git/${match[3]}`;
 }

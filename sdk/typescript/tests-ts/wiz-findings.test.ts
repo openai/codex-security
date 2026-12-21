@@ -562,6 +562,23 @@ test("CSV uses vendor then CVSS severity only when the higher-priority column is
   ]);
 });
 
+test("Wiz checks only the selected primary URL for each JSON finding", () => {
+  const bad = "https://bad host/1";
+  const packages = parse([{ ...wizPackage, portalUrl: bad }]);
+  expect(packages.excluded).toMatchObject([{ position: 1 }]);
+  const result = parse(
+    envelope("iacFindings", [
+      { ...iac, portalUrl: bad },
+      { ...iac, id: "invalid", wizUrl: bad, portalUrl: iac.wizUrl },
+      { ...iac, id: "fallback", wizUrl: "", portalUrl: bad },
+    ]),
+  );
+  expect(result).toMatchObject({
+    findings: [{ evidence: { url: iac.wizUrl } }],
+    excluded: [{ position: 2 }, { position: 3 }],
+  });
+});
+
 test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {
   const rows = [
     { ...wizPackage, vendorSeverity: "NONE" },
@@ -648,21 +665,14 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
     "e\u0301": "combining",
   };
   const rows = [row, { ...row, ID: "csv-occurrence-2" }];
-  const bundle = await mkdtemp(
-    join(import.meta.dir, "..", ".wiz-publication-"),
-  );
-  try {
-    const modulePath = await buildNodeModule(
-      join(import.meta.dir, "../src/external-findings-publish.ts"),
-      bundle,
-    );
-    const publish = async (locale: string) => {
-      const { stdout } = await promisify(execFile)(
-        Bun.which("node")!,
-        [
-          "--input-type=module",
-          "-e",
-          `
+  const modulePath = await buildNodeModule("src/external-findings-publish.ts");
+  const publish = async (locale: string) => {
+    const { stdout } = await promisify(execFile)(
+      Bun.which("node")!,
+      [
+        "--input-type=module",
+        "-e",
+        `
           const [module, file] = process.argv.slice(1);
           // Windows ICU reads the user locale independently of LC_ALL.
           if (process.platform === "win32") {
@@ -681,39 +691,36 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
             order: Math.sign("z".localeCompare("ä")), resumed: prepared.preview.resumed, ...result,
           }));
         `,
-          pathToFileURL(modulePath).href,
-          f.file,
-        ],
-        {
-          env: {
-            ...f.environment,
-            LANG: locale,
-            LC_ALL: locale,
-            CODEX_SECURITY_CLOUD_BASE_URL: `http://127.0.0.1:${f.port}`,
-          },
+        pathToFileURL(modulePath).href,
+        f.file,
+      ],
+      {
+        env: {
+          ...f.environment,
+          LANG: locale,
+          LC_ALL: locale,
+          CODEX_SECURITY_CLOUD_BASE_URL: `http://127.0.0.1:${f.port}`,
         },
-      );
-      return JSON.parse(stdout);
-    };
-    await writeFile(f.file, csvReport(rows));
-    f.state.loseResponse = true;
-    const first = await publish("en-US");
-    const savedSubmission = await f.pendingPath();
-    expect(first).toMatchObject({ order: 1, resumed: false, savedSubmission });
-    expect(f.posts).toHaveLength(1);
-    await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
-    const retry = await publish("sv-SE");
-    expect(retry).toMatchObject({
-      order: -1,
-      resumed: true,
-      status: "complete",
-      verified: 2,
-    });
-    expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
-    expect(await Bun.file(savedSubmission).exists()).toBe(false);
-  } finally {
-    await rm(bundle, { recursive: true, force: true });
-  }
+      },
+    );
+    return JSON.parse(stdout);
+  };
+  await writeFile(f.file, csvReport(rows));
+  f.state.loseResponse = true;
+  const first = await publish("en-US");
+  const savedSubmission = await f.pendingPath();
+  expect(first).toMatchObject({ order: 1, resumed: false, savedSubmission });
+  expect(f.posts).toHaveLength(1);
+  await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
+  const retry = await publish("sv-SE");
+  expect(retry).toMatchObject({
+    order: -1,
+    resumed: true,
+    status: "complete",
+    verified: 2,
+  });
+  expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
+  expect(await Bun.file(savedSubmission).exists()).toBe(false);
   expect([...f.reports.keys()]).toEqual([
     "csv-occurrence-1",
     "csv-occurrence-2",
@@ -838,10 +845,7 @@ test.each(["named collection", "normalized JSONL"])(
           ? records.map(encode).join("\n")
           : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
       );
-      const modulePath = await buildNodeModule(
-        join(import.meta.dir, "../src/wiz-findings.ts"),
-        bundle,
-      );
+      const modulePath = await buildNodeModule("src/wiz-findings.ts", bundle);
       // Large collections hit Node's argument limit if spread into a call.
       // Probing large JSONL as CSV can exhaust the heap before normalization.
       execFileSync(Bun.which("node")!, [

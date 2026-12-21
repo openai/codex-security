@@ -1,24 +1,25 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
-import { waitForExit } from "./support/publication.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal } from "./support/sealed-scan.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import {
+import { hash } from "node:crypto";
+import fs, {
   chmod,
   lstat,
   mkdir,
   readFile,
   realpath,
+  rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, test, mock, afterEach } from "bun:test";
+import { describe, expect, test, mock, spyOn, afterEach } from "bun:test";
 import {
   runArtifactExport,
-  runArtifactHelper,
   writeArtifactOutput,
 } from "../src/artifact-export.js";
 import { exportEnvironment, main } from "../src/cli.js";
@@ -28,7 +29,7 @@ import {
   type CoverageDocument,
   type FindingsDocument,
 } from "../src/index.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import {
   SYNTHETIC_CREDENTIALS,
   capture,
@@ -37,24 +38,79 @@ import {
   installStaleSkill,
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import {
-  createCliTest,
-  runCapturedCli,
-  captureCli,
-  failingOutput,
-} from "./support/cli-run.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { runCapturedCli, failingOutput } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-export-",
 );
-afterEach(cleanup);
 
 describe("CLI", () => {
+  test.each([
+    ["unlisted, absent report", 0],
+    ["sealed report", 0],
+    ["historical sealedAt", 0],
+    ["incomplete scan marked completed", 2],
+    ["missing sealed report", 2],
+    ["modified sealed report", 2],
+    ["missing coverage", 2],
+    ["modified findings", 2],
+    ["unindexed findings", 2],
+    ["invalid UTF-8 with a matching seal", 2],
+    ["invalid identity", 2],
+    ["unsealed manifest", 2],
+  ] as const)(
+    "CLI directory JSON stdout preserves the sealed bytes with %s",
+    async (scenario, status) => {
+      const directory = await copyCompletedScan(await temporaryDirectory());
+      const findingsPath = join(directory, "findings.json");
+      const reportPath = join(directory, "report.md");
+      const manifestPath = join(directory, "scan-manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      const { scan } = manifest;
+      const findings = JSON.parse(await readFile(findingsPath, "utf8"));
+      const finding = findings.findings[0];
+      finding.validation = { evidence_refs: [null, "historical 雪"] };
+      if (scenario === "invalid identity") finding.identity.anchor = "changed";
+      const bytes = Buffer.from(`\ufeff ${JSON.stringify(findings)}\r\n \t`);
+      if (scenario === "invalid UTF-8 with a matching seal")
+        bytes[bytes.indexOf("雪")] = 0xff;
+      await writeFile(findingsPath, bytes);
+      if (scenario !== "historical sealedAt") delete scan.sealedAt;
+      if (scenario === "unlisted, absent report") await rm(reportPath);
+      else
+        scan.artifacts.push({ path: "report.md", mediaType: "text/markdown" });
+      if (scenario === "unindexed findings")
+        scan.artifacts = scan.artifacts.filter(
+          (item: { path: string }) => item.path !== "findings.json",
+        );
+      if (scenario === "unsealed manifest") scan.artifacts = [];
+      if (scenario === "incomplete scan marked completed")
+        scan.complete = false;
+      await reseal(directory, manifest);
+      if (scenario === "missing sealed report") await rm(reportPath);
+      if (scenario === "modified sealed report")
+        await writeFile(reportPath, "Changed");
+      if (scenario === "missing coverage")
+        await rm(join(directory, "coverage.json"));
+      if (scenario === "modified findings")
+        await writeJson(findingsPath, findings);
+
+      const expected = status === 0 ? bytes : Buffer.alloc(0);
+      const args = ["export", directory, "--export-format=json", "--output=-"];
+      if (scenario === "sealed report" || scenario === "modified sealed report")
+        args.push("--python", join(directory, "missing-python"));
+      const { stdout } = await expectCliExit(status, args);
+      expect(Buffer.from(stdout)).toEqual(expected);
+    },
+  );
+
   test("does not pass credentials or Python startup paths to the exporter", () => {
     expect(
       exportEnvironment({
         Path: "C:\\Python;C:\\Windows\\System32",
+        ProgramFiles: "C:\\Program Files",
         PYTHON: "/managed/python",
         XDG_CACHE_HOME: "/managed/cache",
         LD_LIBRARY_PATH: "/managed/libraries",
@@ -68,9 +124,8 @@ describe("CLI", () => {
       }),
     ).toEqual({
       Path: "C:\\Python;C:\\Windows\\System32",
-      PYTHON: "/managed/python",
+      ProgramFiles: "C:\\Program Files",
       XDG_CACHE_HOME: "/managed/cache",
-      PYTHONUTF8: "1",
       TMPDIR: "/tmp",
     });
   });
@@ -93,16 +148,14 @@ describe("CLI", () => {
     deps.createSecurity = mustNotInitializeCodex;
     deps.exportFindings = runArtifactExport;
     const scan = await copyCompletedScan(root);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["export", scan, "--output", "-", "--export-format", "csv"],
-        deps,
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
-    expect(cli.stdout.text()).toContain("src/extract.py");
-    expect(cli.stderr.text()).toBe("");
+    const cli = await expectCliExit(
+      0,
+      ["export", scan, "--output", "-", "--export-format", "csv"],
+      deps,
+    );
+    expect(cli.stdout).toStartWith("occurrence_id,finding_id,");
+    expect(cli.stdout).toContain("src/extract.py");
+    expect(cli.stderr).toBe("");
     const failure = dependencies();
     failure.exportFindings = async () => {
       throw new Error("EACCES: synthetic export denied");
@@ -122,20 +175,17 @@ describe("CLI", () => {
         "Invalid option:",
       ],
     ] as const) {
-      const failed = createCliTest(main);
-      expect(await failed.runCli([...args], failure)).toBe(2);
-      expect(failed.stdout.text()).toBe("");
-      expect(failed.stderr.text()).toContain(diagnostic);
+      const failed = await expectCliExit(2, [...args], failure);
+      expect(failed.stdout).toBe("");
+      expect(failed.stderr).toContain(diagnostic);
     }
     for (const metadata of ["--help", "--schema"]) {
-      const result = createCliTest(main);
-      expect(
-        await result.runCli(
-          ["export", "scan", "--output", "-", metadata],
-          failure,
-        ),
-      ).toBe(0);
-      expect(result.stdout.text()).not.toBe("");
+      const result = await expectCliExit(
+        0,
+        ["export", "scan", "--output", "-", metadata],
+        failure,
+      );
+      expect(result.stdout).not.toBe("");
     }
   });
 
@@ -151,40 +201,70 @@ describe("CLI", () => {
   )(
     "refuses $flags on raw artifact stdout before exporting",
     async ({ flags }) => {
-      const cli = createCliTest(main);
       const deps = dependencies();
       deps.exportFindings = mock(async () => Buffer.from("unexpected"));
-      expect(
-        await cli.runCli(["export", "scan", "--output", "-", ...flags], deps),
-      ).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain(flags[0]!);
+      const cli = await expectCliExit(
+        2,
+        ["export", "scan", "--output", "-", ...flags],
+        deps,
+      );
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain(flags[0]!);
       expect(deps.exportFindings).not.toHaveBeenCalled();
     },
   );
 
-  test("atomically preserves the default file and explicitly replaces a requested output", async () => {
+  test("saved JSON exports keep the manifest pin without hard links", async () => {
+    const directory = await temporaryDirectory();
+    const scanDir = await copyCompletedScan(directory);
+    const manifestDigest =
+      "sha256:" +
+      hash("sha256", await readFile(join(scanDir, "scan-manifest.json")));
+    const deps = {
+      ...dependencies({ currentDirectory: directory }),
+      exportFindings: runArtifactExport,
+      runWorkbench: async () => ({ scan: { scanDir, manifestDigest } }),
+    };
+    using link = spyOn(fs, "link").mockRejectedValue(
+      Object.assign(new Error("Links unsupported"), { code: "ENOTSUP" }),
+    );
+    const args = [
+      "export",
+      "--scan",
+      "scan_example_001",
+      "--export-format",
+      "json",
+    ];
+    for (const output of [[], ["--output", "saved.json"]]) {
+      expect(await runCapturedCli(main, [...args, ...output], deps)).toBe(0);
+      expect(
+        await readFile(join(directory, output[1] ?? "findings.json")),
+      ).toEqual(await readFile(join(scanDir, "findings.json")));
+    }
+    expect(link).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(["json", "html"])("preserves %s by default", async (format) => {
     const directory = await temporaryDirectory("export-no-clobber-");
     const scan = await copyCompletedScan(directory);
     const deps = {
       ...dependencies({ currentDirectory: directory }),
       exportFindings: runArtifactExport,
     };
-    const args = ["export", scan, "--export-format", "json"];
+    const args = ["export", scan, "--export-format", format];
     const [first, second] = await Promise.all([
       runCapturedCli(main, args, deps),
       runCapturedCli(main, args, deps),
     ]);
     expect([first, second].sort()).toEqual([0, 2]);
-    const path = join(directory, "findings.json");
+    const path = join(directory, "findings." + format);
     const artifact = await readFile(path, "utf8");
-    expect(JSON.parse(artifact).findings).toHaveLength(1);
+    if (format === "json")
+      expect(JSON.parse(artifact).findings).toHaveLength(1);
+    else expect(artifact).toStartWith("<!DOCTYPE html>");
     await writeFile(path, "my report");
-    const refused = createCliTest(main);
-    expect(await refused.runCli(args, deps)).toBe(2);
-    expect(refused.stderr.text()).toContain(
-      "already exists. Use --output FILE",
-    );
+    const refused = await expectCliExit(2, args, deps);
+    expect(refused.stderr).toContain("already exists. Use --output FILE");
     expect(await readFile(path, "utf8")).toBe("my report");
     expect(await runCapturedCli(main, [...args, "--output", path], deps)).toBe(
       0,
@@ -204,24 +284,18 @@ describe("CLI", () => {
     );
     const template = join(directory, "app template.csv");
     await writeFile(template, sample);
-    const { runCli, stdout, stderr } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "export",
-          scan,
-          "--export-format",
-          "servicenow-avit",
-          "--avit-template",
-          template,
-          "--output",
-          "-",
-        ],
-        undefined,
-      ),
-    ).toBe(0);
-    expect(stdout.text()).toContain("src/extract.py:41");
-    expect(stderr.text()).toContain("Rows with no recorded steps: 1");
+    const { stdout, stderr } = await expectCliExit(0, [
+      "export",
+      scan,
+      "--export-format",
+      "servicenow-avit",
+      "--avit-template",
+      template,
+      "--output",
+      "-",
+    ]);
+    expect(stdout).toContain("src/extract.py:41");
+    expect(stderr).toContain("Rows with no recorded steps: 1");
 
     const options = {
       source: { directory: scan },
@@ -237,22 +311,19 @@ describe("CLI", () => {
   test("reports default-source history failures once without running the exporter", async () => {
     const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
     deps.exportFindings = mock(async () => undefined);
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(await runCli(["export"], deps)).toBe(2);
-    expect(stderr.text()).toBe(
+    const { stdout, stderr } = await expectCliExit(2, ["export"], deps);
+    expect(stderr).toBe(
       "codex-security: No completed scans found for the current repository.\n",
     );
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
     expect(deps.exportFindings).not.toHaveBeenCalled();
   });
 
-  const saved =
-    "exports a saved model with the selected Python and rejects a changed manifest";
+  const saved = "exports a saved model and rejects a changed manifest";
   test(saved, async () => {
     const root = await temporaryDirectory();
-    const python =
-      process.env["TEST_EXPORT_PYTHON"] ?? (await resolvePluginPython());
+    const python = join(root, "missing-python");
     if (
       runTestInSubprocess(
         import.meta.path,
@@ -260,8 +331,6 @@ describe("CLI", () => {
         {
           CODEX_HOME: join(root, "codex-home"),
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
-          PYTHON: join(root, "missing-python"),
-          TEST_EXPORT_PYTHON: python,
         },
         root,
       )
@@ -272,7 +341,7 @@ describe("CLI", () => {
     await mkdir(scanDir, { mode: 0o700 });
     const environment = process.env;
     const workbench = (args: readonly string[]) =>
-      runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, args);
+      runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args);
     const registered = await workbench(
       scanRegistrationArguments(repository, scanDir),
     );
@@ -313,25 +382,19 @@ describe("CLI", () => {
       staged,
     ]);
 
-    async function exportModel(...selector: string[]) {
-      const cli = createCliTest(main);
-      const status = await cli.runCli(
-        [
-          "export",
-          ...selector,
-          "--artifact",
-          "threat-model",
-          "--output",
-          "-",
-          "--python",
-          python,
-        ],
-        undefined,
-      );
-      return { status, stdout: cli.stdout.text(), stderr: cli.stderr.text() };
+    function exportModel(status: number, ...selector: string[]) {
+      return expectCliExit(status, [
+        "export",
+        ...selector,
+        "--artifact",
+        "threat-model",
+        "--output",
+        "-",
+        "--python",
+        python,
+      ]);
     }
-    const provisional = await exportModel("--scan", scanId.slice(0, 8));
-    expect(provisional.status, provisional.stderr).toBe(0);
+    const provisional = await exportModel(0, "--scan", scanId.slice(0, 8));
     expect(provisional.stdout).toStartWith(content);
     await workbench(["complete-scan", "--scan-id", scanId]);
     const sealedManifest = await readFile(manifestPath);
@@ -351,8 +414,7 @@ describe("CLI", () => {
     };
     try {
       await permissions(0o500);
-      const latest = await exportModel();
-      expect(latest.status, latest.stderr).toBe(0);
+      const latest = await exportModel(0);
       expect(latest.stdout).toStartWith(content);
       expect(latest.stderr).toBe("");
       await exportWithSdk();
@@ -371,15 +433,17 @@ describe("CLI", () => {
     const previous = await readFile(output, "utf8");
     const diagnostic = "manifest changed after completion";
     for (const args of [[], ["--scan", scanId.slice(0, 8)]]) {
-      const rejected = await exportModel(...args);
+      const rejected = await exportModel(2, ...args);
       expect(rejected).toMatchObject({
-        status: 2,
         stdout: "",
         stderr: expect.stringContaining(diagnostic),
       });
     }
     await expect(exportWithSdk()).rejects.toThrow(diagnostic);
     expect(await readFile(output, "utf8")).toBe(previous);
+    await expect(
+      exportArtifact({ source: { scanId }, format: "json", output: "-" }),
+    ).rejects.toThrow(diagnostic);
   });
 
   test("defaults model exports to threatmodel.md and findings to results.sarif", async () => {
@@ -432,17 +496,20 @@ describe("CLI", () => {
         "CSV stdout cannot",
       ],
       [
+        ["saved", "--export-format", "html", "--output", "-", "--json"],
+        "HTML stdout cannot",
+      ],
+      [
         ["saved", "--artifact", "threat-model", "--output", "-", "--json"],
         "Markdown stdout cannot",
       ],
     ] as const) {
-      const stderr = captureCli(main, "stderr");
       const deps = dependencies();
       deps.exportFindings = async () => {
         throw new Error("must not export invalid input");
       };
-      expect(await stderr.run(["export", ...args], deps)).toBe(2);
-      expect(stderr.text()).toContain(expected);
+      const { stderr } = await expectCliExit(2, ["export", ...args], deps);
+      expect(stderr).toContain(expected);
     }
   });
 
@@ -478,27 +545,35 @@ describe("CLI", () => {
     const args = ["export", "--scan", "scan_example_001", "--output", "-"];
     const deps = dependencies();
     deps.exportFindings = runArtifactExport;
-    deps.runWorkbench = async () => ({
-      scan: { scanDir, savedDeferredCount: 2 },
-    });
+    const scan = { scanDir, savedDeferredCount: 2 };
+    deps.runWorkbench = async () => ({ scan });
     const note = "Deferred review items: 2";
-    for (const format of ["json", "csv", "sarif"]) {
-      const { runCli, stdout, stderr } = createCliTest(main);
-      expect(
-        await runCli([...args, "--export-format", format], deps),
-        stderr.text(),
-      ).toBe(0);
+    for (const format of ["json", "csv", "html", "sarif"]) {
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [...args, "--export-format", format],
+        deps,
+      );
       if (format === "sarif") {
-        const [run] = JSON.parse(stdout.text()).runs;
+        const [run] = JSON.parse(stdout).runs;
         expect(
           run.invocations[0].toolExecutionNotifications[0].message.text,
         ).toBe(note);
-        expect(stderr.text()).toBe("");
+        expect(stderr).toBe("");
       } else {
-        expect(stderr.text().trim()).toBe("codex-security: warning: " + note);
-        expect(stdout.text()).not.toContain(note);
+        expect(stderr.trim()).toBe("codex-security: warning: " + note);
+        expect(stdout.includes(note)).toBe(format === "html");
       }
     }
+    const html = [...args, "--export-format", "html"];
+    scan.savedDeferredCount = 0;
+    const { stdout, stderr } = await expectCliExit(0, html, deps);
+    expect(stdout).not.toContain("omits details of deferred review");
+    expect(stderr).toBe("");
+    deps.runWorkbench = async () => ({ scan: { scanDir } });
+    expect((await expectCliExit(0, html, deps)).stdout).toContain(
+      "omits details of deferred review",
+    );
   });
 
   test("warns about deferred review without changing raw findings exports", async () => {
@@ -511,24 +586,24 @@ describe("CLI", () => {
     await reseal(scan);
 
     for (const format of ["json", "csv"]) {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["export", scan, "--export-format", format, "--output", "-"],
-          undefined,
-        ),
-        cli.stderr.text(),
-      ).toBe(0);
-      expect(cli.stderr.text().trim()).toBe(
+      const cli = await expectCliExit(0, [
+        "export",
+        scan,
+        "--export-format",
+        format,
+        "--output",
+        "-",
+      ]);
+      expect(cli.stderr.trim()).toBe(
         "codex-security: warning: Deferred review items: 1",
       );
       if (format === "json") {
-        expect(cli.stdout.text()).toBe(
+        expect(cli.stdout).toBe(
           await readFile(join(scan, "findings.json"), "utf8"),
         );
       } else {
-        expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
-        expect(cli.stdout.text()).not.toContain("Deferred review items");
+        expect(cli.stdout).toStartWith("occurrence_id,finding_id,");
+        expect(cli.stdout).not.toContain("Deferred review items");
       }
     }
 
@@ -600,28 +675,29 @@ describe("CLI", () => {
     );
   });
 
-  test("reports a failed write while the producer's pipe is still closing", async () => {
-    const pipe = new PassThrough({
-      destroy(error, done) {
-        setImmediate(() => done(error));
-      },
-    });
-    pipe.write("A");
-    const failure = new Error("destination closed");
-    const output = new Writable({
-      write(_chunk, _encoding, done) {
-        setImmediate(() => done(failure));
-      },
-      destroy(error, done) {
-        setImmediate(() => done(error));
-      },
-    });
-    const closed = new Promise((resolve) => output.once("close", resolve));
-    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
-    expect(pipe.closed).toBe(false);
-    await closed;
-    expect(output.listenerCount("error")).toBe(0);
-  });
+  test.each([1, 128 * 1024])(
+    "stops after a delayed failure writing a %i-byte chunk",
+    async (size) => {
+      const failure = new Error("destination closed");
+      const writes: number[] = [];
+      const output = new Writable({
+        write(chunk, _encoding, done) {
+          writes.push(chunk.length);
+          setImmediate(() => done(failure));
+        },
+        destroy(error, done) {
+          setImmediate(() => done(error));
+        },
+      });
+      const closed = new Promise((resolve) => output.once("close", resolve));
+      await expect(
+        writeArtifactOutput(output, [Buffer.alloc(size), Buffer.from("next")]),
+      ).rejects.toBe(failure);
+      await closed;
+      expect(writes).toEqual([size]);
+      expect(output.listenerCount("error")).toBe(0);
+    },
+  );
 
   test("rejects when stdout closes during a backpressured write", async () => {
     const output = new PassThrough({ highWaterMark: 1 });
@@ -631,79 +707,24 @@ describe("CLI", () => {
     });
   });
 
-  test("handles a pending stdout write after the producer fails", async () => {
-    const pipe = new PassThrough();
-    const failure = new Error("producer failed");
-    let finishWrite!: (error?: Error) => void;
+  test("a formatting error preserves a pending write's error listener", async () => {
+    const failure = new Error("formatting failed");
+    function* records() {
+      yield Buffer.from("A");
+      throw failure;
+    }
+    let finishWrite!: (error: Error) => void;
     const output = new Writable({
       write(_chunk, _encoding, done) {
         finishWrite = done;
-        pipe.destroy(failure);
       },
     });
-    pipe.write("A");
     const closed = new Promise((resolve) => output.once("close", resolve));
-    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
+    await expect(writeArtifactOutput(output, records())).rejects.toBe(failure);
     finishWrite(new Error("stdout failed"));
     await closed;
     expect(output.listenerCount("error")).toBe(0);
   });
-
-  test.each([
-    ["success", 1],
-    ["failure", 1],
-    ["failure", 65536],
-  ] as const)(
-    "forwards a live export through write %s with high water mark %i",
-    async (outcome, highWaterMark) => {
-      const pluginRoot = await temporaryDirectory();
-      const scripts = join(pluginRoot, "scripts");
-      const pidFile = join(pluginRoot, "pid");
-      await mkdir(scripts);
-      await writeFile(
-        join(scripts, "finalize_scan_contract.py"),
-        `import os, sys, time
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-sys.stdout.buffer.write(b"A")
-sys.stdout.buffer.flush()
-deadline = time.monotonic() + 5
-while not os.path.exists(sys.argv[1] + ".received"):
-    if time.monotonic() > deadline:
-        open(sys.argv[1] + ".expired", "w").close()
-        sys.exit("The destination never received the first byte")
-    time.sleep(0.01)
-sys.stdout.buffer.write(b"B")
-`,
-      );
-      const error = new Error("destination closed");
-      let received = "";
-      const output = new Writable({
-        highWaterMark,
-        write(chunk, _encoding, cb) {
-          received += chunk.toString();
-          if (outcome === "failure") queueMicrotask(() => cb(error));
-          else if (received === "A") {
-            writeFile(pidFile + ".received", "").then(() => cb(), cb);
-          } else cb();
-        },
-      });
-      try {
-        const pending = runArtifactHelper([pidFile], { output, pluginRoot });
-        if (outcome === "failure") {
-          await expect(pending).rejects.toThrow(error.message);
-          expect(received).toBe("A");
-        } else {
-          await pending;
-          expect(received).toBe("AB");
-        }
-        await waitForExit(Number(await readFile(pidFile, "utf8")));
-        expect(await Bun.file(pidFile + ".expired").exists()).toBe(false);
-      } finally {
-        output.destroy();
-      }
-    },
-  );
 
   const homePaths =
     "exports private SARIF with source hashes and deferred warnings using home-relative paths";
@@ -733,23 +754,16 @@ sys.stdout.buffer.write(b"B")
     await writeJson(path, coverage);
     await reseal(scan);
     const output = join(scan, "exports", "results.sarif");
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [
-          "export",
-          "~/scan",
-          "--output",
-          "~/scan/exports/results.sarif",
-          "--source-root",
-          "~/source",
-        ],
-        undefined,
-      ),
-      cli.stderr.text(),
-    ).toBe(0);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toBe(`SARIF: ${output}\n`);
+    const cli = await expectCliExit(0, [
+      "export",
+      "~/scan",
+      "--output",
+      "~/scan/exports/results.sarif",
+      "--source-root",
+      "~/source",
+    ]);
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toBe(`SARIF: ${output}\n`);
     if (process.platform !== "win32")
       expect((await stat(output)).mode & 0o777).toBe(0o600);
     const sarif = JSON.parse(await readFile(output, "utf8"));
@@ -783,15 +797,16 @@ sys.stdout.buffer.write(b"B")
   test("explains a missing export-output directory", async () => {
     const root = await temporaryDirectory();
     const output = join(root, "reports", "results.sarif");
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["export", "scan", "--output", output], dependencies()),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["export", "scan", "--output", output],
+      dependencies(),
+    );
+    expect(stderr).toContain(
       `Export output directory does not exist: ${join(root, "reports")}`,
     );
-    expect(stderr.text()).toContain("Create the directory and retry");
-    expect(stderr.text()).not.toContain("ENOENT");
+    expect(stderr).toContain("Create the directory and retry");
+    expect(stderr).not.toContain("ENOENT");
   });
 
   test.skipIf(process.platform === "win32")(
@@ -807,16 +822,12 @@ sys.stdout.buffer.write(b"B")
         "missing-\\x1b\\x9bsk-proj-SYNTHETIC_KEEP",
       );
       const output = join(scan, "exports", "results.sarif");
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(["export", scan, "--output", output], undefined),
-      ).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain(
-        `scan directory ${escaped}: expected an existing non-symlink directory`,
+      const cli = await expectCliExit(2, ["export", scan, "--output", output]);
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain(
+        `scan directory ${escaped}: expected an existing non-symlink directory: No such file or directory`,
       );
-      expect(cli.stderr.text()).toContain("No such file or directory");
-      expect(cli.stderr.text()).not.toMatch(/[\u001b\u009b]/);
+      expect(cli.stderr).not.toMatch(/[\u001b\u009b]/);
       await expect(
         exportArtifact({ source: { directory: scan }, output }),
       ).rejects.toThrow(escaped);
@@ -830,14 +841,16 @@ sys.stdout.buffer.write(b"B")
     const output = join(directory, "results.sarif");
     await writeFile(outside, "unchanged\n");
     await symlink(outside, output);
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["export", scan, "--output", output], undefined),
-    ).toBe(2);
+    const { stderr } = await expectCliExit(2, [
+      "export",
+      scan,
+      "--output",
+      output,
+    ]);
     expect(await readFile(outside, "utf8")).toBe("unchanged\n");
     expect((await lstat(output)).isSymbolicLink()).toBe(true);
-    expect(stderr.text()).toMatch(
-      /codex-security: results\.sarif: (?:expected a regular non-symlink file|\[Errno 22\] scan-local files must not be reparse points)/u,
+    expect(stderr).toContain(
+      "codex-security: results.sarif: expected a regular non-symlink file",
     );
   });
 
@@ -893,18 +906,16 @@ sys.stdout.buffer.write(b"B")
       const link = join(parent, "link");
       const output = join(link, "findings.json");
       await symlink(outside, link, "junction");
-      const cli = createCliTest(main);
-      const status = await cli.runCli(
+      const cli = await expectCliExit(
+        error ? 2 : 0,
         ["export", scan, "--export-format", "json", "--output", output],
         deps,
       );
       if (error) {
-        expect(status).toBe(2);
-        expect(cli.stderr.text()).toContain(error);
+        expect(cli.stderr).toContain(error);
         expect(await readFile(path, "utf8")).toBe("existing report");
       } else {
-        expect(status).toBe(0);
-        expect(cli.stderr.text()).toBe(`JSON: ${output}\n`);
+        expect(cli.stderr).toBe(`JSON: ${output}\n`);
         expect((await readJson<FindingsDocument>(path)).findings).toHaveLength(
           1,
         );
@@ -913,14 +924,17 @@ sys.stdout.buffer.write(b"B")
   });
 
   test("preserves strict export diagnostics without a stack trace", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const diagnostic = `manifest.scan: SARIF projection requires a sealed scan ${SYNTHETIC_CREDENTIALS}`;
     const deps = dependencies();
     deps.exportFindings = async () => {
       throw new CodexSecurityError(diagnostic);
     };
-    expect(await runCli(["export", "scan", "--output", "-"], deps)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toBe(`codex-security: ${diagnostic}\n`);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["export", "scan", "--output", "-"],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toBe(`codex-security: ${diagnostic}\n`);
   });
 });
