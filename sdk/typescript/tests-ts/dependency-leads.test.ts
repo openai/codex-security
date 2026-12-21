@@ -25,7 +25,7 @@ import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-async function writeFixture(root: string, path: string, text: string | Buffer) {
+async function writeFixture(root: string, path: string, text: string) {
   const file = join(root, path);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, text);
@@ -321,45 +321,6 @@ test("matches only installed copies and preserves every location for source revi
   source = "node_modules/codec/index.js";
   await writeFile(join(repository, source), "module.exports = {}");
   await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
-});
-
-test("reports malformed UTF-8 in lockfiles without returning partial pins", async () => {
-  await using tmp = await scopedTemporaryDirectory("inventory-");
-  const metadata = "site/demo-1.0.dist-info/METADATA";
-  await writeFixture(
-    tmp.path,
-    metadata,
-    Buffer.from("Name: demo\nVersion: 1.0\n\ncafé", "latin1"),
-  );
-  await writeFile(
-    join(tmp.path, "package-lock.json"),
-    Buffer.from(
-      JSON.stringify({
-        packages: {
-          "node_modules/codec": { version: "1.0.0" },
-          "node_modules/café": { version: "2.0.0" },
-        },
-      }),
-      "latin1",
-    ),
-  );
-  const options = {
-    repository: tmp.path,
-    excludePaths: [],
-    signal: new AbortController().signal,
-  };
-  await expect(installedPackages(options)).rejects.toThrow("package-lock.json");
-  const warnings: string[] = [];
-  expect(
-    await installedPackages({
-      ...options,
-      warn: (message) => warnings.push(message),
-    }),
-  ).toEqual([
-    { ecosystem: "PyPI", name: "demo", version: "1.0", locations: [metadata] },
-  ]);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toContain("package-lock.json");
 });
 
 test("keeps duplicate installations in stable order across directory and metadata reads", async () => {
@@ -728,9 +689,12 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     "excluded/node_modules/other/package.json",
     JSON.stringify({ name: "other", version: "1.0.0" }),
   );
-  await writeJson(join(scan.targetPath, "package-lock.json"), {
-    packages: { "node_modules/missing": { version: "1.0.0" } },
-  });
+  // npm still reads this pin if the deprecation message contains a non-UTF-8 byte.
+  await writeFile(
+    join(scan.targetPath, "package-lock.json"),
+    '{"lockfileVersion":3,"packages":{"node_modules/missing":{"version":"1.0.0","deprecated":"obsolète"}}}',
+    "latin1",
+  );
   const request = mock(async () =>
     osvArchive(
       {

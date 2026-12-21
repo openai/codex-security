@@ -6,7 +6,6 @@ import {
   releaseKey,
   type InstalledPackage,
 } from "./dependency-leads.js";
-import { decodeUtf8Input } from "./utf8.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
@@ -187,9 +186,7 @@ export async function installedPackages({
         const bytes = await file.readFile({ signal });
         if (!parse) return mavenPackages(path, bytes, signal);
         try {
-          return parse(
-            locked ? decodeUtf8Input(bytes, path) : bytes.toString("utf8"),
-          );
+          return parse(bytes.toString("utf8"));
         } catch {
           if (locked) malformed.push(path);
           return [];
