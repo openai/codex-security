@@ -2,7 +2,7 @@ import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
-import { isRecord } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
@@ -246,7 +246,7 @@ export async function savedCheckoutBoundaries(
   try {
     await access(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (nodeErrorCode(error) === "ENOENT") return undefined;
     throw error;
   }
   return readSnapshot(path, savedCheckouts);

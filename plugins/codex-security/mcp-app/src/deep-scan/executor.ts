@@ -4,6 +4,8 @@ import {
   unavailableWriterError,
 } from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
+import { pipeline } from "node:stream/promises";
 import {
   type BigIntStats,
   createReadStream,
@@ -24,11 +26,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import {
-  Codex,
-  type CyberAccessProgram,
-  type ThreadEvent,
-} from "@openai/codex-sdk";
+import { Codex, type CyberAccessProgram } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -116,10 +114,7 @@ interface CodexSdkWorkerRuntimeSettings {
 export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private runtimeSettings?: Promise<CodexSdkWorkerRuntimeSettings>;
   // Each live coordinator keeps the executable selected for its first worker.
-  private codexExecutable?: {
-    signal: AbortSignal;
-    promise: Promise<BoundCodexExecutable>;
-  };
+  private codexExecutable?: Promise<BoundCodexExecutable | undefined>;
   private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
   private watchRefusal = false;
   readParentRefusal?: () => Promise<string | undefined>;
@@ -214,39 +209,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   ): Promise<BoundCodexExecutable> {
     while (true) {
       signal.throwIfAborted();
-      let binding = this.codexExecutable;
-      if (!binding) {
-        binding = {
-          signal,
-          promise: bindCodexExecutable(environment, cwd, signal).catch(
-            (error) => {
-              // An unsuccessful snapshot has not pinned an executable yet.
-              if (this.codexExecutable === binding)
-                this.codexExecutable = undefined;
-              throw error;
-            },
-          ),
-        };
-        this.codexExecutable = binding;
-      }
-      const aborted = Promise.withResolvers<never>();
-      const onAbort = () => aborted.reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
-      try {
-        const executable = await Promise.race([
-          binding.promise,
-          aborted.promise,
-        ]);
-        signal.throwIfAborted();
-        return executable;
-      } catch (error) {
-        signal.throwIfAborted();
-        // Another worker's cancellation does not cancel this caller's first lookup.
-        if (!binding.signal.aborted) throw error;
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+      this.codexExecutable ??= bindCodexExecutable(
+        environment,
+        cwd,
+        signal,
+      ).catch((error) => {
+        this.codexExecutable = undefined;
+        if (!signal.aborted) throw error;
+        // Other workers can retry a canceled first lookup with their own settings.
+        return undefined;
+      });
+      const executable = await abortableCheck(this.codexExecutable, signal);
+      signal.throwIfAborted();
+      if (executable) return executable;
     }
   }
 
@@ -565,7 +540,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const codex =
         nativeProfile === undefined
           ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
+          : createCodexProfileClient({
               ...codexOptions,
               profileName: nativeProfile,
             });
@@ -988,11 +963,11 @@ async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
-  const identity = await codexExecutableIdentity(path);
+  const identity = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
   const sha256 = await codexExecutableDigest(path, signal);
-  const after = await codexExecutableIdentity(path);
+  const after = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (
     !sameCodexExecutableFile(after, identity) ||
@@ -1009,7 +984,7 @@ async function verifyBoundCodexExecutable(
   signal?.throwIfAborted();
   let identity: BigIntStats;
   try {
-    identity = await codexExecutableIdentity(executable.path);
+    identity = await codexExecutableIdentity(executable.path, signal);
     signal?.throwIfAborted();
   } catch (error) {
     signal?.throwIfAborted();
@@ -1025,7 +1000,7 @@ async function verifyBoundCodexExecutable(
         while (true) {
           signal?.throwIfAborted();
           const sha256 = await codexExecutableDigest(executable.path, signal);
-          const after = await codexExecutableIdentity(executable.path);
+          const after = await codexExecutableIdentity(executable.path, signal);
           signal?.throwIfAborted();
           if (
             !sameCodexExecutableFile(after, executable.identity) ||
@@ -1051,17 +1026,28 @@ async function codexExecutableDigest(
 ): Promise<string> {
   signal?.throwIfAborted();
   const digest = createHash("sha256");
+  await abortableCheck(
+    pipeline(createReadStream(path), digest, { signal }),
+    signal,
+  );
+  return digest.read().toString("hex");
+}
+
+// Neither stat nor a closing stream can interrupt an outstanding filesystem read.
+async function abortableCheck<T>(
+  check: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return check;
+  const aborted = Promise.withResolvers<never>();
+  const listener = addAbortListener(signal, () =>
+    aborted.reject(signal.reason),
+  );
   try {
-    for await (const bytes of createReadStream(path, { signal })) {
-      signal?.throwIfAborted();
-      digest.update(bytes);
-    }
-  } catch (error) {
-    signal?.throwIfAborted();
-    throw error;
+    return await Promise.race([check, aborted.promise]);
+  } finally {
+    listener[Symbol.dispose]();
   }
-  signal?.throwIfAborted();
-  return digest.digest("hex");
 }
 
 function sameCodexExecutableFile(
@@ -1076,8 +1062,14 @@ function sameCodexExecutableFile(
   );
 }
 
-async function codexExecutableIdentity(path: string): Promise<BigIntStats> {
-  const metadata = await fs.stat(path, { bigint: true });
+async function codexExecutableIdentity(
+  path: string,
+  signal?: AbortSignal,
+): Promise<BigIntStats> {
+  const metadata = await abortableCheck(
+    fs.stat(path, { bigint: true }),
+    signal,
+  );
   if (!metadata.isFile() || metadata.size === 0n) {
     throw new Error("Codex executable is not a non-empty file.");
   }

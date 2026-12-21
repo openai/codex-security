@@ -335,14 +335,15 @@ async function deduplicateResolvedScan(
       await client.storeDedupeGroups(groups);
       return result;
     }
-    const reviewEnvironment = dependencies.reviewer
+    const { reviewer } = dependencies;
+    const reviewEnvironment = reviewer
       ? environment
       : await (dependencies.resolveReviewEnvironment ?? comparisonEnvironment)(
           environment,
           undefined,
           options.signal,
         );
-    const reviewConfiguration = dependencies.reviewer
+    const reviewConfiguration = reviewer
       ? {}
       : await modelConfigurationForReview(
           environment,
@@ -361,7 +362,7 @@ async function deduplicateResolvedScan(
         dependencies.surface ?? "sdk",
       );
     const privateStatePaths: string[] = [];
-    if (workflow && !dependencies.reviewer) {
+    if (workflow && !reviewer) {
       const root = await canonicalizeModelSafePath(repositoryPath);
       const sqliteHome = await canonicalizeModelSafePath(
         reviewSqliteHome(reviewEnvironment, reviewConfiguration),
@@ -379,16 +380,17 @@ async function deduplicateResolvedScan(
     const source = workflow
       ? await workflow.sourceSnapshot(repositoryPath, { privateStatePaths })
       : undefined;
-    const checkpoints = workflow
-      ? new CheckpointedReviewRunner(
-          workflow,
-          runner,
-          source!,
-          scope,
-          await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
-          options.onDiagnostic,
-        )
-      : undefined;
+    const checkpoints =
+      workflow && source
+        ? new CheckpointedReviewRunner(
+            workflow,
+            runner,
+            source,
+            scope,
+            await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
+            options.onDiagnostic,
+          )
+        : undefined;
     // Two queries can return different observations of the same finding ID.
     const sources = new Map<StoredFinding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
@@ -414,12 +416,18 @@ async function deduplicateResolvedScan(
           return neighborhood;
         },
       },
-      dependencies.reviewer ??
-        new CodexGroupingReviewer(
-          checkpoints ?? runner,
-          reviewConfiguration,
-          (findings) => savedSourceContext(repositoryId, findings, sources),
-        ),
+      // Injected callbacks can edit their inputs. Built-in reviews need the
+      // original objects to look up their saved source associations.
+      reviewer
+        ? {
+            screen: (items) => reviewer.screen(structuredClone(items)),
+            reviewPair: (items) => reviewer.reviewPair(structuredClone(items)),
+          }
+        : new CodexGroupingReviewer(
+            checkpoints ?? runner,
+            reviewConfiguration,
+            (findings) => savedSourceContext(repositoryId, findings, sources),
+          ),
       options.signal,
       options.concurrency,
     );
@@ -427,19 +435,20 @@ async function deduplicateResolvedScan(
     await checkpoints?.assertSourceUnchanged();
     options.signal?.throwIfAborted();
     const result = scanResult(reviewed);
-    await workflow?.prepareDedupe(result, {
-      groups: result.duplicateGroups,
-      ...(local
-        ? {
-            local: {
-              inputDigest: local.inputDigest,
-              source: source!,
-              gitDisabled:
-                environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
-            },
-          }
-        : {}),
-    });
+    if (workflow && source)
+      await workflow.prepareDedupe(result, {
+        groups: result.duplicateGroups,
+        ...(local
+          ? {
+              local: {
+                inputDigest: local.inputDigest,
+                source,
+                gitDisabled:
+                  environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
+              },
+            }
+          : {}),
+      });
     await client.storeDedupeGroups(result.duplicateGroups);
     return result;
   };

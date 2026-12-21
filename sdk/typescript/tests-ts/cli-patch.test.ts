@@ -225,6 +225,45 @@ describe("scan and patch workflow", () => {
       expect(help.stdout).toContain(flag);
   });
 
+  test.each([
+    ["patch", "--external-sandbox", "false"],
+    ["patch", "--create-pr", "false"],
+    ["patch", "--no-create-pr", "true"],
+    ["scan", "--create-pr", "false"],
+    ["scan", "--mock", "false"],
+    ["scan", "--no-dry-run", "TRUE"],
+  ] as const)(
+    "%s %s rejects a separate boolean %s",
+    async (command, flag, value) => {
+      const onCodex = mock(() => 0);
+      const onConfig = mock(() => {});
+      const result = await runWorkflow(
+        [
+          command,
+          ...(command === "scan" && flag === "--create-pr" ? ["--patch"] : []),
+          flag,
+          value,
+        ],
+        { onCodex, onConfig },
+      );
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain(flag.replace("--no-", "--") + "=false");
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(onConfig).not.toHaveBeenCalled();
+    },
+  );
+
+  test("patch accepts explicit false and literal boolean text", async () => {
+    const onCodex = mock<OnCodex>(() => 0);
+    await runWorkflow(
+      ["patch", "--create-pr=false", "--external-sandbox=false", "text:false"],
+      { onCodex },
+    );
+    const request = onCodex.mock.lastCall?.[1]?.appServer;
+    expect(request?.externalSandbox).not.toBe(true);
+    expect(request?.prompt).toContain('["false"]');
+  });
+
   test("rejects incompatible patch options before starting a worker", async () => {
     const onCodex = mock(() => 0);
     for (const [options, error] of [
@@ -327,6 +366,27 @@ describe("scan and patch workflow", () => {
       expect(issues).toEqual(args.filter((arg) => arg !== "--"));
     }
   });
+
+  test.each([
+    ["patch", "occ_saved"],
+    ["verify-fix", "csf_saved"],
+  ] as const)(
+    "%s rejects saved identifiers mixed with prose",
+    async (command, id) => {
+      const onCodex = mock<OnCodex>(() => 1);
+      const run = (input: string) =>
+        runWorkflow([command, "another issue", input], { onCodex });
+      const mixed = await run(id);
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(mixed.exitCode).toBe(2);
+      expect(mixed.stderr).toContain("only finding identifiers");
+
+      await run("text:" + id);
+      const prompt = onCodex.mock.lastCall?.[1]?.appServer?.prompt;
+      expect(prompt).toContain(id);
+      expect(prompt).not.toContain("text:" + id);
+    },
+  );
 
   test("direct patch input cannot claim host evidence", async () => {
     const input = {
@@ -913,13 +973,24 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
-  test.each([null, { schemaVersion: 999 }, { recommendation: "block" }])(
-    "rejects invalid patch-risk data (%p) before publication",
-    async (fields) => {
+  test.each([
+    ["missing", ""],
+    [
+      "unclosed fence",
+      "\n```json" + "\n".repeat(32_768) + JSON.stringify(riskReceipt()),
+    ],
+    [
+      "schema version",
+      "\n" + JSON.stringify({ ...riskReceipt(), schemaVersion: 999 }),
+    ],
+    [
+      "recommendation",
+      "\n" + JSON.stringify({ ...riskReceipt(), recommendation: "block" }),
+    ],
+  ])(
+    "rejects invalid patch-risk data (%s) before publication",
+    async (_name, suffix) => {
       const fixtures = await publicationFixtures(initialPatchFiles);
-      const suffix = fields
-        ? "\n" + JSON.stringify({ ...riskReceipt(), ...fields })
-        : "";
       const outcome = await runWorkflow(
         [...savedPatch, "--assess-patch-risk", "--create-pr"],
         {
@@ -2596,12 +2667,15 @@ describe("scan and patch workflow", () => {
                 "list-scans",
                 "--repository",
                 directory,
+                "--prefer-worktree",
                 "--status",
                 "complete",
                 "--limit",
                 "1",
               ]);
-              return { scans: [{ scanId: "scan-complete" }] };
+              return {
+                scans: [{ scanId: "scan-complete", inCurrentWorktree: true }],
+              };
             case "get-scan":
               expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
               return {

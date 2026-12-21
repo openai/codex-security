@@ -843,6 +843,8 @@ canonical paths for shared documents and prompt files.
 Save scan, validation, and post-scan prompt files as UTF-8.
 
 For DOCX files, put guidance in the main document body (`word/document.xml`).
+The archive must contain exactly one such part with a valid checksum and an
+uncompressed size of at most 25 MiB.
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
 It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
@@ -1200,6 +1202,10 @@ instead. That flow retains unassessed source evidence without creating a scan.
 ```bash
 codex-security scan /path/to/repository --mock
 ```
+
+Use `--mock=false` or `--dry-run=false` to explicitly turn off either mode.
+A separate `true` or `false` after these flags is rejected. Use `./false`
+for a repository named `false`.
 
 The SDK equivalent is `security.run(repository, { mock: true })`. Mock scans
 save synthetic results through the normal reporting and history flow without
@@ -2405,6 +2411,12 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
+The `publish` commands and `import sonar` reject conflicting values for
+single-value options. For example, combining `--dry-run` with `--no-dry-run`
+stops the command before publication. You can still repeat selectors such as
+`--finding-id` when publishing a scan to Linear. Only boolean flags accept
+a `--no-` prefix.
+
 `publish findings` requires `--to`. With `--to local`, `--repository`
 takes a checkout path. Supply a stable `--source-key` on every run. Choose a
 different key when you use the same export path for another asset. The CLI
@@ -2777,8 +2789,9 @@ Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
-`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. `--dry-run`
-previews titles offline; `--json` returns structured output.
+`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. Omit a flag
+to use its environment default. Blank team or project IDs are rejected.
+`--dry-run` previews titles offline. `--json` returns structured output.
 
 Sign in to Codex and connect Linear, or set `CODEX_SECURITY_LINEAR_API_KEY` to
 use its API directly. Direct API publication leaves issues unassigned unless
@@ -3079,7 +3092,10 @@ scans record the same repository generation in the selected state database.
 Older scans without this evidence remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
-but their finding histories remain separate.
+but their finding histories remain separate. When comparing clone origins,
+Git decodes percent escapes in SSH URLs and treats them literally in SCP paths.
+For example, `ssh://example.test/team%2Frepo` matches `example.test:team/repo`.
+The SCP path `example.test:team%2Frepo` names a different repository.
 
 Finding confirmation and automatic post-scan matching follow completion order
 in the workbench, without changing sealed report timestamps.
@@ -3728,6 +3744,10 @@ codex-security patch --scan SCAN_ID --severity high --json
 codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 ```
 
+Pass saved IDs separately from descriptions and files. To use an ID as literal
+text, prefix it with `text:`, for example `text:occ_example`. To read a file
+named `occ_example`, use `./occ_example`.
+
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
@@ -3739,9 +3759,10 @@ If the session expires, run `codex-security login` and retry the same patch
 command from that checkout. Failed patches include the worker's diagnostic
 when available.
 
-`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
-completed scan across linked worktrees. `scans show latest` prefers the current
-worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+`patch --scan latest` and `verify-fix --scan latest` select the most recent
+completed scan in the current worktree. If only another worktree has a
+completed scan, `scans show latest` can display it, but patch and verification
+stop. Pass `--scan SCAN_ID` to use that scan's saved checkout.
 
 Use `--json` with saved findings, text or files. Standard mode saves a Codex
 desktop task per finding. Saved-scan patching and verification use the sealed
@@ -3864,6 +3885,10 @@ unfinished edits in `files`. If the comparison cannot finish, the result omits
 `applied`, `filesChanged`, and `files`. Inspect the working tree before retrying.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
+
+Pass `--external-sandbox` and `--create-pr` as bare flags or use `=true`
+or `=false`. A separate `true` or `false` after either flag is rejected.
+Use `text:false` for a literal issue or `./false` for a path named `false`.
 
 For a controlled container providing its own isolation:
 
@@ -4012,6 +4037,11 @@ credentials out of the patch subprocess. URLs must match the selected workspace.
 `verify-fix` checks fixes in a read-only sandbox. It accepts descriptions, saved
 finding IDs, `--scan`, and the Linear issue/project selectors above. Explicitly
 filter for completed Linear issues to check a finished backlog.
+
+Each saved ID you supply must match an open finding that meets any
+`--severity` threshold. Otherwise the command exits with code 2 before
+verification starts. With `--scan` alone or a severity filter and no IDs,
+an empty selection succeeds without running a check.
 
 The CLI selects findings from the workbench and loads their evidence from the
 saved scan artifacts. It measures the verification request with that evidence

@@ -1,3 +1,4 @@
+import { asRecord } from "./record.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanManifest } from "./models.js";
 import type { RestorationIdentity } from "./contract-helpers.js";
@@ -161,10 +162,10 @@ export async function readThreatModelPath(
 // user-supplied paths. Preserve that boundary for in-process exports.
 function exportFailure(cause: unknown, scanDir: string): never {
   if (!(cause instanceof Error)) throw cause;
-  const io = cause.cause as NodeJS.ErrnoException | undefined;
+  const io = asRecord(cause.cause);
   const path = resolve(scanDir);
   const diagnostic =
-    io?.code === "ENOENT" && io.path?.toString() === path
+    io?.["code"] === "ENOENT" && io["path"]?.toString() === path
       ? `scan directory ${path}: expected an existing non-symlink directory: No such file or directory`
       : cause.message;
   const message = diagnostic.replace(/[\p{C}\p{Z}]/gu, (char) => {

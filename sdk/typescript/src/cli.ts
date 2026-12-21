@@ -36,7 +36,12 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
-import { isNonEmptyString, notify, parseJson } from "./value.js";
+import {
+  isNonEmptyString,
+  notify,
+  parseJson,
+  unwrapJsonFence,
+} from "./value.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -474,7 +479,7 @@ import {
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard, wrapActivity } from "./scan-dashboard.js";
-import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import { fitCell, fitLine } from "./terminal-columns.js";
 import {
   TerminalErrorListener,
   type TerminalStream,
@@ -692,7 +697,7 @@ const SCAN_MODEL_OPTIONS = {
   ).shape,
   provider: PROVIDER_OPTION,
 };
-const positiveInteger = z.number().int().positive();
+const positiveInteger = z.int().positive();
 
 const ARCHIVE_EXISTING_OPTION = optInFlag(
   "Archive existing results; requires --output-dir.",
@@ -703,6 +708,12 @@ const VERBOSE_OPTION = optInFlag(
 const SHOW_COST_OPTION = optInFlag(
   "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
+const EXECUTION_FLAGS = new Set([
+  "--dry-run",
+  "--mock",
+  "--external-sandbox",
+  "--create-pr",
+]);
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
 );
@@ -766,7 +777,7 @@ function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
   return commandOptions({
-    scan: `${verb} open findings from a saved scan ID or the latest completed scan.`,
+    scan: `${verb} open findings from a saved scan ID or latest (most recent completed scan in this worktree).`,
     severity: FailureSeveritySchema.optional().describe(
       `${verb} saved findings at or above LEVEL.`,
     ),
@@ -821,9 +832,9 @@ function publicationDestination(
       "--linear-assignee requires --linear-api-key or CODEX_SECURITY_LINEAR_API_KEY.",
     );
   }
-  const teamId =
-    options.linearTeam?.trim() ||
-    environment["CODEX_SECURITY_LINEAR_TEAM"]?.trim();
+  const teamId = (
+    options.linearTeam ?? environment["CODEX_SECURITY_LINEAR_TEAM"]
+  )?.trim();
   if (!teamId) {
     throw new CodexSecurityError(
       "--linear-team or CODEX_SECURITY_LINEAR_TEAM is required.",
@@ -882,19 +893,6 @@ function publicationScanAge(timestamp: string, now: number): string {
   return "just now";
 }
 
-function fitProgressLine(line: string, width: number): string {
-  const plain = stripVTControlCharacters(line);
-  let ellipsisIndex = 0;
-  let used = 0;
-  for (const { index, segment } of graphemes.segment(plain)) {
-    used += stringWidth(segment);
-    if (used > width)
-      return width > 0 ? `${plain.slice(0, ellipsisIndex)}…` : "";
-    if (used < width) ellipsisIndex = index + segment.length;
-  }
-  return line;
-}
-
 function publicationIssueUrl(value: string | undefined): string | undefined {
   if (
     value === undefined ||
@@ -939,9 +937,8 @@ function importedPackageAdvisory({
   function advisoryId(value: unknown) {
     const id = typeof value === "string" ? value.trim() : "";
     if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
-    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
-      return id.toUpperCase();
-    return id;
+    const cve = id.toUpperCase();
+    return cveIdSchema.validate(cve) ? cve : id;
   }
 
   const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
@@ -977,9 +974,7 @@ function renderImportedFindings(
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
       if (message && message !== evidence.title)
-        lines.push(
-          fitProgressLine(`  Message: ${diagnosticValue(message)}`, width),
-        );
+        lines.push(fitLine(`  Message: ${diagnosticValue(message)}`, width));
     }
     const scanner = evidence.details?.scanner_origin?.trim();
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
@@ -1199,10 +1194,7 @@ function publicationProgress(
   function write(message: string, compact = false) {
     const sanitized = diagnosticValue(message);
     const visible = compact
-      ? fitProgressLine(
-          sanitized,
-          Math.max(24, Math.min(stream.columns ?? 120, 160)),
-        )
+      ? fitLine(sanitized, Math.max(24, Math.min(stream.columns ?? 120, 160)))
       : sanitized;
     stream.write(`${visible}\n`);
   }
@@ -1674,7 +1666,7 @@ const scanPreflightOutput = z.looseObject({
   model: z.string(),
   reasoningEffort: z.string(),
   modelProvider: z.string().optional(),
-  configuredParentSessionThreadLimit: z.number().int().positive().optional(),
+  configuredParentSessionThreadLimit: z.int().positive().optional(),
   outputDir: z.string().nullable(),
   stateDirectory: z.string().optional(),
   archiveDir: z.string().optional(),
@@ -1717,7 +1709,6 @@ function scanOutputSchema(
   return z
     .union([
       z
-        .number()
         .int()
         .nonnegative()
         .describe("Token count for the rendered scan output."),
@@ -3588,13 +3579,11 @@ export async function main(
         .optional()
         .describe("Triage status (defaults to open for repository views)."),
       offset: z
-        .number()
         .int()
         .nonnegative()
         .optional()
         .describe("Number of findings to skip."),
       limit: z
-        .number()
         .int()
         .positive()
         .optional()
@@ -4332,7 +4321,7 @@ export async function main(
         )
         .describe("Publish to linear or custom (required)."),
       findingsUrl: optionValue("--findings-url")
-        .url()
+        .check(z.url())
         .optional()
         .describe(
           "Findings API base URL; required with --to custom (for example http://localhost:3000).",
@@ -5764,7 +5753,7 @@ export async function main(
           ref: z.string(),
           product: z.enum(SEMGREP_PLATFORM_PRODUCTS),
           repositoryAliases: z.array(z.string()),
-          findingCount: z.number().int().nonnegative(),
+          findingCount: z.int().nonnegative(),
           findings: z.array(
             z.string().describe("JSON text of a native Semgrep finding."),
           ),
@@ -6796,7 +6785,6 @@ export async function main(
           "Search all repositories instead of only the saved scan's repository.",
         ),
         findingsUrl: z
-          .string()
           .url()
           .optional()
           .describe("Findings API base URL for service-backed deduplication."),
@@ -7922,7 +7910,7 @@ export async function main(
             );
           const cve =
             positionals.length === 1 &&
-            cveIdSchema.safeParse(positionals[0]!.trim().toUpperCase()).success;
+            cveIdSchema.validate(positionals[0]!.trim().toUpperCase());
           if (options.package && cve)
             throw new CodexSecurityError(
               `Cannot combine a CVE ID with --package. ${VALIDATION_INPUT_EXAMPLES}`,
@@ -7996,18 +7984,8 @@ export async function main(
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
             const inputs = [];
-            for (const value of positionals) {
-              const input = await readValidationInput(value, cwd);
-              if (
-                !input.fromFile &&
-                !value.startsWith("text:") &&
-                /\.json$/iu.test(value)
-              )
-                throw new CodexSecurityError(
-                  `Could not find findings file ${diagnosticValue(value)}. Use text:VALUE for literal text.`,
-                );
-              inputs.push(input);
-            }
+            for (const value of positionals)
+              inputs.push(await readValidationInput(value, cwd));
             const context = await readValidationContext(cwd, options);
             return await runInvestigation(
               investigationContext("validate", options.auth),
@@ -8128,7 +8106,7 @@ export async function main(
       destructive: false,
       args: z.object({
         findings: findingArguments.describe(
-          "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+          "Finding text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID.",
         ),
       }),
       options: z.object({
@@ -8197,6 +8175,7 @@ export async function main(
                 options.scan,
                 options.severity,
                 dependencies,
+                "verification",
               )
             : undefined;
           const imports = linear
@@ -8366,7 +8345,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -9169,7 +9148,7 @@ export async function main(
         ),
       }),
       output: z.object({
-        reports: z.number().int(),
+        reports: z.int(),
         output: z.string(),
         warnings: z.array(z.string()).optional(),
       }),
@@ -9395,6 +9374,10 @@ export async function main(
     }
     let lastPositionalIndex = -1;
     let packageSeen = false;
+    const publicationValues =
+      command === "publish" || commandPath === "import sonar"
+        ? new Map<string, string>()
+        : undefined;
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -9408,36 +9391,59 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
+      const spacedBoolean =
+        equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "");
       if (commandPath === "validate" && canonicalOption === "--package") {
         if (packageSeen)
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
         packageSeen = true;
       }
+      const positiveOption = canonicalOption.replace(/^--no-/, "--");
+      const name = cliOptionName(positiveOption);
+      const field =
+        optionFields && Object.hasOwn(optionFields, name)
+          ? unwrapOption(optionFields[name])
+          : undefined;
+      const negated = positiveOption !== canonicalOption;
+      const isBoolean = field instanceof z.ZodBoolean;
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
-        const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        const name = option
-          .slice(2)
-          .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        if (
-          optionFields &&
-          Object.hasOwn(optionFields, name) &&
-          isBooleanOption(optionFields[name])
-        ) {
+        if (!negated && isBoolean) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
+        }
+      }
+      if (publicationValues && field) {
+        if (negated && !isBoolean)
+          return `${positiveOption} cannot be negated.`;
+        if (!(field instanceof z.ZodArray)) {
+          const supplied =
+            equals >= 0
+              ? value.slice(equals + 1)
+              : isBoolean
+                ? String(!negated)
+                : argv[index + 1];
+          const previous = publicationValues.get(positiveOption);
+          if (previous !== undefined && previous !== supplied)
+            return `Conflicting values for ${positiveOption}.`;
+          if (supplied !== undefined)
+            publicationValues.set(positiveOption, supplied);
         }
       }
       if (
         command === "feedback" &&
-        canonicalOption === "--include-logs" &&
-        equals < 0 &&
-        ["true", "false"].includes(argv[index + 1] ?? "")
+        ["--include-logs", "--no-include-logs"].includes(canonicalOption) &&
+        spacedBoolean
       ) {
         return "Use --include-logs to attach logs, or --include-logs=false or --no-include-logs to omit them.";
+      }
+      if (spacedBoolean) {
+        const flag = canonicalOption.replace(/^--no-/, "--");
+        if (EXECUTION_FLAGS.has(flag))
+          return `Use ${flag}, ${flag}=true, or ${flag}=false. A separate boolean would be treated as an input.`;
       }
       if (equals >= 0 || !valueOptions.has(canonicalOption)) continue;
       const next = argv[index + 1];
@@ -10124,6 +10130,12 @@ function parseFrameworkArguments(
   };
 }
 
+function cliOptionName(flag: string): string {
+  return flag
+    .slice(2)
+    .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
 function cliOptionFlag(key: string): string {
   return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
@@ -10146,11 +10158,11 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
   return tokens;
 }
 
-function isBooleanOption(field: unknown): boolean {
+function unwrapOption(field: unknown): unknown {
   while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
     field = field.unwrap();
   }
-  return field instanceof z.ZodBoolean;
+  return field;
 }
 
 function prepareCliCommands(
@@ -10182,7 +10194,7 @@ function prepareCliCommands(
       command.options = options.meta({ required: input.required ?? [] });
     }
     for (const [name, field] of Object.entries(options.shape)) {
-      if (isBooleanOption(field)) continue;
+      if (unwrapOption(field) instanceof z.ZodBoolean) continue;
       valueOptions.add(cliOptionFlag(name));
       const alias = command.alias?.[name];
       if (alias !== undefined) valueOptions.add(`-${alias}`);
@@ -10302,13 +10314,18 @@ async function readValidationInput(input: string, directory: string) {
     literal === undefined && input.trim() && !isWindowsNetworkPath(input)
       ? await readFindingFile(input, directory)
       : undefined;
+  const json = literal === undefined && /\.json$/iu.test(input);
+  if (json && file === undefined)
+    throw new CodexSecurityError(
+      `Could not find findings file ${diagnosticValue(input)}. Use text:VALUE for literal text.`,
+    );
   const contents = file?.contents ?? literal ?? input;
   if (!contents.trim())
     throw new CodexSecurityError("Finding or issue inputs must not be empty.");
   return {
     contents,
     path: file?.path,
-    json: file !== undefined && /\.json$/iu.test(input),
+    json,
     fromFile: file !== undefined,
   };
 }
@@ -10387,8 +10404,7 @@ function resolveRemediationInputs(
     );
   }
   const savedFindings =
-    scan !== undefined ||
-    (positionals.length > 0 && positionals.every(isFindingIdentifier));
+    scan !== undefined || positionals.some(isFindingIdentifier);
   if (savedFindings && linear) {
     throw new CodexSecurityError(
       "Saved findings cannot be combined with Linear issues or projects.",
@@ -10463,7 +10479,7 @@ async function selectSavedOccurrences(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation" | "history",
+  purpose?: "validation" | "history" | "verification",
 ) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
@@ -10474,6 +10490,9 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
+      purpose === "validation" || purpose === "history"
+        ? "repository"
+        : "worktree",
       "No saved scan was found for this repository.",
     );
 
@@ -10515,7 +10534,7 @@ async function selectSavedOccurrences(
     );
 
   if (
-    purpose &&
+    (purpose === "validation" || purpose === "history") &&
     (scan.progress?.status !== "complete" || !scan.sealManifestDigest)
   )
     throw new CodexSecurityError(
@@ -10563,11 +10582,17 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
-  for (const finding of purpose === "validation" ? selected : findings) {
+  const requireSelected =
+    purpose === "validation" || purpose === "verification";
+  for (const finding of requireSelected ? selected : findings) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
     if (finding.findingId) requested.delete(finding.findingId);
   }
+  if (requested.size && purpose === "verification")
+    throw new CodexSecurityError(
+      `Cannot verify ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
+    );
   if (requested.size)
     throw new CodexSecurityError(
       purpose === "validation"
@@ -10587,7 +10612,7 @@ async function selectSavedFindings(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation",
+  purpose?: "validation" | "verification",
 ): Promise<SelectedFindings> {
   const { findings: selected, ...target } = await selectSavedOccurrences(
     identifiers,
@@ -11237,9 +11262,8 @@ async function parsePatchRiskReport(
     );
   }
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const value = parseJson(() => unwrapJsonFence(receipt));
   const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
@@ -16475,10 +16499,10 @@ export class Progress {
       prefix =
         rewind +
         "\u001B[J" +
-        rows.map((row) => fitProgressLine(row, width) + "\n").join("");
+        rows.map((row) => fitLine(row, width) + "\n").join("");
       this.#detailRows = rows.length;
     }
-    this.#stream.write(prefix + fitProgressLine(this.#line(message), width));
+    this.#stream.write(prefix + fitLine(this.#line(message), width));
     this.#timerLineActive = true;
   }
 }

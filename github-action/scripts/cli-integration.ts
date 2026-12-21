@@ -71,7 +71,7 @@ try {
   type Values = Record<string, string>;
   function scan(values: Values, output: string) {
     const inputs = parseInputs(name => values[name] ?? '', repository);
-    const target = {repository, scannedSha, diffBase: inputs.scope === 'diff' ? diffBase : undefined};
+    const target = {repository, scannedSha, ...(inputs.scope === 'diff' && {diffBase})};
     return scanArguments(inputs, target, output);
   }
   function run(args: string[], exitCode = 0, environment: NodeJS.ProcessEnv = env) {

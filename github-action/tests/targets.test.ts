@@ -89,7 +89,8 @@ test('target resolution checks the configured SSH origin against the triggering 
   f.run('remote', 'set-url', 'origin', 'ssh://git@ssh.github.com:443/example/repo.git');
   const target = await resolveTarget(f.inputs({scope:'repository'}), schedule);
   assert.equal(target.scannedSha, head); assert.equal(target.publishable, true);
-  assert.equal(target.analysisRef, 'refs/heads/main'); assert.equal(target.diffBase, undefined);
+  assert.equal(target.analysisRef, 'refs/heads/main');
+  assert.equal(Object.hasOwn(target, 'diffBase'), false);
   await assert.rejects(resolveTarget(f.inputs(), enterpriseEvent), /origin does not match/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), {...schedule, repository:'example/other'}), /origin does not match/);
 });

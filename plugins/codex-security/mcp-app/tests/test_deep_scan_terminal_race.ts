@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -56,6 +56,7 @@ async function scanAt(
   t: TestContext,
   stage: "worker" | "finish" | "cleanup",
   earlyReceipt = false,
+  interrupted?: "advanced" | "merged",
 ) {
   const root = await temporaryDirectory("deep-scan-terminal-race-", true);
   const target = join(root, "target");
@@ -85,7 +86,7 @@ async function scanAt(
       (stage === "worker" ? "" : "max_time_hours = 1e-12\n"),
     { mode: 0o600 },
   );
-  const run = createWorkbenchRunner(root, false);
+  const run = createWorkbenchRunner(root, !!interrupted);
   const held = gate();
   const before: Record<string, () => Promise<void>> = {};
   const after: Record<string, () => Promise<void>> = {};
@@ -118,10 +119,34 @@ async function scanAt(
     "run",
     async ({ artifactContext, signal }: CodexWorkerRequest) => {
       assert.ok(artifactContext);
+      const result = join(artifactContext.root, "result.json");
+      if (interrupted) {
+        await recordCodexSecurityWorkerScanDraft(
+          { ...artifactContext, scanId },
+          {
+            scanId,
+            complete: false,
+            findings: [],
+            reviewState: {
+              surfaces:
+                interrupted === "merged"
+                  ? [{ label: "Earlier query", disposition: "needs_follow_up" }]
+                  : [],
+              explicitExclusions: [],
+              deferred: [],
+            },
+          },
+        );
+        if (interrupted === "advanced")
+          await rename(result, result + ".previous");
+      }
       await recordCodexSecurityWorkerScanDraft(
         { ...artifactContext, scanId },
         standardScanDraft(scanId, "saved-issue", "reviewer"),
       );
+      // Simulate stopping after the head advanced, before result replacement.
+      if (interrupted === "advanced")
+        await rename(result + ".previous", result);
       workerRunning = true;
       workerReady.resolve();
       if (!signal.aborted) await once(signal, "abort");
@@ -286,6 +311,25 @@ for (const [stage, status] of [
   );
 }
 
+for (const interrupted of ["advanced", "merged"] as const)
+  test(
+    `Canceled worker cleanup keeps the ${interrupted} checkpoint selected by an interrupted parent failure`,
+    timeout,
+    async (t) => {
+      const scan = await scanAt(t, "worker", false, interrupted);
+      const cleanup = scan.gate();
+      scan.after["upsert-deep-scan-worker"] = cleanup.pause;
+      const cancel = scan.cancel();
+      await cleanup.entered;
+      ok(await scan.fail());
+      cleanup.release();
+      await cancel;
+      rejected(await scan.started, failureMessage);
+      assert.equal((await scan.deep()).error, failureMessage);
+      assert.equal((await scan.saved()).findingCount, 1);
+    },
+  );
+
 for (const lost of [false, true]) {
   test(
     `a redundant failure during stopped publication preserves ${lost ? "the lost response" : "cancellation"}`,
@@ -326,26 +370,38 @@ for (const lost of [false, true]) {
   );
 }
 
-for (const timing of ["before", "during"]) {
+for (const [timing, stage, lost] of [
+  ["before", "cleanup"],
+  ["during", "cleanup"],
+  ["during", "finish"],
+  ["during", "finish", true],
+] as const) {
   test(
-    `cancellation recognizes completion ${timing} admission`,
+    `cancellation recognizes completion ${timing} admission at ${stage}${lost ? " with a lost response" : ""}`,
     timeout,
     async (t) => {
-      const scan = await scanAt(t, "cleanup");
+      const scan = await scanAt(t, stage);
       const read = scan.gate();
       scan.after["get-scan"] = read.pause;
+      if (lost)
+        scan.after["finish-deep-scan"] = async () => {
+          throw new Error("committed finish response lost");
+        };
       if (timing === "before") await scan.parent("complete-scan");
       const cancel = scan.cancel();
       await read.entered;
       if (timing === "during") await scan.parent("complete-scan");
       read.release();
+      await setImmediate();
       scan.release();
       if (timing === "before") {
         assert.equal(workspaceScan(await cancel).progress.status, "complete");
         assert.equal(scan.calls.includes("cancel-scan"), false);
       } else rejected(await cancel, "Only a running scan can be canceled");
       assert.equal((await scan.coordinator.settled()).status, "succeeded");
-      await scan.started;
+      assert.partialDeepStrictEqual(ok(await scan.started), {
+        completion: { scan: { reportAvailable: true } },
+      });
       assert.equal((await scan.saved()).progress.status, "complete");
     },
   );

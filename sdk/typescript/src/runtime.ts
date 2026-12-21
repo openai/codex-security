@@ -114,7 +114,7 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -525,10 +525,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
       released = true;
       try {
         await checkHome();
-        const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
-          token?: unknown;
-        };
-        if (owner.token !== token) {
+        const owner: unknown = JSON.parse(await readFile(ownerPath, "utf8"));
+        if (!isRecord(owner) || owner["token"] !== token) {
           throw new PluginBootstrapError(
             "The Codex Security credential-home lock is no longer owned by this scan.",
           );
@@ -3695,12 +3693,6 @@ function processErrorDetail(error: unknown): string {
     }
   }
   return String(error) || "unknown error";
-}
-
-function nodeErrorCode(error: unknown): string | undefined {
-  return isRecord(error) && typeof error["code"] === "string"
-    ? error["code"]
-    : undefined;
 }
 
 /** @internal */

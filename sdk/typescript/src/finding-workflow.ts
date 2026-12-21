@@ -1,3 +1,8 @@
+import {
+  workflowSourceSchema,
+  type WorkflowSource,
+  type WorkflowReviewBinding,
+} from "./finding-store.js";
 import { sha256Text } from "./contract-values.js";
 import {
   workflowReceipt,
@@ -184,18 +189,18 @@ export class FindingWorkflow {
   async sourceSnapshot(
     repository: string,
     options?: SourceSnapshotOptions & { optional?: false },
-  ): Promise<JsonObject>;
+  ): Promise<WorkflowSource>;
   async sourceSnapshot(
     repository: string,
     options: SourceSnapshotOptions & { optional: true },
-  ): Promise<JsonObject | null>;
+  ): Promise<WorkflowSource | null>;
   async sourceSnapshot(
     repository: string,
     options: SourceSnapshotOptions = {},
-  ): Promise<JsonObject | null> {
+  ): Promise<WorkflowSource | null> {
     const { source } = await this.request("source", { ...options, repository });
     if (source === null && options.optional) return null;
-    if (!isRecord(source))
+    if (!workflowSourceSchema.validate(source))
       throw new CodexSecurityError("Invalid workflow source snapshot.");
     return source;
   }
@@ -206,7 +211,7 @@ export class FindingWorkflow {
 
   async saveReview(
     key: string,
-    binding: object,
+    binding: WorkflowReviewBinding,
     result: unknown,
     { replace }: { replace?: boolean } = {},
   ): Promise<void> {

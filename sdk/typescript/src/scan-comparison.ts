@@ -285,7 +285,7 @@ const evidenceRequestSchema = z.strictObject({
   kind: z.literal("evidence"),
   beforeOccurrenceIds: z.array(z.string()),
   afterOccurrenceIds: z.array(z.string()),
-  offset: z.number().int().nonnegative(),
+  offset: z.int().nonnegative(),
 });
 type EvidenceRequest = z.infer<typeof evidenceRequestSchema>;
 const matchingTurnSchema = comparisonSchema.extend({
@@ -293,7 +293,7 @@ const matchingTurnSchema = comparisonSchema.extend({
     .union([
       z.strictObject({
         kind: z.literal("catalogue"),
-        page: z.number().int().nonnegative(),
+        page: z.int().nonnegative(),
       }),
       evidenceRequestSchema,
     ])

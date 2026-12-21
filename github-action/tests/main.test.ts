@@ -289,7 +289,7 @@ for (const [max, expected] of [
   test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
     const app = await harness(t);
     app.configure({scanResult: value => {
-      value.cost.estimatedUsdRange = {min: 0.125, max};
+      value.cost.estimatedUsdRange = {min: 0.125, ...(max !== undefined && {max})};
     }});
     const result = await app.run();
     assert.equal(result.exitCode, 0);
@@ -403,6 +403,19 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
     assert.match(result.logs, /::warning::Could not write the job summary\./);
   });
 }
+
+test('a finding without a source location emits a title-only warning', async t => {
+  const app = await harness(t);
+  app.setInput('annotations', 'true');
+  app.configure({scanResult: value => {
+    const [finding] = value.findings.findings;
+    assert.ok(finding);
+    finding.locations = [];
+  }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 0);
+  assert.match(result.logs, /^::warning title=HIGH%3A [^,\r\n]+::.+$/m);
+});
 
 test('configuration diagnostics preserve values and cannot inject runner commands', async (t) => {
   const app = await harness(t);
@@ -721,7 +734,8 @@ async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: stri
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
-    requests.push({url: request.url, body: JSON.parse(body), authorization: request.headers.authorization});
+    const {url, headers: {authorization}} = request;
+    requests.push({body: JSON.parse(body), ...(url !== undefined && {url}), ...(authorization !== undefined && {authorization})});
     response.writeHead(200, {'Content-Type': 'application/json'});
     response.end(JSON.stringify({ok: accept, signed_upload_url: 'https://example.invalid/artifact'}));
   });
@@ -836,7 +850,7 @@ for (const deferredCount of [0, 2, undefined]) {
       value.findings.findings = [];
       delete value.coverage;
       delete value.manifest.scan.coverageRef;
-      value.review = value.manifest.scan.review = {excludedPaths: [], deferredCount};
+      value.review = value.manifest.scan.review = {excludedPaths: [], ...(deferredCount !== undefined && {deferredCount})};
     }});
     const result = await app.run();
     assert.equal(result.exitCode, 0);

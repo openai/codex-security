@@ -41,6 +41,7 @@ import {
   gitMarkerRoot,
   gitProtectionRoots,
   normalizeRepository,
+  resolveRepositoryPath,
 } from "../targets.js";
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
@@ -249,7 +250,8 @@ export async function runInvestigation(
       model: options.model,
       effort: options.effort,
       codex: options.codex,
-      cyberAccessProgram: options.cyberAccessProgram,
+      cyberAccessProgram:
+        options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
     };
     const destination = dependencyReportDestination(
       cwd,
@@ -549,7 +551,7 @@ export function createValidationSessionCli(
             }),
             ...("repo" in opts &&
               typeof opts.repo === "string" && {
-                repo: resolveConfigPath(dir, opts.repo),
+                repo: resolveRepositoryPath(opts.repo, dir),
               }),
           };
           if (tool.name !== "finalize" && tool.name !== "draft")

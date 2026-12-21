@@ -190,13 +190,14 @@ export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+export const isGuid = z.guid().validate;
+
 const awsTimestamp = z.iso.datetime({ offset: true });
 
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */
 export function awsTimestampSeconds(value: unknown): number {
   if (typeof value === "number") return value;
-  const parsed = awsTimestamp.safeParse(value);
-  return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
+  return awsTimestamp.validate(value) ? Date.parse(value) / 1000 : NaN;
 }
 
 export function concreteVersion(
@@ -474,35 +475,6 @@ const sarifArtifactLocationFields = new Set([
   "displayBase",
 ]);
 
-function sarifArtifactReferences(evidence: unknown) {
-  const locations: Record<string, unknown>[] = [];
-  let hasArtifactLink = false;
-  function visit(value: unknown): void {
-    if (typeof value === "string") {
-      // SARIF message links can refer to an artifact without an artifactLocation.
-      if (/sarif:/iu.test(value)) hasArtifactLink = true;
-    } else if (Array.isArray(value)) value.forEach(visit);
-    else if (isRecord(value))
-      for (const [key, child] of Object.entries(value)) {
-        if (key === "properties") continue;
-        if (sarifArtifactLocationFields.has(key) && isRecord(child))
-          locations.push(child);
-        if (
-          ["locations", "responseFiles", "analysisToolLogFiles"].includes(
-            key,
-          ) &&
-          Array.isArray(child)
-        )
-          locations.push(...child.filter(isRecord));
-        if (key === "originalUriBaseIds" && isRecord(child))
-          locations.push(...Object.values(child).filter(isRecord));
-        visit(child);
-      }
-  }
-  visit(evidence);
-  return { locations, hasArtifactLink };
-}
-
 const unresolvedUri = /[%:\\]|(?:^|\/)\.\.?(?:\/|$)/u;
 
 function artifactUriMatcher(artifacts: unknown[]) {
@@ -533,22 +505,49 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
   if (!Array.isArray(artifacts) || artifacts.length === 0)
     return () => runContext;
   let matchesUri: ReturnType<typeof artifactUriMatcher> | undefined;
-  return (...selectedEvidence: unknown[]) => {
-    const { locations, hasArtifactLink } = sarifArtifactReferences([
-      context,
-      ...selectedEvidence,
-    ]);
-    if (hasArtifactLink) return runContext;
-    for (const location of locations) {
-      const { index, uri, uriBaseId } = location;
-      if (typeof index === "number" && index >= 0) return runContext;
-      if (typeof uri === "string") {
-        matchesUri ??= artifactUriMatcher(artifacts);
-        if (matchesUri(uri, uriBaseId)) return runContext;
-      }
-    }
-    return context;
+  const matchesLocation = (value: unknown): boolean => {
+    if (!isRecord(value)) return false;
+    const { index, uri, uriBaseId } = value;
+    if (typeof index === "number" && index >= 0) return true;
+    if (typeof uri !== "string") return false;
+    matchesUri ??= artifactUriMatcher(artifacts);
+    return matchesUri(uri, uriBaseId);
   };
+
+  // Inspect wide lists in place. Spreading them into a call can exceed the
+  // engine's argument limit even when the last entry is the only match.
+  function referencesArtifact(value: unknown): boolean {
+    if (typeof value === "string") return /sarif:/iu.test(value);
+    if (Array.isArray(value)) return value.some(referencesArtifact);
+    if (!isRecord(value)) return false;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "properties") continue;
+      if (sarifArtifactLocationFields.has(key) && matchesLocation(child))
+        return true;
+      if (
+        Array.isArray(child) &&
+        ["locations", "responseFiles", "analysisToolLogFiles"].includes(key) &&
+        child.some(matchesLocation)
+      )
+        return true;
+      if (
+        key === "originalUriBaseIds" &&
+        isRecord(child) &&
+        Object.values(child).some(matchesLocation)
+      )
+        return true;
+      if (referencesArtifact(child)) return true;
+    }
+    return false;
+  }
+
+  // Every result in this run shares the same invocation and response files.
+  let keepRunArtifacts: boolean | undefined;
+  return (...selectedEvidence: unknown[]) =>
+    (keepRunArtifacts ??= referencesArtifact(context)) ||
+    selectedEvidence.some(referencesArtifact)
+      ? runContext
+      : context;
 }
 
 export function physicalSarifLocation(location: unknown, label: string) {

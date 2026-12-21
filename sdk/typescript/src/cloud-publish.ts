@@ -48,7 +48,7 @@ const credentialsSchema = z.object({
 const receiptSchema = z.object({
   status: z.literal("accepted"),
   finding_ids: z.array(z.string().regex(/\S/u)),
-  finding_count: z.number().int().positive(),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {

@@ -14,7 +14,12 @@ import {
 } from "./deduplication-prompts.js";
 import { scanModelConfiguration, type JsonObject } from "../config.js";
 
-const rationale = z.string().refine((value) => value.trim().length > 0);
+const rationale = z
+  .string()
+  .refine(
+    (value) => value.trim().length > 0,
+    "Explain why the findings are the same or distinct.",
+  );
 const sameSchema = z.object({
   decision: z.literal("SAME"),
   rationale,

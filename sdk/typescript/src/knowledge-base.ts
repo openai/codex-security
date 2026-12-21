@@ -12,9 +12,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { unzipSync } from "fflate";
+import { addAbortSignal } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import { fromBufferPromise, type Entry } from "yauzl";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
 import type { bindPolicyOutput } from "./security-policy.js";
@@ -24,6 +31,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
@@ -124,7 +132,7 @@ export async function readKnowledgeBaseSnapshot(
         extension === ".pdf"
           ? await extractPdf(document, bytes, signal)
           : extension === ".docx"
-            ? extractDocx(document, bytes)
+            ? await extractDocx(document, bytes, signal)
             : decodeText(document, bytes);
       if ((extension === ".pdf" || extension === ".docx") && !text.trim()) {
         throw new Error(
@@ -148,6 +156,21 @@ export async function readKnowledgeBaseSnapshot(
   } catch (error) {
     if (signal?.aborted || error instanceof ConfigurationError) throw error;
     throw new ConfigurationError(errorMessage(error), { cause: error });
+  }
+}
+
+export function checkKnowledgeDocumentName(name: string): void {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    basename(name) !== name ||
+    name.includes("\0") ||
+    (process.platform === "win32" && isWindowsUnsafePathComponent(name))
+  ) {
+    throw new CodexSecurityError(
+      "Knowledge-base documents must have plain filenames.",
+    );
   }
 }
 
@@ -178,10 +201,12 @@ export async function prepareKnowledgeBase(
     };
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
+        checkKnowledgeDocumentName(filename);
         signal?.throwIfAborted();
         if (output?.path === parent) await output.verify();
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
+          flag: "wx",
           mode: 0o600,
           signal,
         });
@@ -337,19 +362,43 @@ async function extractPdf(
   }
 }
 
-function extractDocx(path: string, bytes: Uint8Array): string {
+async function readDocxPart(
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const zip = await fromBufferPromise(bytes);
   try {
-    const files = unzipSync(bytes, {
-      filter: (file) => {
-        if (file.name !== "word/document.xml") return false;
-        if (file.originalSize > 25 * 1024 * 1024) {
-          throw new Error("DOCX document text exceeds 25 MB.");
-        }
-        return true;
-      },
-    });
-    const document = files["word/document.xml"];
-    if (document === undefined) throw new Error("Missing word/document.xml.");
+    let part: Entry | undefined;
+    for await (const entry of zip.eachEntry()) {
+      signal?.throwIfAborted();
+      if (entry.fileName !== "word/document.xml") continue;
+      if (part) throw new Error("Duplicate word/document.xml.");
+      if (entry.uncompressedSize > 25 * 1024 * 1024)
+        throw new Error("DOCX document text exceeds 25 MiB.");
+      part = entry;
+    }
+    if (!part) throw new Error("Missing word/document.xml.");
+    // yauzl checks the actual streamed size against the bounded declaration.
+    const stream = await zip.openReadStreamPromise(part);
+    const document = await buffer(
+      signal ? addAbortSignal(signal, stream) : stream,
+    );
+    if (crc32(document) !== part.crc32)
+      throw new Error("Invalid word/document.xml checksum.");
+    return document;
+  } finally {
+    zip.close();
+  }
+}
+
+async function extractDocx(
+  path: string,
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<string> {
+  try {
+    const document = await readDocxPart(bytes, signal);
+    signal?.throwIfAborted();
     const xml = decodeText(path, document, xmlEncoding(document));
     let text: string[] = [];
     let fields: {
@@ -540,6 +589,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     while (fields.length > 0) finishField(false);
     return text.join("");
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
       cause: error,
     });

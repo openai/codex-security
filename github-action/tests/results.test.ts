@@ -97,6 +97,10 @@ test('required reports must match the CLI scan and parse as JSON', async t => {
     ['findings.json', '{"findings":['],
     ['findings.json', JSON.stringify({...value.findings, scanId: 'different'})],
     ['findings.json', JSON.stringify({...value.findings, findings: []})],
+    ['findings.json', JSON.stringify({...value.findings, findings: [null]})],
+    ['findings.json', JSON.stringify({...value.findings, findings: [
+      {...value.findings.findings[0], locations: [{path: '../secret', startLine: 1}]},
+    ]})],
     ['coverage.json', JSON.stringify({...value.coverage, scanId: 'different'})],
     ['scan-manifest.json', JSON.stringify({scan: {...scan, status: 'failed'}})],
     ['scan-manifest.json', JSON.stringify({scan: {...scan, target: {...scan.target, revision: 'different'}}})],
@@ -251,6 +255,18 @@ function location(uri: string) {
   return {physicalLocation: {artifactLocation: {uri}}};
 }
 
+test('SARIF accepts omitted results, empty results and message IDs with arguments', async t => {
+  const {value, analyze} = await fixture(t);
+  const tool = {driver: {name: 'Codex Security', globalMessageStrings: {issue: {text: 'Issue in {0}'}}}};
+  for (const results of [undefined, [], [{message: {id: 'issue', arguments: ['src/extract.py']}}]]) {
+    const bytes = Buffer.from(JSON.stringify({version: '2.1.0', runs: [{tool, results}]}));
+    await writeFile(value.sarifPath, bytes);
+    const result = await analyze();
+    assert.equal(result.sarifUploadReady, true);
+    assert.deepEqual(result.sarifBytes, bytes);
+  }
+});
+
 test('invalid SARIF is omitted without changing a completed scan', async t => {
   const {value, analyze} = await fixture(t);
   const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
@@ -267,9 +283,12 @@ test('invalid SARIF is omitted without changing a completed scan', async t => {
     current.replace('"uri":', '"uri":"first.py","uri":'),
     current.replace('"uri":', String.raw`"u\u0072i":"first.py","uri":`),
     withRun({externalPropertyFileReferences: {}}),
-    withRun({results: [{relatedLocations: [location('%2e%2e/secret')]}]}),
+    ...['broken', null, [null], [{}], [{message: 'text'}], [{message: {markdown: 'only'}}],
+      [{message: {id: 'issue', text: 1}}], [{message: {text: 'issue', arguments: [1]}}]]
+      .map(results => withRun({results})),
+    withRun({results: [{message: {text: 'issue'}, relatedLocations: [location('%2e%2e/secret')]}]}),
     ...['https://example.invalid/source', 'file:/etc/passwd', 'C%3A/source.ts'].map(uri =>
-      withRun({results: [{locations: [location(uri)]}]})),
+      withRun({results: [{message: {text: 'issue'}, locations: [location(uri)]}]})),
   ]) {
     await writeFile(value.sarifPath, report);
     const result = await analyze();

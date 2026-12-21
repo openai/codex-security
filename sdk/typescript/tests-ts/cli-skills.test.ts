@@ -841,6 +841,34 @@ describe("CLI skill commands", () => {
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
   });
 
+  test.each(["validate", "patch", "verify-fix"])(
+    "%s rejects missing JSON files and accepts escaped filenames",
+    async (command) => {
+      const directory = await skillState.temporaryDirectory();
+      let prompt = "";
+      const onCodex = mock<OnCodex>((_args, output, _env, input) => {
+        prompt = output?.appServer?.prompt ?? input ?? "";
+        if (command === "verify-fix")
+          output!.stdout.write(fixedFindingJson("Verified."));
+        return 0;
+      });
+      const deps = dependencies({ currentDirectory: directory, onCodex });
+      for (const path of ["finding.json", "./finding.json", "finding.JSON"]) {
+        const { stderr } = await expectCliExit(2, [command, path], deps);
+        expect(stderr).toMatch(/finding\.json/i);
+      }
+      expect(onCodex).not.toHaveBeenCalled();
+      await expectCliExit(0, [command, "text:finding.json"], deps);
+      expect(prompt).toContain("finding.json");
+      expect(prompt).not.toContain("text:finding.json");
+      await writeJson(join(directory, "finding.json"), {
+        title: "Example issue",
+      });
+      await expectCliExit(0, [command, "finding.json"], deps);
+      expect(prompt).toContain("Example issue");
+    },
+  );
+
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
   test(missingLocalInput, async () => {

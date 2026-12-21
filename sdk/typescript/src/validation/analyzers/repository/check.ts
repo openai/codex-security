@@ -310,7 +310,7 @@ function assessmentTool({
   const assessmentInput = z.strictObject({
     assessments: assessmentItems({
       id: text,
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.int().nonnegative(),
     }),
   });
   return {
@@ -376,7 +376,7 @@ function assessmentTool({
 function queuedFindings(store: DependencyAttemptStore) {
   const uses = [],
     dispositions = [];
-  for (const claim of store.claims<Claim["value"]>()) {
+  for (const claim of store.claims()) {
     if (!claim.id.startsWith("assessment:")) continue;
     const { value } = claim;
     // Keep uses before dispositions in the final review, in ledger order within each group.

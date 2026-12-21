@@ -130,7 +130,7 @@ function isAmount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-function readFinding(value: unknown): Finding {
+export function readFinding(value: unknown): Finding {
   if (!isRecord(value) || typeof value.title !== 'string' || typeof value.summary !== 'string' ||
       !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
     throw new Error('CLI returned an invalid finding.');
