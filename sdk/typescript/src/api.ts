@@ -2334,6 +2334,7 @@ export class CodexSecurity {
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
+    let observedPhase: ObservedScanPhase | undefined;
     let activeScan: RegisteredScan | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
@@ -2677,6 +2678,11 @@ export class CodexSecurity {
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const trackStoppedPhase =
+        standard &&
+        !hosted &&
+        options.validationPrompt === undefined &&
+        standardCapabilities?.["stoppedScanPhaseObservation"] === 1;
       const trackScopedInventory =
         options.resumeScanId === undefined &&
         !hosted &&
@@ -2696,11 +2702,9 @@ export class CodexSecurity {
       ): void => {
         const liveEvent =
           source?.reconciled === true ? undefined : source?.event;
-        if (
-          liveEvent !== undefined &&
-          !tracker.recordParentProgress(progress, liveEvent)
-        )
-          return;
+        const accepted =
+          liveEvent === undefined ||
+          tracker.recordParentProgress(progress, liveEvent);
         const inventory =
           source?.inventory === true ||
           (progress.phase === "discovery" &&
@@ -2713,9 +2717,26 @@ export class CodexSecurity {
           (source?.inventory !== true &&
             progress.filesCompleted < reviewedFileCount)
         ) {
-          if (liveEvent !== undefined) tracker.deferParentInventory(liveEvent);
+          if (accepted && liveEvent !== undefined)
+            tracker.deferParentInventory(liveEvent);
           return;
         }
+        // A coordinator message has a known observation time. A command can
+        // quote a marker and session replay can include older turns.
+        if (
+          trackStoppedPhase &&
+          liveEvent !== undefined &&
+          asRecord(liveEvent["item"])?.["type"] === "agent_message" &&
+          (accepted || tracker.matchesCurrentParentProgress(liveEvent))
+        ) {
+          observedPhase = {
+            phase: progress.phase,
+            observedAt: new Date(
+              (this.#dependencies.now ?? Date.now)(),
+            ).toISOString(),
+          };
+        }
+        if (!accepted) return;
         if (inventory) {
           scopeFileCount = filesTotal;
           tracker.setExpectedFilesTotal(filesTotal);
@@ -4623,6 +4644,7 @@ export class CodexSecurity {
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
                 : snapshot?.cost),
+            observedPhase,
           );
           activeScan = null;
         } catch {}
@@ -7280,6 +7302,11 @@ function notifyScanLifecycle(
     notifyObserver(options, "onLifecycle")(snapshot.data);
 }
 
+interface ObservedScanPhase {
+  phase: ScanProgress["phase"];
+  observedAt: string;
+}
+
 async function stopRegisteredScan(
   workbench: typeof runWorkbench,
   activeScan: RegisteredScan,
@@ -7287,16 +7314,24 @@ async function stopRegisteredScan(
   canceled: boolean,
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
+  observedPhase?: ObservedScanPhase,
 ): Promise<void> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
-  const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
+  const stopArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
+  if (observedPhase)
+    stopArgs.push(
+      "--observed-phase",
+      observedPhase.phase,
+      "--phase-observed-at",
+      observedPhase.observedAt,
+    );
   if (canceled) {
     try {
       const stopped = await workbench(cleanupOptions, [
         "cancel-scan",
         "--scan-id",
         activeScan.id,
-        ...costArgs,
+        ...stopArgs,
       ]);
       // A workspace can already display a replacement when cancellation returns.
       const results = stopped["results"];
@@ -7318,7 +7353,7 @@ async function stopRegisteredScan(
     "--scan-id",
     activeScan.id,
     `--message=${errorMessage(error)}`,
-    ...costArgs,
+    ...stopArgs,
   ]);
   notifyScanLifecycle(options, failed["scan"], true);
 }
