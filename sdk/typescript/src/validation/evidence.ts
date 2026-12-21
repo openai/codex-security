@@ -11,14 +11,9 @@ import { CodexSecurityError } from "../errors.js";
 
 // z.json() validates all JSON types, but its parsed records drop the literal
 // "__proto__" key. Keep the original JSON when recording immutable evidence.
-const jsonTypes = z.json();
 export const evidenceJsonValue = z
   .unknown()
-  .refine(
-    (value): value is import("../config.js").JsonValue =>
-      jsonTypes.safeParse(value).success,
-    "Expected a JSON value.",
-  );
+  .refine(z.json().validate, "Expected a JSON value.");
 
 export const dependencyReceiptSelectionSchema = z.strictObject({
   receiptId: z.string().min(1),
