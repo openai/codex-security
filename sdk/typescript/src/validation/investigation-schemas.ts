@@ -35,7 +35,9 @@ const contextSchema = z.strictObject({
   triggerAnalysis: triggerAnalysisSchema.optional(),
 });
 
-const savedReport: z.ZodType<ExploitabilityReport> = z.preprocess((value) => {
+// Reference the existing report type instead of expanding it in the declarations.
+interface SavedReportSchema extends z.ZodType<ExploitabilityReport> {}
+const savedReport: SavedReportSchema = z.preprocess((value) => {
   if (
     isRecord(value) &&
     typeof value["schemaVersion"] === "number" &&
