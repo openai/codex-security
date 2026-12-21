@@ -128,7 +128,12 @@ export async function matchDependencies(
         if (!versions) continue;
         const affected = [];
         for (const pin of versions) {
-          const match = affectedByOsvEntry(ecosystem, pin.version, entry);
+          const match = affectedByOsvEntry(
+            ecosystem,
+            pin.version,
+            entry,
+            "release",
+          );
           if (match) {
             affected.push(pin);
             matches.add(pin);

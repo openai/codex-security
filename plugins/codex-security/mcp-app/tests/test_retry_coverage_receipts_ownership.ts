@@ -82,7 +82,12 @@ const finish: DiscoveryAttempt = async ({ output, record }) => {
       ...empty,
       surfaces: [
         surface("closed", "no_issue_found", [shared]),
-        surface("fresh", "no_issue_found", [shared]),
+        // Assigning a surface ID changes the field order during normalization.
+        {
+          label: "fresh",
+          disposition: "no_issue_found",
+          receiptRefs: [shared],
+        },
       ],
       resolvedDeferred: [{ id: "gap", reason: "Boundary verified." }],
     },
@@ -124,6 +129,35 @@ for (const [history, attempts, outcome, acceptedWorkers] of [
       retained: ["no_issue_found", "shared checkpoint"],
       local: ["no_issue_found", "local checkpoint"],
       fresh: ["no_issue_found", "local closeout"],
+    });
+  });
+}
+
+for (const outcome of ["completion", "no parent"] as const) {
+  test(`a resumed thread can reuse a receipt name without changing earlier evidence through ${outcome}`, async (t) => {
+    const attempt: DiscoveryAttempt = async ({ resumed, output, record }) => {
+      const label = resumed ? "second" : "first";
+      if (resumed)
+        assert.equal(
+          await readFile(path.join(output, local), "utf8"),
+          "first observation",
+        );
+      await writeReceipt(output, local, label + " observation");
+      await record({
+        ...(resumed ? {} : { complete: false }),
+        reviewState: {
+          ...empty,
+          surfaces: [surface(label, "no_issue_found", [local])],
+        },
+      });
+      if (!resumed) throw new Error("Transient worker failure");
+    };
+    const result = await publishCoverageFixture(t, [[attempt, attempt]], {
+      outcome,
+    });
+    assert.deepEqual(await evidence(result), {
+      first: ["no_issue_found", "first observation"],
+      second: ["no_issue_found", "second observation"],
     });
   });
 }
