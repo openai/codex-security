@@ -5,11 +5,10 @@ import { asRecord, isRecord } from "./record.js";
 
 // Both managers can omit registry URLs. A file, Git checkout or arbitrary
 // tarball can declare the same name and version as a published package.
-function registryTarball(url: unknown, bundled = false) {
-  // A bundled version alone doesn't identify a registry release.
-  if (url === undefined) return !bundled;
+function registryTarball(url: unknown) {
   return (
-    typeof url === "string" && /^https?:\/\/[^/?#]+\/[^?#]+\/-\//u.test(url)
+    url === undefined ||
+    (typeof url === "string" && /^https?:\/\/[^/?#]+\/[^?#]+\/-\//u.test(url))
   );
 }
 
@@ -27,8 +26,7 @@ export function npmPackages(text: string) {
       const name = legacy
         ? path
         : /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
-      const bundled = pkg[legacy ? "bundled" : "inBundle"] === true;
-      if (name && registryTarball(pkg["resolved"], bundled)) {
+      if (name && registryTarball(pkg["resolved"])) {
         const version = pkg["version"];
         const alias =
           typeof version === "string"
