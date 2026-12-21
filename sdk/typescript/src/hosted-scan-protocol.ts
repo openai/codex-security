@@ -4,7 +4,6 @@ import {
   HostedScanPreparationError,
   runHostedScanInternal,
 } from "./hosted-scan.js";
-import { ScanExecutionEventSchema } from "./scan-executor.js";
 
 export async function runHostedScanProtocol(
   input: Readable,
@@ -30,10 +29,7 @@ export async function runHostedScanProtocol(
           diff,
           executor: {
             run: (request, options) =>
-              execute(request.requestId, request, (event) => {
-                const parsed = ScanExecutionEventSchema.safeParse(event);
-                if (parsed.success) options.onEvent?.(parsed.data);
-              }),
+              execute(request.requestId, request, options.onEvent),
           },
         }),
     },
