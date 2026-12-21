@@ -2825,7 +2825,12 @@ export class CodexSecurity {
         removeReplayApprovalPolicy(replayOverrides, recipeConfig);
         resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
-        // The readable recipe can contain a provider's defaults in place of its overrides.
+        // Keep explicit shell settings private, including literal dotted SDK keys.
+        const explicit = resolveCodexProfile(overrides);
+        for (const [key, value] of Object.entries(explicit)) {
+          const root = key.trim().split(".", 1)[0];
+          if (root === "shell_environment_policy") replayOverrides[key] = value;
+        }
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",

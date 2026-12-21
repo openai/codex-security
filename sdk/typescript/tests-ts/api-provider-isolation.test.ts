@@ -1315,6 +1315,7 @@ test.each([
         ? {
             openai_base_url: endpoint,
             chatgpt_base_url: "https://account.example.test",
+            shell_environment_policy: { exclude: ["SYNTHETIC_PRIVATE_*"] },
           }
         : {
             ...(probe && {
@@ -1392,6 +1393,20 @@ test.each([
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
+              const key = "shell_environment_policy.set.EXPLICIT";
+              expect(worker).toHaveProperty(
+                `profileOverlay.${key}`,
+                "synthetic-assignment",
+              );
+              if (options.nativeProfile) {
+                const parent = await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  options.nativeProfile,
+                );
+                expect(parent).toHaveProperty(key, "synthetic-assignment");
+              } else {
+                expect(options.config?.[key]).toBe("synthetic-assignment");
+              }
               expect(keys).not.toContain("OpenAI_Api_Key");
               expect(options.apiKey).toBe(
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
@@ -1461,6 +1476,9 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(provider === "openai" && {
+          "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
+        }),
         ...(selection === "root"
           ? routing
           : {
@@ -1473,7 +1491,10 @@ test.each([
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    const recipe = JSON.stringify(registration!["recipe"]);
+    expect(recipe).not.toContain(endpoint);
+    expect(recipe).not.toContain("SYNTHETIC_PRIVATE_*");
+    expect(recipe).not.toContain("synthetic-assignment");
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],
