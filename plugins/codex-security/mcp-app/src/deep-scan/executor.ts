@@ -5,6 +5,7 @@ import {
 } from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
+import { pipeline } from "node:stream/promises";
 import {
   type BigIntStats,
   createReadStream,
@@ -25,7 +26,6 @@ import {
   sep,
   win32,
 } from "node:path";
-import { pipeline } from "node:stream/promises";
 import {
   Codex,
   type CyberAccessProgram,
