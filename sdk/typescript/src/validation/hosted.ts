@@ -6,9 +6,9 @@ import {
   scopeAssumptions,
 } from "./caller-scope.js";
 import { text, fail } from "./schemas.js";
-import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { canonicalJson, isRecord } from "../record.js";
+import { normalizeRepository } from "../targets.js";
 import {
   resolveCveAdvisories,
   sinkCatalogSchema,
@@ -213,7 +213,7 @@ async function initialize(
 ) {
   const { signal } = options;
   if (!options.repo) fail("run init requires --repo.");
-  const repo = await realpath(options.repo);
+  const repo = await normalizeRepository(options.repo, signal);
   const { plan, explanation, ...incoming } = hostedInitSchema.parse(
     options.input ?? {},
   );
