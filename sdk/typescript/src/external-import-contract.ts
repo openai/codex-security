@@ -152,26 +152,23 @@ function normalizeEvidenceDetails(
   fields: unknown,
   target: ExternalImportTarget,
 ): void {
-  if (isRecord(fields)) {
-    // Cloud omits these optional fields when null.
-    if (Array.isArray(fields["packages"]))
-      for (const value of fields["packages"]) {
-        if (isRecord(value) && value["vulnerable_version_range"] === null)
-          delete value["vulnerable_version_range"];
-      }
-    if (fields["details"] === null) delete fields["details"];
-    else {
-      const details = fields["details"];
-      if (isRecord(details))
-        for (const field of ["repository", "advisory"])
-          if (details[field] === null) delete details[field];
-      materializeDetailDefaults(
-        fields["details"],
-        schema.$defs.ImportedFindingEvidence.properties.details,
-        target,
-      );
+  if (!isRecord(fields)) return;
+  // Cloud omits these optional fields when null.
+  if (Array.isArray(fields["packages"]))
+    for (const value of fields["packages"]) {
+      if (isRecord(value) && value["vulnerable_version_range"] === null)
+        delete value["vulnerable_version_range"];
     }
-  }
+  const details = fields["details"];
+  if (details === null) delete fields["details"];
+  if (!isRecord(details)) return;
+  for (const field of ["repository", "advisory"])
+    if (details[field] === null) delete details[field];
+  materializeDetailDefaults(
+    details,
+    schema.$defs.ImportedFindingEvidence.properties.details,
+    target,
+  );
 }
 
 // The generated contract keys select both the schema reference and its return type.

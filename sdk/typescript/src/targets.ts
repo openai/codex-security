@@ -581,9 +581,7 @@ export async function gitObjectDirectories(
     try {
       return realpathSync.native(path);
     } catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes(nodeErrorCode(error) ?? ""))
-        return null;
-      throw error;
+      return nullIfMissingPath(error);
     }
   };
   while (pending.length > 0) {
