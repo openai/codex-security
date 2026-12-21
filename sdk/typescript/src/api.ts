@@ -2722,7 +2722,7 @@ export class CodexSecurity {
               ? ("validation" as const)
               : latestPhase,
           filesTotal,
-          ...(reviewItems && { reviewItems: { ...reviewItems } }),
+          ...(reviewItems === undefined ? {} : { reviewItems }),
         };
         const key = progressKey(update);
         if (lastProgress === key) return;
@@ -5570,7 +5570,7 @@ export class CodexSecurity {
           "safetyIdentifier requires API-key authentication.",
         );
       }
-      notifyObserver(options, "onAuthentication")({ ...authentication });
+      notifyObserver(options, "onAuthentication")(authentication);
       const helperEnvironment = withoutProviderKeys(
         scanEnvironment,
         providerEnvKey,
@@ -7352,8 +7352,10 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
-  // Accounting objects are also retained for limits, results and the journal.
+  // The scan retains these values for later decisions, reports and results.
   const snapshot =
+    observerName === "onAuthentication" ||
+    observerName === "onProgress" ||
     observerName === "onDependencySources" ||
     observerName === "onMeasurement" ||
     observerName === "onCost" ||
