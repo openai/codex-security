@@ -72,6 +72,7 @@ export async function compileConsumer(consumer, name) {
     [
       join(consumer, "node_modules", "typescript", "bin", "tsc"),
       "--strict",
+      "--exactOptionalPropertyTypes",
       "--noEmitOnError",
       "--target",
       "ES2022",

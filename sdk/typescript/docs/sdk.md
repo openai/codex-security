@@ -359,6 +359,14 @@ cites submitted text. Both provenance and record freshness can omit `validatedAt
 
 Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
 Custom providers implement `validate()` and optionally `validateBatch()`.
+Return a disposition, a nonblank report, and provider provenance for each finding.
+When the finding has an `occurrenceId`, any supplied `record.itemId` must match it.
+Return batch assessments in input order. The SDK passes copies of findings to
+the provider and validates copies of its replies. Findings and replies,
+including extension fields, must support `structuredClone()`. The context's
+abort signal stays live. A malformed or uncopyable reply is deferred
+individually. If any input cannot be copied, the SDK skips that provider call.
+If a batch returns the wrong number of replies, the SDK defers the entire batch.
 External registry discovery is unsupported. Other public types include
 `ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
 `ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
@@ -563,9 +571,16 @@ using the file-only handoff can first surface findings when the SDK seals its
 result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
 to read from a saved cursor.
 
-Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
-subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
-totals. `onUsageObservation` reports the native token measurement time
+Use `onProgress` for scan progress. File counts describe the scan scope and
+progress reported by workers. The optional `reviewItems` counts come from
+saved workbench checkpoints. A file can require multiple reviews. On a
+failed or canceled local Standard scan with default validation, use
+`scans show SCAN_ID` to see the last phase reported directly by the primary
+model when available.
+
+Use `onMeasurement` for observed token/cost subtotals, coverage, and
+collection time. `onCost` and `onUsage` report complete totals.
+`onUsageObservation` reports the native token measurement time
 (`tokensUpdatedAt`) and account-wide allowance readings (`accountRateLimits`).
 Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See

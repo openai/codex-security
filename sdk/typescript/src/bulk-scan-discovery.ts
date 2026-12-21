@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -320,7 +321,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   try {
     metadata = await lstat(outputDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   if (!metadata.isDirectory()) {
@@ -331,7 +332,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      if (nodeErrorCode(error) === "ENOENT") continue;
       throw error;
     }
     throw new Error(

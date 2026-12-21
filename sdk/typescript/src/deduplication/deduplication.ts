@@ -1,3 +1,4 @@
+import type { StoredFinding } from "./finding-schema.js";
 import { SCAN_SEVERITIES } from "../scan-settings.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import type { Finding } from "../models.js";
@@ -15,6 +16,13 @@ import {
 } from "./deduplication-reviewer.js";
 
 export const DEFAULT_DEDUPE_CONCURRENCY = 8;
+
+// Historical records without a severity sort after rated findings.
+function severityRank({ severity }: Pick<StoredFinding, "severity">) {
+  return severity
+    ? SCAN_SEVERITIES.indexOf(severity.level)
+    : SCAN_SEVERITIES.length;
+}
 
 export function deduplicationConcurrency(
   concurrency = DEFAULT_DEDUPE_CONCURRENCY,
@@ -200,7 +208,7 @@ export function contradictionFreeSubgroups(
 
 /** @internal */
 export class FindingDeduplicator<
-  T extends Pick<Finding, "findingId" | "severity"> = Finding,
+  T extends Pick<StoredFinding, "findingId" | "severity"> = Finding,
 > {
   constructor(
     private readonly candidates: {
@@ -238,7 +246,12 @@ export class FindingDeduplicator<
       ids.map((id, index) => async () => {
         const result = await this.candidates.potentialDuplicates(id);
         this.signal?.throwIfAborted();
-        neighborhoods[index] = [result.finding, ...result.potentialDuplicates];
+        neighborhoods[index] = [
+          result.finding,
+          ...result.potentialDuplicates.filter(
+            (other) => other.findingId !== id,
+          ),
+        ];
       }),
       [],
       concurrency,
@@ -347,8 +360,8 @@ export class FindingDeduplicator<
         if (!group.some((member) => selected.has(member))) continue;
         group.sort(
           (left, right) =>
-            SCAN_SEVERITIES.indexOf(findings.get(left)!.severity.level) -
-              SCAN_SEVERITIES.indexOf(findings.get(right)!.severity.level) ||
+            severityRank(findings.get(left)!) -
+              severityRank(findings.get(right)!) ||
             (left < right ? -1 : left > right ? 1 : 0),
         );
         duplicateGroups.push(group);

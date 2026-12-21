@@ -401,8 +401,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const field of ["query", "limit", "offset"])
       assert.ok(fields(name)[field], name + "." + field);
   }
-  for (const name of [listGlobalFindings, listFindings])
+  for (const name of [listGlobalFindings, listFindings, triage])
     assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
+  assert.deepEqual(fields(triage).closeReason.enum, [
+    "already_fixed",
+    "wont_fix",
+    "false_positive",
+  ]);
   assert.deepEqual(fields(listScans).status.enum, [
     "running",
     "complete",

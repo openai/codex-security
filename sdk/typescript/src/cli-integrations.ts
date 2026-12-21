@@ -57,7 +57,6 @@ compdef ${fn} ${name}`;
 }
 
 const depth = z
-  .number()
   .int()
   .nonnegative()
   .optional()

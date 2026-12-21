@@ -45,16 +45,20 @@ describe("CLI launcher", () => {
       JSON.stringify({ name: "@openai/daybreak" }),
     );
     const launcher = join(bin, "codex-security.mjs");
+    const help = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--help",
+    ]);
+    expect(help.status, help.stderr).toBe(0);
+    expect(help.stdout).toStartWith("daybreak optimize-container ");
     const skill = await runCommand("node", [
       launcher,
       "optimize-container",
-      "--experimental",
       "--skill",
     ]);
     expect(skill.status, skill.stderr).toBe(0);
-    expect(skill.stdout).toContain(
-      "daybreak optimize-container --experimental",
-    );
+    expect(skill.stdout).toContain("daybreak optimize-container --plan");
     expect(skill.stdout).not.toContain("codex-security optimize-container");
     const missing = await runCommand("node", [launcher, "--version"]);
     expect(missing.status).toBe(2);

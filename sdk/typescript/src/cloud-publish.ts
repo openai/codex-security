@@ -32,19 +32,22 @@ import { CLI_NAME, VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
 const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
 
+const cloudTokens = z.object({
+  access_token: z.string().trim().min(1),
+  account_id: z.string().trim().min(1),
+});
+export type CloudCredentials = z.infer<typeof cloudTokens>;
+
 const credentialsSchema = z.object({
   auth_mode: z.literal("chatgpt").optional(),
   OPENAI_API_KEY: z.null().optional(),
-  tokens: z.object({
-    access_token: z.string().trim().min(1),
-    account_id: z.string().trim().min(1),
-  }),
+  tokens: cloudTokens,
 });
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
   finding_ids: z.array(z.string().regex(/\S/u)),
-  finding_count: z.number().int().positive(),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {
@@ -268,6 +271,18 @@ async function publishCloudPayload(
     findingIds: receipt.data.finding_ids,
     findingCount: receipt.data.finding_count,
   };
+}
+
+/** @internal Retain the same account and token through approval and upload. */
+export function snapshotCloudCredentials(value: unknown): CloudCredentials {
+  try {
+    return cloudTokens.parse(value);
+  } catch {
+    // Neither parsing errors nor property getters should expose credentials.
+    throw new AuthenticationRequiredError(
+      "Cloud publication requires an access token and account ID.",
+    );
+  }
 }
 
 /** @internal Shared sign-in for local Cloud publishers. */
