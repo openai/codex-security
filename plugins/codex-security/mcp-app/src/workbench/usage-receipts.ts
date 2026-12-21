@@ -15,6 +15,13 @@ import {
 
 type Receipt = { tokens: Tokens; updated: bigint };
 
+function prefer(previous: Receipt, next: Receipt) {
+  const quality = compareTokenQuality(next.tokens, previous.tokens);
+  return quality > 0 || (!quality && next.updated > previous.updated)
+    ? next
+    : previous;
+}
+
 export function usageReceipts(
   state: string,
   scan: { id: string; mode: string; warnings: Set<string> },
@@ -53,6 +60,7 @@ export function usageReceipts(
     } else scan.warnings.add("session_usage_receipt_unavailable");
     return result;
   }
+  const byThread = new Map<string, Map<string, Receipt>>();
   for (const file of entries) {
     if (!file.endsWith(".json")) continue;
     const attempt = file.slice(0, -5);
@@ -98,13 +106,17 @@ export function usageReceipts(
         if (!session) missing.add(`thread:${id}`);
         continue;
       }
-      const previous = receipts.get(id);
-      if (
-        !previous ||
-        (compareTokenQuality(tokens, previous.tokens) ||
-          (updated > previous.updated ? 1 : 0)) > 0
-      )
-        receipts.set(id, { tokens, updated });
+      // A different breakdown can tie both a strong and a weak write
+      // minimum. Remove weaker readings before comparing corrections by time.
+      const key =
+        tokens.cacheWriteInputTokensReported === false
+          ? JSON.stringify({ ...tokens, cacheWriteInputTokens: 0 })
+          : "";
+      const readings = byThread.get(id) ?? new Map<string, Receipt>();
+      const previous = readings.get(key);
+      const next = { tokens, updated };
+      readings.set(key, previous ? prefer(previous, next) : next);
+      byThread.set(id, readings);
     } catch {
       // One damaged attempt must not erase other measurements.
       if (session) scan.warnings.add("session_usage_receipt_unavailable");
@@ -114,5 +126,7 @@ export function usageReceipts(
       }
     }
   }
+  for (const [id, readings] of byThread)
+    receipts.set(id, Array.from(readings.values()).reduce(prefer));
   return result;
 }
