@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type * as CodexSession from "../../../plugins/codex-security/scripts/codex_session.mjs";
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -6604,18 +6605,13 @@ async function readCodexTurn(options: {
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
-}): Promise<{
-  threadId: string | null;
-  status: "in_progress" | "completed";
-  finalResponse: string;
-  usage: unknown;
-  lastStreamError: string | null;
-}> {
-  const { readCodexSessionTurn, isPolicyRefusal } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+}) {
+  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
+    await import(
+      pathToFileURL(
+        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+      ).href
+    );
   async function* transportEvents() {
     try {
       yield* options.events;
