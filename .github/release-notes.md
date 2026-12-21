@@ -20,6 +20,7 @@
 - upgrade archive path matching in the GitHub Action ([#4096](https://github.com/openai/codex-security/pull/4096))
 - align the Action and Wolfi scanner baselines and update OS pins ([#4095](https://github.com/openai/codex-security/pull/4095))
 - update pnpm, release npm and the Bun test runner ([#4093](https://github.com/openai/codex-security/pull/4093))
+- run multipass patch reviews with native Codex subagents ([#4155](https://github.com/openai/codex-security/pull/4155))
 
 </details>
 
