@@ -34,6 +34,8 @@ import { trivyReport } from "./support/trivy-import-fixtures.js";
 import { veracodePolicyPage } from "./support/veracode-import-fixtures.js";
 
 const repository = "https://github.com/example/project";
+const emptyBomPage = blackDuckBomReport([]);
+emptyBomPage._meta.href += "?offset=0&limit=250";
 const reports = {
   armorcode: [
     { data: { findings: [{ id: 1, title: "Example", scanType: ["SAST"] }] } },
@@ -41,7 +43,7 @@ const reports = {
     [{ finding_id: 42, findingName: "Example", scanType: ["SAST"] }],
     [{ source_finding_id: "AC-42", title: "Example", scanType: ["SAST"] }],
   ],
-  blackduck: [blackDuckBomReport(), blackDuckBomReport([])],
+  blackduck: [blackDuckBomReport(), blackDuckBomReport([]), emptyBomPage],
   checkmarx: [{ scanID: "example", totalCount: 0, results: null }],
   continuum: [
     continuumDetail(),
@@ -65,7 +67,10 @@ const reports = {
   ],
   tenzai: [tenzai, { items: tenzai, page: 1, pages: 1, total: tenzai.length }],
   trivy: [trivyReport()],
-  veracode: [veracodePolicyPage()],
+  veracode: [
+    veracodePolicyPage(),
+    { ...veracodePolicyPage([]), _embedded: undefined },
+  ],
   wiz: [{ data: { vulnerabilityFindings: { nodes: [] } } }],
 } satisfies Record<Exclude<ExternalFindingsReader, "opengrep">, unknown[]>;
 
@@ -128,6 +133,10 @@ test("ambiguous, mixed and unknown reports ask for a reader before any import", 
     { version: "2.1.0", runs: [...snykSarif().runs, ...endorSarif().runs] },
     [importedAlert(), endorFinding()],
     { findings: [] },
+    {
+      page: { total_elements: 0 },
+      _links: { application: { href: "https://example.com/app" } },
+    },
     { provider: "snyk", results: [] },
     [],
     {},

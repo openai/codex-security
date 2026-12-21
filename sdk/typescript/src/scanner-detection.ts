@@ -11,6 +11,7 @@ import { guardianSelectionFormat } from "./semgrep-guardian-findings.js";
 import { isSemgrepPlatformFormat } from "./semgrep-platform-findings.js";
 import { isSnykRestFormat } from "./snyk-findings.js";
 import { tenableReportFormat } from "./tenable-findings.js";
+import { hasVeracodeApplicationPath } from "./veracode-findings.js";
 import { readWizCsv } from "./wiz-csv.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 
@@ -83,10 +84,14 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       candidates.add("checkmarx");
     if (text(doc["fcs_version"]) && Array.isArray(doc["rule_detections"]))
       candidates.add("crowdstrike");
+    const application = asRecord(asRecord(doc["_links"])?.["application"]);
     if (
-      Array.isArray(asRecord(doc["_embedded"])?.["findings"]) &&
-      isRecord(asRecord(doc["_links"])?.["application"]) &&
-      isRecord(doc["page"])
+      application &&
+      isRecord(doc["page"]) &&
+      (Array.isArray(asRecord(doc["_embedded"])?.["findings"]) ||
+        (doc["_embedded"] === undefined &&
+          doc["page"]["total_elements"] === 0 &&
+          hasVeracodeApplicationPath(application["href"])))
     )
       candidates.add("veracode");
     if (
@@ -109,13 +114,12 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       )
     )
       candidates.add("wiz");
-    if (
-      Array.isArray(doc["items"]) &&
-      text(asRecord(doc["_meta"])?.["href"])?.endsWith(
-        "/vulnerable-bom-components",
-      )
-    )
-      candidates.add("blackduck");
+    if (Array.isArray(doc["items"])) {
+      const href = text(asRecord(doc["_meta"])?.["href"]);
+      const path = href && URL.parse(href)?.pathname;
+      if (path && /\/vulnerable-bom-components\/?$/u.test(path))
+        candidates.add("blackduck");
+    }
 
     // Inspect known collection boundaries only. Nested evidence can contain
     // entire reports from another scanner.
