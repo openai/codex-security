@@ -2,9 +2,11 @@ import { environmentEntry } from "../auth.js";
 import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
 import type {
+  FindingEmbedding,
   FindingNeighborhood,
   FindingSearchScope,
   FindingStoreCommands,
+  StoreCommand,
 } from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
 import { workflowDigest } from "../finding-workflow.js";
@@ -74,12 +76,43 @@ function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
   ].find((value) => value?.trim());
 }
 
-type LocalReplies = {
-  prepare: { cacheKeys: Record<string, string>; findingsToEmbed: Finding[] };
-  embed: Record<string, never>;
-  neighbors: FindingStoreCommands["find-potential-duplicates"]["output"];
-  commit: FindingStoreCommands["store-dedupe-groups"]["output"];
+const workbenchCommands = {
+  prepare: "local-dedupe",
+  embed: "local-dedupe",
+  neighbors: "find-potential-duplicates",
+  commit: "store-dedupe-groups",
+} as const;
+
+type LocalCommands = {
+  prepare: StoreCommand<
+    {
+      findings: readonly Finding[];
+      anchorRepositoryId: string;
+      repositoryPath: string;
+    },
+    { cacheKeys: Record<string, string>; findingsToEmbed: Finding[] }
+  >;
+  embed: StoreCommand<
+    {
+      entries: readonly {
+        findingId: string;
+        cacheKey: string;
+        embedding: FindingEmbedding;
+      }[];
+    },
+    Record<string, never>
+  >;
+  neighbors: FindingStoreCommands[typeof workbenchCommands.neighbors];
+  commit: FindingStoreCommands[typeof workbenchCommands.commit];
 };
+
+// The adapter supplies scope. Local queries and commits also require cache keys.
+type LocalPayload<Action extends keyof LocalCommands> = {
+  [K in Action]: { action: K } & Omit<
+    Required<LocalCommands[K]["input"]>,
+    "scope"
+  >;
+}[Action];
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
@@ -159,11 +192,19 @@ export class LocalDeduplication {
         );
       await this.command({
         action: "embed",
-        entries: batch.map(({ findingId }, index) => ({
-          findingId,
-          cacheKey: cacheKeys[findingId],
-          embedding: embeddings[index],
-        })),
+        entries: batch.map(({ findingId }, index) => {
+          const cacheKey = cacheKeys[findingId];
+          if (typeof cacheKey !== "string")
+            throw new CodexSecurityError(
+              `Local deduplication returned no cache key for ${findingId}.`,
+            );
+          const embedding = embeddings[index];
+          if (embedding === undefined)
+            throw new CodexSecurityError(
+              `Embedding provider returned no vector for ${findingId}.`,
+            );
+          return { findingId, cacheKey, embedding };
+        }),
       });
     }
   }
@@ -180,10 +221,9 @@ export class LocalDeduplication {
     await this.command({ action: "commit", groups, cacheKeys: this.cacheKeys });
   }
 
-  private async command<Action extends keyof LocalReplies>(payload: {
-    action: Action;
-    [key: string]: unknown;
-  }) {
+  private async command<Action extends keyof LocalCommands>(
+    payload: LocalPayload<Action>,
+  ): Promise<LocalCommands[Action]["output"]> {
     this.signal?.throwIfAborted();
     this.options ??= (async () => {
       const environment = workbenchEnvironment(this.environment);
@@ -198,13 +238,7 @@ export class LocalDeduplication {
     })();
     const result = await this.workbench(
       await this.options,
-      [
-        payload.action === "neighbors"
-          ? "find-potential-duplicates"
-          : payload.action === "commit"
-            ? "store-dedupe-groups"
-            : "local-dedupe",
-      ],
+      [workbenchCommands[payload.action]],
       JSON.stringify({
         ...payload,
         scope: this.scope,
@@ -229,7 +263,7 @@ export class LocalDeduplication {
               : `Local deduplication failed: ${String(code)}.`;
       throw new CodexSecurityError(message);
     }
-    return result as LocalReplies[Action];
+    return result as LocalCommands[Action]["output"];
   }
 }
 
