@@ -169,11 +169,9 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
+    ? finding["locations"].flatMap((item) => asRecord(item) ?? [])
     : [];
-  let controls = locations.filter(
-    (location) => location["role"] === "root_control",
-  );
+  let controls = locations.filter(({ role }) => role === "root_control");
   if (controls.length === 0)
     controls = locations.filter(
       ({ role }) =>
@@ -217,13 +215,12 @@ function pick(value: unknown, fields: readonly string[]) {
 
 function present(value: Record<string, unknown>, fields?: readonly string[]) {
   const entries = fields
-    ? fields.map((key): [string, unknown] => [key, value[key]])
+    ? fields.map((key) => [key, value[key]] as const)
     : Object.entries(value);
   return Object.fromEntries(
     entries.filter(
       ([, item]) =>
-        item !== undefined &&
-        item !== null &&
+        item != null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
         (!isRecord(item) || Object.keys(item).length > 0),

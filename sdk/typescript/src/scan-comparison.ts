@@ -469,8 +469,7 @@ export async function matchScanFindingsInternal(
           "Scan comparison returned an invalid match result.",
         );
       }
-      const { request: modelRequest, ...result } = parsed.data;
-      let request = modelRequest;
+      let { request, ...result } = parsed.data;
       if (request == null) {
         const unseenPage = remainingPages.values().next().value;
         if (unseenPage !== undefined) {
@@ -1048,8 +1047,9 @@ function reconcileComparison(
   function groupSide(side: "before" | "after") {
     const occurrences = input[side];
     if (!selected.length) return Map.groupBy(occurrences.keys(), key);
-    const preferred = selected.values().flatMap((match) => match[side]);
-    return Map.groupBy(new Set(preferred).union(occurrences), key);
+    const ids = new Set(selected.values().flatMap((match) => match[side]));
+    for (const id of occurrences.keys()) ids.add(id);
+    return Map.groupBy(ids, key);
   }
   const before = groupSide("before");
   const after = groupSide("after");

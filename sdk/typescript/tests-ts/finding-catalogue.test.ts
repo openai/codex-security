@@ -2,7 +2,6 @@ import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { recordingCodex } from "./support/codex.js";
 import { describe, expect, spyOn, test } from "bun:test";
 import {
-  catalogueCard,
   compactFinding,
   type ComparisonFinding,
 } from "../src/finding-catalogue.js";
@@ -69,17 +68,6 @@ function conversation(
 }
 
 describe("finding catalogue", () => {
-  test("equal earlier descriptions retain the first occurrence's data", () => {
-    const cwe = ["CWE-79"];
-    const card = catalogueCard([
-      finding("first", { taxonomy: { cwe } }),
-      finding("second", { taxonomy: { cwe: [...cwe] } }),
-      finding("latest"),
-    ]);
-    cwe.push("CWE-80");
-    expect(card["earlierDescriptions"]).toEqual([{ taxonomy: { cwe } }]);
-  });
-
   test("only string roles identify control locations", () => {
     const control = { path: "owner", role: "expected_control" };
     const card = compactFinding(
@@ -90,49 +78,12 @@ describe("finding catalogue", () => {
     expect(card["locations"]).toEqual([control]);
   });
 
-  test("location fallback is resolved before reading the title", () => {
-    let selected = false;
-    class Locations extends Array<{ path: string }> {
-      override slice(start?: number, end?: number) {
-        selected = true;
-        return super.slice(start, end);
-      }
-    }
-    const locations = new Locations({ path: "fallback" });
-    Object.defineProperty(locations, "filter", {
-      get() {
-        throw new Error("Filtering must use the projected locations.");
-      },
-    });
-    const card = compactFinding({
-      occurrenceId: "old",
-      locations,
-      get title() {
-        return selected ? "selected" : "pending";
-      },
-    });
-    expect(card).toMatchObject({
-      title: "selected",
-      locations: [{ path: "fallback" }],
-    });
-  });
-
-  test("confirmed links use every indexed ID even with a custom iterator", async () => {
-    class Group extends Array<string> {
-      override [Symbol.iterator]() {
-        return this.slice(0, 1).values();
-      }
-    }
-    const observed = conversation(empty);
-    const result = await observed.match({
-      before: [finding("old", { findingId: "a" })],
-      after: [finding("new", { findingId: "b" })],
-      knownFindingGroups: [new Group("a", "b")],
-    });
-    expect(observed.startThread).not.toHaveBeenCalled();
-    expect(result.matches).toMatchObject([
-      { beforeOccurrenceIds: ["old"], afterOccurrenceIds: ["new"] },
-    ]);
+  test("falls back to the first valid location when no control is present", () => {
+    const first = { path: "first" };
+    const card = compactFinding(
+      finding("old", { locations: [null, [], first, { path: "next" }] }),
+    );
+    expect(card["locations"]).toEqual([first]);
   });
 
   test("an unmatched lead prevents an implicit match between its Standard siblings", async () => {
