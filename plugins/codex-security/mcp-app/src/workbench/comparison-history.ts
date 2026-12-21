@@ -248,10 +248,10 @@ export function confirmedOccurrences(
     WITH RECURSIVE linked(id) AS (
       SELECT finding_id FROM finding_occurrences WHERE id IN (SELECT value FROM json_each(?))
       UNION SELECT b.finding_id ${edges}
-    ) SELECT json_array(o.id,o.scan_id,o.finding_id,${leadFlag},(
+    ) SELECT json_array(o.id,o.scan_id,o.finding_id,${leadFlag},json((
       SELECT json_group_array(b.id) FILTER (WHERE m.before_scan_id=o.scan_id) FROM scan_comparison_matches m
       JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id
-      WHERE m.before_occurrence_id=o.id)) AS item
+      WHERE m.before_occurrence_id=o.id))) AS item
       FROM linked CROSS JOIN finding_occurrences o ON o.finding_id=linked.id
       JOIN scans s ON s.id=o.scan_id`,
     ),
