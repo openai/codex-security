@@ -98,6 +98,7 @@ generate().then((models) => {
     "repository-origin",
     "finding-csv-rows",
     "artifact-format",
+    "scan-cost-schema",
     "scan-time-budget",
     "token-usage",
     "sqlite",
