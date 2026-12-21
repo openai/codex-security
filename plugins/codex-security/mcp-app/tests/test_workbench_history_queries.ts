@@ -707,15 +707,15 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   );
   db.exec("DELETE FROM finding_occurrences");
   const [before, after, third] = ids;
-  for (const [id, scan] of [
-    ["a1", before],
-    ["a2", before],
-    ["b1", after],
-    ["b2", after],
-    ["c1", third],
-    ["c2", third],
+  for (const [id, scan, level] of [
+    ["a1", before, "low"],
+    ["a2", before, "high"],
+    ["b1", after, "future"],
+    ["b2", after, "high"],
+    ["c1", third, "low"],
+    ["c2", third, "high"],
   ])
-    occurrence(scan, id, id, id.endsWith("1") ? "low" : "high");
+    occurrence(scan, id, id, level);
   db.exec(
     "UPDATE finding_locations SET relative_path='src/excluded.ts' WHERE occurrence_id='a1'",
   );
@@ -757,8 +757,6 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
       cached,
       scope,
     );
-  // An unfamiliar saved level must not displace the high-severity b2.
-  db.exec("UPDATE finding_occurrences SET severity='future' WHERE id='b1'");
   const initial = compare();
   assert.equal(initial.summary.unknown, 2);
   assert.deepEqual(
