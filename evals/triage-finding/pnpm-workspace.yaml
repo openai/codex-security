@@ -8,7 +8,7 @@ trustLockfile: true
 
 overrides:
   # Keep Socket.IO and Promptfoo on one ws version.
-  "ws@8": 8.23.1
+  "ws@8": 8.23.2
 
 allowBuilds:
   "@playwright/browser-chromium": false
