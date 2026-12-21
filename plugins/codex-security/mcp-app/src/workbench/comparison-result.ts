@@ -20,7 +20,7 @@ import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
 import { severityOrder } from "./finding-index";
 import {
-  confirmedAliases,
+  confirmedOccurrences,
   type Occurrence,
   type Scan,
 } from "./comparison-history";
@@ -213,12 +213,12 @@ export function comparisonResult(
   scope: Scope,
 ) {
   const registered = registeredSelection(database, after);
-  const aliases = confirmedAliases(database, [
+  const aliases = confirmedOccurrences(database, [
     ...previous.keys(),
     ...current.keys(),
   ]);
   const groups = new Map<string, Group>();
-  const key = (row: Occurrence) => aliases.root(row.findingId);
+  const key = (row: Occurrence) => aliases.root(row.id);
   function group(row: Occurrence) {
     const id = key(row);
     if (!groups.has(id))

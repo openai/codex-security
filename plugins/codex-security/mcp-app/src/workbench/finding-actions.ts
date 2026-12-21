@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
@@ -29,10 +30,8 @@ import { optionalText, stripScanText } from "./scan-text";
 
 const triage = z.strictObject({
   occurrenceId: credential.shape.occurrenceId,
-  status: z.enum(["open", "closed"]),
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  status: lists.findingStatus,
+  closeReason: lists.findingCloseReason.optional(),
   fixedRevision: z
     .string()
     .trim()

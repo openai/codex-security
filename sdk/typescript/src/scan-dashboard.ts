@@ -459,11 +459,15 @@ export class ScanDashboard {
         input.setRawMode?.(this.#inputWasRaw);
         input.pause?.();
       }
-      this.#stream.write(
-        `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
-      );
     } finally {
-      this.#terminalErrors.stop();
+      // Input can close during an interruption while output is still usable.
+      try {
+        this.#stream.write(
+          `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
+        );
+      } finally {
+        this.#terminalErrors.stop();
+      }
     }
   }
 
@@ -650,20 +654,21 @@ export class ScanDashboard {
   }
 
   public record(activity: ScanActivity): void {
+    // Capture input before looking up the row. A callback can update history.
+    const entry = { ...activity, recordedAt: this.#options.clock.now() };
     const existing = this.#activities.findIndex(
-      (entry) =>
-        entry.id === activity.id ||
-        (entry.worker === activity.worker &&
-          isFileInventory(entry) &&
-          isFileInventory(activity)),
+      (row) =>
+        row.id === entry.id ||
+        (row.worker === entry.worker &&
+          isFileInventory(row) &&
+          isFileInventory(entry)),
     );
     const previous = this.#activities[existing];
-    const recordedAt = previous?.recordedAt ?? this.#options.clock.now();
-    const entry = { ...activity, recordedAt };
+    if (previous) entry.recordedAt = previous.recordedAt;
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
-      const rows = (entries: TimedScanActivity[]) =>
-        this.#summaryLines(width, entries).length;
+      const rows = (entries: TimedScanActivity[], limit?: number) =>
+        this.#summaryLines(width, entries, limit).length;
       const newRows = rows([entry]);
       if (!previous) {
         // Count the append before evicting the oldest entry.
@@ -671,9 +676,19 @@ export class ScanDashboard {
       } else {
         const change = newRows - rows([previous]);
         if (change) {
-          const rowsAfter = rows(this.#activities.slice(existing + 1));
-          const topFromEnd = this.#scrollOffset + this.#activityRows();
-          if (rowsAfter < topFromEnd) {
+          const following = this.#activities.slice(existing + 1);
+          const viewportTop = () => this.#scrollOffset + this.#activityRows();
+          const limit = viewportTop();
+          let rowsAfter = rows(following, limit);
+          // A callback can scroll farther back while measuring the later entries.
+          if (rowsAfter === limit && viewportTop() > limit)
+            rowsAfter = rows(following);
+          const topFromEnd = viewportTop();
+          if (
+            this.#view === "activity" &&
+            this.#scrollOffset !== 0 &&
+            rowsAfter < topFromEnd
+          ) {
             // Changes above the viewport move its index but not its distance from the end.
             this.#scrollOffset = Math.max(
               0,
@@ -690,9 +705,6 @@ export class ScanDashboard {
   }
 
   public recordDetails(session: ScanSessionEvent): void {
-    const scrolled = this.#view === "details" && this.#scrollOffset !== 0;
-    const detailRows = () => this.#activityLines(this.#width()).length;
-    const previousRows = scrolled ? detailRows() : 0;
     const timestamp = session.event["timestamp"];
     const recordedAt =
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
@@ -702,6 +714,11 @@ export class ScanDashboard {
         ? this.#options.clock.now()
         : recordedAt,
     };
+    const detailRows = () => this.#activityLines(this.#width()).length;
+    const previousRows =
+      this.#view === "details" && this.#scrollOffset !== 0
+        ? detailRows()
+        : undefined;
     const index = this.#details.findLastIndex(
       (event) => event.recordedAt <= entry.recordedAt,
     );
@@ -709,23 +726,22 @@ export class ScanDashboard {
     if (index + 1 < (this.#detailsCache?.count ?? 0)) {
       this.#detailsCache = null;
     }
-    if (scrolled)
-      this.#scrollOffset += Math.max(0, detailRows() - previousRows);
+    if (previousRows !== undefined) {
+      const change = detailRows() - previousRows;
+      // Formatting an event can switch the view or return it to live.
+      if (this.#view === "details" && this.#scrollOffset !== 0)
+        this.#scrollOffset += Math.max(0, change);
+    }
     if (this.#view === "details") this.#scheduleRefresh();
   }
 
   public scroll(lines: number): void {
     const { footer, details } = this.#usageLayout();
-    const maximum = Math.max(
-      0,
-      this.#activityLines(this.#width()).length +
-        details.length -
-        this.#activityRows(footer.length),
-    );
-    this.#scrollOffset = Math.max(
-      0,
-      Math.min(maximum, this.#scrollOffset + lines),
-    );
+    const requested = Math.max(0, this.#scrollOffset + lines);
+    const rows = this.#activityRows(footer.length);
+    const history = this.#activityLines(this.#width(), requested + rows);
+    const maximum = Math.max(0, history.length + details.length - rows);
+    this.#scrollOffset = Math.min(maximum, requested);
     this.#refresh();
   }
 
@@ -765,7 +781,7 @@ export class ScanDashboard {
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    let history = this.#activityLines(width);
+    let history = this.#activityLines(width, activityRows + this.#scrollOffset);
     if (details.length > 0) history = history.concat(details);
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
@@ -1165,7 +1181,7 @@ export class ScanDashboard {
     );
   }
 
-  #activityLines(width: number): DashboardActivityLine[] {
+  #activityLines(width: number, tailRows = Infinity): DashboardActivityLine[] {
     if (this.#view === "details") {
       let cache = this.#detailsCache;
       if (
@@ -1181,10 +1197,9 @@ export class ScanDashboard {
           summaries: new Map(),
         };
       }
-      if (cache.count === this.#details.length) return cache.lines;
-      const events = this.#details.slice(cache.count);
-      cache.count = this.#details.length;
-      for (const { threadId, worker, event, recordedAt } of events) {
+      while (cache.count < this.#details.length) {
+        const { threadId, worker, event, recordedAt } =
+          this.#details[cache.count++]!;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
@@ -1254,16 +1269,17 @@ export class ScanDashboard {
       }
       return cache.lines;
     }
-    return this.#summaryLines(width, this.#activities);
+    return this.#summaryLines(width, this.#activities, tailRows);
   }
 
   #summaryLines(
     width: number,
     activities: readonly TimedScanActivity[],
+    tailRows = Infinity,
   ): DashboardActivityLine[] {
     const runningIcon = ["◐", "◓", "◑", "◒"][this.#elapsed() % 4];
-    const lines: DashboardActivityLine[] = [];
     const append = (
+      lines: DashboardActivityLine[],
       prefix: string,
       value: string,
       kind: DashboardActivityLine["kind"],
@@ -1303,7 +1319,7 @@ export class ScanDashboard {
         }
       }
     };
-    for (const entry of activities) {
+    const render = (entry: TimedScanActivity) => {
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
             entry.description,
@@ -1318,26 +1334,28 @@ export class ScanDashboard {
             ? runningIcon
             : ACTIVITY_MARKERS[kind];
       const cached = this.#activityCache.get(entry);
-      if (cached?.width === width && cached.icon === icon) {
-        for (const line of cached.lines) lines.push(line);
-        continue;
-      }
-      const first = lines.length;
+      if (cached?.width === width && cached.icon === icon) return cached.lines;
+      const lines: DashboardActivityLine[] = [];
       const timestamp = `[${formatLocalTime(entry.recordedAt)}]`;
       const worker =
         entry.worker === undefined ? "" : `worker ${entry.worker} · `;
       const prefix = `  ${timestamp} ${icon} `;
-      append(prefix, `${worker}${entry.description}`, kind);
+      append(lines, prefix, `${worker}${entry.description}`, kind);
       for (const path of entry.paths) {
-        append(" ".repeat(prefix.length), path, "path");
+        append(lines, " ".repeat(prefix.length), path, "path");
       }
-      this.#activityCache.set(entry, {
-        width,
-        icon,
-        lines: lines.slice(first),
-      });
+      this.#activityCache.set(entry, { width, icon, lines });
+      return lines;
+    };
+
+    // Scroll offsets count from the live end, so older rows cannot affect a full frame.
+    const rows: DashboardActivityLine[] = [];
+    for (let i = activities.length - 1; i >= 0 && rows.length < tailRows; i--) {
+      const lines = render(activities[i]!);
+      for (let j = lines.length - 1; j >= 0 && rows.length < tailRows; j--)
+        rows.push(lines[j]!);
     }
-    return lines;
+    return rows.reverse();
   }
 }
 
@@ -1383,13 +1401,17 @@ function detailsDescription(
     const name =
       typeof payload["name"] === "string" ? payload["name"] : "shell";
     const arguments_ = payload["arguments"] ?? payload["input"];
-    const text =
-      typeof arguments_ === "string"
-        ? arguments_
-        : arguments_ === undefined
-          ? ""
+    if (arguments_ === undefined || arguments_ === "") return `tool ${name}`;
+    try {
+      const text =
+        typeof arguments_ === "string"
+          ? arguments_
           : JSON.stringify(arguments_);
-    return `tool ${name}${text === "" ? "" : `: ${text}`}`;
+      return `tool ${name}: ${text}`;
+    } catch {
+      // Parsed session JSON can nest more deeply than JSON.stringify accepts.
+      return `tool ${name}: arguments unavailable`;
+    }
   }
   return itemType.replaceAll("_", " ");
 }

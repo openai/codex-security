@@ -88,8 +88,8 @@ function daybreakProgram(programs: unknown[]) {
 // just as native Codex exec does; the config key alone does not select a program.
 export async function appServerCyberAccessProgram(
   config: JsonObject,
-  model: string,
-  provider: string,
+  model: string | undefined,
+  provider: string | undefined,
   threadId: string,
   request: AppServerRequest,
   patchModel?: Record<string, unknown>,
@@ -119,6 +119,7 @@ export async function appServerCyberAccessProgram(
     }
   }
 
+  if (model === undefined) return undefined;
   const programs =
     patchModel?.["model"] === model
       ? asRecord(patchModel?.["availableAccessPrograms"])?.["cyber"]

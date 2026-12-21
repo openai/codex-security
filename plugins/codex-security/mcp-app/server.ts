@@ -1,11 +1,14 @@
+import * as lists from "./src/workbench/collection-filters.js";
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
   PayloadCommand,
+  HandoffCommand,
   ScanStartName,
 } from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
+  toolsFor,
   writingAnnotations,
 } from "./src/server/tool-annotations.js";
 import type { JsonObject } from "./src/types.js";
@@ -14,10 +17,7 @@ import { randomUUID } from "node:crypto";
 import { prepareDependencyReview } from "#dependency-runtime";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import {
-  McpServer,
-  type ToolCallback,
-} from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import { scanSchema } from "./src/artifact-contracts.js";
@@ -85,8 +85,8 @@ const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
 const optionalText = trimmedText.optional();
 const requiredText = trimmedText.min(1);
-const nonnegativeInteger = z.number().int().nonnegative();
-const positiveInteger = z.number().int().positive();
+const nonnegativeInteger = z.int().nonnegative();
+const positiveInteger = z.int().positive();
 const pathSchema = z
   .string()
   .min(1)
@@ -141,7 +141,6 @@ const daybreakEntitlementContextSchema = z.object({
 const uuid = z.uuid();
 const optionalId = uuid.optional();
 const optionalTargetSummary = requiredText.max(2400).optional();
-const scanMode = z.enum(["diff", "standard", "deep"]);
 const revision = requiredText.max(512);
 const diffTargetSchema = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -167,7 +166,7 @@ const reviewChanges = diffTargetSchema
 const securityFocus = "Optional security focus supplied by the user.";
 const openSchema = {
   diffTarget: reviewChanges,
-  mode: scanMode
+  mode: lists.scanMode
     .optional()
     .describe("Initial scan mode inferred from the user's request."),
   scope: optionalPath.describe(
@@ -313,7 +312,7 @@ const projectConfigPathSchema = optionalPath.describe(
 const scanSetup = {
   projectConfigPath: projectConfigPathSchema,
   diffTarget: diffTargetSchema.optional(),
-  mode: scanMode,
+  mode: lists.scanMode,
   scope: pathSchema,
 };
 const setupInspectionSchema = { ...scanSetup, targetPath: pathSchema };
@@ -422,9 +421,7 @@ const scanContextSchema = {
   ),
 };
 const findingTriageSchema = {
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  closeReason: lists.findingCloseReason.optional(),
   fixedRevision: revision
     .optional()
     .describe(
@@ -432,7 +429,7 @@ const findingTriageSchema = {
     ),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
-  status: z.enum(["open", "closed"]),
+  status: lists.findingStatus,
 };
 const findingRemediationSchema = {
   actionToken: uuid,
@@ -480,55 +477,6 @@ const findingsExportSchema = {
   format: z.enum(["csv", "json", "sarif", "md"]).optional(),
   ...scanSchema,
 };
-const collectionPageSchema = {
-  limit: positiveInteger.max(50).optional(),
-  offset: optionalCount,
-};
-const findingCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  severity: z
-    .enum(["critical", "high", "medium", "low", "informational"])
-    .optional(),
-  status: z.enum(["open", "closed"]).optional(),
-};
-const targetCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  targetId: requiredText.max(256).optional(),
-};
-const findingsPageSchema = {
-  occurrenceHash: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
-  ...collectionPageSchema,
-  ...findingCollectionFiltersSchema,
-  ...scanSchema,
-};
-const globalFindingsPageSchema = {
-  ...findingCollectionFiltersSchema,
-  limit: positiveInteger.max(20).optional(),
-  offset: optionalCount,
-  targetId: requiredText.max(256).optional(),
-};
-const scanListSchema = {
-  scanId: scanSchema.scanId.optional(),
-  sort: z
-    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  mode: scanMode.optional(),
-  status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
-};
-const repositoryListSchema = {
-  sort: z
-    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
-};
 export function createCodexSecurityServer(): McpServer {
   const server = new McpServer(
     {
@@ -566,49 +514,17 @@ export function createCodexSecurityServer(): McpServer {
     deepScanHost.abort();
     deepScanCoordinators.shutdown("mcp_transport_closed");
   };
-  const appMeta = { ui: { visibility: ["app"] as const } };
-  const modelActionMeta = { ui: { visibility: ["model"] as const } };
-  function toolsFor(_meta: Record<string, unknown>) {
-    function register(annotations: typeof readingAnnotations) {
-      return <S extends z.ZodRawShape>(
-        name: string,
-        inputSchema: S,
-        title: string,
-        description: string,
-        handler: ToolCallback<S>,
-      ) =>
-        server.registerTool(
-          name,
-          { title, description, inputSchema, annotations, _meta },
-          handler,
-        );
-    }
-    return {
-      read: register(readingAnnotations),
-      write: register(writingAnnotations),
-      destructive: register({ ...writingAnnotations, destructiveHint: true }),
-      nonIdempotentWrite: register({
-        ...writingAnnotations,
-        idempotentHint: false,
-      }),
-    };
-  }
-  const appTools = toolsFor(appMeta);
-  const modelTools = toolsFor(modelActionMeta);
+  const appTools = toolsFor(server, "app");
+  const modelTools = toolsFor(server, "model");
 
-  server.registerTool(
+  modelTools.read(
     "get_codex_security_skill_instructions",
-    {
-      title: "Read Codex Security workflow instructions",
-      description:
-        "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
-      inputSchema: z.strictObject({
-        topic: z.enum(skillRuntimeTopics),
-        clientSurface: z.enum(["desktop", "headless"]).optional(),
-      }),
-      annotations: readingAnnotations,
-      _meta: modelActionMeta,
-    },
+    z.strictObject({
+      topic: z.enum(skillRuntimeTopics),
+      clientSurface: z.enum(["desktop", "headless"]).optional(),
+    }),
+    "Read Codex Security workflow instructions",
+    "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
     async ({ topic, clientSurface }) => {
       const text = await readSkillRuntimeInstructions(PLUGIN_ROOT, topic, {
         clientSurface,
@@ -625,7 +541,7 @@ export function createCodexSecurityServer(): McpServer {
       inputSchema: z.strictObject({}),
       annotations: readingAnnotations,
       _meta: {
-        ...modelActionMeta,
+        ...modelTools.meta(),
         "openai/requestedEntitlements": ["cyber_trusted_access"],
       },
     },
@@ -747,7 +663,7 @@ export function createCodexSecurityServer(): McpServer {
         "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
       inputSchema: requestUserInputSchema,
       annotations: { ...readingAnnotations, idempotentHint: false },
-      _meta: modelActionMeta,
+      _meta: modelTools.meta(),
     },
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
@@ -903,7 +819,7 @@ export function createCodexSecurityServer(): McpServer {
         idempotentHint: false,
         openWorldHint: !!prepareDependencyReview,
       },
-      _meta: appMeta,
+      _meta: appTools.meta(),
     },
     async (
       {
@@ -952,7 +868,7 @@ export function createCodexSecurityServer(): McpServer {
         const active = z
           .array(
             z.object({
-              scanId: z.string().uuid(),
+              scanId: uuid,
               targetPath: z.string(),
               phase: z.string(),
               startedAt: z.string(),
@@ -1379,7 +1295,9 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
+  const handoff = (command: HandoffCommand) => async (input: WorkbenchFields) =>
+    workspaceResult((await workbench(command, input)) as WorkspaceState);
+  registerScanHandoffTools(appTools, handoff);
 
   appTools.write(
     "get_codex_security_scan",
@@ -1399,7 +1317,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_scans",
-    scanListSchema,
+    { scanId: scanSchema.scanId.optional(), ...lists.scans },
     "List Codex Security Scans",
     "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
     workbenchAction("list-scans", "Loaded Codex Security scan summaries."),
@@ -1407,7 +1325,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_global_findings",
-    globalFindingsPageSchema,
+    lists.globalFindings,
     "List Codex Security Global Findings",
     "App-only. Read the latest plugin-owned finding occurrence for each stable repository target and finding identity.",
     workbenchAction(
@@ -1418,7 +1336,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_repositories",
-    repositoryListSchema,
+    lists.repositories,
     "List Codex Security Repositories",
     "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
     workbenchAction("list-repositories", "Loaded Codex Security repositories."),
@@ -1487,11 +1405,11 @@ export function createCodexSecurityServer(): McpServer {
         beganStandardReview === true
           ? standardAccessGuidance
           : "Loaded Codex Security scan context.";
-      if (
-        scan?.includeDependencies === true &&
-        asRecord(scan.progress)?.status === "running" &&
-        !occurrenceId
-      ) {
+      const progress = asRecord(scan?.progress);
+      const running = !occurrenceId && progress?.status === "running";
+      if (running && progress.independentReviews)
+        guidance = deepScanWaitGuidance;
+      if (running && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
@@ -1815,7 +1733,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.write(
     "list_codex_security_findings",
-    findingsPageSchema,
+    { ...lists.findings, ...scanSchema },
     "List Codex Security Findings",
     "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
     workbenchAction(
@@ -1824,8 +1742,8 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerFindingIssueTools(server, runWorkbench);
-  registerCompactArtifactTools(server, {
+  registerFindingIssueTools(modelTools, runWorkbench);
+  registerCompactArtifactTools(modelTools, {
     runWorkbench,
     threadIdFromExtra,
     isSubagent: (extra) =>
@@ -2041,6 +1959,10 @@ function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
 
 const standardAccessGuidance =
   "For a ChatGPT-backed scan, follow the optional account check in the plugin's references/access-advisory.md before review. Skip it for Amazon Bedrock or API-key-only scans.";
+const deepScanWaitGuidance =
+  "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
+  "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
+  "Never rejoin after cancellation, refusal or a terminal error.";
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +

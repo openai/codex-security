@@ -40,7 +40,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
   if (
     target.targetId !== expected.target.targetId ||
     target.displayName !== expected.target.displayName ||
-    !expected.target.allowedKinds.includes(target.kind as string)
+    !expected.target.allowedKinds.some((kind) => kind === target.kind)
   )
     return false;
   if (scan.mode === "diff") {
