@@ -3,7 +3,10 @@ import {
   prepareDependencyReport,
 } from "../src/validation/report/model.js";
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/validation/report/text.js";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -176,10 +179,23 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
       limits: [expect.stringContaining("pinned revision")],
     },
   });
+  await run(["record-observations"], document("handler"));
+  const {
+    observations: [{ id, receiptId }],
+  } = await run(["next"]);
   await run(["record-assessments"], {
-    items: [{ id: "request", use: handler }],
+    items: [
+      {
+        id: "request",
+        observationId: id,
+        use: { ...handler, receiptSelections: selectFrames(receiptId) },
+      },
+    ],
   });
   const { report } = await run(["draft"]);
+  expect(summarizeDependencyReport(prepareDependencyReport(report))).toContain(
+    "The traced worktree differs from the pinned revision.",
+  );
   expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(
     [
       { result: "matches", completeness: "complete" },

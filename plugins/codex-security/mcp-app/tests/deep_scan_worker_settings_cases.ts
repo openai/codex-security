@@ -26,7 +26,7 @@ export async function testWorkerCyberAccessSettings() {
   );
   await writeFile(path.join(root, "private.config.toml"), "");
   const turn = { threadId: "thread", turnId: "active" };
-  function saveProgram(program: string) {
+  function saveProgram(program?: string) {
     return writeFile(
       path.join(root, "thread.jsonl"),
       [
@@ -64,8 +64,38 @@ export async function testWorkerCyberAccessSettings() {
       name: "no settings",
     },
     {
+      name: "no matching parent turn keeps the runner defaults",
+      parentTurn: { ...turn, turnId: "missing" },
+    },
+    {
+      name: "inherit server selection across worker start and resume",
+      parentTurn: turn,
+      serverDefault: true,
+    },
+    {
+      name: "keep an explicit scan program when the parent omitted it",
+      parentTurn: turn,
+      config: { codex_security: { cyber_access_program: "daybreak_blue" } },
+      program: "daybreak_blue",
+    },
+    {
+      name: "respect a worker opt-out when the parent omitted the program",
+      parentTurn: turn,
+      config: { daybreak: false },
+      daybreak: false,
+    },
+    {
+      name: "inherit explicit Standard over a scan program",
+      parentTurn: turn,
+      parentProgram: "standard",
+      config: { codex_security: { cyber_access_program: "daybreak_blue" } },
+      program: "standard",
+      gate: true,
+    },
+    {
       name: "inherit program and enable gate over native home",
       parentTurn: turn,
+      parentProgram: "daybreak_red",
       program: "daybreak_red",
       gate: true,
     },
@@ -83,6 +113,7 @@ export async function testWorkerCyberAccessSettings() {
     {
       name: "respect disabled gate and parent speed across retry and resume",
       parentTurn: turn,
+      parentProgram: "daybreak_red",
       config: base,
       snapshot: {
         native_profile: "private",
@@ -115,8 +146,8 @@ export async function testWorkerCyberAccessSettings() {
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(original, fixture);
   try {
-    await saveProgram("daybreak_red");
     for (const c of cases) {
+      await saveProgram(c.parentProgram);
       restoreEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
       restoreEnv(
         "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
@@ -163,11 +194,12 @@ export async function testWorkerCyberAccessSettings() {
           Boolean(c.parentTurn && !resumeThreadId),
           c.name,
         );
-        for (const { argv } of [worker, preflight]) {
-          assertConfigOverrides(argv, {
+        for (const launch of [worker, preflight]) {
+          assertConfigOverrides(launch.argv, {
             daybreak: c.daybreak,
             service_tier: c.tier,
-            "features.cli_daybreak": c.cli,
+            "features.cli_daybreak":
+              c.serverDefault && launch === worker ? false : c.cli,
             "features.api_key_model_discovery": c.discovery,
             "features.api_key_cyber_access_programs": c.gate,
           });
@@ -182,10 +214,12 @@ export async function testWorkerCyberAccessSettings() {
       }
 
       await check();
-      if (c.snapshot) {
+      if (c.serverDefault || c.snapshot) {
         await saveProgram("standard");
-        await writeFile(deepPath, "[worker_runtime]\ndaybreak=true");
-        await writeFile(configPath, "");
+        if (c.snapshot) {
+          await writeFile(deepPath, "[worker_runtime]\ndaybreak=true");
+          await writeFile(configPath, "");
+        }
         await check("resumed");
       }
     }

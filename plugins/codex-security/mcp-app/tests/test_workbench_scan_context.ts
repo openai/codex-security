@@ -70,6 +70,15 @@ test(
     db.exec(`INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
       VALUES ('20','closed','false_positive','reviewed','2099-01-01T00:00:00.000000001Z')`);
     await compareRead("get-scan", { scanId });
+    const { finding } = await command("get-finding", { occurrenceId: "20" });
+    assert.equal(finding.occurrenceId, "20");
+    assert.equal(finding.scanId, id);
+    assert.equal(finding.triage.note, "reviewed");
+    assert.equal(finding.rootCause.summary, "why");
+    await assert.rejects(
+      () => command("get-finding", { occurrenceId: "missing" }),
+      /occurrence not found/,
+    );
     // The requested extra finding and the coverage estimate belong only to
     // the top-level result. The workspace still shows a truncated first page.
     await compareRead("get-scan", {
