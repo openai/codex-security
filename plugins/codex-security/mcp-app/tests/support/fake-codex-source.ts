@@ -122,8 +122,7 @@ if (stdin.includes('ARTIFACT_MCP_STARTUP_TIMEOUT')) {
   console.error('Request blocked by cyberPolicy.');
   process.exit(1);
 }
-const resumeIndex = process.argv.indexOf('resume');
-const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
+const threadId = process.argv.includes('resume') ? process.argv.at(-1) : 'fixture-thread-id';
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
 if (stdin.includes('STREAM_EVENTS')) for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
 if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
