@@ -4,7 +4,12 @@ import { z } from "zod";
 import type { LeadRequest } from "./dependency-leads.js";
 
 const decompress = promisify(gunzip);
-const fraction = z.number().min(0).max(1);
+// Exclude empty and non-decimal inputs before coercing scientific notation.
+const fraction = z
+  .string()
+  .trim()
+  .regex(/^[\d.eE+-]+$/u)
+  .pipe(z.coerce.number().min(0).max(1));
 const epss = z.object({
   date: z.iso.date(),
   score: fraction,
@@ -49,22 +54,10 @@ function matchingScores(csv: string, date: string, cves: ReadonlySet<string>) {
   )
     return;
   const scores: EpssScores = {};
-  const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u;
   for (const line of lines) {
-    const [cve, score = "", percentile = "", extra] = line.split(",", 4);
-    if (
-      !cve ||
-      !cves.has(cve) ||
-      extra !== undefined ||
-      !decimal.test(score.trim()) ||
-      !decimal.test(percentile.trim())
-    )
-      continue;
-    const value = epss.safeParse({
-      date,
-      score: Number(score),
-      percentile: Number(percentile),
-    });
+    const [cve, score, percentile, extra] = line.split(",", 4);
+    if (!cve || !cves.has(cve) || extra !== undefined) continue;
+    const value = epss.safeParse({ date, score, percentile });
     if (value.success) scores[cve] = value.data;
   }
   if (Object.keys(scores).length) return scores;
