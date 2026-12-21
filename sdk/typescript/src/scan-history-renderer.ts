@@ -5,6 +5,7 @@ import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
+import { CLI_NAME } from "./version.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -28,6 +29,9 @@ const historyFindings = z.array(findingView);
 const progress = z.looseObject({
   status: z.string(),
   coverage: record.nullish(),
+  lastObservedPhase: z
+    .object({ phase: z.string(), observedAt: z.string() })
+    .optional(),
 });
 const savedScope = z.object({
   mode: z.string(),
@@ -369,7 +373,7 @@ export function renderScanHistory(
         ) {
           const id = quoteCliPath(clean(scan["scanId"]));
           lines.push(
-            `    If interrupted${cliShellLabel(id)}: codex-security scans resume ${id}`,
+            `    If interrupted${cliShellLabel(id)}: ${CLI_NAME} scans resume ${id}`,
           );
         }
       }
@@ -506,8 +510,14 @@ export function renderScanHistory(
         }
       }
     } else {
+      const observation = result.progress.lastObservedPhase;
+      if (observation)
+        field(
+          "LAST REPORTED PHASE",
+          clean(observation.phase) + separator + clean(observation.observedAt),
+        );
       const parts = [];
-      if (worklistRows != null)
+      if (worklistRows && closedRows != null)
         parts.push(`${clean(closedRows)} of ${clean(worklistRows)} reviewed`);
       if (filesTotal != null) parts.push(quantity(filesTotal, "file"));
       if (parts.length) field("REVIEW", parts.join(separator));

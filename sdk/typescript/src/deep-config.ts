@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
@@ -192,7 +193,7 @@ async function runtimeConfigPath(path: string): Promise<string> {
     return await canonicalConfigPath(path);
   } catch (error) {
     if (
-      (error as NodeJS.ErrnoException).code !== "ELOOP" ||
+      nodeErrorCode(error) !== "ELOOP" ||
       !(await lstat(path)).isSymbolicLink()
     )
       throw error;
@@ -212,7 +213,7 @@ async function readDeepScanDocument(
     });
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new CodexSecurityError(
       `Cannot read Codex Security configuration at ${source}.`,
       { cause: error },

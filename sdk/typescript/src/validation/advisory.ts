@@ -15,7 +15,7 @@ import {
   pythonVersionMatches,
 } from "./python-version.js";
 import { compareMavenVersions } from "./maven-version.js";
-import { dependencyRecordHash } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
@@ -323,7 +323,7 @@ export async function lookupDependencyAdvisory(
   fetcher: Fetcher = fetch,
 ) {
   const cve = input.trim().toUpperCase();
-  if (!cveIdSchema.safeParse(cve).success)
+  if (!cveIdSchema.validate(cve))
     throw new CodexSecurityError(
       "Expected a CVE ID, for example CVE-2023-4863.",
     );
@@ -477,9 +477,7 @@ export async function lookupPackageAdvisories(
 
   return groupOsvAliases(records)
     .map(({ ids, advisories }) => ({
-      id:
-        ids.find((id) => cveIdSchema.safeParse(id).success) ??
-        advisories[0]!.id,
+      id: ids.find((id) => cveIdSchema.validate(id)) ?? advisories[0]!.id,
       advisories,
     }))
     .sort((left, right) => left.id.localeCompare(right.id));

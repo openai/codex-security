@@ -1,5 +1,7 @@
+import { asRecord } from "./record.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanManifest } from "./models.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { realpath as callbackRealpath } from "node:fs";
@@ -27,7 +29,12 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import { abortable, nullIfMissingFile, pathAncestors } from "./targets.js";
+import {
+  abortable,
+  gitMarkerRoot,
+  nullIfMissingFile,
+  pathAncestors,
+} from "./targets.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
@@ -37,6 +44,7 @@ import {
   resolveParentTraversal,
   runWorkbench,
   scanArtifactWriter,
+  validateDirectoryLinks,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -103,11 +111,13 @@ export function resolveArtifactFormat(
 }
 
 export async function writeThreatModel(
-  directory: string,
+  directory: string | RestorationIdentity,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const helper = await scanArtifactWriter(directory);
+  const helper = await scanArtifactWriter(
+    typeof directory === "string" ? directory : directory[0],
+  );
   return helper.projectSavedModel(directory, signal);
 }
 
@@ -152,10 +162,10 @@ export async function readThreatModelPath(
 // user-supplied paths. Preserve that boundary for in-process exports.
 function exportFailure(cause: unknown, scanDir: string): never {
   if (!(cause instanceof Error)) throw cause;
-  const io = cause.cause as NodeJS.ErrnoException | undefined;
+  const io = asRecord(cause.cause);
   const path = resolve(scanDir);
   const diagnostic =
-    io?.code === "ENOENT" && io.path?.toString() === path
+    io?.["code"] === "ENOENT" && io["path"]?.toString() === path
       ? `scan directory ${path}: expected an existing non-symlink directory: No such file or directory`
       : cause.message;
   const message = diagnostic.replace(/[\p{C}\p{Z}]/gu, (char) => {
@@ -244,24 +254,35 @@ export async function resolveArtifactExportOutput(
   return {
     ...arguments_,
     scanDir: canonicalScan,
-    output: await resolveExportFile(
-      arguments_.output,
-      currentDirectory,
-      scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
-    ),
+    output:
+      arguments_.output === "-"
+        ? "-"
+        : await resolveExportFile(
+            arguments_.output,
+            await exportCheckoutRoot(currentDirectory, arguments_.signal),
+            scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
+          ),
     avitTemplate:
       arguments_.avitTemplate &&
       resolveConfigPath(currentDirectory, arguments_.avitTemplate),
   };
 }
 
+/** Use the same checkout for all file exports. */
+export async function exportCheckoutRoot(
+  directory: string,
+  signal?: AbortSignal,
+) {
+  const current = await exportRealpath(directory, true);
+  return (await gitMarkerRoot(current, signal, "outermost", true)) ?? current;
+}
+
 /** Resolve the selected parent without following a checkout-controlled directory link. */
 export async function resolveExportFile(
   output: string,
-  currentDirectory: string,
+  checkout: string,
   scanLocalPath?: string,
 ): Promise<string> {
-  if (output === "-") return output;
   if (!output.isWellFormed())
     throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   let outputPath = scanLocalPath;
@@ -275,23 +296,22 @@ export async function resolveExportFile(
       );
     outputPath = join(parent, basename(output));
   }
-  const canonicalCurrent = await exportRealpath(currentDirectory, true);
   let traversedSymlink = false;
   let expectedOutput: string | undefined;
   for (const directory of pathAncestors(dirname(output))) {
     const metadata = await lstat(directory).catch(nullIfMissingFile);
-    const current = relative(currentDirectory, directory) === "";
+    const current = relative(checkout, directory) === "";
     if (!metadata && !current) continue;
     const canonicalDirectory = current
-      ? canonicalCurrent
+      ? checkout
       : process.platform === "win32"
         ? await nativeRealpath(directory)
         : await exportRealpath(directory);
     expectedOutput ??= resolve(canonicalDirectory, relative(directory, output));
     if (
-      isWithin(canonicalCurrent, canonicalDirectory) &&
+      isWithin(checkout, canonicalDirectory) &&
       (traversedSymlink ||
-        !isWithin(canonicalCurrent, outputPath) ||
+        !isWithin(checkout, outputPath) ||
         relative(expectedOutput, outputPath) !== "")
     ) {
       throw new CodexSecurityError(
@@ -303,6 +323,13 @@ export async function resolveExportFile(
     traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
     if (current) break;
   }
+  if (traversedSymlink)
+    await validateDirectoryLinks(output, (link) => {
+      if (isWithin(checkout, link))
+        throw new CodexSecurityError(
+          "The export output path cannot traverse a repository symlink.",
+        );
+    });
   return outputPath;
 }
 

@@ -204,6 +204,24 @@ export async function createProviderProfile(
   };
 }
 
+/** Keep no-turn overrides public. Exec also reads the pinned provider and private settings. */
+export async function privateLaunchProfile(
+  home: string,
+  config: Record<string, unknown>,
+  provider?: Omit<ProviderProfile, "cleanup">,
+): Promise<ProviderProfile | undefined> {
+  const native = await nativePermissionPreflight();
+  const settings = native.takePrivateProfile(config);
+  if (!settings) return;
+  const pinned = provider ? parse(await readUtf8File(provider.path)) : {};
+  const { name, path } = await native.createTemporaryProfile(
+    home,
+    { ...pinned, ...settings },
+    "parent",
+  );
+  return { ...provider, name, path, cleanup: () => rm(path, { force: true }) };
+}
+
 /** Restore private replay settings from the credential home, never scan artifacts. */
 export async function restoreProviderProfile(
   config: JsonObject,

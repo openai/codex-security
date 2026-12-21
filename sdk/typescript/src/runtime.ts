@@ -29,7 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { notify } from "./value.js";
+import { isNonEmptyString, notify } from "./value.js";
 import {
   spawn,
   type ChildProcessWithoutNullStreams,
@@ -116,7 +116,7 @@ import {
   type NativeCodexConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -527,10 +527,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
       released = true;
       try {
         await checkHome();
-        const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
-          token?: unknown;
-        };
-        if (owner.token !== token) {
+        const owner: unknown = JSON.parse(await readFile(ownerPath, "utf8"));
+        if (!isRecord(owner) || owner["token"] !== token) {
           throw new PluginBootstrapError(
             "The Codex Security credential-home lock is no longer owned by this scan.",
           );
@@ -1445,7 +1443,7 @@ export async function scanArtifactWriter(
          const [operation, entry, path, device, inode, name] = process.argv.slice(1);
          const {default: helper} = await import(pathToFileURL(entry).href);
          if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
-         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(device === undefined ? path : [path, device, inode]));
          else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
         "--",
         operation,
@@ -1463,8 +1461,16 @@ export async function scanArtifactWriter(
   return {
     scanRestorationIdentity: async (path: string) =>
       JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
-    projectSavedModel: (path: string, signal?: AbortSignal) =>
-      invoke("project", [path], undefined, signal),
+    projectSavedModel: (
+      path: string | readonly string[],
+      signal?: AbortSignal,
+    ) =>
+      invoke(
+        "project",
+        typeof path === "string" ? [path] : path,
+        undefined,
+        signal,
+      ),
     restoreScanArtifact: (
       identity: readonly string[],
       name: string,
@@ -3150,6 +3156,14 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
   );
 }
 
+/** A turn/start reply must agree with any earlier turn/started notification. */
+export function appServerTurnId(payload: unknown, expected?: string) {
+  const id = asRecord(asRecord(payload)?.["turn"])?.["id"];
+  return isNonEmptyString(id) && (expected === undefined || id === expected)
+    ? id
+    : undefined;
+}
+
 /** @internal Write requests without changing how each client sends notifications and replies. */
 export function appServerRequests<Params extends object>(
   send: (message: {
@@ -3688,12 +3702,6 @@ function processErrorDetail(error: unknown): string {
     }
   }
   return String(error) || "unknown error";
-}
-
-function nodeErrorCode(error: unknown): string | undefined {
-  return isRecord(error) && typeof error["code"] === "string"
-    ? error["code"]
-    : undefined;
 }
 
 /** @internal */
