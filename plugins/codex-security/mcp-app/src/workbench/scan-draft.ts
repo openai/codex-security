@@ -26,7 +26,7 @@ import {
   prepareScanFinalization,
   publishScanModel,
 } from "../scan-finalization";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   openArtifactRoot,
   openScanReadRoot,
@@ -196,7 +196,8 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
   }
 
   const manifest = await saved(manifestName);
-  const scan = manifest.value.scan as ScanManifest["scan"];
+  const scan = manifest.value.scan;
+  if (!isRecord(scan)) throw new Error("Expected a saved scan object.");
   if (scan.preservedSources && Object.keys(scan.preservedSources).length)
     return;
   const results = await saved("findings.json");
@@ -208,7 +209,7 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
   const separate = legacy ? await saved("coverage.json") : undefined;
   const review =
     separate?.value ??
-    trackingReviewState({
+    draftReviewState({
       ...scan,
       scope: scan.scope ?? { includePaths: [], excludePaths: [] },
     });

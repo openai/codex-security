@@ -5,7 +5,7 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
-import { regexes } from "zod";
+import { regexes, z } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
@@ -638,8 +638,44 @@ export function emptyLegacyCoverage(
   return true;
 }
 
+type Scan = ScanManifest["scan"];
+const inventoryStrategies = {
+  repository: "repository",
+  deep_repository: "repository",
+  scoped_path: "scoped_path",
+  diff: "diff",
+  commit: "diff",
+  branch_diff: "diff",
+  working_tree: "diff",
+} satisfies Record<
+  NonNullable<Scan["mode"]>,
+  CoverageDocument["inventoryStrategy"]
+>;
+
+// Interrupted drafts may lack an ID or scope paths. Leave defaults to the
+// recovery path and keep the original review evidence for final validation.
+const paths = z.array(z.string()).optional();
+const reviewInput = z.object({
+  id: z.string().nullish(),
+  mode: z
+    .custom<NonNullable<Scan["mode"]>>(
+      (value) =>
+        typeof value === "string" && Object.hasOwn(inventoryStrategies, value),
+    )
+    .optional(),
+  scope: z.object({ includePaths: paths, excludePaths: paths }),
+  review: z.object({ excludedPaths: paths }).optional(),
+  reviewState: z.custom<NonNullable<Scan["reviewState"]>>(isRecord).optional(),
+});
+
+export function draftReviewState(scan: unknown) {
+  if (!reviewInput.validate(scan))
+    throw new ContractValidationError("Invalid inline review.");
+  return trackingReviewState(scan);
+}
+
 /** Tracking validates this materialized coverage view for current manifests. */
-export function trackingReviewState(scan: ScanManifest["scan"]) {
+export function trackingReviewState(scan: z.infer<typeof reviewInput>) {
   const { mode = "repository" } = scan;
   return {
     surfaces: [],
@@ -653,12 +689,7 @@ export function trackingReviewState(scan: ScanManifest["scan"]) {
     schemaVersion: "1.0",
     scanId: scan.id,
     mode,
-    inventoryStrategy:
-      mode === "scoped_path"
-        ? mode
-        : ["diff", "commit", "branch_diff", "working_tree"].includes(mode)
-          ? "diff"
-          : "repository",
+    inventoryStrategy: inventoryStrategies[mode],
     includePaths: scan.scope.includePaths,
     excludePaths: scan.scope.excludePaths,
   };
