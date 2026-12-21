@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -16,6 +17,11 @@ const {
   withPreflightClient,
 }: typeof import("../src/deep-scan/permission-profile-preflight.js") = executor;
 const sdk = createRequire(import.meta.resolve("@openai/codex-sdk"));
+const sandboxSetupErrors = [
+  "error building bubblewrap command: app-server socket directory must be a user-owned directory with mode 0700",
+  "bwrap: setting up uid map: Permission denied",
+  "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+];
 
 test(
   "native Deep Scan commands restrict workspace writes, private reads and loopback access",
@@ -35,25 +41,42 @@ test(
       await writeFile(canary(dir), "synthetic");
     }
 
+    // Codex won't install its helper binaries when CODEX_HOME is under TMPDIR.
+    const TMPDIR = await dirs.create("worker-tmp-");
     const PATH = process.env.PATH ?? "/usr/bin:/bin";
     const runtime = {
       codexPath: process.execPath,
       commandArgs: [sdk.resolve("@openai/codex/bin/codex.js")],
       cwd,
-      env: { PATH, HOME: root, TMPDIR: root, CODEX_HOME: home },
+      env: { PATH, HOME: root, TMPDIR, CODEX_HOME: home },
       signal: AbortSignal.timeout(30_000),
     };
-    const control = selectProfile("control", {
+    // Some Linux hosts cannot nest Bubblewrap. Check the default sandbox
+    // independently so a failure of either profile below still fails the test.
+    const probe = spawnSync(
+      process.execPath,
+      [...runtime.commandArgs, "sandbox", "--", process.execPath, "--version"],
+      { cwd, env: runtime.env, encoding: "utf8", timeout: 10_000 },
+    );
+    assert.ifError(probe.error);
+    if (
+      probe.status === 1 &&
+      sandboxSetupErrors.some((message) => probe.stderr.includes(message))
+    )
+      return t.skip(probe.stderr.trim());
+    assert.equal(probe.status, 0, probe.stderr);
+
+    const control = {
       filesystem: {
         ":root": "read",
         [cwd]: { ".": "write" },
         [state]: { ".": "deny" },
       },
       network: { enabled: true },
-    });
+    };
     const { permissionProfile } = await prepareCliDeepScanSession({
       ...runtime,
-      configOverrides: control,
+      configOverrides: selectProfile("control", control),
       prompt: "Sandbox fixture",
     });
     const sandbox = executor.resolveDeepWorkerParentSandbox({
@@ -63,9 +86,9 @@ test(
     });
     assert.ok(sandbox.literalFilesystemDenies.includes(state));
     const profile = executor.workerPermissionProfile(sandbox, usage);
-    const sessions = { control, [workerId]: selectProfile(workerId, profile) };
+    const profiles = { control, [workerId]: profile };
 
-    const received = { tcp: 0, udp: 0 };
+    const received = { tcp: 0, udp: [] as string[] };
     const proxy = createServer((req, res) => res.end(req.url));
     t.after(() => proxy.close());
     proxy.on("connection", () => received.tcp++);
@@ -74,16 +97,22 @@ test(
     assert.ok(address && typeof address !== "string");
     const udp = createSocket("udp4");
     t.after(() => udp.close());
-    udp.on("message", () => received.udp++);
+    udp.on("message", (data) => received.udp.push(data.toString()));
     await once(udp.bind(0, "127.0.0.1"), "listening");
 
     // command/exec does not report a profile ID. Exercise the native default
     // in both sessions and compare behavior against the same live canaries.
-    for (const [id, configOverrides] of Object.entries(sessions)) {
-      const options = { ...runtime, configOverrides };
+    for (const [id, expected] of Object.entries(profiles)) {
+      const options = {
+        ...runtime,
+        configOverrides: selectProfile(id, expected),
+      };
       await withPreflightClient(options, async (client) => {
         const { config } = await client.request("config/read", { cwd });
-        assert.partialDeepStrictEqual(config, { default_permissions: id });
+        assert.partialDeepStrictEqual(config, {
+          default_permissions: id,
+          permissions: { [id]: expected },
+        });
         if (id === workerId) assert.ok(await client.workerProfileAllowed(cwd));
         const result = await client.request("command/exec", {
           command: [
@@ -102,7 +131,9 @@ test(
         assert.equal(result.stdout, "synthetic");
       });
       // The control must reach both listeners, and the worker must add nothing.
-      assert.deepEqual(received, { tcp: 1, udp: 1 }, id);
+      if (id === "control" && !received.udp.length)
+        await once(udp, "message", { signal: runtime.signal });
+      assert.deepEqual(received, { tcp: 1, udp: ["control"] }, id);
     }
     for (const dir of roots) {
       const expected = dir === cwd ? "control" : "synthetic";
