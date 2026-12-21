@@ -134,6 +134,31 @@ function insertScan(
     .run(id, workspace, target, id);
 }
 
+test("preview fix decisions keep their original migration receipts across upgrades", (t) => {
+  const db = memory(t, 90);
+  const history = [89, 90].map((v) => migrationRecord(db, v));
+  db.exec(`
+    DROP TRIGGER retain_finding_decision_revision;
+    DELETE FROM schema_migrations WHERE version IN (81,83);
+    UPDATE schema_migrations SET version=83 WHERE version=89;
+    UPDATE schema_migrations SET version=81 WHERE version=90;
+  `);
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db);
+  assert.ok(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE name='retain_finding_decision_revision'",
+      )
+      .get(),
+  );
+  assert.deepEqual(
+    [89, 90].map((v) => migrationRecord(db, v)),
+    history,
+  );
+});
+
 test("thread binding resolves full scan IDs and unambiguous prefixes", async (t) => {
   const { bindScanThread } = (await importSource(
     "src/workbench/scan-thread.ts",

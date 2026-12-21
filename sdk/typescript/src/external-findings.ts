@@ -78,6 +78,18 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
+/** Assign one-based source positions while retaining earlier exclusions. */
+export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+  const skipped = new Set(excluded.map(({ position }) => position));
+  let position = 0;
+  return () => {
+    do {
+      position++;
+    } while (skipped.has(position));
+    return position;
+  };
+}
+
 export function validateSourceEnvelope(input: ExternalFindings) {
   // Check the snapshot in place. Keep reader metadata and native diagnostics,
   // and let the import contract validate each finding's evidence.
@@ -87,7 +99,13 @@ export function validateSourceEnvelope(input: ExternalFindings) {
 }
 
 export function validateSourceRecords(
-  { read, findings, excluded }: ExternalFindings,
+  {
+    read,
+    findings,
+    excluded,
+  }: Pick<ExternalFindings, "read" | "excluded"> & {
+    findings: readonly unknown[];
+  },
   mode: "reader" | "custom",
 ) {
   // A reader can group traces or return a subset of the records it read.
@@ -106,6 +124,8 @@ export function validateSourceRecords(
     }
   }
 }
+
+export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;

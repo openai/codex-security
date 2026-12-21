@@ -26,6 +26,7 @@ import {
   matchCompletedScan,
   matchScanFindings,
   matchScanFindingsInternal,
+  parseMatchingInput,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
@@ -1321,7 +1322,7 @@ describe("semantic scan comparison", () => {
         signal: controller.signal,
         workingDirectory: "/tmp/comparison",
       }),
-    ).toEqual(result);
+    ).toStrictEqual(result);
     const { thread, turn, prompt } = calls[0]!;
     expect(thread).toEqual({
       threadSource: "security_scan_comparison",
@@ -1388,6 +1389,33 @@ describe("semantic scan comparison", () => {
       model: "explicit-model",
       modelReasoningEffort: "future-effort",
     });
+  });
+
+  test("rejects a malformed workbench plan before looking up the current scan", async () => {
+    const workbench = mock(async () => ({ batches: "invalid" }));
+    await expect(
+      matchCompletedScan({
+        scanId: "current",
+        repository: "/repository",
+        previousFindings: [finding("before")],
+        falsePositives: [],
+        findings: [finding("after")],
+        workbench,
+      }),
+    ).rejects.toThrow("Invalid scan comparison input");
+    expect(workbench).toHaveBeenCalledTimes(1);
+  });
+
+  test("rejects numeric known IDs from JavaScript callers", async () => {
+    const input = {
+      before: [finding("before")],
+      after: [finding("after")],
+      knownFindingGroups: [[7]],
+    };
+    // @ts-expect-error JavaScript callers can supply non-string IDs.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "knownFindingGroups",
+    );
   });
 
   test("rejects a confirmed match with conflicting same-scan uncertainty", async () => {
@@ -1514,6 +1542,7 @@ describe("semantic scan comparison", () => {
             batches: [
               {
                 afterScanId: "current",
+                knownLeadIds: ["unselected"],
                 beforeScans: [
                   {
                     scanId: "unselected",
@@ -1544,6 +1573,7 @@ describe("semantic scan comparison", () => {
     expect(matchFindings.mock.lastCall?.[0]).toMatchObject({
       before: [firstShared, firstOther, latestShared],
       after: [after],
+      knownLeadIds: ["unselected"],
       crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
     });
     expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
@@ -1971,6 +2001,7 @@ describe("semantic scan comparison", () => {
       "missing arrays": {},
       "unexpected result fields": { ...noMatches, unexpected: true },
       "blank match reasons": withMatches({ ...match(), reason: " " }),
+      "null related pairs": { ...noMatches, related: null },
       "malformed related pairs": withRelated({
         ...uncertain(),
         beforeOccurrenceId: 1,
@@ -2153,12 +2184,12 @@ test("keeps separate lead callers when reviewers swap sites", async () => {
   before[0]!.locations.unshift(control);
   after[0]!.locations.unshift(control);
   await expectReviewerMatches(
-    {
+    parseMatchingInput({
       before: [before[0]!],
       after: [after[0]!],
       knownFindingGroups,
       knownLeadIds: ["invoice"],
-    },
+    }),
     [],
   );
 });

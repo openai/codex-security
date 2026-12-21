@@ -663,6 +663,31 @@ test("standard: malformed deferred identity cannot poison subsequent writes", as
   assert.equal(saved.findings[0].identity.anchor, "review");
 });
 
+test("summary-only recovery requires an exclusion list and retains each pattern", async (t) => {
+  const f = await fixture(t, "standard");
+  await writeJson(f.findingsPath, { scanId, findings: [] });
+  const recover = async (excludedPaths: unknown) => {
+    await writeJson(path.join(f.root, "scan-manifest.json"), {
+      scan: { id: scanId, review: { excludedPaths } },
+    });
+    return draftApi.recoverSavedDraft(f.context, []);
+  };
+  for (const paths of [[], ["vendor/", "docs/**"]]) {
+    const { canonical } = await recover(paths);
+    assert.deepEqual(canonical.reviewState, {
+      surfaces: [],
+      deferred: [],
+      explicitExclusions: paths.map((pattern) => ({
+        pattern,
+        reason: "Excluded from review",
+      })),
+    });
+  }
+  await assert.rejects(recover(undefined), /missing excludedPaths/);
+  for (const invalid of [null, "vendor/", [42]])
+    await assert.rejects(recover(invalid), /Invalid inline review/);
+});
+
 test("standard: parent checkpoint updates retain semantic scope metadata", async (t) => {
   const f = await fixture(t, "standard");
   await f.write({ ...f.draft(), scope: { summary: "Archive handling" } });

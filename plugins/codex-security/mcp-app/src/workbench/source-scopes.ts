@@ -360,7 +360,36 @@ export function sourceReader(
       }
     }
   }
+  // Resolution needs the registered scope and its committed contents. A
+  // broader parent selection cannot vouch for an unbound local-only child.
+  function committedSelection() {
+    if (!saved || reader.targetTree(revision, target) !== targetTree) return;
+    const unbound = new Set(paths);
+    for (const scope of scopes) unbound.delete(scope.path);
+    function canonical(path: string) {
+      return (
+        reader.select(targetTree, path) ??
+        reader.select(targetTree, path, target)
+      );
+    }
+    return {
+      canonical,
+      file(path: string) {
+        for (const prefix of unbound)
+          if (
+            prefix === "." ||
+            path === prefix ||
+            path.startsWith(prefix + "/")
+          )
+            return;
+        const entry = canonical(path);
+        if (entry?.kind === "file" && entry.objectId === blob(path))
+          return entry.canonicalPath;
+      },
+    };
+  }
   return {
+    committedSelection,
     blob,
     read: (id: string) => reader.read("cat-file", "blob", id),
   };
