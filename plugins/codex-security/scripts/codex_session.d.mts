@@ -1,7 +1,9 @@
 export function readCodexSessionTurn<Event extends { type: string }>(options: {
   thread: { readonly id: string | null };
   events: AsyncGenerator<Event>;
-  onEvent: (event: Event) => Promise<void> | void;
+  onEvent: (
+    event: Event | { type: "turn.completed"; usage: null },
+  ) => Promise<void> | void;
   stopOnCompletion?: boolean;
 }): Promise<{
   threadId: string | null;

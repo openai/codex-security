@@ -53,8 +53,8 @@ export interface ScanAccountRateLimit {
 const rateLimitWindow = z
   .object({
     used_percent: z.number(),
-    window_minutes: z.number().int().nullish(),
-    resets_at: z.number().int().nullish(),
+    window_minutes: z.int().nullish(),
+    resets_at: z.int().nullish(),
   })
   .transform((window): ScanAccountRateLimitWindow => ({
     usedPercent: window.used_percent,
