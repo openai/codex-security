@@ -7,32 +7,6 @@ CLI directly, or
 CLI, API, or MCP connection. Cloud-eligible findings saved locally can be
 published later using their stored IDs and versions.
 
-## Try a preview
-
-If Trivy scanned the whole checkout, you can review its findings before
-saving anything. Keep the report in a private directory outside the checkout.
-
-**In Codex**, [enable the plugin](../agent-workflows.md#get-started) and ask
-in a new chat, replacing the path with your own.
-
-> Preview `../reports/trivy.json` for this checkout. Show the affected packages
-> and versions, which findings would be skipped and why. Stop before saving
-> or publishing.
-
-**In the terminal**, run this from the checkout root with the [CLI installed](../../README.md#quick-start).
-Replace the path and [source key](schema-guide.md#record-identity-and-source-keys)
-with your own values.
-
-```sh
-codex-security publish findings ../reports/trivy.json --provider trivy \
-  --repository . --trivy-scan-root . --source-key example/project/main \
-  --to local --dry-run --format json
-```
-
-Check that the manifest paths and versions match your checkout. If the
-preview looks right, [save or publish the findings](#save-or-publish-and-verify).
-For other formats, [choose your scanner](#choose-your-scanner).
-
 ## Choose your input
 
 | Starting point                 | Command                                                                                                                                                                |
@@ -83,14 +57,27 @@ both macOS and Linux. In CI, redirect stdout and stderr to private files.
 `--repository .` from the checkout root. For a saved report, `publish findings`
 with `--to local --dry-run` works offline without a Cloud login or model call.
 Add `--format json` to see every finding and exclusion.
+
+For example, if [Trivy](trivy.md) scanned the whole checkout, replace the
+report path and [source key](schema-guide.md#record-identity-and-source-keys)
+and run this from the checkout root.
+
+```sh
+codex-security publish findings ../reports/trivy.json --provider trivy \
+  --repository . --trivy-scan-root . --source-key example/project/main \
+  --to local --dry-run --format json
+```
+
+Check that the manifest paths and package versions match your checkout.
 For repeat local file imports, reuse the preview's exact `repository` and
 `source.source_key` to update matching findings.
 
 **In Codex**, [enable the Codex Security plugin and start a new chat](../agent-workflows.md#get-started).
 Ask it to preview the report with your configured model.
 
-> Preview `../reports/endor-findings.json` for this checkout. Show me which
-> Endor findings the CLI would import and which it would skip. Stop there.
+> Preview `../reports/trivy.json` for this checkout. Show the affected packages
+> and versions, which findings would be skipped and why. Stop before saving
+> or publishing.
 
 If you selected specific findings, compare the preview with your selection.
 Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelScan, check
