@@ -35,6 +35,19 @@ export function recordReceiptPath(paths: Map<string, string>, name: string) {
   paths.set(key, name);
 }
 
+export function receiptChecker(root: { hasFile(name: string): boolean }) {
+  const paths = new Map<string, string>();
+  return (ref: unknown) => {
+    if (typeof ref !== "string") throw new Error("expected a string");
+    const name = coverageReceiptComponents(ref).join("/");
+    if (!name.startsWith("artifacts/"))
+      throw new Error("expected a file under artifacts/");
+    if (!root.hasFile(name)) throw new Error("missing scan artifact");
+    recordReceiptPath(paths, name);
+    return name;
+  };
+}
+
 export function validateWorkerReport(report: JsonObject): void {
   for (const field of ["findings", "scope", "threatModel"] as const)
     validateParsedJson(report[field], field);
