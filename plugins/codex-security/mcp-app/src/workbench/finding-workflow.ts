@@ -309,8 +309,8 @@ function change(
     state[field] = value;
   }
   if (args.action !== "bind") {
-    const stage = args.stage as Stage;
-    if (!stages.includes(stage)) throw new Error("Unknown workflow stage.");
+    const stage = stages.find((candidate) => candidate === args.stage);
+    if (!stage) throw new Error("Unknown workflow stage.");
     const current = state.stages[stage];
     if (current.status !== "completed") {
       if (args.action === "begin") {

@@ -42,6 +42,11 @@ test(
       action: "bind",
       binding: { repositoryPath: repository, scanDir, scanId },
     });
+    for (const stage of [undefined, "toString", ["scan"]])
+      await assert.rejects(
+        direct({ action: "begin", stage }),
+        /Unknown workflow stage/,
+      );
     const replay = { action: "get", replay: true, binding: { scanId } };
     assert.deepEqual(await direct(replay), await cli(replay));
     const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
