@@ -1062,17 +1062,18 @@ export class CodexSecurity {
 
   /** Assess a supplied finding against the repository, with optional supplemental validation. */
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
+    const workflow = options.workflowId !== undefined;
+    const knowledge =
+      options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths?.length;
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
       validationDisposition: (assessment) => assessment.disposition,
       repository: options.repositoryPath,
       options,
       deferPersistence:
-        options.workflowId !== undefined &&
-        options.validationProvider === undefined
+        workflow && options.validationProvider === undefined
           ? "workflow"
-          : options.workflowId !== undefined ||
-              options.knowledgeBasePaths?.length
+          : workflow || knowledge
             ? "paths"
             : undefined,
     });
@@ -1081,29 +1082,26 @@ export class CodexSecurity {
   async #validate(options: ValidationOptions): Promise<ValidationResult> {
     const signal = this.#operationSignal(options.signal);
     if (options.validationProvider !== undefined) {
-      // Host providers skip native preparation. Protect source paths without
-      // opening documents. A workflow may have saved evidence we cannot locate here.
-      if (
-        options.workflowId === undefined &&
-        options.knowledgeBasePaths?.length
-      )
-        await this.#operationTelemetry?.activatePersistence(
-          options.knowledgeBaseSnapshot?.protectedRoots ?? [],
-          {
-            sources:
-              options.knowledgeBaseSnapshot?.sources ??
-              options.knowledgeBasePaths,
-          },
-        );
       throwIfAborted(signal);
       const configured = options.validationProvider;
       const provider = isValidationProvider(configured)
         ? configured
         : validationProviderFromConfiguration(configured);
+      // Capture the finding before yielding for optional journal I/O. External
+      // providers skip workflow lookup, so prior evidence paths are unknown.
+      const snapshot = options.knowledgeBaseSnapshot;
+      const sources = snapshot?.sources ?? options.knowledgeBasePaths;
+      const persistence =
+        options.workflowId === undefined &&
+        this.#operationTelemetry?.activatePersistence(
+          snapshot?.protectedRoots ?? [],
+          { sources },
+        );
       const assessment = await assessFinding(provider, options.finding, {
         repositoryPath: options.repositoryPath,
         signal,
       });
+      await persistence;
       throwIfAborted(signal);
       return { ...assessment, outputDir: "", threadId: null };
     }
@@ -1414,9 +1412,6 @@ export class CodexSecurity {
           };
         }
       }
-      await this.#operationTelemetry?.activatePersistence(
-        inputs.protectedRoots,
-      );
       outputDir = await prepareOutputDir(
         inputs.outputDir ?? undefined,
         basename(inputs.repository),
@@ -7328,13 +7323,9 @@ function notifyScanLifecycle(
 
 // Even an incomplete review can identify evidence that the journal must protect.
 function validationEvidenceDirectory(saved: unknown): string | undefined {
-  if (!isRecord(saved)) return;
-  const assessment = isRecord(saved["assessment"])
-    ? saved["assessment"]
-    : saved;
-  return typeof assessment["outputDir"] === "string"
-    ? assessment["outputDir"]
-    : undefined;
+  const review = asRecord(saved);
+  const output = (asRecord(review?.["assessment"]) ?? review)?.["outputDir"];
+  return typeof output === "string" ? output : undefined;
 }
 
 function validationBinding(

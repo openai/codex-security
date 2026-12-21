@@ -236,6 +236,9 @@ describe("CodexSecurity finding validation", () => {
       outputDir: undefined,
     });
     expect(await fixture.readProof(regenerated.outputDir)).toBe("Evidence 2");
+    // A retry without review lookup must leave the original output alone.
+    await writeFile(join(fixture.codexHome, "AGENTS.md"), "Review locally.");
+    await client.validate({ ...request, outputDir: undefined });
     expect(await readdir(first.outputDir)).toEqual(["proof.txt"]);
     expect(await fixture.readProof(first.outputDir)).toBe(
       "Changed evidence.\n",
@@ -371,13 +374,9 @@ describe("CodexSecurity finding validation", () => {
     expect(finished[3]!.operationId).toBe(finished[1]!.operationId);
     expect(finished[4]!.operationId).toBe(finished[1]!.operationId);
     expect(new Set(finished.map((event) => event.usageScopeId)).size).toBe(5);
-    for (const start of journal.filter(
-      (event) => event.type === "attempt_started",
-    ))
-      expect(
-        finished.find((event) => event.attemptId === start.attemptId)
-          ?.operationId,
-      ).toBe(start.operationId);
+    const ids = new Map(finished.map((e) => [e.attemptId, e.operationId]));
+    for (const event of journal)
+      expect(ids.get(event.attemptId)).toBe(event.operationId);
   });
 
   type Settings = Pick<

@@ -89,10 +89,16 @@ describe("CodexSecurity finding validation", () => {
         createOperationTelemetry: undefined,
       });
       const observed: string[] = [];
+      const finding = { title: "Original" };
       let observedDuringValidation = 0;
-      const result = await client.validate({
+      const validate = mock(async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        observedDuringValidation = observed.length;
+        throw new Error("provider unavailable");
+      });
+      const pending = client.validate({
         repositoryPath: repository,
-        finding: "Synthetic finding",
+        finding,
         knowledgeBasePaths: scenario === "plain" ? undefined : [knowledge],
         knowledgeBaseSnapshot:
           scenario === "snapshot"
@@ -102,20 +108,22 @@ describe("CodexSecurity finding validation", () => {
         validationProvider: {
           name: "synthetic",
           version: "1",
-          async validate() {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-            observedDuringValidation = observed.length;
-            throw new Error("provider unavailable");
-          },
+          validate,
         },
         onTelemetry: (event) => observed.push(event.eventId),
       });
+      finding.title = "Changed";
+      const result = await pending;
       expect(result).toMatchObject({
         disposition: "deferred",
         unavailable: "provider unavailable",
         provenance: { provider: "synthetic", providerVersion: "1" },
       });
       if (scenario === "workflow") expect(observedDuringValidation).toBe(1);
+      expect(validate).toHaveBeenCalledWith(
+        { title: "Original" },
+        expect.objectContaining({ repositoryPath: repository }),
+      );
       expect(observed).toHaveLength(2);
       const { events } = await readOperationTelemetry(state);
       if (protectedState || scenario === "workflow") {
