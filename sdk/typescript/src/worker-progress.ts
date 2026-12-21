@@ -138,16 +138,24 @@ function linesOutsideFences(text: string): string[] {
   const lines: string[] = [];
   let fence: { marker: string; length: number } | null = null;
   let listIndent = "";
-  for (const line of text.split(/\r\n?|\n/u)) {
-    // List fences use indentation relative to the item. Keep the original
-    // line for marker matching, which always requires column zero.
-    let indent = line.startsWith(listIndent) ? listIndent.length : 0;
-    if (!indent && !fence && line.trim()) {
-      const item = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)/u.exec(line);
-      indent = item?.[0].length ?? 0;
-      listIndent = " ".repeat(indent);
+  const source = text.split(/\r\n?|\n/u);
+  for (const [index, line] of source.entries()) {
+    // List contents (including nested fences) cannot contain a column-zero
+    // marker. On dedent, look for a new top-level fence on the same line.
+    if (!fence && line.trim()) {
+      if (listIndent && (line.startsWith(listIndent) || /^ *\t/u.test(line)))
+        continue;
+      const item = /^ {0,3}(?:[-+*]|(\d{1,9})[.)]) {1,4}(?=\S)/u.exec(line);
+      // Horizontal rules and numbered paragraph continuations aren't lists.
+      const paragraph = !listIndent && source[index - 1]?.trim();
+      listIndent =
+        item &&
+        !(paragraph && item[1] && item[1] !== "1") &&
+        !/^ *([-*])(?:\s*\1){2,}\s*$/u.test(line)
+          ? " ".repeat(item[0].length)
+          : "";
     }
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line.slice(indent));
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {

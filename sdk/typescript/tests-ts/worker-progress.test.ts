@@ -210,6 +210,31 @@ test("reports only live progress and dispatch after Markdown examples", () => {
   });
 });
 
+test.each([
+  "- Parent\n  - Child\n\n      ```text\n      code\n    ```",
+  "- Example\n\n  ```text\n  code\n\t```",
+])("keeps list fences separate from top-level examples and updates", (list) => {
+  const live = [progress(2), dispatch(2)].join("\n");
+  const example = ["```", progress(1), dispatch(1), "```"].join("\n");
+  for (const suffix of [live, example + "\n" + live]) {
+    const event = message(list + "\n\n" + suffix);
+    expect(scanProgressUpdatesFromEvent(event)).toEqual([
+      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+    ]);
+    expect(workerStatusFromEvent(event)?.started).toBe(2);
+  }
+});
+
+test("list-like text does not expose markers inside a standalone fence", () => {
+  for (const text of ["* * *", "See section\n2. Example"]) {
+    const event = message(
+      [text, "", "   ```text", progress(1), dispatch(1), "   ```"].join("\n"),
+    );
+    expect(scanProgressUpdatesFromEvent(event)).toEqual([]);
+    expect(workerStatusFromEvent(event)).toBeNull();
+  }
+});
+
 test("requires a single live dispatch marker", () => {
   expect(
     workerStatusFromEvent(message(["```text", dispatch(1), "```"].join("\n"))),
