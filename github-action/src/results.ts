@@ -2,7 +2,6 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../sdk/typescript/src/models.ts';
-import type { ScanTokenUsage } from '../../sdk/typescript/src/token-usage.ts';
 import type { Target } from './targets.ts';
 import { asRecord, isRecord } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
@@ -38,7 +37,7 @@ export interface ScanResults {
   scopeLimitations?: string[];
   deferredCount?: number;
   counts?: Record<Severity, number>;
-  usage?: Pick<ScanTokenUsage, 'input_tokens' | 'cached_input_tokens' | 'output_tokens'>;
+  usage?: { input_tokens: number; cached_input_tokens: number; output_tokens: number };
   estimatedCost?: number;
   estimatedCostRange?: { min: number; max: number | null };
   paths: ReturnType<typeof reportPaths>;

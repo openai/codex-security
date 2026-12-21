@@ -181,7 +181,6 @@ test("Action inputs require integration against the built package", () => {
   for (const shared of [
     ["sdk/typescript/src/git-remote.ts"],
     ["sdk/typescript/src/models.ts"],
-    ["sdk/typescript/src/token-usage.ts"],
     ["sdk/typescript/src/cost.ts", "github-action/README.md"],
   ])
     assert.deepEqual(select(shared), {

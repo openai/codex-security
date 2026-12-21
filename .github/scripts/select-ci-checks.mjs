@@ -11,8 +11,7 @@ const nativeTest =
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
-const actionSource =
-  /^sdk\/typescript\/src\/(?:git-remote|models|token-usage)\.ts$/;
+const actionSource = /^sdk\/typescript\/src\/(?:git-remote|models)\.ts$/;
 const evalFiles =
   /^evals\/(?:(?:dependency-validation|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 

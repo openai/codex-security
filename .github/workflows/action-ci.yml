@@ -26,7 +26,6 @@ on:
       - sdk/typescript/scripts/package-smoke-npm.mjs
       - sdk/typescript/src/git-remote.ts
       - sdk/typescript/src/models.ts
-      - sdk/typescript/src/token-usage.ts
       - plugins/codex-security/examples/completed-scan/**
       - plugins/codex-security/examples/legacy-completed-scan/**
       - .github/workflows/action-ci.yml
