@@ -36,7 +36,12 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
-import { isNonEmptyString, notify, parseJson } from "./value.js";
+import {
+  isNonEmptyString,
+  notify,
+  parseJson,
+  unwrapJsonFence,
+} from "./value.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -11257,9 +11262,8 @@ async function parsePatchRiskReport(
     );
   }
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const value = parseJson(() => unwrapJsonFence(receipt));
   const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
