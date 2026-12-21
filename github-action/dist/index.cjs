@@ -100436,6 +100436,11 @@ function readFinding(value) {
     throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
   return { ...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine };
 }
+function countFindings(findings) {
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
+  for (const finding of findings) counts[finding.severity] += 1;
+  return counts;
+}
 async function analyzeResults(options) {
   const result = {
     scanStatus: "failed",
@@ -100476,8 +100481,7 @@ async function analyzeResults(options) {
   else if (Array.isArray(coverage?.deferred)) result.deferredCount = coverage.deferred.length;
   const limitations = asRecord(scope)?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item) => typeof item === "string");
-  result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
-  for (const finding of result.findings) result.counts[finding.severity] += 1;
+  result.counts = countFindings(result.findings);
   const usage = asRecord(value.turn)?.usage;
   const { input_tokens, cached_input_tokens, output_tokens } = asRecord(usage) ?? {};
   if (isCount(input_tokens) && isCount(cached_input_tokens) && isCount(output_tokens) && cached_input_tokens <= input_tokens)
@@ -100523,16 +100527,17 @@ async function collectReports(result) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
     let document2;
+    let counts;
     try {
       document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
       if (name === "findings.json" && Array.isArray(document2?.findings))
-        document2.findings.forEach(readFinding);
+        counts = countFindings(document2.findings.map(readFinding));
     } catch (error2) {
       throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
     }
-    const { findings, scanId, documentType } = document2 ?? {};
+    const { scanId, documentType } = document2 ?? {};
     const scan = asRecord(document2?.scan);
-    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? Array.isArray(findings) && findings.length === result.findings.length : documentType === "codex-security.coverage");
+    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? counts !== void 0 && (0, import_node_util4.isDeepStrictEqual)(counts, result.counts) : documentType === "codex-security.coverage");
     if (!expected || !valid)
       throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     reports.set(name, data);
