@@ -6,12 +6,24 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import type { JsonObject } from "../types.js";
 
-export interface HandoffWorkspaceState extends JsonObject {
-  id: string;
-  results?: JsonObject;
-  setup: {
-    submitted: boolean;
-  };
+// Helpers may return additional setup and scan data for the workbench UI.
+const workspaceSchema = z.looseObject({
+  id: z.string().min(1),
+  setup: z.looseObject({ submitted: z.boolean() }),
+  results: z
+    .looseObject({
+      scanId: z.string().nullish(),
+      scanDir: z.string().nullish(),
+    })
+    .nullish(),
+});
+export type WorkspaceState = z.infer<typeof workspaceSchema>;
+
+export function workspaceReply(value: unknown): WorkspaceState {
+  const parsed = workspaceSchema.safeParse(value);
+  if (!parsed.success)
+    throw new Error("Codex Security workbench returned a malformed workspace.");
+  return parsed.data;
 }
 
 interface ScanHandoffToolDependencies {
@@ -20,7 +32,7 @@ interface ScanHandoffToolDependencies {
     command: HandoffCommand,
     fields: WorkbenchFields,
   ) => Promise<JsonObject>;
-  workspaceResult: (workspace: HandoffWorkspaceState) => CallToolResult;
+  workspaceResult: (workspace: WorkspaceState) => CallToolResult;
 }
 
 export const recoveryHandoffClaimTokenSchema = z
@@ -92,7 +104,7 @@ export function registerScanHandoffTools(
       },
       async (input: z.infer<typeof inputSchema>) => {
         const workspace = await workbench(command, input);
-        return workspaceResult(workspace as HandoffWorkspaceState);
+        return workspaceResult(workspaceReply(workspace));
       },
     );
   }

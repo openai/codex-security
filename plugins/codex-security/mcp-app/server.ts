@@ -30,7 +30,8 @@ import {
   handoffClaimTokenSchema,
   recoveryHandoffClaimTokenSchema,
   registerScanHandoffTools,
-  type HandoffWorkspaceState as WorkspaceState,
+  workspaceReply,
+  type WorkspaceState,
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
@@ -803,7 +804,7 @@ export function createCodexSecurityServer(): McpServer {
           ...diffTargetFields(input.diffTarget),
         });
       }
-      return openWorkspaceResult(workspace as WorkspaceState);
+      return openWorkspaceResult(workspaceReply(workspace));
     },
   );
 
@@ -872,17 +873,16 @@ export function createCodexSecurityServer(): McpServer {
         "save",
         mode,
       );
-      return workspaceResult(
-        (await workbench("save-workspace", {
-          workspaceId: sessionId,
-          ...selected,
-          scope,
-          mode,
-          targetSummary,
-          userContext: userContext || undefined,
-          ...diffTargetFields(diffTarget),
-        })) as WorkspaceState,
-      );
+      const workspace = await workbench("save-workspace", {
+        workspaceId: sessionId,
+        ...selected,
+        scope,
+        mode,
+        targetSummary,
+        userContext: userContext || undefined,
+        ...diffTargetFields(diffTarget),
+      });
+      return workspaceResult(workspaceReply(workspace));
     },
   );
 
@@ -926,7 +926,7 @@ export function createCodexSecurityServer(): McpServer {
           workspaceVersion,
         });
         if (result.confirmationRequired !== true) {
-          const workspace = result as WorkspaceState;
+          const workspace = workspaceReply(result);
           if (
             includeDependencies &&
             prepareDependencyReview &&
@@ -1287,7 +1287,7 @@ export function createCodexSecurityServer(): McpServer {
 
   const cancelSecurityScan = async (scanId: string, threadId?: string) => {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
-    let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
+    let workspace: JsonObject | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
       await deepScanStore.get(scanId, threadId);
     }
@@ -1298,10 +1298,9 @@ export function createCodexSecurityServer(): McpServer {
         workspace = await cancelParent();
       },
       async () => {
-        const current = (await workbench("get-scan", { scanId }))[
-          "workspace"
-        ] as JsonObject;
-        const scan = asRecord(current.results);
+        const { results: scan } = workspaceReply(
+          (await workbench("get-scan", { scanId })).workspace,
+        );
         const progress = asRecord(scan?.progress);
         return {
           status:
@@ -1315,8 +1314,9 @@ export function createCodexSecurityServer(): McpServer {
     );
     if (workspace === undefined && canceledLocally) {
       // A joined caller did not perform the write. Read the requested parent.
-      const saved = (await workbench("get-scan", { scanId }))
-        .workspace as WorkspaceState;
+      const saved = workspaceReply(
+        (await workbench("get-scan", { scanId })).workspace,
+      );
       const scan = saved.results;
       const progress = asRecord(scan?.progress);
       if (progress?.status !== "running") {
@@ -1329,10 +1329,11 @@ export function createCodexSecurityServer(): McpServer {
       }
     }
     // The displayed workspace may already have a replacement scan.
-    const { canceledScanId, ...displayedWorkspace } =
-      workspace ?? (await cancelParent());
+    const { canceledScanId, ...displayedWorkspace } = workspaceReply(
+      workspace ?? (await cancelParent()),
+    );
     return workspaceResult(
-      displayedWorkspace as unknown as WorkspaceState,
+      displayedWorkspace,
       canceledScanId === scanId ? canceledScanId : undefined,
     );
   };
