@@ -21,6 +21,7 @@ import {
 } from "./contract-values.js";
 import {
   coverageReceiptComponents,
+  receiptChecker,
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
@@ -44,7 +45,7 @@ import {
   replaceArtifactJson,
   replaceArtifactText,
 } from "./artifact-io.js";
-import { readScanFile } from "./scan-read-root.js";
+import { openScanReadRoot, readScanFile } from "./scan-read-root.js";
 import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
@@ -54,7 +55,7 @@ import coverageDocument from "../../schemas/coverage.schema.json" with { type: "
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
-import { loadSealedContract } from "./sealed-contract.js";
+import { emptyLegacyCoverage, loadSealedContract } from "./sealed-contract.js";
 import {
   type Checkpoint,
   containsSavedFinding,
@@ -67,6 +68,7 @@ import {
   selectObservationModel,
   withoutPreviousFindings,
 } from "./saved-draft-selection.js";
+import { recoverLegacyWorkerConditions } from "./finding-normalization.js";
 import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
@@ -897,23 +899,36 @@ async function applyCustomDecisions(
 
 export type { FrozenDraftFile, FrozenDraft } from "./saved-draft-selection.js";
 
-// Older worker results omit empty review arrays. Keep the stored object
-// intact for checkpoint and receipt authentication before filling them in.
-function parseWorkerResult(value: JsonObject) {
+// Older drafts omit empty review arrays. Preserve the stored object for
+// checkpoint and receipt authentication before filling them in.
+function savedReviewState(review: JsonObject) {
+  return { surfaces: [], explicitExclusions: [], deferred: [], ...review };
+}
+
+function parseWorkerResult(
+  value: JsonObject,
+  warnings?: string[],
+  legacyWarnings = warnings,
+) {
   const key = "reviewState" in value ? "reviewState" : "coverage";
   const review = value[key];
-  if (isObject(review))
-    value = {
-      ...value,
-      [key]: { surfaces: [], explicitExclusions: [], deferred: [], ...review },
-    };
-  return parsePersistedCheckpoint(value, fileScanDraftInputSchema);
+  if (isObject(review)) value = { ...value, [key]: savedReviewState(review) };
+  return parsePersistedCheckpoint(
+    value,
+    fileScanDraftInputSchema,
+    warnings,
+    legacyWarnings,
+  );
 }
 
 type DraftRecoveryContext = ArtifactContext & {
-  prepareStoppedDraft?: (draft: CanonicalDraft, pending: boolean) => void;
+  prepareSavedDraft?: (
+    draft: CanonicalDraft,
+    pending: boolean,
+  ) => Set<string> | undefined;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
   skipWorkerResult?: boolean;
+  workerWarnings?: string[];
 };
 
 function checkpointMetadata(
@@ -939,7 +954,9 @@ async function replayDraft(
   const parent = context.layout === "scan";
   const { result, head } = frozen;
   const parse = (value: JsonObject) =>
-    parent ? parseCanonicalCheckpoint(value) : parseWorkerResult(value);
+    parent
+      ? parseCanonicalCheckpoint(value)
+      : parseWorkerResult(value, context.workerWarnings, warnings);
   const saved = frozen.checkpoints
     .map(({ name, value, modifiedMs }) => ({
       ...checkpointMetadata(name, modifiedMs, head),
@@ -1048,33 +1065,35 @@ export async function recoverSavedDraft(
       modifiedMs: previous.modifiedMs,
       input: previous.input,
     });
-  if (context.layout === "scan" && !checkpoint)
-    await applyCustomDecisions(context, input, previousInputs);
-  if (context.layout === "scan" && context.prepareStoppedDraft) {
-    // A published head already reconciled earlier observations. A clock
-    // tie alone cannot prove that the findings were published.
+  if (context.layout === "scan") {
+    if (!checkpoint) await applyCustomDecisions(context, input, previousInputs);
+    // A clock tie alone cannot prove a head was published.
     const published =
       !checkpoint ||
       (checkpoint.head &&
         checkpoint.modifiedMs === previous.modifiedMs &&
         isDeepStrictEqual(input.findings, previous.input?.findings));
-    context.prepareStoppedDraft(input, !published);
-    for (const { input } of previousInputs)
-      context.prepareStoppedDraft(input, true);
+    const reopened = context.prepareSavedDraft?.(input, !published);
+    // A published diff already reconciled scope and collisions. Replay
+    // only candidates whose rejection lost its receipt.
+    if (
+      context.mode === "diff" &&
+      head &&
+      saved[0] === head &&
+      isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
+      input.findings.every((row) => row.identity !== undefined)
+    ) {
+      if (!reopened?.size) return { ...selected, input, modelSource: source };
+      for (const { input: prior } of previousInputs)
+        prior.findings = prior.findings.filter((row) =>
+          reopened.has(findingCandidateId(row) ?? ""),
+        );
+    }
+    for (const prior of previousInputs)
+      context.prepareSavedDraft?.(prior.input, true);
   }
-  // A published diff already reconciled earlier observations, including
-  // collisions and the scope filter. Never re-add discarded candidates.
-  if (
-    context.layout === "scan" &&
-    context.mode === "diff" &&
-    head &&
-    saved[0] === head &&
-    isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
-    input.findings.every((row) => row.identity !== undefined)
-  )
-    return { ...selected, input, modelSource: selected.source };
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
-  if (context.layout === "worker" && context.prepareStoppedDraft) {
+  if (context.layout === "worker" && context.prepareSavedDraft) {
     for (const { input: draft } of [
       { input },
       ...previousInputs,
@@ -1082,7 +1101,7 @@ export async function recoverSavedDraft(
     ]) {
       if (draft.reviewState.surfaces.some(closesCandidate))
         await qualifyWorkerReceipts(context, draft, (surface) => surface);
-      context.prepareStoppedDraft(draft, true);
+      context.prepareSavedDraft(draft, true);
     }
   }
   // If interrupted twice before the host publishes, reproduce the semantic
@@ -1107,7 +1126,13 @@ export async function recoverSavedDraft(
       ? head.input
       : previous.input;
   if (context.layout === "worker" && accepted && accepted !== input)
-    preserveWorkerDecisions(accepted, saved);
+    preserveWorkerDecisions([accepted], saved);
+  // A retry can archive an interrupted write before its checkpoint head
+  // advances. Apply the same selection rule within each archived attempt.
+  const { archived } = observation;
+  const archivedReview = preserveArchivedDecisions(
+    archived ? [archived, ...archives] : archives,
+  );
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1116,7 +1141,9 @@ export async function recoverSavedDraft(
   );
   const modelSource = selectObservationModel(result, observation);
   if (context.layout === "worker" && input.complete !== false) {
-    const review = structuredClone(accepted ?? input);
+    const review = structuredClone(
+      (archived ? archivedReview : accepted) ?? input,
+    );
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return {
       ...selected,
@@ -1127,28 +1154,77 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
+// A partial retry can carry unselected decisions into its own result.
+function preserveArchivedDecisions(
+  archived: ArchivedDraft[],
+  retry?: ArtifactContext,
+) {
+  let newestReview: CanonicalDraft | undefined;
+  for (const attempt of Map.groupBy(archived, (row) => row.attempt).values()) {
+    const selected = attempt.findIndex((row) => row.head || row.result);
+    if (selected <= 0) continue;
+    if (attempt[0] === archived[0]) newestReview = attempt[selected].input;
+    const pending = attempt.slice(0, selected);
+    for (const { input } of pending) delete input.reviewState.resolvedDeferred;
+    // Recovery already checked receipts. A live retry must verify them
+    // at the archive-qualified paths before carrying forward loose findings.
+    const root = retry && openScanReadRoot(workerPaths(retry).scanRoot);
+    try {
+      preserveWorkerDecisions(
+        attempt.slice(selected).map((row) => row.input),
+        retry ? pending : attempt,
+        root && receiptChecker(root),
+      );
+    } finally {
+      root?.close();
+    }
+  }
+  return newestReview;
+}
+
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
 function preserveWorkerDecisions(
-  accepted: CanonicalDraft,
+  selected: CanonicalDraft[],
   saved: SavedScanDraft[],
+  checkReceipt?: ReturnType<typeof receiptChecker>,
 ) {
-  const reported = new Set(accepted.findings.map(findingCandidateId));
-  const rejected = new Set(
-    accepted.reviewState.surfaces
-      .filter(candidateDisposition)
-      .map((surface) => surface.candidateId),
-  );
+  // Partial drafts can omit earlier decisions. Read the newest decision
+  // for each candidate, stopping at the last complete selection.
+  const decisions = new Map<string, "reported" | "rejected">();
+  const reported = (id: string) => decisions.get(id) === "reported";
+  for (const draft of selected) {
+    for (const item of draft.findings) {
+      const id = findingCandidateId(item);
+      if (id && !decisions.has(id)) decisions.set(id, "reported");
+    }
+    for (const surface of draft.reviewState.surfaces) {
+      if (!candidateDisposition(surface) || reported(surface.candidateId))
+        continue;
+      if (checkReceipt) {
+        try {
+          surface.receiptRefs?.forEach(checkReceipt);
+        } catch {
+          continue;
+        }
+      }
+      decisions.set(surface.candidateId, "rejected");
+    }
+    if (draft.complete !== false) break;
+  }
+  const hasRejections = decisions
+    .values()
+    .some((value) => value === "rejected");
   for (const { input } of saved) {
-    if (input === accepted) continue;
-    if (rejected.size)
+    if (input === selected[0]) continue;
+    if (hasRejections)
       input.findings = input.findings.filter((row) => {
         const id = findingCandidateId(row);
-        return !id || !rejected.has(id) || reported.has(id);
+        return !id || decisions.get(id) !== "rejected";
       });
     for (const surface of input.reviewState.surfaces)
-      if (candidateDisposition(surface) && reported.has(surface.candidateId))
+      if (candidateDisposition(surface) && reported(surface.candidateId))
         surface.disposition = "needs_follow_up";
   }
 }
@@ -1213,7 +1289,7 @@ async function readDraftSources(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ) {
   const previous = recovering
     ? undefined
@@ -1233,6 +1309,8 @@ async function readDraftSources(
     context.layout === "worker"
       ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
       : [];
+  if (!savedArchives && archived.length)
+    preserveArchivedDecisions(archived, context);
   if (previous?.input)
     current.unshift({ input: previous.input, modifiedMs: previous.modifiedMs });
   current.sort(
@@ -1247,7 +1325,7 @@ async function preserveScanDraft(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ): Promise<PreservedDraft> {
   requireFiniteNumbers(input);
   if (context.layout === "worker") validateWorkerReport(input);
@@ -1862,9 +1940,11 @@ async function preserveScanDraft(
       ? canonicalScanDraftInputSchema
       : scanDraftInputSchema
   ).parse(result);
-  if (saveCheckpoint) await saveScanDraftCheckpoint(context, saved);
+  // A worker result must match its checkpoint byte for byte to bind receipts.
+  const draft = { ...saved, reviewState };
+  if (saveCheckpoint) await saveScanDraftCheckpoint(context, draft);
   return {
-    input: { ...saved, reviewState },
+    input: draft,
     previousDigest,
     ...(warnings.length ? { warnings } : {}),
   };
@@ -1928,7 +2008,7 @@ function carriesCandidate(row: JsonObject) {
   return "candidateId" in row || "candidate" in row || "finding" in row;
 }
 
-function genericDeferred(row: JsonObject): boolean {
+export function genericDeferred(row: JsonObject): boolean {
   return (
     typeof row.candidateId !== "string" &&
     !("candidate" in row) &&
@@ -2238,7 +2318,7 @@ async function readCheckpointHead(
 }
 
 async function readSavedCheckpoints(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   kind: "current" | "archived",
   excludedCheckpoint?: string,
 ): Promise<Checkpoint[]> {
@@ -2292,7 +2372,12 @@ async function readSavedCheckpoints(
     let input: CanonicalDraft;
     try {
       if (context.layout === "scan") input = parseCanonicalCheckpoint(draft);
-      else input = parsePersistedCheckpoint(draft, fileScanDraftInputSchema);
+      else
+        input = parsePersistedCheckpoint(
+          draft,
+          fileScanDraftInputSchema,
+          context.workerWarnings,
+        );
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       throw new Error(`${label} ${entry.name}: ${detail}`, { cause });
@@ -2320,7 +2405,7 @@ async function readSavedCheckpoints(
   return checkpoints;
 }
 
-function scanDraftCheckpointName(input: JsonObject): string {
+export function scanDraftCheckpointName(input: JsonObject): string {
   const { handoffClaimToken: _claim, ...snapshot } = input;
   return sha256Text(JSON.stringify(snapshot)) + ".json";
 }
@@ -2351,7 +2436,10 @@ async function readPreviousScanDraft(
     }
     await retainRecordedReceiptOwnership(context, stored);
     if (warnings) recoverFindingRows(stored, warnings, true);
-    return { input: parseWorkerResult(stored), modifiedMs: saved.modifiedMs };
+    return {
+      input: parseWorkerResult(stored, context.workerWarnings),
+      modifiedMs: saved.modifiedMs,
+    };
   }
   const { saved, contents, digest } = await readPreviousScanDocuments(context);
   if (contents.every((value) => value === undefined))
@@ -2398,7 +2486,11 @@ async function readPreviousScanDraft(
       scanId: context.scanId,
       manifest,
       findings,
-      reviewState,
+      reviewState:
+        (legacy && emptyLegacyCoverage(scan, reviewState)) ||
+        context.recoverParentFindings
+          ? savedReviewState(reviewState)
+          : reviewState,
     }),
   };
 }
@@ -2441,7 +2533,7 @@ async function preserveDeepThreatModel(
 }
 
 async function readArchivedWorkerCheckpoints(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   frozen?: Map<string, FrozenDraft>,
 ): Promise<ArchivedDraft[]> {
   if (frozen && !frozen.size) return [];
@@ -2493,7 +2585,7 @@ async function readArchivedWorkerCheckpoints(
       const { saved, previous } = await replayDraft(
         attemptContext,
         snapshot,
-        [],
+        context.workerWarnings ?? [],
       );
       drafts.push(...saved);
       if (previous.input)
@@ -2527,7 +2619,9 @@ async function readArchivedWorkerCheckpoints(
             "archived scan result",
           );
           await retainRecordedReceiptOwnership(attemptContext, stored);
-          result = parseWorkerResult(stored);
+          if (context.workerWarnings)
+            recoverFindingRows(stored, context.workerWarnings, true);
+          result = parseWorkerResult(stored, context.workerWarnings);
         } catch {
           // A failed attempt may leave an invalid replaceable result after valid checkpoints.
         }
@@ -3528,8 +3622,11 @@ function parseDraft<T extends CanonicalDraft>(
 function parsePersistedCheckpoint<T extends CanonicalDraft>(
   input: Record<string, unknown>,
   schema: z.ZodType<T>,
+  workerWarnings?: string[],
+  legacyWarnings = workerWarnings,
 ): T {
   const compatible = structuredClone(input);
+  if (legacyWarnings) recoverLegacyWorkerConditions(compatible, legacyWarnings);
   delete compatible.previousParentCheckpoints;
   delete compatible.canonicalParent;
   delete compatible.publication;
@@ -3560,7 +3657,27 @@ function parsePersistedCheckpoint<T extends CanonicalDraft>(
       delete finding.fingerprints;
     }
   }
-  return parseDraft(compatible, schema);
+  try {
+    return parseDraft(compatible, schema);
+  } catch (cause) {
+    if (!workerWarnings || !Array.isArray(compatible.findings)) throw cause;
+    // Stopped workers can leave file-authored rows with invalid fields.
+    // Check each finding before merging. Keep the raw checkpoint for replay
+    // and still require the entire remaining document to pass validation.
+    const valid = compatible.findings.filter((row, index) => {
+      try {
+        parseCurrentFindings([row]);
+        return true;
+      } catch (error) {
+        workerWarnings.push(
+          `Skipped malformed finding ${index + 1}: ${(error as Error).message}.`,
+        );
+        return false;
+      }
+    });
+    if (valid.length === compatible.findings.length) throw cause;
+    return parseDraft({ ...compatible, findings: valid }, schema);
+  }
 }
 
 function requireBoundScan(
@@ -3846,7 +3963,7 @@ export function assignSurfaceIds<T extends JsonObject>(
   });
 }
 
-function normalizeDeferred(rows: DraftCoverage["deferred"]) {
+export function normalizeDeferred(rows: DraftCoverage["deferred"]) {
   // Reserve later owned identities before deriving any earlier missing ones.
   const ids = new Set(rows.map((item) => item.id));
   const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
@@ -3974,13 +4091,16 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const identifier = value
-    .normalize("NFKD")
+  const text = value.normalize("NFKD").toLowerCase();
+  const identifier = text
     .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase()
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  return identifier || fallback;
+  // The ASCII slug drops letters from other scripts. Keep accents and
+  // separators in the digest to distinguish words and paths.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {

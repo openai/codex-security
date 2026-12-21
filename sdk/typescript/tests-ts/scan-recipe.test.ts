@@ -1285,7 +1285,7 @@ test.each([
 ] as const)(
   "replays effective inline settings and model file origins from a %s %s recipe",
   async (mode, profile) => {
-    const { root, scanDir, environment, start, command } = await campaign(mode);
+    const { root, environment, start, command } = await campaign(mode);
     const aws = {
       "amazon-bedrock": { aws: { region: "us-east-2", profile: "selected" } },
     };
@@ -1297,9 +1297,15 @@ test.each([
     };
     const files = {
       model_catalog_json: join(root, "catalog.json"),
-      model_instructions_file: join(scanDir, "instructions.md"),
+      model_instructions_file: join(root, "instructions.md"),
       experimental_compact_prompt_file: join(root, "compact.md"),
     };
+    await writeJson(files.model_catalog_json, { models: [] });
+    await writeFile(files.model_instructions_file, "Review source changes.");
+    await writeFile(
+      files.experimental_compact_prompt_file,
+      "Summarize progress.",
+    );
     const unused = { model_instructions_file: "unused.txt" };
     const promptPath = join(root, "prompt.md");
     const prompt = "Review the findings.\n".repeat(15_000);
@@ -1321,7 +1327,7 @@ test.each([
           [profile]: {
             ...selected,
             model_providers: aws,
-            model_instructions_file: "instructions.md",
+            model_instructions_file: "../instructions.md",
             experimental_compact_prompt_file:
               files.experimental_compact_prompt_file,
           },
