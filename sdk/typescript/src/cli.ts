@@ -10470,8 +10470,10 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
+      purpose === "validation" || purpose === "history"
+        ? "repository"
+        : "worktree",
       "No saved scan was found for this repository.",
-      purpose !== "validation" && purpose !== "history",
     );
 
   if (scanId === undefined) {
