@@ -245,8 +245,9 @@ recovery.
 
 ## Recover an interrupted task
 
-If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
-scan ID. The scan can keep running after the turn ends. If a scan reports an
+If chat disconnects during a Deep Scan, the scan can keep running. The last
+saved review counts can be stale. In the original conversation, ask Codex to
+continue the same scan by ID and wait for the report. If a scan reports an
 error, keep its ID, output directory, and error message.
 
 For terminal scans, use the scan ID to inspect the same run in each command:

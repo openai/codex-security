@@ -1482,11 +1482,11 @@ export function createCodexSecurityServer(): McpServer {
         beganStandardReview === true
           ? standardAccessGuidance
           : "Loaded Codex Security scan context.";
-      if (
-        scan?.includeDependencies === true &&
-        asRecord(scan.progress)?.status === "running" &&
-        !occurrenceId
-      ) {
+      const progress = asRecord(scan?.progress);
+      const running = !occurrenceId && progress?.status === "running";
+      if (running && progress.independentReviews)
+        guidance = deepScanWaitGuidance;
+      if (running && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
@@ -2036,6 +2036,10 @@ function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
 
 const standardAccessGuidance =
   "For a ChatGPT-backed scan, follow the optional account check in the plugin's references/access-advisory.md before review. Skip it for Amazon Bedrock or API-key-only scans.";
+const deepScanWaitGuidance =
+  "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
+  "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
+  "Never rejoin after cancellation, refusal or a terminal error.";
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
