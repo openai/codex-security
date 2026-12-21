@@ -44,6 +44,7 @@ import { withScanCompletionLock } from "./completion-lock";
 import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
+import { requireDependencyChainReview } from "./dependency-chain-review";
 import { trustedRoot } from "./finding-artifacts";
 import { latestResult } from "./reducer-selection";
 import {
@@ -381,6 +382,8 @@ async function writeDraft(
       throw new Error("Staged scan checkpoint belongs to another scan.");
   }
   const { complete } = manifest.scan;
+  if (scan.include_dependencies && complete !== false)
+    requireDependencyChainReview(coverage);
   const { checkpointOnly, acknowledge } = deep
     ? deepPublication(
         db,

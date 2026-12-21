@@ -187,21 +187,17 @@ export async function registerMcp(
   const all = getAgentTypes();
   const targets = new Set<AgentType>();
   const ampDir = join(homedir(), ".config", "amp");
-  let amp = false;
   if (requested.length) {
     for (const target of requested) {
       const key = target.toLowerCase();
-      if (key === "amp") {
-        if (local) throw new Error("Amp supports only --scope user.");
-        amp = true;
-        continue;
-      }
+      if (local && key === "amp")
+        throw new Error("Amp supports only --scope user.");
       const type =
         all.find((type) => type === key) ??
         (Object.hasOwn(agentAliases, key) ? agentAliases[key] : undefined);
       if (!type)
         throw new Error(
-          `Unknown MCP agent: ${target}. Available agents: ${[...all, "amp"].join(", ")}.`,
+          `Unknown MCP agent: ${target}. Available agents: ${all.join(", ")}.`,
         );
       targets.add(type);
     }
@@ -218,6 +214,9 @@ export async function registerMcp(
       if (existsSync(dirname(agents.codex.configPath))) candidates.add("codex");
       else candidates.delete("codex");
     }
+    // Keep Amp user-only and detect it at the same path we write.
+    candidates.delete("amp");
+    if (!local && (options.all || existsSync(ampDir))) candidates.add("amp");
     for (const type of candidates) {
       if (
         (!local || agents[type].localConfigPath) &&
@@ -225,8 +224,7 @@ export async function registerMcp(
       )
         targets.add(type);
     }
-    amp = !local && (options.all === true || existsSync(ampDir));
-    if (!targets.size && !amp)
+    if (!targets.size)
       throw new Error(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
@@ -249,7 +247,8 @@ export async function registerMcp(
     }
   }
   const ampPath = join(ampDir, "settings.json");
-  const settings = amp
+  // Validate Amp settings before any writes and create new files privately.
+  const settings = targets.delete("amp")
     ? await ampSettings(ampPath, cliName, config)
     : undefined;
   const installed = [];
