@@ -49,6 +49,7 @@ test("uses Python distribution headers and ignores the description", () => {
     ]);
     expect(read("Name: demo\n\nVersion: 9")).toEqual([]);
     expect(read("Name: demo\r\rVersion: 9")).toEqual([]);
+    expect(read("\r\nName: demo\r\nVersion: 9")).toEqual([]);
     expect(read("Name: demo\nVersion: >=1.0")).toEqual([]);
   }
 });

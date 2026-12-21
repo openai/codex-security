@@ -31,10 +31,11 @@ export function packageRelease(
 }
 
 function distribution(text: string): PackagePin[] {
-  // Core metadata uses email headers. The description can contain examples.
+  // Stop at the first empty line before normalizing the headers. Email treats
+  // CRLF, LF and CR as line endings, but Unicode separators as field content.
   const headers = text
+    .split(/(?:^|\r?\n)[\r\n]|\r\r/u, 1)[0]!
     .replace(/\r\n?/gu, "\n")
-    .split("\n\n", 1)[0]!
     .replace(/\n[ \t]+/gu, " ");
   const name = /(?:^|\n)Name:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   const version = /(?:^|\n)Version:([^\n]*)/iu.exec(headers)?.[1]?.trim();
