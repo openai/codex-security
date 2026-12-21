@@ -40,8 +40,10 @@ export const severityOrder = [
   "low",
   "informational",
 ];
-const rank = (level: string) =>
-  severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
+export function severityRank(level: string) {
+  const index = severityOrder.indexOf(level);
+  return index < 0 ? severityOrder.length : index;
+}
 
 function readIndex<T>(
   path: string,
@@ -189,7 +191,8 @@ export async function listGlobalFindings(
     selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
-        rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
+        severityRank(a.group.latest.severity) -
+          severityRank(b.group.latest.severity) ||
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );

@@ -121,13 +121,9 @@ function clean(value: unknown): string {
 }
 
 const severityOrder = Object.keys(SEVERITY_COLORS);
-function bySeverity(a: string, b: string) {
-  const aRank = severityOrder.indexOf(a.toUpperCase());
-  const bRank = severityOrder.indexOf(b.toUpperCase());
-  return (
-    (aRank < 0 ? severityOrder.length : aRank) -
-    (bRank < 0 ? severityOrder.length : bRank)
-  );
+function severityRank(level: string) {
+  const index = severityOrder.indexOf(level.toUpperCase());
+  return index < 0 ? severityOrder.length : index;
 }
 function quantity(count: unknown, noun: string, suffix = "s") {
   return `${clean(count)} ${noun}${count === 1 ? "" : suffix}`;
@@ -455,7 +451,7 @@ export function renderScanHistory(
     if (severityCounts) {
       const totals = Object.entries(severityCounts)
         .filter(([, count]) => count)
-        .sort(([a], [b]) => bySeverity(a, b))
+        .sort(([a], [b]) => severityRank(a) - severityRank(b))
         .map(([severity, count]) => {
           const label = clean(severity).toUpperCase();
           return paint(
@@ -610,7 +606,7 @@ export function renderScanHistory(
     for (const [status, style] of Object.entries(STATUS_STYLES)) {
       const group = groups.get(status);
       if (!group) continue;
-      group.sort((a, b) => bySeverity(a.severity, b.severity));
+      group.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
       const title = `${style.icon} ${status.charAt(0).toUpperCase()}${status.slice(1).replaceAll("_", " ")}`;
       const heading = `${title} (${quantity(group.length, "finding")})`;
       const rule = "━".repeat(Math.max(2, width - heading.length - 8));

@@ -757,6 +757,8 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
       cached,
       scope,
     );
+  // An unfamiliar saved level must not displace the high-severity b2.
+  db.exec("UPDATE finding_occurrences SET severity='future' WHERE id='b1'");
   const initial = compare();
   assert.equal(initial.summary.unknown, 2);
   assert.deepEqual(

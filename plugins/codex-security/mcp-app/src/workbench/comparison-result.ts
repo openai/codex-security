@@ -8,7 +8,7 @@ import {
 } from "./scan-contract";
 import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
-import { severityOrder } from "./finding-index";
+import { severityRank } from "./finding-index";
 import {
   confirmedAliases,
   type Occurrence,
@@ -189,9 +189,7 @@ export function comparisonResult(
   const findings = ordered.map(({ before, after, reasons }) => {
     const rows = after.length ? after : before;
     const selected = rows.reduce((a, b) =>
-      severityOrder.indexOf(a.severity) <= severityOrder.indexOf(b.severity)
-        ? a
-        : b,
+      severityRank(a.severity) <= severityRank(b.severity) ? a : b,
     );
     const { findingId, path, severity, title } = selected;
     const item: Record<string, unknown> = { findingId, path, severity, title };

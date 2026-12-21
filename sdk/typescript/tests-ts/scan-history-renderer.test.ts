@@ -210,6 +210,7 @@ describe("scan history renderer", () => {
             ...after,
           }),
           change("new", "Added", after),
+          change("resolved", "Other", { severity: "future" }),
           change("resolved", "Minor", { severity: "informational" }),
           change("resolved", "Fixed", { ...before, severity: "critical" }),
           change("unknown", "Excluded", { reason: outOfScope }),
@@ -223,7 +224,7 @@ describe("scan history renderer", () => {
     expect(text).toContain("service");
     expect(text).toContain("aaaaaaaa → bbbbbbbb");
     expect(text).toMatch(
-      /Resolved \(2 findings\).*CRITICAL\s+Fixed.*Fixed.ts.*2 → 0.*INFO\s+Minor.*New \(1 finding\).*Added.ts.*0 → 2.*Persisting \(2 findings\)/s,
+      /Resolved \(3 findings\).*CRITICAL\s+Fixed.*Fixed.ts.*2 → 0.*INFO\s+Minor.*FUTURE\s+Other.*New \(1 finding\).*Added.ts.*0 → 2.*Persisting \(2 findings\)/s,
     );
     expect(text).toMatch(/Merge.ts\s+·\s+2 → 1\s+↳ Shared lookup/);
     expect(text).toMatch(/Split.ts\s+·\s+1 → 2/);
