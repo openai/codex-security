@@ -1,6 +1,6 @@
 import { nodeErrorCode } from "./record.js";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
@@ -195,6 +195,13 @@ function parseRemediationResults(
   }
 }
 
+const patchEnvelope = z.object({ patches: z.array(z.unknown()) });
+
+export function parsePatchEntries(response: string): unknown[] {
+  const body = parseRemediationResults(response, "Patch");
+  return patchEnvelope.validate(body) ? body.patches : [];
+}
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
@@ -215,20 +222,53 @@ export function parseFindingVerifications(
   return parsed.data.results;
 }
 
+function isRepositoryRelativePatchPath(value: string): boolean {
+  // A trailing separator, "." or ".." names a directory.
+  if (value.includes("\0") || /[/\\]\.{0,2}$/u.test(value)) return false;
+  const posixPath = posix.normalize(value);
+  const windowsPath = win32.normalize(value);
+  return (
+    !posix.isAbsolute(value) &&
+    win32.parse(value).root === "" &&
+    posixPath !== "." &&
+    posixPath !== ".." &&
+    !posixPath.startsWith("../") &&
+    windowsPath !== "." &&
+    windowsPath !== ".." &&
+    !windowsPath.startsWith("..\\")
+  );
+}
+
+export const patchChangedFilesSchema = z.array(
+  z.string().min(1).refine(isRepositoryRelativePatchPath),
+);
+
+export function filesMatchPatchStatus(
+  status: FindingPatch["status"],
+  files: readonly string[],
+): boolean {
+  if (status === "verified") return files.length > 0;
+  if (status === "no_change") return files.length === 0;
+  return true;
+}
+
+const hostedPatchSchema = FindingPatchSchema.extend({
+  files: patchChangedFilesSchema,
+}).refine(({ status, files }) => filesMatchPatchStatus(status, files));
+
 export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
-  const reported = parseRemediationResults(response, "Patch");
   const parsed = z
-    .object({ patches: z.tuple([FindingPatchSchema]) })
-    .safeParse(reported);
-  if (!parsed.success || parsed.data.patches[0].occurrenceId !== occurrenceId) {
+    .tuple([hostedPatchSchema])
+    .safeParse(parsePatchEntries(response));
+  if (!parsed.success || parsed.data[0].occurrenceId !== occurrenceId) {
     throw new CodexSecurityError(
       "No complete patch result was returned for this finding.",
     );
   }
-  const patch = parsed.data.patches[0];
+  const patch = parsed.data[0];
   const error = patchEvidenceError(patch);
   if (error) throw new CodexSecurityError(error);
   return patch;

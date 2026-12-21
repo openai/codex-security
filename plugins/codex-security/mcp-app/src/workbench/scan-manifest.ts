@@ -1,3 +1,4 @@
+import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import { expectedCoverageMode } from "./completion-binding";
@@ -12,7 +13,7 @@ import {
   legacyModelPaths,
   loadSealedContract,
   readThreatModelExport,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
 import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
@@ -134,7 +135,21 @@ export function verifiedReviewUpdate(scan: Row, digest: string) {
   return saved;
 }
 
-function deferredFields(state: unknown, count: unknown) {
+// A surface can remain open without a deferred task. In that case no
+// task paths bound the unfinished review to a particular part of the tree.
+export function unlinkedFollowUp(coverage: CoverageDocument) {
+  const pending = new Set(
+    coverage.surfaces
+      .filter((row) => row.disposition === "needs_follow_up")
+      .map((row) => row.id),
+  );
+  if (!pending.size) return false;
+  for (const task of coverage.deferred)
+    for (const id of task.surfaceIds ?? []) pending.delete(id);
+  return pending.size > 0;
+}
+
+export function deferredFields(state: unknown, count: unknown) {
   const deferred = isRecord(state) && state.deferred;
   if (
     Array.isArray(deferred) &&
@@ -197,9 +212,7 @@ async function coverageFields(
     coverage = file.value;
     if (includeDetails) deferred = deferredFields(file.value, undefined);
   } else {
-    coverage = trackingReviewState(
-      saved as Parameters<typeof trackingReviewState>[0],
-    );
+    coverage = draftReviewState(saved);
     if (includeDetails && scan.seal_manifest_digest)
       deferred = deferredFields(
         finalizedReview(scan) ?? saved.reviewState,

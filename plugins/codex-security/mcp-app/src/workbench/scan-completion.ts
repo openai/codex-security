@@ -62,7 +62,7 @@ import {
 import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
-import { verifiedReviewUpdate } from "./scan-manifest";
+import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
 import {
@@ -363,7 +363,11 @@ export async function completeLocked(
   // has to keep it alongside the selected checkpoint.
   let selection: Record<string, unknown> | undefined;
   if (!prepared.wasSealed) {
-    if (!external) selection = { deferred: prepared.coverage.deferred };
+    if (!external)
+      selection = {
+        deferred: prepared.coverage.deferred,
+        unlinkedFollowUp: unlinkedFollowUp(prepared.coverage),
+      };
     else if (run) selection = {};
   } else if (run && !stop) {
     selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);

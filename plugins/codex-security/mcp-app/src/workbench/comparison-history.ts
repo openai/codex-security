@@ -166,7 +166,8 @@ export type Occurrence = {
   severity: string;
   status: string;
   reason: string | null;
-  path: string | null;
+  fixedRevision: string | null;
+  paths: string[];
   details?: string;
   summary?: string;
   remediation?: string;
@@ -182,9 +183,11 @@ export function occurrences(
       `
     SELECT CAST(json_object('id',o.id,'findingId',o.finding_id,'title',o.title,'severity',o.severity,
       ${evidence ? "'details',o.details_json,'summary',o.summary,'remediation',o.remediation," : ""}
-      'status',COALESCE(t.status,'open'),'reason',t.close_reason,'path',
-      (SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
-       ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT 1)) AS BLOB) AS item
+      'status',COALESCE(t.status,'open'),'reason',t.close_reason,
+      'fixedRevision',CASE WHEN length(trim(t.note))>0 THEN t.fixed_revision END,
+      'paths',json((SELECT json_group_array(relative_path) FROM
+        (SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
+         ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order)))) AS BLOB) AS item
     FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id=o.id
     WHERE o.scan_id=?`,
     ),
