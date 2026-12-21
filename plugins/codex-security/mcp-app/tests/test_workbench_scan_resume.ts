@@ -337,6 +337,11 @@ for (const inline of [false, true])
       );
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const draft = await readFile(manifest);
+      // An external seal can predate the recorded bundle measurement.
+      if (!inline)
+        db.prepare("UPDATE scans SET instruction_digest=NULL WHERE id=?").run(
+          scanId,
+        );
       {
         db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
           WHEN OLD.finalized_review_json IS NOT NULL
@@ -347,6 +352,14 @@ for (const inline of [false, true])
         );
         db.exec("DROP TRIGGER interrupt_seal");
         const seal = await readFile(manifest);
+        if (!inline) {
+          const { producer } = JSON.parse(seal.toString()).scan;
+          assert.ok(!("instructionDigests" in producer));
+          db.prepare("UPDATE scans SET instruction_digest=? WHERE id=?").run(
+            "sha256:" + "a".repeat(64),
+            scanId,
+          );
+        }
         // Recreate a stop between recording the selection and publishing the seal.
         await writeFile(manifest, draft);
         const findings = join(scanDir, "findings.json");
