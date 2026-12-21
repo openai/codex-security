@@ -41,8 +41,8 @@ export async function resolveWorkflowScan(
 
 export async function latestCompletedScanId(
   dependencies: SavedScanDependencies,
+  requireCurrentWorktree: boolean,
   missingMessage = "No completed saved scan was found for this repository.",
-  requireCurrentWorktree = false,
 ): Promise<string> {
   const { scans } = await dependencies.runWorkbench(
     workbenchArgs("list-scans", {
@@ -65,8 +65,10 @@ export async function latestCompletedScanId(
 export async function resolveCompletedScan(
   scanId: string,
   dependencies: SavedScanDependencies,
+  requireCurrentWorktree = false,
 ): Promise<SavedScan> {
-  if (scanId === "latest") scanId = await latestCompletedScanId(dependencies);
+  if (scanId === "latest")
+    scanId = await latestCompletedScanId(dependencies, requireCurrentWorktree);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId }),
   );

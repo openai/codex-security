@@ -4316,7 +4316,7 @@ export async function main(
       workflowId:
         "Resume the named local scan, custom publication, and dedupe workflow.",
       scan: repeatedValue("--scan").describe(
-        "Saved scan ID, unique prefix, or latest; Linear and custom accept one scan.",
+        "Saved scan ID, unique prefix, or latest in this worktree. Linear and custom accept one scan.",
       ),
       scanDir: repeatedValue("--scan-dir").describe(
         "Repeat to select multiple scan directories where supported; use the positional argument for one.",
@@ -4542,7 +4542,7 @@ export async function main(
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
             selectedScans.push(
-              await resolveCompletedScan(requestedId, scanDependencies),
+              await resolveCompletedScan(requestedId, scanDependencies, true),
             );
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
@@ -7749,7 +7749,7 @@ export async function main(
         package:
           "Check a package such as npm:lodash against published advisories or one supplied description.",
         config: PROJECT_CONFIG_OPTION,
-        scan: "Select a completed scan by ID or latest. Submissions use open findings.",
+        scan: "Select a completed scan by ID or latest. Submissions use open findings and limit latest to this worktree.",
         provider:
           "Choose continuum or tenzai for this saved scan. Overrides scan.validation.provider.",
         history: optInFlag(
@@ -10470,8 +10470,8 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
+      purpose !== "history",
       "No saved scan was found for this repository.",
-      purpose !== "validation" && purpose !== "history",
     );
 
   if (scanId === undefined) {

@@ -89,19 +89,39 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test.each(["patch", "verify-fix"])(
+  test.each(["patch", "verify-fix", "publish scan", "validate"])(
     "%s --scan latest refuses to fall back to a sibling worktree",
     async (command) => {
       const cli = createCliTest(main);
-      const requests: string[] = [];
+      await using temp = await scopedTemporaryDirectory("scan-selection-");
+      const args = [...command.split(" "), "--scan", "latest"];
+      if (command === "publish scan")
+        args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
+      if (command === "validate") {
+        const config = join(temp.path, "project.json");
+        await writeFile(
+          config,
+          JSON.stringify({
+            scan: {
+              validation: {
+                provider: "continuum",
+                continuum: { environment_id: "example" },
+              },
+            },
+          }),
+        );
+        args.push("-c", config);
+      }
+      const requests: string[][] = [];
       const deps = dependencies({
         onWorkbench: (args) => {
-          requests.push(args[0]!);
+          requests.push([...args]);
           return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
         },
       });
-      expect(await cli.runCli([command, "--scan", "latest"], deps)).toBe(2);
-      expect(requests).toEqual(["list-scans"]);
+      expect(await cli.runCli(args, deps)).toBe(2);
+      expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
+      expect(requests[0]).toContain("--prefer-worktree");
       expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
     },
   );
