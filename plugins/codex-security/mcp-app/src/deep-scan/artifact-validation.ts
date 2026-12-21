@@ -161,8 +161,8 @@ export async function validateDiscoveryArtifacts(
     }
   }
   const receiptPaths = new Map<string, string>();
-  for (const row of result.reviewState.surfaces as JsonObject[]) {
-    for (const ref of (row.receiptRefs as string[] | undefined) ?? []) {
+  for (const row of result.reviewState.surfaces) {
+    for (const ref of row.receiptRefs ?? []) {
       const location = workerCoverageReceiptLocation(
         context,
         ref,
@@ -245,11 +245,11 @@ export function projectAcceptedReview(
       }),
     };
   };
-  const surfaceIds = new Map<unknown, string>();
+  const surfaceIds = new Map<string | undefined, string>();
   const surfaces = coverage.surfaces.map((surface, index) => {
     const id = `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
-    const receipts = (surface.receiptRefs as string[] | undefined) ?? [];
+    const receipts = surface.receiptRefs ?? [];
     const scanRefs = new Set(
       artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
     );
@@ -281,9 +281,7 @@ export function projectAcceptedReview(
       ...(item.surfaceIds === undefined
         ? {}
         : {
-            surfaceIds: (item.surfaceIds as string[]).map(
-              (id) => surfaceIds.get(id) ?? id,
-            ),
+            surfaceIds: item.surfaceIds.map((id) => surfaceIds.get(id) ?? id),
           }),
     })),
     ...(coverage.resolvedDeferred === undefined

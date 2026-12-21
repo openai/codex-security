@@ -1,3 +1,4 @@
+import { workflowReviewBindingSchema } from "../finding-store";
 import type { DatabaseSync } from "node:sqlite";
 import {
   parseJson,
@@ -12,23 +13,7 @@ export type ReviewRequest = { id: string; key: string } & (
       action: "save-review";
       replace?: boolean;
       result: unknown;
-      binding: {
-        version: number;
-        codexVersion: string;
-        source: {
-          repository: string;
-          revision: string;
-          refsDigest: string;
-          content: string;
-        };
-        scope: { repositoryId?: string; allRepositories?: boolean };
-        stage?: string;
-        model: string;
-        effort: string;
-        settingsDigest?: string;
-        promptDigest: string;
-        contractDigest: string;
-      };
+      binding: unknown;
     }
 );
 
@@ -60,6 +45,8 @@ export function workflowReview(database: DatabaseSync, request: ReviewRequest) {
   if (request.action !== "save-review")
     throw new Error("Unknown workflow action.");
   const { binding, result } = request;
+  if (!workflowReviewBindingSchema.validate(binding))
+    throw new Error("Invalid workflow review binding.");
   const { source, scope } = binding;
   requireFiniteNumbers(result);
   const values = [

@@ -19,7 +19,12 @@ import {
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 const sonarFormat = "sonar-issues/v1";
-const captureText = z.string().refine((value) => Boolean(value.trim()));
+const captureText = z
+  .string()
+  .refine(
+    (value) => Boolean(value.trim()),
+    "Sonar capture text must not be blank.",
+  );
 const captureSchema = z.object({
   format: z.literal(sonarFormat),
   server: captureText,
@@ -30,7 +35,10 @@ const captureSchema = z.object({
   repositoryUrl: captureText.optional(),
   projectBase: z
     .string()
-    .refine((path) => path === "" || relativePath(path) === path)
+    .refine(
+      (path) => path === "" || relativePath(path) === path,
+      "Use a repository-relative projectBase with forward slashes and no '..' segments, or an empty string for the repository root.",
+    )
     .optional(),
   pages: z.array(z.unknown()).min(1),
   queryPageCounts: z.array(z.int().positive()).min(1).optional(),
@@ -348,7 +356,7 @@ export function normalizeSonarFindings(
     ...scope,
     repositoryUrl: repository,
   };
-  return normalizeScannerFindings(
+  const result = normalizeScannerFindings(
     rows,
     ({ issue, page }, id) => {
       const component = requiredText(
@@ -411,8 +419,8 @@ export function normalizeSonarFindings(
     },
     ({ issue }) => requiredText(issue["key"], "Sonar issue key"),
     target,
-    { report: context },
-  ) as ExternalFindings & { report: typeof context };
+  );
+  return Object.assign(result, { report: context });
 }
 
 export const readSonarFindings = scannerJsonReader(normalizeSonarFindings);

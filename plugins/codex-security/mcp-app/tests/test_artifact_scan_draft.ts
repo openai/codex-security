@@ -921,6 +921,26 @@ test("generated tasks reserve later explicit and candidate owners even when the 
   for (const row of [first, second, owned]) assert.ok(!("id" in row));
 });
 
+test("anonymous and candidate tasks with the same base fill different suffix gaps", async (t) => {
+  const anonymous = { reason: "Review caller" };
+  const first = await fixture(t, "standard");
+  await first.writeReviewState({ deferred: [anonymous] });
+  const [{ id }] = (await first.read()).deferred;
+  const tasks = [
+    anonymous,
+    { candidateId: id, reason: "Candidate" },
+    { candidateId: id + "-2", reason: "Later candidate" },
+    { id, candidateId: "owner", reason: "Explicit" },
+    anonymous,
+  ];
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({ deferred: tasks });
+  assert.deepEqual(
+    (await f.read()).deferred.map((row: { id: string }) => row.id),
+    [id + "-3", id + "-2", id + "-2-2", id, id + "-4"],
+  );
+});
+
 test("the manifest references an existing regular, readable hardening portfolio", async (t) => {
   const f = await fixture(t, "standard");
   const { root } = f;
