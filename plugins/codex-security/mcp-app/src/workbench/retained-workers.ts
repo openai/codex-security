@@ -5,7 +5,7 @@ import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   readCompletionFile,
   type CompletionScan,
-  type workbenchCompletionBinding,
+  type CompletionBinding,
 } from "./completion-binding";
 import {
   captureParent,
@@ -31,7 +31,6 @@ import {
 import { projectWorkers } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
-type Binding = ReturnType<typeof workbenchCompletionBinding>;
 
 // A worker-only publication cannot displace an unselected parent head.
 function noParent(dir: string) {
@@ -193,7 +192,7 @@ export function extendWorkerSelection(
   };
 }
 
-function freshDraft(binding: Binding): ScanDocuments {
+function freshDraft(binding: CompletionBinding): ScanDocuments {
   const { scope, coverageMode: mode } = binding;
   return [
     { scan: { target: retainedTarget(binding), scope } },
@@ -213,7 +212,7 @@ function freshDraft(binding: Binding): ScanDocuments {
 export function captureWorkers(
   db: DatabaseSync,
   scan: CompletionScan,
-  binding: Binding,
+  binding: CompletionBinding,
   manifest?: Fields,
   { preserveReduction = false }: { preserveReduction?: boolean } = {},
 ) {
@@ -266,7 +265,7 @@ export function captureWorkers(
       ]
     : freshDraft(binding);
   const [manifestDocument, findingsDocument] = documents;
-  const body = manifestDocument.scan as Fields;
+  const body = manifestDocument.scan;
   const model =
     body.threatModel === undefined
       ? observed.drafts.find((draft) => draft.model)?.model
@@ -298,7 +297,7 @@ export function captureWorkers(
       scan,
       documents,
       structuredClone(observed.drafts),
-      binding.scope.excludePaths as string[],
+      binding.scope.excludePaths,
       deadline,
     )
   )

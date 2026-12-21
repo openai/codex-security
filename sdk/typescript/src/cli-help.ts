@@ -293,7 +293,14 @@ export function formatCliHelp(
     } else if (title === "Commands:") {
       const rows = parseRows(lines);
       if (command) table("Commands", rows);
-      else table("Other commands", rows, COMMAND_GROUPS);
+      else {
+        // The standalone launcher handles this command outside the scan router.
+        rows.push({
+          label: "optimize-container",
+          description: "Test replacement container images with Docker.",
+        });
+        table("Other commands", rows, COMMAND_GROUPS);
+      }
     } else if (title === "Options:") {
       const options = parseRows(lines)
         .filter(

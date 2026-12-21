@@ -1,4 +1,4 @@
-import type { Finding } from "../models.js";
+import type { StoredFinding } from "./finding-schema.js";
 import { loadContractWithScanDirectory } from "../contract.js";
 import type { CodexSecuritySurface } from "../api.js";
 import { environmentEntry } from "../auth.js";
@@ -111,7 +111,7 @@ export async function deduplicateScanDirectory(
 type DeduplicateScanDependencies = Partial<SavedScanDependencies> & {
   surface?: CodexSecuritySurface;
   environment?: NodeJS.ProcessEnv;
-  reviewer?: DeduplicationReviewer;
+  reviewer?: DeduplicationReviewer<StoredFinding>;
   reviewRunner?: Pick<CodexReviewRunner, "run">;
   resolveReviewEnvironment?: typeof comparisonEnvironment;
   fetch?: FindingsRequest;
@@ -281,11 +281,17 @@ async function deduplicateResolvedScan(
     const representatives = new Map(
       Array.from(selectedFindingIds, (id) => [id, id]),
     );
+    // One review partitions findings, even though separate reviews can overlap.
+    const grouped = new Set<string>();
     for (const group of result.duplicateGroups) {
       const representative = group.find((id) => selectedFindingIds.has(id));
       const [canonical] = group;
       if (!canonical || !representative) throw invalid();
-      for (const id of group) representatives.delete(id);
+      for (const id of group) {
+        if (!id || grouped.has(id)) throw invalid();
+        grouped.add(id);
+        representatives.delete(id);
+      }
       representatives.set(canonical, representative);
     }
     const localIds = result.uniqueFindingIds.map((id) => {
@@ -384,7 +390,7 @@ async function deduplicateResolvedScan(
         )
       : undefined;
     // Two queries can return different observations of the same finding ID.
-    const sources = new Map<Finding, FindingSourceContext>();
+    const sources = new Map<StoredFinding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {

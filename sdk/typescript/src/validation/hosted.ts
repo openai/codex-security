@@ -5,18 +5,18 @@ import {
   endpointScope,
   scopeAssumptions,
 } from "./caller-scope.js";
+import {
+  investigationMetadataSchema,
+  type investigationSchemas,
+} from "./investigation-schemas.js";
 import { text, fail } from "./schemas.js";
-import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { canonicalJson, isRecord } from "../record.js";
+import { normalizeRepository } from "../targets.js";
 import {
   resolveCveAdvisories,
-  sinkCatalogSchema,
-  sourceCatalogSchema,
   triggerAnalysisSchema,
   validateTriggerAnalysis,
-  type FrozenDependencyAdvisory,
-  type TriggerAnalysis,
 } from "./advisory.js";
 import {
   claimInputs,
@@ -27,7 +27,6 @@ import {
   verifyProposedDisposition,
   verifyProposedUse,
   type Claim,
-  type Scope,
 } from "./analyzers/repository/claims.js";
 import {
   claimDependencies,
@@ -74,16 +73,11 @@ import {
   type DependencyEvidenceRecord,
 } from "./evidence-sources.js";
 import { selectedReceiptKey, selectedReceiptValue } from "./evidence.js";
-import {
-  createInvestigationWorkspace,
-  planSchema,
-} from "./investigation-workspace.js";
+import { createInvestigationWorkspace } from "./investigation-workspace.js";
+import { planSchema } from "./record-schemas.js";
 import { matchesPackage, parseDependencyPackage } from "./package.js";
 import { exploitabilityReportSchema } from "./report/schema.js";
-import {
-  readDependencyTarget,
-  type DependencyTarget,
-} from "./source-identity.js";
+import { readDependencyTarget } from "./source-identity.js";
 import { versionTools } from "./version-tools.js";
 
 const readEvidenceInputSchema = z.strictObject({ id: text });
@@ -91,16 +85,11 @@ const recordObservationsInputSchema = z.union([
   stacksSchema,
   z.strictObject({ receiptId: text }),
 ]);
-export const hostedInitSchema = z.strictObject({
-  advisory: sinkCatalogSchema.shape.advisory,
-  callerScope: text.optional(),
-  sources: sourceCatalogSchema.shape.sources.optional(),
-  sinks: sinkCatalogSchema.shape.sinks,
+export const hostedInitSchema = investigationMetadataSchema.extend({
   plan: planSchema.shape.plan.optional(),
   explanation: planSchema.shape.explanation,
 });
-type Metadata = Omit<z.infer<typeof hostedInitSchema>, "plan" | "explanation"> &
-  StackSubject;
+type Context = z.infer<typeof investigationSchemas.context>;
 type Options = EndpointScope & {
   state: string;
   repo?: string;
@@ -111,15 +100,6 @@ type Options = EndpointScope & {
   stackInput?: string;
   subject?: StackSubject;
 };
-type Context = {
-  repo: string;
-  target: DependencyTarget;
-  metadata: Metadata;
-  scopes: Scope[];
-  advisoryDetails: FrozenDependencyAdvisory[];
-  triggerAnalysis?: TriggerAnalysis;
-};
-
 const assessments = z.strictObject({
   items: assessmentItems({
     id: text,
@@ -213,7 +193,7 @@ async function initialize(
 ) {
   const { signal } = options;
   if (!options.repo) fail("run init requires --repo.");
-  const repo = await realpath(options.repo);
+  const repo = await normalizeRepository(options.repo, signal);
   const { plan, explanation, ...incoming } = hostedInitSchema.parse(
     options.input ?? {},
   );
@@ -247,7 +227,7 @@ async function initialize(
       endpointScope: endpointScope(options),
     }));
   const { target, endpointScope: endpoints } = packet;
-  const metadata: Metadata = {
+  const metadata: Context["metadata"] = {
     ...subject,
     callerScope,
     sinks: packet.sinks.sinks?.filter(
@@ -306,7 +286,7 @@ async function initialize(
   signal?.throwIfAborted();
   return store.transaction(() => {
     store.bindIdentity({ repo, sha: target.sha });
-    if (store.get("investigation", "context"))
+    if (store.has("investigation", "context"))
       fail(
         "An investigation was initialized concurrently. Run next to resume.",
       );
@@ -314,8 +294,8 @@ async function initialize(
     store.set("investigation", "packet", packet);
     if (packet.stacks.captures.length)
       store.set("observation-batch", "document:" + packet.inputDigest, {
-        observationIds: packet.stacks.captures.flatMap(({ stacks }, index) =>
-          captureEntries(stacks, index).map(({ id }) => id),
+        observationIds: packet.stacks.captures.flatMap((capture, index) =>
+          captureEntries(capture, index).map(({ id }) => id),
         ),
       });
     if (plan) store.set("plan", "active", { plan, explanation });
@@ -505,11 +485,8 @@ function finalize(
   return { report: exploitabilityReportSchema.parse(draft) };
 }
 
-export function isHostedReport(
-  value: unknown,
-): value is ReturnType<typeof finalize> {
-  return isRecord(value) && "report" in value;
-}
+type ReportCommand = "draft" | "finalize";
+type HostedReport = z.output<typeof investigationSchemas.final>;
 
 async function executeHosted(
   command: string,
@@ -520,43 +497,31 @@ async function executeHosted(
   const { repo, target, advisoryDetails, metadata, scopes } = context;
   const signal = options.signal ?? new AbortController().signal;
   const input = options.input;
-  const finalized = store.get<ReturnType<typeof finalize>>(
-    "investigation",
-    "final",
-  );
-  if (
-    finalized &&
-    finalized.report.schemaVersion !==
-      exploitabilityReportSchema.shape.schemaVersion.value &&
-    ["init", "next", "draft", "finalize"].includes(command)
-  )
-    fail(
-      `This saved report uses unsupported schema version ${finalized.report.schemaVersion}. Export it with the original CLI version or start a new investigation with a new --state file.`,
-    );
+  const finalized = ["init", "next", "draft", "finalize"].includes(command)
+    ? store.get("investigation", "final")
+    : undefined;
   if ((await readDependencyTarget(repo, signal))?.sha !== target.sha)
     fail("The pinned investigation checkout changed.");
+  function readPacket() {
+    return (
+      store.get("investigation", "packet") ??
+      fail("The saved investigation is missing its stack packet.")
+    );
+  }
   const { packet, batchCount } = store.read(() => ({
-    packet: store.get<StackPacket>("investigation", "packet")!,
+    packet: readPacket(),
     batchCount: store.size("observation-batch"),
   }));
   const triggerAnalysis =
-    context.triggerAnalysis ??
-    store.get<TriggerAnalysis>("investigation", "triggers");
+    context.triggerAnalysis ?? store.get("investigation", "triggers");
   const indexed = indexStackPacket({
     ...packet,
     sinks: { ...packet.sinks, advisoryDetails, triggerAnalysis },
   });
-  const records = new Map(
-    store
-      .values<DependencyEvidenceRecord>("evidence")
-      .map((r) => [r.sha256, r]),
-  );
+  const records = new Map(store.values("evidence").map((r) => [r.sha256, r]));
   const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
-    const source = store.get<{ key: string; receiptId?: string }>(
-      "capture-source",
-      String(item.captureIndex),
-    );
+    const source = store.get("capture-source", String(item.captureIndex));
     const receiptId = dependencyRecordHash([
       source?.key ?? packet.inputDigest,
       item.id,
@@ -615,7 +580,7 @@ async function executeHosted(
   }
   function assertWritable() {
     signal.throwIfAborted();
-    if (store.get("investigation", "final"))
+    if (store.has("investigation", "final"))
       fail("This investigation is finalized.");
   }
   function write<T>(fn: () => T) {
@@ -683,7 +648,7 @@ async function executeHosted(
         observations,
         citedEvidence([...claims, ...premises], records),
         gaps,
-        store.values<DependencySearch>("search"),
+        store.values("search"),
         selected,
       );
       if (
@@ -702,7 +667,8 @@ async function executeHosted(
         "Record the advisory conditions with record-trigger-analysis first.",
       );
   }
-  const handlers: Record<string, () => unknown> = {
+  const handlers: Record<ReportCommand, () => HostedReport> &
+    Record<string, () => unknown> = {
     init: next,
     next,
     draft: exportReport,
@@ -741,7 +707,7 @@ async function executeHosted(
       const parsed = recordObservationsInputSchema.parse(input);
       return store.transaction(() =>
         write(() => {
-          const packet = store.get<StackPacket>("investigation", "packet")!;
+          const packet = readPacket();
           const key =
             "receiptId" in parsed
               ? "receipt:" + parsed.receiptId
@@ -751,10 +717,7 @@ async function executeHosted(
                   sinks: packet.sinks,
                   stacks: parsed,
                 });
-          const previous = store.get<{ observationIds: string[] }>(
-            "observation-batch",
-            key,
-          );
+          const previous = store.get("observation-batch", key);
           if (previous) return previous;
           const incoming =
             "captures" in parsed
@@ -767,7 +730,7 @@ async function executeHosted(
               key,
               ...("receiptId" in parsed && { receiptId: parsed.receiptId }),
             });
-            for (const item of captureEntries(capture.stacks, index))
+            for (const item of captureEntries(capture, index))
               observationIds.push(item.id);
           }
           store.set("investigation", "packet", packet);
@@ -784,7 +747,7 @@ async function executeHosted(
       );
       store.transaction(() =>
         write(() => {
-          if (store.get("investigation", "triggers"))
+          if (store.has("investigation", "triggers"))
             fail("The advisory conditions are already recorded.");
           store.set("investigation", "triggers", result);
         }),
@@ -897,6 +860,14 @@ async function executeHosted(
   }
 }
 
+export function executeInvestigationRun(
+  command: ReportCommand,
+  options: Options,
+): Promise<HostedReport>;
+export function executeInvestigationRun(
+  command: string,
+  options: Options,
+): Promise<unknown>;
 export async function executeInvestigationRun(
   command: string,
   options: Options,
@@ -914,7 +885,7 @@ export async function executeInvestigationRun(
     throw error;
   }
   try {
-    const previous = store.get<Context>("investigation", "context");
+    const previous = store.get("investigation", "context");
     if (!previous && command !== "init")
       fail("Run init first to create the investigation.");
     const context =
