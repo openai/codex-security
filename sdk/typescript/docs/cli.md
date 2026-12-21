@@ -1454,6 +1454,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
