@@ -1,3 +1,4 @@
+import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import { expectedCoverageMode } from "./completion-binding";
@@ -134,7 +135,21 @@ export function verifiedReviewUpdate(scan: Row, digest: string) {
   return saved;
 }
 
-function deferredFields(state: unknown, count: unknown) {
+// A surface can remain open without a deferred task. In that case no
+// task paths bound the unfinished review to a particular part of the tree.
+export function unlinkedFollowUp(coverage: CoverageDocument) {
+  const pending = new Set(
+    coverage.surfaces
+      .filter((row) => row.disposition === "needs_follow_up")
+      .map((row) => row.id),
+  );
+  if (!pending.size) return false;
+  for (const task of coverage.deferred)
+    for (const id of task.surfaceIds ?? []) pending.delete(id);
+  return pending.size > 0;
+}
+
+export function deferredFields(state: unknown, count: unknown) {
   const deferred = isRecord(state) && state.deferred;
   if (
     Array.isArray(deferred) &&
