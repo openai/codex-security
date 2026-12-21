@@ -3,7 +3,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "bun:test";
-import { main, runCodexSkillCommand } from "../../src/cli.js";
+import { initGitFixture } from "../git-fixture.js";
+import {
+  main,
+  runCodexSkillCommand,
+  runRepositoryCommand,
+} from "../../src/cli.js";
 import type { JsonObject } from "../../src/index.js";
 import { dependencies as cliDependencies } from "../cli-fixtures.js";
 import { createCliTest } from "./cli-run.js";
@@ -18,6 +23,7 @@ export async function runProviderSkill(
     environment,
     ambientConfig,
     storedCredentials = false,
+    multiPass = false,
   }: {
     command?: "validate" | "patch" | "verify-fix";
     auth?: "auto" | "chatgpt" | "api-key";
@@ -25,6 +31,7 @@ export async function runProviderSkill(
     environment?: NodeJS.ProcessEnv;
     ambientConfig?: string;
     storedCredentials?: boolean;
+    multiPass?: boolean;
   },
 ) {
   const repository = join(stateDirectory, "repository");
@@ -32,6 +39,7 @@ export async function runProviderSkill(
   const log = join(stateDirectory, "provider.jsonl");
   await mkdir(repository, { recursive: true });
   await mkdir(ambientHome);
+  if (multiPass) initGitFixture(repository, { "app.ts": "value\n" });
   if (ambientConfig !== undefined) {
     await writeFile(join(ambientHome, "config.toml"), ambientConfig);
   }
@@ -51,6 +59,9 @@ export async function runProviderSkill(
     [
       command,
       "Synthetic issue",
+      ...(multiPass
+        ? ["--mode", "multi-pass", "--candidates", "1", "--max-rounds", "1"]
+        : []),
       "--auth",
       auth,
       ...(Array.isArray(overrides)
@@ -59,8 +70,11 @@ export async function runProviderSkill(
     ],
     cliDependencies({
       currentDirectory: repository,
+      onRepositoryCommand: multiPass ? runRepositoryCommand : undefined,
       environment: {
-        CODEX_SECURITY_STATE_DIR: stateDirectory,
+        CODEX_SECURITY_STATE_DIR: multiPass
+          ? join(stateDirectory, "state")
+          : stateDirectory,
         ...environment,
         CODEX_HOME: ambientHome,
         SYNTHETIC_PROVIDER_LOG: log,
