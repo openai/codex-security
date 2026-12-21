@@ -265,6 +265,10 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
         const { findingId, occurrenceId, fingerprints, ...authored } = finding;
         parseCurrentFindings([authored], index);
       }
+      if (!isRecord(finding.identity))
+        throw new SealedContractError(
+          `findings[${index}].identity: expected an object with an anchor.`,
+        );
       Object.assign(
         finding,
         deriveFindingIdentity(
@@ -292,6 +296,29 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
 
 function available(root: Reader, path: string) {
   return root.hasFile(portableRelativePath(path, "scan file"));
+}
+
+// The chain verdict covers the advisories the reviewer received. Lookup
+// failures need their own warning, even when no chain applies.
+async function dependencyWarning(reader: Reader) {
+  const name = "dependency-review/index.json";
+  const unavailable =
+    "Dependency advisory coverage is incomplete. The review index was unavailable.";
+  try {
+    const bytes = await reader.openFile(name)?.readAndClose();
+    const summary = bytes && asRecord(parseContractJson(bytes));
+    if (!summary) return unavailable;
+    if (
+      !Array.isArray(summary.index) ||
+      summary.error ||
+      (Array.isArray(summary.warnings) && summary.warnings.length) ||
+      (Array.isArray(summary.missing) && summary.missing.length) ||
+      summary.inconclusive
+    )
+      return `Dependency advisory coverage is incomplete. See ${name} for details.`;
+  } catch {
+    return unavailable;
+  }
 }
 
 function supplementary(scan: Scan, coverage: CoverageDocument) {
@@ -517,6 +544,11 @@ export async function prepareScanFinalization(
           ...asRecord(scan.extensions),
           dependencyChainReview: requireDependencyChainReview(coverage),
         };
+        const gap = await dependencyWarning(reader);
+        if (gap) {
+          warnings.push(gap);
+          (scan.scope.limitations ??= []).push(gap);
+        }
       }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [
