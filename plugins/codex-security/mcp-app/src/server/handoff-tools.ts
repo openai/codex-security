@@ -3,14 +3,25 @@ import type { HandoffCommand } from "../workbench/cli-options.js";
 import type { ToolRegistry } from "./tool-annotations.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
-import type { JsonObject } from "../types.js";
 
-export interface HandoffWorkspaceState extends JsonObject {
-  id: string;
-  results?: JsonObject;
-  setup: {
-    submitted: boolean;
-  };
+// Helpers may return additional setup and scan data for the workbench UI.
+const workspaceSchema = z.looseObject({
+  id: z.string().min(1),
+  setup: z.looseObject({ submitted: z.boolean() }),
+  results: z
+    .looseObject({
+      scanId: z.string().nullish(),
+      scanDir: z.string().nullish(),
+    })
+    .nullish(),
+});
+export type WorkspaceState = z.infer<typeof workspaceSchema>;
+
+export function workspaceReply(value: unknown): WorkspaceState {
+  const parsed = workspaceSchema.safeParse(value);
+  if (!parsed.success)
+    throw new Error("Codex Security workbench returned a malformed workspace.");
+  return parsed.data;
 }
 
 export const recoveryHandoffClaimTokenSchema = z
