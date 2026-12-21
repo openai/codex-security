@@ -56,6 +56,19 @@ test("line citations follow effective JSON keys, including escaped and duplicate
   assert.equal(fact?.line, 4);
 });
 
+test("a leading UTF-8 BOM keeps the npm declaration and its line, and still requires valid JSON", () => {
+  const json = '{\n  "dependencies": {\n    "codec": "1"\n  }\n}';
+  const lines = (contents: string) =>
+    dependencyEvidence(contents, "package.json", "codec").map(
+      ({ line }) => line,
+    );
+  assert.deepEqual(lines(json), [3]);
+  assert.deepEqual(lines("\uFEFF" + json), [3]);
+  assert.deepEqual(lines('\uFEFF{"dependencies":{"codec":"1"}}'), [1]);
+  for (const contents of ["\uFEFF" + json + ",", "\uFEFF\uFEFF" + json])
+    assert.deepEqual(lines(contents), []);
+});
+
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
   for (const contents of [
     '{"name":"codec","description":"depends on codec","scripts":{"codec":"codec"}}',
