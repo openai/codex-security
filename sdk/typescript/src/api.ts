@@ -35,11 +35,9 @@ import {
   isAbsolute,
   join,
   parse as parsePath,
-  posix,
   relative,
   resolve,
   sep,
-  win32,
 } from "node:path";
 import {
   Codex,
@@ -57,6 +55,8 @@ import { asRecord, isRecord } from "./record.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
+  patchChangedFilesSchema,
+  filesMatchPatchStatus,
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
   verificationMethod,
@@ -123,6 +123,7 @@ import {
   type ScanModelConfiguration,
   writeCodexConfig,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import {
   estimateScanCost,
   readScanBudgetUsage,
@@ -241,7 +242,11 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
-import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
+import {
+  recoveredUsage,
+  scanMetadataSchema,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -665,24 +670,6 @@ type PatchOutcome = { readonly changedFiles: readonly string[] } & (
 
 export type PatchResult = PatchResultMetadata & PatchOutcome;
 
-function isRepositoryRelativePatchPath(value: string): boolean {
-  const posixPath = posix.normalize(value);
-  const windowsPath = win32.normalize(value);
-  return (
-    !posix.isAbsolute(value) &&
-    win32.parse(value).root === "" &&
-    posixPath !== "." &&
-    posixPath !== ".." &&
-    !posixPath.startsWith("../") &&
-    windowsPath !== "." &&
-    windowsPath !== ".." &&
-    !windowsPath.startsWith("..\\")
-  );
-}
-
-const patchChangedFilesSchema = z.array(
-  z.string().min(1).refine(isRepositoryRelativePatchPath),
-);
 const patchResponseSchema = z.strictObject({
   status: FindingPatchSchema.shape.status,
   changedFiles: patchChangedFilesSchema,
@@ -699,9 +686,8 @@ function patchOutcomeFromResponse(
   switch (status) {
     case "verified":
     case "no_change": {
-      const changed = changedFiles.length > 0;
       if (
-        changed !== (status === "verified") ||
+        !filesMatchPatchStatus(status, changedFiles) ||
         !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
@@ -3441,22 +3427,23 @@ export class CodexSecurity {
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
         const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
-        const cost = stopped?.["cost"] as ScanCost | undefined;
-        if (typeof limit !== "number" || !cost)
+        const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
+        if (
+          typeof limit !== "number" ||
+          !Number.isFinite(limit) ||
+          limit < 0 ||
+          !cost
+        )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
           );
-        const usage = asRecord(stopped?.["usage"]);
-        const warnings = usage?.["warnings"];
+        const usage = recoveredUsage.safeParse(stopped?.["usage"]).data;
         throw new ScanCostLimitExceededError(
           limit,
           cost,
           scanDir,
-          usage?.["coverage"] === "complete" &&
-            !(
-              Array.isArray(warnings) &&
-              warnings.includes("cost_estimate_covers_earlier_usage")
-            ),
+          usage?.coverage === "complete" &&
+            !usage.warnings?.includes("cost_estimate_covers_earlier_usage"),
         );
       }
       costTracker = tracker;
@@ -3678,6 +3665,8 @@ export class CodexSecurity {
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
+        CODEX_SECURITY_POLICY_BASE:
+          "base" in normalized ? normalized.base : undefined,
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
@@ -5158,6 +5147,7 @@ export class CodexSecurity {
     );
     this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
+      CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
       ...(launch && {
         CODEX_SECURITY_SCAN_ID: launch.scanId,
