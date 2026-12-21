@@ -1188,6 +1188,88 @@ test("empty searches stay in coverage and require current evidence at export", a
   });
 });
 
+test("export rechecks selected premise receipts and full observations before sealing", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-bindings-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const tool = { server: "debugger", tool: "inspect" };
+  const capture = async (value: string) =>
+    (await run(["record-evidence"], { ...tool, result: { value } })).receiptId;
+  const selected = await capture("projection");
+  const whole = await capture("quote");
+  const { claims } = await run(["record-claims"], {
+    claims: [
+      {
+        id: "scope",
+        scope: "decoder",
+        expectedRevision: 0,
+        statement: "The decoder is in scope.",
+        sources: [],
+        receiptIds: [],
+        dependencies: [],
+        receiptSelections: [
+          { receiptId: selected, textBlock: null, record: ["value"] },
+        ],
+      },
+    ],
+  });
+  await run(["record-assessments"], {
+    items: [
+      {
+        id: "request",
+        use: {
+          ...handler,
+          premises: claims,
+          observations: [
+            {
+              ...tool,
+              sha256: whole,
+              supports: ["context"],
+              reason: "Observed in the debugger.",
+              quote: "quote",
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const draft = await run(["draft"]);
+  const store = new DependencyAttemptStore(state);
+  try {
+    const projection = store.get("evidence", selected)!;
+    const original = store.get("evidence", whole)!;
+    const result = { structuredContent: { value: "changed" } };
+    for (const record of [
+      { ...projection, result },
+      { ...projection, arguments: { changed: true } },
+      { ...original, result },
+      { ...original, tool: "other" },
+    ]) {
+      store.set("evidence", record.sha256, record);
+      await expect(run(["finalize"])).rejects.toThrow(
+        "Changed cited receipt " + record.sha256,
+      );
+      expect(store.has("investigation", "final")).toBe(false);
+      store.set(
+        "evidence",
+        record.sha256,
+        record.sha256 === selected ? projection : original,
+      );
+    }
+    using db = openSqliteDatabase(state);
+    db.prepare("DELETE FROM records WHERE kind = 'evidence' AND id = ?").run(
+      selected,
+    );
+    await expect(run(["draft"])).rejects.toThrow(
+      "Missing cited receipt " + selected,
+    );
+    store.set("evidence", selected, projection);
+    expect(await run(["finalize"])).toEqual(draft);
+  } finally {
+    store.close();
+  }
+});
+
 test("a file receipt must match the supplied digest and cannot impersonate a host capture", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-resource-");
   const { repo, run } = await fixture(dir.path);

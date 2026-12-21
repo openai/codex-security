@@ -133,16 +133,22 @@ export function selectedReceiptValue(
   );
 }
 
-/** Bind a pointer to the captured response and origin, independently of its neighbors. */
-export function bindReceiptSelections(
-  selected: readonly DependencyReceiptSelection[],
-  get: (id: string) => DependencyEvidenceRecord | undefined,
-) {
-  const bindings = selected.map(({ receiptId, textBlock, record }) => {
-    const original = get(receiptId);
-    if (!original) throw new Error("Unknown receipt selection: " + receiptId);
-    const selection = { textBlock, record };
-    selectedReceiptValue(original, selection);
+/** Scope digest reuse to a single batch or export with stable receipt bodies. */
+export function receiptBindings() {
+  const hashes = new Map<DependencyEvidenceRecord, string>();
+  function payloadDigest(original: DependencyEvidenceRecord) {
+    let digest = hashes.get(original);
+    if (digest === undefined) {
+      digest = dependencyRecordHash(original.result);
+      hashes.set(original, digest);
+    }
+    return digest;
+  }
+
+  function bind(
+    original: DependencyEvidenceRecord,
+    selection: BoundReceiptSelection["selection"],
+  ): BoundReceiptSelection {
     const parent =
       "linkedFrom" in original && typeof original.linkedFrom === "string"
         ? original.linkedFrom
@@ -152,7 +158,7 @@ export function bindReceiptSelections(
       arguments: original.arguments,
       ...(parent && { parentReceiptId: parent }),
     };
-    const originalPayloadSha256 = dependencyRecordHash(original.result);
+    const originalPayloadSha256 = payloadDigest(original);
     const key = dependencyRecordHash({
       server: original.server,
       origin,
@@ -161,12 +167,29 @@ export function bindReceiptSelections(
     });
     return {
       key,
-      receiptId,
+      receiptId: original.sha256,
       server: original.server,
       origin,
       originalPayloadSha256,
       selection,
     };
+  }
+  return { payloadDigest, bind };
+}
+
+/** Bind a pointer to the captured response and origin, independently of its neighbors. */
+export function bindReceiptSelections(
+  selected: readonly DependencyReceiptSelection[],
+  get: (id: string) => DependencyEvidenceRecord | undefined,
+) {
+  const { bind } = receiptBindings();
+  const bindings = selected.map(({ receiptId, textBlock, record }) => {
+    const original = get(receiptId);
+    if (!original || original.sha256 !== receiptId)
+      throw new Error("Unknown receipt selection: " + receiptId);
+    const selection = { textBlock, record };
+    selectedReceiptValue(original, selection);
+    return bind(original, selection);
   });
   return [...new Map(bindings.map((row) => [row.key, row])).values()];
 }
