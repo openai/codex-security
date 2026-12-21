@@ -36,8 +36,8 @@ install_tool() {
   tar -xOzf "$tools/$base.tar.gz" "$base/$name" > "$tools/$name"
   chmod 0755 "$tools/$name"
 }
-install_tool apko 1.4.13 2377cd4a2efed58905da580f835fbdf2a6ed4ad0f10ff541827153a42d491cee
-install_tool melange 0.61.1 4f2d104f1149e4bcf63c7f7a71deeae385d453c3bdf0f987c9c2d16a2efdd7da
+install_tool apko 1.5.15 4322b8a68b32ca15473ab56cb922a72c332d828be838c74bdfebc0b17e8f7d34
+install_tool melange 0.66.3 8fcd97b26ff97b068730e06d79cc02002fc412972778647aecea69e9779dc11e
 
 # Stage and resolve the public inputs normally. For the guest build alone,
 # unshare needs CAP_SYS_ADMIN: create its network namespace, then drop back
