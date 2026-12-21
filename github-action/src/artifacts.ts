@@ -11,7 +11,7 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
   for (const [name, path] of [
     ['scan-manifest.json', result.paths.manifestPath], ['findings.json', result.paths.jsonPath],
     ['coverage.json', result.paths.coveragePath],
-  ]) {
+  ] as const) {
     if (!path) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
     // Check the bytes being collected, independently of the CLI stdout envelope.

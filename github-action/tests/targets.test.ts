@@ -65,7 +65,7 @@ test('PR target resolves merge base and preserves exact upload head identity', a
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
-  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']]) {
+  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']] as const) {
     for (const origin of [
       `https://${host}/example/repo.git`, `https://${host}:443/example/repo`,
       `https://${host.toUpperCase()}/Example/Repo.git/`,
@@ -265,7 +265,7 @@ test('worktree configuration is optional and clean linked checkouts are accepted
   for (const [key, value] of [
     ['http.https://github.com/.extraheader', 'AUTHORIZATION: bearer synthetic-worktree-key'],
     ['include.path', join(f.path, 'synthetic-external-config')],
-  ]) {
+  ] as const) {
     f.run('-C', checkout, 'config', '--worktree', key, value);
     await assert.rejects(resolveTarget(inputs, f.event(f.base, 'schedule')), /persist-credentials/);
     f.run('-C', checkout, 'config', '--worktree', '--unset', key);
