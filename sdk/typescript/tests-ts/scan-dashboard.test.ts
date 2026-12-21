@@ -1226,6 +1226,24 @@ test("a completed inventory updates the first timestamp and keeps workers separa
   expect(t.frame()).toContain("00:24");
 });
 
+test("scrolling reveals rows within a long activity and across its boundary", () => {
+  using t = terminal({}, 80, 11);
+  const rows = () => t.frame().match(/row-\d+/gu);
+  record(t.dashboard, "prior", "row-0");
+  record(t.dashboard, "current", "row-1", {
+    paths: ["row-2", "row-3", "row-4", "row-5", "row-6"],
+  });
+  expect(rows()).toEqual(["row-3", "row-4", "row-5", "row-6"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-1", "row-2", "row-3", "row-4"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-0", "row-1", "row-2", "row-3"]);
+  t.stream.rows = 14;
+  t.dashboard.setStage("Reviewing");
+  expect(rows()).toHaveLength(7);
+  expect(t.frame()).not.toContain("above live");
+});
+
 test("keyboard and trackpad navigate the same selectable history", () => {
   using t = terminal({}, 80, 14);
   recordActions(t.dashboard, 30);
@@ -1277,6 +1295,26 @@ test("a nested activity update preserves the scrolled viewport", () => {
   expect(t.frame()).toContain("step 20");
 });
 
+test("returning to live while measuring activity preserves the newest rows", () => {
+  using t = terminal({}, 80, 15);
+  const readPath = mock(() => "last.ts");
+  const paths = Object.defineProperty([], 0, { get: readPath });
+  recordActions(t.dashboard, 19);
+  record(t.dashboard, "last", "latest", { paths });
+  t.dashboard.scroll(2);
+  expect(t.frame()).toContain("above live");
+
+  // Resizing rewraps the later activity when the older one grows.
+  t.stream.columns = 90;
+  readPath.mockImplementationOnce(() => {
+    t.dashboard.scroll(-2);
+    return "last.ts";
+  });
+  record(t.dashboard, "action-12", "one\ntwo\nthree\nfour");
+  expect(t.frame()).toContain("last.ts");
+  expect(t.frame()).not.toContain("above live");
+});
+
 test("keeps scrolled history in place once the oldest activity is dropped", () => {
   const stderr = capture(true);
   const input = new DashboardTestInput();
@@ -1290,6 +1328,9 @@ test("keeps scrolled history in place once the oldest activity is dropped", () =
     );
 
   recordActions(dashboard, 2_000);
+  const readPath = mock(() => "offscreen.ts");
+  const paths = Object.defineProperty([], 0, { get: readPath });
+  record(dashboard, "action-3", "waiting", { paths });
   dashboard.start();
   input.emit("data", "\u001B[A".repeat(6));
   const before = visible();
@@ -1304,17 +1345,20 @@ test("keeps scrolled history in place once the oldest activity is dropped", () =
   ).toContain("7 lines above live");
 
   // A worker finishes an old action above the viewport with a longer result.
-  record(dashboard, "action-10", "finished", {
+  record(dashboard, "action-2", "finished", {
     kind: "command",
     paths: ["first.ts", "second.ts"],
   });
   expect(visible()).toEqual(before);
+  expect(readPath).not.toHaveBeenCalled();
 
   // A streaming action below the viewport grows and then shrinks.
   for (const paths of [["third.ts", "fourth.ts"], []]) {
     record(dashboard, "action-2001", "finished", { kind: "command", paths });
     expect(visible()).toEqual(before);
   }
+  input.emit("data", "\u001B[H");
+  expect(stderr.text()).toContain("offscreen.ts");
   dashboard.stop();
 });
 

@@ -22,6 +22,11 @@ can appear around a subcommand, for example `cs scans --json show`. Use `--`
 after the command to pass the remaining words as literal positional arguments,
 including file names that begin with a dash.
 
+Commands that select a single scan reject different `--scan` values in the
+same invocation. Conflicting values for `--dry-run`, `--mock`, `--create-pr`,
+or `--external-sandbox` also stop the command before work starts. Options
+documented as lists still accept multiple values.
+
 ## Find a workflow
 
 - [Sign in or configure a provider](#authentication) or
@@ -242,8 +247,11 @@ Some cybersecurity requests and protected findings require
 ### Daybreak opt-in
 
 Use `--codex daybreak=true` for native Codex selection. This can choose Red
-when a model offers Red without Blue. Leave the toggle unset for the
-[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
+when a model offers Red without Blue. With bundled Codex and the built-in
+OpenAI provider, [scans](#select-a-cyber-access-program),
+[local patches](#choose-a-patch-model), [fix verification](#verify-fixes),
+and [local validation](validation.md) prefer Blue when available. Leave
+the toggle unset for automatic selection or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -1001,8 +1009,10 @@ calls fall outside scan cost accounting. `--validate` excludes `--dry-run`,
 
 Configure AWS Continuum, Tenzai or both in [one trusted file](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md#choose-the-destination).
 On `validate --scan`, `--provider` overrides the optional `scan.validation.provider`
-default. Without a default, choose a provider explicitly. `--scan latest` spans
-linked worktrees. Use exact IDs for comparisons and retries. Review the full
+default. Without a default, choose a provider explicitly. For submissions,
+`--scan latest` selects the most recent completed scan in this worktree.
+`--history --scan latest` still spans linked worktrees. Use exact IDs to
+select another worktree or for comparisons and retries. Review the full
 export first because summaries can truncate sensitive text.
 
 ```sh
@@ -2734,7 +2744,7 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
-prefix of at least eight characters, or `latest` for the current repository.
+prefix of at least eight characters, or `latest` for the current worktree.
 Local sealed artifacts are required. If two saved IDs point to the same
 directory, the CLI checks each ID against the sealed scan and reports any
 mismatch in the batch failures. Dry runs need no login or network access.
@@ -2782,8 +2792,10 @@ with that full ID. Reusing `latest` could select a newer scan.
 codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 ```
 
-Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
-for the picker. Live publication and `--skip-existing` require local history.
+Select one completed scan by ID, prefix, `latest`, or directory. Omit the selector
+for the picker. For all publication destinations, `latest` selects the most recent
+completed scan in this worktree. Use an ID to select a scan from another worktree.
+Live publication and `--skip-existing` require local history.
 A directory-only dry run does not. If a finding has an attack chain, the
 Linear description includes the linked CVEs and how they connect.
 
@@ -3162,8 +3174,14 @@ summaries include the same navigation when the current run was registered, plus
 the last observed phase when available. A failure before registration has no
 scan ID. The handoff uses that run's registration receipt without querying scan
 history. Inspect its saved status before choosing resume or rerun, and supply
-the original custom prompt files for reruns. Structured history and log output
-and command selection defaults are unchanged.
+the original custom prompt files for reruns.
+
+For failed or canceled local Standard scans using the default validation
+workflow, `scans show SCAN_ID` also shows the last phase reported directly by
+the primary model, when available. In JSON, `progress.lastObservedPhase`
+contains the reported `phase` and the time the SDK received it (`observedAt`).
+The saved checkpoint supplies `progress.phase` and confirmed review counts.
+Before the first review checkpoint, the file count describes scope only.
 
 Use `scans list --scan-root DIR` to list scans under an output root. On Linux
 the workbench uses Git and `/usr/bin/stat` to verify repository identity.
@@ -3182,12 +3200,13 @@ The bundled CLI can read a saved recipe by scan ID.
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
-`http_headers`. It also retains explicit `shell_environment_policy` settings,
-including exclusions and values assigned with `set`. If you use `env_key` or
-`env_http_headers`, the profile stores the variable names. Set those variables
-when you rerun or resume. Settings inherited from a named file profile are
-reloaded from that file. If an older scan omitted your endpoint or shell
-policy, start a new scan with the original settings.
+`http_headers`. It also retains explicit login restrictions, credential-store
+selection, feature overrides omitted from the recipe, OpenTelemetry settings
+(including exporter headers), and `shell_environment_policy` exclusions and
+assignments. If you use `env_key` or `env_http_headers`, the profile stores
+the variable names. Set those variables when you rerun or resume. Settings
+inherited from a named file profile are reloaded from that file. If an older
+scan omitted an override you need, start a new scan with the original settings.
 
 When routing through environment variables, set them for each launch, including
 rerun and resume. Deep workers inherit `CODEX_OSS_BASE_URL` and `CODEX_OSS_PORT`
@@ -3734,7 +3753,9 @@ shows how to record evidence and export a report.
 
 Both `patch` and `verify-fix` accept [a file or literal text](validation.md#pass-text-or-files)
 in the current directory. Patching by saved finding or occurrence ID selects
-the original repository. Basic patching also works in ordinary directories
+the original repository. Each ID must match an open finding that meets any
+`--severity` threshold. If any ID is excluded, `patch` exits with code 2
+before editing files. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
@@ -3934,6 +3955,18 @@ model (default `gpt-5.6-sol`).
   Reviewers and the judge use the configured default. An explicit model
   applies to all roles.
 
+With the built-in OpenAI provider, local `patch` commands use their own
+credentials and Daybreak settings. When Daybreak is unset, they check the
+configured model's catalog for Daybreak Blue before choosing a compatible
+patch model. They request Standard if Blue is absent or catalog metadata
+is missing. A Red-only model requires explicit opt-in with
+`--codex daybreak=true`. Use `--codex daybreak=false` to request Standard.
+This applies to issue text, files, URLs, finding IDs, saved scans and Linear
+issues in both patch modes, including reviews and risk assessments.
+As with scans, API keys require Cyber access program forwarding for automatic
+selection. Multi-pass runs with this default start a new checkpoint if the
+previous checkpoint used the old Standard default.
+
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
 scan and Astra is available only with Standard, the patch keeps the scan
@@ -3959,13 +3992,17 @@ codex-security scan . --patch
 # Pin the same model for both steps.
 codex-security scan . --patch --model gpt-5.6-sol
 
-# Ask Codex to use Daybreak when patching saved findings.
-codex-security patch --scan SCAN_ID --codex daybreak=true
+# Use automatic program selection with saved findings or an issue description.
+codex-security patch --scan SCAN_ID
+codex-security patch OCCURRENCE_ID
+codex-security patch "Bind the title parameter in the public catalog query"
+
+# Request Standard for this patch.
+codex-security patch --scan SCAN_ID --codex daybreak=false
 ```
 
 To pin different models, run the commands separately. Replace `SCAN_ID` with
-the completed scan's ID. `patch --scan` reads saved findings and uses its
-own authentication and Daybreak settings.
+the completed scan's ID.
 
 ```bash
 codex-security scan . --model gpt-5.6-sol
@@ -4042,6 +4079,12 @@ Each saved ID you supply must match an open finding that meets any
 `--severity` threshold. Otherwise the command exits with code 2 before
 verification starts. With `--scan` alone or a severity filter and no IDs,
 an empty selection succeeds without running a check.
+
+Local verification checks the configured model's catalog using the current
+sign-in. With the built-in OpenAI provider, it requests Daybreak Blue when
+available and Standard when Blue is unavailable or cannot be verified. A
+Red-only model requires explicit opt-in. Use `--codex daybreak=false` to
+request Standard. Verification keeps its configured model and read-only sandbox.
 
 The CLI selects findings from the workbench and loads their evidence from the
 saved scan artifacts. It measures the verification request with that evidence

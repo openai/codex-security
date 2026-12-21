@@ -70,6 +70,13 @@
 - check revisioned investigation claims before reuse ([#4142](https://github.com/openai/codex-security/pull/4142))
 - check exact optional properties in the GitHub Action ([#4147](https://github.com/openai/codex-security/pull/4147))
 - preserve deduplication settings and evidence across callbacks ([#4151](https://github.com/openai/codex-security/pull/4151))
+- prefer Daybreak Blue for local patch, verify-fix, and validate ([#4097](https://github.com/openai/codex-security/pull/4097))
+- render only the activity rows needed for the dashboard viewport ([#3948](https://github.com/openai/codex-security/pull/3948))
+- retain the last reported phase when a Standard scan stops ([#3964](https://github.com/openai/codex-security/pull/3964))
+- reject conflicting scan selectors and execution flags ([#4113](https://github.com/openai/codex-security/pull/4113))
+- preserve explicit login, telemetry and feature settings on replay ([#4114](https://github.com/openai/codex-security/pull/4114))
+- reject partial patch selections for explicit finding IDs ([#4109](https://github.com/openai/codex-security/pull/4109))
+- limit latest to this worktree for publication and provider validation ([#4110](https://github.com/openai/codex-security/pull/4110))
 
 </details>
 

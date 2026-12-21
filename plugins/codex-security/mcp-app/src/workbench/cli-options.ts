@@ -259,10 +259,13 @@ const definitions = {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },
   }),
   "complete-budget-exhausted-scan": command("scan-id cost-json", "message"),
-  "cancel-scan": longCommand("scan-id", "thread-id cost-json"),
+  "cancel-scan": longCommand(
+    "scan-id",
+    "thread-id cost-json observed-phase phase-observed-at",
+  ),
   "fail-scan": longCommand(
     "scan-id message",
-    "model-thread-id claim-token cost-json",
+    "model-thread-id claim-token cost-json observed-phase phase-observed-at",
   ),
   "preserve-scan-results": longCommand(
     "scan-id",
