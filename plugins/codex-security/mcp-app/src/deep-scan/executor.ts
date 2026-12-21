@@ -492,6 +492,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
         ),
       });
+      if (
+        parent?.useServerDefault &&
+        runtimeSettings.cyberAccessProgram === undefined &&
+        !preflight.hasDaybreakSetting
+      ) {
+        // Without a toggle, exec can turn an omitted program into explicit
+        // Standard. Keep the parent's omission so the server resolves it.
+        configOverrides.push("features.cli_daybreak=false");
+      }
       const inheritedServers = new Set([
         ...preflight.mcpServerNames,
         ...(runtimeSettings.profileMcpServerNames ?? []),
