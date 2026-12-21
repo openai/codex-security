@@ -2,12 +2,9 @@ import type { StoredFinding } from "./finding-schema.js";
 import { SCAN_SEVERITIES } from "../scan-settings.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import type { Finding } from "../models.js";
+import type { DedupeResult } from "../workflow-receipts.js";
 import type { FindingNeighborhood } from "../finding-retrieval.js";
-import {
-  CodexSecurityError,
-  DeduplicationReviewError,
-  type DeduplicationReviewStage,
-} from "../errors.js";
+import { CodexSecurityError, DeduplicationReviewError } from "../errors.js";
 import {
   pairKey,
   screeningPairSlot,
@@ -78,19 +75,12 @@ async function runQueued(
   if (failure !== undefined) throw failure.error;
 }
 
-export interface DeduplicationRefusal {
-  decision: "NO_DECISION";
-  stage: DeduplicationReviewStage;
-  model: string;
+type Refusal = NonNullable<DedupeResult["refusals"]>[number];
+export interface DeduplicationRefusal extends Refusal {
   /** For screening, the first finding is the anchor and the rest are its candidates. */
   findingIds: string[];
-  reason: string;
 }
-
-export interface DeduplicationResult {
-  uniqueFindingIds: string[];
-  duplicateGroups: string[][];
-  deduplicationStatus: "completed" | "completed_with_refusals";
+export interface DeduplicationResult extends Omit<DedupeResult, "refusals"> {
   /** Refused reviews are kept separate without claiming a DISTINCT verdict. */
   refusals?: DeduplicationRefusal[];
 }
