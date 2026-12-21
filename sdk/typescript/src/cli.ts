@@ -458,10 +458,10 @@ import {
   resolveMatchingBatch,
   saveMatchingBatch,
   matchScanFindingsInternal,
+  parseMatchingInput,
+  parseMatchingPlan,
   type matchScanFindings,
-  type ScanComparisonInput,
   type ScanComparisonOptions,
-  type ScanMatchingPlan,
 } from "./scan-comparison.js";
 import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
 import {
@@ -3495,7 +3495,7 @@ export async function main(
         );
       if (skipModel || (matchingCached && !force)) return comparison;
       const { saveIfMissing, expectedReverseHash } = comparison;
-      const input = matchingInputs as JsonObject & ScanComparisonInput;
+      const input = parseMatchingInput(matchingInputs);
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
       return await dependencies.runWorkbench(
@@ -10294,14 +10294,16 @@ async function matchAllScans(
   force: boolean,
   options: ScanComparisonOptions = {},
 ): Promise<JsonObject> {
-  const result = (await dependencies.runWorkbench(
-    workbenchArgs("list-unmatched-scan-pairs", {
-      repository: dependencies.currentDirectory(),
-      force: Boolean(force),
-    }),
-    undefined,
-    options.signal,
-  )) as ScanMatchingPlan;
+  const result = parseMatchingPlan(
+    await dependencies.runWorkbench(
+      workbenchArgs("list-unmatched-scan-pairs", {
+        repository: dependencies.currentDirectory(),
+        force: Boolean(force),
+      }),
+      undefined,
+      options.signal,
+    ),
+  );
   const { repository, scanCount, unavailableScans, skippedPairs, batches } =
     result;
 
