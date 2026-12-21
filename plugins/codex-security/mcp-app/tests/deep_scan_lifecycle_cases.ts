@@ -631,26 +631,19 @@ export async function testDeepScanLifecycle(context: TestContext) {
     });
     await executor.discoveryStarted.promise;
     store.run.coordinatorGeneration = 2;
-    const observing = Promise.withResolvers<void>();
     const get = store.get.bind(store);
     store.get = async (...args) => {
-      if (!registry.get(fixture.run.scanId)) observing.resolve();
+      // Only the replacement observer reads after the registry detaches the coordinator.
+      if (!registry.get(fixture.run.scanId))
+        registry.shutdown("fixture transport closed");
       return get(...args);
     };
     const heartbeat = coordinator.renewHeartbeat();
-    const timeout = setTimeout(
-      () =>
-        observing.reject(new Error("Replacement observation never started")),
-      5_000,
-    );
     try {
-      await observing.promise;
-      registry.shutdown("fixture transport closed");
       const terminal = await coordinator.wait(undefined, 5_000);
       assert.equal(terminal?.status, "canceled");
     } finally {
-      clearTimeout(timeout);
-      // Release a detached observer even if the assertion or notification failed.
+      // Release a detached observer even if shutdown failed.
       store.run.status = "succeeded";
       await heartbeat;
     }
