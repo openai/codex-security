@@ -820,11 +820,9 @@ function publicationDestination(
       "--linear-assignee requires --linear-api-key or CODEX_SECURITY_LINEAR_API_KEY.",
     );
   }
-  const selectedTeam = options.linearTeam?.trim();
-  if (selectedTeam === "")
-    throw new CodexSecurityError("--linear-team must not be empty.");
-  const teamId =
-    selectedTeam ?? environment["CODEX_SECURITY_LINEAR_TEAM"]?.trim();
+  const teamId = (
+    options.linearTeam ?? environment["CODEX_SECURITY_LINEAR_TEAM"]
+  )?.trim();
   if (!teamId) {
     throw new CodexSecurityError(
       "--linear-team or CODEX_SECURITY_LINEAR_TEAM is required.",
