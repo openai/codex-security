@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
-import { isConfigTable, writeCodexConfig, type JsonObject } from "./config.js";
+import { isTomlTable, writeCodexConfig, type JsonObject } from "./config.js";
 import { readUtf8File } from "./utf8.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
@@ -100,7 +100,7 @@ export async function resolveDeepScanConfig(
     document = await readDeepScanDocument(source, signal);
   }
   const configured = document["deep_scan"] ?? {};
-  if (!isConfigTable(configured)) {
+  if (!isTomlTable(configured)) {
     throw new CodexSecurityError(
       `Codex Security configuration [deep_scan] at ${source} must be a TOML table.`,
     );
@@ -176,14 +176,15 @@ export async function writeDeepScanConfig(
       },
     }),
     deep_scan: {
-      ...(fields.length < DEEP_SCAN_SETTINGS.length
-        ? (document["deep_scan"] as TomlTable | undefined)
+      ...(fields.length < DEEP_SCAN_SETTINGS.length &&
+      isTomlTable(document["deep_scan"])
+        ? document["deep_scan"]
         : {}),
       ...Object.fromEntries(
         fields.map(([name, key]) => [key, resolved.settings[name]]),
       ),
     },
-  } as JsonObject);
+  });
 }
 
 async function runtimeConfigPath(path: string): Promise<string> {
@@ -206,7 +207,9 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    return parseToml(await readUtf8File(source, signal));
+    return parseToml(await readUtf8File(source, signal), {
+      integersAsBigInt: "asNeeded",
+    });
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};

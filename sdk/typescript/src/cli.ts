@@ -167,6 +167,7 @@ import {
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
+  readNativeCodexHomeConfig,
   OPENAI_KEY_VARIABLES,
   withoutProviderKeys,
 } from "./auth.js";
@@ -287,6 +288,9 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
   isConfigTable,
+  isJsonSetting,
+  type NativeCodexConfig,
+  codexAuthConfig,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -2377,7 +2381,7 @@ async function runCodexSkillProcess(
             (authentication.method === "command" ||
               asRecord(ambientConfig["model_providers"])?.[provider] !==
                 undefined)));
-      let credentialConfig: JsonObject | undefined;
+      let credentialConfig: NativeCodexConfig | undefined;
       let selected = resolved.environment;
       if (output.investigationServers === undefined)
         args = [
@@ -2406,7 +2410,7 @@ async function runCodexSkillProcess(
         // trust and unrelated server definitions out of that launch.
         credentialConfig = validationProvider
           ? await preserveCredentialHomeSettings(codexHome, {})
-          : await readCodexHomeConfig({
+          : await readNativeCodexHomeConfig({
               ...selected,
               CODEX_HOME: codexHome,
             });
@@ -2578,7 +2582,9 @@ async function runCodexSkillProcess(
         ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig = credentialConfig ?? ambientAuthConfig;
+        const authConfig = codexAuthConfig(
+          credentialConfig ?? ambientAuthConfig,
+        );
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -3005,7 +3011,8 @@ async function skillStartupConfigOverrides(
   );
   let response: JsonObject;
   try {
-    const preflightConfig = await readCodexHomeConfig(environment);
+    const preflightConfig: NativeCodexConfig =
+      await readNativeCodexHomeConfig(environment);
     for (const key of telemetryKeys) {
       const value = ambientConfig[key];
       if (value === undefined) delete preflightConfig[key];
@@ -16235,14 +16242,18 @@ function parseCodexOverrideValues(
     ) {
       throw new CodexSecurityError("Invalid --codex key");
     }
-    let parsed: JsonValue;
+    let parsed: unknown;
     try {
-      parsed = parseToml(`value = ${literal}`)["value"] as JsonValue;
+      parsed = parseToml(`value = ${literal}`, {
+        integersAsBigInt: "asNeeded",
+      })["value"];
     } catch {
       throw new CodexSecurityError(
         "Invalid --codex TOML value. Preserve string quotes in the shell, for example: --codex \"model_reasoning_effort='high'\".",
       );
     }
+    if (!isJsonSetting(parsed))
+      throw new CodexSecurityError("--codex values must be JSON-compatible.");
     let cursor = result;
     for (const part of parts.slice(0, -1)) {
       const existing = Object.hasOwn(cursor, part) ? cursor[part] : undefined;

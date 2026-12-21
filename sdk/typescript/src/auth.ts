@@ -3,9 +3,15 @@ import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { parse } from "smol-toml";
+import type { TomlTable } from "smol-toml";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
+import {
+  CODEX_AUTH_CONFIG_KEYS,
+  jsonCodexConfig,
+  parseCodexSettings,
+  type JsonObject,
+  type NativeCodexConfig,
+} from "./config.js";
 import {
   CodexSecurityError,
   PluginBootstrapError,
@@ -86,19 +92,15 @@ export function configuredCodexHome(environment: ProcessEnvironment): string {
 }
 
 /** @internal */
-export async function readCodexHomeConfig(
+export async function readNativeCodexHomeConfig(
   environment: ProcessEnvironment,
   signal?: AbortSignal,
-): Promise<JsonObject> {
+): Promise<TomlTable> {
   const path = join(configuredCodexHome(environment), "config.toml");
   try {
-    return parse(
-      await readFile(path, {
-        encoding: "utf8",
-        signal,
-      }),
-      { integersAsBigInt: "asNeeded" },
-    ) as JsonObject;
+    return parseCodexSettings(
+      await readFile(path, { encoding: "utf8", signal }),
+    );
   } catch (error) {
     signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
@@ -107,6 +109,14 @@ export async function readCodexHomeConfig(
       { cause: error },
     );
   }
+}
+
+/** @internal Read settings for SDK consumers that merge and serialize JSON. */
+export async function readCodexHomeConfig(
+  environment: ProcessEnvironment,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  return jsonCodexConfig(await readNativeCodexHomeConfig(environment, signal));
 }
 
 export interface LoginResult extends Awaited<
@@ -369,7 +379,9 @@ export async function prepareLoginConfig(
   credentialHome: string,
   requested: JsonObject,
 ): Promise<void> {
-  const config = await readCodexHomeConfig({ CODEX_HOME: credentialHome });
+  const config: NativeCodexConfig = await readNativeCodexHomeConfig({
+    CODEX_HOME: credentialHome,
+  });
   let changed = false;
   for (const key of CODEX_AUTH_CONFIG_KEYS) {
     const value = requested[key];
