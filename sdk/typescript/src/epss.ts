@@ -4,12 +4,7 @@ import { z } from "zod";
 import type { LeadRequest } from "./dependency-leads.js";
 
 const decompress = promisify(gunzip);
-// Exclude empty and non-decimal inputs before coercing scientific notation.
-const fraction = z
-  .string()
-  .trim()
-  .regex(/^[\d.eE+-]+$/u)
-  .pipe(z.coerce.number<string>().min(0).max(1));
+const fraction = z.number().min(0).max(1);
 const epss = z.object({
   date: z.iso.date(),
   score: fraction,
@@ -47,17 +42,32 @@ export async function fetchEpss(
 }
 
 function matchingScores(csv: string, date: string, cves: ReadonlySet<string>) {
-  const lines = csv.split(/\r?\n/u);
+  const [model, columns] = csv.split(/\r?\n/u, 2);
   if (
-    !lines[0]?.includes(`score_date:${date}`) ||
-    lines[1] !== "cve,epss,percentile"
+    !model?.includes(`score_date:${date}`) ||
+    columns !== "cve,epss,percentile"
   )
     return;
   const scores: EpssScores = {};
-  for (const line of lines) {
-    const [cve, score, percentile, extra] = line.split(",", 4);
-    if (!cve || !cves.has(cve) || extra !== undefined) continue;
-    const value = epss.safeParse({ date, score, percentile });
+  // The daily archive contains hundreds of thousands of unrelated CVEs.
+  // Visit one row at a time and split only the requested scores.
+  let start = 0;
+  while (start < csv.length) {
+    const newline = csv.indexOf("\n", start);
+    const end = newline < 0 ? csv.length : newline;
+    const line = csv.slice(start, end);
+    start = end + 1;
+    const comma = line.indexOf(",");
+    if (comma < 1) continue;
+    const cve = line.slice(0, comma);
+    if (!cves.has(cve)) continue;
+    const [, score, percentile] = line.split(",", 3);
+    if (!score?.trim() || !percentile?.trim()) continue;
+    const value = epss.safeParse({
+      date,
+      score: Number(score),
+      percentile: Number(percentile),
+    });
     if (value.success) scores[cve] = value.data;
   }
   if (Object.keys(scores).length) return scores;
