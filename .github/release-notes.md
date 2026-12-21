@@ -103,6 +103,7 @@
 - share remediation actions and states across MCP and workbench commands ([#4181](https://github.com/openai/codex-security/pull/4181))
 - validate recovered scan prices and workflow bindings ([#4172](https://github.com/openai/codex-security/pull/4172))
 - let SECURITY.md delegate standalone token alerts ([#2278](https://github.com/openai/codex-security/pull/2278))
+- coordinate Standard draft saves across MCP servers ([#4184](https://github.com/openai/codex-security/pull/4184))
 
 </details>
 
