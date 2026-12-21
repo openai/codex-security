@@ -178,6 +178,11 @@ export async function readModelScanFindings(
   if (scanned === 0) {
     if (issues.length) invalid("reported issues without scanned files.");
     errors.push({ description: "ModelScan scanned no files." });
+  } else if (scanned === undefined && !issues.length && !errors.length) {
+    errors.push({
+      description:
+        "An empty ModelScan report requires total_scanned or scanned_files to confirm coverage.",
+    });
   }
   const report = {
     ...scope,

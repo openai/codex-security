@@ -428,12 +428,24 @@ describe("scan history renderer", () => {
     expect(text).toContain("COMPLETE");
     expect(text).toContain("WARNING  HEAD changed");
     expect(text).not.toContain("ERROR");
-    expect(
-      show({
-        failureMessage: "Checkout disappeared",
-        progress: { status: "failed" },
-      }),
-    ).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    const failed = show({
+      failureMessage: "Checkout disappeared",
+      progress: {
+        status: "failed",
+        phase: "threat_model",
+        coverage: { filesTotal: 3, closedRows: 0, worklistRows: 0 },
+        lastObservedPhase: {
+          phase: "discovery",
+          observedAt: "2026-01-02T12:01:00Z",
+        },
+      },
+    });
+    expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).toContain("3 files");
+    expect(failed).toContain(
+      "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
+    );
   });
 
   test("uses independent counts and singular nouns in match-all output", () => {

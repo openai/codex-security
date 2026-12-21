@@ -44,13 +44,11 @@ export const traceInputSchema = z
         "Record source evidence and candidates without requesting service or runtime lookups. Resolve selected consumers separately.",
       ),
     time_budget_ms: z
-      .number()
       .int()
       .positive()
       .max(600_000)
       .describe("Wall-clock budget for this invocation in milliseconds."),
     max_hops: z
-      .number()
       .int()
       .min(0)
       .max(8)
@@ -60,20 +58,20 @@ export const traceInputSchema = z
   })
   .refine((request) => !request.source_terms || !!request.symbol, {
     path: ["source_terms"],
-    message: "An operation symbol is required with source_terms.",
+    error: "An operation symbol is required with source_terms.",
   })
   .refine((request) => !request.source_terms || !request.files, {
     path: ["source_terms"],
-    message: "Use source_terms with directories, or supply exact files.",
+    error: "Use source_terms with directories, or supply exact files.",
   })
   .refine((request) => !request.source_symbol || !!request.symbol, {
     path: ["symbol"],
-    message: "A sink symbol is required with source_symbol.",
+    error: "A sink symbol is required with source_symbol.",
   });
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
 
-const graphName = text.max(4096);
+const graphName = path.max(4096);
 const optionalGraphName = graphName.optional();
 export const serviceInputSchema = z
   .strictObject({
@@ -90,16 +88,19 @@ export const serviceInputSchema = z
       ),
   })
   .refine(({ project, paths }) => project || paths, {
-    message: "Supply paths to resolve or a project to search.",
+    error: "Supply paths to resolve or a project to search.",
   });
 
 export const graphQuerySchema = z.strictObject({
   node: optionalGraphName.describe(
     "Exact node name or graph ID. Omit for counts, services, and sampled witness summaries.",
   ),
-  witness: optionalGraphName.describe(
-    "Graph witness ID (summary.id, not native_id). With a node, return only that witness's adjacent observed calls; alone, return its root-first frames.",
-  ),
+  witness: text
+    .max(4096)
+    .optional()
+    .describe(
+      "Graph witness ID (summary.id, not native_id). With a node, return only that witness's adjacent observed calls; alone, return its root-first frames.",
+    ),
   search: optionalGraphName.describe(
     "Case-sensitive substring of a node name. Returns matching scoped nodes and their sampled witness IDs.",
   ),

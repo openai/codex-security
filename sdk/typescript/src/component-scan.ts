@@ -18,6 +18,7 @@ import {
   planComponents,
   type ComponentPlan,
   type ComponentPlanningOptions,
+  type PlannedComponent,
 } from "./component-plan.js";
 import { mergedCodexConfig, type CodexSecurityConfig } from "./config.js";
 import type {
@@ -90,10 +91,8 @@ export interface ComponentScanOptions {
   onProgress?: (component: ComponentReceipt) => void;
 }
 
-export interface ComponentReceipt {
+export interface ComponentReceipt extends PlannedComponent {
   id: string;
-  name: string;
-  paths: string[];
   maxCostUsd?: number;
   status: "pending" | "started" | "completed" | "failed";
   outputDir: string;
@@ -233,16 +232,15 @@ export async function runComponentScans(
   if (options.planOnly) return base;
 
   const { maxCostUsd } = budget;
-  const receipts: ComponentReceipt[] = plan.components.map(
-    (component, index) => ({
+  const receipts: (ComponentReceipt & { operationId: string })[] =
+    plan.components.map((component, index) => ({
       ...component,
       id: `component-${index + 1}`,
       operationId: randomUUID(),
       ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
-    }),
-  );
+    }));
   notify(() => options.onPlan?.(receipts.map(copyReceipt)));
   const results = new Map<string, ScanResult>();
   const parentAttemptId = randomUUID();
@@ -318,7 +316,7 @@ export async function runComponentScans(
               outputDir: receipt.outputDir,
               signal: options.signal,
               telemetryContext: {
-                operationId: receipt.operationId!,
+                operationId: receipt.operationId,
                 parentAttemptId,
               },
               onMeasurement: (measurement) => {
@@ -455,19 +453,21 @@ function unmatchedFindings(
   receipts: ComponentReceipt[],
   results: Map<string, ScanResult>,
 ): CombinedFinding[] {
-  return receipts.flatMap((receipt) =>
-    (results.get(receipt.id)?.findings.findings ?? []).map((finding) => ({
+  return receipts.flatMap((receipt) => {
+    const result = results.get(receipt.id);
+    if (result === undefined) return [];
+    return result.findings.findings.map((finding) => ({
       finding,
       sources: [
         {
           componentId: receipt.id,
-          scanId: receipt.scanId!,
+          scanId: result.manifest.scan.id,
           occurrenceId: finding.occurrenceId,
           scanDir: receipt.outputDir,
         },
       ],
-    })),
-  );
+    }));
+  });
 }
 
 type MatchingOptions = Pick<
