@@ -2812,11 +2812,12 @@ export class CodexSecurity {
         removeReplayApprovalPolicy(replayOverrides, recipeConfig);
         resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
-        // The readable recipe can contain a provider's defaults in place of its overrides.
+        // Keep provider overrides and shell settings out of the readable recipe.
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",
           "model_providers",
+          "shell_environment_policy",
         ]) {
           const value = workerRuntimeConfig[key];
           if (

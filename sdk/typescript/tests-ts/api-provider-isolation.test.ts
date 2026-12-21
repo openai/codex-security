@@ -1281,6 +1281,7 @@ test.each([
         ? {
             openai_base_url: endpoint,
             chatgpt_base_url: "https://account.example.test",
+            shell_environment_policy: { exclude: ["SYNTHETIC_PRIVATE_*"] },
           }
         : {
             ...(probe && {
@@ -1440,6 +1441,9 @@ test.each([
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
     expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    expect(JSON.stringify(registration!["recipe"])).not.toContain(
+      "SYNTHETIC_PRIVATE_*",
+    );
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],
