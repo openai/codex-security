@@ -2402,7 +2402,8 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 The `publish` commands and `import sonar` reject conflicting values for
 single-value options. For example, combining `--dry-run` with `--no-dry-run`
 stops the command before publication. You can still repeat selectors such as
-`--finding-id` when publishing a scan to Linear.
+`--finding-id` when publishing a scan to Linear. Only boolean flags accept
+a `--no-` prefix.
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
 takes a checkout path. Supply a stable `--source-key` on every run. Choose a
