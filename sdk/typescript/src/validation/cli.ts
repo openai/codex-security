@@ -249,7 +249,8 @@ export async function runInvestigation(
       model: options.model,
       effort: options.effort,
       codex: options.codex,
-      cyberAccessProgram: options.cyberAccessProgram,
+      cyberAccessProgram:
+        options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
     };
     const destination = dependencyReportDestination(
       cwd,
