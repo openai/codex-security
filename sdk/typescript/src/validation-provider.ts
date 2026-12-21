@@ -1,11 +1,12 @@
 import { z } from "zod";
+import { continuumObservations } from "./continuum-validation-evidence.js";
 import {
   VALIDATION_DISPOSITIONS,
   type ValidationDisposition,
 } from "./finding-store.js";
 import { errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
-import { asRecord } from "./record.js";
+import { isRecord } from "./record.js";
 
 const nonblank = z.string().trim().min(1);
 export const validationResponseSchema = z.strictObject({
@@ -221,48 +222,79 @@ export function supplementalValidationStatus(
     : "complete";
 }
 
-function checkedAssessment(
-  provider: ValidationProvider,
-  finding: string | object,
-  reply: unknown,
-): ValidationProviderAssessment {
-  if (!providerAssessment.validate(reply))
-    return unavailableAssessment(
-      provider,
-      "Invalid validation provider assessment.",
-    );
-  const occurrenceId = validationText(asRecord(finding)?.["occurrenceId"]);
-  if (reply.record && occurrenceId && reply.record.itemId !== occurrenceId)
-    return unavailableAssessment(
-      provider,
-      "Validation provider returned a different occurrence.",
-    );
-  if (
-    reply.record?.disposition &&
-    reply.record.disposition !== reply.disposition
-  )
-    return unavailableAssessment(
-      provider,
-      "Inconsistent validation provider dispositions.",
-    );
-  // Continuum attaches retry evidence to the original record in a WeakMap.
-  return reply;
+function snapshotInput(finding: string | object) {
+  try {
+    if (typeof finding === "string") return { input: finding };
+    if (isRecord(finding))
+      return {
+        occurrenceId: validationText(finding["occurrenceId"]),
+        input: structuredClone(finding),
+      };
+  } catch {
+    // A clone error can include the submitted value in its message.
+  }
 }
 
-export async function assessFinding(
+const invalidInput = "Cannot copy finding for the validation provider.";
+
+function checkedAssessment(
   provider: ValidationProvider,
-  finding: string | object,
+  occurrenceId: string | undefined,
+  original: ValidationProviderAssessment | undefined,
+): ValidationProviderAssessment {
+  const invalid = "Invalid validation provider assessment.";
+  try {
+    const reply: unknown = structuredClone(original);
+    if (!providerAssessment.validate(reply))
+      return unavailableAssessment(provider, invalid);
+    if (reply.record && occurrenceId && reply.record.itemId !== occurrenceId)
+      return unavailableAssessment(
+        provider,
+        "Validation provider returned a different occurrence.",
+      );
+    if (
+      reply.record?.disposition &&
+      reply.record.disposition !== reply.disposition
+    )
+      return unavailableAssessment(
+        provider,
+        "Inconsistent validation provider dispositions.",
+      );
+    // Keep private Continuum retry evidence associated with the detached record.
+    if (reply.record && original?.record) {
+      const observation = continuumObservations.get(original.record);
+      if (observation)
+        continuumObservations.set(reply.record, structuredClone(observation));
+    }
+    return reply;
+  } catch {
+    return unavailableAssessment(provider, invalid);
+  }
+}
+
+async function assessOne(
+  provider: ValidationProvider,
+  request: ReturnType<typeof snapshotInput>,
   context: ValidationProviderContext,
 ) {
+  if (!request) return unavailableAssessment(provider, invalidInput);
   try {
     return checkedAssessment(
       provider,
-      finding,
-      await provider.validate(finding as ValidationInput, context),
+      request.occurrenceId,
+      await provider.validate(request.input, { ...context }),
     );
   } catch (error) {
     return unavailableAssessment(provider, error);
   }
+}
+
+export function assessFinding(
+  provider: ValidationProvider,
+  finding: string | object,
+  context: ValidationProviderContext,
+) {
+  return assessOne(provider, snapshotInput(finding), context);
 }
 
 /** Keep failures local to the failed call, including single-item providers. */
@@ -271,24 +303,28 @@ export async function assessBatch(
   findings: readonly ValidationInput[],
   context: ValidationProviderContext,
 ) {
+  // Capture the complete order and identities before the first callback.
+  const requests = findings.map(snapshotInput);
   if (!provider.validateBatch)
     return Promise.all(
-      findings.map((item) => assessFinding(provider, item, context)),
+      requests.map((request) => assessOne(provider, request, context)),
     );
   try {
-    const replies: unknown = await provider.validateBatch(
-      [...findings],
-      context,
+    if (!requests.every((request) => request !== undefined))
+      throw new Error(invalidInput);
+    const replies = await provider.validateBatch(
+      requests.map(({ input }) => input),
+      { ...context },
     );
-    if (!Array.isArray(replies) || replies.length !== findings.length)
+    if (!Array.isArray(replies) || replies.length !== requests.length)
       throw new Error(
         "Validation provider must return one assessment per finding.",
       );
-    return findings.map((finding, index) =>
-      checkedAssessment(provider, finding, replies[index]),
+    return requests.map(({ occurrenceId }, index) =>
+      checkedAssessment(provider, occurrenceId, replies[index]),
     );
   } catch (error) {
-    return findings.map(() => unavailableAssessment(provider, error));
+    return requests.map(() => unavailableAssessment(provider, error));
   }
 }
 
