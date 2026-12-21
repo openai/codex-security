@@ -5,7 +5,6 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { canonicalJson, isRecord } from "./record.js";
-import { errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import {
   messageText,
@@ -16,6 +15,7 @@ import {
 } from "./native-json-findings.js";
 import {
   array,
+  exclusionReason,
   scannerJsonReader,
   record,
   requiredText,
@@ -123,7 +123,7 @@ function projectOpenGrepResults(
     output.excluded.push({
       position,
       source_finding_id: id,
-      reason: errorMessage(error),
+      reason: exclusionReason(error),
     });
   }
   const measureSource = (source: unknown, extraBytes = 0) =>
@@ -186,7 +186,7 @@ function projectOpenGrepResults(
         retainedBytes += withTrace(trace, bytes) - bytes + 1;
         smallestProjectionBytes = Math.min(smallestProjectionBytes, bytes);
       } catch (error) {
-        failures.set(trace, errorMessage(error));
+        failures.set(trace, exclusionReason(error));
       }
     }
     // Reserve every standalone trace, then admit raw-only siblings in canonical
@@ -200,7 +200,7 @@ function projectOpenGrepResults(
           groupBytes = withTrace(trace, groupBytes + 1);
           return true;
         } catch (error) {
-          const overflow = errorMessage(error);
+          const overflow = exclusionReason(error);
           if (reason !== overflow)
             reason = `${overflow} This trace also fails standalone validation. ${reason}`;
         }

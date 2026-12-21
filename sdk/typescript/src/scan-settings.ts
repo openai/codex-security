@@ -25,16 +25,24 @@ export const SCAN_SEVERITIES = [
 export const FailureSeveritySchema = z.enum(REPORTABLE_SEVERITIES);
 export type FailureSeverity = z.infer<typeof FailureSeveritySchema>;
 
+export type ReportableFinding = Finding & {
+  severity: { level: FailureSeverity };
+};
+
+export function isReportableFinding(
+  finding: Finding,
+): finding is ReportableFinding {
+  return FailureSeveritySchema.validate(finding.severity.level);
+}
+
 export { DEEP_SCAN_SETTINGS } from "./deep-scan-defaults.js";
 
 const positiveIntegerError = "must be a positive integer";
 const positiveInteger = z
-  .number({ error: positiveIntegerError })
   .int({ error: positiveIntegerError })
   .positive({ error: positiveIntegerError });
 const nonnegativeIntegerError = "must be a non-negative integer";
 const nonnegativeInteger = z
-  .number({ error: nonnegativeIntegerError })
   .int({ error: nonnegativeIntegerError })
   .nonnegative({ error: nonnegativeIntegerError });
 const maximumHours = 96;
