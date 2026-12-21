@@ -781,8 +781,9 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   assert.equal(unlinked.summary.new, 1);
   assert.equal(unlinked.summary.not_observed, 1);
   db.prepare(
-    `INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at)
-     VALUES('a1','closed','already_fixed',?),('b1','closed','false_positive',?)`,
+    `INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+     VALUES('a1','closed','already_fixed',NULL,?),
+           ('b1','closed','false_positive','Input is validated before use.',?)`,
   ).run(now, now);
   linkAfter("b1", "c1");
   const linked = compare();
