@@ -5,11 +5,49 @@ import { join } from "node:path";
 import test from "node:test";
 import { trials } from "./experiment.mjs";
 import { evaluate, grade } from "./grade.mjs";
+import { layoutDockerfile, layoutPrompt } from "./fixtures/proposal/index.mjs";
 
 const tasks = JSON.parse(
   await readFile(join(import.meta.dirname, "tasks.json"), "utf8"),
 );
 const entries = trials(tasks, { previous: "[previous]", current: "[current]" });
+
+test("layout trials reveal the source and accept only file placement decisions", async () => {
+  const prompt = await layoutPrompt("[workflow]");
+  assert.match(prompt, /\[workflow\]/);
+  assert.match(prompt, /FROM base AS source/);
+  assert.doesNotMatch(prompt, /AS missing|AS packed|AS split|probe\.sh|hola/);
+  const answer = {
+    app: [["dict", "es", "NOTICE"], ["say.sh"]],
+    dev: [["diagnose.sh"]],
+  };
+  assert.deepEqual(layoutDockerfile(answer).trim().split("\n"), [
+    "FROM base AS app",
+    "COPY --chmod=644 dict es NOTICE /",
+    "COPY --chmod=644 say.sh /",
+    "FROM app AS dev",
+    "COPY --chmod=644 diagnose.sh /",
+    "FROM app AS production",
+  ]);
+  // Missing optional files are a behavioral decision for the CLI to test.
+  assert.doesNotThrow(() =>
+    layoutDockerfile({ ...answer, app: [["NOTICE", "say.sh"]] }),
+  );
+  for (const bad of [
+    null,
+    {},
+    { ...answer, checks: [] },
+    { ...answer, dev: [] },
+    { ...answer, app: [["dict", "say.sh"]] },
+    { ...answer, app: [["NOTICE"]] },
+    { ...answer, dev: [["es", "diagnose.sh"]] },
+    { ...answer, dev: ["diagnose.sh"] },
+    ...["../secret", "*", "probe.sh", "dict /\nRUN false", ["dict"]].map(
+      (file) => ({ ...answer, app: [["NOTICE", "say.sh", file]] }),
+    ),
+  ])
+    assert.throws(() => layoutDockerfile(bad));
+});
 
 test("three paired arms rotate recipes across repeats without exposing IDs", () => {
   assert.equal(entries.length, 45);

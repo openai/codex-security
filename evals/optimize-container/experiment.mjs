@@ -63,7 +63,7 @@ export function trials(tasks, instructions) {
 async function prepare(out, baseline) {
   assert(
     out && baseline,
-    "Usage: node evals/optimize-container/experiment.mjs NEW_DIRECTORY BASELINE_DIRECTORY",
+    "Usage: node evals/optimize-container/experiment.mjs NEW_DIRECTORY (layout | BASELINE_DIRECTORY)",
   );
   const text = (path) => readFile(path, "utf8");
   const tasks = JSON.parse(await text(join(import.meta.dirname, "tasks.json")));
@@ -73,21 +73,28 @@ async function prepare(out, baseline) {
       entry.trim(),
       workflow.trim(),
     ].join("\n\n");
-  const instructions = {
-    previous: skill(
+  const current = skill(
+    await text(plugin),
+    execFileSync(process.execPath, [cli, "optimize-container", "--skill"], {
+      encoding: "utf8",
+    }),
+  );
+  let entries;
+  if (baseline === "layout") {
+    const { layoutPrompt } = await import("./fixtures/proposal/index.mjs");
+    const prompt = await layoutPrompt(current);
+    const digest = createHash("sha256").update(prompt).digest("hex");
+    entries = [{ slot: "01", task: "layout", digest, prompt }];
+  } else {
+    const previous = skill(
       await text(join(baseline, "plugin-v1.md")),
       await text(join(baseline, "workflow-v1.md")),
-    ),
-    current: skill(
-      await text(plugin),
-      execFileSync(process.execPath, [cli, "optimize-container", "--skill"], {
-        encoding: "utf8",
-      }),
-    ),
-  };
+    );
+    entries = trials(tasks, { previous, current });
+  }
   await mkdir(out, { mode: 0o700 });
   const manifest = [];
-  for (const { prompt, ...entry } of trials(tasks, instructions)) {
+  for (const { prompt, ...entry } of entries) {
     const dir = join(out, entry.slot);
     await mkdir(dir);
     await writeFile(join(dir, "prompt.txt"), prompt);

@@ -17,6 +17,8 @@ Run only on explicit request. For a demo, run `codex-security optimize-container
 
 ## Build and repair
 
+Use one agent for the Dockerfile and proposed tests. Keep the acceptance decision with the CLI. The operator or trusted harness controls the original, allowed builds, representative change, host configuration, reserved tests and final plan. Keep the reserved inputs outside the agent's workspace. No model vote is needed.
+
 - First separate compilation and build dependencies from runtime using multi-stage builds. Preserve configuration, file ownership, entrypoint, arguments, signals, volumes, certificates, locale data, licensing notices and package metadata. Make state paths writable by a dedicated numeric UID/GID at build time. Use it as the default USER on both app and dev targets. Derive the dev target from the same application payload and include /bin/sh. Keep production as the default target.
 - Where available, profile file opens and subprocesses on a disposable diagnostic build during startup and the training workload. Use observations to propose changes, never as a complete allowlist. Preserve late-loaded modules and symbols required for diagnostics. Try a smaller compatible runtime next. Rebuild native dependencies when changing libc. Only try scratch after checking linkage, loader, DNS, timezone and certificate requirements.
 - Build each pair with docker build --target and --iidfile. Keep revisions, target names and IDs together. Run the comparison below. Examine failed checks and compare file access with the original to restore missing dependencies or revert the last change. Rebuild and repeat up to three repair rounds. Preserve prior results. Do not weaken tests, override the runtime user, mount application code or add runtime hardening flags.
@@ -78,7 +80,13 @@ Both targets must have matching non-root USER settings and pass the workload. Th
 
 ### Independent checks and rebuilds
 
-For example, exercise two languages and measure the cost of a version change with one plan.
+Use inline `candidates` for exploratory runs. For the final handoff, have the operator or harness review the recipes, build them and record the approved local IDs as an array in a regular file beside the plan, for example `proposal.json`.
+
+```json
+[{ "app": "sha256:…", "dev": "sha256:…", "updatedApp": "sha256:…" }]
+```
+
+In the reviewer-owned plan, replace `candidates` with `proposal` and supply at least one reserved workload. The proposal accepts only the candidate array. Use a filename without directories or links. For several services use one file per service. For example, exercise two languages and measure the cost of a version change.
 
 ```json
 {
@@ -91,9 +99,7 @@ For example, exercise two languages and measure the cost of a version change wit
   "validation": [
     { "probe": "sha256:…", "args": ["es"], "checks": ["greeting"] }
   ],
-  "candidates": [
-    { "app": "sha256:…", "dev": "sha256:…", "updatedApp": "sha256:…" }
-  ]
+  "proposal": "proposal.json"
 }
 ```
 
@@ -112,7 +118,7 @@ If other images will remain installed on the same host, add an optional top-leve
 
 For a coordinated change, use a top-level `services` array of complete plans and a `configurations` array of choices. For two services, `"configurations": [[0,0],[1,1],[null,0]]` tests both first candidates, both second candidates, then keeping the first original and changing only the second service. A row contains one zero-based index or `null` per service. List every combination you want considered. Set `coInstalled` once at the top level for images that stay on the host. Provide rebuilds for every service or none.
 
-Only the top-level `selected.indexes` recommends a deployment. The helper recomputes shared storage across all chosen images. `pairBytes` counts both targets above retained peers. `rollbackBytes` also includes the originals until they can be removed. Review this temporary footprint against available capacity. The cold production comparison counts shared layers once. With rebuilds it prices the updated set over the cached production set. Without rebuilds it assumes independent changes to each service's last nonempty layer. Each workload runs in isolation. Test inter-service behavior separately.
+Only the top-level `selected.indexes` recommends a deployment. Try one common development tools layer below each service's dependencies, then copy frequently edited code last. The helper recomputes shared storage across all chosen images. `pairBytes` counts both targets above retained peers. `rollbackBytes` also includes the originals until they can be removed. Review this temporary footprint against available capacity. The cold production comparison counts shared layers once. With rebuilds it prices the updated set over the cached production set. Without rebuilds it assumes independent changes to each service's last nonempty layer. Each workload runs in isolation. Test inter-service behavior separately.
 
 If either saving is unknown or negative, or the app has no positive savings, inspect `savings.blockers`. A compatible pair can be ineligible. A failed baseline or no qualifying candidate exits nonzero.
 

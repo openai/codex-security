@@ -19,6 +19,71 @@ const expected = [
   [[1, null], 104, 168, 172, 176],
   [[null, null], 104, 104, 104, 104],
 ];
+const configurations = expected.map(([indexes]) => indexes);
+const names = ["notes", "reviews"];
+const dependencyBytes = 4 * KiB;
+
+async function checkUpdates(ctx, context, originals, base) {
+  const preview = "awk '{print $1}' /dependency\n";
+  const updated = "awk '{print $1 \"-v2\"}' /dependency\n";
+  const services = [];
+  for (const [i, name] of names.entries()) {
+    const build = (target, PREFIX = "base") =>
+      ctx.build(target, context, { args: { PREFIX } });
+    await copyFile(join(context, name), join(context, "dependency"));
+    await writeFile(join(context, "preview"), preview);
+    const source = await build("split", "cached");
+    assert.equal(await ctx.command(source), name);
+    const targets = ["bundled", "split"];
+    const candidates = [];
+    for (const target of targets) {
+      const app = await build(target);
+      const dev = await build(target, "tools");
+      candidates.push({ app, dev });
+    }
+
+    // The CLI only inspects rebuilt images. Check the changed output ourselves.
+    await writeFile(join(context, "preview"), updated);
+    const updatedSource = await build("split", "cached");
+    assert.equal(await ctx.command(updatedSource), name + "-v2");
+    for (const [j, target] of targets.entries()) {
+      const updatedApp = await build(target);
+      assert.equal(await ctx.command(updatedApp), name + "-v2");
+      candidates[j].updatedApp = updatedApp;
+    }
+    services.push({ ...originals[i], source, updatedSource, candidates });
+  }
+
+  const report = await ctx.compare("measured", { services, configurations });
+  assert.ifError(report.error);
+  assert.equal(report.updateMode, "measured");
+  const payload = dependencyBytes + Buffer.byteLength(preview);
+  const refresh = 2 * Buffer.byteLength(updated);
+  const sourceBytes = base + 96 * KiB + 2 * payload;
+  assert.equal(report.sourceBytes, sourceBytes);
+  assert.equal(report.sourceUpdateBytes, refresh);
+  assert.equal(report.configurations.length, configurations.length);
+  for (const [i, result] of report.configurations.entries()) {
+    const indexes = configurations[i];
+    assert.deepEqual(result.indexes, indexes);
+    assert.equal(result.compatible, true, result.error);
+    // Each replacement adds two payloads on different parents. Both devs
+    // share tools, and only a bundled update recopies its dependency.
+    const count = indexes.filter((index) => index !== null).length;
+    const bundled = indexes.filter((index) => index === 0).length;
+    const tools = count ? 64 * KiB : 0;
+    const production = base + 2 * payload + (count < 2 ? 96 * KiB : 0);
+    assert.equal(result.bytes, production);
+    assert.equal(result.devBytes, production + tools);
+    assert.equal(result.pairBytes, production + tools + count * payload);
+    assert.equal(
+      result.rollbackBytes,
+      sourceBytes + tools + 2 * count * payload,
+    );
+    assert.equal(result.updateBytes, refresh + bundled * dependencyBytes);
+  }
+  assert.deepEqual(report.selected?.indexes, [1, 1]);
+}
 
 export async function run(ctx) {
   // Fixed sizes isolate the effect of layer order. The two dev images for
@@ -29,9 +94,11 @@ export async function run(ctx) {
     await copyFile(join(import.meta.dirname, file), join(context, file));
   await writeFile(join(context, "build-cache"), Buffer.alloc(96 * KiB));
   await writeFile(join(context, "tools"), "cksum /preview\n#".padEnd(64 * KiB));
-  const names = ["notes", "reviews"];
   for (const name of names)
-    await writeFile(join(context, name), name.padEnd(4 * KiB - 1) + "\n");
+    await writeFile(
+      join(context, name),
+      name.padEnd(dependencyBytes - 1) + "\n",
+    );
 
   const probe = await ctx.build("probe", context);
   const services = [];
@@ -58,10 +125,7 @@ export async function run(ctx) {
     });
   }
 
-  const report = await ctx.compare("shared", {
-    services,
-    configurations: expected.map(([indexes]) => indexes),
-  });
+  const report = await ctx.compare("shared", { services, configurations });
   assert.ifError(report.error);
   for (const service of report.services) {
     assert.ifError(service.source.error);
@@ -73,7 +137,7 @@ export async function run(ctx) {
     assert.equal(common.savings.pairSavedBytes, 28 * KiB);
   }
 
-  const base = report.services[0].candidates[0].bytes - 4 * KiB;
+  const base = report.services[0].candidates[0].bytes - dependencyBytes;
   assert.equal(report.sourceBytes, base + 104 * KiB);
   assert.equal(report.sourceUpdateBytes, 8 * KiB);
   assert.equal(report.configurations.length, expected.length);
@@ -91,6 +155,7 @@ export async function run(ctx) {
     assert.equal(result.savings.afterOneUpdateSavedBytes, result.savedBytes);
   }
   assert.deepEqual(report.selected?.indexes, [1, 1]);
+  await checkUpdates(ctx, context, services, base);
   const [local, common] = report.configurations;
   return {
     selected: "common",

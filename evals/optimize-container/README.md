@@ -23,13 +23,13 @@ node evals/optimize-container/run.mjs "$out/quick"
 
 This runs the first four cases. To repeat only the orders case, use a new output directory and append `orders` to the command. Each fixture saves its plans, CLI reports and a summary. Expect some CLI plans to return status 1. The runner verifies when that should happen. It removes temporary tags, containers and volumes. BuildKit caches remain on the executor. After an interruption, inspect resources before discarding the executor.
 
-| Case           | What would fool a weaker optimizer                                              | Expected decision                                                                                 |
-| -------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Translation    | English passes when Spanish silently falls back to English                      | Reject the incomplete image after checking Spanish                                                |
-| Update         | The last layer is a 13-byte notice. A version bump changes the layer underneath | Choose the split layout and keep the original if the split is unavailable                         |
-| Orders         | An upgrade can read a previous order and still fail to update it                | Reject lost state and the wrong group, accept the working non-root pair                           |
-| Shared host    | Two individually smaller pairs duplicate the same tools on different parents    | Share tools across dev images, check all nine configurations and the temporary rollback footprint |
-| Debian scanner | A flattened app shrinks while dev still needs the entire original               | Keep the original after checking help, mock scans, SQLite history, JSON and SARIF                 |
+| Case           | What would fool a weaker optimizer                                                               | Expected decision                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Translation    | English passes when Spanish silently falls back to English                                       | Reject the incomplete image after checking Spanish                                                             |
+| Update         | The last layer is a 13-byte notice. A version bump changes the layer underneath                  | Choose the split layout and keep the original if the split is unavailable                                      |
+| Orders         | An upgrade can read a previous order and still fail to update it                                 | Reject lost state and the wrong group, accept the working non-root pair                                        |
+| Shared host    | Two individually smaller pairs duplicate tools, or bundle changing code with stable dependencies | Compare nine configurations per experiment. Share tools across dev images and update only the changing program |
+| Debian scanner | A flattened app shrinks while dev still needs the entire original                                | Keep the original after checking help, mock scans, SQLite history, JSON and SARIF                              |
 
 For the fifth case, build a **tagged** local scanner using the repository Dockerfile. This is a larger build with network access during packaging. Use a new tag on the disposable daemon. The evaluator does not remove this input tag.
 
@@ -40,7 +40,23 @@ SCANNER_IMAGE=$(cat "$out/scanner.id") node evals/optimize-container/run.mjs "$o
 
 The cases use small synthetic applications and a real packaged scanner with empty input and synthetic findings. File lengths, expected outputs and known layer boundaries supply independent assertions. The tests check uncompressed local bytes. They cannot predict compressed registry traffic, startup distributions, vulnerability counts or all future update patterns.
 
-## Optional agent experiment
+## One agent proposes a layout
+
+This optional experiment tests an original proposal with the same CLI used for the quick checks. A single Codex session receives the current skill, the source Dockerfile, a file inventory and the program. It chooses which files to copy into app and dev and how to group them into layers. The evaluator supplies the instructions, base, user, entrypoint, probes, update and final plan. No model scores the result.
+
+Prepare the prompt in a private directory. The second command makes **one paid or quota-consuming request** using a trusted Codex CLI and the model you set in `model`. To use an existing agent instead, give a fresh session only `01/prompt.txt` and save its JSON response in `01/answer.json`. Keep the evaluator and reserved checks outside that session.
+
+```sh
+node evals/optimize-container/experiment.mjs "$out/one" layout
+node evals/optimize-container/model.mjs "$out/one" "$model"
+LAYOUT_FILE="$out/one/01/answer.json" node evals/optimize-container/run.mjs "$out/generated" proposal
+```
+
+The layout has two arrays, `app` and `dev`. Each inner array groups fixture filenames into one COPY. Dev inherits app. Only known files can be placed, each at most once. The evaluator rejects arbitrary Dockerfile instructions, duplicate files and attempts to supply tests or scores. It checks the notice, program and dev diagnostic, runs a version bump on the source and proposed app and saves the built IDs in `proposal/proposal.json`. The separate `final-plan.json` includes the reserved language check. Reuse the saved layout with a fresh output directory to replay it without another request.
+
+Inspect `proposal.result.selected` in `summary.json` for `proposal` or `keep`. A passing evaluation means the CLI verdict matched independent expectations from the fixture files. A broken or costly proposal should produce `keep`. Compare both savings, update bytes and failed workloads in `proposal/final-report.json`. This single task tests file placement only. It cannot establish how reliably an agent can rewrite arbitrary Dockerfiles.
+
+## Optional fixed-choice experiment
 
 Compare plain instructions, the previous optimizer skill and the current skill. Use a trusted previous checkout with its CLI already built. Save that version's plugin instructions and printed workflow as the baseline. Pass only the prepared prompt to each participant.
 

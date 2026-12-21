@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { readPlan } from "../bin/optimize-container/run.mjs";
 import {
   parseProbe,
   checkIdentity,
@@ -155,6 +156,92 @@ test("validation workloads cannot replace the targets or weaken state checks", (
     () => compare({ ...plan, validation: [{ ...extra, exitCode: 1 }] }),
     /exitCode/,
   );
+});
+
+test("proposals supply only candidate IDs to the reviewer's validation plan", async () => {
+  await using dir = await scopedTemporaryDirectory("review-");
+  const path = join(dir.path, "plan.json");
+  const id = "sha256:" + "2".repeat(64);
+  const pair = { app: id, dev: id };
+  const checks = { probe: id, checks: ["ok"] };
+  const plan = {
+    source: id,
+    ...checks,
+    validation: [{ ...checks, args: ["es"] }],
+  };
+  const proposal = "first proposal.json";
+  const file = join(dir.path, proposal);
+  const save = (value: unknown) => writeFile(path, JSON.stringify(value));
+  await save({ ...plan, proposal });
+  await writeFile(file, JSON.stringify([pair]));
+  assert.deepEqual(readPlan(path), { ...plan, candidates: [pair] });
+
+  const second = [{ ...pair, dev: "sha256:" + "3".repeat(64) }];
+  if (process.platform !== "win32") {
+    await using checkout = await scopedTemporaryDirectory("alias-");
+    const alias = join(checkout.path, "plan.json");
+    await symlink(path, alias);
+    await writeFile(join(checkout.path, proposal), JSON.stringify(second));
+    assert.deepEqual(readPlan(alias), { ...plan, candidates: [pair] });
+  }
+  await writeFile(join(dir.path, "second.json"), JSON.stringify(second));
+  const configurations = [
+    [0, 0],
+    [null, 0],
+  ];
+  await save({
+    services: [
+      { ...plan, proposal },
+      { ...plan, proposal: "second.json" },
+    ],
+    configurations,
+  });
+  assert.deepEqual(readPlan(path), {
+    services: [
+      { ...plan, candidates: [pair] },
+      { ...plan, candidates: second },
+    ],
+    configurations,
+  });
+  for (const key of [
+    "source",
+    "probe",
+    "checks",
+    "validation",
+    "coInstalled",
+    "selected",
+  ]) {
+    await writeFile(file, JSON.stringify([{ ...pair, [key]: [] }]));
+    assert.throws(() => compare(readPlan(path)), /only app and dev/);
+  }
+  await writeFile(file, JSON.stringify({ ...plan, candidates: [pair] }));
+  assert.throws(() => compare(readPlan(path)), /one to five/);
+});
+
+test("proposal plans require a reserved workload and an unambiguous local file", async () => {
+  await using dir = await scopedTemporaryDirectory("proposal-");
+  const path = join(dir.path, "plan.json");
+  const plan = { proposal: "pair.json", validation: [{}] };
+  const reject = async (fields: object, message: RegExp) => {
+    await writeFile(path, JSON.stringify({ ...plan, ...fields }));
+    assert.throws(() => readPlan(path), message);
+  };
+  for (const validation of [undefined, [], "x"])
+    await reject({ validation }, /reserved validation/);
+  await reject({ candidates: [] }, /either proposal or candidates/);
+  for (const proposal of ["../pair.json", "C:\\pair.json", "C:pair.json", null])
+    await reject({ proposal }, /filename/);
+  await reject({}, /regular proposal/);
+  if (process.platform !== "win32") {
+    await symlink(path, join(dir.path, "link.json"));
+    await reject({ proposal: "link.json" }, /regular proposal/);
+  }
+  await writeFile(join(dir.path, "pair.json"), "{");
+  await reject({}, /proposal as JSON/);
+  const result = cli("--plan", path);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /proposal as JSON/);
+  assert.equal(result.stdout, "");
 });
 
 test("rebuild costs require a complete set of immutable IDs", () => {

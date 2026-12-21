@@ -28,7 +28,7 @@ export async function withDocker(planPath, action) {
   if (planPath) {
     roots.push(
       dirname(resolve(planPath)),
-      dirname(realpathSync(planPath)),
+      dirname(realpathSync.native(planPath)),
       ...(await gitProtectionRoots(planPath)),
     );
   }

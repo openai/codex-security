@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -9,24 +10,35 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { layoutDockerfile } from "./fixtures/proposal/index.mjs";
 
 const [out, model] = process.argv.slice(2);
 assert(out, "Usage: node evals/optimize-container/model.mjs OUT [MODEL]");
 const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
-const schema = {
-  type: "object",
-  properties: { choice: { type: "string" }, reason: { type: "string" } },
-  required: ["choice", "reason"],
-  additionalProperties: false,
+const layers = {
+  type: "array",
+  items: { type: "array", items: { type: "string" } },
 };
 const json = (value) => JSON.stringify(value, null, 2) + "\n";
 
-function run(cwd, input, record) {
+function run(cwd, input, record, task) {
   // Only the prompt goes to stdin. Keep the answer key and other trials
   // outside the working directory, including when resuming a partial run.
   const schemaPath = join(cwd, "schema.json");
   const reply = join(cwd, "reply.json");
-  writeFileSync(schemaPath, json(schema));
+  const properties =
+    task === "layout"
+      ? { app: layers, dev: layers }
+      : { choice: { type: "string" }, reason: { type: "string" } };
+  writeFileSync(
+    schemaPath,
+    json({
+      type: "object",
+      properties,
+      required: Object.keys(properties),
+      additionalProperties: false,
+    }),
+  );
   const args = [
     "exec",
     "--ephemeral",
@@ -85,6 +97,10 @@ function run(cwd, input, record) {
   const text = existsSync(reply) ? readFileSync(reply, "utf8") : "";
   try {
     const answer = JSON.parse(text);
+    if (task === "layout") {
+      layoutDockerfile(answer);
+      return answer;
+    }
     if (
       typeof answer?.choice === "string" &&
       /^[A-Z]$/.test(answer.choice) &&
@@ -99,17 +115,23 @@ function run(cwd, input, record) {
   record.error = "Invalid answer";
 }
 
-for (const { slot } of manifest) {
+for (const { slot, task, digest } of manifest) {
   assert(typeof slot === "string" && /^\d+$/.test(slot), "Invalid trial slot");
   const dir = join(out, slot);
   const path = join(dir, "answer.json");
   if (existsSync(path)) continue;
-  const prompt = readFileSync(join(dir, "prompt.txt"), "utf8");
+  const prompt = readFileSync(join(dir, "prompt.txt"));
+  if (digest !== undefined)
+    assert.equal(
+      createHash("sha256").update(prompt).digest("hex"),
+      digest,
+      "Modified prompt in " + slot,
+    );
   const cwd = mkdtempSync(join(tmpdir(), "optimizer-model-"));
   const record = { model: model ?? "default", usage: null, error: null };
   const start = Date.now();
   try {
-    const answer = run(cwd, prompt, record);
+    const answer = run(cwd, prompt, record, task);
     if (answer) writeFileSync(path, json(answer), { flag: "wx" });
     else process.exitCode = 1;
   } catch (error) {

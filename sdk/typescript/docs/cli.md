@@ -4375,7 +4375,7 @@ for deployment and source-build instructions.
 
 ## Optimize a container image
 
-Run `codex-security optimize-container --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
+Run `codex-security optimize-container --skill` to print the workflow. One Codex agent proposes a Dockerfile and tests. A trusted operator or harness reviews and builds the recipes. The CLI compares those builds and selects a winner. It does not start a model, edit your application, deploy to production or scan for vulnerabilities.
 
 To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running.
 
@@ -4384,6 +4384,8 @@ The default plan tests a service. Use `"mode": "command"` for short-lived CLI or
 Both app and dev run the workload with matching non-root numeric user and primary group IDs. Each named `checks` result must be boolean true. Move deterministic strings to `observations`. Stateful plans require `stateRead` and `stateWrite` checks. Review the full plan examples and probe contract with `--skill`.
 
 For independent final checks, add a `validation` array to the plan. For example, a second command workload can use `"validation": [{"probe":"sha256:…","args":["es"],"checks":["greeting"]}]`. Each workload needs a probe and checks. It can override args, env and command exit code. Observations default to an empty list. The original and each qualifying app/dev pair must pass all workloads on the same image IDs with independent volumes. A trusted reviewer should reserve cases until the candidate is frozen.
+
+To separate a proposal from its evaluation, replace a service's inline `candidates` with `"proposal": "proposal.json"` and include at least one `validation` workload. Save only the array of approved local IDs, for example `[{"app":"sha256:…","dev":"sha256:…"}]`, in that regular file beside the resolved plan. Use a filename without directory components or symlinks. Only `app`, `dev` and optional `updatedApp` are accepted per pair. The reviewer controls the plan, including probes, original IDs, rebuilds and host assumptions. Keep the plan and reserved workloads outside the proposer's control. The CLI cannot establish the independence of the tests or the provenance of a build.
 
 Reports distinguish `compatible` from `selected`. Selection requires a smaller app and no increase in either the combined app/dev footprint (shared layers counted once against one original) or production bytes including one update. Both costs must be known. The winner maximizes the lower of these two savings. See `savings.blockers` on compatible pairs and the tie rules in `--skill`. A failed baseline or no qualifying pair returns status 1.
 

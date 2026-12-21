@@ -19,9 +19,15 @@ const [output, ...requests] = process.argv.slice(2);
 const quick = ["translation", "orders", "shared"];
 const cases = requests.length ? requests : quick;
 assert(
-  output && cases.every((name) => [...quick, "scanner"].includes(name)),
-  "Usage: node evals/optimize-container/run.mjs NEW_DIRECTORY [translation orders shared scanner]",
+  output &&
+    cases.every((name) => [...quick, "scanner", "proposal"].includes(name)),
+  "Usage: node evals/optimize-container/run.mjs NEW_DIRECTORY [translation orders shared scanner proposal]",
 );
+if (cases.includes("proposal"))
+  assert(
+    process.env.LAYOUT_FILE,
+    "Set LAYOUT_FILE to the proposed JSON layout",
+  );
 const root = resolve(output);
 const scanner = process.env.SCANNER_IMAGE;
 if (cases.includes("scanner"))
@@ -78,11 +84,15 @@ for (const name of cases) {
       tags.push(tag);
       return docker("image", "inspect", "--format", "{{.Id}}", tag);
     },
-    async command(id, ...args) {
+    command(id, ...args) {
+      return this.execute(id, args);
+    },
+    async execute(id, args, entrypoint) {
       const cid = await docker(
         "create",
         "--pull=never",
         "--network=none",
+        ...(entrypoint ? ["--entrypoint", entrypoint] : []),
         id,
         ...args,
       );

@@ -8,7 +8,7 @@ const spanishBytes = 4096;
 const notice = "Test fixture\n";
 const diagnostic = "exec /bin/sh /say.sh version\n";
 
-async function build(ctx) {
+export async function prepare(ctx) {
   const dir = join(ctx.dir, "build");
   await mkdir(dir);
   for (const file of ["Dockerfile", "probe.sh", "say.sh"])
@@ -19,7 +19,20 @@ async function build(ctx) {
   await writeFile(join(dir, "build-cache"), Buffer.alloc(cacheBytes, "z"));
   await writeFile(join(dir, "NOTICE"), notice);
   await writeFile(join(dir, "diagnose.sh"), diagnostic);
+  return {
+    dir,
+    programBytes: Buffer.byteLength(program),
+    async update() {
+      await writeFile(
+        join(dir, "say.sh"),
+        program.replace("printf v1", "printf v2"),
+      );
+    },
+  };
+}
 
+async function build(ctx) {
+  const { dir, programBytes, update } = await prepare(ctx);
   const targets = ["source", "missing", "packed", "split"];
   const ids = {};
   for (const target of targets) {
@@ -32,17 +45,14 @@ async function build(ctx) {
     ids[lang] = await ctx.build("probe", dir, { args: { EXPECTED } });
 
   // Apply exactly the same application change to all four layouts.
-  await writeFile(
-    join(dir, "say.sh"),
-    program.replace("printf v1", "printf v2"),
-  );
+  await update();
   for (const target of targets) {
     const id = await ctx.build(target, dir);
     assert.equal(await ctx.command(id, "version"), "v2");
     ids[target + "-v2"] = id;
   }
   await ctx.save("ids", ids);
-  return { ids, programBytes: Buffer.byteLength(program) };
+  return { ids, programBytes };
 }
 
 function checkRuns(runs, image) {
@@ -113,7 +123,12 @@ export async function run(ctx) {
       updatedApp: ids[names[i] + "-v2"],
     })),
   };
-  const measured = await ctx.compare("measured", measuredPlan);
+  const { candidates, ...review } = measuredPlan;
+  await ctx.save("proposals", candidates);
+  const measured = await ctx.compare("measured", {
+    ...review,
+    proposal: "proposals.json",
+  });
   const regressing = await ctx.compare("no-split", {
     ...measuredPlan,
     candidates: measuredPlan.candidates.slice(0, 2),
