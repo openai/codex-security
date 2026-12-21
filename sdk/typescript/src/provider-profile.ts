@@ -213,7 +213,9 @@ export async function privateLaunchProfile(
   const native = await nativePermissionPreflight();
   const settings = native.takePrivateProfile(config);
   if (!settings) return;
-  const pinned = provider ? parse(await readUtf8File(provider.path)) : {};
+  const pinned = provider
+    ? parseCodexSettings(await readUtf8File(provider.path))
+    : {};
   const { name, path } = await native.createTemporaryProfile(
     home,
     { ...pinned, ...settings },
