@@ -307,20 +307,24 @@ export function gitGeneration(
   const probe = (...args: string[]) =>
     run(git, [...checkoutGitFlags(path), ...args], env);
   try {
-    const fields = decodeUtf8(
-      probe(
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        "--git-path",
-        "objects",
-        "--show-toplevel",
-        "--show-prefix",
-      ),
-    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
-    // Extra line feeds make the fields ambiguous. Defer those paths.
-    if (fields.length !== 5 || fields[4] !== "") return;
-    const [common, objects, top, prefix] = fields;
+    const paths = [
+      ["--git-common-dir"],
+      ["--git-path", "objects"],
+      ["--show-toplevel"],
+      ["--show-prefix"],
+    ];
+    const read = (args: string[]) =>
+      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+    const fields = read(paths.flat()).split(
+      process.platform === "win32" ? /\r?\n/u : "\n",
+    );
+    if (fields.pop() !== "" || fields.length < paths.length) return;
+    // POSIX checkout paths can contain line feeds. Read those fields
+    // individually and remove only Git's final line feed.
+    const [common, objects, top, prefix] =
+      fields.length === paths.length
+        ? fields
+        : paths.map((args) => read(args).replace(/\n$/u, ""));
     if (![common, objects, top].every(isAbsolute)) return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");

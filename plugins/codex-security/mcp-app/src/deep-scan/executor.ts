@@ -315,13 +315,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(
         this.modelSettings.artifactContext?.excludePaths ?? [],
       );
-      // Keep one native configuration for the policy check and the worker turn.
-      // Worker-owned tool and permission settings take precedence over inheritance.
-      const inheritedMetadata = isRecord(
-        runtimeSettings.config.responses_api_metadata,
-      )
-        ? runtimeSettings.config.responses_api_metadata
+      // Resolve worker approvals separately so each launch has one policy.
+      const {
+        approval_policy: _policy,
+        approvals_reviewer,
+        ...inherited
+      } = runtimeSettings.config;
+      const { responses_api_metadata, features } = inherited;
+      const inheritedMetadata = isRecord(responses_api_metadata)
+        ? responses_api_metadata
         : {};
+      const workerFeatures = isRecord(features) ? features : {};
       const attemptId = request.attemptId ?? randomUUID();
       const operationId =
         typeof inheritedMetadata.codex_security_operation_id === "string"
@@ -355,7 +359,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Optional observability cannot interrupt a worker.
       }
       const configOverrides = profileConfigOverrides({
-        ...runtimeSettings.config,
+        ...inherited,
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
@@ -386,10 +390,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ? {}
           : { service_tier: this.modelSettings.serviceTier }),
         ...(discovery
-          ? workerSubagentConfig(
-              discovery.subagents,
-              runtimeSettings.config.features,
-            )
+          ? workerSubagentConfig(discovery.subagents, workerFeatures)
           : {
               web_search: "disabled",
               project_doc_max_bytes: 0,
@@ -398,8 +399,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 update_plan: { enabled: false },
               },
               features: {
-                ...(isRecord(runtimeSettings.config.features) &&
-                  runtimeSettings.config.features),
+                ...workerFeatures,
                 apps: false,
                 plugins: false,
                 shell_tool: false,
@@ -417,11 +417,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 enable_fanout: false,
               },
             }),
-        approval_policy: "never",
         default_permissions: DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
         [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
           workerProfile,
       });
+      // Dotted flags must follow inherited feature tables to take precedence.
       if (runtimeSettings.completeToolCatalog)
         configOverrides.push("features.incremental_tools=false");
       const openAiApiKey = environmentVariable(
@@ -440,17 +440,24 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.signal,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
-      const preflightOptions = {
+      const launchOptions = (overrides?: Record<string, unknown>) => ({
+        configOverrides: [
+          ...configOverrides,
+          ...profileConfigOverrides({
+            approval_policy: "never",
+            approvals_reviewer,
+            ...overrides,
+          }),
+        ],
         codexPath: executable.path,
         cwd: request.workingDirectory,
-        configOverrides,
         providerConfigOverrides: runtimeSettings.preflightProviderOverrides,
         env: childEnv,
         signal: request.signal,
-      };
+      });
       const parent = this.modelSettings.parentTurn
         ? await (this.parentTurn ??= readDeepScanParentTurn({
-            ...preflightOptions,
+            ...launchOptions(),
             parentTurn: this.modelSettings.parentTurn,
             watchRefusal: this.watchRefusal,
           }).catch((error: unknown) => {
@@ -460,11 +467,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         : undefined;
       const parentProgram = parent?.cyberAccessProgram;
       this.readParentRefusal = parent?.readRefusal;
-      const workerFeatures = runtimeSettings.config.features;
       if (
         parentProgram !== undefined &&
-        (!isRecord(workerFeatures) ||
-          workerFeatures.api_key_cyber_access_programs === undefined)
+        workerFeatures.api_key_cyber_access_programs === undefined
       ) {
         // Transmitting the inherited program requires this gate for API-key auth.
         // Explicit per-scan feature settings remain authoritative.
@@ -474,22 +479,21 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery && this.compactArtifactServer(discovery, includePathsFile);
-      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
-        await preflightDeepScanWorkerPermissionProfile({
-          ...preflightOptions,
-          artifactWriter: artifactServer && {
-            registration: artifactServer.cs_artifacts,
-            profileSettings: runtimeSettings.profileWriterSettings,
-            model: this.modelSettings.model,
-            verifyExecutable,
-          },
-          expectedProfile: workerProfile,
-          allowOpenAiApiKeyFallback: Boolean(
-            openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
-          ),
-        });
+      const preflight = await preflightDeepScanWorkerPermissionProfile({
+        ...launchOptions(),
+        worker: { model: this.modelSettings.model },
+        artifactWriter: artifactServer && {
+          registration: artifactServer.cs_artifacts,
+          profileSettings: runtimeSettings.profileWriterSettings,
+          verifyExecutable,
+        },
+        expectedProfile: workerProfile,
+        allowOpenAiApiKeyFallback: Boolean(
+          openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
+        ),
+      });
       const inheritedServers = new Set([
-        ...mcpServerNames,
+        ...preflight.mcpServerNames,
         ...(runtimeSettings.profileMcpServerNames ?? []),
       ]);
       // Merge flags into the existing transports. Native -c splits dotted keys
@@ -504,12 +508,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
-      configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
-      if (artifactServer && writerUnavailable) {
+      const launch = launchOptions({
+        ...preflight.approvals,
+        mcp_servers: servers,
+      });
+      if (artifactServer && preflight.writerUnavailable) {
         const error = await unavailableWriterError(
-          writerUnavailable,
+          preflight.writerUnavailable,
           artifactServer.cs_artifacts,
-          { ...preflightOptions, verifyExecutable },
+          { ...launch, verifyExecutable },
           runtimeSettings.nativeProfile,
         );
         discovery?.onNonRetryableError?.(error);
@@ -525,9 +532,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
         // Keep native credentials unless the worker has no configured account.
-        ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
+        ...(preflight.useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
-        configOverrides,
+        configOverrides: launch.configOverrides,
       };
       const codex =
         runtimeSettings.nativeProfile === undefined
@@ -617,6 +624,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (item.type === "error") {
               const fallbackError = deepScanPermissionProfileFallbackError(
                 item.message,
+                preflight.approvals,
               );
               if (fallbackError) {
                 controller.abort(fallbackError);
@@ -634,11 +642,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               let error = codexWorkerTurnError(message);
               if (!(error instanceof DeepScanNonRetryableError) && thread.id) {
                 await verifyBoundCodexExecutable(executable, controller.signal);
-                const refused = await workerTurnWasRefused(
-                  preflightOptions,
-                  thread.id,
-                  { turnId, startedAt, message },
-                ).catch(() => false);
+                const refused = await workerTurnWasRefused(launch, thread.id, {
+                  turnId,
+                  startedAt,
+                  message,
+                }).catch(() => false);
                 controller.signal.throwIfAborted();
                 if (refused) error = new DeepScanNonRetryableError(message);
               }
@@ -738,7 +746,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 }
 
-function workerSubagentConfig(subagents: number, inheritedFeatures: unknown) {
+function workerSubagentConfig(
+  subagents: number,
+  features: Record<string, unknown>,
+) {
   return {
     // V1 counts children and rejects a zero thread limit. Disable agent
     // tools explicitly at zero, including when the model selects V1.
@@ -746,7 +757,7 @@ function workerSubagentConfig(subagents: number, inheritedFeatures: unknown) {
       ? { "agents.max_threads": subagents }
       : { "agents.enabled": false }),
     features: {
-      ...(isRecord(inheritedFeatures) ? inheritedFeatures : {}),
+      ...features,
       multi_agent_v2: {
         enabled: false,
         max_concurrent_threads_per_session: subagents + 1,
@@ -1221,7 +1232,6 @@ export async function workerRuntimeSettings(
     "permissions",
     "sandbox_mode",
     "sandbox_workspace_write",
-    "approvals_reviewer",
   ]) {
     delete settings.config[key];
   }
