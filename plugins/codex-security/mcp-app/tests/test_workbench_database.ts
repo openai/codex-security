@@ -134,6 +134,31 @@ function insertScan(
     .run(id, workspace, target, id);
 }
 
+test("preview fix decisions keep their original migration receipts across upgrades", (t) => {
+  const db = memory(t, 90);
+  const history = [89, 90].map((v) => migrationRecord(db, v));
+  db.exec(`
+    DROP TRIGGER retain_finding_decision_revision;
+    DELETE FROM schema_migrations WHERE version IN (81,83);
+    UPDATE schema_migrations SET version=83 WHERE version=89;
+    UPDATE schema_migrations SET version=81 WHERE version=90;
+  `);
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db);
+  assert.ok(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE name='retain_finding_decision_revision'",
+      )
+      .get(),
+  );
+  assert.deepEqual(
+    [89, 90].map((v) => migrationRecord(db, v)),
+    history,
+  );
+});
+
 test("thread binding resolves full scan IDs and unambiguous prefixes", async (t) => {
   const { bindScanThread } = (await importSource(
     "src/workbench/scan-thread.ts",
@@ -281,6 +306,30 @@ test("log completion migration leaves legacy terminal boundaries unknown", (t) =
     updated_at: "later-edit",
     log_completed_at: null,
   });
+});
+
+for (const version of [74, 79, 92]) {
+  test(`preserves the stopped phase preview receipt from migration ${version}`, (t) => {
+    const db = memory(t, 91);
+    const phase = migrations.find((item) => item.version === 93)!;
+    applyMigrations(db, [{ ...phase, version }]);
+    const preview = migrationRecord(db, version);
+    applyMigrations(db);
+    applyMigrations(db);
+    assert.deepEqual(migrationRecord(db, 93), preview);
+    assert.equal(
+      migrationRecord(db, version)?.name,
+      migrations.find((item) => item.version === version)?.name,
+    );
+  });
+}
+
+test("the stopped phase migration leaves the instruction digest receipt intact", (t) => {
+  const db = memory(t, 92);
+  const digest = migrationRecord(db, 92);
+  applyMigrations(db);
+  assert.deepEqual(migrationRecord(db, 92), digest);
+  assertMigrationNames(db, 86, 93);
 });
 
 for (const version of [48, 50, 63]) {

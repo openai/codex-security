@@ -13,6 +13,20 @@ function project(input: unknown) {
   return findings[0]!;
 }
 
+test("Endor SARIF cannot return a partial batch when reading an ID exhausts the stack", () => {
+  const input = endorSarif();
+  const results = input.runs[0]!.results;
+  const other = structuredClone(results[0]!);
+  results.push(other);
+  const overflow = new RangeError("Maximum call stack size exceeded");
+  Object.defineProperty(other.properties, "finding-uuid", {
+    get() {
+      throw overflow;
+    },
+  });
+  expect(() => normalizeEndorSarif(input, "local")).toThrow(overflow);
+});
+
 test("Endor JSON preserves the complete source, UUID, severity, aliases and repository manifests", () => {
   const input = endorFinding();
   input.meta.update_time = "2026-01-01T00:00:00.123456789Z";
@@ -136,6 +150,21 @@ test("recognizes complete empty Endor responses including omitted protobuf objec
       }).source_finding_id,
     ).toBe(item.uuid);
   }
+});
+
+test("checks both Endor counts when the response has no page cursor", () => {
+  const objects = [endorFinding()];
+  const report = (total_size: number, count: string) => ({
+    list: { objects, response: { total_size } },
+    count_response: { count },
+  });
+  expect(() => normalizeEndorFindings(report(2, "1"))).toThrow(
+    "complete export",
+  );
+  expect(() => normalizeEndorFindings(report(1, "2"))).toThrow(
+    "complete export",
+  );
+  expect(project(report(1, "1"))).toEqual(project(objects));
 });
 
 test.each([

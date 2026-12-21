@@ -1,3 +1,4 @@
+import type { JsonValue } from "../src/config.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, spyOn } from "bun:test";
@@ -197,4 +198,30 @@ test("a pending group write must agree with its saved deduplication", () => {
   expect(workflowStages.parse(stages)).toEqual(stages);
   stages.dedupe.pendingWrite.groups = [["a", "c"]];
   expect(workflowStages.safeParse(stages).success).toBe(false);
+});
+
+test("review snapshots preserve extensions and reject malformed required fields and paths", async () => {
+  const source = {
+    repository: "/repo",
+    revision: "head",
+    refsDigest: "refs",
+    content: "tree",
+    extra: "retained for digest",
+  };
+  const snapshot = (reply: JsonValue) =>
+    new FindingWorkflow(
+      "review",
+      process.env,
+      async () => ({ source: reply }),
+      {
+        workbenchOptions: { pluginRoot: ".", environment: {} },
+      },
+    ).sourceSnapshot("/repo", { optional: true });
+
+  expect(await snapshot(null)).toBeNull();
+  expect(await snapshot(source)).toEqual(source);
+  for (const invalid of [{}, { ...source, privateStatePaths: [1] }])
+    await expect(snapshot(invalid)).rejects.toThrow(
+      "Invalid workflow source snapshot",
+    );
 });
