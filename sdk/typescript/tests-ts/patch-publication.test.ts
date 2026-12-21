@@ -21,7 +21,9 @@ test("recovers a closed GitLab merge request in the selected project after a los
   const create = mock(async () => {
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
     closedRequest = JSON.stringify([
+      { state: "opened", source_project_id: null, target_project_id: 1 },
       {
+        state: "closed",
         web_url: url,
         sha: request.commit,
         source_project_id: 1,
@@ -270,6 +272,55 @@ test.each([
 );
 
 test.each([
+  ["github", { state: "OPEN", headRefOid: "b".repeat(40) }],
+  ["github", { state: "OPEN", isCrossRepository: "false" }],
+  ["github", { isCrossRepository: false, headRefOid: "b".repeat(40) }],
+  [
+    "github",
+    {
+      state: "OPEN",
+      isCrossRepository: false,
+      headRefOid: request.commit,
+      url: "",
+    },
+  ],
+  ["github", null],
+  ["fork", { state: "OPEN", headRepository: { name: "project" } }],
+  [
+    "gitlab",
+    { state: "opened", source_project_id: "42", target_project_id: 42 },
+  ],
+  [
+    "gitlab",
+    {
+      state: "opened",
+      source_project_id: "42",
+      target_project_id: "42",
+      sha: request.commit,
+      web_url: "wrong",
+    },
+  ],
+] as const)(
+  "stops before pushing or creating when %s returns inconclusive review metadata %j",
+  async (provider, review) => {
+    const host = provider === "gitlab" ? "gitlab.com" : "github.com";
+    const pushBranch = mock(async () => {});
+    const run = mock(async () => JSON.stringify([review]));
+    const publisher = resolvePatchReviewPublisher(
+      `https://${host}/example/project`,
+      provider === "fork" ? { GH_REPO: "upstream/project" } : {},
+      run,
+      `https://${host}/upstream/project`,
+    );
+    await expect(
+      publishPatchReview({ ...request, publisher, pushBranch }),
+    ).rejects.toThrow("Incomplete review metadata");
+    expect(pushBranch).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each([
   { GH_HOST: "forge.example.test:8443" },
   { GH_REPO: "forge.example.test:8443/team/project" },
 ])(
@@ -318,6 +369,7 @@ test("publishes a fork to the selected upstream and recovers only its own review
         state: "OPEN",
       };
       return JSON.stringify([
+        { state: "CLOSED", headRepository: null, headRepositoryOwner: null },
         { ...review, url: "wrong", headRepositoryOwner: { login: "someone" } },
         ...(created ? [review] : []),
       ]);

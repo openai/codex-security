@@ -1,4 +1,4 @@
-import { isRecord } from "./record.js";
+import { asRecord } from "./record.js";
 import {
   isGitHubSshOverHttps,
   isGitSsh,
@@ -65,7 +65,7 @@ export function resolvePatchReviewPublisher(
   if (gitlab) return createGitLabPatchPublisher({ project: remote, run });
   const push = githubRepository(remote);
   const override = environment["GH_REPO"]?.toLowerCase();
-  const matches = (repo: ReturnType<typeof githubRepository>) =>
+  const matches = (repo: GitHubRepository) =>
     override === repo.qualified.toLowerCase() ||
     override === repo.project.toLowerCase();
   if (!override || matches(push)) {
@@ -85,11 +85,14 @@ export function resolvePatchReviewPublisher(
   // default or an unrelated GH_REPO must never redirect the review.
   const upstream = fetchRemote && githubRepository(fetchRemote);
   if (upstream && upstream.host === push.host && matches(upstream))
-    return createGitHubPatchPublisher(run, upstream.qualified, push.project);
+    return createGitHubPatchPublisher(run, upstream.qualified, push);
   throw new Error(
     "GH_REPO conflicts with the origin push and fetch destinations.",
   );
 }
+
+type GitHubRepository = ReturnType<typeof githubRepository>;
+const githubProject = /^[\w-]+\/[\w.-]+$/u;
 
 function githubRepository(remote: string) {
   const parsed = parseGitRemote(remote);
@@ -97,7 +100,7 @@ function githubRepository(remote: string) {
   if (
     !parsed ||
     !project ||
-    !/^[\w-]+\/[\w.-]+$/u.test(project) ||
+    !githubProject.test(project) ||
     parsed.url.search ||
     parsed.url.hash ||
     !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
@@ -108,7 +111,33 @@ function githubRepository(remote: string) {
   const host = isGitHubSshOverHttps(url)
     ? "github.com"
     : (url.protocol === "https:" ? url.host : url.hostname).toLowerCase();
-  return { host, project, qualified: host + "/" + project };
+  const owner = project.slice(0, project.indexOf("/"));
+  return { host, owner, project, qualified: host + "/" + project };
+}
+
+function sameGitHubProject(
+  review: Record<string, unknown>,
+  fork?: GitHubRepository,
+) {
+  if (!fork) {
+    const cross = review["isCrossRepository"];
+    return typeof cross === "boolean" ? !cross : undefined;
+  }
+  const owner = asRecord(review["headRepositoryOwner"])?.["login"];
+  const name = asRecord(review["headRepository"])?.["name"];
+  if (typeof owner !== "string" || typeof name !== "string") return undefined;
+  const project = owner + "/" + name;
+  return githubProject.test(project)
+    ? project.toLowerCase() === fork.project.toLowerCase()
+    : undefined;
+}
+
+function sameGitLabProject(review: Record<string, unknown>) {
+  const source = review["source_project_id"];
+  const target = review["target_project_id"];
+  const valid = (id: unknown) =>
+    typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+  return valid(source) && valid(target) ? source === target : undefined;
 }
 
 // A branch name can outlive a review. Recover a lost create response only
@@ -117,38 +146,52 @@ function existingReview(
   raw: string,
   commit: string,
   gitlab: boolean,
-  fork?: string,
+  fork?: GitHubRepository,
 ): string {
   if (!raw) return "";
   const reviews: unknown = JSON.parse(raw);
   if (!Array.isArray(reviews))
     throw new Error("Expected a list of reviews with commit metadata.");
   let branchInUse = false;
-  for (const review of reviews) {
-    if (!isRecord(review)) continue;
-    const owner = review["headRepositoryOwner"];
-    const source = review["headRepository"];
+  let incomplete = false;
+  for (const row of reviews) {
+    const review = asRecord(row);
+    if (!review) {
+      incomplete = true;
+      continue;
+    }
     const sameProject = gitlab
-      ? review["source_project_id"] != null &&
-        review["source_project_id"] === review["target_project_id"]
-      : fork
-        ? isRecord(owner) &&
-          isRecord(source) &&
-          typeof owner["login"] === "string" &&
-          typeof source["name"] === "string" &&
-          (owner["login"] + "/" + source["name"]).toLowerCase() ===
-            fork.toLowerCase()
-        : review["isCrossRepository"] === false;
+      ? sameGitLabProject(review)
+      : sameGitHubProject(review, fork);
+    if (sameProject === false) continue;
     const head = review[gitlab ? "sha" : "headRefOid"];
     const url = review[gitlab ? "web_url" : "url"];
-    if (sameProject && head === commit && typeof url === "string") return url;
+    if (sameProject && head === commit && typeof url === "string" && url.trim())
+      return url;
     // A push would update an open review even if creating a new draft fails.
-    if (sameProject && review["state"] === (gitlab ? "opened" : "OPEN"))
+    const state = review["state"];
+    if (
+      state === (gitlab ? "closed" : "CLOSED") ||
+      state === (gitlab ? "merged" : "MERGED")
+    )
+      continue;
+    if (
+      sameProject &&
+      state === (gitlab ? "opened" : "OPEN") &&
+      typeof head === "string" &&
+      head &&
+      head !== commit
+    )
       branchInUse = true;
+    else incomplete = true;
   }
   if (branchInUse)
     throw new Error(
       "An open review uses this branch with a different commit. Review it before publishing.",
+    );
+  if (incomplete)
+    throw new Error(
+      "Incomplete review metadata. Cannot confirm that this branch is safe to push.",
     );
   return "";
 }
@@ -156,7 +199,7 @@ function existingReview(
 function createGitHubPatchPublisher(
   run: RunPatchReviewCommand,
   repository: string,
-  fork?: string,
+  fork?: GitHubRepository,
 ): PatchReviewPublisher {
   return {
     label: "Pull request",
@@ -186,7 +229,7 @@ function createGitHubPatchPublisher(
         "create",
         "--draft",
         "--head",
-        fork ? fork.split("/")[0] + ":" + branch : branch,
+        fork ? fork.owner + ":" + branch : branch,
         "--title",
         title,
         "--body",
