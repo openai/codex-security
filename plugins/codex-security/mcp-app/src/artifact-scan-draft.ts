@@ -1995,12 +1995,11 @@ function hasDeferredOutcome(
 }
 
 function linkedSurfaces(rows: DraftTask[]) {
-  // Many tasks can link to the same surfaces. Store each ID only once.
   const ids = new Set<string | undefined>();
-  rows.forEach(({ id, surfaceIds }) => {
+  for (const { id, surfaceIds } of rows) {
     ids.add(id);
     for (const surface of surfaceIds ?? []) ids.add(surface);
-  });
+  }
   return ids;
 }
 
