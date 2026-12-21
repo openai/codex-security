@@ -1,10 +1,12 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
@@ -15,6 +17,7 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
+import { importSource } from "./import-module.ts";
 import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 
@@ -876,6 +879,91 @@ test("a final draft can resolve a task from an overlapping progress save", async
   assert.equal(typeof progress.nextStep, "string");
   assert.equal(final.complete, true);
   assert.equal(final.nextStep, undefined);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
+test("a second server waits for an earlier Standard draft before resolving its task", async (t) => {
+  const { root, state, repo, connect } = await artifactFixture(t);
+  const { withScanCompletionLock } = (await importSource(
+    "src/workbench/completion-lock.ts",
+  )) as typeof import("../src/workbench/completion-lock.ts");
+  // Observe actual contention without changing the SQLite result.
+  const observer = path.join(root, "observe-lock.cjs");
+  await writeFile(
+    observer,
+    `
+    const db = require("node:sqlite").DatabaseSync.prototype;
+    const exec = db.exec;
+    db.exec = function(sql) {
+      try { return exec.apply(this, arguments); }
+      catch (error) {
+        if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5)
+          require("node:fs").writeFileSync(process.env.WAIT_MARKER, "");
+        throw error;
+      }
+    };
+    `,
+  );
+  const marker = (complete: boolean) =>
+    path.join(root, complete ? "waiting-final" : "waiting-progress");
+  const writer = (complete: boolean) =>
+    connect({
+      NODE_OPTIONS: `--require ${JSON.stringify(observer.replaceAll("\\", "/"))}`,
+      WAIT_MARKER: marker(complete),
+    });
+  const [first, second] = await Promise.all([writer(false), writer(true)]);
+  const { scanDir, scanId, handoffClaimToken } = await first.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  await second.reject(
+    recordDraft,
+    {
+      scanId,
+      findings: [],
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    },
+    missingClaim,
+    "other",
+  );
+  assert.equal(
+    existsSync(
+      path.join(state, "completion-locks", scanId + ".draft.lock.sqlite"),
+    ),
+    false,
+  );
+  const id = "review-caller";
+  async function save(complete: boolean) {
+    const tools = complete ? second : first;
+    const call = tools.call(recordDraft, {
+      scanId,
+      handoffClaimToken,
+      findings: [],
+      complete,
+      reviewState: {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: complete ? [] : [{ id, reason: "Review caller." }],
+        ...(complete && {
+          resolvedDeferred: [{ id, reason: "Reviewed caller." }],
+        }),
+      },
+    });
+    while (!existsSync(marker(complete)))
+      assert.equal(await Promise.race([call, delay(20)]), undefined);
+    return { call };
+  }
+  // Hold publication until the first writer is staged and the second writer
+  // has attempted to acquire the first writer's draft lock.
+  const calls = await withScanCompletionLock(state, scanId, async () => [
+    (await save(false)).call,
+    (await save(true)).call,
+  ]);
+  const [progress, final] = await Promise.all(calls);
+  assert.equal(progress.complete, false);
+  assert.equal(final.complete, true);
   const { scan } = await readJson(scanDir, "scan-manifest.json");
   assert.notEqual(scan.complete, false);
   assert.deepEqual(scan.reviewState.deferred, []);
