@@ -180,9 +180,9 @@ export function occurrences(
       ${evidence ? "'details',o.details_json,'summary',o.summary,'remediation',o.remediation," : ""}
       'status',COALESCE(t.status,'open'),'reason',t.close_reason,
       'fixedRevision',CASE WHEN length(trim(t.note))>0 THEN t.fixed_revision END,
-      'paths',(SELECT json_group_array(relative_path) FROM
+      'paths',json((SELECT json_group_array(relative_path) FROM
         (SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
-         ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order))) AS BLOB) AS item
+         ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order)))) AS BLOB) AS item
     FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id=o.id
     WHERE o.scan_id=?`,
     ),
