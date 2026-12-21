@@ -8,7 +8,15 @@ import {
   DependencyAttemptStore,
   dependencyRecordHash,
 } from "../src/validation/attempt-store.js";
+import { dependencyRecordHash as canonicalHash } from "../src/validation/record-hash.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test("the store and receipt readers share the same canonical hash", () => {
+  expect(dependencyRecordHash).toBe(canonicalHash);
+  expect(dependencyRecordHash({ b: 2, a: 1 })).toBe(
+    canonicalHash({ a: 1, b: 2 }),
+  );
+});
 
 test("an attempt reopens with its original evidence and only accepts the same repository and commit", async () => {
   await using directory = await scopedTemporaryDirectory("dependency-attempt-");
