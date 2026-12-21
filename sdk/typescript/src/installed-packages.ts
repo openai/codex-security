@@ -13,7 +13,7 @@ import { lockfileNames, lockfileParser } from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
-export const mavenArchive = /\.(?:jar|war|ear)$/iu;
+export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
 export function isMavenArtifact(path: string) {
   return (
