@@ -41,60 +41,38 @@ function grade(rows: Row[], defect: (row: Row) => string) {
   };
 }
 
-test("pairwise grades must agree on every member before forming a repair group", async () => {
-  const result: ScanUnion = { scanId: "fixture", findings: [] };
-  await mergeBatch(
-    result,
-    [worker("first", ["A", "B", "C"])],
-    "/tmp",
-    fakeComparison(async (prompt) => {
-      const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      if (rows.length > 2)
-        throw Object.assign(new Error("Input too large"), {
-          code: "context_length_exceeded",
-        });
-      return JSON.stringify(
-        grade(rows, (row) =>
-          rows.some(({ title }) => title === "A") ? "common" : row.title,
-        ),
-      );
-    }),
-    () => {},
-  );
-  assert.deepEqual(
-    result.findings.map(({ title }) => title),
-    ["A", "C"],
-  );
-});
-
-test("a missing comparison cannot bridge two confirmed pairs after splitting", async () => {
-  const result: ScanUnion = { scanId: "fixture", findings: [] };
-  const compared: string[] = [];
-  await mergeBatch(
-    result,
-    [worker("first", ["A", "B", "C"])],
-    "/tmp",
-    fakeComparison(async (prompt) => {
-      const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      const pair = rows
-        .map(({ title }) => title)
-        .sort()
-        .join("");
-      if (rows.length === 2) compared.push(pair);
-      if (rows.length > 2 || pair === "AC")
-        throw Object.assign(new Error("Input too large"), {
-          code: "context_length_exceeded",
-        });
-      return JSON.stringify(grade(rows, () => "common"));
-    }),
-    () => {},
-  );
-  assert.deepEqual(compared.sort(), ["AB", "AC", "BC"]);
-  assert.deepEqual(
-    result.findings.map(({ title }) => title),
-    ["A", "C"],
-  );
-});
+for (const verdict of ["conflicting", "missing"]) {
+  test(`a ${verdict} comparison cannot bridge two confirmed pairs after splitting`, async () => {
+    const result: ScanUnion = { scanId: "fixture", findings: [] };
+    const compared: string[] = [];
+    await mergeBatch(
+      result,
+      [worker("first", ["A", "B", "C"])],
+      "/tmp",
+      fakeComparison(async (prompt) => {
+        const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
+        const pair = rows
+          .map(({ title }) => title)
+          .sort()
+          .join("");
+        if (rows.length === 2) compared.push(pair);
+        if (rows.length > 2 || (pair === "BC" && verdict === "missing"))
+          throw Object.assign(new Error("Input too large"), {
+            code: "context_length_exceeded",
+          });
+        return JSON.stringify(
+          grade(rows, (row) => (pair === "BC" ? row.title : "common")),
+        );
+      }),
+      () => {},
+    );
+    assert.deepEqual(compared.sort(), ["AB", "AC", "BC"]);
+    assert.deepEqual(
+      result.findings.map(({ title }) => title),
+      ["A", "C"],
+    );
+  });
+}
 
 for (const assignment of [
   "overlapping",

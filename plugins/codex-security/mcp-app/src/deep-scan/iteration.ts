@@ -401,7 +401,7 @@ export async function mergeBatch(
   const incoming = exact.slice(previous);
   const needsComparison = previous
     ? incoming.some((key) => !copies.has(key))
-    : new Set(incoming).size > 1;
+    : incoming.some((key) => key !== incoming[0]);
   if (needsComparison) {
     // Send each distinct report once, even when we must retry in smaller groups.
     // Every occurrence keeps its original index for provenance and counts.
