@@ -1,5 +1,11 @@
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { isNumberObject } from "node:util/types";
+import { z } from "zod";
+import {
+  requireNeighborhood,
+  serviceFinding,
+  serviceNeighborhood,
+} from "../deduplication/finding-schema.js";
 import {
   bundledPluginRoot,
   workbenchEnvironment,
@@ -14,6 +20,64 @@ import type {
   FindingStoreCommands,
 } from "../finding-store.js";
 import type { FindingsStore } from "./storage.js";
+
+const id = z.string().min(1);
+const count = z.int().nonnegative();
+const database = z.object({ databasePath: id });
+const inserted = z.object({ findingIds: z.array(id) });
+const groups = z.object({
+  groups: z.array(
+    z.object({
+      groupId: id,
+      findingIds: z.array(id),
+      createdAt: z.string().min(1),
+    }),
+  ),
+});
+const page = z.object({
+  findings: z.array(serviceFinding),
+  limit: count,
+  offset: count,
+  total: count,
+  nextOffset: count.nullable(),
+});
+
+// The server promises complete findings, even when local historical rows are sparse.
+const replies: {
+  [K in keyof FindingStoreCommands]: (
+    body: unknown,
+    input: FindingStoreCommands[K]["input"],
+  ) => FindingStoreCommands[K]["output"] | undefined;
+} = {
+  "database-info": (body) => (database.validate(body) ? body : undefined),
+  "store-findings": (body, { entries }) =>
+    inserted.validate(body) &&
+    body.findingIds.length === entries.length &&
+    entries.every((entry, i) => entry.finding.findingId === body.findingIds[i])
+      ? body
+      : undefined,
+  "store-dedupe-groups": (body) => (groups.validate(body) ? body : undefined),
+  "list-dedupe-groups": (body, { findingId }) =>
+    groups.validate(body) &&
+    body.groups.every((group) => group.findingIds.includes(findingId))
+      ? body
+      : undefined,
+  "list-stored-findings": (body, { limit, offset }) => {
+    if (!page.validate(body) || body.limit !== limit || body.offset !== offset)
+      return;
+    const size = Math.min(limit, Math.max(0, body.total - offset));
+    const end = offset + size;
+    if (
+      body.findings.length === size &&
+      body.nextOffset === (end < body.total ? end : null)
+    )
+      return body;
+  },
+  "find-potential-duplicates": (body, { findingId }) => {
+    requireNeighborhood(body, findingId, serviceNeighborhood);
+    return body;
+  },
+};
 
 export class SqliteFindingsStore implements FindingsStore {
   private options?: Promise<WorkbenchCommandOptions>;
@@ -76,7 +140,14 @@ export class SqliteFindingsStore implements FindingsStore {
     ));
     const result = await runWorkbench(options, [command], input);
     const error = result["error"];
-    if (error === undefined) return result as FindingStoreCommands[K]["output"];
+    if (error === undefined) {
+      const reply = replies[command](result, payload);
+      if (reply) return reply;
+      throw new FindingsError(
+        "internal_error",
+        `Invalid findings database reply for ${command}.`,
+      );
+    }
     if (error === "finding_conflict")
       throw new FindingsError(
         error,

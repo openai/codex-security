@@ -2,8 +2,10 @@ import { Database } from "bun:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { createLegacyWorkbench } from "./support/workbench-fixtures.js";
 import { dirname, join } from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { Finding } from "../src/models.js";
+import { z } from "zod";
+import * as runtime from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { legacyFindings } from "./plugin-root.js";
@@ -50,6 +52,33 @@ async function fixture() {
   };
   return { environment, store: new SqliteFindingsStore(environment) };
 }
+
+test("command replies must match the request and contain complete findings", async () => {
+  const { store } = await fixture();
+  const id = finding().findingId;
+  using reply = spyOn(runtime, "runWorkbench");
+  const invalid = /Invalid findings database reply/;
+  reply.mockResolvedValueOnce({});
+  await expect(store.initialize()).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ findingIds: ["wrong"] });
+  await expect(store.insert([embedded(1)])).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ groups: [{ groupId: "group" }] });
+  await expect(store.storeDedupeGroups([[id]])).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({
+    groups: [{ groupId: "group", findingIds: ["wrong"], createdAt: "now" }],
+  });
+  await expect(store.listDedupeGroups(id)).rejects.toThrow(invalid);
+  const row = { ...page, total: 1, nextOffset: null };
+  const other = z.json().parse(finding(2));
+  reply.mockResolvedValueOnce({ ...row, findings: [{ findingId: id }] });
+  await expect(store.list(page)).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ ...row, findings: [other], nextOffset: 0 });
+  await expect(store.list(page)).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ finding: other, potentialDuplicates: [] });
+  await expect(store.findPotentialDuplicates(id, all)).rejects.toThrow(
+    /different finding/,
+  );
+});
 
 async function seedLegacyFinding(
   environment: NodeJS.ProcessEnv,
