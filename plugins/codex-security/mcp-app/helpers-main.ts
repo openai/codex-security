@@ -17,6 +17,7 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { exportScanArtifact } from "./src/artifact-export.js";
+export { sourceReferenceWarnings } from "./src/finding-source.js";
 export { chainReferences } from "./src/lead-citations.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";

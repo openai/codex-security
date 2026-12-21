@@ -1,0 +1,369 @@
+import { randomUUID } from "node:crypto";
+import { lstat, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import { workflowDigest } from "../finding-workflow.js";
+import { HostedRemediationInputSchema } from "../hosted-remediation.js";
+import { readRegularInputFile } from "../prompt-files.js";
+import { writeAtomicJson } from "../publication-state.js";
+import {
+  acquireSqliteExecutionLock,
+  prepareOutputDir,
+  requirePrivateOutputDirectory,
+  validatePreparedOutputDir,
+} from "../runtime.js";
+import {
+  enclosingGitWorktreeRoot,
+  normalizeRepository,
+  nullIfMissingFile,
+  repositoryRevision,
+  requireCleanSubmodules,
+} from "../targets.js";
+import { VERSION } from "../version.js";
+import type { Backend, RunState } from "./contracts.js";
+import { PendingPatchTurn, runController } from "./controller.js";
+import {
+  standaloneRemediationText,
+  STANDALONE_REMEDIATION_EVIDENCE,
+} from "./finding.js";
+import { patchHost } from "./patch.js";
+import { flow } from "./prompts.js";
+import {
+  stepWorkspaces,
+  type SavedCheckout,
+  type StepSource,
+} from "./step-workspace.js";
+import type { PatchRole } from "./turn.js";
+import { createBackend } from "./workers.js";
+import {
+  localGit,
+  snapshotSubmodules,
+  type JudgeWorkspace,
+} from "./workspace.js";
+
+const inputSchema = HostedRemediationInputSchema.omit({
+  verificationMode: true,
+}).extend({
+  operation: z.literal("patch"),
+  mode: z.literal("multi-pass"),
+  candidates: z.int().positive().optional(),
+  maxRounds: z.int().positive().default(flow.maxRounds),
+});
+const submission = z.strictObject({
+  requestId: z.uuid(),
+  sessionId: z.string().min(1).optional(),
+  finalResponse: z.string().min(1),
+});
+
+interface Request extends PatchRole {
+  requestId: string;
+  workspace: string;
+  directory: string;
+  sandbox: "workspace-write" | "read-only";
+}
+interface Run {
+  controller?: RunState;
+  input: z.infer<typeof inputSchema>;
+  fingerprint: string;
+  pending: Record<string, { request: Request; correction?: object }>;
+  slots: Record<number, SavedCheckout>;
+  entries: Record<string, JudgeWorkspace>;
+  trees: Record<string, string>;
+  executions: {
+    requestId: string;
+    role: PatchRole["role"];
+    sessionId?: string;
+  }[];
+}
+
+export type PatchStep =
+  | { action: "init"; input: string }
+  | { action: "next" }
+  | { action: "finalize" }
+  | { action: "submit"; result: string };
+
+async function json(path: string) {
+  return JSON.parse(await readRegularInputFile(path, null));
+}
+
+async function advance(run: Run, source: StepSource, step: PatchStep) {
+  const { input } = run;
+  const { candidates, maxRounds } = input;
+  const result =
+    step.action === "submit"
+      ? submission.parse(await json(step.result))
+      : undefined;
+  if (
+    result &&
+    !Object.values(run.pending).some(
+      ({ request }) => request.requestId === result.requestId,
+    )
+  )
+    throw new Error("No pending role for this request ID.");
+  const finding =
+    STANDALONE_REMEDIATION_EVIDENCE +
+    "\n\n" +
+    standaloneRemediationText(input.finding.context);
+  const instructions = [
+    input.instructions &&
+      "Repository instructions: " + JSON.stringify(input.instructions),
+    input.validationInstructions &&
+      "Requested checks within this role's permissions: " +
+        JSON.stringify(input.validationInstructions),
+  ].filter(Boolean);
+  const work = stepWorkspaces(source, run.slots, !!result);
+  let consumed = false;
+
+  // The controller skips finished turns on replay. Only next dispatches new
+  // work. A submit can issue one correction in the same solver checkout.
+  function task(key: string) {
+    const pending = run.pending[key];
+    if (
+      step.action === "finalize" ||
+      (result
+        ? consumed || pending?.request.requestId !== result.requestId
+        : !!pending)
+    )
+      throw new PendingPatchTurn();
+    const dispatch = {
+      ...work,
+      entries: run.entries,
+      correction: pending?.correction,
+    };
+    return createBackend({ ...source, dispatch }, finding, async (turn) => {
+      const { role, directory, outputSchema } = turn;
+      const prompt = [...instructions, turn.prompt].join("\n\n");
+      const workspace = role === "judge" ? directory : dirname(directory);
+      if (result && !consumed) {
+        const request = pending!.request;
+        if (
+          request.role !== role ||
+          request.directory !== directory ||
+          request.workspace !== workspace ||
+          request.prompt !== prompt
+        )
+          throw new Error("The pending role, prompt or workspace changed.");
+        consumed = true;
+        const { requestId, sessionId, finalResponse } = result;
+        run.executions.push({ role, requestId, sessionId });
+        delete run.pending[key];
+        return finalResponse;
+      }
+      run.pending[key] = {
+        correction: dispatch.correction,
+        request: {
+          role,
+          directory,
+          outputSchema,
+          workspace,
+          prompt,
+          requestId: randomUUID(),
+          sandbox: role === "solver" ? "workspace-write" : "read-only",
+        },
+      };
+      throw new PendingPatchTurn();
+    });
+  }
+
+  const backend: Backend = {
+    async solve(
+      history,
+      previous,
+      signal,
+      round,
+      allowNoPatch,
+      onRetry,
+      slot = 1,
+    ) {
+      const solved = await task("solver-" + slot).solve(
+        history,
+        previous,
+        signal,
+        round,
+        allowNoPatch,
+        onRetry,
+        slot,
+      );
+      await work.retainSolver(slot);
+      return solved;
+    },
+    async review(role, candidate, signal, slot) {
+      return task(role + "-" + slot).review(role, candidate, signal, slot);
+    },
+    async rank(...args) {
+      const judgment = await task("judge").rank(...args);
+      for (const [id, entry] of Object.entries(run.entries))
+        run.trees[id] = entry.tree;
+      run.entries = {};
+      return judgment;
+    },
+  };
+  try {
+    return await runController(
+      {
+        checkpoint: run,
+        fingerprint: run.fingerprint,
+        candidates,
+        maxRounds,
+        signal: source.signal,
+      },
+      backend,
+    );
+  } catch (error) {
+    if (!(error instanceof PendingPatchTurn)) throw error;
+    if (step.action === "finalize")
+      throw new Error("This patch run is still awaiting role submissions.");
+    if (result && !consumed) throw new Error("This role has already finished.");
+  } finally {
+    await work.cleanup();
+  }
+}
+
+function evidenceFor({ rounds }: RunState) {
+  return rounds.map(
+    ({
+      attempts,
+      aggregator_container_calls,
+      reassessment_container_calls,
+      ...decision
+    }) => ({
+      ...decision,
+      cli_tree_checks: aggregator_container_calls,
+      reassessment_tree_checks: reassessment_container_calls,
+      attempts: attempts.map(({ candidate, reviews, rating }) => ({
+        patch_id: candidate!.patch_id,
+        reviews,
+        rating,
+      })),
+    }),
+  );
+}
+
+export async function runPatchStep(
+  state: string,
+  step: PatchStep,
+  signal: AbortSignal,
+  environment: NodeJS.ProcessEnv,
+) {
+  const fresh = step.action === "init";
+  if (!fresh) {
+    state = await validatePreparedOutputDir(state, undefined, true);
+    requirePrivateOutputDirectory(await lstat(state), state);
+  }
+  const input = inputSchema.parse(
+    fresh
+      ? await json(step.input)
+      : (await json(join(state, "run.json"))).input,
+  );
+  const repository = await normalizeRepository(input.repository, signal);
+  if (
+    repository !==
+      (await enclosingGitWorktreeRoot(repository, signal, {
+        requireIfPresent: true,
+      })) ||
+    input.revision !== (await repositoryRevision(repository, signal))
+  )
+    throw new Error("Use the pinned Git checkout root for this patch run.");
+  input.repository = repository;
+  const host = await patchHost(repository, environment, signal);
+  const git = localGit({ ...host, signal }, repository);
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git("ls-tree", "-r", "-z", input.revision),
+    signal,
+  );
+  // A role sees local submodule files, but the exported tree stores only
+  // their pinned commits. The fingerprint checks the contents between steps.
+  if (fresh || step.action === "finalize")
+    await requireCleanSubmodules(
+      repository,
+      submodules.paths,
+      input.revision,
+      signal,
+    );
+  if (fresh) {
+    state = await prepareOutputDir(state, "patch", undefined, host.outside);
+    requirePrivateOutputDirectory(await lstat(state), state);
+  } else host.outside(state);
+
+  const release = await acquireSqliteExecutionLock(
+    join(state, "lock.sqlite3"),
+    "This patch is already running.",
+  );
+  try {
+    const path = join(state, "run.json");
+    const root = join(state, "work");
+    const fingerprint = workflowDigest({
+      version: VERSION,
+      flow,
+      input,
+      state,
+      submodules,
+    });
+    if (fresh) {
+      const run: Run = {
+        input,
+        fingerprint,
+        pending: {},
+        slots: {},
+        entries: {},
+        trees: {},
+        executions: [],
+      };
+      await writeAtomicJson(path, run);
+      return { status: "initialized", revision: input.revision };
+    }
+
+    // A submission may have committed between reading the input and locking.
+    const run: Run = await json(path);
+    if (run.fingerprint !== fingerprint)
+      throw new Error("The saved patch inputs or runtime changed.");
+    run.input = input;
+    for (const { request } of Object.values(run.pending)) {
+      const entry = await lstat(request.directory).catch(nullIfMissingFile);
+      if (!entry?.isDirectory()) throw new Error("Invalid patch workspace.");
+    }
+    const completed = await advance(
+      run,
+      {
+        root,
+        repository,
+        commit: input.revision,
+        submodules,
+        signal,
+        git: host.git,
+        environment: host.environment,
+      },
+      step,
+    );
+    if (completed) run.slots = {};
+    await writeAtomicJson(path, run);
+    if (completed) await rm(root, { force: true, recursive: true });
+    if (step.action === "finalize" && completed) {
+      const evidence = evidenceFor(run.controller!);
+      return {
+        ...completed,
+        evidence,
+        trees: run.trees,
+        ...(completed.status === "failed" && {
+          reason: evidence.at(-1)?.aggregator_justification,
+        }),
+        executions: run.executions,
+        revision: input.revision,
+        identity: input.identity,
+      };
+    }
+    return {
+      status: completed ? "ready" : "running",
+      ...(step.action === "submit"
+        ? { requestId: run.executions.at(-1)!.requestId }
+        : {
+            model: input.model,
+            reasoningEffort: input.reasoningEffort,
+            requests: Object.values(run.pending).map(({ request }) => request),
+          }),
+    };
+  } finally {
+    release();
+  }
+}
