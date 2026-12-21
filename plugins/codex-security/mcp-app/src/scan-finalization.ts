@@ -46,6 +46,7 @@ import {
   scanProvenance,
   trackingReviewState,
 } from "./sealed-contract";
+import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
@@ -61,6 +62,7 @@ export interface FinalizationOptions {
   expectedCoverageMode?: string;
   completionBinding?: Record<string, unknown>;
   recoverUnsealed?: boolean;
+  requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
@@ -292,6 +294,29 @@ function available(root: Reader, path: string) {
   return root.hasFile(portableRelativePath(path, "scan file"));
 }
 
+// The chain verdict covers the advisories the reviewer received. Lookup
+// failures need their own warning, even when no chain applies.
+async function dependencyWarning(reader: Reader) {
+  const name = "dependency-review/index.json";
+  const unavailable =
+    "Dependency advisory coverage is incomplete. The review index was unavailable.";
+  try {
+    const bytes = await reader.openFile(name)?.readAndClose();
+    const summary = bytes && asRecord(parseContractJson(bytes));
+    if (!summary) return unavailable;
+    if (
+      !Array.isArray(summary.index) ||
+      summary.error ||
+      (Array.isArray(summary.warnings) && summary.warnings.length) ||
+      (Array.isArray(summary.missing) && summary.missing.length) ||
+      summary.inconclusive
+    )
+      return `Dependency advisory coverage is incomplete. See ${name} for details.`;
+  } catch {
+    return unavailable;
+  }
+}
+
 function supplementary(scan: Scan, coverage: CoverageDocument) {
   const paths = new Set<string>();
   const include = (value: string) => {
@@ -510,6 +535,17 @@ export async function prepareScanFinalization(
     findings.findings = selected;
     if (!wasSealed) {
       const refs = supplementary(scan, coverage);
+      if (options.requireDependencyChainReview) {
+        scan.extensions = {
+          ...asRecord(scan.extensions),
+          dependencyChainReview: requireDependencyChainReview(coverage),
+        };
+        const gap = await dependencyWarning(reader);
+        if (gap) {
+          warnings.push(gap);
+          (scan.scope.limitations ??= []).push(gap);
+        }
+      }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [
         record(findingsFile, findings),

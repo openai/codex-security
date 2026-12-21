@@ -148,6 +148,7 @@ const referenceFields = [
   "sha256",
   "cveIds",
   "advisoryIds",
+  "advisoryAliasGroups",
   "chainDescription",
 ];
 
