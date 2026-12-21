@@ -109,7 +109,7 @@ async function stagePackage(
     const algorithm = part === "data" ? "sha256" : "sha1";
     let segment;
     if (typeof input === "string") {
-      // apko 1.4.13 keys the signature and control files by the control digest.
+      // apko keys the signature and control files by the control digest.
       const key = part === "data" ? pkg.data : pkg.control;
       const digest = Buffer.from(
         key.checksum.slice(algorithm.length + 1),
