@@ -3285,7 +3285,7 @@ export async function main(
       removeSignals();
     }
   }
-  let selectedFindingField: unknown;
+  let findingResult: unknown;
   async function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
@@ -3293,12 +3293,7 @@ export async function main(
     const { signal, removeSignals } = commandSignal(dependencies);
     try {
       const result = await run(signal);
-      const filter = frameworkFlags.filters.at(-1);
-      if (filter) {
-        const paths = Filter.parse(filter);
-        if (paths.length === 1 && paths[0]?.length === 1)
-          selectedFindingField = Filter.apply(result, paths);
-      }
+      if (frameworkFlags.filters.length) findingResult = result;
       return result;
     } catch (error) {
       errorOutput.write(
@@ -9873,18 +9868,20 @@ export async function main(
       !inspection &&
       ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
     ) {
-      const format = formats.at(-1);
-      const value = selectedFindingField;
-      // Incur writes a selected TOON string verbatim. Quote the whole value
-      // when escaping controls, but leave token windows and envelopes intact.
-      if (
-        (format === undefined || format === "toon") &&
-        typeof value === "string" &&
-        (response === value || response === value + "\n")
-      ) {
-        const escaped = escapeReportOutput(response, undefined, value);
-        if (escaped !== value) response = escaped + "\n";
-      } else response = escapeReportOutput(response, format);
+      const format = formats.at(-1) ?? "toon";
+      const filter = frameworkFlags.filters.at(-1);
+      const raw = response;
+      response = escapeReportOutput(raw, format);
+      // Incur writes filtered TOON strings verbatim. Only a complete scalar
+      // needs quoting as one value, including any punctuation or backslashes.
+      if (format === "toon" && filter && !fullOutput && raw !== response) {
+        const value = Filter.apply(findingResult, Filter.parse(filter));
+        if (
+          typeof value === "string" &&
+          (raw === value || raw === value + "\n")
+        )
+          response = escapeReportOutput(raw, format, value) + "\n";
+      }
     }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
