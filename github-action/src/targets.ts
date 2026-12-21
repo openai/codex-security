@@ -157,5 +157,6 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff,
+    ...(diffBase !== undefined && {diffBase}) };
 }

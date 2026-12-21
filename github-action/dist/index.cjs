@@ -99914,7 +99914,14 @@ async function resolveTarget(inputs, event) {
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : "", publishable, emptyDiff, diffBase };
+  return {
+    repository,
+    scannedSha,
+    analysisRef: publishable ? analysisRef : "",
+    publishable,
+    emptyDiff,
+    ...diffBase !== void 0 && { diffBase }
+  };
 }
 
 // src/runtime.ts
@@ -100198,7 +100205,15 @@ async function setupRuntime(options) {
   const home = (0, import_node_path4.join)(root, "home");
   const codexHome = (0, import_node_path4.join)(root, "codex-home");
   const stateDirectory = (0, import_node_path4.join)(root, "state");
-  const paths = { root, home, codexHome, stateDirectory, runnerPath, runnerTrackingId, runnerLibraryPath };
+  const paths = {
+    root,
+    home,
+    codexHome,
+    stateDirectory,
+    runnerPath,
+    ...runnerTrackingId !== void 0 && { runnerTrackingId },
+    ...runnerLibraryPath !== void 0 && { runnerLibraryPath }
+  };
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
     if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
@@ -100228,11 +100243,12 @@ async function setupRuntime(options) {
       `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`
     ];
     if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const diagnostics = options.log ? { log: options.log } : {};
     const install = await runProcess(npmPath, args, {
       cwd: destination,
       env: { ...env, NODE_EXTRA_CA_CERTS: caCerts },
       timeoutMs: 10 * 60 * 1e3,
-      log: options.log
+      ...diagnostics
     });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");
@@ -100243,8 +100259,15 @@ ${details}`);
     const cliPath = await regularFile((0, import_node_path4.join)(cliPackage, "bin", "codex-security.mjs"));
     const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
     if (options.model) {
+      const { RUNNER_ENVIRONMENT: runnerEnvironment, ImageOS: imageOS } = process.env;
       await ensureSandbox(
-        { cwd: root, env, runnerEnvironment: process.env.RUNNER_ENVIRONMENT, imageOS: process.env.ImageOS, log: options.log },
+        {
+          cwd: root,
+          env,
+          ...diagnostics,
+          ...runnerEnvironment !== void 0 && { runnerEnvironment },
+          ...imageOS !== void 0 && { imageOS }
+        },
         () => checkSandbox(nodePath, cliPath, options, { ...env, CODEX_HOME: (0, import_node_path4.join)(root, "probe-home") })
       );
       try {
@@ -100634,12 +100657,10 @@ function resultSummary(result, inputs, target, artifactUrl) {
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
     const message = plain(finding.summary, 4e3);
-    const props = {
-      title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200),
-      file: finding.path,
-      startLine: finding.startLine,
-      endLine: finding.endLine
-    };
+    const props = { title: plain(`${finding.severity.toUpperCase()}: ${finding.title}`, 200) };
+    if (finding.path !== void 0) props.file = finding.path;
+    if (finding.startLine !== void 0) props.startLine = finding.startLine;
+    if (finding.endLine !== void 0) props.endLine = finding.endLine;
     warning(message, props);
   }
   if (result.findings.length > 50) notice("Additional findings are available in the job summary and reports.");
@@ -100752,6 +100773,7 @@ async function runAction(actionRoot, overrides = {}) {
       if (!process.env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is required.");
       tempRoot = await (0, import_promises10.realpath)(process.env.RUNNER_TEMP);
       const log2 = (message) => safeLogLines(message).forEach(info);
+      const diagnostics = inputs.verbose ? { log: info } : {};
       log2(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
@@ -100763,7 +100785,7 @@ async function runAction(actionRoot, overrides = {}) {
           provider: inputs.provider,
           model: inputs.model,
           useRunnerNpmConfig: inputs.useRunnerNpmConfig,
-          log: inputs.verbose ? info : void 0
+          ...diagnostics
         });
       } finally {
         clearInterval(timer);
@@ -100787,7 +100809,7 @@ async function runAction(actionRoot, overrides = {}) {
           cwd: target.repository,
           env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
-          log: inputs.verbose ? info : void 0
+          ...diagnostics
         });
       } finally {
         clearInterval(timer);
