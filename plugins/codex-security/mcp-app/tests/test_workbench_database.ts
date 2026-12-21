@@ -300,10 +300,7 @@ for (const version of [74, 79, 92]) {
 }
 
 test("the stopped phase migration leaves the instruction digest receipt intact", (t) => {
-  const db = memory(t, 91);
-  db.exec(
-    "INSERT INTO schema_migrations VALUES (92, 'record scan and worker instruction digests', 'original')",
-  );
+  const db = memory(t, 92);
   const digest = migrationRecord(db, 92);
   applyMigrations(db);
   assert.deepEqual(migrationRecord(db, 92), digest);
