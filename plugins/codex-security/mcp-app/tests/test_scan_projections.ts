@@ -318,21 +318,7 @@ async function run(
   return JSON.parse(output).runs[0];
 }
 
-test("SARIF keeps JSON source rules on results without changing alert identity", async () => {
-  const fields = {
-    ruleId: "import.json",
-    provenance: { source: "json_import" },
-  };
-  const {
-    results: [before],
-  } = await run(fields);
-  const extensions = { import: { sourceRuleId: "scanner/example" } };
-  const after = await run({ ...fields, extensions });
-  assert.deepEqual(after.results[0], {
-    ...before,
-    properties: { ...before.properties, sourceRuleId: "scanner/example" },
-  });
-  assert.equal(after.tool.driver.rules[0].id, "import.json");
+test("SARIF omits the generated CSV rule from source metadata", async () => {
   const csv = await run({
     ruleId: "import.csv",
     provenance: { source: "csv_import" },
@@ -355,14 +341,16 @@ test("SARIF keeps each source rule with its occurrence when JSON imports share a
     ruleId: "import.json",
     provenance: { source: "json_import" },
   }));
-  const control = await run(rows);
-  const imported = rows.map((row) => ({
-    ...row,
-    extensions: { import: { sourceRuleId: sourceRules[row.occurrenceId] } },
-  }));
-  for (const input of [imported, imported.toReversed()]) {
-    const output = await run(input);
-    assert.equal(output.results.length, rows.length);
+  for (const input of [rows.slice(0, 1), rows, rows.toReversed()]) {
+    const control = await run(rows.slice(0, input.length));
+    const output = await run(
+      input.map((row) => ({
+        ...row,
+        extensions: { import: { sourceRuleId: sourceRules[row.occurrenceId] } },
+      })),
+    );
+    assert.equal(output.tool.driver.rules[0].id, "import.json");
+    assert.equal(output.results.length, input.length);
     for (const { properties } of output.results) {
       assert.equal(
         properties.sourceRuleId,
