@@ -94,17 +94,32 @@ const apkName = new RegExp(aptName, "i");
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
 function installsPackage(command: string[], packageName: string) {
-  const [manager, action, ...operands] = command;
+  const [manager, action] = command;
   const apt = manager === "apt-get" && action === "install";
   const apk = manager === "apk" && action === "add";
   if (!apt && !apk) return false;
-  if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
+  const leadingOptions = apt
+    ? ["-y", "--yes", "--assume-yes", "--no-install-recommends"]
+    : ["--no-cache"];
+  let index = 2;
+  while (index < command.length && leadingOptions.includes(command[index]))
+    index++;
+
   const literal = apt ? aptName : apkName;
-  return (
-    operands.includes(packageName) &&
-    operands.every((name) => literal.test(name))
-  );
+  let found = false;
+  for (; index < command.length; index++) {
+    const operand = command[index];
+    if (operand.endsWith("-")) return false;
+    // Both managers accept name=version. A version may end in a wildcard.
+    const name = operand.replace(/=[A-Za-z0-9][A-Za-z0-9.+~:_-]*\*?$/u, "");
+    if (!literal.test(name)) return false;
+    if (name === packageName) found = true;
+  }
+  return found;
 }
+
+const officialDockerfileSyntax =
+  /^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}(?:@sha256:[0-9a-f]{64})?$/iu;
 
 function buildDeclarations(
   contents: string,
@@ -117,8 +132,7 @@ function buildDeclarations(
     const line = raw.trim();
     // Alternate frontends, escape characters, continued instructions and
     // heredoc bodies can change which physical lines are instructions.
-    if (/^#\s*syntax\s*=\s*docker\/dockerfile:1(?:\.\d+){0,2}$/iu.test(line))
-      continue;
+    if (officialDockerfileSyntax.test(line)) continue;
     if (/^#\s*(?:syntax|escape)\s*=/iu.test(line)) break;
     if (!line || line.startsWith("#")) continue;
     if (line.includes("<<") || line.endsWith("\\") || /^SHELL\b/iu.test(line))
