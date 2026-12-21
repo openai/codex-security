@@ -608,6 +608,56 @@ test("all-repository reviews honor source associations for a prototype-like find
   expect(await readJson(join(f.scanDir, "findings.json"))).toEqual(f.document);
 });
 
+test("an embedder cannot change the vector space of an in-flight cache write", async () => {
+  const f = await fixture();
+  const binding = {
+    ...f.embedding,
+    embedder: {
+      async embed() {
+        binding.model = "other-model";
+        binding.dimensions = 2;
+        return [{ model: binding.model, vector: [1, 0] }];
+      },
+    },
+  };
+  await expect(f.dedupe({ embedding: binding })).rejects.toThrow(
+    "embedding_failed",
+  );
+  // An inconsistent vector would suppress this provider call on the next run.
+  await f.dedupe();
+  expect(f.embed).toHaveBeenCalledWith([f.anchor]);
+});
+
+test("injected reviews cannot rewrite the next stage's evidence or change the representative", async () => {
+  const f = await fixture();
+  const neighbor = neighborOf(f.anchor, "z");
+  neighbor.severity = { level: "informational" };
+  await f.insertFinding(neighbor);
+  const result = await f.dedupe(
+    {},
+    {
+      reviewer: {
+        async screen(items) {
+          const candidate = items[1]!;
+          candidate.findingId = "other";
+          if (candidate.severity) candidate.severity.level = "critical";
+          return { decisions: { "pair-1": same } };
+        },
+        async reviewPair(items) {
+          expect(items[1]).toEqual(neighbor);
+          items[0]!.severity = { level: "informational" };
+          items[1]!.severity = { level: "critical" };
+          return same;
+        },
+      },
+    },
+  );
+  expect(result.uniqueFindingIds).toEqual([f.anchor.findingId]);
+  expect(result.duplicateGroups).toEqual([
+    [f.anchor.findingId, neighbor.findingId],
+  ]);
+});
+
 test("each change of model, dimensions or namespace invalidates the prepared vector space", async () => {
   const f = await fixture();
   let prior: LocalDeduplication | undefined;

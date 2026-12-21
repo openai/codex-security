@@ -335,14 +335,15 @@ async function deduplicateResolvedScan(
       await client.storeDedupeGroups(groups);
       return result;
     }
-    const reviewEnvironment = dependencies.reviewer
+    const { reviewer } = dependencies;
+    const reviewEnvironment = reviewer
       ? environment
       : await (dependencies.resolveReviewEnvironment ?? comparisonEnvironment)(
           environment,
           undefined,
           options.signal,
         );
-    const reviewConfiguration = dependencies.reviewer
+    const reviewConfiguration = reviewer
       ? {}
       : await modelConfigurationForReview(
           environment,
@@ -361,7 +362,7 @@ async function deduplicateResolvedScan(
         dependencies.surface ?? "sdk",
       );
     const privateStatePaths: string[] = [];
-    if (workflow && !dependencies.reviewer) {
+    if (workflow && !reviewer) {
       const root = await canonicalizeModelSafePath(repositoryPath);
       const sqliteHome = await canonicalizeModelSafePath(
         reviewSqliteHome(reviewEnvironment, reviewConfiguration),
@@ -415,12 +416,18 @@ async function deduplicateResolvedScan(
           return neighborhood;
         },
       },
-      dependencies.reviewer ??
-        new CodexGroupingReviewer(
-          checkpoints ?? runner,
-          reviewConfiguration,
-          (findings) => savedSourceContext(repositoryId, findings, sources),
-        ),
+      // Injected callbacks can edit their inputs. Built-in reviews need the
+      // original objects to look up their saved source associations.
+      reviewer
+        ? {
+            screen: (items) => reviewer.screen(structuredClone(items)),
+            reviewPair: (items) => reviewer.reviewPair(structuredClone(items)),
+          }
+        : new CodexGroupingReviewer(
+            checkpoints ?? runner,
+            reviewConfiguration,
+            (findings) => savedSourceContext(repositoryId, findings, sources),
+          ),
       options.signal,
       options.concurrency,
     );

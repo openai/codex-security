@@ -138,7 +138,7 @@ export class LocalDeduplication {
       ? undefined
       : customEmbeddingEndpoint(environment, url);
     const endpoint = url || EMBEDDINGS_URL;
-    this.embedding = embedding ?? {
+    const { model, dimensions, cacheNamespace, embedder } = embedding ?? {
       ...(custom ?? DEFAULT_EMBEDDING),
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
@@ -149,12 +149,14 @@ export class LocalDeduplication {
         onEmbeddingUsage,
       ),
     };
-    // The digest keeps endpoint/namespace details out of persisted cache keys.
+    // Keep later vector checks bound to the same settings as the cache digest,
+    // even if the caller updates its binding during an asynchronous batch.
+    this.embedding = { model, dimensions, cacheNamespace, embedder };
     this.space = workflowDigest({
       version: 1,
-      model: this.embedding.model,
-      dimensions: this.embedding.dimensions,
-      namespace: this.embedding.cacheNamespace,
+      model,
+      dimensions,
+      namespace: cacheNamespace,
       ...(custom && !usesOpenAiTokens(custom) && { input: "text" }),
     });
   }
