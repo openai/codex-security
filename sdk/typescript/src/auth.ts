@@ -3,12 +3,11 @@ import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { TomlTable } from "smol-toml";
+import { parse, type TomlTable } from "smol-toml";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   CODEX_AUTH_CONFIG_KEYS,
   jsonCodexConfig,
-  parseCodexSettings,
   type JsonObject,
   type NativeCodexConfig,
 } from "./config.js";
@@ -98,9 +97,10 @@ export async function readNativeCodexHomeConfig(
 ): Promise<TomlTable> {
   const path = join(configuredCodexHome(environment), "config.toml");
   try {
-    return parseCodexSettings(
-      await readFile(path, { encoding: "utf8", signal }),
-    );
+    // Provider diagnostics include the parser's source excerpt. The CLI escapes terminal controls.
+    return parse(await readFile(path, { encoding: "utf8", signal }), {
+      integersAsBigInt: "asNeeded",
+    });
   } catch (error) {
     signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
