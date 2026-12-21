@@ -242,8 +242,11 @@ Some cybersecurity requests and protected findings require
 ### Daybreak opt-in
 
 Use `--codex daybreak=true` for native Codex selection. This can choose Red
-when a model offers Red without Blue. Leave the toggle unset for the
-[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
+when a model offers Red without Blue. With bundled Codex and the built-in
+OpenAI provider, [scans](#select-a-cyber-access-program),
+[local patches](#choose-a-patch-model), [fix verification](#verify-fixes),
+and [local validation](validation.md) prefer Blue when available. Leave
+the toggle unset for automatic selection or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -3934,6 +3937,18 @@ model (default `gpt-5.6-sol`).
   Reviewers and the judge use the configured default. An explicit model
   applies to all roles.
 
+With the built-in OpenAI provider, local `patch` commands use their own
+credentials and Daybreak settings. When Daybreak is unset, they check the
+configured model's catalog for Daybreak Blue before choosing a compatible
+patch model. They request Standard if Blue is absent or catalog metadata
+is missing. A Red-only model requires explicit opt-in with
+`--codex daybreak=true`. Use `--codex daybreak=false` to request Standard.
+This applies to issue text, files, URLs, finding IDs, saved scans and Linear
+issues in both patch modes, including reviews and risk assessments.
+As with scans, API keys require Cyber access program forwarding for automatic
+selection. Multi-pass runs with this default start a new checkpoint if the
+previous checkpoint used the old Standard default.
+
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
 scan and Astra is available only with Standard, the patch keeps the scan
@@ -3959,13 +3974,17 @@ codex-security scan . --patch
 # Pin the same model for both steps.
 codex-security scan . --patch --model gpt-5.6-sol
 
-# Ask Codex to use Daybreak when patching saved findings.
-codex-security patch --scan SCAN_ID --codex daybreak=true
+# Use automatic program selection with saved findings or an issue description.
+codex-security patch --scan SCAN_ID
+codex-security patch OCCURRENCE_ID
+codex-security patch "Bind the title parameter in the public catalog query"
+
+# Request Standard for this patch.
+codex-security patch --scan SCAN_ID --codex daybreak=false
 ```
 
 To pin different models, run the commands separately. Replace `SCAN_ID` with
-the completed scan's ID. `patch --scan` reads saved findings and uses its
-own authentication and Daybreak settings.
+the completed scan's ID.
 
 ```bash
 codex-security scan . --model gpt-5.6-sol
@@ -4042,6 +4061,12 @@ Each saved ID you supply must match an open finding that meets any
 `--severity` threshold. Otherwise the command exits with code 2 before
 verification starts. With `--scan` alone or a severity filter and no IDs,
 an empty selection succeeds without running a check.
+
+Local verification checks the configured model's catalog using the current
+sign-in. With the built-in OpenAI provider, it requests Daybreak Blue when
+available and Standard when Blue is unavailable or cannot be verified. A
+Red-only model requires explicit opt-in. Use `--codex daybreak=false` to
+request Standard. Verification keeps its configured model and read-only sandbox.
 
 The CLI selects findings from the workbench and loads their evidence from the
 saved scan artifacts. It measures the verification request with that evidence
