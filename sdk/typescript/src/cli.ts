@@ -8193,6 +8193,7 @@ export async function main(
                 options.scan,
                 options.severity,
                 dependencies,
+                "verification",
               )
             : undefined;
           const imports = linear
@@ -10459,7 +10460,7 @@ async function selectSavedOccurrences(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation" | "history",
+  purpose?: "validation" | "history" | "verification",
 ) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
@@ -10511,7 +10512,7 @@ async function selectSavedOccurrences(
     );
 
   if (
-    purpose &&
+    (purpose === "validation" || purpose === "history") &&
     (scan.progress?.status !== "complete" || !scan.sealManifestDigest)
   )
     throw new CodexSecurityError(
@@ -10559,11 +10560,17 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
-  for (const finding of purpose === "validation" ? selected : findings) {
+  const requireSelected =
+    purpose === "validation" || purpose === "verification";
+  for (const finding of requireSelected ? selected : findings) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
     if (finding.findingId) requested.delete(finding.findingId);
   }
+  if (requested.size && purpose === "verification")
+    throw new CodexSecurityError(
+      `Cannot verify ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
+    );
   if (requested.size)
     throw new CodexSecurityError(
       purpose === "validation"
@@ -10583,7 +10590,7 @@ async function selectSavedFindings(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation",
+  purpose?: "validation" | "verification",
 ): Promise<SelectedFindings> {
   const { findings: selected, ...target } = await selectSavedOccurrences(
     identifiers,
