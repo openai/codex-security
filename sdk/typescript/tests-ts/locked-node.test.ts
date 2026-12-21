@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
-test("npm uses resolved packages, including nested installs and aliases", () => {
+test("npm reads nested packages, aliases and bundles from the package map", () => {
   const lock = JSON.stringify({
     lockfileVersion: 2,
     packages: {
@@ -38,7 +38,7 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
   ]);
 });
 
-test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", () => {
+test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
     dependencies: {
