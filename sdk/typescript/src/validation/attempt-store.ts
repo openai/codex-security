@@ -39,7 +39,7 @@ type RecordWrite =
 
 function decode(
   [kind, id]: RecordKey | RecordWrite | [Kind, unknown],
-  json: string,
+  json: unknown,
 ) {
   if (typeof id !== "string")
     throw new CodexSecurityError(
@@ -51,6 +51,8 @@ function decode(
       : Object.hasOwn(recordSchemas, kind) && recordSchemas[kind];
   if (!schema || (kind === "plan" && id !== "active"))
     throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
+  if (typeof json !== "string")
+    throw new CodexSecurityError(`Invalid investigation record ${kind}/${id}.`);
   let raw: unknown;
   try {
     raw = JSON.parse(json);
@@ -226,7 +228,7 @@ export class DependencyAttemptStore {
       id,
     )[0];
     if (!row) return undefined;
-    return decode(key, String(row["value"]));
+    return decode(key, row["value"]);
   }
 
   set(...entry: RecordWrite): void {
@@ -255,7 +257,7 @@ export class DependencyAttemptStore {
     return this.rows(
       "SELECT id, value FROM records WHERE kind = ? ORDER BY rowid",
       kind,
-    ).map((row) => decode([kind, row["id"]], String(row["value"])));
+    ).map((row) => decode([kind, row["id"]], row["value"]));
   }
 
   claim<T>(id: string, revision?: number): StoredClaim<T> | undefined {

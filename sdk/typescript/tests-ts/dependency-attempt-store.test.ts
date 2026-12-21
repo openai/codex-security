@@ -76,6 +76,14 @@ test("rejects malformed stored records on both single and bulk reads without rew
     );
     expect(store.get("approved-use", "claim")).toBe(1);
 
+    // String(Uint8Array.of(1)) is "1", a valid but unintended revision.
+    db.query("UPDATE records SET value = X'01' WHERE id = 'claim'").run();
+    expect(() => store.get("approved-use", "claim")).toThrow(
+      "approved-use/claim",
+    );
+    expect(() => store.values("approved-use")).toThrow("approved-use/claim");
+    store.set("approved-use", "claim", 1);
+
     db.query("INSERT INTO records VALUES ('approved-use', X'41', '1')").run();
     expect(() => store.values("approved-use")).toThrow(
       "Invalid investigation record ID for approved-use",
