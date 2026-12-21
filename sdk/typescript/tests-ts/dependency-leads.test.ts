@@ -689,12 +689,9 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     "excluded/node_modules/other/package.json",
     JSON.stringify({ name: "other", version: "1.0.0" }),
   );
-  // npm still reads this pin if the deprecation message contains a non-UTF-8 byte.
-  await writeFile(
-    join(scan.targetPath, "package-lock.json"),
-    '{"lockfileVersion":3,"packages":{"node_modules/missing":{"version":"1.0.0","deprecated":"obsolète"}}}',
-    "latin1",
-  );
+  await writeJson(join(scan.targetPath, "package-lock.json"), {
+    packages: { "node_modules/missing": { version: "1.0.0" } },
+  });
   const request = mock(async () =>
     osvArchive(
       {

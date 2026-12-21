@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { lockfileParser } from "../src/locked-packages.js";
 
-test("uv pins come from PyPI package records, including versions selected by different markers", () => {
+test.each(["pypi.org", "pypi.python.org"])("uv reads pins from %s", (host) => {
   const lock = `
 [[package]]
 name = "app"
@@ -11,12 +11,12 @@ dependencies = [{name = "codec"}]
 [[package]]
 name = "codec"
 version = "1.0rc1"
-source = { registry = "https://pypi.org/simple" }
+source = { registry = "https://${host}/simple" }
 resolution-markers = ["python_full_version < '3.13'"]
 [[package]]
 name = "codec"
 version = "2.0"
-source = { registry = "https://pypi.org/simple/" }
+source = { registry = "https://${host}/simple/" }
 [[package]]
 name = "codec"
 version = "3.0"
