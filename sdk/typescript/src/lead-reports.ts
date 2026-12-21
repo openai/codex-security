@@ -32,7 +32,7 @@ function normalize(id: string) {
 }
 
 function isAdvisoryId(id: string) {
-  return isGhsaId(id) || cveIdSchema.safeParse(id).success;
+  return isGhsaId(id) || cveIdSchema.validate(id);
 }
 
 /** Resolve staged citations back to input results and known OSV issues. */
@@ -72,9 +72,8 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
     const { context, ...original } = alert;
     const found = issues(alert);
     const imported = context?.findingLeadId !== undefined;
-    const label = imported ? context.findingLeadId : ruleId;
-    const parsed = cveIdSchema.safeParse(label?.toUpperCase());
-    const cves = parsed.success ? [parsed.data] : [];
+    const label = (imported ? context.findingLeadId : ruleId)?.toUpperCase();
+    const cves = cveIdSchema.validate(label) ? [label] : [];
     // Retain aliases learned from other inputs so the export can stand alone.
     const groups = [...found].map((id) => aliases.get(id) ?? [id]);
     const ids = groups.flat();

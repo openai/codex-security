@@ -5,7 +5,7 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
-import { regexes } from "zod";
+import { regexes, z } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
@@ -322,6 +322,7 @@ export async function readThreatModelExport(
 }
 
 type ContractOptions = {
+  validateRecoveryCoverage?: boolean;
   pluginRoot?: string;
   schemaDirectory?: string;
   expectedScanId?: string;
@@ -572,9 +573,7 @@ async function readSealedContract(
           ...(hasCoverage && Array.isArray(coverage.deferred)
             ? { deferredCount: coverage.deferred.length }
             : {}),
-          excludedPaths: (coverage.explicitExclusions ?? []).map(
-            (entry) => entry.pattern,
-          ),
+          ...reviewSummary(coverage),
         }
       : manifest.scan.review!;
     if (
@@ -585,7 +584,13 @@ async function readSealedContract(
         `Scan artifacts do not match selected scan ${options.expectedScanId}.`,
       );
     }
-    validateCanonicalContract(manifest, findings, coverage, profile);
+    validateCanonicalContract(
+      manifest,
+      findings,
+      coverage,
+      profile,
+      options.validateRecoveryCoverage,
+    );
     original?.findings.forEach(normalizeFindingLines);
 
     await validateSeal(
@@ -616,7 +621,7 @@ async function readSealedContract(
       ...(exporting ? { scanIdentity: scanRoot.reader.verify() } : {}),
       fileDigests,
       findingsBytes,
-      coverage: exporting ? coverage : undefined,
+      coverage: exporting || (comparison && hasCoverage) ? coverage : undefined,
     };
   }
 }
@@ -638,8 +643,54 @@ export function emptyLegacyCoverage(
   return true;
 }
 
+type Scan = ScanManifest["scan"];
+const inventoryStrategies = {
+  repository: "repository",
+  deep_repository: "repository",
+  scoped_path: "scoped_path",
+  diff: "diff",
+  commit: "diff",
+  branch_diff: "diff",
+  working_tree: "diff",
+} satisfies Record<
+  NonNullable<Scan["mode"]>,
+  CoverageDocument["inventoryStrategy"]
+>;
+
+// Interrupted drafts may lack an ID or scope paths. Leave defaults to the
+// recovery path and keep the original review evidence for final validation.
+const paths = z.array(z.string()).optional();
+const reviewInput = z.object({
+  id: z.string().nullish(),
+  mode: z
+    .custom<NonNullable<Scan["mode"]>>(
+      (value) =>
+        typeof value === "string" && Object.hasOwn(inventoryStrategies, value),
+    )
+    .optional(),
+  scope: z.object({ includePaths: paths, excludePaths: paths }),
+  review: z.object({ excludedPaths: paths }).optional(),
+  reviewState: z.custom<NonNullable<Scan["reviewState"]>>(isRecord).optional(),
+});
+
+export function reviewSummary(
+  coverage: Pick<CoverageDocument, "explicitExclusions">,
+) {
+  return {
+    excludedPaths: (coverage.explicitExclusions ?? []).map(
+      (row) => row.pattern,
+    ),
+  };
+}
+
+export function draftReviewState(scan: unknown) {
+  if (!reviewInput.validate(scan))
+    throw new ContractValidationError("Invalid inline review.");
+  return trackingReviewState(scan);
+}
+
 /** Tracking validates this materialized coverage view for current manifests. */
-export function trackingReviewState(scan: ScanManifest["scan"]) {
+export function trackingReviewState(scan: z.infer<typeof reviewInput>) {
   const { mode = "repository" } = scan;
   return {
     surfaces: [],
@@ -653,12 +704,7 @@ export function trackingReviewState(scan: ScanManifest["scan"]) {
     schemaVersion: "1.0",
     scanId: scan.id,
     mode,
-    inventoryStrategy:
-      mode === "scoped_path"
-        ? mode
-        : ["diff", "commit", "branch_diff", "working_tree"].includes(mode)
-          ? "diff"
-          : "repository",
+    inventoryStrategy: inventoryStrategies[mode],
     includePaths: scan.scope.includePaths,
     excludePaths: scan.scope.excludePaths,
   };
@@ -787,6 +833,7 @@ function validateCanonicalContract(
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
   profile: AdmissionProfile,
+  recovery = false,
 ): void {
   if (
     findings.scanId !== manifest.scan.id ||
@@ -885,7 +932,7 @@ function validateCanonicalContract(
     }
     resolvedDeferredIds.add(resolved.id);
   }
-  validateFindingRows(manifest.scan, findings.findings, profile);
+  validateFindingRows(manifest.scan, findings.findings, profile, recovery);
 }
 
 function requirePath(path: string, context: string, allowDot = false) {
@@ -927,9 +974,13 @@ function validateSourceRange(
 }
 
 export function validateFindingRows(
-  scan: ScanManifest["scan"],
+  scan: {
+    id: string;
+    target: Pick<ScanManifest["scan"]["target"], "targetId">;
+  },
   rows: FindingsDocument["findings"],
   profile: AdmissionProfile,
+  recovery = false,
 ) {
   const requireText = textValidator(profile);
   const occurrenceIds = new Set<string>();
@@ -958,11 +1009,13 @@ export function validateFindingRows(
       validateSourceRange(location, `${context}.locations[${index}]`);
     // Publication can display historical snippets with repeated IDs or blank
     // text. Tracking must bind each reference to one nonempty snippet.
-    const evidenceIds = profile === "tracking" ? new Set<string>() : undefined;
+    const evidenceIds =
+      recovery || profile === "tracking" ? new Set<string>() : undefined;
     for (const [index, evidence] of (finding.codeEvidence ?? []).entries()) {
       const evidenceContext = `${context}.codeEvidence[${index}]`;
       if (evidenceIds) {
-        requireText(evidence.code, `${evidenceContext}.code`);
+        if (profile === "tracking")
+          requireText(evidence.code, `${evidenceContext}.code`);
         if (evidenceIds.has(evidence.id))
           throw new ContractValidationError(
             `${evidenceContext}.id: duplicate code-evidence id.`,

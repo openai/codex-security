@@ -4,6 +4,7 @@ import { text, digest } from "./schemas.js";
 import { z } from "zod";
 import { dependencyPremiseRefSchema } from "./analyzers/repository/review-queue.js";
 import {
+  containsLine,
   dependencyGitCommitSchema,
   dependencyTargetSchema,
 } from "./source-identity.js";
@@ -15,7 +16,11 @@ import {
 
 const lineReference = z.strictObject({
   path: z.string().min(1),
-  line: z.number().int().positive(),
+  line: z.int().positive(),
+});
+
+const site = lineReference.extend({
+  commit: dependencyGitCommitSchema.optional(),
 });
 
 const condition = z
@@ -29,7 +34,7 @@ const condition = z
     ({ status, citations }) => status === "unknown" || citations.length > 0,
     {
       path: ["citations"],
-      message: "A met or ruled-out condition requires at least one cited line.",
+      error: "A met or ruled-out condition requires at least one cited line.",
     },
   );
 
@@ -49,25 +54,19 @@ const dependencyUseProofSchema = z.strictObject({
 
 export function assertDependencyUseProofCitations(
   proof: z.infer<typeof dependencyUseProofSchema>,
-  evidence: readonly {
-    path: string;
-    startLine: number;
-    endLine: number;
-    commit?: string;
-  }[],
+  evidence: readonly z.infer<typeof dependencyCitationRangeSchema>[],
   context = "this use",
 ): void {
-  const refs: { path: string; line: number; commit?: string }[] =
-    proof.conditions.flatMap(({ citations }) => citations);
+  const refs: z.infer<typeof site>[] = proof.conditions.flatMap(
+    ({ citations }) => citations,
+  );
   if (proof.sink) refs.push(proof.sink.callSite);
   for (const { path, line, commit } of refs) {
     if (
       !evidence.some(
         (cite) =>
-          cite.path === path &&
-          (commit === undefined || cite.commit === commit) &&
-          cite.startLine <= line &&
-          line <= cite.endLine,
+          containsLine(cite, path, line) &&
+          (commit === undefined || cite.commit === commit),
       )
     )
       throw new Error(
@@ -251,9 +250,6 @@ const serviceAssociation = z.strictObject({
       "Original bound evidence that establishes this service association.",
     ),
 });
-const site = lineReference.extend({
-  commit: dependencyGitCommitSchema.optional(),
-});
 const argument = text.describe(
   "Exact single-line expression carrying the input at the cited site. Omit when ambiguous.",
 );
@@ -337,7 +333,7 @@ export const dependencyCoverageDispositionSchema = z.strictObject({
     .array(
       z.strictObject({
         path: z.string(),
-        line: z.number().int().positive().optional(),
+        line: z.int().positive().optional(),
       }),
     )
     .optional(),
@@ -366,7 +362,7 @@ export const dependencyClaimEvidenceSchema = z.strictObject({
   receipts: z.record(text, evidenceJsonValue),
 });
 
-const tokens = z.number().int().nonnegative();
+const tokens = z.int().nonnegative();
 // Keep the result and completeness separate. Zero matches in a partial search
 // cannot rule out callers in files the tool never examined.
 export const dependencySearchSchema = z.strictObject({
@@ -409,8 +405,8 @@ const unavailableDataCoverage = z.discriminatedUnion("basis", [
   z.strictObject({
     basis: z.literal("observed_scope"),
     scope: text,
-    checked: z.number().int().min(2),
-    missing: z.number().int().min(2),
+    checked: z.int().min(2),
+    missing: z.int().min(2),
     checks: z.array(requiredRecordCheck).min(2),
     representativeness: text,
   }),
@@ -444,7 +440,7 @@ const retainedEvidence = z.strictObject({
   assessmentRevisions: z.array(
     z.strictObject({
       id: text,
-      revision: z.number().int().positive(),
+      revision: z.int().positive(),
       status: text,
     }),
   ),
