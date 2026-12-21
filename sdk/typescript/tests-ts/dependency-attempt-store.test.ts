@@ -22,7 +22,7 @@ test("an attempt reopens with its original evidence and only accepts the same re
   await using directory = await scopedTemporaryDirectory("dependency-attempt-");
   const file = join(directory.path, "attempt.sqlite");
   const identity = { repo: directory.path, sha: "a".repeat(40) };
-  const input = { version: "1.0.0", path: "package.json" };
+  const input = { kind: "coverage" as const, limitations: ["Version unknown"] };
   const store = new DependencyAttemptStore(file);
   const receipt = {
     server: "package",
@@ -186,10 +186,16 @@ test("two processes replacing the same claim revision leave one winner and prese
   const path = join(directory.path, "attempt.sqlite");
   const store = new DependencyAttemptStore(path);
   try {
-    const first = store.recordClaim("version", { version: "initial" });
+    const first = store.recordClaim("version", {
+      kind: "coverage",
+      limitations: ["initial"],
+    });
     expect(store.recordClaim("version", first.value)).toEqual(first);
     expect(() =>
-      store.recordClaim("version", { version: "different" }),
+      store.recordClaim("version", {
+        kind: "coverage",
+        limitations: ["different"],
+      }),
     ).toThrow(/expected revision/);
     const module = new URL(
       "../src/validation/attempt-store.ts",
@@ -200,7 +206,7 @@ test("two processes replacing the same claim revision leave one winner and prese
       const [file, version] = process.argv.slice(1);
       const store = new DependencyAttemptStore(file, {create: false});
       try {
-        store.recordClaim("version", {version}, 1);
+        store.recordClaim("version", {kind:"coverage",limitations:[version]}, 1);
         console.log(version);
       } catch (error) {
         if (!String(error).includes("expected revision")) throw error;
@@ -219,7 +225,7 @@ test("two processes replacing the same claim revision leave one winner and prese
     expect(store.claim("version", 1)).toEqual(first);
     expect(store.claim("version")).toMatchObject({
       revision: 2,
-      value: { version: winners[0] },
+      value: { kind: "coverage", limitations: [winners[0]] },
     });
     expect(store.claims()).toEqual([store.claim("version")!]);
   } finally {
@@ -253,5 +259,51 @@ test.each([
   for (const create of [false, true]) {
     expect(() => new DependencyAttemptStore(file, { create })).toThrow(error);
     expect(await readFile(file)).toEqual(before);
+  }
+});
+
+test("checks claim hash, shape and metadata before reusing a revision", async () => {
+  await using directory = await scopedTemporaryDirectory("invalid-claim-");
+  const file = join(directory.path, "attempt.sqlite");
+  const store = new DependencyAttemptStore(file);
+  const db = new Database(file);
+  const value = {
+    kind: "premise" as const,
+    dependencies: [],
+    receiptIds: [],
+    scope: "checkout",
+    sources: [],
+    statement: "First review",
+  };
+  try {
+    const id = "premise:one";
+    const first = store.recordClaim(id, value);
+    // @ts-expect-error Premise sources must be bound citations.
+    expect(() => store.recordClaim(id, { ...value, sources: 42 }, 1)).toThrow(
+      "Invalid investigation claim",
+    );
+    expect(() =>
+      store.recordClaim(id, { kind: "coverage", limitations: [] }, 1),
+    ).toThrow("Invalid investigation claim");
+    expect(store.claim(id)).toEqual(first);
+    store.recordClaim(id, { ...value, statement: "Second review" }, 1);
+    db.query("UPDATE claims SET value = ? WHERE revision = 2").run(
+      JSON.stringify(value),
+    );
+    expect(() => store.claim(id)).toThrow("hash mismatch");
+    expect(() => store.claims()).toThrow("hash mismatch");
+    expect(() => store.recordClaim(id, value, 2)).toThrow("hash mismatch");
+    expect(store.claim(id, 1)).toEqual(first);
+
+    // Even when the hash matches, reject an invalid payload or revision.
+    db.query(
+      "UPDATE claims SET value = 'null', hash = ? WHERE revision = 2",
+    ).run(dependencyRecordHash(null));
+    expect(() => store.claim(id, 2)).toThrow("Invalid investigation claim");
+    db.query("UPDATE claims SET revision = 0 WHERE revision = 1").run();
+    expect(() => store.claim(id, 0)).toThrow("Invalid investigation claim");
+  } finally {
+    db.close();
+    store.close();
   }
 });

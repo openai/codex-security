@@ -1,3 +1,8 @@
+import {
+  storedClaimSchema,
+  type Claim,
+  type LedgerEntry,
+} from "./analyzers/repository/claim-schemas.js";
 import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
@@ -84,13 +89,21 @@ export interface StoredClaim<T> extends PremiseRef {
   value: T;
 }
 
-function readClaim<T>(row: Row): StoredClaim<T> {
-  return {
-    id: String(row["id"]),
-    revision: Number(row["revision"]),
-    hash: String(row["hash"]),
-    value: JSON.parse(String(row["value"])) as T,
-  };
+function readClaim(row: Row): LedgerEntry {
+  const { id, revision, hash: digest, value: json } = row;
+  if (typeof json !== "string" || hash("sha256", json) !== digest)
+    throw new CodexSecurityError("Investigation claim hash mismatch.");
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new CodexSecurityError("Invalid JSON in investigation claim.");
+  }
+  // Validate the original, retaining excerpts and opaque evidence exactly as hashed.
+  const claim = { id, revision, hash: digest, value };
+  if (!storedClaimSchema.validate(claim))
+    throw new CodexSecurityError("Invalid investigation claim.");
+  return claim;
 }
 
 /** Synchronous transactions keep claim revisions and evidence writes atomic across processes. */
@@ -256,7 +269,7 @@ export class DependencyAttemptStore {
     ).map((row) => decode([kind, row["id"]], row["value"]));
   }
 
-  claim<T>(id: string, revision?: number): StoredClaim<T> | undefined {
+  claim(id: string, revision?: number): LedgerEntry | undefined {
     const rows =
       revision === undefined
         ? this.rows(
@@ -268,24 +281,34 @@ export class DependencyAttemptStore {
             id,
             revision,
           );
-    return rows[0] && readClaim<T>(rows[0]);
+    return rows[0] && readClaim(rows[0]);
   }
 
-  claims<T>(): StoredClaim<T>[] {
+  claims(): LedgerEntry[] {
     return this.rows(
       "SELECT c.* FROM claims c JOIN (SELECT id, MAX(revision) AS revision FROM claims GROUP BY id) latest USING (id, revision) ORDER BY c.id",
-    ).map(readClaim<T>);
+    ).map(readClaim);
   }
 
-  recordClaim<T>(
+  recordClaim(
     id: string,
-    value: T,
+    value: Claim["value"],
     expectedRevision?: number,
-  ): StoredClaim<T> {
+  ): Claim;
+  recordClaim(
+    id: string,
+    value: LedgerEntry["value"],
+    expectedRevision?: number,
+  ): LedgerEntry;
+  recordClaim(
+    id: string,
+    value: LedgerEntry["value"],
+    expectedRevision?: number,
+  ): LedgerEntry {
     const json = encode(value);
     const digest = hash("sha256", json);
     return this.transaction(() => {
-      const current = this.claim<T>(id);
+      const current = this.claim(id);
       const revision = current?.revision ?? 0;
       if (expectedRevision !== undefined && expectedRevision !== revision)
         throw new CodexSecurityError(
@@ -296,6 +319,12 @@ export class DependencyAttemptStore {
         throw new CodexSecurityError(
           `Replacing claim ${id} requires its expected revision.`,
         );
+      const next = readClaim({
+        id,
+        revision: revision + 1,
+        hash: digest,
+        value: json,
+      });
       this.rows(
         "INSERT INTO claims VALUES (?, ?, ?, ?)",
         id,
@@ -303,12 +332,7 @@ export class DependencyAttemptStore {
         digest,
         json,
       );
-      return {
-        id,
-        revision: revision + 1,
-        hash: digest,
-        value: JSON.parse(json),
-      };
+      return next;
     });
   }
 

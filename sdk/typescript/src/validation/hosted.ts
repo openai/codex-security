@@ -36,6 +36,7 @@ import {
   submitPremisesSchema,
   type PremiseRef,
 } from "./analyzers/repository/review-queue.js";
+import type { LedgerEntry } from "./analyzers/repository/claim-schemas.js";
 import { issueScopes } from "./analyzers/repository/scopes.js";
 import {
   indexStackPacket,
@@ -303,22 +304,27 @@ async function initialize(
   });
 }
 
-function currentPremises(store: DependencyAttemptStore, refs: PremiseRef[]) {
+function currentPremises(
+  lookup: (id: string) => LedgerEntry | undefined,
+  refs: PremiseRef[],
+) {
   const rows = new Map<string, Claim>();
   const pending = [...refs];
   while (pending.length) {
     const ref = pending.pop()!;
-    const row = store.claim<Claim["value"]>(ref.id);
+    const row = lookup(ref.id);
     if (!row || row.value.kind !== "premise" || !sameRevision(ref, row))
       fail("Missing or stale supporting premise " + ref.id);
     if (rows.has(row.id)) continue;
-    rows.set(row.id, row);
+    rows.set(row.id, { ...row, value: row.value });
     pending.push(...row.value.dependencies);
   }
   return [...rows.values()];
 }
 
-type HostedClaim = Claim & { value: { observationId?: string } };
+type HostedClaim = Claim & {
+  value: Extract<Claim["value"], { kind: "use" | "disposition" }>;
+};
 // Publish cited ranges and bounded projections. Full receipts stay local.
 function citedEvidence(
   claims: Claim[],
@@ -551,16 +557,14 @@ async function executeHosted(
       sinks: metadata.sinks,
       advisoryDetails,
     };
-  const selected = (refs: PremiseRef[]) =>
-    premiseEvidence(
-      currentPremises(store, refs),
-      records,
-      (row) => claimInputs(row).keys,
+  const liveClaim = (id: string) => store.claim(id);
+  const evidenceFor = (rows: Claim[]) =>
+    premiseEvidence(rows, records, (row) => claimInputs(row).keys);
+  function findings(ledger = store.claims()) {
+    return ledger.filter(
+      (c): c is HostedClaim =>
+        c.value.kind === "use" || c.value.kind === "disposition",
     );
-  function findings() {
-    return store
-      .claims<HostedClaim["value"]>()
-      .filter((c) => c.value.kind === "use" || c.value.kind === "disposition");
   }
   function coverage(claims: HostedClaim[]) {
     const remaining = new Set(captures.keys());
@@ -624,7 +628,8 @@ async function executeHosted(
       assertWritable();
       if (batchCount !== store.size("observation-batch"))
         fail("Observations changed during export. Review next and retry.");
-      const claims = findings();
+      const ledger = store.claims();
+      const claims = findings(ledger);
       const state = coverage(claims);
       if (state.remainingObservations.length)
         fail("Missing observations: " + state.remainingObservations.join(", "));
@@ -637,10 +642,15 @@ async function executeHosted(
           (id) => "Unassessed: " + scopes.find((s) => s.id === id)!.component,
         ),
       ];
+      // Resolve every reference against the same validated revisions for this export.
+      const latest = new Map(ledger.map((row) => [row.id, row]));
+      const lookup = (id: string) => latest.get(id);
       const premises = currentPremises(
-        store,
+        lookup,
         claims.flatMap(claimDependencies),
       );
+      const selected = (refs: PremiseRef[]) =>
+        evidenceFor(currentPremises(lookup, refs));
       const report = finalize(
         context,
         claims,
@@ -698,9 +708,7 @@ async function executeHosted(
     "query-claims"() {
       const { ids } = claimsQuery.parse(input);
       return {
-        claims: store
-          .claims<HostedClaim["value"]>()
-          .filter((c) => !ids || ids.includes(c.id)),
+        claims: store.claims().filter((c) => !ids || ids.includes(c.id)),
       };
     },
     "record-observations"() {
@@ -791,7 +799,7 @@ async function executeHosted(
           const claims = prepared.map((c) =>
             store.recordClaim(c.id, c.value, c.expectedRevision),
           );
-          currentPremises(store, claims);
+          currentPremises(liveClaim, claims);
           return { claims: claims.map(reference) };
         }),
       );
@@ -804,7 +812,8 @@ async function executeHosted(
           const scope =
             scopes.find((s) => s.id === proposed.scope) ??
             fail("Unknown package scope " + proposed.scope);
-          const premise = (ref: PremiseRef) => selected([ref]).evidence;
+          const premise = (ref: PremiseRef) =>
+            evidenceFor(currentPremises(liveClaim, [ref])).evidence;
           const context = {
             directory: repo,
             scope,
@@ -842,7 +851,7 @@ async function executeHosted(
               { ...value, observationId: item.observationId },
               item.expectedRevision,
             );
-            currentPremises(store, claimDependencies(record));
+            currentPremises(liveClaim, claimDependencies(record));
             return reference(record);
           });
           return { claims, coverage: coverage(findings()) };

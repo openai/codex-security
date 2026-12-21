@@ -1085,7 +1085,7 @@ test("replacing an approved premise invalidates transitive users and preserves i
     receiptIds: string[],
     expectedRevision = 0,
   ) {
-    return store.recordClaim<Claim["value"]>(
+    return store.recordClaim(
       "premise:" + id,
       {
         kind: "premise",
@@ -1966,7 +1966,7 @@ test("an investigator tool cannot substitute for a running deployment and proven
   expect(verified.services).toEqual(associated.services);
   const store = new DependencyAttemptStore(":memory:");
   try {
-    const claim = store.recordClaim<Claim["value"]>("use-1", {
+    const claim = store.recordClaim("use-1", {
       kind: "use",
       use: verified,
     });

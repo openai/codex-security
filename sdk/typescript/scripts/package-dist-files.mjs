@@ -33,6 +33,7 @@ const distModules = [
   "validation/analyzers/repository/scopes",
   "validation/analyzers/repository/blocked-evidence",
   "validation/analyzers/repository/check",
+  "validation/analyzers/repository/claim-schemas",
   "validation/analyzers/repository/claims",
   "validation/analyzers/repository/coordinator",
   "validation/analyzers/repository/finding-stacks",
