@@ -77,6 +77,7 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -208,6 +209,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import { withScannerInput } from "./scanner-import.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
@@ -240,6 +242,7 @@ import {
 import {
   publishPatchReview,
   resolvePatchReviewPublisher,
+  type RunPatchReviewCommand,
 } from "./patch-publication.js";
 import { DEFAULT_DEDUPE_CONCURRENCY } from "./deduplication/deduplication.js";
 import {
@@ -5027,7 +5030,7 @@ export async function main(
   publication
     .command("findings", {
       description:
-        "Preview and import a saved scanner report locally or to Cloud.",
+        "Import a scanner report or publish a saved workbench import to Cloud.",
       usage: [
         {
           args: { file: true },
@@ -5037,6 +5040,10 @@ export async function main(
             sourceKey: true,
           },
           suffix: "[options]",
+        },
+        {
+          options: { importId: true, repository: true },
+          suffix: "--to cloud [options]",
         },
       ],
       examples: [
@@ -5053,7 +5060,7 @@ export async function main(
       ],
       hint:
         "Provide --source-key for every report. Omit --provider for automatic detection or select a reader explicitly for ambiguous formats. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
-        `For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed ${PACKAGE_NAME} package.\n\n` +
+        "From the original checkout, preview a saved import with --import-id ID --to cloud --repository REPO --dry-run. Omit the file and reader options.\n\n" +
         "Supported formats, repository setup, and export examples:\n" +
         "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
         "Use --full-output with --format json or --format jsonl.",
@@ -5061,9 +5068,8 @@ export async function main(
       args: z.object({
         file: z
           .string()
-          .describe(
-            "Saved report in a format accepted by the selected reader.",
-          ),
+          .optional()
+          .describe("Saved scanner report. Omit when using --import-id."),
       }),
       options: commandOptions({
         to: z
@@ -5072,11 +5078,13 @@ export async function main(
         repository: optionValue("--repository").describe(
           "Local repository path for --to local; authorized repository ID or URL for --to cloud.",
         ),
+        importId:
+          "Publish a saved batch from the current checkout using its original finding versions.",
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -5084,15 +5092,18 @@ export async function main(
           "Full Inspector project ARN independently verified for --source-repository-url. Required when the report does not identify its repository by URL.",
         trivyScanRoot:
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
-        sourceKey: optionValue("--source-key").describe(
-          "Stable namespace for the vendor tenant and findings; does not select a project.",
-        ),
+        sourceKey:
+          "Required for files. Stable namespace for the vendor tenant and findings.",
         dryRun: optInFlag(
           "Read and preview the destination and findings without storing them.",
         ),
         yes: optInFlag(
           "Confirm the previewed input without a prompt. Continuum inbox updates require a matching --dry-run.",
         ),
+      }).refine((o) => o.importId !== undefined || o.sourceKey !== undefined, {
+        path: ["sourceKey"],
+        message: "Missing required option --source-key.",
+        when: () => true,
       }),
       output: jsonDocument.optional(),
       async run({ args, options, format, formatExplicit, error: incurError }) {
@@ -5111,6 +5122,12 @@ export async function main(
           const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
           const humanSummary = useDefaultOutput(format);
+          const showFindings = (findings: ExternalFindings["findings"]) => {
+            for (const finding of findings.slice(0, 5))
+              writeDiagnostic(
+                `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
+              );
+          };
           const showExclusions = (excluded: ExternalFindings["excluded"]) => {
             const sample = excluded.slice(0, 5);
             for (const item of sample)
@@ -5192,16 +5209,25 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          const { importId, inspectorProjectArn, ...readerOptions } = options;
           let selectedProvider = options.provider;
           try {
-            const { inspectorProjectArn, ...readerOptions } = options;
             const directory = dependencies.currentDirectory();
-            const report = resolveInputPath(args.file, directory);
+            const cloudDependencies = {
+              sourceCheckout: directory,
+              environment: dependencies.environment,
+              fetch: dependencies.cloudFetch,
+              signal,
+              onProgress,
+            };
             const repository =
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const prepare = async (provider: ExternalFindingsReader) => {
+            const prepareFile = async (report: string, sourceKey: string) => {
+              const provider =
+                options.provider ??
+                (await detectScannerProvider(report, signal));
               selectedProvider = provider;
               let inspectorProjectMap: Map<string, string> | undefined;
               if (inspectorProjectArn !== undefined) {
@@ -5217,6 +5243,7 @@ export async function main(
               }
               const publicationOptions = {
                 ...readerOptions,
+                sourceKey,
                 provider,
                 repository,
                 inspectorProjectMap,
@@ -5229,33 +5256,76 @@ export async function main(
                   environment: dependencies.environment,
                   signal,
                 });
-                return { to: "local" as const, provider, prepared };
+                return { to: "local" as const, provider, prepared, report };
               }
               requireCloudReader(publicationOptions);
               const prepared = await prepareExternalPublication(
                 report,
                 publicationOptions,
-                {
-                  sourceCheckout: directory,
-                  environment: dependencies.environment,
-                  fetch: dependencies.cloudFetch,
-                  signal,
-                  onProgress,
-                },
+                cloudDependencies,
               );
-              return { to: "cloud" as const, provider, prepared };
+              return {
+                to: "cloud" as const,
+                provider,
+                prepared,
+                reviewKey: report,
+                label: `Evidence file: ${diagnosticValue(report)}`,
+              };
             };
-            const selected =
-              options.provider === undefined
-                ? await withScannerInput(
-                    report,
-                    async () =>
-                      prepare(await detectScannerProvider(report, signal)),
-                    signal,
-                  )
-                : await prepare(options.provider);
+            const prepareInput = async () => {
+              const { provider, sourceKey } = options;
+              if (importId === undefined) {
+                if (args.file === undefined || sourceKey === undefined)
+                  throw new CodexSecurityError(
+                    "Provide a report file with --source-key or use --import-id.",
+                  );
+                const report = resolveInputPath(args.file, directory);
+                const prepare = () => prepareFile(report, sourceKey);
+                return provider === undefined
+                  ? withScannerInput(report, prepare, signal)
+                  : prepare();
+              }
+              if (options.to !== "cloud")
+                throw new CodexSecurityError(
+                  "--import-id requires --to cloud.",
+                );
+              if (
+                args.file !== undefined ||
+                provider !== undefined ||
+                sourceKey !== undefined ||
+                inspectorProjectArn !== undefined ||
+                options.sourceRepositoryUrl !== undefined ||
+                options.trivyScanRoot !== undefined
+              )
+                throw new CodexSecurityError(
+                  "--import-id cannot be combined with a file, --provider, --source-key or reader options.",
+                );
+              const group = await prepareStoredImportPublication(
+                { repository: directory, importId },
+                { repository },
+                cloudDependencies,
+              );
+              const { preview, selection } = group;
+              const reader =
+                preview.source.provider === "semgrep" &&
+                preview.findings[0]?.evidence.details?.scanner_origin?.toLowerCase() ===
+                  "opengrep"
+                  ? ("opengrep" as const)
+                  : preview.source.provider;
+              return {
+                to: "cloud" as const,
+                provider: reader,
+                prepared: {
+                  preview,
+                  publish: () => group.publish(group.reviewId),
+                },
+                reviewKey: JSON.stringify([selection.repository, importId]),
+                label: `Workbench import: ${diagnosticValue(importId)} in ${diagnosticValue(selection.repository)}`,
+              };
+            };
+            const selected = await prepareInput();
             if (selected.to === "local") {
-              const { prepared } = selected;
+              const { prepared, report } = selected;
               const { preview } = prepared;
               const showPreview = () => {
                 showScannerReport(preview, selected.provider);
@@ -5263,10 +5333,7 @@ export async function main(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
                 showExclusions(preview.excluded);
-                for (const finding of preview.findings.slice(0, 5))
-                  writeDiagnostic(
-                    `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                  );
+                showFindings(preview.findings);
                 writeDiagnostic(
                   `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
                 );
@@ -5292,7 +5359,7 @@ export async function main(
               const summary =
                 disposition === "empty"
                   ? "The report contains no findings. Nothing was stored.\n"
-                  : `Local import complete.\nCreated: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n`;
+                  : `Local import complete.\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n`;
               if (humanSummary) renderedOutput = summary;
               else if (!structured) writeDiagnostic(summary);
               return { ...result };
@@ -5314,7 +5381,7 @@ export async function main(
                 );
               showExclusions(preview.excluded);
               writeDiagnostic(
-                `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\n`,
+                `${selected.label}\nImported evidence remains not assessed by Codex.\n`,
               );
               const severities = new Map<string, number>();
               for (const finding of preview.findings)
@@ -5325,10 +5392,7 @@ export async function main(
               writeDiagnostic(
                 `Severities: ${[...severities].map(([severity, count]) => `${severity}: ${count}`).join("  ")}\n`,
               );
-              for (const finding of preview.findings.slice(0, 5))
-                writeDiagnostic(
-                  `  ${diagnosticValue(finding.source_finding_id)} [${finding.evidence.severity}] ${diagnosticValue(finding.evidence.title)}\n`,
-                );
+              showFindings(preview.findings);
               if (preview.findings.length > 5)
                 writeDiagnostic(
                   `Showing 5 of ${preview.findings.length} findings.\n`,
@@ -5341,7 +5405,7 @@ export async function main(
             if (options.dryRun || options.yes)
               await reviewContinuumPublication(
                 preview,
-                report,
+                selected.reviewKey,
                 dependencies.environment,
                 options.dryRun,
                 signal,
@@ -5349,11 +5413,11 @@ export async function main(
             if (options.dryRun) {
               if (humanSummary)
                 renderedOutput = "Dry run complete. No findings uploaded.\n";
-              return { ...preview, dryRun: true };
+              return { ...preview, importId, dryRun: true };
             }
             if (!(await confirmImport(preview, showPreview))) {
               if (humanSummary) renderedOutput = "No findings published.\n";
-              return { published: false, preview };
+              return { published: false, importId, preview };
             }
             const result = await prepared.publish();
             if (result.status === "partial") exitCode = 1;
@@ -5361,7 +5425,7 @@ export async function main(
               renderedOutput = renderExternalPublicationSummary(result);
             else if (!structured)
               writeDiagnostic(renderExternalPublicationSummary(result));
-            return { ...result };
+            return { ...result, importId };
           } catch (error) {
             const noFindings =
               error instanceof NoPublishableFindingsError ? error : undefined;
@@ -5400,11 +5464,12 @@ export async function main(
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
-              return { ...error.result };
+              return { ...error.result, importId };
             }
             if (selection && !machineFormat) showExclusions(selection.excluded);
             const failure = {
               status: "failed",
+              importId,
               error: message,
               ...(machineFormat &&
                 selection && {
@@ -7467,6 +7532,7 @@ export async function main(
           const result = await runMultiscan({
             inputPath,
             outputDir,
+            environment: dependencies.environment,
             ...(githubHost === undefined ? {} : { githubHost }),
             workers: options.workers,
             mode: settings.mode,
@@ -7507,23 +7573,18 @@ export async function main(
                     const scan = scanList
                       .parse(history["scans"])
                       .find(
-                        ({ scanDir: path }) =>
-                          typeof path === "string" && resolve(path) === scanDir,
+                        ({ scanDir: path, scanId }) =>
+                          scanId === prompts.scanId &&
+                          typeof path === "string" &&
+                          resolve(path) === scanDir,
                       );
                     if (scan === undefined) return undefined;
                     const status = asRecord(scan["progress"])?.["status"];
                     if (status === "complete") {
-                      const contract = await loadContract(scanDir, {
-                        pluginRoot:
-                          prompts.pluginRoot ?? (await bundledPluginRoot()),
-                        expectedScanId: scan.scanId,
-                        signal,
-                      });
+                      // The campaign verifies the seal and loads findings after
+                      // this lookup. Only cost and usage come from history.
                       return {
                         alreadyCompleted: true,
-                        manifest: contract.manifest,
-                        review: contract.review,
-                        findings: contract.findings,
                         cost:
                           recoveredScanCost.safeParse(scan["cost"]).data ??
                           null,
@@ -8655,6 +8716,11 @@ export async function main(
             throw new CodexSecurityError(
               "Pull request creation for supplied issues requires a clean working tree and index.",
             );
+          const target =
+            publication?.target ??
+            (options.assessPatchRisk
+              ? await snapshots.assessmentTarget(repository)
+              : undefined);
           const patchBase =
             publication?.worktree ??
             (options.assessPatchRisk
@@ -8678,7 +8744,7 @@ export async function main(
               patchConfiguration,
               errorOutput,
               dependencies,
-              { ...skillOptions, publication },
+              { ...skillOptions, publication, target },
             );
           } else {
             report = captureOutput();
@@ -8705,6 +8771,7 @@ export async function main(
           }
 
           const interrupted = selected && isInterruptedExit(exitCode);
+          if (!selected) await target?.check();
           const diffOptions = publication ? ["--ignore-submodules=none"] : [];
           if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
@@ -10886,6 +10953,87 @@ function directPatchDetails(
   };
 }
 
+function patchTargetKey(branch: string): string {
+  return `branch.${branch}.codexSecurityPatchTarget`;
+}
+
+// An unchanged HEAD does not identify a worktree or the destinations of a push.
+async function capturePatchTarget(
+  repository: string,
+  dependencies: CliDependencies,
+  publish: boolean,
+  saved?: string,
+) {
+  const git = (args: string[]) =>
+    dependencies.runRepositoryCommand("git", args, repository, { trim: false });
+  const read = async () => {
+    const { environment } = dependencies;
+    // A no-op patch needs no remote, even with --create-pr.
+    const hasOrigin =
+      publish && (await git(["remote"])).split(/\r?\n/u).includes("origin");
+    const [directory, checkout, origin, destinations] = await Promise.all([
+      stat(repository, { bigint: true }),
+      git([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+        "--git-path",
+        "index",
+        "--git-path",
+        "objects",
+      ]),
+      hasOrigin && git(["remote", "get-url", "origin"]),
+      hasOrigin && git(["remote", "get-url", "--push", "--all", "origin"]),
+    ]);
+    // Keep credentials out of the receipt. Preserve the order of push URLs.
+    const digest = sha256Text(
+      JSON.stringify([
+        checkout,
+        origin,
+        destinations,
+        publish && [
+          environment["GH_REPO"],
+          environment["GH_HOST"],
+          environment["GITLAB_HOST"],
+          environment["GITLAB_URI"],
+          environment["GL_HOST"],
+        ],
+      ]),
+    );
+    return { digest, directory, origin, destinations };
+  };
+  const initial = await read();
+  if (saved && saved !== initial.digest)
+    throw new CodexSecurityError(
+      "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
+    );
+  return {
+    digest: initial.digest,
+    hasOrigin: initial.origin !== false,
+    publisher(run: RunPatchReviewCommand) {
+      return resolvePatchReviewPublisher(
+        initial.destinations ? initial.destinations.replace(/\r?\n$/u, "") : "",
+        dependencies.environment,
+        run,
+        initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
+      );
+    },
+    async check() {
+      const { digest, directory } = await read();
+      if (
+        digest !== initial.digest ||
+        directory.dev !== initial.directory.dev ||
+        directory.ino !== initial.directory.ino
+      )
+        throw new CodexSecurityError(
+          "The selected Git checkout or publication destination changed during patching. Local edits were kept for review.",
+        );
+    },
+  };
+}
+
 async function publishPatchBranch(
   repository: string,
   branch: string,
@@ -10894,19 +11042,22 @@ async function publishPatchBranch(
   body: string,
   stderr: Writable,
   dependencies: CliDependencies,
+  target: Awaited<ReturnType<typeof capturePatchTarget>>,
   signal?: AbortSignal,
 ): Promise<{ branch: string; url: string }> {
-  const run = (command: "git" | "gh" | "glab", args: readonly string[]) => {
+  const run = async (
+    command: "git" | "gh" | "glab",
+    args: readonly string[],
+  ) => {
     signal?.throwIfAborted();
+    if (command !== "git" || args[0] === "push") {
+      await target.check();
+      signal?.throwIfAborted();
+    }
     return dependencies.runRepositoryCommand(command, args, repository);
   };
   try {
-    const remote = await run("git", ["remote", "get-url", "--push", "origin"]);
-    const publisher = resolvePatchReviewPublisher(
-      remote,
-      dependencies.environment,
-      run,
-    );
+    const publisher = target.publisher(run);
     const url = await publishPatchReview({
       branch,
       commit,
@@ -10983,6 +11134,12 @@ async function resumePatchPullRequest(
     body,
     stderr,
     dependencies,
+    await capturePatchTarget(
+      repository,
+      dependencies,
+      true,
+      await saved(patchTargetKey(branch), ""),
+    ),
   );
 }
 
@@ -11022,6 +11179,7 @@ async function prepareSavedPatchPublication(
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
+  const target = await capturePatchTarget(repository, dependencies, true);
   const parent = await git(["rev-parse", "HEAD"]);
   const parentTree = await git(["rev-parse", parent + "^{tree}"]);
   let tree = parentTree;
@@ -11089,6 +11247,7 @@ async function prepareSavedPatchPublication(
 
   return {
     status,
+    target,
     parent,
     worktree,
     isClean: dirty.size === 0,
@@ -11136,6 +11295,11 @@ async function prepareSavedPatchPublication(
       return undefined;
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
+      await target.check();
+      if (!target.hasOrigin)
+        throw new CodexSecurityError(
+          "Publishing a patch requires an origin remote. Local edits were kept for review.",
+        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -11232,6 +11396,12 @@ async function createPatchPullRequest(
   const commit = await selection.commit(branch, stderr, signal);
   try {
     await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
+    await run([
+      "config",
+      "--local",
+      patchTargetKey(branch),
+      selection.target.digest,
+    ]);
     await run(["config", "--local", patchCommitKey(branch, status), commit]);
   } catch (error) {
     throw new CodexSecurityError(
@@ -11246,6 +11416,7 @@ async function createPatchPullRequest(
     body,
     stderr,
     dependencies,
+    selection.target,
     signal,
   );
 }
@@ -11560,6 +11731,9 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   }
   return {
     dependencies: local,
+    // Compare the caller's Git paths, before temporary object-store overrides.
+    assessmentTarget: (repository: string) =>
+      capturePatchTarget(repository, dependencies, false),
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
     async privateGit(repository: string, autocrlf: string) {
@@ -11799,9 +11973,11 @@ async function runFindingPatches(
   dependencies: CliDependencies,
   {
     publication,
+    target = publication?.target,
     ...options
   }: Omit<SkillRunOptions, "directory" | "findings"> & {
     publication?: PatchPublication;
+    target?: PatchPublication["target"];
   } = {},
   interactive = true,
 ): Promise<number> {
@@ -11863,6 +12039,7 @@ async function runFindingPatches(
         },
       );
       if (isInterruptedExit(status)) return status;
+      await target?.check();
       if (publication && typeof base === "string") {
         changes = { before: base, after: await snapshot() };
       } else {
@@ -12736,6 +12913,11 @@ async function runMultiPassPatches(
         privateGit,
       )
     : undefined;
+  const target =
+    publication?.target ??
+    (options.assessPatchRisk
+      ? await snapshots.assessmentTarget(repository)
+      : undefined);
   if (publication && options.supplied && !publication.isClean)
     throw new CodexSecurityError(
       "Pull request creation for supplied issues requires a clean working tree and index.",
@@ -12777,7 +12959,7 @@ async function runMultiPassPatches(
           publication.parent,
           signal,
         );
-      return runMultiPassWorker(
+      const result = await runMultiPassWorker(
         {
           repository,
           signal,
@@ -12798,6 +12980,8 @@ async function runMultiPassPatches(
         environment,
         runTurn,
       );
+      await target?.check();
+      return result;
     };
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
@@ -12976,6 +13160,7 @@ async function runMultiPassPatches(
       ),
     );
   }
+  if (options.assessPatchRisk) await target?.check();
   const patchRisk = options.assessPatchRisk
     ? await runPatchRiskAssessment(
         {
