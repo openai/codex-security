@@ -76,15 +76,18 @@ import {
   type CodexCommand,
 } from "./runtime.js";
 
-export interface PublishScanOptions extends Pick<
+export type CheckScanPublicationOptions = Pick<
   PrepareScanPublicationOptions,
   "destination" | "teamId" | "projectId" | "signal"
-> {
+> & {
   findingIds?: PrepareScanPublicationOptions["findingIds"];
   classification?: PrepareScanPublicationOptions["classification"];
-  expectedScanId?: string;
   linearApiKey?: string;
   assigneeId?: string;
+};
+
+export interface PublishScanOptions extends CheckScanPublicationOptions {
+  expectedScanId?: string;
   dryRun?: boolean;
   skipExisting?: boolean;
   onProgress?: (event: PublishScanProgress) => void;
@@ -143,18 +146,6 @@ export interface PublishScanResult {
   telemetry?: PublicationTelemetry;
 }
 
-export type CheckScanPublicationOptions = Pick<
-  PublishScanOptions,
-  | "destination"
-  | "teamId"
-  | "projectId"
-  | "linearApiKey"
-  | "assigneeId"
-  | "signal"
-  | "findingIds"
-  | "classification"
->;
-
 export interface CheckScanPublicationResult {
   scanId: string;
   destination: LinearPublicationDestination;
@@ -192,25 +183,12 @@ export interface PublishScanDependencies {
   linearClient?: LinearClientFactory<"users" | "createIssue">;
   prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
-  runCodex?: (
-    command: CodexCommand,
-    args: readonly string[],
-    input: string,
-    environment: NodeJS.ProcessEnv,
-    onEvent?: (event: unknown) => void,
-    signal?: AbortSignal,
-  ) => Promise<PublicationCodexResult>;
+  runCodex?: typeof runPublicationCodex;
   inspectPublicationStore?: typeof inspectPublicationStore;
   preparePublicationStore?: typeof preparePublicationStore;
   recordPublishedIssues?: typeof recordPublishedIssues;
-  writeEvents?: (
-    directory: string,
-    events: readonly string[],
-  ) => Promise<string>;
-  writeReceipt?: (
-    result: PublishScanResult,
-    environment: NodeJS.ProcessEnv,
-  ) => Promise<void>;
+  writeEvents?: typeof writePublicationEvents;
+  writeReceipt?: typeof writePublicationReceipt;
 }
 
 type PublicationHandoffEvidence = {

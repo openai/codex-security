@@ -49,26 +49,12 @@ export const runtimeEvidenceInputSchema = z
     "Provide exactly one runtime result or resource.",
   );
 
-interface RuntimeReceiptRecord {
-  server: string;
-  tool: string;
-  arguments?: JsonValue;
-  scope?: JsonValue;
-  result: JsonValue;
-  resourceSha256?: string;
-}
-
-interface PreparedRuntimeEvidence {
-  sha256: string;
-  record: RuntimeReceiptRecord;
-}
-
 /** Capture the supplied original before opening the short state transaction. */
 export async function prepareRuntimeEvidence(
   raw: unknown,
   repository: string,
   signal?: AbortSignal,
-): Promise<PreparedRuntimeEvidence> {
+) {
   const input = runtimeEvidenceInputSchema.parse(raw);
   signal?.throwIfAborted();
   let result: JsonValue;
@@ -98,7 +84,7 @@ export async function prepareRuntimeEvidence(
   } else {
     result = input.result;
   }
-  const record: RuntimeReceiptRecord = {
+  const record = {
     server: input.server,
     tool: input.tool,
     ...(input.arguments !== undefined && { arguments: input.arguments }),

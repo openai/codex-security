@@ -314,8 +314,8 @@ async function initialize(
     store.set("investigation", "packet", packet);
     if (packet.stacks.captures.length)
       store.set("observation-batch", "document:" + packet.inputDigest, {
-        observationIds: packet.stacks.captures.flatMap(({ stacks }, index) =>
-          captureEntries(stacks, index).map(({ id }) => id),
+        observationIds: packet.stacks.captures.flatMap((capture, index) =>
+          captureEntries(capture, index).map(({ id }) => id),
         ),
       });
     if (plan) store.set("plan", "active", { plan, explanation });
@@ -767,7 +767,7 @@ async function executeHosted(
               key,
               ...("receiptId" in parsed && { receiptId: parsed.receiptId }),
             });
-            for (const item of captureEntries(capture.stacks, index))
+            for (const item of captureEntries(capture, index))
               observationIds.push(item.id);
           }
           store.set("investigation", "packet", packet);

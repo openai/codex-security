@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync } from "node:fs";
 import { backfillLegacyDetails } from "./legacy-findings";
 import type { DatabaseSync } from "node:sqlite";
@@ -12,15 +13,8 @@ import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 
-export type FindingPageRequest = {
+export type FindingPageRequest = lists.Fields<typeof lists.findings> & {
   scanId: string;
-  occurrenceHash?: string;
-  query?: string;
-  severity?: string;
-  status?: string;
-  sort?: string;
-  offset?: number;
-  limit?: number;
 };
 
 const fields = [
@@ -199,8 +193,8 @@ export function listFindings(path: string, request: FindingPageRequest) {
   if (
     !validPage(request) ||
     (severity !== undefined && !severityOrder.includes(severity)) ||
-    (sort !== undefined && !["severity_asc", "severity_desc"].includes(sort)) ||
-    (status !== undefined && !["open", "closed"].includes(status))
+    (sort !== undefined && !lists.findingSort.includes(sort)) ||
+    (status !== undefined && !lists.findingChoices.status.includes(status))
   )
     throw new Error("Invalid finding page filters or pagination.");
   return readHistory(path, read, async (db) => {

@@ -146,46 +146,52 @@ export interface StackPacket {
 }
 
 type SinkMatch = { sinkId: string; rawIndex: number };
-export interface IndexedObservation {
-  id: string;
-  captureIndex: number;
-  stackIndex: number | null;
-  stack: StackObservation | null;
-  origin?: string;
-  query?: StackCapture["query"];
-  status: "observed" | "no_match" | "no_coverage";
-  sinkMatches: SinkMatch[];
-  leads: SinkMatch[];
-}
+export type IndexedObservation = ReturnType<typeof captureEntries>[number] &
+  Omit<StackCapture, "stacks"> & {
+    sinkMatches: SinkMatch[];
+    leads: SinkMatch[];
+  };
 
 // Observation IDs depend only on capture positions and stay stable as new captures arrive.
 export function captureEntries(
-  stacks: StackCapture["stacks"],
+  { stacks, query }: StackCapture,
   captureIndex: number,
 ) {
   const prefix = `captures/${captureIndex}`;
-  return (stacks.length ? stacks : [null]).map((stack, index) => ({
-    id: stack ? `${prefix}/stacks/${index}` : prefix,
-    stackIndex: stack ? index : null,
+  // A capture with no results still needs an explicit assessment of its search.
+  if (!stacks.length) {
+    const status =
+      searchCoverage(query) === "complete" ? "no_match" : "no_coverage";
+    return [
+      {
+        id: prefix,
+        captureIndex,
+        stackIndex: null,
+        stack: null,
+        status,
+      } as const,
+    ];
+  }
+  return stacks.map((stack, stackIndex) => ({
+    id: `${prefix}/stacks/${stackIndex}`,
+    captureIndex,
+    stackIndex,
     stack,
+    status: "observed" as const,
   }));
 }
 
-// A capture with no results still needs an explicit assessment of its search.
 export function captureObservations(
-  { stacks, ...context }: StackCapture,
+  capture: StackCapture,
   captureIndex: number,
   sinks: readonly ResolvedSink[],
   unboundSinks?: ReadonlySet<string>,
 ): IndexedObservation[] {
-  const { query } = context;
-  const emptyStatus =
-    searchCoverage(query) === "complete" ? "no_match" : "no_coverage";
-  return captureEntries(stacks, captureIndex).map((entry) => {
-    const { id, stack, stackIndex } = entry;
+  const { stacks: _stacks, ...context } = capture;
+  return captureEntries(capture, captureIndex).map((entry) => {
     const sinkMatches: SinkMatch[] = [],
       leads: SinkMatch[] = [];
-    for (const [rawIndex, frame] of (stack?.frames ?? []).entries()) {
+    for (const [rawIndex, frame] of (entry.stack?.frames ?? []).entries()) {
       if (unboundSinks?.has(frame.name))
         leads.push({ sinkId: frame.name, rawIndex });
       for (const sink of sinks) {
@@ -197,16 +203,7 @@ export function captureObservations(
         }
       }
     }
-    return {
-      ...context,
-      id,
-      captureIndex,
-      stackIndex,
-      stack,
-      status: stack ? "observed" : emptyStatus,
-      sinkMatches,
-      leads,
-    };
+    return { ...context, ...entry, sinkMatches, leads };
   });
 }
 

@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
@@ -14,19 +15,12 @@ import {
   scanSummaryColumns,
 } from "./scan-summary";
 
-export type ScanList = {
+export type ScanList = lists.Fields<typeof lists.scans> & {
   scanId?: string;
-  targetId?: string;
-  mode?: string;
-  status?: string;
-  sort?: string;
-  query?: string;
   scanRoot?: string;
   repository?: string;
   skipUnverifiedRepository?: boolean;
   preferWorktree?: boolean;
-  offset?: number;
-  limit?: number;
 };
 
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
@@ -187,10 +181,7 @@ function page(
 export async function listScans(path: string, request: ScanList) {
   if (
     (request.repository !== undefined && !isAbsolute(request.repository)) ||
-    (request.sort &&
-      !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
-        request.sort,
-      )) ||
+    (request.sort && !lists.scanChoices.sort.includes(request.sort)) ||
     (request.scanRoot && !isAbsolute(request.scanRoot))
   )
     throw new Error("Invalid scan filters or sort order.");

@@ -111,6 +111,7 @@ import {
   validateSourceRecords,
   cloneImportPreview,
   snapshotNormalizedFindings,
+  type ExternalFinding,
   type ExternalFindings,
   type ExternalImportSummary,
 } from "./external-findings.js";
@@ -137,7 +138,7 @@ const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 /** Source and destination for evidence already normalized to the Cloud contract. */
 export interface NormalizedExternalPublicationOptions {
   repository: string;
-  provider: FindingImportRequest["source"]["provider"];
+  provider: Provider;
   sourceKey: string;
   /** Full Inspector project ARNs mapped to independently verified repository URLs. */
   inspectorProjectMap?: ReadonlyMap<string, string>;
@@ -350,8 +351,8 @@ async function readInBatches<T, U>(
 }
 
 function matchesRepositoryEvidence(
-  expected: ExternalFindings["findings"][number]["evidence"],
-  stored: ExternalFindings["findings"][number]["evidence"],
+  expected: ExternalFinding["evidence"],
+  stored: ExternalFinding["evidence"],
 ): boolean {
   const storedWire = canonicalJson(stored);
   if (canonicalJson(expected) === storedWire) return true;
@@ -457,16 +458,13 @@ function sameSubmission(
   );
 }
 
-function wireFinding({
-  source_finding_id,
-  evidence,
-}: ExternalFindings["findings"][number]) {
+function wireFinding({ source_finding_id, evidence }: ExternalFinding) {
   return { source_finding_id, evidence };
 }
 
 function submissionFindings(
   requests: readonly FindingImportRequest[],
-): ExternalFindings["findings"] {
+): ExternalFinding[] {
   return requests.flatMap((batch) => batch.items.map(wireFinding));
 }
 
