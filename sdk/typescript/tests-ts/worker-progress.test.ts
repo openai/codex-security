@@ -164,6 +164,8 @@ test("ignores command output inside indented and nested Markdown fences", () => 
     [
       "   ````markdown",
       "````text",
+      "- Example",
+      "    ````",
       progress(0),
       "```",
       progress(1),
@@ -177,20 +179,25 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("keeps live progress after backticks in an indented code block", () => {
-  const event = message(
-    ["    ```", "    " + progress(1), "", progress(2), dispatch(2)].join("\n"),
-  );
-  expect(scanProgressUpdatesFromEvent(event)).toEqual([
-    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatusFromEvent(event)).toEqual({
-    kind: "dispatch",
-    phase: "ranking",
-    planned: 2,
-    started: 2,
-  });
-});
+test.each([
+  "    ```\n    " + progress(1),
+  "- Example\n\n  ~~~text\n    " + progress(1) + "\n    ~~~",
+  "1. Example\n\n    ```text\n   " + progress(1) + "\n   ```",
+])(
+  "keeps live markers after indented code or a fenced list example",
+  (example) => {
+    const event = message([example, "", progress(2), dispatch(2)].join("\n"));
+    expect(scanProgressUpdatesFromEvent(event)).toEqual([
+      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+    ]);
+    expect(workerStatusFromEvent(event)).toEqual({
+      kind: "dispatch",
+      phase: "ranking",
+      planned: 2,
+      started: 2,
+    });
+  },
+);
 
 test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(

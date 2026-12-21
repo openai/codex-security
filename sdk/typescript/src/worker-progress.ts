@@ -137,8 +137,19 @@ export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
 function linesOutsideFences(text: string): string[] {
   const lines: string[] = [];
   let fence: { marker: string; length: number } | null = null;
+  let listIndent = "";
   for (const line of text.split(/\r\n?|\n/u)) {
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    // List fences use indentation relative to the item. Keep the original
+    // line for marker matching, which always requires column zero.
+    let content = line;
+    if (listIndent && line.startsWith(listIndent)) {
+      content = line.slice(listIndent.length);
+    } else if (fence === null && line.trim() !== "") {
+      const item = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)/u.exec(line);
+      listIndent = " ".repeat(item?.[0].length ?? 0);
+      content = line.slice(listIndent.length);
+    }
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(content);
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
