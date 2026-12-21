@@ -11,6 +11,7 @@
 - update @inquirer/search to 6.0.0 for bulk scans ([#4118](https://github.com/openai/codex-security/pull/4118))
 - update @inquirer/checkbox to 7.0.0 for bulk scans ([#4117](https://github.com/openai/codex-security/pull/4117))
 - update Papa Parse to 5.7.2 for CSV imports ([#4115](https://github.com/openai/codex-security/pull/4115))
+- update Promptfoo to 0.128.0 and align its WebSocket dependency ([#4116](https://github.com/openai/codex-security/pull/4116))
 
 </details>
 
