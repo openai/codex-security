@@ -2596,12 +2596,15 @@ describe("scan and patch workflow", () => {
                 "list-scans",
                 "--repository",
                 directory,
+                "--prefer-worktree",
                 "--status",
                 "complete",
                 "--limit",
                 "1",
               ]);
-              return { scans: [{ scanId: "scan-complete" }] };
+              return {
+                scans: [{ scanId: "scan-complete", inCurrentWorktree: true }],
+              };
             case "get-scan":
               expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
               return {

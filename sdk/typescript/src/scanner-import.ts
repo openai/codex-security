@@ -14,6 +14,7 @@ import {
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
+import { abortable } from "./targets.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) throw new Error(`${label} must be an object.`);
@@ -189,13 +190,14 @@ export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+export const isGuid = z.guid().validate;
+
 const awsTimestamp = z.iso.datetime({ offset: true });
 
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */
 export function awsTimestampSeconds(value: unknown): number {
   if (typeof value === "number") return value;
-  const parsed = awsTimestamp.safeParse(value);
-  return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
+  return awsTimestamp.validate(value) ? Date.parse(value) / 1000 : NaN;
 }
 
 export function concreteVersion(
@@ -328,8 +330,12 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function loadScannerInput(path: string | FileHandle) {
-  const bytes = await readFile(path);
+async function loadScannerInput(
+  path: string | FileHandle,
+  signal?: AbortSignal,
+) {
+  const bytes = await readFile(path, { signal });
+  signal?.throwIfAborted();
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
 }
@@ -344,10 +350,11 @@ const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
 export async function withScannerInput<T>(
   path: string,
   prepare: () => Promise<T>,
+  signal: AbortSignal,
 ): Promise<T> {
   const snapshot: ScannerSnapshot = {
     path,
-    input: await loadScannerInput(path),
+    input: await abortable(() => loadScannerInput(path, signal), signal),
   };
   try {
     return await activeReport.run(snapshot, prepare);
@@ -733,6 +740,17 @@ export function resolveSarifResult(context: SarifContext, result: SarifObject) {
   };
 }
 
+export function exclusionReason(error: unknown): string {
+  // Cloning or serializing nested evidence can run out of stack at different
+  // rows on retry. Abort the import before it can save a partial batch.
+  if (
+    error instanceof RangeError &&
+    error.message.startsWith("Maximum call stack size exceeded")
+  )
+    throw error;
+  return errorMessage(error);
+}
+
 /** Append the evidence or its exclusion at the original input position. */
 export function appendFinding(
   result: ExternalFindings,
@@ -746,7 +764,7 @@ export function appendFinding(
     result.excluded.push({
       position,
       source_finding_id: id,
-      reason: errorMessage(error),
+      reason: exclusionReason(error),
     });
   }
 }
@@ -802,7 +820,7 @@ export function normalizeRecords<T>(
       counts.set(id, (counts.get(id) ?? 0) + 1);
       return { value, id };
     } catch (error) {
-      return { id: null, reason: errorMessage(error) };
+      return { id: null, reason: exclusionReason(error) };
     }
   });
   for (const [index, { value, id, reason }] of identified.entries()) {

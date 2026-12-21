@@ -34,6 +34,14 @@ export async function scan(repository: string, file: string) {
     },
   };
   const result: sdk.ScanResult = await client.run(repository, selected);
+  result.repositoryFindings satisfies
+    | readonly {
+        severity: sdk.Finding["severity"];
+        knownSince?: string;
+        knownScanIds?: string[];
+        matchedFindingIds?: string[];
+      }[]
+    | undefined;
   result.review.deferredCount satisfies number | undefined;
   if (options.failureSeverity)
     result.hasFindingsAtOrAbove(options.failureSeverity) satisfies boolean;
@@ -52,6 +60,18 @@ export async function scan(repository: string, file: string) {
   sdk.planComponents(repository, { codex: {} });
   // @ts-expect-error The constructor accepting dependencies is internal.
   new sdk.CodexSecurity({}, undefined as never, undefined as never);
+}
+
+// A finding need not have any prior scan history or a numeric severity score.
+export function firstOccurrence(finding: sdk.Finding): sdk.RepositoryFinding {
+  return {
+    ...finding,
+    severity: { level: finding.severity.level },
+    scanId: "scan",
+    targetId: "target",
+    status: "open",
+    confirmedInLatestScan: true,
+  };
 }
 
 export async function remediate(

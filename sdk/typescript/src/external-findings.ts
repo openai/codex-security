@@ -260,6 +260,16 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
   return result;
 }
 
+export function importSummary(input: ExternalFindings) {
+  const { read, report, excluded, findings } = input;
+  return {
+    read,
+    ...(report === undefined ? {} : snapshotNormalizedFindings({ report })),
+    excluded: structuredClone(excluded),
+    ready: findings.length,
+  };
+}
+
 /** @internal Clone owned values without serializing the evidence again in every preview view. */
 export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
   if (input.report === undefined) return structuredClone(input);

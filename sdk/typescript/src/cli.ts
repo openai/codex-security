@@ -426,6 +426,7 @@ import {
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
+  appServerTurnId,
   executablePathForSpawn,
   environmentWithGit,
   expandHome,
@@ -473,7 +474,7 @@ import {
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard, wrapActivity } from "./scan-dashboard.js";
-import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import { fitCell, fitLine } from "./terminal-columns.js";
 import {
   TerminalErrorListener,
   type TerminalStream,
@@ -765,7 +766,7 @@ function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
   return commandOptions({
-    scan: `${verb} open findings from a saved scan ID or the latest completed scan.`,
+    scan: `${verb} open findings from a saved scan ID or latest (most recent completed scan in this worktree).`,
     severity: FailureSeveritySchema.optional().describe(
       `${verb} saved findings at or above LEVEL.`,
     ),
@@ -881,19 +882,6 @@ function publicationScanAge(timestamp: string, now: number): string {
   return "just now";
 }
 
-function fitProgressLine(line: string, width: number): string {
-  const plain = stripVTControlCharacters(line);
-  let ellipsisIndex = 0;
-  let used = 0;
-  for (const { index, segment } of graphemes.segment(plain)) {
-    used += stringWidth(segment);
-    if (used > width)
-      return width > 0 ? `${plain.slice(0, ellipsisIndex)}…` : "";
-    if (used < width) ellipsisIndex = index + segment.length;
-  }
-  return line;
-}
-
 function publicationIssueUrl(value: string | undefined): string | undefined {
   if (
     value === undefined ||
@@ -938,9 +926,8 @@ function importedPackageAdvisory({
   function advisoryId(value: unknown) {
     const id = typeof value === "string" ? value.trim() : "";
     if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
-    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
-      return id.toUpperCase();
-    return id;
+    const cve = id.toUpperCase();
+    return cveIdSchema.validate(cve) ? cve : id;
   }
 
   const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
@@ -976,9 +963,7 @@ function renderImportedFindings(
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
       if (message && message !== evidence.title)
-        lines.push(
-          fitProgressLine(`  Message: ${diagnosticValue(message)}`, width),
-        );
+        lines.push(fitLine(`  Message: ${diagnosticValue(message)}`, width));
     }
     const scanner = evidence.details?.scanner_origin?.trim();
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
@@ -1198,10 +1183,7 @@ function publicationProgress(
   function write(message: string, compact = false) {
     const sanitized = diagnosticValue(message);
     const visible = compact
-      ? fitProgressLine(
-          sanitized,
-          Math.max(24, Math.min(stream.columns ?? 120, 160)),
-        )
+      ? fitLine(sanitized, Math.max(24, Math.min(stream.columns ?? 120, 160)))
       : sanitized;
     stream.write(`${visible}\n`);
   }
@@ -5159,8 +5141,11 @@ export async function main(
             };
             const selected =
               options.provider === undefined
-                ? await withScannerInput(report, async () =>
-                    prepare(await detectScannerProvider(report, signal)),
+                ? await withScannerInput(
+                    report,
+                    async () =>
+                      prepare(await detectScannerProvider(report, signal)),
+                    signal,
                   )
                 : await prepare(options.provider);
             if (selected.to === "local") {
@@ -7918,7 +7903,7 @@ export async function main(
             );
           const cve =
             positionals.length === 1 &&
-            cveIdSchema.safeParse(positionals[0]!.trim().toUpperCase()).success;
+            cveIdSchema.validate(positionals[0]!.trim().toUpperCase());
           if (options.package && cve)
             throw new CodexSecurityError(
               `Cannot combine a CVE ID with --package. ${VALIDATION_INPUT_EXAMPLES}`,
@@ -7992,18 +7977,8 @@ export async function main(
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
             const inputs = [];
-            for (const value of positionals) {
-              const input = await readValidationInput(value, cwd);
-              if (
-                !input.fromFile &&
-                !value.startsWith("text:") &&
-                /\.json$/iu.test(value)
-              )
-                throw new CodexSecurityError(
-                  `Could not find findings file ${diagnosticValue(value)}. Use text:VALUE for literal text.`,
-                );
-              inputs.push(input);
-            }
+            for (const value of positionals)
+              inputs.push(await readValidationInput(value, cwd));
             const context = await readValidationContext(cwd, options);
             return await runInvestigation(
               investigationContext("validate", options.auth),
@@ -8193,6 +8168,7 @@ export async function main(
                 options.scan,
                 options.severity,
                 dependencies,
+                "verification",
               )
             : undefined;
           const imports = linear
@@ -9391,6 +9367,10 @@ export async function main(
     }
     let lastPositionalIndex = -1;
     let packageSeen = false;
+    const publicationValues =
+      command === "publish" || commandPath === "import sonar"
+        ? new Map<string, string>()
+        : undefined;
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -9409,22 +9389,39 @@ export async function main(
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
         packageSeen = true;
       }
+      const positiveOption = canonicalOption.replace(/^--no-/, "--");
+      const name = cliOptionName(positiveOption);
+      const field =
+        optionFields && Object.hasOwn(optionFields, name)
+          ? unwrapOption(optionFields[name])
+          : undefined;
+      const negated = positiveOption !== canonicalOption;
+      const isBoolean = field instanceof z.ZodBoolean;
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
-        const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        const name = option
-          .slice(2)
-          .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        if (
-          optionFields &&
-          Object.hasOwn(optionFields, name) &&
-          isBooleanOption(optionFields[name])
-        ) {
+        if (!negated && isBoolean) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
+        }
+      }
+      if (publicationValues && field) {
+        if (negated && !isBoolean)
+          return `${positiveOption} cannot be negated.`;
+        if (!(field instanceof z.ZodArray)) {
+          const supplied =
+            equals >= 0
+              ? value.slice(equals + 1)
+              : isBoolean
+                ? String(!negated)
+                : argv[index + 1];
+          const previous = publicationValues.get(positiveOption);
+          if (previous !== undefined && previous !== supplied)
+            return `Conflicting values for ${positiveOption}.`;
+          if (supplied !== undefined)
+            publicationValues.set(positiveOption, supplied);
         }
       }
       if (
@@ -10120,6 +10117,12 @@ function parseFrameworkArguments(
   };
 }
 
+function cliOptionName(flag: string): string {
+  return flag
+    .slice(2)
+    .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
 function cliOptionFlag(key: string): string {
   return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
@@ -10142,11 +10145,11 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
   return tokens;
 }
 
-function isBooleanOption(field: unknown): boolean {
+function unwrapOption(field: unknown): unknown {
   while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
     field = field.unwrap();
   }
-  return field instanceof z.ZodBoolean;
+  return field;
 }
 
 function prepareCliCommands(
@@ -10178,7 +10181,7 @@ function prepareCliCommands(
       command.options = options.meta({ required: input.required ?? [] });
     }
     for (const [name, field] of Object.entries(options.shape)) {
-      if (isBooleanOption(field)) continue;
+      if (unwrapOption(field) instanceof z.ZodBoolean) continue;
       valueOptions.add(cliOptionFlag(name));
       const alias = command.alias?.[name];
       if (alias !== undefined) valueOptions.add(`-${alias}`);
@@ -10298,13 +10301,18 @@ async function readValidationInput(input: string, directory: string) {
     literal === undefined && input.trim() && !isWindowsNetworkPath(input)
       ? await readFindingFile(input, directory)
       : undefined;
+  const json = literal === undefined && /\.json$/iu.test(input);
+  if (json && file === undefined)
+    throw new CodexSecurityError(
+      `Could not find findings file ${diagnosticValue(input)}. Use text:VALUE for literal text.`,
+    );
   const contents = file?.contents ?? literal ?? input;
   if (!contents.trim())
     throw new CodexSecurityError("Finding or issue inputs must not be empty.");
   return {
     contents,
     path: file?.path,
-    json: file !== undefined && /\.json$/iu.test(input),
+    json,
     fromFile: file !== undefined,
   };
 }
@@ -10459,7 +10467,7 @@ async function selectSavedOccurrences(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation" | "history",
+  purpose?: "validation" | "history" | "verification",
 ) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
@@ -10470,6 +10478,9 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
+      purpose === "validation" || purpose === "history"
+        ? "repository"
+        : "worktree",
       "No saved scan was found for this repository.",
     );
 
@@ -10511,7 +10522,7 @@ async function selectSavedOccurrences(
     );
 
   if (
-    purpose &&
+    (purpose === "validation" || purpose === "history") &&
     (scan.progress?.status !== "complete" || !scan.sealManifestDigest)
   )
     throw new CodexSecurityError(
@@ -10559,11 +10570,17 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
-  for (const finding of purpose === "validation" ? selected : findings) {
+  const requireSelected =
+    purpose === "validation" || purpose === "verification";
+  for (const finding of requireSelected ? selected : findings) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
     if (finding.findingId) requested.delete(finding.findingId);
   }
+  if (requested.size && purpose === "verification")
+    throw new CodexSecurityError(
+      `Cannot verify ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
+    );
   if (requested.size)
     throw new CodexSecurityError(
       purpose === "validation"
@@ -10583,7 +10600,7 @@ async function selectSavedFindings(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation",
+  purpose?: "validation" | "verification",
 ): Promise<SelectedFindings> {
   const { findings: selected, ...target } = await selectSavedOccurrences(
     identifiers,
@@ -13228,6 +13245,18 @@ function repositoryMcpOverrides(layers: unknown[]) {
   return { conflict, overrides: { mcp_servers: Object.fromEntries(entries) } };
 }
 
+// Keep thread history and status for investigation recovery.
+const appServerThreadReply = z.object({
+  thread: z.looseObject({
+    id: z.string().min(1),
+    ephemeral: z.boolean().optional(),
+  }),
+  activePermissionProfile: z.object({ id: z.string() }).nullish(),
+  model: optionalText,
+  modelProvider: optionalText,
+  sandbox: z.unknown().refine(isConfigTable).optional(),
+});
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: SkillAppServer & {
@@ -13251,12 +13280,14 @@ export async function readSkillCommandOutput(
   let error: string | undefined;
   let threadId: string | undefined;
   let turnId: string | undefined;
+  // A turn/started notification can precede its turn/start reply.
+  let provisional: { complete?: () => void } | undefined;
   let completed = false;
   let sandboxUnavailable = false;
   let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
-  let model: string;
-  let provider: string;
+  let model: string | undefined;
+  let provider: string | undefined;
   let daybreakRequestId = 0;
   let daybreakRequest:
     | {
@@ -13300,8 +13331,11 @@ export async function readSkillCommandOutput(
       daybreakRequest = { id, resolve, reject };
       sendRequest(id, method, params);
     });
-  function fail(message: string) {
-    error = message;
+  function fail(detail: string) {
+    connectionClosed = true;
+    completed = false;
+    message = undefined;
+    error = detail;
     appServer?.input.end();
   }
   const selected = appServer?.cyberAccessProgram;
@@ -13328,7 +13362,7 @@ export async function readSkillCommandOutput(
     void program.then(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
-        if (patchChoice)
+        if (patchChoice && model !== undefined)
           appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
         if (recovery) recovery.sent = true;
         sendRequest(3, "turn/start", {
@@ -13484,7 +13518,7 @@ export async function readSkillCommandOutput(
   }
 
   for await (const line of createInterface({ input: Readable.from(stream) })) {
-    if (line.trim().length === 0) continue;
+    if (connectionClosed || line.trim().length === 0) continue;
     const value = asRecord(parseJson(() => line));
     if (!value) continue;
     if (appServer !== undefined) {
@@ -13493,19 +13527,12 @@ export async function readSkillCommandOutput(
         coordinator?.abortCall(value, completed ? undefined : turnId)
       )
         continue;
-      const params = value["params"];
-      if (
-        typeof params === "object" &&
-        params !== null &&
-        "threadId" in params &&
-        params.threadId === threadId &&
-        "turnId" in params &&
-        params.turnId === turnId
-      ) {
-        try {
-          appServer.onEvent?.(value);
-        } catch {}
-      }
+      const params = asRecord(value["params"]);
+      const ownThread =
+        threadId !== undefined && params?.["threadId"] === threadId;
+      const ownTurn =
+        ownThread && turnId !== undefined && params?.["turnId"] === turnId;
+      if (ownTurn) notify(() => appServer.onEvent?.(value));
       if (value["id"] !== undefined) {
         const readingAccount = value["id"] === "patch-account";
         const rpcError = value["error"] as { message: string } | undefined;
@@ -13558,14 +13585,17 @@ export async function readSkillCommandOutput(
         ) {
           configureThread(value);
         } else if (value["id"] === 2) {
+          if (threadId !== undefined) {
+            fail("Codex returned a duplicate thread reply.");
+            continue;
+          }
           await appServer.onThreadStarted?.();
-          const result = value["result"] as {
-            thread: { id: string; ephemeral?: boolean; turns?: unknown[] };
-            activePermissionProfile?: { id: string };
-            sandbox: JsonObject;
-            model: string;
-            modelProvider: string;
-          };
+          const parsed = appServerThreadReply.safeParse(value["result"]);
+          if (!parsed.success) {
+            fail("Codex returned an invalid thread reply.");
+            continue;
+          }
+          const result = parsed.data;
           if (
             coordinator &&
             (result.activePermissionProfile?.id !==
@@ -13593,10 +13623,15 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (patch) {
+            const sandboxPolicy = externalSandbox ?? result.sandbox;
+            if (!sandboxPolicy) {
+              fail("Codex did not return the patch thread's sandbox policy.");
+              continue;
+            }
             sendRequest(5, "command/exec", {
               command: [process.execPath, "-e", ""],
               cwd: appServer.directory!,
-              sandboxPolicy: externalSandbox ?? result.sandbox,
+              sandboxPolicy,
             });
             continue;
           }
@@ -13630,45 +13665,49 @@ export async function readSkillCommandOutput(
           }
           startTurn();
         } else if (value["id"] === 3) {
-          turnId = (value["result"] as { turn: { id: string } }).turn.id;
+          const id = appServerTurnId(value["result"], turnId);
+          if (!threadId || !id) {
+            fail("Codex returned an invalid turn reply.");
+            continue;
+          }
+          turnId = id;
+          if (recovery) recovery.turnId = turnId;
+          const complete = provisional?.complete;
+          provisional = undefined;
+          complete?.();
+        }
+      } else if (value["method"] === "turn/started" && ownThread) {
+        const id = appServerTurnId(params);
+        if (turnId === undefined && id !== undefined) {
+          provisional = {};
+          turnId = id;
           if (recovery) recovery.turnId = turnId;
         }
-      } else if (value["method"] === "turn/started") {
-        const params = value["params"] as {
-          threadId: string;
-          turn: { id: string };
+      } else if (value["method"] === "turn/completed" && ownThread) {
+        const turn = asRecord(params?.["turn"]);
+        if (!turnId || turn?.["id"] !== turnId) continue;
+        const complete = () => {
+          if (patchSchema) notify(() => appServer.onEvent?.(value));
+          completed = turn["status"] === "completed";
+          if (!completed) {
+            const detail = asRecord(turn["error"])?.["message"];
+            error =
+              typeof detail === "string"
+                ? detail
+                : "Codex did not complete the patch.";
+          }
+          finishTurn();
         };
-        if (params.threadId === threadId && turnId === undefined) {
-          turnId = params.turn.id;
-          if (recovery) recovery.turnId = turnId;
-        }
-      } else if (value["method"] === "turn/completed") {
-        const params = value["params"] as {
-          threadId: string;
-          turn: { id: string; status: string; error?: { message: string } };
-        };
-        if (params.threadId !== threadId || params.turn.id !== turnId) continue;
-        if (patchSchema) notify(() => appServer.onEvent?.(value));
-        completed = params.turn.status === "completed";
-        if (!completed) {
-          error =
-            params.turn.error?.message ?? "Codex did not complete the patch.";
-        }
-        finishTurn();
-      } else if (value["method"] === "item/completed") {
-        const params = value["params"] as {
-          threadId: string;
-          turnId: string;
-          item: { type: string; text?: string; phase?: string | null };
-        };
-        if (
-          params.threadId === threadId &&
-          params.turnId === turnId &&
-          params.item.type === "agentMessage" &&
-          params.item.phase !== "commentary"
-        ) {
-          message = params.item.text;
-        }
+        if (provisional) provisional.complete ??= complete;
+        else complete();
+      } else if (
+        value["method"] === "item/completed" &&
+        ownTurn &&
+        !provisional?.complete
+      ) {
+        const item = asRecord(params?.["item"]);
+        if (item?.["type"] === "agentMessage" && item["phase"] !== "commentary")
+          message = typeof item["text"] === "string" ? item["text"] : undefined;
       }
       continue;
     }
@@ -13697,6 +13736,7 @@ export async function readSkillCommandOutput(
     }
   }
   connectionClosed = true;
+  if (provisional) message = undefined;
   coordinator?.close();
   await settling;
   if (callbackFailure) throw callbackFailure.cause;
@@ -16448,10 +16488,10 @@ export class Progress {
       prefix =
         rewind +
         "\u001B[J" +
-        rows.map((row) => fitProgressLine(row, width) + "\n").join("");
+        rows.map((row) => fitLine(row, width) + "\n").join("");
       this.#detailRows = rows.length;
     }
-    this.#stream.write(prefix + fitProgressLine(this.#line(message), width));
+    this.#stream.write(prefix + fitLine(this.#line(message), width));
     this.#timerLineActive = true;
   }
 }

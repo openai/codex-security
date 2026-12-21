@@ -1,3 +1,4 @@
+import type { Scope } from "./scopes.js";
 import {
   affectedByFrozenVersion,
   anyAffected,
@@ -13,6 +14,7 @@ import { defaultDependencyCallerScope } from "../../caller-scope.js";
 import {
   assertReviewedPremises,
   premiseProblem,
+  type Decision,
   sameRevision,
   reference,
   claimDependencies,
@@ -174,30 +176,6 @@ export const investigationSchema = z.strictObject({
   limitations: z.array(text),
 });
 export type Proposal = z.infer<typeof investigationSchema>;
-export const reviewSchema = z.strictObject({
-  decisions: z.array(
-    z.strictObject({
-      id: text,
-      revision: z.number().int().positive(),
-      hash: text,
-      approved: z.boolean(),
-      evidenceKeys: z
-        .array(text)
-        .describe(
-          "Choose only the source, receipt or approved premise IDs that decided this claim. Use [] for a coverage-only decision.",
-        ),
-      reason: text,
-    }),
-  ),
-});
-export type Decision = z.infer<typeof reviewSchema>["decisions"][number];
-export type Scope = {
-  id: string;
-  component: string;
-  ecosystem: string;
-  revision: string;
-  gitRepository?: string;
-};
 
 /** Only returned content can support a claim. Requests and protocol metadata never do. */
 function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
@@ -946,7 +924,7 @@ export function claimInputs(claim: Claim) {
 
 // A rejected correction must not hide the use that a later correction replaces.
 export function previousApprovedUse(store: DependencyAttemptStore, id: string) {
-  const revision = store.get<number>("approved-use", id);
+  const revision = store.get("approved-use", id);
   if (revision === undefined) return;
   const previous = store.claim<ReviewClaim>(id, revision);
   if (previous?.value.kind === "use")

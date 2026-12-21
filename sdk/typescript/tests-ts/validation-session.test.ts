@@ -9,10 +9,18 @@ import {
 } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rmdir,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { prepareStackInput } from "../src/validation/analyzers/stacks/packet.js";
+import { openSqliteDatabase } from "../src/sqlite.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import {
   investigationSkill,
@@ -702,6 +710,33 @@ test("captured uses stay within the selected labels, query window and workload",
   ).toBe("unknown");
 });
 
+test.skipIf(process.platform !== "linux")(
+  "init rejects a non-UTF-8 resolved path before binding a sibling checkout",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("hosted-checkout-");
+    const { repo, run } = await fixture(dir.path);
+    const sibling = repo + "\uFFFD";
+    await rename(repo, sibling);
+    const raw = Buffer.concat([Buffer.from(repo), Buffer.from([0xff])]);
+    const alias = join(dir.path, "selected");
+    await mkdir(raw);
+    try {
+      await symlink(raw, alias);
+      await expect(
+        run(["init", ...hypothesis, "--repo", alias]),
+      ).rejects.toThrow("Repository path cannot be represented as UTF-8");
+      await expect(run(["next"])).rejects.toThrow("Run init first");
+      expect(
+        await run(["init", ...hypothesis, "--repo", sibling]),
+      ).toMatchObject({
+        stage: "investigation",
+      });
+    } finally {
+      await rmdir(raw);
+    }
+  },
+);
+
 test("init requires exactly one subject and accepts an initial capture for a package hypothesis", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-hypothesis-");
   const { repo, run } = await fixture(dir.path);
@@ -804,9 +839,13 @@ test("a finalized investigation from another report version gives recovery instr
   const { repo, run, state } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
   const prior = { report: { schemaVersion: 3, status: "complete" } };
-  const store = new DependencyAttemptStore(state, { create: false });
+  const db = openSqliteDatabase(state);
   try {
-    store.set("investigation", "final", prior);
+    const json = JSON.stringify(prior);
+    db.prepare(
+      "INSERT INTO records(kind,id,value) VALUES('investigation','final',?)",
+    ).run(json);
+    expect(await run(["query-claims"], {})).toEqual({ claims: [] });
     for (const args of [
       ["next"],
       ["finalize", "--json"],
@@ -816,9 +855,15 @@ test("a finalized investigation from another report version gives recovery instr
       await expect(run(args)).rejects.toThrow(
         /schema version 3.*original.*new --state/u,
       );
-    expect(store.get("investigation", "final")).toEqual(prior);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM records WHERE kind='investigation' AND id='final'",
+        )
+        .get()?.["value"],
+    ).toBe(json);
   } finally {
-    store.close();
+    db.close();
   }
 });
 
@@ -894,6 +939,13 @@ test("draft exports stay editable and finalization seals the reviewed revision",
     /finalized/,
   );
   await expect(submit(handler.reason, 2)).rejects.toThrow(/finalized/);
+  using db = openSqliteDatabase(state);
+  db.prepare(
+    "UPDATE records SET value = ? WHERE kind = 'investigation' AND id = 'final'",
+  ).run(JSON.stringify({ report: null }));
+  await expect(run(["finalize", "--json"])).rejects.toThrow(
+    /Invalid investigation record investigation\/final/u,
+  );
 });
 
 test("profiler receipts preserve page coverage and convert root-first frames once", async () => {

@@ -20,7 +20,7 @@ import {
   normalizePersistedFindingDetails,
   recoverChangeConditions,
 } from "../finding-normalization";
-import type { Finding, FindingsDocument, ScanManifest } from "../models";
+import type { Finding, FindingsDocument, ScanScope } from "../models";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { defaultPluginRoot } from "../helpers/helper-files";
@@ -159,7 +159,7 @@ function retainHistory(winner: Finding, loser: Finding) {
 // Stopped scans can retain independently valid findings. New completed scans
 // must instead repair every invalid record before crossing the seal boundary.
 export async function recoverUnsealedFindings(
-  scan: ScanManifest["scan"],
+  scan: Parameters<typeof validateFindingRows>[0] & { scope: ScanScope },
   findings: FindingsDocument,
   dir: string,
   warnings: string[],
