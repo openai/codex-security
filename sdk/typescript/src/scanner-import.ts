@@ -534,8 +534,11 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
     return false;
   }
 
+  // Every result in this run shares the same invocation and response files.
+  let keepRunArtifacts: boolean | undefined;
   return (...selectedEvidence: unknown[]) =>
-    referencesArtifact(context) || selectedEvidence.some(referencesArtifact)
+    (keepRunArtifacts ??= referencesArtifact(context)) ||
+    selectedEvidence.some(referencesArtifact)
       ? runContext
       : context;
 }
