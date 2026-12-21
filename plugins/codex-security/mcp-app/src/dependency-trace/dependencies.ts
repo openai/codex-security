@@ -94,14 +94,16 @@ const apkName = new RegExp(aptName, "i");
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
 function installsPackage(command: string[], packageName: string) {
-  const [manager, action] = command;
-  const apt = manager === "apt-get" && action === "install";
-  const apk = manager === "apk" && action === "add";
-  if (!apt && !apk) return false;
+  const apt = command[0] === "apt-get";
+  if (!apt && command[0] !== "apk") return false;
   const leadingOptions = apt
     ? ["-y", "--yes", "--assume-yes", "--no-install-recommends"]
     : ["--no-cache"];
-  let index = 2;
+  const action = command.findIndex(
+    (word, position) => position > 0 && !leadingOptions.includes(word),
+  );
+  if (command[action] !== (apt ? "install" : "add")) return false;
+  let index = action + 1;
   while (index < command.length && leadingOptions.includes(command[index]))
     index++;
 

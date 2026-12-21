@@ -142,6 +142,10 @@ test("leading install options and version pins keep the package name and RUN cit
     "apt-get install -y curl=7.88.1-10 ffmpeg",
     "apt-get install ffmpeg=7:5.1.*",
     "apk add --no-cache ffmpeg=6.1.1-r0",
+    "apt-get -y install ffmpeg",
+    "apt-get --yes --no-install-recommends install ffmpeg",
+    "apt-get --assume-yes install --no-install-recommends curl ffmpeg=7:5.1.*",
+    "apk --no-cache add ffmpeg",
   ]) {
     assert.deepEqual(installLines(`FROM base\nRUN ${command}`), [2], command);
   }
@@ -179,6 +183,16 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN apt-get install ffmpeg --no-install-recommends",
     "RUN apt-get install --no-cache ffmpeg",
     "RUN apk add --yes ffmpeg",
+    "RUN apt-get -s install ffmpeg",
+    "RUN apt-get -y -s install ffmpeg",
+    "RUN apt-get -t bookworm install ffmpeg",
+    "RUN apt-get --no-cache install ffmpeg",
+    "RUN apt-get -y remove ffmpeg",
+    "RUN apt-get -y ffmpeg",
+    "RUN apt-get -y",
+    "RUN apk --yes add ffmpeg",
+    "RUN apk --no-cache --simulate add ffmpeg",
+    "RUN apk --no-cache del ffmpeg",
     "RUN apt-get install ffmpeg=",
     "RUN apt-get install ffmpeg=$V",
     "RUN apt-get install ffmpeg=1=2",
