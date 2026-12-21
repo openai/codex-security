@@ -18,7 +18,6 @@ import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import { isWithin } from "../../trusted-executable.ts";
 import type { Entry, Inventory, Plan } from "./contracts.ts";
-import { parseFunctions, parsePython } from "./functions.ts";
 import { leaves, rootTree } from "./git-tree.ts";
 import { pinnedGit } from "./pinned-git.ts";
 import { readPolicy } from "./read-policy.ts";
@@ -231,6 +230,7 @@ export async function inventory(options: {
     }
     await mkdir(root);
     dirs.add(root);
+    const { parseFunctions, parsePython } = await import("./functions.ts");
     const write = async (e: Entry, bytes: Buffer) => {
       signal?.throwIfAborted();
       if (bytes.includes(0)) {

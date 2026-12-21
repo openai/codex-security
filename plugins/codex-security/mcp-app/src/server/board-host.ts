@@ -5,10 +5,8 @@ import {
   type CodexSdkWorkerModelSettings,
 } from "../deep-scan/executor.js";
 import { resolveDeepWorkerParentSandbox } from "../deep-scan/parent-sandbox.js";
-import { openLocalBoard } from "../kanban/index.ts";
 import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
 import { statePath } from "../workbench/state-path.js";
-import { parentReadGuard, withinLocation } from "./parent-read-guard.ts";
 
 type Extra = Parameters<ToolCallback>[0];
 export interface BoardHost {
@@ -19,7 +17,7 @@ export interface BoardHost {
 }
 
 /** Resolve trusted MCP metadata once. No store is opened until openBoard(). */
-export function boardRequest(
+export async function boardRequest(
   host: BoardHost,
   extra: Extra,
   sourceRoot?: string,
@@ -35,6 +33,12 @@ export function boardRequest(
     host.pluginRoot,
     sourceRoot,
   );
+  const [{ parentReadGuard, withinLocation }, { openLocalBoard }] =
+    await Promise.all([
+      import("./parent-read-guard.ts"),
+      import("../kanban/index.ts"),
+    ]);
+  signal.throwIfAborted();
   const assertReadable = parentReadGuard(parentSandbox);
   const dataDir = join(statePath(host.pluginRoot).stateDirectory, "kanban");
   if (sourceRoot) {

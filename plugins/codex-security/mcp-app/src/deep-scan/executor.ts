@@ -59,6 +59,10 @@ import {
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
+import type {
+  StructuredReviewExecutor,
+  StructuredReviewRequest,
+} from "../kanban/review-executor.ts";
 import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
 import {
   SourceObservations,
@@ -73,8 +77,6 @@ import type {
   CodexWorkerExecutor,
   CodexWorkerRequest,
   CodexWorkerResult,
-  StructuredReviewExecutor,
-  StructuredReviewRequest,
   WorkerTelemetryOptions,
   DeepScanConfig,
 } from "./types.js";
@@ -435,7 +437,6 @@ export class CodexSdkWorkerExecutor
                 apps: false,
                 plugins: false,
                 shell_tool: false,
-                unified_exec: false,
                 ...(review && {
                   memories: false,
                   shell_snapshot: false,
@@ -445,6 +446,7 @@ export class CodexSdkWorkerExecutor
                 goals: false,
                 request_permissions_tool: false,
                 computer_use: false,
+                unified_exec: false,
                 code_mode: false,
                 code_mode_only: false,
                 js_repl: false,
@@ -661,15 +663,17 @@ export class CodexSdkWorkerExecutor
           ? "unobserved"
           : undefined;
         let turnId: string | undefined;
-        const observations = new SourceObservations(
-          request.kind === "review" ? request.sourcePath : undefined,
-        );
+        const observations = reader
+          ? new SourceObservations(
+              request.kind === "review" ? request.sourcePath : undefined,
+            )
+          : undefined;
         const turn = await readCodexSessionTurn({
           thread,
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
-            if (reader) observations.observe(event);
+            observations?.observe(event);
             if (
               artifactServer &&
               (event.type === "item.started" ||
@@ -749,7 +753,7 @@ export class CodexSdkWorkerExecutor
         }
         return {
           finalResponse: turn.finalResponse,
-          ...(reader && { delivery: observations.delivery }),
+          ...(observations && { delivery: observations.delivery }),
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,

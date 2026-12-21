@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import type { StructuredReviewExecutor } from "../review-executor.ts";
 import { runCodexTicket } from "../codex-worker.ts";
-import { newId, type BoardConnection } from "../index.ts";
+import type { BoardConnection } from "../index.ts";
+import { newId } from "../types.ts";
 import { locate, readFixture, pin, policy, sink } from "./fixture.ts";
 import { readReceipt, type Mode } from "./records.ts";
 import { replay } from "./replay.ts";

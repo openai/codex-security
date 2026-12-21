@@ -28,10 +28,10 @@
     "re2js": "2.9.1",
     "saxes": "6.0.0",
     "smol-toml": "1.9.1",
+    "zod": "^4.6.7",
     "yaml": "2.9.1",
     "yauzl": "3.4.0",
-    "yazl": "3.3.1",
-    "zod": "^4.6.7"
+    "yazl": "3.3.1"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

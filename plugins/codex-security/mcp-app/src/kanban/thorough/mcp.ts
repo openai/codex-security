@@ -74,7 +74,7 @@ const getInput = z.strictObject({
     .describe("Pass the cursor from the previous page to detect changes."),
 });
 
-type Request = ReturnType<typeof boardRequest>;
+type Request = Awaited<ReturnType<typeof boardRequest>>;
 type Extra = Parameters<typeof boardRequest>[1];
 type Bindings = ReturnType<typeof openBindings>;
 
@@ -125,7 +125,7 @@ async function plan(
   extra: Extra,
   q: z.infer<typeof planInput>,
 ) {
-  const request = boardRequest(host, extra, q.repo);
+  const request = await boardRequest(host, extra, q.repo);
   return withStore(request, async (c, bindings) => {
     const input = saveInput(q);
     const saved = bindings.retry(q.requestId, input);
@@ -157,15 +157,15 @@ async function plan(
   });
 }
 
-function resume(
+async function resume(
   { host, cacheFor }: Coordinator,
   extra: Extra,
   q: z.infer<typeof getInput> | z.infer<typeof runInput>,
 ) {
   const { boardId } = q;
-  return withStore(boardRequest(host, extra), async (c, bindings) => {
+  return withStore(await boardRequest(host, extra), async (c, bindings) => {
     const { plan } = bindings.lookup(boardId);
-    const request = boardRequest(host, extra, plan.repo);
+    const request = await boardRequest(host, extra, plan.repo);
     const { signal } = request;
     const cache = cacheFor(request.dataDir);
     if ("view" in q) {

@@ -26,7 +26,7 @@ export function registerExampleAudit(server: McpServer, host: BoardHost) {
     async ({ boardId, seedOnly }, extra) => {
       const { pluginRoot } = host;
       const dir = join(pluginRoot, "examples/intent-audit/fixture");
-      const request = boardRequest(host, extra, dir);
+      const request = await boardRequest(host, extra, dir);
       for (const path of paths) request.assertReadable(join(dir, path));
 
       const connection = request.openBoard();

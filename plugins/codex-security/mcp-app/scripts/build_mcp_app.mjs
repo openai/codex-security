@@ -6,7 +6,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { execFileSync, execSync } from "node:child_process";
 import { build } from "esbuild";
-import { buildKanban } from "./build_kanban.mjs";
+import { buildKanban, deferBoardResources } from "./build_kanban.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -74,10 +74,6 @@ export async function buildMcpApp({ output }) {
   await writeRuntime("helpers", "helpers-main.ts");
   await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
   await buildKanban(mcpDir);
-  await copyFile(
-    join(root, "node_modules/@babel/parser/LICENSE"),
-    join(mcpDir, "babel-parser-LICENSE.txt"),
-  );
   // The standalone collector bundles both parsers and their dependencies.
   // saxes 6.0.0 omits its ISC license from npm, so keep the upstream copy.
   const require = createRequire(join(root, "package.json"));
@@ -122,6 +118,7 @@ export async function buildMcpApp({ output }) {
       define: { "import.meta.url": "__filename" },
       entryPoints: [join(root, entryPoint)],
       external: ["fsevents"],
+      plugins: [deferBoardResources],
       format: "cjs",
       logLevel: "info",
       logOverride: { "empty-import-meta": "silent" },

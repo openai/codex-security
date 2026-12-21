@@ -16,10 +16,36 @@ import { embedKanbanAssets } from "../src/kanban/ui/embed-assets.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
+// The stdio server loads these bundles on the first board request.
+const resources = {
+  index: "index.mjs",
+  "../server/parent-read-guard": "parent-read-guard.mjs",
+  "thorough/functions": "functions.mjs",
+};
+export const deferBoardResources = {
+  name: "defer-board-resources",
+  setup(build) {
+    const modules = new Map(
+      Object.entries(resources).map(([entry, file]) => [
+        join(root, "src/kanban", entry + ".ts"),
+        "./kanban/" + file,
+      ]),
+    );
+    build.onResolve({ filter: /\.ts$/ }, ({ path, resolveDir, kind }) => {
+      const file = modules.get(resolve(resolveDir, path));
+      if (!file) return;
+      if (kind !== "dynamic-import")
+        throw new Error(path + " must be loaded on demand.");
+      return { path: file, external: true };
+    });
+  },
+};
+
 export async function buildKanban(output = join(root, ".preview", "mcp")) {
   const library = join(resolve(output), "kanban");
   await mkdir(library, { recursive: true });
-  await bundle(library, "index", "index.mjs", "esm");
+  for (const [entry, file] of Object.entries(resources))
+    await bundle(library, entry, file, "esm");
   await declarations(library);
   await bundle(output, "intent-audit/offline-main", "intent-audit.cjs");
   return bundle(output, "main", "kanban.cjs");
