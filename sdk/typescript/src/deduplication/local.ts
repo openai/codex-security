@@ -3,8 +3,10 @@ import {
   findingIdMap,
   requireNeighborhood,
   serviceFinding,
+  localNeighborhood,
+  storedBody,
+  type StoredFinding,
 } from "./finding-schema.js";
-import { isRecord } from "../record.js";
 import { environmentEntry } from "../auth.js";
 import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
@@ -113,15 +115,6 @@ type LocalPayload = {
     "scope"
   >;
 }[keyof LocalInputs];
-
-// The built-in provider serializes historical evidence verbatim, including
-// partial records. Injected providers are promised complete Finding objects.
-const storedBody = z.custom<Pick<Finding, "findingId">>(
-  (value) =>
-    isRecord(value) &&
-    typeof value["findingId"] === "string" &&
-    value["findingId"].length > 0,
-);
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
@@ -251,13 +244,15 @@ export class LocalDeduplication {
     }
   }
 
-  async potentialDuplicates(findingId: string): Promise<FindingNeighborhood> {
+  async potentialDuplicates(
+    findingId: string,
+  ): Promise<FindingNeighborhood<StoredFinding>> {
     const neighborhood = await this.command({
       action: "neighbors",
       findingId,
       cacheKeys: this.cacheKeys,
     });
-    requireNeighborhood(neighborhood, findingId);
+    requireNeighborhood(neighborhood, findingId, localNeighborhood);
     return neighborhood;
   }
 

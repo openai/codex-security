@@ -59,17 +59,21 @@ export function findingSchema(): FindingSchema {
 }
 
 /** Findings services may assign opaque IDs, including URL-encoded path segments. */
+function serviceFindingSchema() {
+  const native = findingSchema();
+  return {
+    ...native,
+    properties: {
+      ...native.properties,
+      findingId: { type: "string", minLength: 1 },
+    },
+  };
+}
+
 export function isServiceFinding(value: unknown): value is Finding {
-  if (!serviceValidator) {
-    const native = findingSchema();
-    serviceValidator = new Ajv2020({ strict: false }).compile<Finding>({
-      ...native,
-      properties: {
-        ...native.properties,
-        findingId: { type: "string", minLength: 1 },
-      },
-    });
-  }
+  serviceValidator ??= new Ajv2020({ strict: false }).compile<Finding>(
+    serviceFindingSchema(),
+  );
   return serviceValidator(value);
 }
 
@@ -119,8 +123,20 @@ export function findingIdMap<T>(schema: z.ZodType<T, T>) {
   );
 }
 
+// Historical local bodies can omit fields. Validate the fields that are present
+// without rewriting the evidence or requiring the complete service contract.
+export type StoredFinding = Pick<Finding, "findingId"> & Partial<Finding>;
+let storedValidator: ValidateFunction<StoredFinding> | undefined;
+export const storedBody = z.custom<StoredFinding>((value) => {
+  storedValidator ??= new Ajv2020({ strict: false }).compile<StoredFinding>({
+    ...serviceFindingSchema(),
+    required: ["findingId"],
+  });
+  return storedValidator(value);
+});
+
 export const serviceFinding = z.custom<Finding>(isServiceFinding);
-const neighborhoodSchema = z.object({
+export const serviceNeighborhood = z.object({
   finding: serviceFinding,
   potentialDuplicates: z.array(serviceFinding),
   repositoryIds: findingIdMap(z.array(z.string())).optional(),
@@ -133,11 +149,17 @@ const neighborhoodSchema = z.object({
   ).optional(),
 }) satisfies z.ZodType<FindingNeighborhood>;
 
+export const localNeighborhood = serviceNeighborhood.extend({
+  finding: storedBody,
+  potentialDuplicates: z.array(storedBody),
+}) satisfies z.ZodType<FindingNeighborhood<StoredFinding>>;
+
 // Check the response in place to preserve the source evidence and its serialized order.
-export function requireNeighborhood(
+export function requireNeighborhood<T extends StoredFinding>(
   body: unknown,
   findingId: string,
-): asserts body is FindingNeighborhood {
+  neighborhoodSchema: z.ZodType<FindingNeighborhood<T>>,
+): asserts body is FindingNeighborhood<T> {
   const neighborhood = neighborhoodSchema.safeParse(body);
   if (!neighborhood.success)
     throw new CodexSecurityError(

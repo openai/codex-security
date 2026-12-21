@@ -1,4 +1,7 @@
-import { requireNeighborhood } from "./deduplication/finding-schema.js";
+import {
+  requireNeighborhood,
+  serviceNeighborhood,
+} from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
@@ -126,7 +129,7 @@ export class FindingsClient {
       }
       const body: unknown = await response.json();
       this.signal?.throwIfAborted();
-      requireNeighborhood(body, findingId);
+      requireNeighborhood(body, findingId, serviceNeighborhood);
       return body;
     });
   }
