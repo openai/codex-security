@@ -1,6 +1,6 @@
 import { createHash, hash } from "node:crypto";
 import type { JsonObject } from "../config.js";
-import { dependencyRecordHash } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import { readReceiptPayload } from "./evidence.js";
 import {
   allowsDependencyTools,

@@ -20,7 +20,7 @@ const text = z
   .string()
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const revision = z.number().int().nonnegative();
+const revision = z.int().nonnegative();
 
 const reportSchema = z.looseObject({
   findingId: text,
@@ -123,10 +123,7 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function validateRecords(
-  input: ClassifySeverityRecordsInput,
-  requestedRuns?: number,
-) {
+function validateRecords(input: unknown, requestedRuns?: number) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
   const data = classifySeverityRecordsInputSchema.parse(input);
   const rubric = data.rubric ?? bundledSeverityRubric;
@@ -150,8 +147,16 @@ function validateRecords(
  * Classify immutable host-provided reports. No filesystem, auth, local model,
  * repository access, retries, or persistence. The host owns those lifecycles.
  */
-export async function classifySeverityRecords(
+export function classifySeverityRecords(
   input: ClassifySeverityRecordsInput,
+  options: ClassifySeverityRecordsOptions,
+): Promise<ClassifySeverityRecordsResult> {
+  return classifySeverityRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function classifySeverityRecordsInternal(
+  input: unknown,
   options: ClassifySeverityRecordsOptions,
 ): Promise<ClassifySeverityRecordsResult> {
   options.signal?.throwIfAborted();

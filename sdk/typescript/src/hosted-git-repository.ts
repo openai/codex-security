@@ -5,6 +5,13 @@ import {
   repositoryUrlKey,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
+import {
+  gitPathToHttpPath,
+  gitTransportBytes,
+  httpPathSegment,
+} from "./repository-origin.js";
+
+export { gitPathToHttpPath, gitTransportBytes };
 
 // Git treats a colon followed by "//" as the start of a URL transport.
 const scpRemote = /^(?:([^@/:\s?#]+)@)?(\[[^\]]+\]|[^@/:\s?#]+):(?!\/\/)(.+)$/u;
@@ -48,35 +55,6 @@ function sshAuthority(host: string): URL | null {
   if (!bracketed || bracketed[1]!.endsWith(":")) return null;
   const [, name, port] = bracketed;
   return parse(name + (port ? `:${port}` : ""));
-}
-
-/** Git decodes URI escapes once except for NUL, and sends SCP bytes literally. */
-export function gitTransportBytes(raw: string, scpStyle: boolean): string {
-  const bytes = Buffer.from(raw).toString("latin1");
-  return scpStyle
-    ? bytes
-    : bytes.replace(/%(?!00)([\da-f]{2})/giu, (_, hex: string) =>
-        String.fromCharCode(parseInt(hex, 16)),
-      );
-}
-
-/** Decode only URI escapes whose ASCII bytes cannot introduce a delimiter. */
-export function decodeUnreserved(value: string): string {
-  return value.replace(/%([0-9a-f]{2})/giu, (escape, hex: string) => {
-    const byte = String.fromCharCode(parseInt(hex, 16));
-    return /^[a-z0-9._~-]$/iu.test(byte) ? byte : escape.toUpperCase();
-  });
-}
-
-/** Represent upload-pack path bytes relative to an HTTP repository origin. */
-export function gitPathToHttpPath(bytes: string): string {
-  return bytes
-    .replace(/^\//u, "")
-    .replace(
-      /[%\x00-\x20\x7f-\xff]/gu,
-      (byte) =>
-        "%" + byte.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
-    );
 }
 
 /** Ignore the optional DNS root dot for provider classification only. */
@@ -192,13 +170,7 @@ function hostedHttpPath(path: string): string {
     if (segment === "..") {
       segments.pop();
     } else if (segment !== ".") {
-      const spelling = segment.replace(/\P{ASCII}+/gu, (text) =>
-        encodeURIComponent(text.toWellFormed()),
-      );
-      const decoded = decodeUnreserved(spelling);
-      segments.push(
-        decoded === "." || decoded === ".." ? segment.toUpperCase() : decoded,
-      );
+      segments.push(httpPathSegment(segment));
     }
   }
   if (/(?:^|\/)\.{1,2}$/u.test(path)) segments.push("");

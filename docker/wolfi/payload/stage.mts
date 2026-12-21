@@ -67,7 +67,7 @@ for (const version of [
     version + "-linux-x64",
     "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
   );
-for (const version of ["0.174.0", "0.175.0", "0.177.4", "0.178.0"])
+for (const version of ["0.174.0", "0.175.0", "0.177.4", "0.178.0", "0.179.0"])
   ripgrep.set(
     version + "-linux-x64",
     "669cb4c755db20b26c3af3d923c042ae224c7496",
@@ -185,7 +185,7 @@ export async function writeAttributions(root: string, wanted: Packages) {
   );
   const scannerSource =
     "https://github.com/openai/codex-security/tree/" +
-    (process.env["SCANNER_SHA"] || "582429da47920b95ed88cbc8b5a3bb1018db80eb");
+    (process.env["SCANNER_SHA"] || "f2de46bd277e7e055d4588a728c998acabc00f3e");
   const sources: Record<string, string> = readJson(
     join(here, "native-sources.json"),
   );
