@@ -104,7 +104,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -124,6 +124,7 @@ import stringWidth from "string-width";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import {
+  escapeFindingOutput,
   escapeReportOutput,
   formatOutputView,
   type TokenView,
@@ -9976,25 +9977,16 @@ export async function main(
           !!reportFormat,
         );
     }
-    // Keep Incur's existing filters and token windows for these commands.
     if (
       !inspection &&
       ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
     ) {
-      const format = formats.at(-1) ?? "toon";
-      const filter = frameworkFlags.filters.at(-1);
-      const raw = response;
-      response = escapeReportOutput(raw, format);
-      // Incur writes filtered TOON strings verbatim. Only a complete scalar
-      // needs quoting as one value, including any punctuation or backslashes.
-      if (format === "toon" && filter && !fullOutput && raw !== response) {
-        const value = Filter.apply(findingResult, Filter.parse(filter));
-        if (
-          typeof value === "string" &&
-          (raw === value || raw === value + "\n")
-        )
-          response = escapeReportOutput(raw, format, value) + "\n";
-      }
+      response = escapeFindingOutput(
+        response,
+        formats.at(-1) ?? "toon",
+        findingResult,
+        fullOutput ? undefined : frameworkFlags.filters.at(-1),
+      );
     }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;

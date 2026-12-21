@@ -97,8 +97,8 @@ test.each(["plain", "debug", "sync", "async"] as const)(
   },
 );
 
-test("preserves literal backslashes and punctuation in a filtered TOON string", async () => {
-  const scanId = 'a\\name, "b": c\u009d';
+test("escapes filtered TOON strings without changing the selected token window", async () => {
+  const scanId = 'a\\name\u009d, "b": c and more words past the limit';
   const deps = dependencies();
   deps.deduplicateScan = async () => emptyDedupeResult(scanId);
   const args = ["dedupe", "--scan", "latest"];
@@ -111,6 +111,16 @@ test("preserves literal backslashes and punctuation in a filtered TOON string", 
     expect(cli.stdout.text()).not.toContain("\u009d");
     expect(JSON.parse(cli.stdout.text())).toBe(scanId);
   }
+  const page = createCliTest(main);
+  expect(
+    await page.runCli(
+      [...args, "--filter-output=scanId", "--token-limit=5"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(page.stdout.text()).toStartWith("a\\name\\u009d");
+  expect(page.stdout.text()).toContain("[truncated:");
+  expect(page.stdout.text()).not.toContain("past the limit");
 });
 
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
