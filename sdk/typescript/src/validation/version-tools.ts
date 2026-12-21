@@ -9,7 +9,11 @@ import {
 } from "./advisory.js";
 import type { IndexedStackPacket } from "./analyzers/stacks/packet.js";
 import { affectedSinkVersion } from "./analyzers/stacks/sinks.js";
-import { matchesPackage, parseDependencyPackage } from "./package.js";
+import {
+  matchesPackage,
+  parseDependencyPackage,
+  type DependencyPackage,
+} from "./package.js";
 
 const scheme = text.describe("Version scheme, semver or pep440.");
 const compare = z.strictObject({ scheme, left: text, right: text });
@@ -23,7 +27,13 @@ const affected = z
     sinkId: text.optional().describe("Select a sink ID from next."),
   })
   .refine(
-    (input) => Boolean(input.package) !== Boolean(input.sinkId),
+    (
+      input,
+    ): input is typeof input &
+      (
+        | { package: string; sinkId?: undefined }
+        | { package?: undefined; sinkId: string }
+      ) => (input.package === undefined) !== (input.sinkId === undefined),
     "Supply either package or sinkId.",
   );
 
@@ -64,31 +74,36 @@ export const versionTools = [
     ) {
       const input = affected.parse(raw);
       const { version, sinkId } = input;
-      const sink = sinkId && stack?.sinks.get(sinkId);
-      if (sinkId && !sink)
-        return {
-          affected: null,
-          reason: "Unknown sinkId in this investigation.",
-        };
-      if (sink && stack?.packet.sinks.sinks) {
-        const {
-          versionScheme,
-          affectedVersions,
-          package: name,
-        } = sink.definition;
-        return {
-          affected:
-            affectedSinkVersion(sink, version, stack.packet.sinks) ?? null,
-          sinkId,
-          package: name,
-          scheme: versionScheme,
-          ranges: affectedVersions,
-        };
+      let pkg: DependencyPackage;
+      if (sinkId === undefined) {
+        pkg = parseDependencyPackage(input.package);
+      } else {
+        const sink = stack?.sinks.get(sinkId);
+        if (!sink)
+          return {
+            affected: null,
+            reason: "Unknown sinkId in this investigation.",
+          };
+        if (stack?.packet.sinks.sinks) {
+          const {
+            versionScheme,
+            affectedVersions,
+            package: name,
+          } = sink.definition;
+          return {
+            affected:
+              affectedSinkVersion(sink, version, stack.packet.sinks) ?? null,
+            sinkId,
+            package: name,
+            scheme: versionScheme,
+            ranges: affectedVersions,
+          };
+        }
+        // Sinks inferred from advisory symbols use the package's advisory ranges.
+        const { ecosystem, name } = sink.pkg;
+        if (!ecosystem) return { affected: null, advisories: [] };
+        pkg = { ecosystem, name };
       }
-      // Sinks inferred from advisory symbols use the package's advisory ranges.
-      const pkg = sink
-        ? { ecosystem: sink.pkg.ecosystem!, name: sink.pkg.name }
-        : parseDependencyPackage(input.package!);
       return {
         affected: affectedByFrozenVersion(pkg, version, advisories) ?? null,
         advisories: advisories.flatMap(({ id, affected, vulnerabilities }) => [
