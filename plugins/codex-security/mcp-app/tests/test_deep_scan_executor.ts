@@ -98,6 +98,7 @@ try {
   );
 
   await test("Deep worker runtime settings", async (t) => {
+    await check(t, testManagedWorkerApprovals);
     await check(t, testLargeScopeTransport);
     await check(t, testOpenAiCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
@@ -2202,8 +2203,14 @@ async function testLargeScopeTransport() {
   });
 }
 
-function writerFixture(root: string, prompt: string, output: string) {
+function writerFixture(
+  root: string,
+  prompt: string,
+  output: string,
+  model?: string,
+) {
   const executor = new CodexSdkWorkerExecutor({
+    model,
     parentSandbox: trustedParentSandbox,
     artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
   });
@@ -2215,6 +2222,102 @@ function writerFixture(root: string, prompt: string, output: string) {
         continuationPrompt,
       }),
     );
+}
+
+async function testManagedWorkerApprovals() {
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const config = path.join(fixture.root, "scan.toml");
+    await writeFile(
+      config,
+      'approval_policy="on-request"\napprovals_reviewer="auto_review"',
+    );
+    await writeFile(prompt, "synthetic worker");
+    const restore = replaceEnvironment({
+      CODEX_SECURITY_CONFIG_PATH: config,
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
+      FAKE_CODEX_REQUIREMENTS: "null",
+      FAKE_CODEX_MODEL: "provider/inherited",
+    });
+    const run = writerFixture(fixture.root, prompt, output);
+    const explicit = writerFixture(
+      fixture.root,
+      prompt,
+      output,
+      "provider/override",
+    );
+    const user = { allowedApprovalsReviewers: ["user"] };
+    const managed = { allowedApprovalPolicies: ["on-request"] };
+    const autoReview = (model: string) => ({
+      ...managed,
+      autoReview: { requiredOnModels: [model] },
+    });
+    try {
+      for (const [launch, requirements] of [
+        [run, { ...managed, allowedApprovalsReviewers: ["auto_review"] }],
+        [run, autoReview("inherited")],
+        [explicit, autoReview("override")],
+        [run, { allowedApprovalPolicies: ["untrusted"] }],
+      ] as const) {
+        process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
+        for (const id of [undefined, "saved"]) {
+          await assert.rejects(launch(id), {
+            name: "DeepScanNonRetryableError",
+            message: /approval_policy.*approvals_reviewer.*Standard scan/,
+          });
+          await assert.rejects(readFile(fixture.markerPath), {
+            code: "ENOENT",
+          });
+        }
+      }
+      for (const [requirements, policy, reviewer] of [
+        [null, "never", "auto_review"],
+        [managed, "on-request", "user"],
+        [{ ...autoReview("override"), ...user }, "on-request", "user"],
+        [
+          { ...user, allowedApprovalPolicies: ["on-request", "never"] },
+          "never",
+          "user",
+        ],
+      ] as const) {
+        process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
+        for (const id of [undefined, "saved"]) {
+          await run(id);
+          const { argv } = await readJson(fixture.markerPath);
+          if (id) assertFlagPair(argv, "resume", id);
+          assert.ok(!argv.includes("--model"));
+          assert.deepEqual(
+            nativeConfigOverrides(argv)
+              .filter((flag) => flag.startsWith("approval"))
+              .sort(),
+            [`approval_policy="${policy}"`, `approvals_reviewer="${reviewer}"`],
+          );
+          assertWorkerPermissionProfile(argv, emptyWorkerPermissionProfile);
+        }
+      }
+      const warn = (field: string, value: string) => {
+        const message = `Configured value for \`${field}\` is disallowed by requirements; falling back to required value ${value}. Details: synthetic policy`;
+        return writeFile(
+          prompt,
+          "STREAM_EVENTS\n" + JSON.stringify([{ type: "error", message }]),
+        );
+      };
+      await warn("approvals_reviewer", "AutoReview");
+      process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(managed);
+      await assert.rejects(
+        run("saved"),
+        /discarded.*\nConfigured value for `approvals_reviewer`/,
+      );
+      process.env.FAKE_CODEX_REQUIREMENTS = "null";
+      await run(); // A different reviewer cannot approve requests under never.
+      await warn("approval_policy", "OnRequest");
+      await assert.rejects(
+        run(),
+        /discarded.*\nConfigured value for `approval_policy`/,
+      );
+    } finally {
+      restore();
+    }
+  });
 }
 
 async function testWorkerWriterPreflight() {
