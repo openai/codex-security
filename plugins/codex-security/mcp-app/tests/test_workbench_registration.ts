@@ -6,12 +6,14 @@ import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { importPluginSource, importSource } from "./import-module.ts";
+import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { registerCliScan } = (await importPluginSource(
+// Both registration paths must measure the same installed instructions.
+const { registerCliScan } = (await importSource(
   "src/workbench/scan-registration.ts",
+  { define: bundledMcpDefine("helpers") },
 )) as typeof import("../src/workbench/scan-registration.ts");
 const linux = { skip: process.platform !== "linux" };
 
@@ -220,6 +222,10 @@ test(
       };
       const row = snapshot(scanId);
       assert.deepEqual(row, snapshot(expected.scanId));
+      if (entry.mock || entry.import)
+        assert.equal(row.instruction_digest, null);
+      else
+        assert.match(String(row.instruction_digest), /^sha256:[a-f0-9]{64}$/);
       if (
         entry.target?.kind === "refs" ||
         entry.target?.kind === "working_tree"
