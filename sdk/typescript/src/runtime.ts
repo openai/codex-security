@@ -29,7 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { notify } from "./value.js";
+import { isNonEmptyString, notify } from "./value.js";
 import {
   spawn,
   type ChildProcessWithoutNullStreams,
@@ -1443,7 +1443,7 @@ export async function scanArtifactWriter(
          const [operation, entry, path, device, inode, name] = process.argv.slice(1);
          const {default: helper} = await import(pathToFileURL(entry).href);
          if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
-         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(device === undefined ? path : [path, device, inode]));
          else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
         "--",
         operation,
@@ -1461,8 +1461,16 @@ export async function scanArtifactWriter(
   return {
     scanRestorationIdentity: async (path: string) =>
       JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
-    projectSavedModel: (path: string, signal?: AbortSignal) =>
-      invoke("project", [path], undefined, signal),
+    projectSavedModel: (
+      path: string | readonly string[],
+      signal?: AbortSignal,
+    ) =>
+      invoke(
+        "project",
+        typeof path === "string" ? [path] : path,
+        undefined,
+        signal,
+      ),
     restoreScanArtifact: (
       identity: readonly string[],
       name: string,
@@ -3139,6 +3147,14 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
   await retryWindowsDirectoryOperation(() =>
     rm(path, { recursive: true, force: true }),
   );
+}
+
+/** A turn/start reply must agree with any earlier turn/started notification. */
+export function appServerTurnId(payload: unknown, expected?: string) {
+  const id = asRecord(asRecord(payload)?.["turn"])?.["id"];
+  return isNonEmptyString(id) && (expected === undefined || id === expected)
+    ? id
+    : undefined;
 }
 
 /** @internal Write requests without changing how each client sends notifications and replies. */

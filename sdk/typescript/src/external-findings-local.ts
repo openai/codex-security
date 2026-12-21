@@ -32,6 +32,7 @@ import {
   validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
+  importSummary,
   reportForJson,
   snapshotImportOptions,
   snapshotNormalizedFindings,
@@ -1599,15 +1600,8 @@ function preparedLocalStorage(
       const disposition = externalImportDisposition(current);
       if (disposition === "failed")
         throw new NoPublishableFindingsError(cloneImportPreview(current));
-      const summary = {
-        repository,
-        read: current.read,
-        ...(current.report === undefined
-          ? {}
-          : snapshotNormalizedFindings({ report: current.report })),
-        ready: current.findings.length,
-        excluded: structuredClone(current.excluded),
-      };
+      const { excluded, ...metadata } = importSummary(current);
+      const summary = { repository, ...metadata, excluded };
       if (disposition !== "ready") {
         return {
           ...summary,

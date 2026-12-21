@@ -18,8 +18,13 @@ import {
   type FindingEmbedder,
 } from "../src/server/embeddings.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
+import type { JsonObject } from "../src/config.js";
 import { runWorkbench } from "../src/runtime.js";
-import { storedReviews, workflowFixture } from "./support/workflow-fixture.js";
+import {
+  openWorkflowStore,
+  storedReviews,
+  workflowFixture,
+} from "./support/workflow-fixture.js";
 import {
   emptyNeighborhoodReviewer,
   mockEmbeddingApi,
@@ -688,6 +693,136 @@ test("preparation retries with current evidence in the selected repository and r
   expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
 });
 
+test("malformed preparations leave the cache unchanged and never reach the provider", async () => {
+  const f = await fixture();
+  const { findings } = await readJson<{ findings: JsonObject[] }>(
+    join(f.scanDir, "findings.json"),
+  );
+  const cacheKeys = { [f.anchor.findingId]: "key" };
+  const missingPeer = { ...findings[0], findingId: "__proto__" };
+  const replies: JsonObject[] = [
+    { findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: {} },
+    { cacheKeys, findingsToEmbed: [{ findingId: f.anchor.findingId }] },
+    { cacheKeys: { ...cacheKeys, ["__proto__"]: 123 }, findingsToEmbed: [] },
+    { cacheKeys: {}, findingsToEmbed: [] },
+    { cacheKeys, findingsToEmbed: [...findings, missingPeer] },
+  ];
+  for (const reply of replies) {
+    const workbench = mock<typeof runWorkbench>(async () => reply);
+    const local = new LocalDeduplication(
+      f.environment,
+      { repositoryId: f.targetId },
+      f.repository,
+      undefined,
+      workbench,
+      f.embedding,
+    );
+    const digest = local.inputDigest;
+    await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+      /invalid preparation|no cache key/u,
+    );
+    expect(local.inputDigest).toBe(digest);
+    expect(workbench).toHaveBeenCalledTimes(1);
+  }
+  expect(f.embed).not.toHaveBeenCalled();
+});
+
+test("a batch with a missing vector is not checkpointed", async () => {
+  const f = await fixture();
+  const sparse = await f.embed([f.anchor]);
+  delete sparse[0];
+  f.embed.mockResolvedValueOnce(sparse);
+  const workbench = mock<typeof runWorkbench>(runWorkbench);
+  const local = new LocalDeduplication(
+    f.environment,
+    { repositoryId: f.targetId },
+    f.repository,
+    undefined,
+    workbench,
+    f.embedding,
+  );
+  await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+    "no vector",
+  );
+  expect(workbench).toHaveBeenCalledTimes(1);
+});
+
+test("a historical neighbor is reviewed verbatim and sorts after a rated finding", async () => {
+  const f = await fixture();
+  const neighbor = { findingId: "a", evidence: "Stored evidence" };
+  await f.insertFinding(neighborOf(f.anchor, neighbor.findingId));
+  using db = openWorkflowStore(f.environment);
+  db.prepare("UPDATE findings SET details_json = ? WHERE id = ?").run(
+    JSON.stringify(neighbor),
+    neighbor.findingId,
+  );
+  mockEmbeddingApi(2);
+  const result = await f.dedupe(
+    { embedding: undefined },
+    {
+      environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+      reviewRunner: {
+        async run<T>(review: CodexReview<T>) {
+          expect(review.prompt).toContain(JSON.stringify(neighbor));
+          return submit(review, same);
+        },
+      },
+    },
+  );
+  expect(result.uniqueFindingIds).toEqual([f.anchor.findingId]);
+  expect(result.duplicateGroups).toEqual([
+    [f.anchor.findingId, neighbor.findingId],
+  ]);
+});
+
+test("partial local neighborhoods still reject invalid fields, IDs and source metadata", async () => {
+  const finding = { findingId: "a" };
+  const replies: JsonObject[] = [
+    { finding, potentialDuplicates: [{ findingId: "b", title: 42 }] },
+    { finding, potentialDuplicates: [{ title: "missing ID" }] },
+    {
+      finding,
+      potentialDuplicates: [],
+      repositoryIds: { ["__proto__"]: false },
+    },
+  ];
+  for (const reply of replies) {
+    const local = new LocalDeduplication(
+      {},
+      { allRepositories: true },
+      ".",
+      undefined,
+      async () => reply,
+    );
+    await expect(local.potentialDuplicates("a")).rejects.toThrow(
+      "invalid neighborhood",
+    );
+  }
+});
+
+test("a local reply for a different anchor cannot complete deduplication", async () => {
+  const f = await fixture();
+  const { findings } = await readJson<{ findings: JsonObject[] }>(
+    join(f.scanDir, "findings.json"),
+  );
+  await expect(
+    f.dedupe(
+      {},
+      {
+        runWorkbench: (args, input, signal) =>
+          args[0] === "find-potential-duplicates"
+            ? Promise.resolve({
+                finding: { ...findings[0], findingId: "other" },
+                potentialDuplicates: [],
+              })
+            : f.workbench(args, input, signal),
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    ),
+  ).rejects.toThrow("different finding");
+});
+
 test("overlapping preparations cannot store stale embeddings under a newer cache key", async () => {
   const f = await fixture();
   const newer = { ...f.anchor, title: "Updated while embedding" };
@@ -709,9 +844,7 @@ test("overlapping preparations cannot store stale embeddings under a newer cache
 test("preparation checkpoints completed batches across malformed and cancelled embedding responses", async () => {
   const f = await fixture();
   const findings = Array.from({ length: 129 }, (_, index) => ({
-    ...f.anchor,
-    findingId: `csf_batch_${index}`,
-    fingerprints: { ...f.anchor.fingerprints, primary: `batch-${index}` },
+    ...neighborOf(f.anchor, `csf_batch_${index}`),
     identity: { anchor: `batch-${index}` },
   }));
   const malformed = f.local({

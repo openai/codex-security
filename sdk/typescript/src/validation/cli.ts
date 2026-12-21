@@ -51,11 +51,7 @@ import type {
 } from "./evidence-sources.js";
 import { investigationSkill } from "./instructions.js";
 
-import {
-  executeInvestigationRun,
-  isHostedReport,
-  investigationCommands,
-} from "./hosted.js";
+import { executeInvestigationRun, investigationCommands } from "./hosted.js";
 
 export interface DependencyAgentRequest {
   prompt: string;
@@ -537,7 +533,7 @@ export function createValidationSessionCli(
               : undefined;
           const analyzer =
             tool.name === "init" ? analyzerInputOptions.parse(opts) : undefined;
-          const operation = await executeInvestigationRun(tool.name, {
+          const options = {
             state: resolveConfigPath(dir, opts.state),
             subject,
             signal,
@@ -555,11 +551,10 @@ export function createValidationSessionCli(
               typeof opts.repo === "string" && {
                 repo: resolveConfigPath(dir, opts.repo),
               }),
-          });
+          };
           if (tool.name !== "finalize" && tool.name !== "draft")
-            return operation;
-          if (!isHostedReport(operation))
-            throw new CodexSecurityError("Missing investigation report.");
+            return executeInvestigationRun(tool.name, options);
+          const operation = await executeInvestigationRun(tool.name, options);
           const result = operation.report;
           const { reportFile: path, reportFormat } =
             dependencyReportDestination(
