@@ -189,9 +189,9 @@ import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   assessFinding,
+  validationResponseSchema,
   type ValidationProvider,
-  type ValidationItemRecord,
-  type ValidationProvenance,
+  type ValidationProviderAssessment,
 } from "./validation-provider.js";
 export { SCAN_AUTH_MODES } from "./scan-settings.js";
 export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
@@ -580,30 +580,26 @@ export interface ValidationOptions extends Pick<
   reasoningEffort?: string;
 }
 
-const validationResponseSchema = z.strictObject({
-  disposition: z.enum([
-    "reportable",
-    "suppressed",
-    "not_applicable",
-    "deferred",
-  ]),
-  report: z.string().trim().min(1),
-});
-
-export interface ValidationResult extends z.infer<
-  typeof validationResponseSchema
-> {
-  outputDir: string;
-  threadId: string | null;
-  provenance?: ValidationProvenance;
-  unavailable?: string;
-  record?: ValidationItemRecord;
-}
-
 const validationResultSchema = validationResponseSchema.extend({
   outputDir: z.string(),
   threadId: z.string().nullable(),
 });
+
+export interface ValidationResult
+  extends
+    z.infer<typeof validationResultSchema>,
+    Partial<
+      Pick<
+        ValidationProviderAssessment,
+        "provenance" | "unavailable" | "record"
+      >
+    > {}
+
+function isValidationProvider(
+  configured: ValidationProviderSettings | ValidationProvider,
+): configured is ValidationProvider {
+  return "validate" in configured && typeof configured.validate === "function";
+}
 
 const cachedValidationSchema = z.object({
   assessment: validationResultSchema,
@@ -1099,12 +1095,9 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider =
-        "validate" in configured && typeof configured.validate === "function"
-          ? configured
-          : validationProviderFromConfiguration(
-              configured as ValidationProviderSettings,
-            );
+      const provider = isValidationProvider(configured)
+        ? configured
+        : validationProviderFromConfiguration(configured);
       const assessment = await assessFinding(provider, options.finding, {
         repositoryPath: options.repositoryPath,
         signal,
