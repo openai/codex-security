@@ -9,6 +9,15 @@ import {
 } from "./report-evidence";
 import { blockText, cell } from "./report-format";
 
+export function leadReviewWarning(scan: ScanManifest["scan"]) {
+  const review = asRecord(asRecord(scan.extensions)?.leadReview);
+  if (review?.status !== "incomplete") return;
+  const reason = typeof review.reason === "string" ? review.reason.trim() : "";
+  return reason
+    ? `Lead review incomplete. ${reason}`
+    : "Lead review incomplete.";
+}
+
 export function* leadReviewRows(scan: ScanManifest["scan"]) {
   const extensions = asRecord(scan.extensions);
   const chain = asRecord(extensions?.dependencyChainReview);
