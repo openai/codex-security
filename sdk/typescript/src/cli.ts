@@ -8251,7 +8251,6 @@ export async function main(
                 options.scan,
                 options.severity,
                 dependencies,
-                "verification",
               )
             : undefined;
           const imports = linear
@@ -10562,7 +10561,7 @@ async function selectSavedOccurrences(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation" | "history" | "verification",
+  purpose?: "validation" | "history",
 ) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
@@ -10591,7 +10590,9 @@ async function selectSavedOccurrences(
       if (!remaining.size) break;
     }
     if (remaining.size > 0) {
-      throw new CodexSecurityError("The requested open finding was not found.");
+      throw new CodexSecurityError(
+        `No open finding matched ${[...remaining].join(", ")}.`,
+      );
     }
     const [owner] = scanIds;
     if (scanIds.size !== 1 || typeof owner !== "string") {
@@ -10617,7 +10618,7 @@ async function selectSavedOccurrences(
     );
 
   if (
-    (purpose === "validation" || purpose === "history") &&
+    purpose &&
     (scan.progress?.status !== "complete" || !scan.sealManifestDigest)
   )
     throw new CodexSecurityError(
@@ -10665,16 +10666,14 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
-  const requireSelected =
-    purpose === "validation" || purpose === "verification";
-  for (const finding of requireSelected ? selected : findings) {
+  for (const finding of selected) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
     if (finding.findingId) requested.delete(finding.findingId);
   }
-  if (requested.size && purpose === "verification")
+  if (requested.size && !purpose)
     throw new CodexSecurityError(
-      `Cannot verify ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
+      `Cannot select ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
     );
   if (requested.size)
     throw new CodexSecurityError(
@@ -10695,7 +10694,7 @@ async function selectSavedFindings(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation" | "verification",
+  purpose?: "validation",
 ): Promise<SelectedFindings> {
   const { findings: selected, ...target } = await selectSavedOccurrences(
     identifiers,

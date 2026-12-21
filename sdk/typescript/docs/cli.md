@@ -3749,7 +3749,9 @@ shows how to record evidence and export a report.
 
 Both `patch` and `verify-fix` accept [a file or literal text](validation.md#pass-text-or-files)
 in the current directory. Patching by saved finding or occurrence ID selects
-the original repository. Basic patching also works in ordinary directories
+the original repository. Each ID must match an open finding that meets any
+`--severity` threshold. If any ID is excluded, `patch` exits with code 2
+before editing files. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
