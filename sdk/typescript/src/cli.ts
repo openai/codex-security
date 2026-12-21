@@ -702,6 +702,12 @@ const VERBOSE_OPTION = optInFlag(
 const SHOW_COST_OPTION = optInFlag(
   "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
+const EXECUTION_FLAGS = new Set([
+  "--dry-run",
+  "--mock",
+  "--external-sandbox",
+  "--create-pr",
+]);
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
 );
@@ -9404,6 +9410,8 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
+      const spacedBoolean =
+        equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "");
       if (commandPath === "validate" && canonicalOption === "--package") {
         if (packageSeen)
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
@@ -9429,18 +9437,14 @@ export async function main(
       }
       if (
         command === "feedback" &&
-        canonicalOption === "--include-logs" &&
-        equals < 0 &&
-        ["true", "false"].includes(argv[index + 1] ?? "")
+        ["--include-logs", "--no-include-logs"].includes(canonicalOption) &&
+        spacedBoolean
       ) {
         return "Use --include-logs to attach logs, or --include-logs=false or --no-include-logs to omit them.";
       }
-      if (equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "")) {
+      if (spacedBoolean) {
         const flag = canonicalOption.replace(/^--no-/, "--");
-        if (
-          (flag === "--external-sandbox" && commandPath === "patch") ||
-          (flag === "--create-pr" && ["scan", "patch"].includes(commandPath))
-        )
+        if (EXECUTION_FLAGS.has(flag))
           return `Use ${flag}, ${flag}=true, or ${flag}=false. A separate boolean would be treated as an input.`;
       }
       if (equals >= 0 || !valueOptions.has(canonicalOption)) continue;

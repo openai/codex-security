@@ -230,13 +230,20 @@ describe("scan and patch workflow", () => {
     ["patch", "--create-pr", "false"],
     ["patch", "--no-create-pr", "true"],
     ["scan", "--create-pr", "false"],
+    ["scan", "--mock", "false"],
+    ["scan", "--no-dry-run", "TRUE"],
   ] as const)(
     "%s %s rejects a separate boolean %s",
     async (command, flag, value) => {
       const onCodex = mock(() => 0);
       const onConfig = mock(() => {});
       const result = await runWorkflow(
-        [command, ...(command === "scan" ? ["--patch"] : []), flag, value],
+        [
+          command,
+          ...(command === "scan" && flag === "--create-pr" ? ["--patch"] : []),
+          flag,
+          value,
+        ],
         { onCodex, onConfig },
       );
       expect(result.exitCode).toBe(2);
