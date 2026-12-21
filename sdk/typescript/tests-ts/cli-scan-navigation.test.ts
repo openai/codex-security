@@ -89,6 +89,23 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
+  test.each(["patch", "verify-fix"])(
+    "%s --scan latest refuses to fall back to a sibling worktree",
+    async (command) => {
+      const cli = createCliTest(main);
+      const requests: string[] = [];
+      const deps = dependencies({
+        onWorkbench: (args) => {
+          requests.push(args[0]!);
+          return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
+        },
+      });
+      expect(await cli.runCli([command, "--scan", "latest"], deps)).toBe(2);
+      expect(requests).toEqual(["list-scans"]);
+      expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
+    },
+  );
+
   test.each(["sync", "async"] as const)(
     "returns the saved result or history error after a %s stderr failure",
     async (kind) => {

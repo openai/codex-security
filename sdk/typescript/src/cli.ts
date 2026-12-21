@@ -765,7 +765,7 @@ function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
   return commandOptions({
-    scan: `${verb} open findings from a saved scan ID or the latest completed scan.`,
+    scan: `${verb} open findings from a saved scan ID or latest (most recent completed scan in this worktree).`,
     severity: FailureSeveritySchema.optional().describe(
       `${verb} saved findings at or above LEVEL.`,
     ),
@@ -10471,6 +10471,7 @@ async function selectSavedOccurrences(
     scanId = await latestCompletedScanId(
       dependencies,
       "No saved scan was found for this repository.",
+      purpose !== "validation" && purpose !== "history",
     );
 
   if (scanId === undefined) {
