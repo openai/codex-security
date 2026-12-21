@@ -11,6 +11,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import { Store, type AttachmentCheck } from "../../src/kanban/store.ts";
+import { filterPublicRefs } from "../../src/kanban/store-model.ts";
 import { openBoardDB, sqliteDB } from "../../src/kanban/schema.ts";
 import {
   KanbanError,
@@ -148,6 +149,39 @@ test("board receipts bind exact request bytes and survive restart and deletion",
     name: "saved",
   });
   assert.deepEqual(readdirSync(join(f.dir, "boards")), [other.id + ".sqlite"]);
+});
+
+test("filtering dependencies checks visibility only for the referenced tickets", (t) => {
+  const { store, dir } = fixture(t);
+  const b = board(store, protectedBoard);
+  const first = seed(store, b, proposal("first"));
+  const second = seed(store, b, proposal("second"));
+  const secret = seed(store, b, proposal("private", "Review"));
+  const unrelated = seed(store, b, proposal("unrelated"));
+  const ticket = seed(store, b, {
+    ...proposal("dependent"),
+    dependencies: [second.id, secret.id, first.id],
+  });
+  const db = sqliteDB(join(dir, "boards", b.board_id + ".sqlite"));
+  try {
+    // Count visibility checks on the real shard without timing the query.
+    const visited = new Set<string>();
+    db.function("observe_visibility", (id, confidential) => {
+      visited.add(String(id));
+      return confidential;
+    });
+    db.exec(`CREATE TEMP VIEW tickets AS SELECT id,board,
+      observe_visibility(id,confidential) AS confidential FROM main.tickets`);
+    const filtered = filterPublicRefs(db, ticket);
+    assert.deepEqual(filtered.dependencies, [second.id, first.id]);
+    assert.ok(
+      !visited.has(unrelated.id),
+      "Read an unrelated ticket while filtering dependencies.",
+    );
+    assert.ok(visited.has(secret.id));
+  } finally {
+    db.close();
+  }
 });
 
 test("absent boards and invalid definitions reserve durable rejections without orphan shards", (t) => {

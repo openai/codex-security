@@ -508,10 +508,12 @@ export function publicTicket(db: DatabaseSync, board: string, id: string) {
 }
 
 export function filterPublicRefs(db: DatabaseSync, t: Ticket): Ticket {
+  // Keep the short dependency list first so SQLite looks up tickets by ID.
+  // A reordered join can scan the entire board for each claim.
   const deps = t.dependencies?.length
     ? strings(
         db,
-        `SELECT t.id FROM json_each(?) dep JOIN tickets t ON t.id=dep.value
+        `SELECT t.id FROM json_each(?) dep CROSS JOIN tickets t ON t.id=dep.value
     WHERE t.board=? AND t.confidential=0 ORDER BY dep.key`,
         JSON.stringify(t.dependencies),
         t.board_id,
