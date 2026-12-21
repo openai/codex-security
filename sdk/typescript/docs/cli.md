@@ -3846,6 +3846,10 @@ unfinished edits in `files`. If the comparison cannot finish, the result omits
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
 
+Pass `--external-sandbox` and `--create-pr` as bare flags or use `=true`
+or `=false`. A separate `true` or `false` after either flag is rejected.
+Use `text:false` for a literal issue or `./false` for a path named `false`.
+
 For a controlled container providing its own isolation:
 
 ```bash

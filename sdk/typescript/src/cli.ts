@@ -9435,6 +9435,14 @@ export async function main(
       ) {
         return "Use --include-logs to attach logs, or --include-logs=false or --no-include-logs to omit them.";
       }
+      if (equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "")) {
+        const flag = canonicalOption.replace(/^--no-/, "--");
+        if (
+          (flag === "--external-sandbox" && commandPath === "patch") ||
+          (flag === "--create-pr" && ["scan", "patch"].includes(commandPath))
+        )
+          return `Use ${flag}, ${flag}=true, or ${flag}=false. A separate boolean would be treated as an input.`;
+      }
       if (equals >= 0 || !valueOptions.has(canonicalOption)) continue;
       const next = argv[index + 1];
       if (next === undefined || next.startsWith("--") || next === "-h") {
