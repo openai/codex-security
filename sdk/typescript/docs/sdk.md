@@ -351,6 +351,10 @@ cites submitted text. Both provenance and record freshness can omit `validatedAt
 
 Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
 Custom providers implement `validate()` and optionally `validateBatch()`.
+Return a disposition, a nonblank report, and provider provenance for each finding.
+When the finding has an `occurrenceId`, any supplied `record.itemId` must match it.
+Return batch assessments in input order. The SDK defers malformed assessments
+and defers the whole batch if the number of replies differs from the number of findings.
 External registry discovery is unsupported. Other public types include
 `ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
 `ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
