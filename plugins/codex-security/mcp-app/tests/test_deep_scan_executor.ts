@@ -2288,7 +2288,7 @@ async function testManagedWorkerApprovals() {
         for (const id of [undefined, "saved"]) {
           await run(id);
           const { argv } = await readJson(fixture.markerPath);
-          if (id) assertFlagPair(argv, "resume", id);
+          if (id) assert.deepEqual(argv.slice(-3), ["resume", "--", id]);
           assert.ok(!argv.includes("--model"));
           assert.deepEqual(
             nativeConfigOverrides(argv)
