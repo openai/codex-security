@@ -3,13 +3,12 @@ import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
-import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   emptyLegacyCoverage,
   manifestIsSealed,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import {
   expectedCoverageMode,
@@ -263,7 +262,7 @@ export function captureParent(
   const document = read("findings.json");
   const findings = document?.findings;
   if (!Array.isArray(findings)) return;
-  const scope = isRecord(body.scope) ? body.scope : {};
+  const scope = body.scope ?? {};
   const external = legacy ? read(input) : undefined;
   if (legacy && !external) return;
   // An empty legacy document has no recorded reviews. Derive its inventory
@@ -271,11 +270,13 @@ export function captureParent(
   const coverage: Document =
     external && !emptyLegacyCoverage(body, external)
       ? external
-      : trackingReviewState({
+      : draftReviewState({
           ...(legacy ? { mode: expectedCoverageMode(scan) } : body),
           id: body.id ?? null,
-          scope: { includePaths: [], excludePaths: [], ...scope },
-        } as unknown as ScanManifest["scan"]);
+          scope: isRecord(scope)
+            ? { includePaths: [], excludePaths: [], ...scope }
+            : scope,
+        });
   if (
     (scan.mode === "diff" || scan.mode === "standard") &&
     scan.status === "failed" &&
