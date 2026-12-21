@@ -24,10 +24,13 @@ function syncDirectory(dir: string) {
 
 function durableDirectory(dir: string) {
   const first = mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!first) return;
+  // Windows does not fsync directories, and mkdir may return a
+  // namespaced path that won't match any parent of the supplied path.
+  if (!first || process.platform === "win32") return;
+  const stop = dirname(first);
   for (let parent = dirname(dir); ; parent = dirname(parent)) {
     syncDirectory(parent);
-    if (parent === dirname(first)) return;
+    if (parent === stop || parent === dirname(parent)) return;
   }
 }
 
