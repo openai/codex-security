@@ -230,6 +230,7 @@ test.each([
   async (command, skills) => {
     const { root, repository, home, runtimeHome, scanDir } =
       await scanDirectories();
+    await writeFile(join(root, "caller-catalog.json"), '{"models":[]}');
     const profilePath = join(home, "review.config.toml");
     const ambientAuth = {
       cli_auth_credentials_store: "file",

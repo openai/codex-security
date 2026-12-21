@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { z } from "zod";
 import { isRecord } from "./record.js";
 import { parseJson } from "./value.js";
 
@@ -15,16 +16,20 @@ const POWERSHELL_VALUE_OPTION =
 
 type SameDirectory = (repository: string, candidate: string) => boolean;
 
-export type ScanActivityStatus = "running" | "completed" | "failed";
+export const hostedActivitySchema = z.strictObject({
+  id: z.string(),
+  kind: z.enum(["command", "tool", "reasoning", "message"]),
+  status: z.enum(["running", "completed", "failed"]),
+  description: z.string(),
+  paths: z.array(z.string()),
+  worker: z.number().int().optional(),
+});
 
-export interface ScanActivity {
-  id: string;
-  kind: "command" | "tool" | "reasoning" | "message";
-  status: ScanActivityStatus;
-  description: string;
-  paths: string[];
+export interface ScanActivity extends z.infer<typeof hostedActivitySchema> {
   worker?: number;
 }
+
+export type ScanActivityStatus = ScanActivity["status"];
 
 export function scanActivitiesFromEvent(
   event: Readonly<Record<string, unknown>>,
@@ -412,7 +417,8 @@ function customShellCommand(name: string, value: unknown): string | null {
     )?.[1];
   if (quoted === undefined) return null;
   if (quoted.startsWith('"')) {
-    return parseJson(() => quoted) as string | null;
+    const value = parseJson(() => quoted);
+    return typeof value === "string" ? value : null;
   }
   return quoted.slice(1, -1).replaceAll(/\\(['`\\])/gu, "$1");
 }

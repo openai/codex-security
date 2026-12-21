@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -7,7 +8,6 @@ import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants, realpathSync, type Stats } from "node:fs";
 import {
-  copyFile,
   lstat,
   mkdtemp,
   readdir,
@@ -581,13 +581,7 @@ export async function gitObjectDirectories(
     try {
       return realpathSync.native(path);
     } catch (error) {
-      if (
-        ["ENOENT", "ENOTDIR"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        )
-      )
-        return null;
-      throw error;
+      return nullIfMissingPath(error);
     }
   };
   while (pending.length > 0) {
@@ -838,6 +832,7 @@ export async function validateCommittedDiffCheckout(
 async function requireCleanWorktree(
   repository: string,
   signal?: AbortSignal,
+  publishedRevision?: string,
 ): Promise<void> {
   // Inspect each populated checkout with its own filter settings. Git still
   // checks the recorded submodule revision in the parent.
@@ -848,12 +843,18 @@ async function requireCleanWorktree(
       "--porcelain=v1",
       "--untracked-files=all",
       "--ignore-submodules=dirty",
+      ...(publishedRevision ? ["--ignored"] : []),
     ],
     signal,
+    publishedRevision
+      ? { overrides: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } }
+      : {},
   );
   if (status.length !== 0) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
+      publishedRevision
+        ? dirtyPublishedSubmodule
+        : "Committed-diff scans require a clean repository checkout. Commit, stash, or remove local changes and retry. Use `git stash --include-untracked` to stash untracked files.",
     );
   }
 
@@ -866,17 +867,47 @@ async function requireCleanWorktree(
     .split("\0");
   if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
-      "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
+      publishedRevision
+        ? "Exporting a multi-pass patch requires full submodule checkouts. Materialize skipped tracked files and retry."
+        : "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
   }
-  if (tracked.some((entry) => entry.startsWith("h "))) {
-    await verifyAssumedUnchangedFiles(repository, signal);
+  if (publishedRevision || tracked.some((entry) => entry.startsWith("h "))) {
+    await verifyTrackedFiles(
+      repository,
+      publishedRevision ?? "HEAD",
+      publishedRevision
+        ? dirtyPublishedSubmodule
+        : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
+      signal,
+    );
   }
+  const paths: string[] = [];
   for (const entry of tracked) {
     if (!/^\S 160000 /u.test(entry)) continue;
     const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
-    const child = resolve(repository, path.toString());
-    if (!isUtf8(path) || !relativeWithin(repository, child))
+    if (!isUtf8(path))
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    paths.push(path.toString());
+  }
+  await requireCleanSubmodules(repository, paths, publishedRevision, signal);
+}
+
+const dirtyPublishedSubmodule =
+  "Exporting a multi-pass patch requires clean submodules at their pinned commits. Check for local changes, including ignored files.";
+
+// Multi-pass workers copy even ignored files inside populated submodules.
+// A published patch retains the parent's gitlinks, so require those exact
+// revisions and inspect nested files with each checkout's Git settings.
+export async function requireCleanSubmodules(
+  repository: string,
+  paths: readonly string[],
+  publishedParent: string | undefined,
+  signal?: AbortSignal,
+) {
+  for (const name of paths) {
+    const child = resolve(repository, name);
+    if (!relativeWithin(repository, child))
       throw new InvalidTargetError("Could not inspect the Git submodule path.");
     const canonical = await realpath(child).catch(nullIfMissingPath);
     if (!canonical) continue;
@@ -884,60 +915,54 @@ async function requireCleanWorktree(
       throw new InvalidTargetError("The Git submodule path is linked.");
     const marker = join(child, ".git");
     const metadata = await lstat(marker).catch(nullIfMissingPath);
-    if (!metadata) continue;
+    if (!metadata) {
+      if (publishedParent && (await readdir(child)).length)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
+      continue;
+    }
     requireDirectGitEntry(marker, metadata);
     await requireGitRepository(child, signal);
-    await requireCleanWorktree(child, signal);
-  }
-}
-
-async function verifyAssumedUnchangedFiles(
-  repository: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    await withPrivateGitIndex(
-      repository,
-      async (git) => {
-        await git(["update-index", "--really-refresh"]);
-      },
-      signal,
-    );
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === 1) {
-      throw new InvalidTargetError(
-        "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
-        { cause: error },
+    let commit: string | undefined;
+    if (publishedParent) {
+      const link = await gitOutput(
+        repository,
+        [
+          "--no-replace-objects",
+          "--literal-pathspecs",
+          "ls-tree",
+          "-z",
+          publishedParent,
+          "--",
+          name,
+        ],
+        signal,
       );
+      commit = await resolveGitRef(child, "HEAD", signal);
+      if (link !== `160000 commit ${commit}\t${name}\0`)
+        throw new InvalidTargetError(dirtyPublishedSubmodule);
     }
-    throw error;
+    await requireCleanWorktree(child, signal, commit);
   }
 }
 
-export async function withPrivateGitIndex(
+export async function verifyTrackedFiles(
   repository: string,
-  operation: (git: (args: string[]) => Promise<string>) => Promise<void>,
+  source: string | Buffer,
+  message: string,
   signal?: AbortSignal,
-  environment?: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const index = await gitOutput(
-    repository,
-    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    signal,
-    { overrides: environment ?? {} },
-  );
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-git-index-"),
   );
-  const copy = join(directory, "index");
   try {
-    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
-    await copyFile(index, copy);
-    await operation((args) =>
+    // Copying the index also copies its stat cache. Even --really-refresh
+    // can then miss an equal-sized edit with a preserved timestamp.
+    const run = (args: string[], input?: Buffer) =>
       gitOutput(
         repository,
         [
+          "--no-replace-objects",
           "-c",
           `core.hooksPath=${directory}`,
           "-c",
@@ -947,9 +972,17 @@ export async function withPrivateGitIndex(
           ...args,
         ],
         signal,
-        { overrides: { GIT_INDEX_FILE: copy } },
-      ),
-    );
+        { input, overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+      );
+    if (typeof source === "string")
+      await run(["read-tree", "--no-sparse-checkout", source]);
+    else await run(["update-index", "-z", "--index-info"], source);
+    await run(["update-index", "--really-refresh"]);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 1) {
+      throw new InvalidTargetError(message, { cause: error });
+    }
+    throw error;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1113,6 +1146,7 @@ export async function trustedGitCommand(
 }
 
 type GitOptions = {
+  input?: Buffer;
   overrides?: NodeJS.ProcessEnv;
   workingDirectory?: string;
   protectedRoots?: string | readonly string[];
@@ -1136,6 +1170,7 @@ export async function gitOutput(
   args: readonly string[],
   signal?: AbortSignal,
   {
+    input,
     overrides = {},
     workingDirectory = repository,
     encoding = "utf8",
@@ -1182,12 +1217,17 @@ export async function gitOutput(
     });
     args = config.command(cfg.stdout);
   }
-  const { stdout } = await execFile(command.executable, [...base, ...args], {
+  const result = execFile(command.executable, [...base, ...args], {
     encoding: remoteUrl ? "buffer" : encoding,
     signal,
     env,
     maxBuffer: Infinity,
   });
+  if (input) {
+    result.child.stdin?.on("error", () => {}); // Git may close the pipe on failure.
+    result.child.stdin?.end(input);
+  }
+  const { stdout } = await result;
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(
@@ -1207,7 +1247,7 @@ function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
-  const { code } = error as NodeJS.ErrnoException;
+  const code = nodeErrorCode(error);
   return (
     code === "ENOENT" ||
     code === "ENOTDIR" ||
@@ -1356,13 +1396,14 @@ function expandHome(value: string): string {
 }
 
 /** @internal */
-export function nullIfMissingFile(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT") return null;
+export function nullIfMissingFile(error: unknown): null {
+  if (nodeErrorCode(error) === "ENOENT") return null;
   throw error;
 }
 
 /** @internal */
-export function nullIfMissingPath(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+export function nullIfMissingPath(error: unknown): null {
+  const code = nodeErrorCode(error);
+  if (code === "ENOENT" || code === "ENOTDIR") return null;
   throw error;
 }

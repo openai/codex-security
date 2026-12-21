@@ -1,4 +1,6 @@
 import { isNativeError, isNumberObject } from "node:util/types";
+import { z } from "zod";
+import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import {
@@ -28,16 +30,40 @@ export function snapshotSourceRepositories(
   return references.map(({ url, platform }) => ({ url, platform }));
 }
 
+const invalidCount =
+  "Every source record must be accounted for by a finding or exclusion.";
+const invalidPosition =
+  "An excluded position must be unique and within the reported record count.";
+const excludedRecord = z.object({
+  position: z.int({ error: invalidPosition }),
+  source_finding_id: z.string().nullable(),
+  reason: z.string(),
+});
+const sourceRecords = z.object({
+  read: z.int({ error: invalidCount }),
+  report: z
+    .unknown()
+    .refine(isRecord, "Report metadata must be an object.")
+    .optional(),
+  findings: z.array(z.object({ source_finding_id: z.string() })),
+  excluded: z.array(excludedRecord),
+});
+
 export interface ExternalFindings {
   read: number;
   /** Reader-retained run metadata, including diagnostics for empty reports. */
   report?: Record<string, unknown>;
   findings: ExternalFinding[];
-  excluded: {
-    position: number;
-    source_finding_id: string | null;
-    reason: string;
-  }[];
+  excluded: z.infer<typeof excludedRecord>[];
+}
+
+/** Reader totals retained by both local import and Cloud publication results. */
+export interface ExternalImportSummary extends Pick<
+  ExternalFindings,
+  "read" | "excluded"
+> {
+  ready: number;
+  report?: ExternalFindings["report"];
 }
 
 export function requireIdentity(
@@ -52,30 +78,44 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
+/** Assign one-based source positions while retaining earlier exclusions. */
+export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+  const skipped = new Set(excluded.map(({ position }) => position));
+  let position = 0;
+  return () => {
+    do {
+      position++;
+    } while (skipped.has(position));
+    return position;
+  };
+}
+
+export function validateSourceEnvelope(input: ExternalFindings) {
+  // Check the snapshot in place. Keep reader metadata and native diagnostics,
+  // and let the import contract validate each finding's evidence.
+  const checked = sourceRecords.safeParse(input);
+  if (!checked.success)
+    throw new CodexSecurityError(z.prettifyError(checked.error));
+}
+
 export function validateSourceRecords(
-  { read, findings, excluded }: ExternalFindings,
+  {
+    read,
+    findings,
+    excluded,
+  }: Pick<ExternalFindings, "read" | "excluded"> & {
+    findings: readonly unknown[];
+  },
   mode: "reader" | "custom",
 ) {
   // A reader can group traces or return a subset of the records it read.
   const selected = findings.length + excluded.length;
-  if (
-    !Number.isSafeInteger(read) ||
-    (mode === "reader" ? read < selected : read !== selected)
-  )
-    throw new CodexSecurityError(
-      "Every source record must be accounted for by a finding or exclusion.",
-    );
+  if (mode === "reader" ? read < selected : read !== selected)
+    throw new CodexSecurityError(invalidCount);
   const positions = new Set<number>();
   for (const { position, source_finding_id, reason } of excluded) {
-    if (
-      !Number.isSafeInteger(position) ||
-      position < 1 ||
-      position > read ||
-      positions.has(position)
-    )
-      throw new CodexSecurityError(
-        "An excluded position must be unique and within the reported record count.",
-      );
+    if (position < 1 || position > read || positions.has(position))
+      throw new CodexSecurityError(invalidPosition);
     positions.add(position);
     if (mode === "custom") {
       requireIdentity(reason, "Exclusion reason");
@@ -84,6 +124,8 @@ export function validateSourceRecords(
     }
   }
 }
+
+export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;
@@ -258,6 +300,16 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
         result[key] = structuredClone(Reflect.get(input, key));
   }
   return result;
+}
+
+export function importSummary(input: ExternalFindings) {
+  const { read, report, excluded, findings } = input;
+  return {
+    read,
+    ...(report === undefined ? {} : snapshotNormalizedFindings({ report })),
+    excluded: structuredClone(excluded),
+    ready: findings.length,
+  };
 }
 
 /** @internal Clone owned values without serializing the evidence again in every preview view. */

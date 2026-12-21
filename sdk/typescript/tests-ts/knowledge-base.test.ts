@@ -53,10 +53,14 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
-function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
+function docxBody(
+  body: string,
+  utf16Order?: "LE" | "BE",
+  bom = true,
+): Uint8Array {
   const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
   const bytes = utf16Order
-    ? Buffer.from("\uFEFF" + xml, "utf16le")
+    ? Buffer.from((bom ? "\uFEFF" : "") + xml, "utf16le")
     : Buffer.from(xml);
   if (utf16Order === "BE") bytes.swap16();
   return zipSync({ "word/document.xml": bytes });
@@ -209,6 +213,28 @@ test("stages filenames across byte boundaries and a two-digit document index wit
   expect(await readFile(join(kb.path, "11-scope.md.txt"), "utf8")).toBe("11");
 });
 
+test("snapshot names must identify distinct files on the staging volume", async () => {
+  const root = await temporaryDirectory();
+  await source(root, "guide.txt", "probe");
+  const aliases = await Bun.file(join(root, "Guide.txt")).exists();
+  const snapshot = {
+    sources: [],
+    documents: { "guide.txt": "first", "Guide.txt": "second" },
+  };
+  const prepared = prepareKnowledgeBase(snapshot, undefined, root);
+  if (aliases) {
+    await expect(prepared).rejects.toMatchObject({ cause: { code: "EEXIST" } });
+    expect(await readdir(root)).toEqual(["guide.txt"]);
+  } else {
+    const staged = await prepared;
+    expect((await extractedDocuments(staged.path)).sort()).toEqual([
+      "first",
+      "second",
+    ]);
+    await staged.cleanup();
+  }
+});
+
 test("cancellation during directory traversal stops descent", async () => {
   const root = await temporaryDirectory();
   const child = join(root, "nested");
@@ -297,13 +323,13 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 });
 
 test.each(["LE", "BE"] as const)(
-  "reads UTF-16%s DOCX document XML",
+  "reads UTF-16%s DOCX document XML with and without a byte order mark",
   async (order) => {
-    const path = await document(
-      "guide.docx",
-      docxBody("<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>", order),
-    );
-    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+    const body = "<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>";
+    for (const bom of [true, false]) {
+      const path = await document("guide.docx", docxBody(body, order, bom));
+      expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+    }
   },
 );
 
@@ -499,6 +525,54 @@ test.each([
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {
   const path = await document("guide.docx", docxBody(body));
   expect(await documents(path)).toEqual([expected]);
+});
+
+test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
+  const xml = "<document>visible</document>";
+  for (const level of [0, 8] as const) {
+    const archive = Buffer.from(
+      zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
+    );
+    const end = archive.length - 22;
+    const central = archive.readUInt32LE(end + 16);
+    // The prefix alone is valid XML, so a parser would accept truncated output.
+    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(size, central + 24);
+      modified.writeUInt32LE(size, 22);
+      const path = await document("size.docx", modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    archive.writeUInt16LE(2, end + 8);
+    archive.writeUInt16LE(2, end + 10);
+    const path = await document("count.docx", archive);
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  }
+});
+
+test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {
+  const archive = Buffer.from(
+    zipSync(
+      {
+        "word/document.xml": strToU8("<document>first</document>"),
+        "word/documen2.xml": strToU8("<document>other</document>"),
+      },
+      { level: 0 },
+    ),
+  );
+  const path = await document("parts.docx", archive);
+  expect(await documents(path)).toEqual(["first"]);
+  const duplicate = Buffer.from(archive);
+  for (const offset of [
+    duplicate.indexOf("word/documen2.xml"),
+    duplicate.lastIndexOf("word/documen2.xml"),
+  ])
+    duplicate.write("word/document.xml", offset);
+  await writeFile(path, duplicate);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  archive.write("other", archive.indexOf("first"));
+  await writeFile(path, archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
 test.each([

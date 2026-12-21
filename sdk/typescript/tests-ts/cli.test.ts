@@ -47,6 +47,7 @@ import {
   loadContract,
   VERSION,
 } from "../src/index.js";
+import { checkStagedChanges } from "../src/cli-hook.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
 import { scanPreflightCodexConfig } from "../src/api.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
@@ -73,7 +74,7 @@ import {
   scopedTemporaryDirectory,
   useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { fail, throwing } from "./support/errors.js";
 import {
   createCliTest,
@@ -474,6 +475,7 @@ describe("CLI", () => {
         properties: {
           path: { type: "array" },
           mode: { enum: ["standard", "deep"] },
+          chaining: { type: "boolean", default: true },
           leads: { type: "array" },
           dependencyWorkers: { type: "integer" },
           leadWorkers: { type: "integer" },
@@ -740,6 +742,7 @@ describe("CLI", () => {
     for (const args of [
       ["scan", ".", "--working-tree=1", "--dry-run"],
       ["scan", ".", "--workingTree=treu", "--dry-run"],
+      ["scan", ".", "--chaining=off", "--dry-run"],
       ["scan", "--mock", "--dry-run=1"],
       ["scan", "--working-tree=1", "--schema"],
       ["scan", "import", "--csv", "unread.csv", "--dry-run=TRUE"],
@@ -925,7 +928,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-qm",
           "test",
         ],
-        { cwd: root, env: { ...env, HOOK_FINDING: severity }, timeout: 60_000 },
+        { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
     for (const [severity, exit, target] of [
       ["medium", 1, ["."]],
@@ -987,21 +990,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternate = join(gitDir, "alternate index");
     await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
     env.GIT_INDEX_FILE = alternate;
-    await writeFile(join(gitDir, "info", "exclude"), "ignored.ts\n");
-    await writeFile(join(root, "ignored.ts"), "excluded\n");
-    expect(
-      (await runCommand("git", ["add", "-f", "ignored.ts"], { cwd: root, env }))
-        .status,
-    ).toBe(0);
-    await blockedBeforeScan();
-    expect(
-      (
-        await runCommand("git", ["rm", "--cached", "ignored.ts"], {
-          cwd: root,
-          env,
-        })
-      ).status,
-    ).toBe(0);
     await writeFile(tracked, "ready\n");
     expect(
       (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
@@ -1010,27 +998,44 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternateCommit = await tryCommit("low");
     expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
+  }, 120_000);
 
-    await rm(record);
+  test("checks hidden paths without changing either Git index", async () => {
+    const directory = await temporaryDirectory();
+    const root = join(directory, "repo");
+    await mkdir(root);
+    initGitFixture(root, {
+      "tracked.ts": "initial\n",
+      ".gitignore": "ignored.ts\n",
+    });
+    const index = "../alternate index";
+    const env = { ...process.env, GIT_INDEX_FILE: index };
+    const stage = async (...args: string[]) => {
+      const result = await runCommand("git", args, { cwd: root, env });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    const original = await readFile(join(root, ".git", "index"));
+    await writeFile(join(root, index), original);
+    await writeFile(join(root, "ignored.ts"), "ignored\n");
+    await stage("add", "-f", "ignored.ts");
+    await expect(checkStagedChanges(root, index)).rejects.toThrow(
+      "default inventory",
+    );
     for (const flag of ["skip-worktree", "assume-unchanged"]) {
-      await writeFile(tracked, "hidden\n");
-      git(root, "add", "tracked.ts");
-      git(root, "update-index", "--" + flag, "tracked.ts");
-      // Retain the hidden entry only in the index selected for this commit.
-      env.GIT_INDEX_FILE = "../alternate index";
-      await writeFile(
-        join(dir.path, "alternate index"),
-        await readFile(join(gitDir, "index")),
+      await writeFile(join(root, index), original);
+      const tracked = join(root, "tracked.ts");
+      await writeFile(tracked, "staged\n");
+      await stage("add", "tracked.ts");
+      await stage("update-index", "--" + flag, "tracked.ts");
+      const before = await readFile(join(root, index));
+      await checkStagedChanges(root, index);
+      await writeFile(tracked, "edited\n");
+      await expect(checkStagedChanges(root, index)).rejects.toThrow(
+        "Stage or stash",
       );
-      git(root, "update-index", "--no-" + flag, "tracked.ts");
-      git(root, "restore", "--staged", "tracked.ts");
-      await writeFile(tracked, "ready\n");
-      await blockedBeforeScan();
+      expect(await readFile(join(root, index))).toEqual(before);
     }
-    await writeFile(tracked, "hidden\n");
-    const consistent = await tryCommit("low");
-    expect(consistent.status, consistent.stderr).toBe(0);
-    expect(git(root, "show", "HEAD:tracked.ts")).toBe("hidden");
+    expect(await readFile(join(root, ".git", "index"))).toEqual(original);
   });
 
   testInTemporaryHome(
@@ -2553,6 +2558,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
       expect(parseCodexOverrides([`model=\"${value}\"`])["model"]).toBe(value);
     }
   });
+
+  test("preserves quoted dates and safe integers in --codex values", () => {
+    expect(
+      parseCodexOverrides(["profile='2026-04-05'", "limit=9007199254740991"]),
+    ).toEqual({ profile: "2026-04-05", limit: Number.MAX_SAFE_INTEGER });
+  });
+
+  test.each([
+    "2026-04-05",
+    "9007199254740992",
+    "[9223372036854775807]",
+    "{ __proto__ = 9223372036854775807 }",
+    "{ x = inf }",
+  ])(
+    "rejects a TOML value that cannot be represented in a JSON override (%s)",
+    (value) => {
+      expect(() => parseCodexOverrides([`custom=${value}`])).toThrow(
+        /JSON-compatible/,
+      );
+    },
+  );
 
   test("rejects prototype-bearing override paths", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {

@@ -4,8 +4,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { registerMcp } from "./cli-mcp.js";
+import { CLI_NAME } from "./version.js";
 
-const cliName = "codex-security";
+export const MCP_SERVER_NAME = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
 export function cliOutputFormats(
   dependencyReport: boolean,
@@ -56,7 +57,6 @@ compdef ${fn} ${name}`;
 }
 
 const depth = z
-  .number()
   .int()
   .nonnegative()
   .optional()
@@ -187,7 +187,7 @@ export function selectCommand(
   dependencyReport: boolean;
 } {
   const command = argv[commandIndex];
-  let commandPath = command ?? cliName;
+  let commandPath = command ?? CLI_NAME;
   let selected = entry;
   let selectedIndex = commandIndex;
   let unknownCommand: string | undefined;
@@ -239,7 +239,7 @@ function integrationGroups(
     update: false,
     version: cliOptions.version,
   } as const;
-  const prefix = invocation ? cliName + " " : "";
+  const prefix = invocation ? CLI_NAME + " " : "";
   async function builtin(args: string[]) {
     let text = "";
     await cli.serve(args, {
@@ -270,7 +270,7 @@ function integrationGroups(
             ...(local ? ["--no-global"] : []),
             ...(depth === undefined ? [] : ["--depth", String(depth)]),
           ]);
-        const result = await SyncSkills.sync(cliName, commands, {
+        const result = await SyncSkills.sync(CLI_NAME, commands, {
           depth,
           global: !local,
           description: cliOptions.description,
@@ -287,7 +287,7 @@ function integrationGroups(
         "List generated CLI guidance at one depth. Use the depth selected for skills add to check what is installed.",
       options: z.object({ depth }),
       async run({ options: { depth } }) {
-        const entries = await SyncSkills.list(cliName, commands, {
+        const entries = await SyncSkills.list(CLI_NAME, commands, {
           depth,
           description: cliOptions.description,
         });
@@ -372,18 +372,18 @@ function integrationGroups(
       alias: { command: "c" },
       async run({ options }) {
         const result = await registerMcp(
-          cliName,
+          MCP_SERVER_NAME,
           options,
           projectScope(options),
         );
         if (plain)
           return [
-            `✓ Registered ${cliName} as an MCP server`,
+            `✓ Registered ${MCP_SERVER_NAME} as an MCP server`,
             ...(result.agents.length
               ? [`  Agents: ${result.agents.join(", ")}`]
               : []),
           ].join("\n");
-        return { name: cliName, ...result };
+        return { name: MCP_SERVER_NAME, ...result };
       },
     });
   function register() {
@@ -410,7 +410,7 @@ export function completeCli(
 ) {
   const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
-    return [cliName, ...(cliOptions.aliases ?? [])]
+    return [CLI_NAME, ...(cliOptions.aliases ?? [])]
       .map((name) => registerShell(shell, name))
       .join("\n");
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
@@ -524,7 +524,7 @@ export async function serveIntegration(
         `Unknown shell. Supported: ${completionShell.options.join(", ")}.`,
       );
     if (argv.includes("--schema") || argv.includes("--version")) {
-      const section = Cli.create(cliName + " completions", {
+      const section = Cli.create(CLI_NAME + " completions", {
         version: cliOptions.version,
         update: false,
         sync: false,
@@ -610,7 +610,7 @@ export async function serveIntegration(
           : [],
     );
     output.stdout?.(
-      Help.formatRoot(`${cliName} ${group}`, {
+      Help.formatRoot(`${CLI_NAME} ${group}`, {
         aliases: section === skills ? ["skill"] : [],
         description: descriptions[group],
         commands: children,
