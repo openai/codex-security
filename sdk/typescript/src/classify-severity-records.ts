@@ -123,10 +123,7 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function validateRecords(
-  input: ClassifySeverityRecordsInput,
-  requestedRuns?: number,
-) {
+function validateRecords(input: unknown, requestedRuns?: number) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
   const data = classifySeverityRecordsInputSchema.parse(input);
   const rubric = data.rubric ?? bundledSeverityRubric;
@@ -150,8 +147,16 @@ function validateRecords(
  * Classify immutable host-provided reports. No filesystem, auth, local model,
  * repository access, retries, or persistence. The host owns those lifecycles.
  */
-export async function classifySeverityRecords(
+export function classifySeverityRecords(
   input: ClassifySeverityRecordsInput,
+  options: ClassifySeverityRecordsOptions,
+): Promise<ClassifySeverityRecordsResult> {
+  return classifySeverityRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function classifySeverityRecordsInternal(
+  input: unknown,
   options: ClassifySeverityRecordsOptions,
 ): Promise<ClassifySeverityRecordsResult> {
   options.signal?.throwIfAborted();

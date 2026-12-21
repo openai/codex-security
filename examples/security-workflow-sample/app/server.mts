@@ -57,7 +57,7 @@ export function createOrderServer() {
 
 if (process.argv[1] === import.meta.filename) {
   const server = createOrderServer();
-  server.listen(Number(process.env.PORT ?? 4312), "127.0.0.1", () => {
+  server.listen(Number(process.env["PORT"] ?? 4312), "127.0.0.1", () => {
     const address = server.address();
     if (address && typeof address === "object")
       console.log("http://127.0.0.1:" + address.port);

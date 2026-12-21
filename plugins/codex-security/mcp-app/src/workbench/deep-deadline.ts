@@ -99,7 +99,7 @@ export async function prepareDeepDeadline(
         mode: "deep",
         layout: "scan",
         includePaths: binding.scope.includePaths as string[],
-        excludePaths: binding.scope.excludePaths as string[],
+        excludePaths: binding.scope.excludePaths,
       },
       plan.warnings,
     );

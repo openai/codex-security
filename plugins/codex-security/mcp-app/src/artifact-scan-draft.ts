@@ -6,14 +6,17 @@ import {
 import { workbenchArgs } from "./workbench-arguments.js";
 import { AsyncLock } from "./async-lock.js";
 import type {
+  CoverageMode,
   CoverageOpenQuestion,
   CoverageSurface,
   DeferredCoverage,
   Finding,
+  InventoryStrategy,
 } from "./models.js";
 import type { JsonObject } from "./types.js";
 import { contractJson } from "./contract-json.js";
 import {
+  type LoadedContract,
   normalizedScanRelativePath,
   safeRelativePath,
   SEALED_DEFERRED_PATH_RULE,
@@ -258,11 +261,11 @@ export function scanDraftToolResponse(
   };
 }
 
-export interface CompletedScanResult {
+export interface CompletedScanResult extends Pick<
+  LoadedContract,
+  "manifest" | "findings" | "review"
+> {
   scanId: string;
-  manifest: JsonObject;
-  findings: JsonObject;
-  review: JsonObject;
 }
 
 /** Host-selected Deep aggregate, separate from model-authored draft fields. */
@@ -3717,7 +3720,7 @@ function buildTarget(
   contract: JsonObject,
   trustedTarget: JsonObject,
   trustedScope: JsonObject,
-) {
+): { target: JsonObject; mode: CoverageMode } {
   const { allowedKinds, targetId, displayName, requiredSnapshotDigest } =
     trustedTarget;
   if (
@@ -3876,7 +3879,7 @@ export function buildFindings<Row extends JsonObject>(
 
 function buildCoverage(
   context: ArtifactContext,
-  mode: string,
+  mode: CoverageMode,
   semanticCoverage: NormalizedReview,
   scope: ReturnType<typeof buildScope>,
   target: JsonObject,
@@ -3998,7 +4001,7 @@ function inventoryStrategy(
   context: ArtifactContext,
   { includePaths }: ReturnType<typeof buildScope>,
   target: JsonObject,
-): string {
+): InventoryStrategy {
   if (context.mode === "diff") return "diff";
   if (includePaths.length !== 1 || includePaths[0] !== ".")
     return "scoped_path";

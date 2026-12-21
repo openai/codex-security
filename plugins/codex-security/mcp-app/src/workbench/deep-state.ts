@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import type { DeepScanRunState } from "../deep-scan/types.js";
 import { parseJson } from "../helpers/json";
 import {
   databaseDecoder,
@@ -121,7 +122,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     coordinatorGeneration: number;
     dispatchedCount: number;
     completionSequence: number;
-    status: string;
+    status: DeepScanRunState["status"];
     phase: string;
     manifestPath: string | null;
     createdAt: string;
@@ -160,10 +161,11 @@ export async function deepScanCommand(
   stateDirectory: string,
   payload: unknown,
 ) {
-  const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   type Request = z.infer<(typeof requests)[DeepScanCommand]>;
-  const request = parsed.data as Request;
+  const schema: z.ZodType<Request> = requests[command];
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
+  const request = parsed.data;
   const writing = command !== "get-deep-scan";
   const locked =
     command === "claim-deep-scan-coordinator" ||
@@ -278,7 +280,7 @@ export async function deepScanCommand(
         throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
-        const lease = request as z.infer<typeof claim>;
+        const lease: z.infer<typeof claim> = request;
         const token =
           row.token === null ? null : decode.decode(row.token as Uint8Array);
         requireClaim({ row, token }, lease.claimToken, deepClaimError);

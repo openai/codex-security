@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
+import { isRecord } from "../src/record.ts";
 import type { CompletionScan } from "../src/workbench/completion-binding.ts";
+import type { ScanDocuments } from "../src/workbench/completion-parent.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
 import type { createWorkerFixture } from "./workbench-command-fixture.ts";
 
@@ -46,20 +48,24 @@ export function insertRetainedWorker(
 
 // Check worker output and provenance without rerunning the merge being tested.
 export function assertRetained(
-  [manifest, findings, coverage]: Record<string, any>[],
+  [manifest, findings, coverage]: ScanDocuments,
   labels: string[],
 ) {
+  const rows = findings.findings;
+  assert.ok(Array.isArray(rows) && rows.every(isRecord));
   assert.deepEqual(
-    findings.findings.map((row: { title: string }) => row.title),
+    rows.map((row) => row.title),
     labels.map((label) => "Unsafe request output " + label),
   );
   assert.equal(coverage.mode, "deep_repository");
   assert.deepEqual(coverage.includePaths, ["."]);
   assert.deepEqual(coverage.excludePaths, []);
+  assert.ok(isRecord(manifest.scan.preservedSources));
   const sources = Object.entries(manifest.scan.preservedSources);
   assert.ok(sources.length);
   for (const [name, digest] of sources) {
-    assert.match(String(digest), /^[0-9a-f]{64}$/u, name);
+    assert.ok(typeof digest === "string", name);
+    assert.match(digest, /^[0-9a-f]{64}$/u, name);
     if (/^(?:source-order|checkpoint-heads)\//u.test(name))
       assert.ok(name.endsWith(digest + ".json"));
   }

@@ -21,20 +21,20 @@ import {
   validatedGitEnvironment,
 } from "./targets.js";
 
+const componentSchema = z.strictObject({
+  name: z.string().trim().min(1),
+  paths: z.array(z.string().min(1)).min(1),
+});
+
+export type PlannedComponent = z.infer<typeof componentSchema>;
+
 /** @internal */
 export const componentPlanSchema = z.strictObject({
-  components: z
-    .array(
-      z.strictObject({
-        name: z.string().trim().min(1),
-        paths: z.array(z.string().min(1)).min(1),
-      }),
-    )
-    .min(1),
+  components: z.array(componentSchema).min(1),
 });
 
 export interface ComponentPlan {
-  components: Array<{ name: string; paths: string[] }>;
+  components: PlannedComponent[];
 }
 
 export interface ComponentPlanningOptions extends Pick<

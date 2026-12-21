@@ -6,9 +6,11 @@
   },
   "include": [
     "../plugins/codex-security/mcp-app/src/assets.d.ts",
+    "check-skills/fixtures/status-summary/scripts/*.mts",
     "dependency-validation/*.mts",
     "encryption-pqc-audit/**/*.mts",
     "package-application-mapping/*.mts",
+    "records/*.mts",
     "secret-discovery/*.mts",
     "standard-time-budget/*.mts",
     "dependency-validation/upstream/*.mts",

@@ -97,6 +97,8 @@ export function completionTarget(
   return target;
 }
 
+export type CompletionBinding = ReturnType<typeof workbenchCompletionBinding>;
+
 export function workbenchCompletionBinding(
   scan: CompletionScan,
   completedAt: string,

@@ -189,9 +189,11 @@ test.each(formats)(
   async (format) => {
     await using fixture = await checkout();
     const input = format === "JSON" ? semgrepJson() : semgrepSarif();
-    if ("runs" in input) input.runs[0]!.results.length = 0;
-    else input.results.length = 0;
-    await fixture.writeJson(input);
+    await fixture.writeJson(
+      "runs" in input
+        ? { ...input, runs: [{ ...input.runs[0], results: [] }] }
+        : { ...input, results: [] },
+    );
     await expect(
       fixture.prepare({ sourceRepositoryUrl: repositoryUrl + "-other" }),
     ).rejects.toThrow("does not match");
@@ -212,13 +214,13 @@ function sarifWithRepositories(urls: string[]) {
     ...input,
     runs: [
       {
-        ...input.runs[0]!,
+        ...input.runs[0],
         versionControlProvenance: urls.map((repositoryUri, index) => ({
           repositoryUri,
           branch: index === 0 ? "main" : "release",
         })),
       },
-    ],
+    ] satisfies [unknown],
   };
 }
 
@@ -239,8 +241,7 @@ test("a private SARIF capture needs independent provenance for the second case-d
   };
   const file = () =>
     prepareLocalExternalImport(fixture.file, selected, trusted);
-  const empty = structuredClone(input);
-  empty.runs[0]!.results = [];
+  const empty = { ...input, runs: [{ ...input.runs[0], results: [] }] };
   await fixture.writeJson(empty);
   await expect(fixture.prepare()).rejects.toThrow("does not match");
   await writeFile(fixture.file, gzipSync(JSON.stringify(input)));

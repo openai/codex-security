@@ -1,8 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import { tmpdir } from 'node:os';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import sampleCoverage from '../../plugins/codex-security/examples/legacy-completed-scan/coverage.json' with { type: 'json' };
+import sampleFindings from '../../plugins/codex-security/examples/legacy-completed-scan/findings.json' with { type: 'json' };
+import sampleManifest from '../../plugins/codex-security/examples/legacy-completed-scan/scan-manifest.json' with { type: 'json' };
+import type { CoverageDocument, Finding, ScanManifest } from '../../sdk/typescript/src/models.ts';
 import { gitEnvironment } from '../src/targets.ts';
 
 export async function testDirectory(t: TestContext) {
@@ -19,20 +23,35 @@ export function preserveEnvironment(t: TestContext) {
   });
 }
 
-export async function copyCompletedScan(destination: string, revision: string) {
+// Tests vary the legacy reports, including incomplete fields and scans without coverage.
+type Scan = ScanManifest['scan'];
+export interface ScanFixture {
+  manifest: {scan: Pick<Scan, 'id' | 'scope' | 'review'> & {
+    status: string;
+    coverageRef?: string;
+    target: Pick<Scan['target'], 'kind' | 'revision' | 'baseRevision' | 'headRevision'>;
+  }};
+  findings: {scanId: string; findings: (Pick<Finding, 'title' | 'summary' | 'occurrenceId' | 'locations'> & {severity: {level: string}})[]};
+  coverage?: Omit<typeof sampleCoverage, 'deferred' | 'explicitExclusions'> & Pick<CoverageDocument, 'explicitExclusions'> & {
+    deferred: Partial<CoverageDocument['deferred'][number]>[];
+  };
+  scanDir: string;
+  sarifPath: string;
+}
+
+export async function copyCompletedScan(destination: string, revision: string): Promise<ScanFixture> {
   await cp(new URL('./fixtures/completed-scan/', import.meta.url), destination, { recursive: true });
   for (const name of ['scan-manifest.json', 'findings.json', 'coverage.json']) {
     await cp(new URL(`../../plugins/codex-security/examples/legacy-completed-scan/${name}`, import.meta.url), join(destination, name));
   }
   const manifestPath = join(destination, 'scan-manifest.json');
-  const document = async (name: string) => JSON.parse(await readFile(join(destination, name), 'utf8'));
-  const manifest = await document('scan-manifest.json');
-  Object.assign(manifest.scan.target, { kind: 'git_revision', revision });
+  const source = structuredClone(sampleManifest);
+  const manifest = {...source, scan: {...source.scan, target: {...source.scan.target, kind: 'git_revision' as const, revision}}};
   await writeFile(manifestPath, JSON.stringify(manifest));
   return {
     manifest,
-    findings: await document('findings.json'),
-    coverage: await document('coverage.json'),
+    findings: structuredClone(sampleFindings),
+    coverage: structuredClone(sampleCoverage),
     scanDir: destination,
     sarifPath: join(destination, 'exports/results.sarif'),
   };

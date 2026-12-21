@@ -1,19 +1,16 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../sdk/typescript/src/models.ts';
+import type { ScanTokenUsage } from '../../sdk/typescript/src/token-usage.ts';
 import type { Target } from './targets.ts';
 import { asRecord, isRecord } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
 
-export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 } satisfies Record<SeverityLevel, number>;
 export type Severity = keyof typeof SEVERITY_RANK;
-export interface Finding {
+export interface Finding extends Pick<CliFinding, 'title' | 'summary'>, Partial<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>> {
   severity: Severity;
-  title: string;
-  summary: string;
-  path?: string;
-  startLine?: number;
-  endLine?: number;
 }
 export interface ResultOptions extends Pick<Target, 'scannedSha' | 'diffBase' | 'publishable'> {
   stdout: string;
@@ -41,7 +38,7 @@ export interface ScanResults {
   scopeLimitations?: string[];
   deferredCount?: number;
   counts?: Record<Severity, number>;
-  usage?: { input_tokens: number; cached_input_tokens: number; output_tokens: number };
+  usage?: Pick<ScanTokenUsage, 'input_tokens' | 'cached_input_tokens' | 'output_tokens'>;
   estimatedCost?: number;
   estimatedCostRange?: { min: number; max: number | null };
   paths: ReturnType<typeof reportPaths>;

@@ -39,7 +39,13 @@ export const runtimeEvidenceInputSchema = z
     resource: z.strictObject({ path: filePath, sha256: digest }).optional(),
   })
   .refine(
-    (input) => (input.result !== undefined) !== (input.resource !== undefined),
+    (
+      input,
+    ): input is typeof input &
+      (
+        | { result: JsonValue; resource?: undefined }
+        | { result?: undefined; resource: NonNullable<typeof input.resource> }
+      ) => (input.result !== undefined) !== (input.resource !== undefined),
     "Provide exactly one runtime result or resource.",
   );
 
@@ -65,7 +71,7 @@ export async function prepareRuntimeEvidence(
 ): Promise<PreparedRuntimeEvidence> {
   const input = runtimeEvidenceInputSchema.parse(raw);
   signal?.throwIfAborted();
-  let result = input.result;
+  let result: JsonValue;
   if (input.resource) {
     const bytes = await readRegularInputFileBytes(
       resolve(input.resource.path),
@@ -78,8 +84,9 @@ export async function prepareRuntimeEvidence(
       throw new CodexSecurityError(
         "Runtime resource SHA-256 does not match its original bytes.",
       );
+    let rawResult: unknown;
     try {
-      result = JSON.parse(
+      rawResult = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       );
     } catch (error) {
@@ -87,14 +94,16 @@ export async function prepareRuntimeEvidence(
         `Runtime resource is not UTF-8 JSON: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    result = evidenceJsonValue.parse(result);
+    result = evidenceJsonValue.parse(rawResult);
+  } else {
+    result = input.result;
   }
   const record: RuntimeReceiptRecord = {
     server: input.server,
     tool: input.tool,
     ...(input.arguments !== undefined && { arguments: input.arguments }),
     ...(input.scope !== undefined && { scope: input.scope }),
-    result: result as JsonValue,
+    result,
     ...(input.resource && { resourceSha256: input.resource.sha256 }),
   };
   const sha256 = dependencyRecordHash(record);

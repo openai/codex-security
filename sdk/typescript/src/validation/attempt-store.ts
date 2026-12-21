@@ -2,14 +2,14 @@ import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodexSecurityError } from "../errors.js";
-import { canonicalJson } from "../record.js";
+import { canonicalJson, nodeErrorCode } from "../record.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite.js";
 
 const applicationId = 0x43534941; // CSIA (Codex Security Investigation Attempt)
 // Version 2 stores source notes as revisioned claims and final reports as v4.
 const schemaVersion = 2;
-type Row = Record<string, string | number>;
+type Row = ReturnType<StatementSync["all"]>[number];
 type SyncCallback<T> = (() => T) &
   ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
@@ -54,7 +54,7 @@ export class DependencyAttemptStore {
         try {
           closeSync(openSync(path, "wx", 0o600));
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          if (nodeErrorCode(error) !== "EEXIST") throw error;
         }
       }
       const file = lstatSync(path);
@@ -105,7 +105,7 @@ export class DependencyAttemptStore {
       statement = this.db.prepare(sql);
       this.statements.set(sql, statement);
     }
-    return statement.all(...parameters) as Row[];
+    return statement.all(...parameters);
   }
 
   private withTransaction<T>(begin: string, fn: () => T): T {

@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { isNonEmptyString } from "./value.js";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -104,7 +105,7 @@ function resolveUpdate(
       const text = readFileSync(join(directory, "package.json"), "utf8");
       manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (nodeErrorCode(error) !== "ENOENT") throw error;
     }
   }
   const fields = [

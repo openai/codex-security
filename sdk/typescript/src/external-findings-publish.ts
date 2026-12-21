@@ -112,6 +112,7 @@ import {
   cloneImportPreview,
   snapshotNormalizedFindings,
   type ExternalFindings,
+  type ExternalImportSummary,
 } from "./external-findings.js";
 import {
   canonicalNumber,
@@ -171,14 +172,10 @@ export interface ExternalPublicationProgress {
 }
 
 /** Counts describe acknowledged receipts, even when later transport or readback fails. */
-export interface ExternalPublicationResult {
+export interface ExternalPublicationResult extends ExternalImportSummary {
   cloudApiUrl: string;
   cloudUrl?: string;
   status: "complete" | "partial" | "interrupted";
-  read: number;
-  report?: ExternalFindings["report"];
-  ready: number;
-  excluded: ExternalFindings["excluded"];
   receipts: FindingImportReceipt[];
   counts: Required<FindingImportReceipt["counts"]>;
   failures: { source_finding_id: string; code: string; message: string }[];

@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -72,7 +73,7 @@ export async function verificationMethod(
   try {
     return await readFile(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (nodeErrorCode(error) !== "ENOENT") throw error;
     // Older, caller-selected plugin versions keep both methods in SKILL.md.
     return mode === "static"
       ? "Verification mode: static. Follow the selected skill's static verification method. Do not install dependencies or run builds, tests, reproducers, or the application. State that runtime checks were not performed."

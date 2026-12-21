@@ -40,7 +40,7 @@ test.each([
   ["__proto__", "unknown"],
 ] as const)("maps severity %s to %s", (inputLevel, expected) => {
   const input = semgrepJson();
-  input.results[0]!.extra.severity = inputLevel!;
+  input.results[0].extra.severity = inputLevel!;
   expect(normalizeSemgrepFindings(input).findings[0]!.evidence.severity).toBe(
     expected,
   );
@@ -48,7 +48,7 @@ test.each([
 
 test("the Semgrep SARIF adapter requires self-contained results", () => {
   const report = semgrepSarif();
-  Object.assign(report.runs[0]!, {
+  Object.assign(report.runs[0], {
     externalPropertyFileReferences: {
       results: [{ location: { uri: "more.sarif" } }],
     },
@@ -58,7 +58,7 @@ test("the Semgrep SARIF adapter requires self-contained results", () => {
 
 test("SARIF retains complete selected rule, suppressions and dataflow", () => {
   const input = semgrepSarif();
-  Object.assign(input.runs[0]!, {
+  Object.assign(input.runs[0], {
     artifacts: [
       {
         location: { uri: "unused", uriBaseId: "%SRCROOT%" },
@@ -73,8 +73,8 @@ test("SARIF retains complete selected rule, suppressions and dataflow", () => {
   expect(output.findings[0]!.evidence).toMatchObject({
     severity: "high",
     source_data: {
-      result: input.runs[0]!.results[0],
-      rule: input.runs[0]!.tool.driver.rules[0],
+      result: input.runs[0].results[0],
+      rule: input.runs[0].tool.driver.rules[0],
     },
   });
 });
@@ -87,7 +87,7 @@ test.each([
 ] as const)(
   "SARIF suppression statuses %p preserve the source decision",
   (statuses, expected) => {
-    const input: any = semgrepSarif();
+    const input = semgrepSarif();
     input.runs[0].results[0].suppressions = statuses.map((status) => ({
       kind: "inSource",
       ...(status === undefined ? {} : { status }),
@@ -109,13 +109,12 @@ test("a zero-result Semgrep report must retain its errors array", () => {
 });
 
 test("failed scans and unrelated SARIF producers fail before publishing partial results", () => {
-  const input: any = semgrepJson();
-  input.errors = [{ message: "Scan incomplete" }];
+  const input = { ...semgrepJson(), errors: [{ message: "Scan incomplete" }] };
   expect(() => normalizeSemgrepFindings(input)).toThrow("scan errors");
   const sarif = semgrepSarif();
-  sarif.runs[0]!.invocations[0]!.executionSuccessful = false;
+  sarif.runs[0].invocations[0].executionSuccessful = false;
   expect(() => normalizeSemgrepFindings(sarif)).toThrow("unsuccessful");
-  Object.assign(sarif.runs[0]!.invocations[0]!, {
+  Object.assign(sarif.runs[0].invocations[0], {
     executionSuccessful: true,
     toolExecutionNotifications: [
       {
@@ -127,7 +126,7 @@ test("failed scans and unrelated SARIF producers fail before publishing partial 
   expect(() => normalizeSemgrepFindings(sarif)).toThrow(
     "scan error notifications",
   );
-  sarif.runs[0]!.tool.driver.name = "other";
+  sarif.runs[0].tool.driver.name = "other";
   expect(() => normalizeSemgrepFindings(sarif)).toThrow(
     "Semgrep SARIF producer",
   );
@@ -135,7 +134,7 @@ test("failed scans and unrelated SARIF producers fail before publishing partial 
 
 test("lazy SDK metadata retains the artifact named by the Semgrep document", () => {
   const input = semgrepSarif();
-  const run = input.runs[0]!;
+  const run = input.runs[0];
   const artifacts = [
     { location: { uri: "src/generated.ts", uriBaseId: "%SRCROOT%" } },
   ];
@@ -171,7 +170,7 @@ test("lazy SDK metadata retains the artifact named by the Semgrep document", () 
 
 test("Semgrep keeps inventory referenced by a driver location", () => {
   const input = semgrepSarif();
-  const run = input.runs[0]!;
+  const run = input.runs[0];
   const artifacts = [{ location: { uri: "driver.ts" } }];
   Object.assign(run, { artifacts });
   Object.assign(run.tool.driver, { locations: [{ index: 0 }] });
@@ -182,24 +181,27 @@ test("Semgrep keeps inventory referenced by a driver location", () => {
 
 test("all duplicate fingerprints are excluded even when one result is invalid", () => {
   const input = semgrepJson();
-  input.results.push(structuredClone(input.results[0]!));
-  input.results[1]!.extra.message = "x".repeat(65537);
+  const oversized = structuredClone(input.results[0]);
+  oversized.extra.message = "x".repeat(65537);
+  input.results.push(oversized);
   const output = normalizeSemgrepFindings(input);
   expect(output.findings).toEqual([]);
   expect(output.excluded).toHaveLength(2);
-  const sarif: any = semgrepSarif();
-  sarif.runs[0].results.push(structuredClone(sarif.runs[0].results[0]));
-  delete sarif.runs[0].results[1].message;
+  const sarif = semgrepSarif();
+  const results = sarif.runs[0].results;
+  const duplicate = structuredClone(results[0]);
+  Reflect.deleteProperty(duplicate, "message");
+  results.push(duplicate);
   expect(normalizeSemgrepFindings(sarif).findings).toEqual([]);
 });
 
 test("unknown paths stay raw and invalid ranges are excluded", () => {
   const input = semgrepJson();
-  input.results[0]!.path = "../outside.ts";
+  input.results[0].path = "../outside.ts";
   expect(
     normalizeSemgrepFindings(input).findings[0]!.evidence.locations,
   ).toEqual([]);
-  input.results[0]!.start.line = 0;
+  input.results[0].start.line = 0;
   expect(normalizeSemgrepFindings(input).findings).toEqual([]);
 });
 
@@ -213,10 +215,12 @@ test("requires source identity and rejects conflicting SARIF repository provenan
   expect(() =>
     normalizeJson(semgrepJson(), { sourceRepositoryUrl: "" }),
   ).toThrow("sourceRepositoryUrl");
-  const input: any = semgrepSarif();
-  input.runs[0].versionControlProvenance = [
-    { repositoryUri: "https://github.com/other/project" },
-  ];
+  const input = semgrepSarif();
+  Object.assign(input.runs[0], {
+    versionControlProvenance: [
+      { repositoryUri: "https://github.com/other/project" },
+    ],
+  });
   expect(() => normalizeSemgrepFindings(input)).toThrow("does not match");
 });
 
@@ -246,14 +250,14 @@ test("native paths and encoded direct URIs keep the same distinct CE identities 
   const expected = identify(json);
   expect(Object.keys(expected)).toEqual(paths);
   expect(new Set(Object.values(expected)).size).toBe(paths.length);
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, {
     originalUriBaseIds: { OTHER: { uri: "file:///outside/" } },
   });
   run.results.reverse();
   expect(identify(sarif)).toEqual(expected);
   for (const row of run.results) {
-    const artifact = row.locations[0]!.physicalLocation.artifactLocation;
+    const artifact = row.locations[0].physicalLocation.artifactLocation;
     Reflect.deleteProperty(artifact, "uriBaseId");
     artifact.uri = artifact.uri.split("/").map(encodeURIComponent).join("/");
   }
@@ -278,27 +282,29 @@ test.each([
 ])(
   "SARIF retains encoded unsafe URI %s without a repository location",
   (uri) => {
-    const input: any = semgrepSarif();
-    const artifact =
-      input.runs[0].results[0].locations[0].physicalLocation.artifactLocation;
-    delete artifact.uriBaseId;
-    delete input.runs[0].results[0].fingerprints;
+    const input = semgrepSarif();
+    const result = input.runs[0].results[0];
+    const artifact = result.locations[0].physicalLocation.artifactLocation;
+    Reflect.deleteProperty(artifact, "uriBaseId");
+    Reflect.deleteProperty(result, "fingerprints");
     artifact.uri = uri;
     const output = normalizeSemgrepSarif(input);
     expect(output.excluded).toEqual([]);
     expect(output.findings[0]!.evidence.locations).toEqual([]);
     expect(output.findings[0]!.evidence.details?.code?.end_line).toBeNull();
     expect(output.findings[0]!.evidence.source_data).toMatchObject({
-      result: input.runs[0]!.results[0],
+      result: input.runs[0].results[0],
     });
   },
 );
 
 test("SARIF matches custom GitHub Enterprise repository casing without merging ports or schemes", () => {
-  const input: any = semgrepSarif();
-  input.runs[0].versionControlProvenance = [
-    { repositoryUri: "https://git.example.test/Example/Project.git" },
-  ];
+  const input = semgrepSarif();
+  Object.assign(input.runs[0], {
+    versionControlProvenance: [
+      { repositoryUri: "https://git.example.test/Example/Project.git" },
+    ],
+  });
   expect(
     normalizeSarif(input, {
       sourceRepositoryUrl: "https://GIT.EXAMPLE.TEST/example/project/",
@@ -316,9 +322,10 @@ test("SARIF matches custom GitHub Enterprise repository casing without merging p
 });
 
 test("SARIF repository binding preserves query, fragment and malformed suffixes", () => {
-  const input: any = semgrepSarif();
+  const input = semgrepSarif();
   const repositoryUri = "HTTPS://GITHUB.COM/Example/Project?ref=Main#Finding";
-  input.runs[0].versionControlProvenance = [{ repositoryUri }];
+  const provenance = { repositoryUri };
+  Object.assign(input.runs[0], { versionControlProvenance: [provenance] });
   const sourceRepositoryUrl =
     "https://github.com/example/project?ref=Main#Finding";
   const output = normalizeSarif(input, { sourceRepositoryUrl });
@@ -337,7 +344,7 @@ test("SARIF repository binding preserves query, fragment and malformed suffixes"
       (newline) => `?ref=${newline}Main#Finding`,
     ),
   ]) {
-    input.runs[0].versionControlProvenance[0].repositoryUri = `https://github.com/example/project${suffix}`;
+    provenance.repositoryUri = `https://github.com/example/project${suffix}`;
     expect(() => normalizeSarif(input, { sourceRepositoryUrl })).toThrow(
       "does not match",
     );
@@ -360,14 +367,17 @@ test.each([
 ] as const)(
   "SARIF retains unsupported %s without inventing a path or CE identity",
   (_label, artifact, bases) => {
-    const input: any = semgrepSarif();
+    const input = semgrepSarif();
     const expectedId =
       normalizeSemgrepSarif(input).findings[0]!.source_finding_id;
-    const run = input.runs[0];
-    run.originalUriBaseIds = structuredClone(bases);
-    run.artifacts = [{ location: { uri: "nested/actual.ts" } }];
-    run.results[0].locations[0].physicalLocation.artifactLocation =
-      structuredClone(artifact);
+    const run = Object.assign(input.runs[0], {
+      originalUriBaseIds: structuredClone(bases),
+      artifacts: [{ location: { uri: "nested/actual.ts" } }],
+    });
+    const result = run.results[0];
+    Object.assign(result.locations[0].physicalLocation, {
+      artifactLocation: structuredClone(artifact),
+    });
     const original = structuredClone(input);
     const output = normalizeSemgrepSarif(input);
     expect(output.excluded).toEqual([]);
@@ -379,12 +389,12 @@ test.each([
       result: original.runs[0].results[0],
       runContext: {
         originalUriBaseIds: bases,
-        artifacts: original.runs[0].artifacts,
+        artifacts: run.artifacts,
       },
     });
     expect(input).toEqual(original);
 
-    delete run.results[0].fingerprints;
+    Reflect.deleteProperty(result, "fingerprints");
     const ce = normalizeSemgrepSarif(input);
     expect(ce.findings).toEqual([]);
     expect(ce.excluded).toHaveLength(1);
@@ -395,8 +405,8 @@ test.each([
 
 test("an unresolved CE result cannot collide with the same path under the source root", () => {
   const { sarif } = semgrepPercentPathReports(["src/app.ts", "src/app.ts"]);
-  const run = sarif.runs[0]!;
-  run.results[0]!.locations[0]!.physicalLocation.artifactLocation.uriBaseId =
+  const run = sarif.runs[0];
+  run.results[0]!.locations[0].physicalLocation.artifactLocation.uriBaseId =
     "PACKAGE";
   Object.assign(run, {
     originalUriBaseIds: { PACKAGE: { uri: "nested/", uriBaseId: "%SRCROOT%" } },
@@ -415,7 +425,7 @@ test("an unresolved CE result cannot collide with the same path under the source
 
 test("only SAST accepts a NO_VALIDATOR state without separate product qualification", () => {
   const input = semgrepJson();
-  const first = input.results[0]!;
+  const first = input.results[0];
   const noValidator = { validation_state: "NO_VALIDATOR" };
   const variants = [
     { metadata: {}, ...noValidator, historical_info: null },
@@ -441,7 +451,7 @@ test.each(["Semgrep PRO", "semgrep"])(
   "accepts the native %s SARIF producer name",
   (producer) => {
     const input = semgrepSarif();
-    input.runs[0]!.tool.driver.name = producer;
+    input.runs[0].tool.driver.name = producer;
     const output = normalizeSemgrepSarif(input);
     expect(output.findings).toHaveLength(1);
     expect(output.excluded).toEqual([]);
@@ -451,18 +461,19 @@ test.each(["Semgrep PRO", "semgrep"])(
 test.each(["omitted", "empty"])(
   "accepts CE results with %s rule descriptors",
   (descriptors) => {
-    const input: any = semgrepSarif();
+    const input = semgrepSarif();
     const run = input.runs[0];
-    if (descriptors === "omitted") delete run.tool.driver.rules;
-    else run.tool.driver.rules = [];
-    run.results[0].fingerprints["matchBasedId/v1"] = "requires login";
-    run.results[0].level = "warning";
+    if (descriptors === "omitted")
+      Reflect.deleteProperty(run.tool.driver, "rules");
+    else Object.assign(run.tool.driver, { rules: [] });
+    const result = Object.assign(run.results[0], { level: "warning" });
+    result.fingerprints["matchBasedId/v1"] = "requires login";
     const known = normalizeSemgrepSarif(input);
     expect(known.excluded).toEqual([]);
     expect(known.findings).toHaveLength(1);
     expect(known.findings[0]!.evidence.severity).toBe("medium");
     expect(known.findings[0]!.evidence.source_data).not.toHaveProperty("rule");
-    delete run.results[0].level;
+    Reflect.deleteProperty(result, "level");
     const unknown = normalizeSemgrepSarif(input);
     expect(unknown.excluded).toEqual([]);
     expect(unknown.findings[0]!.evidence.severity).toBe("unknown");
@@ -473,7 +484,7 @@ test.each(["omitted", "empty"])(
 );
 
 test("SARIF selects the exact rule ID and preserves its original index and GUID", () => {
-  const input: any = semgrepSarif();
+  const input = semgrepSarif();
   const run = input.runs[0];
   const rule = {
     ...run.tool.driver.rules[0],
@@ -496,16 +507,17 @@ test("SARIF selects the exact rule ID and preserves its original index and GUID"
 test.each(["missing", "duplicate", "wrong index", "wrong GUID"])(
   "SARIF excludes a result with a %s rule reference",
   (kind) => {
-    const input: any = semgrepSarif();
+    const input = semgrepSarif();
     const run = input.runs[0];
     const rule = run.tool.driver.rules[0];
     if (kind === "missing") rule.id = "another-rule";
     else if (kind === "duplicate")
       run.tool.driver.rules.push(structuredClone(rule));
-    else if (kind === "wrong index") run.results[0].ruleIndex = 1;
+    else if (kind === "wrong index")
+      Object.assign(run.results[0], { ruleIndex: 1 });
     else {
-      rule.guid = "synthetic-rule-guid";
-      run.results[0].rule = { guid: "another-rule-guid" };
+      Object.assign(rule, { guid: "synthetic-rule-guid" });
+      Object.assign(run.results[0], { rule: { guid: "another-rule-guid" } });
     }
     const output = normalizeSemgrepSarif(input);
     expect(output.findings).toEqual([]);
@@ -521,9 +533,10 @@ test.each([
 ])(
   "rejects unresolved references when CE descriptors are absent (%p)",
   (reference) => {
-    const input: any = semgrepSarif();
-    delete input.runs[0].tool.driver.rules;
-    Object.assign(input.runs[0].results[0], reference);
+    const input = semgrepSarif();
+    const run = input.runs[0];
+    Reflect.deleteProperty(run.tool.driver, "rules");
+    Object.assign(run.results[0], reference);
     const output = normalizeSemgrepSarif(input);
     expect(output.findings).toEqual([]);
     expect(output.excluded).toHaveLength(1);
@@ -549,9 +562,10 @@ test.each(["json", "sarif"])(
   "still excludes %s findings with missing or non-string messages",
   (format) => {
     for (const message of [undefined, null, 42]) {
-      const input: any = format === "json" ? semgrepJson() : semgrepSarif();
-      if (format === "json") input.results[0].extra.message = message;
-      else input.runs[0].results[0].message = { text: message };
+      const input = format === "json" ? semgrepJson() : semgrepSarif();
+      if ("results" in input)
+        Object.assign(input.results[0].extra, { message });
+      else Object.assign(input.runs[0].results[0].message, { text: message });
       const output = normalizeSemgrepFindings(input);
       expect(output.findings).toEqual([]);
       expect(output.excluded).toHaveLength(1);
@@ -565,14 +579,14 @@ test("native scalar, list and SARIF tags normalize to distinct CWE IDs", () => {
   const ids = (report: unknown) =>
     normalizeSemgrepFindings(report).findings[0]?.evidence.details
       ?.weakness_ids;
-  Object.assign(json.results[0]!.extra.metadata, { cwe: label });
+  Object.assign(json.results[0].extra.metadata, { cwe: label });
   expect(ids(json)).toEqual(["CWE-79"]);
   const tags = [label, "security", "OWASP-A03:2021", "CWE-89", label];
-  Object.assign(json.results[0]!.extra.metadata, {
+  Object.assign(json.results[0].extra.metadata, {
     cwe: [label, "CWE-89", label],
   });
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!.tool.driver.rules[0]!, { properties: { tags } });
+  Object.assign(sarif.runs[0].tool.driver.rules[0], { properties: { tags } });
   for (const report of [json, sarif])
     expect(ids(report)).toEqual(["CWE-79", "CWE-89"]);
 });

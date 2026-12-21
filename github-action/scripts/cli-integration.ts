@@ -10,6 +10,8 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
+import { asRecord, isRecord } from '../src/json.ts';
+import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
 import { captureRunnerPath, checkSandbox, prepareLegacyCli, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
@@ -87,11 +89,14 @@ try {
     const values: Values = {'fail-on-severity': policy};
     if (policy === 'high') Object.assign(values, {paths, 'cyber-access-program': 'standard'});
     const stdout = run([...scan(values, resultsDirectory), '--mock'], exitCode);
-    const report = JSON.parse(stdout);
-    assert.equal(report.turn.mock, true);
+    const report = asRecord(JSON.parse(stdout));
+    assert.ok(report);
+    assert.equal(asRecord(report.turn)?.mock, true);
     assert.equal(report.sarifPath, join(resultsDirectory, 'exports/results.sarif'));
     if (policy === 'high') {
-      assert.deepEqual(report.manifest.scan.scope.includePaths, scopes);
+      const scan = asRecord(report.manifest)?.scan;
+      assert.ok(isRecord(scan));
+      assert.deepEqual(asRecord(scan.scope)?.includePaths, scopes);
       await rm(report.sarifPath);
       run(['export', resultsDirectory, '--export-format', 'sarif', '--source-root', repository, '--output', report.sarifPath]);
     }
@@ -100,14 +105,17 @@ try {
     assert.equal(result.policyStatus, policy === 'none' ? 'passed' : 'failed');
     assert.equal(result.reportStatus, 'ready');
     assert.equal(result.sarifUploadReady, true);
-    const sarif = JSON.parse(await readFile(result.paths.sarifPath, 'utf8'));
-    const findings = report.findings.findings;
-    const ids = findings.map((f: any) => [f.occurrenceId, f.ruleId]);
-    assert.ok(ids.length && ids.flat().every((id: unknown) => typeof id === 'string' && id.length));
-    assert.deepEqual(sarif.runs.flatMap((run: any) => run.results.map((r: any) =>
-      [r.properties?.occurrenceId, r.ruleId])).sort(), ids.sort());
-    assert.ok(sarif.runs.every((run: any) => run.automationDetails === undefined));
-    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map((f: any) => [f.title, f.severity.level]));
+    const sarif = parseSarif(await readFile(result.paths.sarifPath));
+    const findings = asRecord(report.findings)?.findings;
+    assert.ok(Array.isArray(findings) && findings.every(isRecord));
+    const ids = findings.map(f => [f.occurrenceId, f.ruleId]);
+    assert.ok(ids.length && ids.flat().every(id => typeof id === 'string' && id.length));
+    assert.deepEqual(sarif.runs.flatMap(run => {
+      assert.ok(Array.isArray(run.results) && run.results.every(isRecord));
+      return run.results.map(r => [asRecord(r.properties)?.occurrenceId, r.ruleId]);
+    }).sort(), ids.sort());
+    assert.ok(sarif.runs.every(run => run.automationDetails === undefined));
+    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map(f => [f.title, asRecord(f.severity)?.level]));
     assert.equal(result.estimatedCost, 0);
     assert.equal(result.estimatedCostRange?.min, 0);
     assert.equal(result.estimatedCostRange?.max, 0);
@@ -153,7 +161,7 @@ try {
 
   // Exercise Action arguments through the installed CLI and native request serializer.
   // A terminal fixture error stops each scan before any model output or tool execution.
-  const requests: Array<{headers: IncomingHttpHeaders; body: any}> = [];
+  const requests: Array<{headers: IncomingHttpHeaders; body: unknown}> = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -196,10 +204,11 @@ try {
       assert.equal(requests.length, 1, failure.stderr);
       const request = requests[0];
       assert.equal(request.headers.authorization, 'Bearer synthetic-' + provider);
-      for (const metadata of [
-        JSON.parse(String(request.headers['x-codex-turn-metadata'])),
-        JSON.parse(request.body.client_metadata['x-codex-turn-metadata']),
-      ]) {
+      assert.ok(isRecord(request.body) && isRecord(request.body.client_metadata));
+      for (const raw of [request.headers['x-codex-turn-metadata'], request.body.client_metadata['x-codex-turn-metadata']]) {
+        assert.ok(typeof raw === 'string');
+        const metadata = asRecord(JSON.parse(raw));
+        assert.ok(metadata);
         assert.equal(metadata.codex_security_integration, 'github_action');
         assert.equal(metadata.codex_security_provider, provider);
         assert.equal(metadata.analytics_enabled, false);

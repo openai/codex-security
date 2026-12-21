@@ -7,14 +7,23 @@ import { basename, join } from 'node:path';
 import * as core from '@actions/core';
 import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
+import { isRecord } from '../src/json.ts';
 import { runAction } from '../src/main.ts';
 import { parse } from 'yaml';
 import { SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
-import { initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
+import type { ScanResults } from '../src/results.ts';
+import { type ScanFixture, initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
 
 const enterprise = 'https://example-enterprise.ghe.com';
 
+type ScanResponse = Omit<ScanFixture, 'sarifPath'> & {
+  sarifPath: string | null;
+  cost: {estimatedUsd: number; estimatedUsdRange?: Partial<ScanResults['estimatedCostRange']>};
+  turn?: {usage: Partial<ScanResults['usage']>};
+  review?: ScanFixture['manifest']['scan']['review'];
+  warnings?: string[];
+};
 type Scenario = 'schedule' | 'pr' | 'policy-pr' | 'empty-pr';
 const inputNames = Object.keys(parse(await readFile(new URL('../../action.yml', import.meta.url), 'utf8')).inputs);
 const inputKey = (name: string): string => `INPUT_${name.toUpperCase()}`;
@@ -75,7 +84,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   let setups = 0;
   let processes = 0;
   let cleanups = 0;
-  const configuration: { exitCode?: number; missingSarif?: boolean; mutateCheckout?: boolean; cleanupFails?: boolean; cliFailure?: boolean; scanProcess?: Partial<ProcessResult>; scanResult?: (value: any) => void; missingReport?: string; prepare?: () => void | Promise<void> } = {};
+  const configuration: { exitCode?: number; missingSarif?: boolean; mutateCheckout?: boolean; cleanupFails?: boolean; cliFailure?: boolean; scanProcess?: Partial<ProcessResult>; scanResult?: (value: ScanResponse) => void; missingReport?: string; prepare?: () => void | Promise<void> } = {};
   let summary = '';
   t.mock.method(core.summary, 'write', async () => {
     summary = core.summary.stringify();
@@ -88,6 +97,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
     const {manifest, coverage, sarifPath} = fixture;
+    assert.ok(coverage);
     const sarif = JSON.parse(await readFile(sarifPath, 'utf8'));
     if (scenario !== 'schedule') {
       Object.assign(manifest.scan.target, { kind: 'git_diff', baseRevision: base, headRevision: scanSha });
@@ -157,6 +167,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
     exitCode: 1,
     prepare: () => { process.env.AWS_SESSION_TOKEN = 'changed-during-setup'; },
     scanResult: value => {
+      assert.ok(value.coverage);
       value.coverage.completeness = 'partial';
       value.coverage.deferred = [{reason: 'Dependency validation remains unavailable.'}];
     },
@@ -408,6 +419,7 @@ test('configuration diagnostics preserve values and cannot inject runner command
 test('scope exclusions and deferred notes do not fail completed scans or make findings provisional', async (t) => {
   const app = await harness(t);
   app.configure({scanResult: value => {
+    assert.ok(value.coverage);
     value.coverage.completeness = 'unknown';
     value.coverage.surfaces[0].disposition = 'needs_follow_up';
     value.coverage.explicitExclusions = [{pattern: 'assets/', reason: 'Static assets outside review scope.'}];
@@ -483,7 +495,7 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
   });
 }
 
-for (const kind of ['git_revision', 'git_diff']) {
+for (const kind of ['git_revision', 'git_diff'] as const) {
   test(`PR scans reject a mismatched ${kind} target even with a matching head`, async (t) => {
     const app = await harness(t, 'pr');
     app.configure({scanResult: value => {
@@ -700,7 +712,7 @@ test('missing SARIF does not mask a findings threshold failure', async (t) => {
 });
 
 async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: string) {
-  const requests: {url?: string; body: any; authorization?: string}[] = [];
+  const requests: {url?: string; body: unknown; authorization?: string}[] = [];
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
@@ -731,6 +743,7 @@ test('enterprise artifact service refusal fails reporting while retaining local 
   const [request] = requests;
   assert.match(request.url ?? '', /ArtifactService\/CreateArtifact$/);
   assert.equal(request.authorization, `Bearer ${process.env.ACTIONS_RUNTIME_TOKEN}`);
+  assert.ok(isRecord(request.body));
   assert.equal(request.body.workflow_run_backend_id, 'synthetic-run');
   assert.equal(request.body.workflow_job_run_backend_id, 'synthetic-job');
   assert.equal(request.body.name, 'codex-security');

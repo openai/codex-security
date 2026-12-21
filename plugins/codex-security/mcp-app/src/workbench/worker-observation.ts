@@ -5,6 +5,7 @@ import {
   normalizedScanRelativePath,
   portableRelativePath,
 } from "../contract-values";
+import type { Worker } from "./deep-workers";
 import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -30,15 +31,16 @@ export type WorkerDraft = {
   review: Fields;
 };
 
-export type SavedWorker = {
-  id: string;
-  kind: string;
-  status: string;
-  attempt: number;
-  artifactDir: string;
-  resultManifestPath: string | null;
-  completedAt: string | null;
-};
+export type SavedWorker = Pick<
+  Worker,
+  | "id"
+  | "kind"
+  | "status"
+  | "attempt"
+  | "artifactDir"
+  | "resultManifestPath"
+  | "completedAt"
+>;
 
 export function savedWorkers(db: DatabaseSync, scanId: string) {
   // Keep opaque IDs and paths intact across SQLite bindings.

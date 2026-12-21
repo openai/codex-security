@@ -25,12 +25,13 @@ function expectTraces(
   expect(stored).toEqual(expect.arrayContaining(traces));
 }
 test("OpenGrep keeps native evidence and incomplete-run metadata without an assessment", () => {
+  const source = opengrepJson();
   const input = {
-    ...opengrepJson(),
+    ...source,
     explanations: [{ op: "pattern", pattern: "x".repeat(300_000) }],
+    errors: Array.from({ length: 2000 }, () => source.errors[0]),
   };
-  input.errors = Array.from({ length: 2000 }, () => input.errors[0]!);
-  input.results[0]!.extra.severity = "MEDIUM";
+  input.results[0].extra.severity = "MEDIUM";
   const original = structuredClone(input);
   const output = normalize(input, options);
   expect(output.read).toBe(1);
@@ -67,7 +68,7 @@ test("OpenGrep keeps native evidence and incomplete-run metadata without an asse
 
 test("anchors identity to the rule and source location across reordering, fresh fingerprints and offset changes", () => {
   const input = opengrepJson();
-  const result = input.results[0]!;
+  const result = input.results[0];
   const original = normalize(input, options).findings[0]!;
   const moved = structuredClone(result);
   moved.start.line = moved.end.line = 92;
@@ -80,8 +81,8 @@ test("anchors identity to the rule and source location across reordering, fresh 
   result.extra.fingerprint = "synthetic-fingerprint_2";
   const literalId = normalize({ ...input, results: [literal] }, options)
     .findings[0]!.source_finding_id;
-  input.results = [moved, rule, literal, result];
-  const output = normalize(input, options);
+  const report = { ...input, results: [moved, rule, literal, result] };
+  const output = normalize(report, options);
   expect(
     new Set(output.findings.map((row) => row.source_finding_id)).size,
   ).toBe(4);
@@ -92,20 +93,20 @@ test("anchors identity to the rule and source location across reordering, fresh 
     source_data: { results: [result] },
   });
   expect(trace(literalId).locations).toEqual([{ path: literal.path, line: 3 }]);
-  input.results.reverse();
-  expect(normalize(input, options)).toEqual(output);
+  report.results.reverse();
+  expect(normalize(report, options)).toEqual(output);
 });
 
 test("stored groups project eligible traces and locate rejected rows in the retained order", () => {
-  const input = opengrepTraceJson();
-  const [first, second] = input.results;
-  const invalid = structuredClone(first!);
+  const original = opengrepTraceJson();
+  const [first, second] = original.results;
+  const invalid = structuredClone(first);
   Object.assign(invalid.extra.metadata, { count: 2 ** 53 });
-  const deep = structuredClone(first!);
+  const deep = structuredClone(first);
   let nested: unknown = "leaf";
   for (let i = 0; i < 20; i++) nested = { child: nested };
   Object.assign(deep.extra.metadata, { nested });
-  input.results = [deep, first!, invalid, second!];
+  const input = { ...original, results: [deep, first, invalid, second] };
   const local = normalize(input, options, "local");
   expectTraces(local, [deep, first, second]);
   const stored = local.findings[0]!;
@@ -144,14 +145,17 @@ test("stored groups project eligible traces and locate rejected rows in the reta
 });
 
 test("an invalid observation does not hide a valid sibling at the same source range", () => {
-  const input: any = opengrepJson();
-  const valid = structuredClone(input.results[0]);
-  const invalid = structuredClone(valid);
-  invalid.extra.message = { text: "Invalid native message" };
-  const backwards = structuredClone(valid);
-  backwards.end.line = 1;
-  input.results = [invalid, valid, null, backwards];
-  const output = normalize(input, options);
+  const input = opengrepJson();
+  const valid = input.results[0];
+  const invalid = {
+    ...valid,
+    extra: { ...valid.extra, message: { text: "Invalid native message" } },
+  };
+  const backwards = { ...valid, end: { ...valid.end, line: 1 } };
+  const output = normalize(
+    { ...input, results: [invalid, valid, null, backwards] },
+    options,
+  );
   expect(output.read).toBe(4);
   expect(output.findings).toHaveLength(1);
   expect(output.findings[0]!.evidence.source_data!["results"]).toEqual([valid]);
@@ -165,7 +169,7 @@ test("an invalid observation does not hide a valid sibling at the same source ra
 
 test("an oversized trace leaves the publishable traces at its source occurrence", () => {
   const input = opengrepJson();
-  const valid = input.results[0]!;
+  const valid = input.results[0];
   const oversized = structuredClone(valid);
   Object.assign(oversized.extra.metadata, { padding: "" });
   const singleton = normalize({ ...input, results: [oversized] }, options);
@@ -195,7 +199,7 @@ test("an oversized trace leaves the publishable traces at its source occurrence"
 test("the projected snippet and the retained OpenGrep trace use the same snapshot", () => {
   const input = opengrepJson();
   let reads = 0;
-  Object.defineProperty(input.results[0]!.extra, "lines", {
+  Object.defineProperty(input.results[0].extra, "lines", {
     get: () => `snippet ${++reads}`,
   });
   const { findings } = normalize(input, options);
@@ -207,7 +211,7 @@ test("the projected snippet and the retained OpenGrep trace use the same snapsho
 
 test("raw-only traces consume the space left by all independently publishable siblings", () => {
   const input = opengrepJson();
-  const result = input.results[0]!;
+  const result = input.results[0];
   const padded = (tag: string) => {
     const trace = structuredClone(result);
     Object.assign(trace.extra.metadata, { padding: tag.repeat(70_000) });
@@ -246,9 +250,9 @@ test.each([
   "a %s group without a representative reports each trace's own rejected field",
   (target, invalidField) => {
     const input = opengrepJson();
-    const message = structuredClone(input.results[0]!);
+    const message = structuredClone(input.results[0]);
     message.extra.message = invalidField;
-    const snippet = structuredClone(input.results[0]!);
+    const snippet = structuredClone(input.results[0]);
     snippet.extra.lines = invalidField;
     const results = [message, snippet];
     const output = normalize({ ...input, results }, options, target);
@@ -267,7 +271,7 @@ test.each([
   "a representative that fits the Cloud %s limit retains every raw trace",
   (_, size, padding, singletonExclusions) => {
     const input = opengrepJson();
-    const valid = input.results[0]!;
+    const valid = input.results[0];
     Object.assign(valid.extra.metadata, { padding: "x".repeat(padding) });
     const trace = structuredClone(valid);
     trace.extra.message = "A".repeat(size);
@@ -300,7 +304,7 @@ test.each([
   "unattributed path %s stays raw and cannot become a repository location",
   (path) => {
     const input = opengrepJson();
-    input.results[0]!.path = path;
+    input.results[0].path = path;
     const output = normalize(input, options);
     expect(output.excluded).toEqual([]);
     expect(output.findings[0]!.evidence.locations).toEqual([]);
@@ -313,7 +317,7 @@ test.each([
 
 test("retains ignored SAST observations, literal lines and custom product metadata", () => {
   const input = opengrepJson();
-  const extra = input.results[0]!.extra;
+  const extra = input.results[0].extra;
   extra.lines = "requires login";
   extra.is_ignored = true;
   extra.severity = "ERROR";
@@ -333,12 +337,16 @@ test("retains ignored SAST observations, literal lines and custom product metada
   expect(rule.findings[0]!.evidence.details?.code?.snippet).toBe("  ");
 });
 test("zero-result reports retain partial parsing, skipped paths and unknown run metadata", () => {
-  const input: any = opengrepJson();
-  input.results = [];
-  input.errors.push({
+  const original = opengrepJson();
+  const diagnostic = {
     type: ["PartialParsing", [{ path: "src/skipped.ts", start: { line: 3 } }]],
     message: "Synthetic unsupported syntax",
-  });
+  };
+  const input = {
+    ...original,
+    results: [],
+    errors: [...original.errors, diagnostic],
+  };
   const output = normalize(input, options);
   expect(output).toMatchObject({ read: 0, findings: [], excluded: [] });
   const { results: _results, ...report } = input;
