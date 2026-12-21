@@ -1,6 +1,8 @@
 import { sha256Text } from "./contract-values.js";
 import {
   workflowReceipt,
+  type WorkflowBinding,
+  type WorkflowState,
   type WorkflowStages,
   type WorkflowReceipts,
   type DedupePendingWrite,
@@ -9,10 +11,8 @@ import {
 import { isWithin } from "./trusted-executable.js";
 import type { JsonObject } from "./config.js";
 import type { LoadedContract } from "./contract.js";
-import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
-import type { FindingSearchScope } from "./finding-retrieval.js";
 import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
@@ -25,20 +25,7 @@ import {
 
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
-export interface WorkflowBinding {
-  repositoryPath?: string;
-  scanRequestDigest?: string;
-  scanId?: string;
-  scanDir?: string;
-  artifactDigest?: string;
-  destination?: string;
-  scope?: FindingSearchScope;
-}
-export interface WorkflowState extends WorkflowBinding {
-  id: string;
-  recordedCost?: ScanCost | null;
-  stages: WorkflowStages;
-}
+export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
 
 interface SourceSnapshotOptions {
   optional?: boolean;

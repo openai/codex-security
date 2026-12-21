@@ -121,6 +121,7 @@ import {
   type ScanModelConfiguration,
   writeCodexConfig,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import {
   estimateScanCost,
   readScanBudgetUsage,
@@ -239,7 +240,11 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
-import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
+import {
+  recoveredUsage,
+  scanMetadataSchema,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -3349,22 +3354,23 @@ export class CodexSecurity {
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
         const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
-        const cost = stopped?.["cost"] as ScanCost | undefined;
-        if (typeof limit !== "number" || !cost)
+        const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
+        if (
+          typeof limit !== "number" ||
+          !Number.isFinite(limit) ||
+          limit < 0 ||
+          !cost
+        )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
           );
-        const usage = asRecord(stopped?.["usage"]);
-        const warnings = usage?.["warnings"];
+        const usage = recoveredUsage.safeParse(stopped?.["usage"]).data;
         throw new ScanCostLimitExceededError(
           limit,
           cost,
           scanDir,
-          usage?.["coverage"] === "complete" &&
-            !(
-              Array.isArray(warnings) &&
-              warnings.includes("cost_estimate_covers_earlier_usage")
-            ),
+          usage?.coverage === "complete" &&
+            !usage.warnings?.includes("cost_estimate_covers_earlier_usage"),
         );
       }
       costTracker = tracker;
