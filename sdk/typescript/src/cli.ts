@@ -3273,6 +3273,8 @@ export async function main(
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
     fullOutput &&
     (isJsonFormat(format) || format === "toon" || format === "yaml");
+  // Incur uses the last --filter-output when the flag is repeated.
+  const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
   // Batch handlers can return useful results after a failure. Keep Incur's
   // field selection and add the original outcome and totals for JSON callers.
   function recordBatchFailure(
@@ -3283,9 +3285,8 @@ export async function main(
   ) {
     if (includeFailureResults(format))
       failedResultOutput = { format, code, message };
-    const selector = frameworkFlags.filters.at(-1);
-    if (!selector || !isJsonFormat(format)) return;
-    const paths = Filter.parse(selector);
+    if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
+    const paths = outputPaths();
     for (const [key, value] of Object.entries(result)) {
       if (
         typeof value === "number" ||
@@ -4606,9 +4607,11 @@ export async function main(
           if (
             options.to === "linear" &&
             !options.dryRun &&
-            frameworkFlags.filters.some(
-              (filter) =>
-                filter && /(?:^|,)(?:issues|dryRun)(?:[.\[,]|$)/u.test(filter),
+            outputPaths().some(
+              ([root]) =>
+                root &&
+                "key" in root &&
+                (root.key === "issues" || root.key === "dryRun"),
             )
           )
             throw new CodexSecurityError(
@@ -5057,6 +5060,7 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
+          removeSignalListeners?.();
           if (cloudBatch && exitCode !== 0) {
             recordBatchFailure(
               format,
@@ -5065,7 +5069,6 @@ export async function main(
               cloudBatch,
             );
           }
-          removeSignalListeners?.();
         }
       });
     },

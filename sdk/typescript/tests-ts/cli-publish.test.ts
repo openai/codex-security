@@ -44,19 +44,22 @@ const publicationDirectory = useTestDirectory(
   false,
 );
 
-test("rejects preview-only filters before publishing to Linear", async () => {
-  const cli = createCliTest(main);
-  const deps = dependencies();
-  deps.publishScan = mock(rejecting("must not publish"));
-  expect(
-    await cli.runCli(
-      linearPublishArgs("--json", "--filter-output=issues[0].title"),
-      deps,
-    ),
-  ).toBe(2);
-  expect(cli.stderr.text()).toContain("--dry-run");
-  expect(deps.publishScan).not.toHaveBeenCalled();
-});
+test.each(["issues[0,1].title", "scanId,.dryRun"])(
+  "rejects preview-only filter %s before publishing to Linear",
+  async (filter) => {
+    const cli = createCliTest(main);
+    const deps = dependencies();
+    deps.publishScan = mock(rejecting("must not publish"));
+    expect(
+      await cli.runCli(
+        linearPublishArgs("--json", "--filter-output=" + filter),
+        deps,
+      ),
+    ).toBe(2);
+    expect(cli.stderr.text()).toContain("--dry-run");
+    expect(deps.publishScan).not.toHaveBeenCalled();
+  },
+);
 
 const CUSTOM_DESTINATION = [
   "--to",
