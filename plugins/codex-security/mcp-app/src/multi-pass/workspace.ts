@@ -33,6 +33,7 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
+  autocrlf?: string;
   submodules?: SubmoduleSnapshot;
   dispatch?: {
     resume: boolean;
@@ -147,6 +148,10 @@ async function diff(git: Git, commit: string, cached = false) {
     "core.quotePath=true",
     "-c",
     "diff.suppressBlankEmpty=false",
+    // Preserve stat changes even when normalized file contents match. The
+    // solver handoff uses these to refresh the corresponding checkout files.
+    "-c",
+    "diff.autoRefreshIndex=false",
     "diff",
     ...(cached ? ["--cached"] : []),
     "--binary",
@@ -211,6 +216,17 @@ function submodulePaths(entries: string) {
     .map((entry) =>
       safeRelativePath(entry.slice(entry.indexOf("\t") + 1), "submodule"),
     );
+}
+
+export async function hasPopulatedSubmodule(
+  repository: string,
+  entries: string,
+) {
+  for (const name of submodulePaths(entries)) {
+    const path = await submoduleDirectory(repository, name);
+    if (path && (await readdir(path)).length) return true;
+  }
+  return false;
 }
 
 export async function fingerprintSubmodules(
@@ -353,6 +369,8 @@ export async function checkout(
       "--template=",
       `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
     );
+    if (source.autocrlf)
+      await command("config", "core.autocrlf", source.autocrlf);
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
   }
 
@@ -475,6 +493,23 @@ export async function checkout(
     await submodules.verify();
   }
   if (!resume && (patch !== undefined || previous)) await verify("before");
+  // Attributes can map different file contents to one blob. Materialize
+  // Git's checkout form from the verified index before sharing solver files.
+  const handoff = reusePatch && previous?.metadata;
+  // Attribute changes may also affect files absent from the patch. Drop
+  // cached stat data before checkout so Git reapplies the new attributes.
+  const changedAttributes =
+    !resume &&
+    (!reusePatch || handoff) &&
+    /^diff --git .*\/\.gitattributes"?$/imu.test(patch ?? "");
+  // ident expansion can change bytes without changing size or recorded times.
+  if (
+    changedAttributes ||
+    (handoff && (await git("ls-files", "--", ":(attr:ident)")))
+  )
+    await git("read-tree", tree);
+  if (handoff || changedAttributes)
+    await git("checkout-index", "--all", "--force", "--index");
   const identity = await lstat(repo, { bigint: true });
   let exported: Reusable | undefined;
   async function capturePatch() {
