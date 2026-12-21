@@ -2,7 +2,7 @@ import { basename, relative } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
-import { fitCell, graphemes, wrapLine } from "./terminal-columns.js";
+import { fitCell, wrapLine } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
@@ -185,11 +185,11 @@ export function renderScanHistory(
   // Only fold display text. Keep IDs and resume commands intact for copying.
   const display = (line: string) =>
     command === "list" && stringWidth(line) > width
-      ? wrapLine(stripVTControlCharacters(line), width)
-      : [line];
+      ? wrapLine(stripVTControlCharacters(line), width).join("\n")
+      : line;
   const lines = [
     "",
-    ...display(
+    display(
       `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
     ),
     `  ${accent("━".repeat(width - 4))}`,
@@ -203,28 +203,24 @@ export function renderScanHistory(
     prefix?: string,
   ): void => {
     const available = width - indent - 2;
-    let line = "";
-    let lineWidth = 0;
-    function flush() {
-      if (!line) return;
-      lines.push(`${prefix || " ".repeat(indent)}${line}`);
-      prefix = undefined;
-      line = "";
-      lineWidth = 0;
-    }
+    const padding = " ".repeat(indent);
+    // Keep quoted scope paths together and preserve their internal spaces.
     const words =
       typeof value === "string" ? clean(value).split(/\s+/) : value.map(clean);
+    let line = "";
+    function flush() {
+      if (line) lines.push((prefix ?? padding) + line);
+      prefix = undefined;
+      line = "";
+    }
     for (const word of words) {
-      if (lineWidth + stringWidth(word) + 1 > available) flush();
-      if (line) {
-        line += " ";
-        lineWidth++;
+      if (line && stringWidth(line) + 1 + stringWidth(word) <= available) {
+        line += " " + word;
+        continue;
       }
-      for (const { segment } of graphemes.segment(word)) {
-        const segmentWidth = stringWidth(segment);
-        if (lineWidth + segmentWidth > available) flush();
-        line += segment;
-        lineWidth += segmentWidth;
+      for (const part of wrapLine(word, available, true)) {
+        if (line) flush();
+        line = part;
       }
     }
     flush();
@@ -333,7 +329,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      ...display(
+      display(
         `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
       ),
     );
@@ -365,10 +361,10 @@ export function renderScanHistory(
         const location = multipleRepositories ? scanRepository + separator : "";
         const line = `    ${started}${separator}${location}${summary}`;
         if (location && stringWidth(line) > width) {
-          lines.push(...display(`    ${started}${separator}${summary}`));
+          lines.push(display(`    ${started}${separator}${summary}`));
           wrap([scanRepository], 4);
         } else {
-          lines.push(...display(line));
+          lines.push(display(line));
         }
       }
       const updatedAt = scan["updatedAt"];
@@ -378,9 +374,7 @@ export function renderScanHistory(
         (options.now ?? Date.now()) - Date.parse(updatedAt) >=
           STALE_SCAN_MILLISECONDS
       ) {
-        lines.push(
-          ...display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`),
-        );
+        lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
           (scan["mode"] === "deep" || scan["mode"] === "standard") &&
           scan["recipeAvailable"] === true &&
