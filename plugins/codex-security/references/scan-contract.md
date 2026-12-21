@@ -49,6 +49,10 @@ The optional `location` identifies a standard artifact or completion field. Cons
 
 ## Manifest Semantics
 
+When available, `scan.producer.instructionDigests` lists the Markdown bundles available to a native scan. Registration comes first, followed by distinct Deep Scan worker bundles in first-start order. Workers without a measurement are skipped. Missing registration measurements, imports and mocks omit the field. Existing seals keep their original producer data.
+
+To reproduce a digest, sort the UTF-8 plugin-relative paths of Markdown files (case-insensitive `.md`) under `skills/` and `references/` bytewise, using `/` separators. For each path, feed its bytes, a NUL byte and the raw 32-byte SHA-256 of the file into a single SHA-256 hash. For Deep Scan workers, use the compiled discovery template for `references/deep-scan/discovery.md`. Prefix the lowercase hex result with `sha256:`. This identifies the available instructions. It does not track reads, later edits, caller prompts or settings.
+
 The manifest records the terminal timestamp and a SHA-256 digest for each file listed in `scan.artifacts`. Each path appears exactly once. The current example lists `findings.json` alone. A legacy bundle also lists its referenced coverage file, and scans that retain immutable evidence receipts list those files too. The manifest carries these digests and does not hash itself. Adapters read the sealed files and write reports or exports separately from the seal.
 
 Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.

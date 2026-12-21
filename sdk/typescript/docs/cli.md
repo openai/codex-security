@@ -727,6 +727,7 @@ codex-security scan . --path src --path tests
 codex-security scan . --exclude-path examples/
 codex-security scan . --diff origin/main --json
 codex-security scan . --working-tree
+codex-security scan . --no-chaining
 codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
@@ -735,6 +736,15 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+By default, scans check whether one finding lets an attacker exploit another.
+With `--no-chaining`, the CLI omits the review instructions and chaining guide
+from the plugin files it gives Standard scans, diff scans, and Deep Scan
+workers. Scans still validate individual findings and assess their attack paths.
+The separate [chain review for SARIF and dependency leads](lead-scans.md#check-for-chains)
+is unchanged.
+`bulk-scan` and `scan-components` apply the flag to every scan. `scans resume`
+and `scans rerun` keep the saved setting.
 
 Before the first discovery worker starts, Deep Scan checks the selected paths
 for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
@@ -2364,8 +2374,15 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
-The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
+takes a checkout path. Supply a stable `--source-key` on every run. Choose a
+different key when you use the same export path for another asset. The CLI
+does not remember keys by filename.
+
+Omit `--provider` to detect the reader from the report contents. Detection and
+validation use the same bytes, including for gzip reports. Use `--provider` for
+unknown or ambiguous formats. Native Semgrep and OpenGrep JSON require an
+explicit reader because their formats overlap and their finding IDs differ.
+`--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
 and branch in the source key.
@@ -3041,8 +3058,23 @@ in the workbench, without changing sealed report timestamps.
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list --scan SCAN_ID`                        | Browse occurrences from one scan, including closed ones.                         |
+| `findings show OCCURRENCE_ID`                         | Show an occurrence, its location, related findings and triage decision.          |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+
+By default, `findings list` returns all open findings for the repository.
+Use `--all-repositories` for all saved repositories or `--scan` with an ID
+or unique prefix for one run. Omit the repository argument with either option.
+Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
+Search matches every recorded source path on the displayed occurrence, even
+when the list shows a different path.
+Filtered lists and explicit scan or all-repository views return a page of 20
+by default. Use `--limit` for a smaller page and pass `nextOffset` to
+`--offset` to continue. Repository views return at most 20 groups per page.
+The per-scan view shows individual occurrences, including those outside the
+`scans show` preview. Read the saved decision directly with
+`findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
@@ -3192,7 +3224,15 @@ checkout identity. If the workbench cannot verify an older scan, use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard scan continues in its original Codex session with
+and accumulated cost. Before continuing model work, the CLI and SDK check the
+paths and contents of the files selected by `model_instructions_file`,
+`experimental_compact_prompt_file` and `model_catalog_json` for a Deep Scan.
+Selecting a different path requires a new scan even if the file has identical
+contents. To resume, restore the original setting and bytes. Older scans
+check only the inputs they recorded. Reading a sealed result or finishing a
+recorded budget stop requires no new model turn or input check.
+
+A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
@@ -3226,7 +3266,10 @@ New records save the authentication mode, explicit safety
 identifier, and post-scan prompt; older records cannot reconstruct missing values.
 A failed connection leaves the scan available for another resume attempt.
 Compatible scans can resume after plugin updates; sealed results keep their
-original producer version. Unsupported artifacts are rejected without rewriting them.
+original producer version. When available, `scan.producer.instructionDigests`
+in the manifest records the bundles selected at registration and by Deep workers
+that started, including replacement workers on resume. Unsupported artifacts
+are rejected without rewriting them.
 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
@@ -3644,6 +3687,13 @@ codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
+
+When the selected provider requires stored OpenAI credentials, the patch worker
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
+If the session expires, run `codex-security login` and retry the same patch
+command from that checkout. Failed patches include the worker's diagnostic
+when available.
 
 `patch --scan latest` and `verify-fix --scan latest` use the repository's latest
 completed scan across linked worktrees. `scans show latest` prefers the current

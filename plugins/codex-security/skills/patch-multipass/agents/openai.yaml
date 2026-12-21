@@ -1,6 +1,0 @@
-interface:
-  display_name: "Patch-Multipass"
-  short_description: "Propose and review a fix without applying it"
-  default_prompt: "Use $codex-security:patch-multipass to propose a reviewed patch for this finding. Leave my checkout unchanged."
-policy:
-  allow_implicit_invocation: false

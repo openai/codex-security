@@ -48,6 +48,23 @@ function memory(t: TestContext, version?: number) {
   return database;
 }
 
+test("adding instruction measurements preserves existing scan and worker previews", (t) => {
+  const db = memory(t, 91);
+  db.exec("ALTER TABLE scans ADD COLUMN instruction_digest TEXT;");
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db, 92);
+  for (const table of ["scans", "deep_scan_workers"])
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM pragma_table_info(?) WHERE name='instruction_digest'",
+        )
+        .get(table)!.n,
+      1,
+    );
+});
+
 function schema(database: DatabaseSync) {
   return database
     .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")

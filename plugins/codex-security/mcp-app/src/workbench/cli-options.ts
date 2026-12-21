@@ -241,6 +241,7 @@ const definitions = {
     },
   }),
   "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
+  "get-finding": longCommand("occurrence-id"),
   "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",

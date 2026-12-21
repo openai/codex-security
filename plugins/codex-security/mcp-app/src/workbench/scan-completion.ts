@@ -322,6 +322,7 @@ export async function completeLocked(
             completionBinding: binding,
             findingScope,
             recoverUnsealed: scan.mode !== "deep",
+            requireDependencyChainReview: !!scan.include_dependencies && !stop,
             allowMissingWriteups: true,
             draftDocuments,
           }

@@ -84,6 +84,7 @@ const distModules = [
   "external-findings-import",
   "external-findings-read",
   "scanner-import",
+  "scanner-detection",
   "armorcode-findings",
   "inspector-findings",
   "integration-clients",

@@ -46,6 +46,7 @@ import {
   scanProvenance,
   trackingReviewState,
 } from "./sealed-contract";
+import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
@@ -61,6 +62,7 @@ export interface FinalizationOptions {
   expectedCoverageMode?: string;
   completionBinding?: Record<string, unknown>;
   recoverUnsealed?: boolean;
+  requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
@@ -510,6 +512,12 @@ export async function prepareScanFinalization(
     findings.findings = selected;
     if (!wasSealed) {
       const refs = supplementary(scan, coverage);
+      if (options.requireDependencyChainReview) {
+        scan.extensions = {
+          ...asRecord(scan.extensions),
+          dependencyChainReview: requireDependencyChainReview(coverage),
+        };
+      }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [
         record(findingsFile, findings),

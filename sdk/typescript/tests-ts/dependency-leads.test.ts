@@ -109,28 +109,35 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     version,
     locations: [`vendor/codec-${version}.pom`],
   }));
-  const { matches, inconclusive, inconclusiveExample } =
-    await matchDependencies(pins, new AbortController().signal, async () =>
-      osvArchive({
-        id: "GHSA-example",
-        affected: [
-          {
-            package: pkg,
-            versions: ["15.10.12"],
-            ranges: [
-              {
-                type: "ECOSYSTEM",
-                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
-              },
-            ],
-          },
-        ],
-      }),
-    );
-  expect(matches).toEqual([pins[0]!]);
-  expect(inconclusive).toBe(2);
-  expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-  expect(inconclusiveExample).toContain("1.9M1");
+  const explicit = { package: pkg, versions: ["15.10.12"] };
+  const unknown = {
+    package: pkg,
+    ranges: [
+      {
+        type: "ECOSYSTEM",
+        events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+      },
+    ],
+  };
+  for (const affected of [
+    [{ ...explicit, ...unknown }],
+    [explicit, unknown],
+    [unknown, explicit],
+  ]) {
+    const gaps: string[] = [];
+    const { matches, inconclusive, inconclusiveExample } =
+      await matchDependencies(
+        pins,
+        new AbortController().signal,
+        async () => osvArchive({ id: "GHSA-example", affected }),
+        (gap) => gaps.push(gap.version),
+      );
+    expect(matches).toEqual([pins[0]!]);
+    expect(gaps).toEqual(["15.10.13", "15.10.14"]);
+    expect(inconclusive).toBe(2);
+    expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
+    expect(inconclusiveExample).toContain("1.9M1");
+  }
 });
 
 test("groups aliases only for the same resolved versions", async () => {
@@ -632,13 +639,31 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     packages: { "node_modules/missing": { version: "1.0.0" } },
   });
   const request = mock(async () =>
-    osvArchive({
-      id: "GHSA-example",
-      affected: ["codec", "other", "missing"].map((name) => ({
-        package: { ecosystem: "npm", name },
-        versions: ["1.0.0"],
-      })),
-    }),
+    osvArchive(
+      {
+        id: "GHSA-example",
+        affected: ["codec", "other", "missing"].map((name) => ({
+          package: { ecosystem: "npm", name },
+          versions: ["1.0.0"],
+        })),
+      },
+      {
+        id: "GHSA-no-range",
+        affected: [{ package: { ecosystem: "npm", name: "codec" } }],
+      },
+      {
+        id: "GHSA-stream",
+        aliases: ["CVE-2099-12001"],
+        summary: "Buffer overrun in stream decoder",
+        details: "Only affects streams decoded with allowPartial enabled.",
+        affected: [
+          {
+            package: { ecosystem: "npm", name: "codec" },
+            versions: ["1.0.0"],
+          },
+        ],
+      },
+    ),
   );
   const signal = new AbortController().signal;
   for (const patch of [
@@ -655,13 +680,35 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   await prepareDependencyReview(scan, signal, request);
   expect(request).toHaveBeenCalledTimes(1);
   const dir = join(output.path, "dependency-review");
-  expect(await readJson(join(dir, "index.json"))).toMatchObject({
+  const saved = await readJson<{
+    index: { file: string; catalog: string }[];
+    inconclusiveFile: string;
+  }>(join(dir, "index.json"));
+  expect(saved).toMatchObject({
     versions: 2,
     matched: 2,
     missing: [expect.objectContaining({ name: "missing" })],
-    index: [{ key: "npm:codec", file: "1.jsonl", records: 1 }],
+    index: [{ key: "npm:codec", records: 2 }],
+    inconclusive: 1,
   });
-  const row = JSON.parse(await readFile(join(dir, "1.jsonl"), "utf8"));
+  const rows = async (file: string) =>
+    (await readFile(join(dir, file), "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  expect(await rows(saved.inconclusiveFile)).toMatchObject([
+    { key: "npm:codec", version: "1.0.0", id: "GHSA-no-range" },
+  ]);
+  const { file, catalog } = saved.index[0]!;
+  const match = (await rows(catalog)).find((entry) =>
+    entry.summary?.includes("stream decoder"),
+  );
+  expect(match.aliases).toContain("CVE-2099-12001");
+  const row = (await rows(file))[match.line - 1];
+  expect(row.record).toMatchObject({
+    id: match.id,
+    details: expect.stringContaining("allowPartial"),
+  });
   expect(row.entries[0].pins[0].locations).toEqual([
     "node_modules/codec/package.json",
   ]);

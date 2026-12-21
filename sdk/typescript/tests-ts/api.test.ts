@@ -1546,11 +1546,15 @@ describe("CodexSecurity orchestration", () => {
   test("isolates startup observer failures", async () => {
     await using start = captureScanStart(await scanDirectories());
     const errors: Array<[ScanObserverName, string]> = [];
-    await start.run({
-      onAuthentication: throwing("auth observer"),
+    const { prompt } = await start.run({
+      onAuthentication: (authentication) => {
+        Object.assign(authentication, { method: "api_key" });
+        throw new Error("auth observer");
+      },
       onScanRegistered: throwing("registration observer"),
       onObserverError: collectObserverErrors(errors),
     });
+    expect(prompt).toContain("get_codex_security_daybreak_access");
     expect(errors).toEqual([
       ["onAuthentication", "auth observer"],
       ["onScanRegistered", "registration observer"],
@@ -7266,6 +7270,100 @@ await import(pathToFileURL(process.argv[1]));
     },
   );
 
+  test.each([
+    ["model_instructions_file", "modelInstructionsFileSha256"],
+    ["experimental_compact_prompt_file", "compactPromptFileSha256"],
+    ["model_catalog_json", "modelCatalogFileSha256"],
+  ] as const)(
+    "checks the path and bytes of %s before resuming a Deep model turn",
+    async (setting, legacyKey) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      const path = join(codexHome, "scan-model-input.json");
+      await writeFile(path, '{"models":[]}');
+      const scanId = "scan_example_001";
+      const threadId = "thread-1";
+      const routed = mock(rejecting("restored model input reached routing"));
+      const commands: string[] = [];
+      let recipe: JsonObject = {};
+      let pendingBudgetStop = false;
+      await using client = new TestClient(
+        { codexOverrides: { [setting]: path } },
+        {
+          ...scanRuntimeDependencies(codexHome, scanDir),
+          canRunDirectDeepScan: () => false,
+          createCodex: routed,
+          runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+            commands.push(args[0]!);
+            if (args[0] === "register-cli-scan") {
+              recipe = JSON.parse(input!).recipe;
+              throw new Error("saved synthetic registration");
+            }
+            if (args[0] === "get-cli-scan-resume")
+              return {
+                scanId,
+                scanDir,
+                threadId,
+                targetId: "target_sha256_example",
+                targetRevision: "deadbeef",
+                pendingBudgetStop,
+                recipe,
+                contract: { target: { allowedKinds: ["git_revision"] } },
+              };
+            if (args[0] === "complete-scan")
+              return { scan: { cost: { estimatedUsd: 2 } } };
+            return mockWorkbench(args, input);
+          },
+        },
+      );
+      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
+        "saved synthetic registration",
+      );
+      expect(structuredClone(recipe["scanInputs"])).toMatchObject({
+        modelFileInputs: {
+          [setting]: { path, sha256: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+        },
+      });
+      await writeUsageSession(codexHome, threadId, {}, { cwd: scanDir });
+      const resume = () =>
+        client.run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
+        });
+      const overrides = client.config.codexOverrides!;
+      const other = join(codexHome, "other.json");
+      await writeFile(other, '{"models":[]}');
+      overrides[setting] = other;
+      await expect(resume()).rejects.toThrow(`${setting} changed`);
+      overrides[setting] = path;
+      await writeFile(path, '{"models":[],"new":true}');
+      await expect(resume()).rejects.toThrow(`${setting} changed`);
+      expect(commands).not.toContain("fail-scan");
+      expect(routed).not.toHaveBeenCalled();
+      // Early receipts retained only the digest. They must still detect a changed file.
+      const inputs = recipe["scanInputs"] as JsonObject;
+      const receipt = (inputs["modelFileInputs"] as JsonObject)[
+        setting
+      ] as JsonObject;
+      inputs[legacyKey] = receipt["sha256"]!;
+      delete inputs["modelFileInputs"];
+      await expect(resume()).rejects.toThrow(`${setting} changed`);
+      await writeFile(path, '{"models":[]}');
+      await expect(resume()).rejects.toThrow(
+        "restored model input reached routing",
+      );
+      expect(routed).toHaveBeenCalledTimes(1);
+
+      // A retained budget stop publishes the original cost without a new turn.
+      pendingBudgetStop = true;
+      recipe["maxCostUsd"] = 1;
+      await rm(path);
+      await expect(resume()).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+      expect(commands).toContain("complete-scan");
+      expect(routed).toHaveBeenCalledTimes(1);
+    },
+  );
+
   test.each(["standard", "deep"] as const)(
     "checks the resumed budget before dependency setup or Deep Scan routing (%s)",
     async (mode) => {
@@ -8932,6 +9030,27 @@ await import(pathToFileURL(process.argv[1]));
     await expect(
       client.run(repository, { target: ["source [1].ts"] }),
     ).rejects.toThrow("custom scope prepared");
+  });
+
+  test("keeps the chaining opt-out local to each scan and its saved recipe", async () => {
+    const f = await scanDirectories();
+    initGit(f.repository);
+    await using start = captureScanStart(f);
+    for (const target of ["repository", DiffTarget.workingTree()] as const) {
+      const disabled = await start.run({ target, chaining: false });
+      expect(disabled.prompt).not.toMatch(/chaining|chain-findings/iu);
+      expect(disabled.recipe).toMatchObject({ chaining: false });
+      expect(disabled.recipe).not.toHaveProperty("requiresScanPrompt");
+      const copy = disabled.codex.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
+      expect(existsSync(copy)).toBe(false);
+
+      const normal = await start.run({ target });
+      expect(normal.prompt).toBe(disabled.prompt);
+      expect(normal.recipe).not.toHaveProperty("chaining");
+      expect(
+        existsSync(join(PLUGIN_ROOT, "references/chain-findings.md")),
+      ).toBe(true);
+    }
   });
 
   test("resolves distinct Unicode refs to their commits and scopes finalization to the budget", async () => {
