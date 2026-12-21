@@ -339,6 +339,8 @@ export const packageDistFiles = [
   "package/bin/optimize-container/demo/serve.sh",
   "package/bin/optimize-container/run.mjs",
   "package/bin/optimize-container/scripts/compare.mjs",
+  "package/bin/optimize-container/scripts/deployment.mjs",
+  "package/bin/optimize-container/scripts/layers.mjs",
   "package/dist/scan-policy-catalog.json",
   "package/dist/server/embedding-tokenizer.cdx.json",
   "package/multi-pass/flows/graph.yaml",

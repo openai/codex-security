@@ -25,21 +25,19 @@ export async function demo() {
       const source = await build("original");
       const probe = await build("probe");
       const dev = await build("dev");
+      const rewrite = await build("rewrite");
       report = await compare({
         source,
         probe,
         state: ["/data"],
-        checks: ["order", "phase"],
+        checks: ["order", "phase", "stateRead", "stateWrite"],
         candidates: [
-          source,
-          await build("broken"),
-          await build("rewrite"),
-          await build("larger"),
-          await build("app"),
-        ].map((app) => ({
-          app,
-          dev,
-        })),
+          { app: source, dev },
+          { app: await build("broken"), dev },
+          { app: rewrite, dev: rewrite },
+          { app: await build("larger"), dev },
+          { app: await build("app"), dev },
+        ],
       });
       return report;
     },
@@ -68,11 +66,15 @@ export async function runDemo() {
     console.error(
       `Image size: ${source.bytes} → ${selected.bytes} bytes (${((100 * selected.savedBytes) / source.bytes).toFixed(1)}% smaller)`,
     );
-    for (const [label, image] of Object.entries({
-      Original: source,
-      Selected: selected,
+    console.error(
+      `Saved ${selected.savings.pairSavedBytes} bytes with app and dev installed together and ${selected.savings.afterOneUpdateSavedBytes} bytes for production including one estimated update.`,
+    );
+    for (const [label, deployments] of Object.entries({
+      Original: source.deployments,
+      Selected: selected.deployments,
+      Dev: selected.devDeployments,
     })) {
-      for (const run of image.deployments) {
+      for (const run of deployments) {
         const { uids, capEff, capBnd, noNewPrivs, seccomp } = run.after;
         console.error(
           `${label} ${run.upgrade ? "upgrade " : ""}${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,

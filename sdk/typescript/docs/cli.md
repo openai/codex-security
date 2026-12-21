@@ -4379,6 +4379,18 @@ Run `codex-security optimize-container --skill` to print a workflow for Codex to
 
 To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running.
 
-The service and dev shell must run with matching non-root numeric user and primary group IDs.
+The default plan tests a service. Use `"mode": "command"` for short-lived CLI or batch workloads. Set an expected `exitCode` (default 0). The probe receives command output and exit status as JSON on stdin and can check artifacts on read-only state volumes under `/run/optimizer-state`. Command targets must specify a non-root numeric `USER uid:gid`. Only services have live PID samples.
+
+Both app and dev run the workload with matching non-root numeric user and primary group IDs. Each named `checks` result must be boolean true. Move deterministic strings to `observations`. Stateful plans require `stateRead` and `stateWrite` checks. Review the full plan examples and probe contract with `--skill`.
+
+For independent final checks, add a `validation` array to the plan. For example, a second command workload can use `"validation": [{"probe":"sha256:…","args":["es"],"checks":["greeting"]}]`. Each workload needs a probe and checks. It can override args, env and command exit code. Observations default to an empty list. The original and each qualifying app/dev pair must pass all workloads on the same image IDs with independent volumes. A trusted reviewer should reserve cases until the candidate is frozen.
+
+Reports distinguish `compatible` from `selected`. Selection requires a smaller app and no increase in either the combined app/dev footprint (shared layers counted once against one original) or production bytes including one update. Both costs must be known. The winner maximizes the lower of these two savings. See `savings.blockers` on compatible pairs and the tie rules in `--skill`. A failed baseline or no qualifying pair returns status 1.
+
+By default the CLI estimates one update from the last nonempty layer. To measure it, rebuild the original and every app with the same representative change. Set the plan's `updatedSource` and each candidate's `updatedApp` to the corresponding full local image IDs. The CLI inspects the rebuilds and prices the layers needed above each cached version. Verify the change took effect separately. See `updateMode` and `layerCosts.update`. These are uncompressed local bytes. Registry transfers can differ.
+
+To compare storage on a host that already has other images, set the optional plan field `coInstalled` to their full local image IDs (default `[]`). These images are inspected only. Layers they already supply are excluded from both sides of the storage comparison. Production update estimates still assume a cold install.
+
+For services deployed together, put the plans in a top-level `services` array. List combinations to compare in `configurations` with one zero-based candidate index per service or `null` to keep that original. For two services, `"configurations": [[0,0],[1,1],[0,null]]` compares three choices. Supply `coInstalled` only at the top level and rebuilds for all services or none. Review the top-level `selected.indexes`, shared `pairBytes` and `rollbackBytes` including the originals. The CLI executes workloads separately and ranks the requested combinations by their total costs. Test interactions between services separately.
 
 Docker must be installed outside the current checkout and plan directory. Both actions use the CLI’s trusted executable resolver and filter repository-controlled PATH entries before starting Docker.

@@ -1,31 +1,50 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   parseProbe,
   checkIdentity,
   checkShutdown,
   compare,
   differences,
+  docker,
   remove,
-  smallerPair,
   withCleanup,
+  withDocker,
 } from "../bin/optimize-container/scripts/compare.mjs";
 
 test("semantic changes, missing checks and failed references cannot pass", () => {
-  const keys = ["locale", "published"];
+  const keys = ["published", "locale"];
   assert.deepEqual(
     differences(
       { locale: "Dokument", published: true },
       { locale: "Document" },
-      keys,
+      ["published"],
+      ["locale"],
     ),
     keys,
   );
   assert.deepEqual(
-    differences(null, { locale: "", published: false }, keys),
+    differences(
+      null,
+      { locale: "", published: false },
+      ["published"],
+      ["locale"],
+    ),
     keys,
+  );
+  for (const value of ["false", "HTTP 500", 1, null, false]) {
+    assert.deepEqual(differences(null, { ok: value }, ["ok"]), ["ok"]);
+  }
+  const observed = { published: true, locale: "Dokument" };
+  assert.deepEqual(
+    differences(observed, observed, ["published"], ["locale"]),
+    [],
   );
   assert.throws(() => differences(null, { other: true }, keys));
   assert.throws(() => compare({ checks: [] }), /check names/);
@@ -40,9 +59,35 @@ test("semantic changes, missing checks and failed references cannot pass", () =>
   );
 });
 
+test("command status and stateful assertions must be explicit and unambiguous", () => {
+  const plan = { checks: ["ok"], candidates: [{}] };
+  assert.throws(() => compare({ ...plan, mode: "batch" }), /mode/);
+  assert.throws(() => compare({ ...plan, exitCode: 1 }), /exitCode/);
+  for (const exitCode of [null, "0", -1, 1.5, 256]) {
+    assert.throws(
+      () => compare({ ...plan, mode: "command", exitCode }),
+      /exitCode/,
+    );
+  }
+  for (const checks of [["ok"], ["stateRead"], ["stateWrite"]]) {
+    assert.throws(
+      () => compare({ ...plan, checks, state: ["/data"] }),
+      /stateRead and stateWrite/,
+    );
+  }
+  assert.throws(
+    () => compare({ ...plan, observations: ["ok"] }),
+    /check names/,
+  );
+});
+
 test("rejects ignored options, duplicate state and excessive volume creation", () => {
   const plan = { checks: ["ok"], candidates: [{}] };
   assert.throws(() => compare({ ...plan, privileged: true }), /Unrecognized/);
+  assert.throws(
+    () => compare({ ...plan, coInstalled: "image" }),
+    /coInstalled/,
+  );
   for (const key of ["args", "env", "state"]) {
     assert.throws(
       () =>
@@ -58,16 +103,6 @@ test("rejects ignored options, duplicate state and excessive volume creation", (
   }
 });
 
-test("rank passing pairs by app size and then dev size, keeping exact ties stable", () => {
-  const small = { bytes: 700, devBytes: 800 };
-  const big = { bytes: 700, devBytes: 1800 };
-  assert.ok(smallerPair(big, null));
-  assert.ok(smallerPair(small, big));
-  assert.ok(!smallerPair(big, small));
-  assert.ok(!smallerPair(small, small));
-  assert.ok(smallerPair({ ...big, bytes: 699 }, small));
-});
-
 test("cleanup failures identify the operation and generated resources", async () => {
   const unavailable = () => {
     throw new Error("unavailable");
@@ -79,6 +114,119 @@ test("cleanup failures identify the operation and generated resources", async ()
         () => remove("volume", ["one", "two"], unavailable),
       ),
     /Docker rm -fv example failed: unavailable\nDocker volume rm one two failed: unavailable/,
+  );
+});
+
+test("validation workloads cannot replace the targets or weaken state checks", () => {
+  const id = "sha256:" + "1".repeat(64);
+  const plan = {
+    source: id,
+    probe: id,
+    checks: ["stateRead", "stateWrite"],
+    state: ["/data"],
+    candidates: [{ app: id, dev: id }],
+  };
+  const extra = { probe: id, checks: plan.checks };
+  assert.throws(() => compare({ ...plan, validation: "x" }), /validation/);
+  for (const fields of [
+    { source: id },
+    { state: [] },
+    { candidates: [] },
+    { mode: "command" },
+  ]) {
+    assert.throws(
+      () => compare({ ...plan, validation: [{ ...extra, ...fields }] }),
+      /workload/,
+    );
+  }
+  assert.throws(
+    () => compare({ ...plan, validation: [{ ...extra, checks: ["ok"] }] }),
+    /stateRead and stateWrite/,
+  );
+  assert.throws(
+    () => compare({ ...plan, validation: [{ probe: id }] }),
+    /check names/,
+  );
+  assert.throws(
+    () => compare({ ...plan, validation: [{ checks: plan.checks }] }),
+    /image ID/,
+  );
+  assert.throws(
+    () => compare({ ...plan, validation: [{ ...extra, exitCode: 1 }] }),
+    /exitCode/,
+  );
+});
+
+test("rebuild costs require a complete set of immutable IDs", () => {
+  const id = "sha256:" + "1".repeat(64);
+  const pair = { app: id, dev: id };
+  const plan = { source: id, probe: id, checks: ["ok"], candidates: [pair] };
+  const updated = { ...pair, updatedApp: id };
+  assert.throws(() => compare({ ...plan, updatedSource: id }), /updatedApp/);
+  assert.throws(
+    () => compare({ ...plan, candidates: [updated] }),
+    /updatedSource/,
+  );
+  assert.throws(
+    () => compare({ ...plan, updatedSource: id, candidates: [updated, pair] }),
+    /updatedApp/,
+  );
+  assert.throws(
+    () =>
+      compare({
+        ...plan,
+        updatedSource: id,
+        candidates: [{ ...pair, updatedApp: "latest" }],
+      }),
+    /image ID/,
+  );
+});
+
+test("deployment configurations are validated before any service runs", () => {
+  const id = "sha256:" + "1".repeat(64);
+  const pair = { app: id, dev: id };
+  const plan = { source: id, probe: id, checks: ["ok"], candidates: [pair] };
+  const input = { services: [plan, plan], configurations: [[0, null]] };
+  for (const configurations of [
+    [],
+    [[0]],
+    [[0, -1]],
+    [[0, 1]],
+    [["0", 0]],
+    [[0, 0, 0]],
+  ]) {
+    assert.throws(() => compare({ ...input, configurations }), /configuration/);
+  }
+  assert.throws(
+    () => compare({ ...input, services: [plan, { ...plan, coInstalled: [] }] }),
+    /coInstalled/,
+  );
+  assert.throws(
+    () =>
+      compare({
+        ...input,
+        services: [
+          plan,
+          {
+            ...plan,
+            updatedSource: id,
+            candidates: [{ ...pair, updatedApp: id }],
+          },
+        ],
+      }),
+    /all services/,
+  );
+  assert.throws(
+    () =>
+      compare({
+        ...input,
+        services: [plan, { ...plan, validation: [{ ...plan }] }],
+      }),
+    /workload/,
+  );
+  assert.throws(
+    () => compare({ ...input, privileged: true }),
+    /deployment option/,
   );
 });
 
@@ -155,16 +303,121 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
     assert.equal(result.status, 0, result.stderr);
     const { candidates, selected } = JSON.parse(result.stdout);
     assert.match(candidates[0].error, /USER/);
-    assert.deepEqual(candidates[1].deployments[1].failed, ["phase"]);
+    assert.deepEqual(candidates[1].deployments[1].failed, [
+      "phase",
+      "stateRead",
+    ]);
     // The rewrite image handles its own volumes but cannot update original orders.
     assert.ok(candidates[2].error);
     assert.equal(candidates[2].deployments.length, 4);
+    assert.deepEqual(candidates[2].deployments[3].failed, ["stateWrite"]);
+    assert.equal(candidates[3].compatible, true);
+    assert.equal(candidates[3].savedBytes, 0);
+    assert.ok(candidates[3].savings.blockers.length);
     assert.deepEqual(selected, candidates[4]);
     assert.deepEqual(
       selected.deployments.map((run: { image: string }) => run.image),
       [selected.id, selected.id, candidates[0].id, selected.id],
     );
     assert.ok(selected.devShell && selected.savedBytes > 0);
+    assert.deepEqual(selected.savings.blockers, []);
+    assert.ok(selected.savings.minimumSavedBytes > 0);
+    assert.deepEqual(
+      selected.devDeployments.map((run: { image: string }) => run.image),
+      [selected.dev, selected.dev, candidates[0].id, selected.dev],
+    );
+  },
+  180000,
+);
+
+test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
+  "command probes see both streams and artifacts, and a shell-only dev disqualifies the pair",
+  async () => {
+    await using temp = await scopedTemporaryDirectory("command-");
+    const demo = await readFile(
+      new URL("../bin/optimize-container/demo/Dockerfile", import.meta.url),
+      "utf8",
+    );
+    await writeFile(
+      join(temp.path, "Dockerfile"),
+      `${demo.split("\n")[0]}
+RUN mkdir /data && chown 1000:1000 /data
+USER 1000:1000
+FROM base AS app
+CMD ["sh", "-c", "echo x >> /data/count && echo ok && echo detail >&2 && exit 7"]
+FROM app AS source
+COPY probe.sh /unused
+FROM base AS probe
+COPY --chmod=444 probe.sh /probe.sh
+ENTRYPOINT ["sh", "/probe.sh"]
+FROM base AS shell
+CMD ["sh"]
+`,
+    );
+    await writeFile(
+      join(temp.path, "probe.sh"),
+      String.raw`set -eu
+input=$(cat)
+[ "$input" = '{"stdout":"ok\n","stderr":"detail\n","exitCode":7}' ]
+lines=$(wc -l < /run/optimizer-state/data/count)
+if [ "$1" = fresh ]; then [ "$lines" = 1 ]; else [ "$lines" = 2 ]; fi
+if touch /run/optimizer-state/data/probe; then exit 1; fi
+echo '{"stateRead":true,"stateWrite":true}'
+`,
+    );
+    const tags: string[] = [];
+    const build = async (target: string) => {
+      const tag = "command-test:" + randomUUID();
+      await docker(
+        "build",
+        "--network=none",
+        "-q",
+        "--target",
+        target,
+        "-t",
+        tag,
+        temp.path,
+      );
+      tags.push(tag);
+      return docker("image", "inspect", "-f", "{{.Id}}", tag);
+    };
+    await withDocker(undefined, () =>
+      withCleanup(
+        async () => {
+          const source = await build("source");
+          const app = await build("app");
+          const probe = await build("probe");
+          const shell = await build("shell");
+          const plan = {
+            mode: "command",
+            exitCode: 7,
+            source,
+            probe,
+            state: ["/data"],
+            checks: ["stateRead", "stateWrite"],
+            candidates: [
+              { app, dev: shell },
+              { app: source, dev: source },
+            ],
+          };
+          const path = join(temp.path, "plan.json");
+          await writeFile(path, JSON.stringify(plan));
+          const result = cli("--plan", path);
+          assert.equal(result.status, 1, result.stderr);
+          const report = JSON.parse(result.stdout);
+          assert.equal(report.source.error, undefined);
+          const [broken, unchanged] = report.candidates;
+          assert.ok(broken && unchanged);
+          assert.equal(broken.devShell, true);
+          assert.equal(broken.devDeployments[0].status, "exited 0 false");
+          assert.equal(broken.compatible, false);
+          assert.equal(unchanged.compatible, true);
+          assert.equal(unchanged.savedBytes, 0);
+          assert.equal(report.selected, null);
+        },
+        () => remove("image", tags),
+      ),
+    );
   },
   180000,
 );
@@ -173,6 +426,11 @@ test("validates every image before starting the reference", () => {
   const id = "sha256:" + "1".repeat(64);
   const pair = { app: id, dev: id };
   const plan = { source: id, probe: id, checks: ["ok"] };
+  assert.throws(
+    () =>
+      compare({ ...plan, candidates: [pair], coInstalled: ["service:latest"] }),
+    /image ID/,
+  );
   const comparePair = (candidate: unknown) => () =>
     compare({ ...plan, candidates: [pair, candidate] });
   for (const invalid of [{}, { app: id }, { ...pair, dev: "demo:latest" }])

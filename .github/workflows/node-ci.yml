@@ -460,6 +460,8 @@ jobs:
         run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
       - name: Test encryption and PQC eval contracts
         run: node --experimental-strip-types --test evals/encryption-pqc-audit/test_*.mts
+      - name: Test container optimization eval contracts
+        run: node --test evals/optimize-container/test-eval.mjs
       - name: Test workflow routing eval contracts
         run: node --experimental-strip-types --test evals/workflow-routing/test_*.mts
 
