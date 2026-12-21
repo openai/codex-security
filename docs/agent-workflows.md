@@ -52,7 +52,7 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | [`cs validate findings.json`](../sdk/typescript/docs/validation.md#check-first-party-findings) assesses each finding. |
 | Validate a finding with an external provider            | Select a trusted file with a Continuum default for [automatic validation](validation-providers.md). Paid Tenzai tests require the CLI.                                                                                                     | `cs validate --scan SCAN_ID -c FILE --provider NAME OCCURRENCE_ID`                                                    |
 | Compare saved assessments                               | Read [validation history](validation-providers.md#compare-saved-assessments) locally without contacting providers.                                                                                                                         | `cs validate --scan SCAN_ID --history`                                                                                |
-| Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
+| Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --skill`                                                                                       |
 | Review encryption and PQC readiness                     | Use [`$codex-security:encryption-pqc-audit`](../plugins/codex-security/skills/encryption-pqc-audit/SKILL.md) to save verified vulnerabilities in Findings and report PQC migration work separately.                                        | Use the interactive Codex CLI with the plugin enabled.                                                                |
 | Investigate a dependency alert                          | Give [`$resolve-dependency-alert`](../plugins/codex-security/skills/resolve-dependency-alert/SKILL.md) the alert and the checkout or image. It traces the dependency and proposes an upgrade or dismissal where the evidence supports one. | To retrieve a saved alert for that review, see below.                                                                 |
 | Prepare a fix                                           | Ask [`$fix-finding`](../plugins/codex-security/skills/fix-finding/SKILL.md) to patch a specific finding in the affected repository.                                                                                                        | [`cs patch --scan SCAN_ID`](../sdk/typescript/docs/cli.md#patch-existing-findings)                                    |
@@ -98,6 +98,17 @@ to include helpers and references; a file review covers only that file. The
 checker does not install the skill or require the plugin MCP server.
 
 ## Read the result
+
+Once the Standard scan has drafted its findings, it gives a fresh investigator
+their titles, summaries and locations to check against the source. The parent
+does this review when working alone. One weakness can give a caller what they
+need to exploit another. For example, a leaked job identifier may let a member
+download another team's private output if the download checks only the
+identifier. The scan reports the complete sequence alongside the individually
+fixable findings and grades it from the member's starting access.
+
+To skip the extra review for vulnerability chains, run `cs scan . --no-chaining`.
+The scan still validates each finding and assesses its impact.
 
 Open the report at the path in the completion summary for each finding's source
 locations and validation evidence. Additional exclusions are recorded in
@@ -226,12 +237,17 @@ For an `updated` event, `changedFields` names the revised fields, including
 changes to evidence outside the event's abbreviated preview.
 Deferred leads and candidates awaiting custom validation stay out of the
 reviewed feed. A stopped scan can contain reviewed updates without a final
-verdict. Check the scan status as well as the last page.
+verdict. If a rejection receipt is unavailable when results are saved,
+Standard and Diff can restore a withdrawn finding. This produces a
+`finalized` update on completion or a `reviewed` update when retaining
+stopped results. Check the scan status and read the feed again after
+recovery.
 
 ## Recover an interrupted task
 
-If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
-scan ID. The scan can keep running after the turn ends. If a scan reports an
+If chat disconnects during a Deep Scan, the scan can keep running. The last
+saved review counts can be stale. In the original conversation, ask Codex to
+continue the same scan by ID and wait for the report. If a scan reports an
 error, keep its ID, output directory, and error message.
 
 For terminal scans, use the scan ID to inspect the same run in each command:

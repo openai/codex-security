@@ -494,7 +494,11 @@ describe("CodexSecurity headless patching", () => {
       patchEvents({ ...verifiedResponse, changedFiles: [changedFile] }),
     );
     await using security = client;
-    await expect(security.patch(options)).rejects.toThrow("invalid result");
+    const result = security.patch(options);
+    await expect(result).rejects.toThrow(
+      "relative file path inside the repository",
+    );
+    await expect(result).rejects.not.toThrow(changedFile);
   });
 
   test("rejects invalid inputs and malformed or incomplete patch results", async () => {

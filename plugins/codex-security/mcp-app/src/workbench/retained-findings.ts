@@ -16,14 +16,16 @@ import {
   SealedContractError,
 } from "../contract-values";
 import { nonblank, snippets } from "../finding-evidence";
-import { normalizePersistedFindingDetails } from "../finding-normalization";
-import type { Finding, FindingsDocument, ScanManifest } from "../models";
+import {
+  normalizePersistedFindingDetails,
+  recoverChangeConditions,
+} from "../finding-normalization";
+import type { Finding, FindingsDocument, ScanScope } from "../models";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { defaultPluginRoot } from "../helpers/helper-files";
 import { validateFindingRows } from "../sealed-contract";
 import { validateParsedJson } from "../validate-json";
-import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
 const slug = /^[a-z0-9][a-z0-9._/-]*$/u;
@@ -57,13 +59,7 @@ function normalize(row: Fields) {
     owner[key] = value;
     changed.push(label);
   }
-  if (isRecord(row.severity)) {
-    const changes = row.severity.changeConditions;
-    if (Array.isArray(changes) && changes.length && changes.every(nonblank)) {
-      row.severity.changeConditions = changes.map(stripScanText).join(" ");
-      changed.push("severity change conditions");
-    }
-  }
+  if (recoverChangeConditions(row)) changed.push("severity change conditions");
   return changed;
 }
 
@@ -163,7 +159,7 @@ function retainHistory(winner: Finding, loser: Finding) {
 // Stopped scans can retain independently valid findings. New completed scans
 // must instead repair every invalid record before crossing the seal boundary.
 export async function recoverUnsealedFindings(
-  scan: ScanManifest["scan"],
+  scan: Parameters<typeof validateFindingRows>[0] & { scope: ScanScope },
   findings: FindingsDocument,
   dir: string,
   warnings: string[],
