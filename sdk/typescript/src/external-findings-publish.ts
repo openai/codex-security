@@ -452,6 +452,14 @@ function repositorySelection(
   };
 }
 
+function resultMetadata({ read, report, excluded }: ExternalFindings) {
+  return {
+    read,
+    ...(report === undefined ? {} : snapshotNormalizedFindings({ report })),
+    excluded: structuredClone(excluded),
+  };
+}
+
 function sameSubmission(
   left: SavedSubmission,
   right: SavedSubmission,
@@ -1859,11 +1867,8 @@ async function preparePublicationInput(
           const result: ExternalPublicationResult = {
             cloudApiUrl: preview.cloudApiUrl,
             status: "interrupted",
-            read: parsed.read,
+            ...resultMetadata(parsed),
             ready: parsed.findings.length,
-            report: snapshotNormalizedFindings({ report: parsed.report })
-              .report,
-            excluded: structuredClone(parsed.excluded),
             receipts: [],
             counts: { created: 0, updated: 0, unchanged: 0, error: 0 },
             failures: [],
@@ -2118,12 +2123,8 @@ async function preparePublicationInput(
           cloudUrl: preview.cloudUrl,
           status:
             direct.excluded.length || counts.error ? "partial" : "complete",
-          read: parsed.read,
-          ...(parsed.report === undefined
-            ? {}
-            : snapshotNormalizedFindings({ report: parsed.report })),
+          ...resultMetadata(direct),
           ready,
-          excluded: structuredClone(direct.excluded),
           receipts: acknowledged.map(({ receipt }) => receipt),
           counts,
           failures,
