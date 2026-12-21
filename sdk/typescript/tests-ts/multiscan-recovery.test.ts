@@ -2114,7 +2114,8 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("retained");
     const document = join(paths.root, "context.md");
     await writeFile(document, "context");
-    const configured = options(paths, client(rejecting("Stopped")), {
+    const run = mock(completeRun).mockImplementation(rejecting("Stopped"));
+    const configured = options(paths, client(run), {
       knowledgeBasePaths: [document],
       maxAttempts: 1,
     });
@@ -2146,10 +2147,8 @@ describe("multiscan", () => {
     expect(await readFile(join(original, "checkpoint"), "utf8")).toBe(
       "Retained",
     );
-    await runMultiscan({
-      ...configured,
-      createSecurity: () => client(completeRun),
-    });
+    run.mockImplementation(completeRun);
+    await runMultiscan(configured);
     expect((await results(ledger)).at(-1)).toMatchObject({
       status: "completed",
       attempt: 4,
