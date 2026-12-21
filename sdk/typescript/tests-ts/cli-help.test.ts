@@ -40,6 +40,15 @@ function option(helpText: string, flag: string): string {
 }
 
 describe("CLI help", () => {
+  test("patch run exposes resumable steps alongside ordinary patching", async () => {
+    expect(await help(["patch", "--help"])).toContain("patch run <command>");
+    const schema = JSON.parse(
+      await help(["patch", "run", "init", "--schema", "--json"]),
+    );
+    expect(schema.options.required.sort()).toEqual(["input", "state"]);
+    expect(await help(["patch", "run", "--help"])).toContain("submit");
+  });
+
   test("shows validate session by default and hides deprecated spellings", async () => {
     const deps = dependencies();
     const root = await expectCliExit(0, ["--help"], deps);
@@ -207,6 +216,7 @@ describe("CLI help", () => {
     expect(option(text, "--codex")).toContain("<key=value>");
     expect(option(text, "--codex")).toMatch(/repeat/iu);
     expect(option(text, "--max-cost")).toContain("<usd>");
+    expect(option(text, "--chaining")).toContain("--no-chaining");
     expect(option(text, "--owner-suggestions")).toContain(
       "owner-suggestions.json",
     );

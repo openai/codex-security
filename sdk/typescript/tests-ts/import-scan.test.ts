@@ -488,6 +488,16 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   });
   expect(findings.findings).toEqual([]);
   expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
+  const sarif = await Bun.file(join(scanDir, "exports/results.sarif")).json();
+  expect(sarif.runs[0].results).toEqual([]);
+  expect(sarif.runs[0].invocations).toMatchObject([
+    {
+      executionSuccessful: true,
+      toolExecutionNotifications: [
+        { level: "warning", message: { text: manifest.scan.scope.summary } },
+      ],
+    },
+  ]);
   expect(storedScans(context)).toMatchObject([
     { status: "complete", occurrence_count: 0 },
   ]);
