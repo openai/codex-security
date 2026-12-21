@@ -505,11 +505,23 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
   assert.equal(patch.candidates.default, undefined);
   assert.equal(patch.allowNoPatch.default, false);
+  assert.equal(
+    runLauncher(["patch", "run", "skill"]).trim(),
+    (
+      await readFile(
+        join(packageRoot, "docs/hosted-multi-pass-patch/SKILL.md"),
+        "utf8",
+      )
+    ).trim(),
+  );
   const { flow } = await import(
     pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
   );
   assert.equal(patch.maxRounds.default, flow.maxRounds);
-  const promptSource = join(packageRoot, "multi-pass/prompt");
+  const promptSource = join(
+    packageRoot,
+    "../../plugins/codex-security/multi-pass/prompt",
+  );
   for (const [role, file] of Object.entries({
     solver: "solver/latest",
     completeness: "reviewer/completeness_latest",

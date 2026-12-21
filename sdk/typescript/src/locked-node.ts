@@ -48,13 +48,28 @@ export function npmPackages(text: string) {
 }
 
 export function pnpmPackages(text: string, shard = false) {
+  // pnpm 11 can prepend an environment lockfile for config dependencies.
+  // Both YAML documents have their own packages section.
+  const [first, project, extra] =
+    !shard && /^\uFEFF?---\r?\n/u.test(text)
+      ? text.split(/(?<=\n)---\r?\n/u, 3)
+      : [text];
+  if (extra !== undefined)
+    throw new Error("Unexpected extra pnpm lockfile document.");
+  const pins = pnpmDocument(first!, shard);
+  return distinctReleases(
+    project ? pins.concat(pnpmDocument(project, shard)) : pins,
+  );
+}
+
+function pnpmDocument(text: string, shard: boolean) {
   // Only packages contains resolved releases. Importers and snapshots can
   // dwarf that section and repeat a version for every peer configuration.
   const start = shard ? -1 : text.search(/^packages:/mu);
   if (start !== -1) {
     text = text.slice(start);
     const end = text.search(/\n[^\s#]/u);
-    if (end !== -1) text = text.slice(0, end);
+    if (end !== -1) text = text.slice(0, end + 1);
   }
   // YAML's pairwise duplicate-key check is quadratic on large package maps.
   const document = parseDocument(text, {
@@ -86,7 +101,7 @@ export function pnpmPackages(text: string, shard = false) {
         ...packageRelease("npm", { name: match[1], version: match[2] }),
       );
   }
-  return distinctReleases(pins);
+  return pins;
 }
 
 function distinctReleases(pins: PackagePin[]) {
