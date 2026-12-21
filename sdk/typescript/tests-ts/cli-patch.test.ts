@@ -328,6 +328,27 @@ describe("scan and patch workflow", () => {
     }
   });
 
+  test.each([
+    ["patch", "occ_saved"],
+    ["verify-fix", "csf_saved"],
+  ] as const)(
+    "%s rejects saved identifiers mixed with prose",
+    async (command, id) => {
+      const onCodex = mock<OnCodex>(() => 1);
+      const run = (input: string) =>
+        runWorkflow([command, "another issue", input], { onCodex });
+      const mixed = await run(id);
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(mixed.exitCode).toBe(2);
+      expect(mixed.stderr).toContain("only finding identifiers");
+
+      await run("text:" + id);
+      const prompt = onCodex.mock.lastCall?.[1]?.appServer?.prompt;
+      expect(prompt).toContain(id);
+      expect(prompt).not.toContain("text:" + id);
+    },
+  );
+
   test("direct patch input cannot claim host evidence", async () => {
     const input = {
       title: "Example",
