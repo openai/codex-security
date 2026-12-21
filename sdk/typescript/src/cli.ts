@@ -13435,8 +13435,7 @@ export async function readSkillCommandOutput(
           `Codex could not use the stored sign-in. ${PATCH_SIGN_IN_RECOVERY}`,
         );
       // Routing can fail independently of the worker's selected provider.
-      accountDiagnostic = (value["error"] as { message: string } | undefined)
-        ?.message;
+      accountDiagnostic = rpcErrorMessage(value["error"]);
     }
     if (!coordinator && appServer.sandbox !== "read-only") {
       if (
@@ -13508,12 +13507,14 @@ export async function readSkillCommandOutput(
       }
       if (value["id"] !== undefined) {
         const readingAccount = value["id"] === "patch-account";
-        const rpcError = value["error"] as { message: string } | undefined;
+        const rpcError = rpcErrorMessage(value["error"]);
         if (value["id"] === daybreakRequest?.id) {
           const pending = daybreakRequest;
           daybreakRequest = undefined;
-          if (rpcError) pending.reject(new Error(rpcError.message));
-          else pending.resolve(value["result"] as JsonObject);
+          const result = value["result"];
+          if (rpcError || !rpcResult.validate(result))
+            pending.reject(new Error(rpcError ?? "Invalid Codex RPC result."));
+          else pending.resolve(result);
           continue;
         }
         if (typeof value["method"] === "string") {
@@ -13523,10 +13524,10 @@ export async function readSkillCommandOutput(
           });
         } else if (
           rpcError &&
-          (!readingAccount || isStoredSignInFailure(rpcError.message))
+          (!readingAccount || isStoredSignInFailure(rpcError))
         ) {
           sandboxUnavailable = value["id"] === 5;
-          fail(rpcError.message);
+          fail(rpcError);
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
@@ -13618,14 +13619,16 @@ export async function readSkillCommandOutput(
               );
           } else startTurn();
         } else if (value["id"] === 5) {
-          const result = value["result"] as {
-            exitCode: number;
-            stdout: string;
-            stderr: string;
-          };
-          if (result.exitCode !== 0) {
+          const result = sandboxPreflight.safeParse(value["result"]).data;
+          if (!result || result.exitCode !== 0) {
             sandboxUnavailable = true;
-            fail(result.stderr || result.stdout);
+            fail(
+              result
+                ? result.stderr ||
+                    result.stdout ||
+                    "Codex sandbox preflight failed."
+                : "Invalid Codex sandbox preflight result.",
+            );
             continue;
           }
           startTurn();
@@ -13708,6 +13711,19 @@ export async function readSkillCommandOutput(
     ...(sandboxUnavailable ? { sandboxUnavailable } : {}),
     ...(accountDiagnostic === undefined ? {} : { accountDiagnostic }),
   };
+}
+
+const rpcResult = z.record(z.string(), z.json());
+const sandboxPreflight = z.object({
+  exitCode: z.int(),
+  stdout: z.string().optional(),
+  stderr: z.string().optional(),
+});
+
+function rpcErrorMessage(error: unknown) {
+  if (error == null) return undefined;
+  const message = asRecord(error)?.["message"];
+  return isNonEmptyString(message) ? message : "Invalid Codex RPC error.";
 }
 
 const PATCH_SIGN_IN_RECOVERY =
