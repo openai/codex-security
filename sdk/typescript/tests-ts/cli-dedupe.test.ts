@@ -96,6 +96,28 @@ test.each(["plain", "debug", "sync", "async"] as const)(
   },
 );
 
+test("escapes terminal controls in refused finding IDs", async () => {
+  const deps = dependencies();
+  deps.deduplicateScan = async (scanId) => ({
+    ...emptyDedupeResult(scanId),
+    deduplicationStatus: "completed_with_refusals",
+    refusals: [
+      {
+        decision: "NO_DECISION",
+        stage: "pair-review",
+        model: "synthetic-model",
+        findingIds: ["one\u001b]0;test\u0007", "two\u007f\u0085three\nfour"],
+        reason: "The model refused the deduplication review.",
+      },
+    ],
+  });
+  const cli = createCliTest(main);
+  expect(await cli.runCli(args, deps)).toBe(0);
+  expect(cli.stderr.text()).toBe(
+    "codex-security: pair-review refused by synthetic-model for one ]0;test , two  three four: The model refused the deduplication review. No decision was made; affected pairs were kept separate.\n",
+  );
+});
+
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
   const onWorkbench = mock((_args: readonly string[], _input?: string) => ({
     workflow: {

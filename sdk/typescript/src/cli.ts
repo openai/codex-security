@@ -6898,7 +6898,7 @@ export async function main(
             for (const refusal of result.refusals ?? []) {
               try {
                 errorOutput.write(
-                  `codex-security: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
+                  `codex-security: ${refusal.stage} refused by ${refusal.model} for ${diagnosticValue(refusal.findingIds.join(", "))}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
                 );
               } catch {
                 // Optional diagnostics must not discard the completed result.
@@ -9497,6 +9497,9 @@ export async function main(
         "findings imported",
         "findings false-positive",
         "publish scan",
+        "suggest-owners",
+        "classify-severity",
+        "dedupe",
       ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
