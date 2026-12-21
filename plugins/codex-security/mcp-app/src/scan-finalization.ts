@@ -591,9 +591,14 @@ export async function prepareScanFinalization(
   }
 }
 
-export function checkpointReviewState(state: CoverageDocument) {
+export function checkpointReviewState(state: Record<string, unknown>) {
+  const surfaces = state.surfaces ?? [];
+  if (!Array.isArray(surfaces) || !surfaces.every(isRecord))
+    throw new SealedContractError(
+      "coverage.surfaces: expected an array of objects",
+    );
   return {
-    surfaces: (state.surfaces ?? []).map(({ riskArea, ...item }) => item),
+    surfaces: surfaces.map(({ riskArea, ...item }) => item),
     explicitExclusions: state.explicitExclusions ?? [],
     deferred: state.deferred ?? [],
     ...Object.fromEntries(

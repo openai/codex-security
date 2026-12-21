@@ -240,7 +240,7 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
     if (BigInt(observed) > published) return;
   }
 
-  let selected: Document | undefined;
+  let selected: (Document & { reviewState: Document }) | undefined;
   for (const name of names) {
     const { value, modified } = await saved("checkpoints/" + name);
     if (!("reviewState" in value)) {
@@ -254,17 +254,18 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
     )
       throw new Error("Invalid saved scan checkpoint.");
     if (modified > published) return;
-    if (name === head?.checkpoint) selected = value;
+    if (name === head?.checkpoint)
+      selected = { ...value, reviewState: value.reviewState };
   }
   if (!selected) return review;
   // Inline reviews omit recovery metadata such as the inventory strategy.
   // Compare the projected reviews but carry the full checkpoint into the append.
-  const original = selected.reviewState as CoverageDocument;
+  const original = selected.reviewState;
   selected.reviewState = checkpointReviewState(original);
   const current: Document = {
     scanId,
     findings,
-    reviewState: checkpointReviewState(review as CoverageDocument),
+    reviewState: checkpointReviewState(review),
   };
   for (const key of ["scope", "complete", "threatModel"])
     if (key in scan) current[key] = scan[key];

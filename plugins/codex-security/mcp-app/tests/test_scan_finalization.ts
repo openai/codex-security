@@ -24,11 +24,37 @@ import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { helpersPath, runHelper } from "./support/commands.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 
-const { prepareScanFinalization, writePreparedScanFinalization } =
-  await importPluginSource("src/scan-finalization.ts");
+const {
+  checkpointReviewState,
+  prepareScanFinalization,
+  writePreparedScanFinalization,
+} = await importPluginSource("src/scan-finalization.ts");
 const { readThreatModelExport } = await importSource("src/sealed-contract.ts");
 const linux = { skip: process.platform !== "linux" };
 const receipt = "artifacts/receipt.txt";
+
+test("checkpoint projection accepts partial reviews and rejects malformed surface rows", () => {
+  const defaults = { surfaces: [], deferred: [], explicitExclusions: [] };
+  assert.deepEqual(checkpointReviewState({}), defaults);
+  assert.deepEqual(checkpointReviewState({ surfaces: null }), defaults);
+  const review = {
+    surfaces: [
+      { id: "surface", riskArea: "internal", label: "Partial review" },
+    ],
+    openQuestions: ["Where?"],
+  };
+  assert.deepEqual(checkpointReviewState(review), {
+    ...defaults,
+    surfaces: [{ id: "surface", label: "Partial review" }],
+    openQuestions: review.openQuestions,
+  });
+  assert.equal(review.surfaces[0].riskArea, "internal");
+  for (const surfaces of ["bad", {}, [null], ["bad"], [1], [[]]])
+    assert.throws(
+      () => checkpointReviewState({ surfaces }),
+      /coverage.surfaces: expected an array of objects/,
+    );
+});
 
 async function fixture(t: TestContext, separate = false) {
   const temporary = createTemporaryDirectories(true);

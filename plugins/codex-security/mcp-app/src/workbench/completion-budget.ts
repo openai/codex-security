@@ -8,7 +8,6 @@ import { nonblank } from "../finding-evidence";
 import { asRecord, isRecord } from "../record";
 import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
-import type { CoverageDocument } from "../models";
 import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
@@ -256,9 +255,7 @@ export function budgetDraft(
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });
-  const reviewState = checkpointReviewState(
-    coverage as unknown as CoverageDocument,
-  );
+  const reviewState = checkpointReviewState(coverage);
   delete body.coverageRef;
   delete body.complete;
   const updated = {
