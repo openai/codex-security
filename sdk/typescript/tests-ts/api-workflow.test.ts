@@ -144,7 +144,9 @@ test.each(["model interruption", "lost receipt"] as const)(
 
     let original;
     if (lostReceipt) {
-      await expect(run("scan")).rejects.toBe(lostReply);
+      await expect(
+        run("scan", { telemetryContext: { operationId: "batch-1" } }),
+      ).rejects.toBe(lostReply);
       const interrupted = await new FindingWorkflow(
         workflowId,
         environment,

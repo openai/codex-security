@@ -243,6 +243,13 @@ function workbenchDatabasePath(environment: ProcessEnvironment): string {
 export async function savedCheckoutBoundaries(
   environment: ProcessEnvironment,
 ): Promise<SavedBoundaries | undefined> {
+  return readExistingSnapshot(environment, savedCheckouts);
+}
+
+async function readExistingSnapshot<T>(
+  environment: ProcessEnvironment,
+  select: (database: SnapshotDatabase) => T,
+): Promise<T | undefined> {
   const path = workbenchDatabasePath(environment);
   try {
     await access(path);
@@ -250,7 +257,7 @@ export async function savedCheckoutBoundaries(
     if (nodeErrorCode(error) === "ENOENT") return undefined;
     throw error;
   }
-  return readSnapshot(path, savedCheckouts);
+  return readSnapshot(path, select);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
@@ -270,7 +277,6 @@ export interface RegisteredScanAuthority {
   id: string;
   target_path: string;
   target_revision: string;
-  scan_dir: string;
   status: string;
   seal_manifest_digest: string | null;
   recipe: Record<string, unknown>;
@@ -283,34 +289,31 @@ export async function readRegisteredScanAuthority(
   signal?: AbortSignal,
 ): Promise<RegisteredScanAuthority | undefined> {
   signal?.throwIfAborted();
-  const path = workbenchDatabasePath(environment);
-  try {
-    await access(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  return readSnapshot(path, (database) => {
+  return readExistingSnapshot(environment, (database) => {
     const fields = [
       "id",
       "target_path",
       "target_revision",
-      "scan_dir",
       "status",
       "seal_manifest_digest",
       "recipe_json",
     ];
     const columns = tableColumns(database, "scans");
-    if (fields.some((field) => !columns.has(field))) return undefined;
-    const row = readRows<
-      Omit<RegisteredScanAuthority, "recipe"> & { recipe_json: string | null }
-    >(
+    if (!columns.has("scan_dir") || fields.some((field) => !columns.has(field)))
+      return undefined;
+    // JSON quoting keeps embedded NULs from truncating identity fields on Node 22.
+    const entries = fields.map((field) => `'${field}', ${field}`).join(", ");
+    const [row] = readRows<{ registration: string }>(
       database,
-      `SELECT ${fields.join(", ")} FROM scans WHERE scan_dir = ?`,
+      `SELECT json_object(${entries}) AS registration FROM scans WHERE scan_dir = ?`,
       scanDirectory,
-    )[0];
-    if (!row?.recipe_json) return undefined;
-    const { recipe_json, ...scan } = row;
+    );
+    if (!row) return undefined;
+    const { recipe_json, ...scan } = JSON.parse(row.registration) as Omit<
+      RegisteredScanAuthority,
+      "recipe"
+    > & { recipe_json: string | null };
+    if (!recipe_json) return undefined;
     const recipe: unknown = JSON.parse(recipe_json);
     return isRecord(recipe) ? { ...scan, recipe } : undefined;
   });

@@ -82,31 +82,26 @@ export function scanRequestDigest(
 ): string {
   // The retired interpreter no longer selects a runtime or changes the scan.
   const { pythonPath: _, ...current } = config;
-  const prepared = workflowOptions(options);
-  const documents = options.knowledgeBaseSnapshot?.documents;
+  const { target, outputDir, knowledgeBaseSnapshot } = options;
   return workflowDigest({
     config: current,
     options: {
-      ...prepared,
+      ...workflowOptions(options),
       telemetryContext: legacyTelemetryContext,
-      target:
-        repository !== undefined && Array.isArray(options.target)
-          ? {
-              paths: options.target.map((path) =>
-                resolveTargetPath(expandHome(path), repository),
-              ),
-            }
-          : prepared.target,
-      ...(documents === undefined
-        ? {}
-        : {
-            knowledgeBasePaths: undefined,
-            knowledgeBaseSnapshot: { documents },
-          }),
+      ...(repository !== undefined &&
+        Array.isArray(target) && {
+          target: {
+            paths: target.map((path) =>
+              resolveTargetPath(expandHome(path), repository),
+            ),
+          },
+        }),
+      ...(knowledgeBaseSnapshot && {
+        knowledgeBasePaths: undefined,
+        knowledgeBaseSnapshot: { documents: knowledgeBaseSnapshot.documents },
+      }),
       outputDir:
-        options.outputDir === undefined
-          ? undefined
-          : resolve(expandHome(options.outputDir)),
+        outputDir === undefined ? undefined : resolve(expandHome(outputDir)),
     },
   });
 }
@@ -169,23 +164,26 @@ export class FindingWorkflow {
     // Only reuse an older binding when this request reproduces its original digest.
     const { pythonPath, ...current } = config;
     const request = workflowOptions(options);
+    const { telemetryContext, ...inputs } = request;
     const saved =
-      (pythonPath !== undefined || options.knowledgeBaseSnapshot) &&
+      (pythonPath !== undefined ||
+        options.knowledgeBaseSnapshot ||
+        telemetryContext) &&
       (await this.get())?.scanRequestDigest;
-    const digest =
+    const matchesLegacy =
       saved &&
-      (saved === workflowDigest({ config, options: request }) ||
+      ([config, current].some(
+        (config) => saved === workflowDigest({ config, options: request }),
+      ) ||
         (options.knowledgeBaseSnapshot &&
           saved ===
-            scanRequestDigest(
-              config,
-              options,
-              undefined,
-              options.telemetryContext,
-            )))
+            scanRequestDigest(config, options, undefined, telemetryContext)));
+    return this.bind({
+      repositoryPath,
+      scanRequestDigest: matchesLegacy
         ? saved
-        : workflowDigest({ config: current, options: request });
-    return this.bind({ repositoryPath, scanRequestDigest: digest });
+        : workflowDigest({ config: current, options: inputs }),
+    });
   }
 
   begin(stage: WorkflowStage): Promise<WorkflowState> {
