@@ -22,10 +22,7 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
       },
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
       "node_modules/range": { version: "^1.2.3" },
-      "node_modules/a/node_modules/packed": {
-        version: "1.0.0",
-        inBundle: true,
-      },
+      "node_modules/a/node_modules/pkg": { version: "1.0.0", inBundle: true },
       "node_modules/pinned": {
         version: "1.0.0",
         inBundle: true,
