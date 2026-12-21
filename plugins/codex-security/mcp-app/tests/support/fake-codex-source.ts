@@ -62,6 +62,8 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { thread: { id: message.params.threadId, path: join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
         result = { config: { model: env.FAKE_CODEX_MODEL, default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        const daybreak = launch.argv.findLast(arg => arg.startsWith('daybreak='));
+        result.config.daybreak = daybreak ? daybreak === 'daybreak=true' : null;
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
       } else if (message.method === 'mcpServerStatus/list') {
@@ -122,8 +124,7 @@ if (stdin.includes('ARTIFACT_MCP_STARTUP_TIMEOUT')) {
   console.error('Request blocked by cyberPolicy.');
   process.exit(1);
 }
-const resumeIndex = process.argv.indexOf('resume');
-const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
+const threadId = process.argv.includes('resume') ? process.argv.at(-1) : 'fixture-thread-id';
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
 if (stdin.includes('STREAM_EVENTS')) for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
 if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
