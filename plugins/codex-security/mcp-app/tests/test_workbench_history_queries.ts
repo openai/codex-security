@@ -709,8 +709,8 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   const [before, after, third] = ids;
   for (const [id, scan, level] of [
     ["a1", before, "low"],
-    ["a2", before, "high"],
-    ["b1", after, "future"],
+    ["a2", before, "critical"],
+    ["b1", after, "low"],
     ["b2", after, "high"],
     ["c1", third, "low"],
     ["c2", third, "high"],
@@ -781,13 +781,19 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   assert.equal(unlinked.summary.new, 1);
   assert.equal(unlinked.summary.not_observed, 1);
   db.prepare(
-    "INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at) VALUES('a1','closed','already_fixed',?)",
-  ).run(now);
+    `INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at)
+     VALUES('a1','closed','already_fixed',?),('b1','closed','false_positive',?)`,
+  ).run(now, now);
   linkAfter("b1", "c1");
   const linked = compare();
   assert.equal(linked.summary.reopened, 1);
-  assert.deepEqual(linked.findings[0].beforeOccurrenceIds, ["a1", "a2"]);
-  assert.deepEqual(linked.findings[0].afterOccurrenceIds, ["b1", "b2"]);
+  // The most severe current occurrence supplies both the identity and triage.
+  const [row] = linked.findings;
+  assert.equal(row.findingId, "b2");
+  assert.equal(row.severity, "high");
+  assert.deepEqual(row.triage, { status: "open", closeReason: null });
+  assert.deepEqual(row.beforeOccurrenceIds, ["a1", "a2"]);
+  assert.deepEqual(row.afterOccurrenceIds, ["b1", "b2"]);
   assert.equal(linked.related, undefined);
   db.exec(
     "DELETE FROM scan_comparison_matches WHERE before_occurrence_id='b1' AND after_occurrence_id='c1'",
