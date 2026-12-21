@@ -473,7 +473,7 @@ import {
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard, wrapActivity } from "./scan-dashboard.js";
-import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import { fitCell, fitLine } from "./terminal-columns.js";
 import {
   TerminalErrorListener,
   type TerminalStream,
@@ -881,19 +881,6 @@ function publicationScanAge(timestamp: string, now: number): string {
   return "just now";
 }
 
-function fitProgressLine(line: string, width: number): string {
-  const plain = stripVTControlCharacters(line);
-  let ellipsisIndex = 0;
-  let used = 0;
-  for (const { index, segment } of graphemes.segment(plain)) {
-    used += stringWidth(segment);
-    if (used > width)
-      return width > 0 ? `${plain.slice(0, ellipsisIndex)}…` : "";
-    if (used < width) ellipsisIndex = index + segment.length;
-  }
-  return line;
-}
-
 function publicationIssueUrl(value: string | undefined): string | undefined {
   if (
     value === undefined ||
@@ -976,9 +963,7 @@ function renderImportedFindings(
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
       if (message && message !== evidence.title)
-        lines.push(
-          fitProgressLine(`  Message: ${diagnosticValue(message)}`, width),
-        );
+        lines.push(fitLine(`  Message: ${diagnosticValue(message)}`, width));
     }
     const scanner = evidence.details?.scanner_origin?.trim();
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
@@ -1198,10 +1183,7 @@ function publicationProgress(
   function write(message: string, compact = false) {
     const sanitized = diagnosticValue(message);
     const visible = compact
-      ? fitProgressLine(
-          sanitized,
-          Math.max(24, Math.min(stream.columns ?? 120, 160)),
-        )
+      ? fitLine(sanitized, Math.max(24, Math.min(stream.columns ?? 120, 160)))
       : sanitized;
     stream.write(`${visible}\n`);
   }
@@ -16448,10 +16430,10 @@ export class Progress {
       prefix =
         rewind +
         "\u001B[J" +
-        rows.map((row) => fitProgressLine(row, width) + "\n").join("");
+        rows.map((row) => fitLine(row, width) + "\n").join("");
       this.#detailRows = rows.length;
     }
-    this.#stream.write(prefix + fitProgressLine(this.#line(message), width));
+    this.#stream.write(prefix + fitLine(this.#line(message), width));
     this.#timerLineActive = true;
   }
 }

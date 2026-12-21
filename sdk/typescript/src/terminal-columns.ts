@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 
 export const graphemes = new Intl.Segmenter();
@@ -7,12 +8,17 @@ export function fitLine(
   width: number,
   overflowMarker: "" | "…" = "…",
 ): string {
-  if (overflowMarker && stringWidth(text) <= width) return text;
+  const plain = stripVTControlCharacters(text);
+  if (plain.length <= width && stringWidth(plain) <= width) return text;
+  // Keep the original styling on an exact fit. Reserve the marker only for overflow.
   const available = width - overflowMarker.length;
+  let end = 0;
   let columns = 0;
-  for (const { segment, index } of graphemes.segment(text)) {
+  for (const { segment, index } of graphemes.segment(plain)) {
     columns += stringWidth(segment);
-    if (columns > available) return text.slice(0, index) + overflowMarker;
+    if (columns > width)
+      return width > 0 ? plain.slice(0, end) + overflowMarker : "";
+    if (columns <= available) end = index + segment.length;
   }
   return text;
 }
