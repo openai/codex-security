@@ -37,9 +37,15 @@ export type ImportedFinding = Pick<
   };
 
 let schema: FindingSchema | undefined;
-let importedValidator: ValidateFunction<ImportedFinding> | undefined;
-let validator: ValidateFunction<Finding> | undefined;
-let serviceValidator: ValidateFunction<Finding> | undefined;
+
+// Read the bundled schema and compile each variant only when first used.
+function findingValidator<T>(getSchema: () => FindingSchema) {
+  let validate: ValidateFunction<T> | undefined;
+  return z.custom<T>((value) => {
+    validate ??= new Ajv2020({ strict: false }).compile<T>(getSchema());
+    return validate(value);
+  });
+}
 
 export function findingSchema(): FindingSchema {
   if (schema) return schema;
@@ -70,18 +76,9 @@ function serviceFindingSchema() {
   };
 }
 
-export function isServiceFinding(value: unknown): value is Finding {
-  serviceValidator ??= new Ajv2020({ strict: false }).compile<Finding>(
-    serviceFindingSchema(),
-  );
-  return serviceValidator(value);
-}
-
+const nativeFinding = findingValidator<Finding>(findingSchema);
 export function requireFinding(value: unknown): Finding {
-  validator ??= new Ajv2020({ strict: false }).compile<Finding>(
-    findingSchema(),
-  );
-  if (!validator(value))
+  if (!nativeFinding.validate(value))
     throw new Error(
       "Record must satisfy the Finding schema, including provenance.",
     );
@@ -103,11 +100,11 @@ export function importedFindingSchema(): FindingSchema {
   };
 }
 
+const importedFinding = findingValidator<ImportedFinding>(
+  importedFindingSchema,
+);
 export function requireImportedFinding(value: unknown): ImportedFinding {
-  importedValidator ??= new Ajv2020({ strict: false }).compile<ImportedFinding>(
-    importedFindingSchema(),
-  );
-  if (!importedValidator(value))
+  if (!importedFinding.validate(value))
     throw new Error(
       "Record must satisfy the imported finding schema, including source provenance.",
     );
@@ -119,23 +116,19 @@ export function findingIdMap<T>(schema: z.ZodType<T, T>) {
   return z.custom<Record<string, T>>(
     (value) =>
       isRecord(value) &&
-      Object.values(value).every((item) => schema.safeParse(item).success),
+      Object.values(value).every((item) => schema.validate(item)),
   );
 }
 
 // Historical local bodies can omit fields. Validate the fields that are present
 // without rewriting the evidence or requiring the complete service contract.
 export type StoredFinding = Pick<Finding, "findingId"> & Partial<Finding>;
-let storedValidator: ValidateFunction<StoredFinding> | undefined;
-export const storedBody = z.custom<StoredFinding>((value) => {
-  storedValidator ??= new Ajv2020({ strict: false }).compile<StoredFinding>({
-    ...serviceFindingSchema(),
-    required: ["findingId"],
-  });
-  return storedValidator(value);
-});
+export const storedBody = findingValidator<StoredFinding>(() => ({
+  ...serviceFindingSchema(),
+  required: ["findingId"],
+}));
 
-export const serviceFinding = z.custom<Finding>(isServiceFinding);
+export const serviceFinding = findingValidator<Finding>(serviceFindingSchema);
 export const serviceNeighborhood = z.object({
   finding: serviceFinding,
   potentialDuplicates: z.array(serviceFinding),
