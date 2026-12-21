@@ -1190,6 +1190,25 @@ describe("publish scan", () => {
     expect(JSON.parse(stdout.text())).toEqual(publicationResult());
   });
 
+  test("uses the default Linear team only when --linear-team is omitted", async () => {
+    const { runCli, stderr } = createCliTest(main);
+    const deps = dependencies({
+      environment: { CODEX_SECURITY_LINEAR_TEAM: "default-team" },
+    });
+    const publish = mock(async () => publicationResult());
+    deps.publishScan = publish;
+    const args = ["publish", "scan", "completed-scan", "--to", "linear"];
+    expect(await runCli([...args, "--linear-team", "   "], deps)).toBe(2);
+    expect(stderr.text()).toContain("--linear-team");
+    expect(publish).not.toHaveBeenCalled();
+
+    expect(await runCli(args, deps)).toBe(0);
+    expect(publish).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ teamId: "default-team" }),
+    );
+  });
+
   test("requires an interactive terminal when no scan directory is supplied", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
 

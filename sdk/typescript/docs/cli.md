@@ -2783,8 +2783,9 @@ Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
-`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. `--dry-run`
-previews titles offline; `--json` returns structured output.
+`CODEX_SECURITY_LINEAR_TEAM` and `CODEX_SECURITY_LINEAR_PROJECT`. Omit a flag
+to use its environment default. Blank team or project IDs are rejected.
+`--dry-run` previews titles offline. `--json` returns structured output.
 
 Sign in to Codex and connect Linear, or set `CODEX_SECURITY_LINEAR_API_KEY` to
 use its API directly. Direct API publication leaves issues unassigned unless
