@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Finding } from "../src/models.js";
+import type { CompletionBinding } from "../src/scan-finalization.js";
 import {
   importPluginSource,
   importSource,
@@ -250,7 +251,7 @@ test(
         revision: "b".repeat(40),
       },
       scope: { includePaths: ["src"], excludePaths: ["src/deps"] },
-    };
+    } satisfies CompletionBinding;
     {
       const path = join(directory, "findings.json");
       const rows = ["outside.js/child", "src/app.js", "src/deps/v.js"].map(
@@ -325,7 +326,7 @@ const stopped = {
       revision: "b".repeat(40),
     },
     scope: { includePaths: ["."], excludePaths: [] },
-  },
+  } satisfies CompletionBinding,
 };
 
 async function draftFindings(directory: string, rows: unknown[]) {

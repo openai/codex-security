@@ -22,9 +22,9 @@ import {
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { receiptChecker } from "../coverage-publication";
-import type { FindingsDocument, ScanManifest } from "../models";
+import type { FindingsDocument } from "../models";
 import { isRecord } from "../record";
-import type { FindingScope } from "../scan-finalization";
+import type { CompletionBinding, FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
@@ -733,18 +733,13 @@ function reconcileSurfaces(
 export async function captureSavedResults(
   dir: string,
   scanId: string,
-  binding: Fields,
+  binding: CompletionBinding,
   workers: SavedWorker[],
   warnings: string[],
   options: RecoveryOptions,
 ) {
-  const scope = isRecord(binding.scope) ? binding.scope : {};
-  const includePaths = Array.isArray(scope.includePaths)
-    ? scope.includePaths
-    : ["."];
-  const excludePaths = Array.isArray(scope.excludePaths)
-    ? scope.excludePaths
-    : [];
+  const { scope } = binding;
+  const { includePaths, excludePaths } = scope;
   const {
     frozenSourceDigests,
     checkpointHeads = {},
@@ -771,7 +766,7 @@ export async function captureSavedResults(
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings } as FindingsDocument;
     const skipped = await recoverUnsealedFindings(
-      { id: scanId, target: binding.target, scope } as ScanManifest["scan"],
+      { id: scanId, target: binding.target, scope },
       draft,
       dir,
       warnings,
@@ -958,7 +953,7 @@ export async function captureSavedResults(
         scanRoot: dir,
         scanId,
         mode: scanMode,
-        status: typeof binding.status === "string" ? binding.status : undefined,
+        status: binding.status,
         recoverParentFindings:
           !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",

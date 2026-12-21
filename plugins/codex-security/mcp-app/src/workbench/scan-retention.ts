@@ -350,7 +350,7 @@ export async function prepareRetention(
       .get(id)
       ? "interrupted"
       : options.outcome;
-  const binding = {
+  const binding: CompletionBinding = {
     ...workbenchCompletionBinding(
       scan,
       completedAt,
@@ -390,7 +390,9 @@ export async function prepareRetention(
     if (!completed && (sealed.status !== outcome || !retained)) return;
     const existing = await prepareScanFinalization(dir, {
       expectedCoverageMode: binding.coverageMode,
-      completionBinding: { ...binding, status: sealed.status },
+      completionBinding: completed
+        ? { ...binding, status: "completed" }
+        : binding,
       findingScope,
     });
     if (!existing?.wasSealed) return;

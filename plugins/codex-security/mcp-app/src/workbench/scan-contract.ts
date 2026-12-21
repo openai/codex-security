@@ -2,6 +2,7 @@ import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
+import type { TargetKind } from "../models";
 import { isRecord } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
@@ -19,7 +20,7 @@ export function storedDiffTarget(row: Row) {
   };
 }
 
-function allowedKinds(scan: Row) {
+function allowedKinds(scan: Row): TargetKind[] {
   if (scan.mode === "diff") return ["git_diff"];
   if (scan.target_revision === "unversioned") return ["directory_snapshot"];
   if (scan.target_snapshot_digest === null)

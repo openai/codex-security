@@ -60,7 +60,7 @@ export type FindingScope =
   | ReadonlySet<string>;
 export interface FinalizationOptions {
   expectedCoverageMode?: string;
-  completionBinding?: Record<string, unknown>;
+  completionBinding?: CompletionBinding;
   recoverUnsealed?: boolean;
   requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
@@ -73,15 +73,22 @@ export type PreparedScanFinalization = NonNullable<
   Awaited<ReturnType<typeof prepareScanFinalization>>
 >;
 
-type Binding = {
-  scanId: string;
+export type CompletionBinding = Pick<
+  Scan,
+  "startedAt" | "completedAt" | "producer" | "scope"
+> & {
+  scanId: Scan["id"];
   status?: Scan["status"];
-  producer: Scan["producer"];
-  startedAt: string;
-  completedAt: string;
   allowedTargetKinds: Scan["target"]["kind"][];
-  target: Partial<Scan["target"]>;
-  scope: Scan["scope"];
+  target: Pick<
+    Scan["target"],
+    | "targetId"
+    | "displayName"
+    | "revision"
+    | "baseRevision"
+    | "headRevision"
+    | "snapshotDigest"
+  >;
   coverageMode: CoverageDocument["mode"];
 };
 
@@ -90,7 +97,7 @@ const findingsFile = "findings.json";
 const coverageFile = "coverage.json";
 const portfolio = "hardening/hardening.md";
 
-function populateManifest(manifest: ScanManifest, binding?: Binding) {
+function populateManifest(manifest: ScanManifest, binding?: CompletionBinding) {
   manifest.documentType = "codex-security.scan-manifest";
   manifest.schemaVersion = "1.0";
   const scan = manifest.scan;
@@ -140,7 +147,7 @@ function populateManifest(manifest: ScanManifest, binding?: Binding) {
 function verifyBinding(
   scan: Scan,
   coverage: CoverageDocument,
-  binding: Binding,
+  binding: CompletionBinding,
 ) {
   const expected = {
     id: binding.scanId,
@@ -174,7 +181,7 @@ function populateArtifactEnvelope(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   findings.documentType = "codex-security.findings";
   findings.schemaVersion = "1.0";
@@ -193,10 +200,9 @@ export function bindScanDraft(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  completionBinding: Record<string, unknown>,
+  binding: CompletionBinding,
 ) {
   const { scan } = manifest;
-  const binding = completionBinding as Binding;
   if (manifestIsSealed(scan) || !Array.isArray(findings.findings))
     throw new SealedContractError(
       "Expected an unsealed manifest and a findings array.",
@@ -226,7 +232,7 @@ function populateDocuments(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   delete coverage.completeness;
   populateArtifactEnvelope(scan, findings, coverage, binding);
@@ -395,7 +401,7 @@ export async function prepareScanFinalization(
       throw new SealedContractError("manifest.scan: expected an object.");
     const wasSealed = manifestIsSealed(scan);
     if (wasSealed && draft) return;
-    const binding = options.completionBinding as Binding | undefined;
+    const binding = options.completionBinding;
     if (!wasSealed) {
       if (
         !draft &&

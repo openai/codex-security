@@ -927,7 +927,10 @@ function validateSourceRange(
 }
 
 export function validateFindingRows(
-  scan: ScanManifest["scan"],
+  scan: {
+    id: string;
+    target: Pick<ScanManifest["scan"]["target"], "targetId">;
+  },
   rows: FindingsDocument["findings"],
   profile: AdmissionProfile,
 ) {
