@@ -368,7 +368,7 @@ export function observeDrafts(
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
-  const interrupted = new Set<string>();
+  const interruptedAttempts = new Map<string, string[]>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -420,12 +420,13 @@ export function observeDrafts(
             continue;
           if (!reducer && name === "result.json") {
             if (
-              location === owner &&
-              unfinished &&
+              (location !== owner || unfinished) &&
               !previous?.frozenSourceDigests[path] &&
               truncatedWorkerResult(file.data)
             ) {
-              interrupted.add(owner);
+              const attempts = interruptedAttempts.get(owner);
+              if (attempts) attempts.push(location);
+              else interruptedAttempts.set(owner, [location]);
               continue;
             }
             if (names.length && error instanceof SyntaxError) continue;
@@ -501,7 +502,7 @@ export function observeDrafts(
     return {
       ...files,
       heads,
-      interrupted,
+      interruptedAttempts,
       canonicalFiles,
       identity: root.verify(),
     };
@@ -959,7 +960,8 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
-    if (before.interrupted.has(path))
+    const interrupted = before.interruptedAttempts.get(path) ?? [];
+    for (const path of interrupted)
       warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
     const checkDecisions = id
       ? stopped && scanMode === "deep"
@@ -976,7 +978,7 @@ export async function captureSavedResults(
         recoverParentFindings:
           !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
-        skipWorkerResult: before.interrupted.has(path),
+        skipWorkerResult: interrupted.includes(path),
         workerWarnings:
           id && stopped && scanMode === "deep" ? warnings : undefined,
         includePaths,
