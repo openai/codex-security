@@ -534,10 +534,16 @@ async function executeHosted(
       fail("The saved investigation is missing its stack packet.")
     );
   }
-  const { packet, batchCount } = store.read(() => ({
-    packet: readPacket(),
-    batchCount: store.size("observation-batch"),
-  }));
+  const { packet, batchCount, captureSources } = store.read(() => {
+    const packet = readPacket();
+    return {
+      packet,
+      batchCount: store.size("observation-batch"),
+      captureSources: packet.stacks.captures.map((_, index) =>
+        store.get("capture-source", String(index)),
+      ),
+    };
+  });
   const triggerAnalysis =
     context.triggerAnalysis ?? store.get("investigation", "triggers");
   const indexed = indexStackPacket({
@@ -547,7 +553,7 @@ async function executeHosted(
   const records = new Map(store.values("evidence").map((r) => [r.sha256, r]));
   const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
-    const source = store.get("capture-source", String(item.captureIndex));
+    const source = captureSources[item.captureIndex];
     const receiptId = dependencyRecordHash([
       source?.key ?? packet.inputDigest,
       item.id,

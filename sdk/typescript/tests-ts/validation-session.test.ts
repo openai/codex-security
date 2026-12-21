@@ -444,7 +444,11 @@ test("hosted assessments cite their own observations even when submitted in reve
   ];
   const { graph } = await run(init);
   expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
+  using read = spyOn(DependencyAttemptStore.prototype, "get");
   const { observations } = await run(["next"]);
+  expect(read.mock.calls.filter(([kind]) => kind === "capture-source")).toEqual(
+    [["capture-source", "0"]],
+  );
   expect(observations).toMatchObject(
     [2, 3].map((line) => ({
       leads: [{ sinkId: "decode", rawIndex: 0, caller: { path, line } }],
