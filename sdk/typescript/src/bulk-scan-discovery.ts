@@ -397,7 +397,11 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
           theme:
             header === undefined
               ? undefined
-              : { style: { searchTerm: (term) => `${term}\n  ${header}` } },
+              : {
+                  style: {
+                    searchTerm: (term: string) => `${term}\n  ${header}`,
+                  },
+                },
           source: (term) => {
             const query = term?.toLowerCase() ?? "";
             return options
