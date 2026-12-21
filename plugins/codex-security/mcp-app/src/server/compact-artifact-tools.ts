@@ -1,5 +1,7 @@
 import { toolsFor, type ToolRegistry } from "./tool-annotations.js";
 import { AsyncLock } from "../async-lock.js";
+import { withScanDraftLock } from "../workbench/completion-lock.js";
+import { statePath } from "../workbench/state-path.js";
 import { readCompletedValidation } from "../validation-provider.js";
 import type {
   McpServer,
@@ -174,12 +176,25 @@ export function registerCompactArtifactTools(
     compact((input, extra) =>
       draftWrites.run(async () => {
         extra.signal.throwIfAborted();
-        const saved = await recordCodexSecurityScanDraftViaWorkbench(
-          await scanContext(input, options, "draft", extra),
-          input,
-          options.runWorkbench,
-          extra.signal,
-        );
+        const context = await scanContext(input, options, "draft", extra);
+        const save = () =>
+          recordCodexSecurityScanDraftViaWorkbench(
+            context,
+            input,
+            options.runWorkbench,
+            extra.signal,
+          );
+        // Other servers can write this scan too. Serialize Standard drafts
+        // before resolving tasks against the previous checkpoint.
+        const saved =
+          context.mode === "standard"
+            ? await withScanDraftLock(
+                statePath(options.pluginRoot).stateDirectory,
+                context.scanId,
+                save,
+                extra.signal,
+              )
+            : await save();
         return scanDraftToolResponse(saved, input);
       }, input.scanId),
     ),
