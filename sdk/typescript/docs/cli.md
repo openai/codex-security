@@ -4014,6 +4014,11 @@ credentials out of the patch subprocess. URLs must match the selected workspace.
 finding IDs, `--scan`, and the Linear issue/project selectors above. Explicitly
 filter for completed Linear issues to check a finished backlog.
 
+Each saved ID you supply must match an open finding that meets any
+`--severity` threshold. Otherwise the command exits with code 2 before
+verification starts. With `--scan` alone or a severity filter and no IDs,
+an empty selection succeeds without running a check.
+
 The CLI selects findings from the workbench and loads their evidence from the
 saved scan artifacts. It measures the verification request with that evidence
 included. Large selections use multiple requests without splitting or further
