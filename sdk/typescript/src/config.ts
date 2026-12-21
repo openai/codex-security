@@ -1,10 +1,17 @@
+import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { parse, stringify, TomlError } from "smol-toml";
+import {
+  parse,
+  stringify,
+  TomlError,
+  type TomlValue,
+  type TomlTable,
+} from "smol-toml";
 import { z } from "zod";
 import {
   CodexSecurityError,
@@ -17,6 +24,17 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
 export interface JsonObject {
   [key: string]: JsonValue;
+}
+
+// A managed TOML file can contain both native values and SDK overrides.
+export type NativeCodexConfig = Record<string, TomlValue | JsonValue>;
+
+export function jsonCodexConfig(value: unknown): JsonObject {
+  if (!isConfigTable(value))
+    throw new ConfigurationError(
+      "Codex settings used by the SDK must contain JSON-compatible values.",
+    );
+  return value;
 }
 
 export interface CodexSecurityConfig {
@@ -105,9 +123,9 @@ export const CODEX_AUTH_CONFIG_KEYS = [
 ] as const;
 
 /** Report the parser reason and location for Codex settings. */
-export function parseCodexSettings(contents: string): JsonObject {
+export function parseCodexSettings(contents: string): TomlTable {
   try {
-    return parse(contents, { integersAsBigInt: "asNeeded" }) as JsonObject;
+    return parse(contents, { integersAsBigInt: "asNeeded" });
   } catch (error) {
     if (!(error instanceof TomlError)) throw error;
     const reason = error.message.slice(0, -error.codeblock.length - 2);
@@ -126,28 +144,28 @@ export async function readCodexAuthConfig(
   required = false,
 ): Promise<JsonObject> {
   const path = join(home, "config.toml");
-  let config: JsonObject;
+  let config: TomlTable;
   try {
-    // Match native login. For scans, bad bytes in comments must not discard auth restrictions.
-    const settings = required
-      ? await readUtf8File(path)
-      : await readFile(path, "utf8");
-    config = parse(settings, { integersAsBigInt: "asNeeded" }) as JsonObject;
+    // Login requires UTF-8. A bad byte in a comment must not drop scan restrictions.
+    config = parseCodexSettings(
+      required ? await readUtf8File(path) : await readFile(path, "utf8"),
+    );
   } catch (error) {
-    if (!required || (error as NodeJS.ErrnoException).code === "ENOENT")
-      return {};
+    if (!required || nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
-      `Could not read Codex sign-in settings from ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not read Codex sign-in settings from ${path}: ${errorMessage(error)}`,
       { cause: error },
     );
   }
   return codexAuthConfig(config);
 }
 
-export function codexAuthConfig(config: JsonObject): JsonObject {
-  return Object.fromEntries(
-    CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
-      config[key] === undefined ? [] : [[key, config[key]]],
+export function codexAuthConfig(config: NativeCodexConfig): JsonObject {
+  return jsonCodexConfig(
+    Object.fromEntries(
+      CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
+        config[key] === undefined ? [] : [[key, config[key]]],
+      ),
     ),
   );
 }
@@ -570,7 +588,9 @@ function expandProviderSettings(settings: JsonObject): JsonObject {
 }
 
 export function resolveCodexProfile(config: JsonObject): JsonObject {
-  const normalized = parse(serializeCodexConfig(config)) as JsonObject;
+  const normalized = jsonCodexConfig(
+    parseCodexSettings(serializeCodexConfig(config)),
+  );
   const selected = selectedScanProfile(normalized) ?? {};
   normalizeCyberSettings(normalized);
   normalizeCyberSettings(selected);
@@ -616,9 +636,11 @@ export async function readCodexFileProfile(
   let nativeProfile: JsonObject;
   try {
     const path = join(profileHome, `${profileName}.config.toml`);
-    nativeProfile = parse(await readUtf8File(path)) as JsonObject;
+    nativeProfile = jsonCodexConfig(
+      parse(await readUtf8File(path), { integersAsBigInt: "asNeeded" }),
+    );
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
       error instanceof CodexSecurityError
         ? error.message
@@ -772,7 +794,7 @@ export function normalizeLegacyWindowsSandboxOverride(
   };
 }
 
-function containsNullArrayElement(value: JsonValue): boolean {
+function containsNullArrayElement(value: unknown): boolean {
   if (Array.isArray(value))
     return value.some(
       (item) => item === null || containsNullArrayElement(item),
@@ -780,7 +802,7 @@ function containsNullArrayElement(value: JsonValue): boolean {
   return isObject(value) && Object.values(value).some(containsNullArrayElement);
 }
 
-function serializeCodexConfig(config: JsonObject): string {
+function serializeCodexConfig(config: NativeCodexConfig): string {
   try {
     return stringify(config);
   } catch (error) {
@@ -794,7 +816,7 @@ function serializeCodexConfig(config: JsonObject): string {
 
 export async function writeCodexConfig(
   path: string,
-  config: JsonObject,
+  config: NativeCodexConfig,
 ): Promise<void> {
   await writePrivateConfig(path, serializeCodexConfig(config));
 }
@@ -970,7 +992,9 @@ export function deepMerge(base: JsonObject, overrides: JsonObject): JsonObject {
   return base;
 }
 
-function isObject(value: unknown): value is Record<string, JsonValue> {
+function isObject(value: JsonValue | undefined): value is JsonObject;
+function isObject(value: unknown): value is Record<string, unknown>;
+function isObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -979,4 +1003,23 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
 }
 
 /** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
-export { isObject as isConfigTable };
+export function isTomlTable(value: TomlValue | undefined): value is TomlTable {
+  return isObject(value);
+}
+
+/** Check the original entries, including literal keys that Zod records omit. */
+export function isJsonSetting(value: unknown): value is JsonValue {
+  if (Array.isArray(value)) return value.every(isJsonSetting);
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    Number.isFinite(value) ||
+    isConfigTable(value)
+  );
+}
+
+/** @internal Validate unknown settings when forwarding a JSON table. */
+export function isConfigTable(value: unknown): value is JsonObject {
+  return isObject(value) && Object.values(value).every(isJsonSetting);
+}

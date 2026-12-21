@@ -1,4 +1,4 @@
-import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+import { stringify as stringifyToml } from "smol-toml";
 import {
   scanAuthentication,
   selectedScanEnvironment,
@@ -8,6 +8,9 @@ import {
 import { environmentEntry } from "./auth.js";
 import {
   deepMerge,
+  parseCodexSettings,
+  jsonCodexConfig,
+  isConfigTable,
   EXTERNAL_CODEX_PROVIDERS,
   isExternalModelProvider,
   modelProviderConfigOverride,
@@ -27,19 +30,24 @@ export function resolveSkillAuthentication(
   processEnvironment: NodeJS.ProcessEnv,
   ambientConfig: JsonObject,
 ) {
-  const overrides = parseToml(
-    stringifyToml(options.codexOverrides ?? {}),
-  ) as JsonObject;
+  const overrides = jsonCodexConfig(
+    parseCodexSettings(stringifyToml(options.codexOverrides ?? {})),
+  );
   const config = deepMerge(structuredClone(ambientConfig), overrides);
   const provider = options.modelProvider ?? scanModelProvider(config);
   // Native Codex ignores configured tables for these built-in providers.
-  const providerConfiguration =
-    typeof provider === "string" &&
-    !["openai", "ollama", "lmstudio"].includes(provider)
-      ? (config["model_providers"] as Record<string, JsonObject> | undefined)?.[
-          provider
-        ]
-      : undefined;
+  function selectedProvider(settings: JsonObject) {
+    const providers = settings["model_providers"];
+    if (
+      typeof provider !== "string" ||
+      ["openai", "ollama", "lmstudio"].includes(provider) ||
+      !isConfigTable(providers)
+    )
+      return;
+    const entry = providers[provider];
+    return isConfigTable(entry) ? entry : undefined;
+  }
+  const providerConfiguration = selectedProvider(config);
   const providerEnvKey =
     typeof providerConfiguration?.["env_key"] === "string"
       ? providerConfiguration["env_key"]
@@ -106,14 +114,10 @@ export function resolveSkillAuthentication(
     }
     // Native provider keys take precedence over stored authentication.
     // Apply explicit ChatGPT selection to the home and CLI configuration.
-    const providerOverrides =
-      typeof provider === "string"
-        ? (
-            overrides["model_providers"] as
-              Record<string, JsonObject> | undefined
-          )?.[provider]
-        : undefined;
-    for (const selectedConfig of [providerConfiguration, providerOverrides]) {
+    for (const selectedConfig of [
+      providerConfiguration,
+      selectedProvider(overrides),
+    ]) {
       if (selectedConfig === undefined) continue;
       delete selectedConfig["env_key"];
       delete selectedConfig["experimental_bearer_token"];

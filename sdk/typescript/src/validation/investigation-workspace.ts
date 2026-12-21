@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { planSchema } from "./record-schemas.js";
 import { createDependencySourceWorkTools } from "./analyzers/repository/source-worklist.js";
 import type { DependencyAttemptStore } from "./attempt-store.js";
 import type { DependencyEvidenceRecord } from "./evidence-sources.js";
@@ -14,24 +15,18 @@ import {
   type InvestigationTools,
 } from "./investigation-session.js";
 
-export const planSchema = z.strictObject({
-  explanation: z.string().optional(),
-  plan: z.array(
-    z.strictObject({
-      step: z.string().trim().min(1),
-      status: z.enum(["pending", "in_progress", "completed"]),
-    }),
-  ),
-});
-
 // Each process has a local view. Catch up before queries and serialize
 // validation plus append, so competing assignments see the same prior work.
-function journal(store: DependencyAttemptStore, kind: string) {
+function journal<E>(
+  store: DependencyAttemptStore,
+  get: (id: string) => E | undefined,
+  set: (id: string, entry: E) => void,
+) {
   let cursor = 0;
-  return <E, R>(apply: (entry: E) => R, entry?: E): R | undefined => {
+  return <R>(apply: (entry: E) => R, entry?: E): R | undefined => {
     function sync() {
       for (;;) {
-        const next = store.get<E>(kind, String(cursor));
+        const next = get(String(cursor));
         if (next === undefined) break;
         apply(next);
         cursor++;
@@ -44,10 +39,10 @@ function journal(store: DependencyAttemptStore, kind: string) {
     let result: R | undefined;
     store.transaction(() => {
       sync();
-      store.set(kind, String(cursor), entry);
+      set(String(cursor), entry);
       // Use the stored JSON on the first application too. Some graph keys
       // include serialized receipt selections and native match objects.
-      result = apply(store.get<E>(kind, String(cursor))!);
+      result = apply(get(String(cursor))!);
       cursor++;
     });
     return result;
@@ -67,11 +62,21 @@ export function createInvestigationWorkspace(options: {
   ) => void;
 }) {
   const { store, signal, getRecord } = options;
-  const work = createDependencySourceWorkTools(journal(store, "source-work"));
+  const work = createDependencySourceWorkTools(
+    journal(
+      store,
+      (id) => store.get("source-work", id),
+      (id, entry) => store.set("source-work", id, entry),
+    ),
+  );
   const notes = createInvestigationNotes(options);
   let graph: ReturnType<typeof openInvestigationGraph> | undefined;
   async function loadGraph() {
-    const changes = journal(store, "graph-change");
+    const changes = journal(
+      store,
+      (id) => store.get("graph-change", id),
+      (id, entry) => store.set("graph-change", id, entry),
+    );
     let seeding = true;
     const g = await openInvestigationGraph(options, true, {
       productionDiscovery: false,
@@ -108,7 +113,7 @@ export function createInvestigationWorkspace(options: {
     },
     coverage: () =>
       store.read(() => ({
-        plan: store.get<z.infer<typeof planSchema>>("plan", "active") ?? null,
+        plan: store.get("plan", "active") ?? null,
         sourceWork: work.query({}),
         limitations: work.coverage.limitations(),
       })),
@@ -121,7 +126,7 @@ export function createInvestigationWorkspace(options: {
             // Looking up existing evidence during review must leave the draft unchanged.
             if (search.tool === "query-graph") return;
             store.transaction(() => {
-              if (store.get("investigation", "final")) return;
+              if (store.has("investigation", "final")) return;
               store.set("search", String(store.size("search")), search);
             });
           },

@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
+import { prepareLoginConfig, readNativeCodexHomeConfig } from "../src/auth.js";
 import { scanRuntimeCodexConfig } from "../src/api.js";
 import {
   type JsonObject,
@@ -14,6 +15,8 @@ import {
   quoteTomlString,
   modelProviderConfigOverride,
   resolveCodexProfile,
+  parseCodexSettings,
+  readCodexAuthConfig,
   resolveCommandAuthConfig,
   scanPricingContext,
   scanModelConfiguration,
@@ -27,6 +30,7 @@ import {
 } from "../src/index.js";
 import {
   prepareCodexSecurityCredentialHome,
+  preserveCredentialHomeSettings,
   prepareOutputDir,
   requireSecureCredentialHome,
 } from "../src/runtime.js";
@@ -322,6 +326,33 @@ describe("Codex configuration", () => {
     expect(await mergedCodexConfig({}, home, "scan")).toMatchObject({
       forced_chatgpt_workspace_id: "example",
     });
+  });
+
+  test("native rewrites preserve dates and all integer digits outside sign-in settings", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    const original =
+      'cli_auth_credentials_store = "file"\n[unknown]\ndate = 2026-04-05\nsize = 9223372036854775807';
+    await writeFile(path, original);
+    expect(await readCodexAuthConfig(home)).toEqual({
+      cli_auth_credentials_store: "file",
+    });
+    await prepareLoginConfig(home, { forced_login_method: "chatgpt" });
+    const raw = await readNativeCodexHomeConfig({ CODEX_HOME: home });
+    expect(raw).toEqual({
+      ...parseCodexSettings(original),
+      forced_login_method: "chatgpt",
+    });
+    expect(raw["unknown"]).toMatchObject({
+      size: 9223372036854775807n,
+      date: expect.any(Date),
+    });
+    await writeFile(path, "chatgpt_base_url = 2026-04-05");
+    await expect(preserveCredentialHomeSettings(home, {})).rejects.toThrow(
+      /chatgpt_base_url/,
+    );
+    await writeFile(path, "forced_chatgpt_workspace_id = 9223372036854775807");
+    await expect(readCodexAuthConfig(home)).rejects.toThrow(/JSON-compatible/);
   });
 
   test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
