@@ -3092,7 +3092,10 @@ scans record the same repository generation in the selected state database.
 Older scans without this evidence remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
-but their finding histories remain separate.
+but their finding histories remain separate. When comparing clone origins,
+Git decodes percent escapes in SSH URLs and treats them literally in SCP paths.
+For example, `ssh://example.test/team%2Frepo` matches `example.test:team/repo`.
+The SCP path `example.test:team%2Frepo` names a different repository.
 
 Finding confirmation and automatic post-scan matching follow completion order
 in the workbench, without changing sealed report timestamps.
