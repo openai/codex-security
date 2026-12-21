@@ -2641,7 +2641,7 @@ export class CodexSecurity {
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
-              runtime.plugin.installedRoot,
+              standard ? shellPluginRoot : runtime.plugin.installedRoot,
               skillName,
               standard,
             );
