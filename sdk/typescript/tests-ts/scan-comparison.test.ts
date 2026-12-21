@@ -26,6 +26,7 @@ import {
   matchCompletedScan,
   matchScanFindings,
   matchScanFindingsInternal,
+  parseMatchingInput,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
@@ -640,6 +641,26 @@ describe("semantic scan comparison", () => {
     expect(config).not.toHaveProperty("daybreak");
     expect(config["features"]).not.toHaveProperty("cli_daybreak");
     expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
+  });
+
+  test("comparison keeps private endpoint settings out of preflight and turn arguments", async () => {
+    const home = await temporaryDirectory();
+    const model = captureModel(home);
+    const endpoint = "http://127.0.0.1:1/v1?token=synthetic-secret";
+    await matchScanFindingsInternal(
+      pair,
+      comparisonOptions(
+        home,
+        { openai_base_url: endpoint },
+        { OPENAI_API_KEY: "key" },
+      ),
+      { surface: "cli" },
+    );
+    const { profile, privateConfig } = await model.turn();
+    expect(privateConfig?.["openai_base_url"]).toBe(endpoint);
+    expect(existsSync(profile!)).toBe(false);
+    for (const { args } of model.launches)
+      expect(args.join(" ")).not.toContain("synthetic-secret");
   });
 
   test("component planning and matching use the scan provider over an ambient selection", async () => {
@@ -1301,7 +1322,7 @@ describe("semantic scan comparison", () => {
         signal: controller.signal,
         workingDirectory: "/tmp/comparison",
       }),
-    ).toEqual(result);
+    ).toStrictEqual(result);
     const { thread, turn, prompt } = calls[0]!;
     expect(thread).toEqual({
       threadSource: "security_scan_comparison",
@@ -1368,6 +1389,33 @@ describe("semantic scan comparison", () => {
       model: "explicit-model",
       modelReasoningEffort: "future-effort",
     });
+  });
+
+  test("rejects a malformed workbench plan before looking up the current scan", async () => {
+    const workbench = mock(async () => ({ batches: "invalid" }));
+    await expect(
+      matchCompletedScan({
+        scanId: "current",
+        repository: "/repository",
+        previousFindings: [finding("before")],
+        falsePositives: [],
+        findings: [finding("after")],
+        workbench,
+      }),
+    ).rejects.toThrow("Invalid scan comparison input");
+    expect(workbench).toHaveBeenCalledTimes(1);
+  });
+
+  test("rejects numeric known IDs from JavaScript callers", async () => {
+    const input = {
+      before: [finding("before")],
+      after: [finding("after")],
+      knownFindingGroups: [[7]],
+    };
+    // @ts-expect-error JavaScript callers can supply non-string IDs.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "knownFindingGroups",
+    );
   });
 
   test("rejects a confirmed match with conflicting same-scan uncertainty", async () => {
@@ -1494,6 +1542,7 @@ describe("semantic scan comparison", () => {
             batches: [
               {
                 afterScanId: "current",
+                knownLeadIds: ["unselected"],
                 beforeScans: [
                   {
                     scanId: "unselected",
@@ -1524,6 +1573,7 @@ describe("semantic scan comparison", () => {
     expect(matchFindings.mock.lastCall?.[0]).toMatchObject({
       before: [firstShared, firstOther, latestShared],
       after: [after],
+      knownLeadIds: ["unselected"],
       crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
     });
     expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
@@ -1951,6 +2001,7 @@ describe("semantic scan comparison", () => {
       "missing arrays": {},
       "unexpected result fields": { ...noMatches, unexpected: true },
       "blank match reasons": withMatches({ ...match(), reason: " " }),
+      "null related pairs": { ...noMatches, related: null },
       "malformed related pairs": withRelated({
         ...uncertain(),
         beforeOccurrenceId: 1,
@@ -2062,4 +2113,104 @@ test("the planning catalog uses the selected model identity and excludes the che
     expect(env).not.toHaveProperty("OPENAI_API_KEY");
     expect(env).not.toHaveProperty("CODEX_API_KEY");
   }
+});
+
+async function expectReviewerMatches(
+  input: Parameters<typeof matchScanFindingsInternal>[0],
+  matches: ReturnType<typeof confirmedGroup>[],
+) {
+  const result = await matchScanFindingsInternal(
+    input,
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(result.matches).toEqual(matches);
+}
+
+test("keeps separate lead callers when reviewers swap sites", async () => {
+  const site = (occurrenceId: string, findingId: string, path: string) => ({
+    occurrenceId,
+    findingId,
+    locations: [{ path, startLine: occurrenceId.startsWith("old") ? 2 : 3 }],
+    provenance: findingId === "shared" ? {} : { lead: { ruleId: "ALERT" } },
+  });
+  const before = [
+    site("old-avatar", "shared", "avatars.ts"),
+    site("old-invoice", "invoice", "invoices.ts"),
+  ];
+  const after = [
+    site("new-invoice", "shared", "invoices.ts"),
+    site("new-avatar", "avatar", "avatars.ts"),
+  ];
+  const matches = [
+    confirmedGroup(["old-avatar"], ["new-avatar"], "Same avatar control"),
+    confirmedGroup(["old-invoice"], ["new-invoice"], "Same invoice control"),
+  ];
+  await expectReviewerMatches({ before, after }, matches);
+
+  const knownFindingGroups = [["shared", "avatar", "invoice"]];
+  const swapped = after.map((row, index) => ({
+    ...row,
+    locations: before[index]!.locations,
+  }));
+  await expectReviewerMatches(
+    { before, after: swapped, knownFindingGroups },
+    matches,
+  );
+  await expectReviewerMatches(
+    {
+      before: [...before, ...swapped],
+      after: before.map((row) => ({
+        ...row,
+        occurrenceId: row.occurrenceId.replace("old", "last"),
+      })),
+      knownFindingGroups,
+    },
+    [
+      confirmedGroup(["old-avatar", "new-avatar"], ["last-avatar"], "Avatar"),
+      confirmedGroup(
+        ["old-invoice", "new-invoice"],
+        ["last-invoice"],
+        "Invoice",
+      ),
+    ],
+  );
+
+  // Later Standard reports may cite the same primary control but two callers.
+  const control = { path: "shared.ts", startLine: 10 };
+  before[0]!.locations.unshift(control);
+  after[0]!.locations.unshift(control);
+  await expectReviewerMatches(
+    parseMatchingInput({
+      before: [before[0]!],
+      after: [after[0]!],
+      knownFindingGroups,
+      knownLeadIds: ["invoice"],
+    }),
+    [],
+  );
+});
+
+test("a new lead can explicitly match earlier Standard sites", async () => {
+  const row = (n: number) => ({
+    occurrenceId: "site-" + n,
+    findingId: "standard",
+    locations: [{ path: "request.ts", startLine: n }],
+  });
+  await expectReviewerMatches(
+    {
+      before: [row(1), row(2)],
+      after: [
+        {
+          ...row(3),
+          findingId: "lead",
+          provenance: { lead: { ruleId: "ALERT" } },
+        },
+      ],
+    },
+    [confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller")],
+  );
 });

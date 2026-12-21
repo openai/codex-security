@@ -260,6 +260,7 @@ describe("integration command dispatch", () => {
     await using temp = await scopedTemporaryDirectory("cli-project-clients-");
     const { home, project, run } = await isolatedCli(temp.path, {
       PATH: join(temp.path, "no-executables"),
+      XDG_CONFIG_HOME: join(temp.path, "home", ".config"),
       npm_config_user_agent: "pnpm/11",
       npm_execpath: join(temp.path, "unavailable-pnpm.cjs"),
     });
@@ -303,6 +304,8 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+    const detected = await run("mcp", "add", "--json");
+    expect(JSON.parse(detected.stdout).agents).toEqual(["Amp"]);
   });
 
   test("refreshes a user registration and starts the same CLI in another directory", async () => {
@@ -358,8 +361,10 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
       "--json",
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).agents).toContain("Cursor");
-    expect(JSON.parse(result.stdout).agents.length).toBeGreaterThan(1);
+    const { agents } = JSON.parse(result.stdout);
+    expect(agents).toContain("Cursor");
+    expect(agents).not.toContain("Amp");
+    expect(agents.length).toBeGreaterThan(1);
     expect(await readdir(home)).toEqual([]);
   });
 

@@ -70,6 +70,31 @@ async function checkout(t: TestContext) {
   return { dir, init, ...init("repo") };
 }
 
+test("large patches keep their v1 digest without a patch-sized string", async (t) => {
+  const { root, git } = await checkout(t);
+  const file = join(root, "README.md");
+  const context = "\n" + "context\n".repeat(10);
+  writeFileSync(file, "original" + context + "old\n");
+  git("commit", "--no-gpg-sign", "-qam", "add context");
+  // A source line spans reads and the next hunk's header straddles a read boundary.
+  const limit = 2 * 1024 * 1024;
+  writeFileSync(file, "x".repeat(limit - 40) + context + "new\n");
+  // Exercise Node's string limit without a half-gigabyte fixture.
+  const original = Buffer.prototype.toString;
+  t.mock.method(
+    Buffer.prototype,
+    "toString",
+    function (this: Buffer, ...args: Parameters<Buffer["toString"]>) {
+      if (this.length > limit) throw new RangeError("String too large");
+      return original.apply(this, args);
+    },
+  );
+  assert.equal(
+    await worktreeContentDigest(gitPath, root, "."),
+    "codex-security-snapshot/v1:sha256:4bb756e8fdaa295036dca623f61549f949b78879d4f413c830a5987f25277bce",
+  );
+});
+
 test("local diffs keep a file replacing a staged directory", async (t) => {
   const { root, git } = await checkout(t);
   const dir = join(root, "new");
@@ -170,18 +195,45 @@ test("unborn snapshots follow case-only changes to indexed paths", async (t) => 
   writeFileSync(join(root, "src", "ignored"), "cache");
   assert.equal(await snapshot(), before);
   const { directoryPaths } = await importSource("src/helpers/inventory-git.ts");
+  const scoped = () =>
+    directoryContentDigest(join(root, "src"), [], "checkout", gitPath);
   assert.deepEqual(await directoryPaths(join(root, "src")), [file]);
+  const selected = await scoped();
+  assert.ok(selected);
   writeFileSync(file, "changed");
   assert.notEqual(await snapshot(), before);
+  assert.notEqual(await scoped(), selected);
   if (process.platform === "linux") {
     writeFileSync(join(root, "src", "FILE"), "ambiguous");
     await assert.rejects(snapshot(), /Ambiguous Git working tree path/);
+    await assert.rejects(scoped(), /Ambiguous Git working tree path/);
     git("config", "core.ignorecase", "false");
     const deleted = await snapshot();
     writeFileSync(file, "ignored");
     assert.equal(await snapshot(), deleted);
   }
 });
+
+test(
+  "scoped snapshots preserve undecodable directory names",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const { fsPath } = await importSource("src/helpers/helper-files.ts");
+    const scope = join(root, "\udcff");
+    const file = fsPath(join(scope, "source.py"));
+    mkdirSync(fsPath(scope));
+    writeFileSync(file, "before");
+    git("add", ".");
+    git("config", "core.ignorecase", "true");
+    const snapshot = () =>
+      directoryContentDigest(scope, [], "checkout", gitPath);
+    const before = await snapshot();
+    assert.ok(before);
+    writeFileSync(file, "after");
+    assert.notEqual(await snapshot(), before);
+  },
+);
 
 test(
   "checkout snapshots skip tracked and untracked .svn metadata and absent indexed files",
@@ -259,7 +311,7 @@ test(
     const alias = join(dir, "alias");
     symlinkSync(root, alias);
     assert.equal(generation(alias).generation, main.generation);
-    const linked = join(dir, "linked ");
+    const linked = join(dir, "linked\nworktree ");
     mkdirSync(linked.trimEnd());
     git("worktree", "add", "--quiet", "--detach", linked);
     assert.equal(generation(linked).generation, main.generation);
