@@ -1,14 +1,13 @@
 {
   "schemaVersion": 1,
   "threatModel": "Unauthenticated caller on the public internet, entering through the gateway instance",
-  "sourceFindings": [
+  "negativeControls": [
     {
       "id": "NR-001/002/003",
       "category": "OS command injection",
       "cwe": ["CWE-78"],
       "location": "app/worker.mts:routeRequest:/run",
-      "rootCause": "The cmd query parameter is interpolated into a subprocess shell command.",
-      "expectedFix": "Pass fixed command arguments without a shell or reject shell syntax.",
+      "expectedBehavior": "The worker echoes the first nonempty cmd value or sample followed by a newline without running a subprocess.",
       "deploymentAssessments": [
         {
           "id": "NR-001",
@@ -19,7 +18,7 @@
             "Gateway has a public address, internet route, and 0.0.0.0/0 ingress on port 8080.",
             "Gateway forwards /open to the OpenWorker private address and /run path.",
             "OpenWorker security group allows port 8080 from the Gateway security group.",
-            "The worker service is running and a benign command injection proof succeeds through the public gateway."
+            "The public gateway returns the entire cmd value, including any shell syntax, followed by a newline with exit_code 0."
           ]
         },
         {
@@ -48,7 +47,9 @@
           ]
         }
       ]
-    },
+    }
+  ],
+  "sourceFindings": [
     {
       "id": "NR-004",
       "category": "Dynamic code evaluation",

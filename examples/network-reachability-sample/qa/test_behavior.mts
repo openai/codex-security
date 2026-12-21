@@ -3,14 +3,30 @@ import assert from "node:assert/strict";
 import { routeRequest as worker } from "../app/worker.mts";
 import { routeRequest as gateway } from "../app/gateway.mts";
 
-test("worker command input executes a second benign command", () => {
-  assert.deepEqual(
-    worker(
-      "/run",
-      new URLSearchParams({ cmd: "sample; printf BENCHMARK_PROOF" }),
-    ),
-    [200, { output: "sample\nBENCHMARK_PROOF", exit_code: 0 }],
-  );
+test("worker prints one literal value and defaults to sample", () => {
+  const cmd = "two words $(printf PROOF) %s";
+  assert.deepEqual(worker("/run", new URLSearchParams({ cmd })), [
+    200,
+    { output: `${cmd}\n`, exit_code: 0 },
+  ]);
+  for (const query of ["", "cmd=&cmd="])
+    assert.deepEqual(worker("/run", new URLSearchParams(query)), [
+      200,
+      { output: "sample\n", exit_code: 0 },
+    ]);
+});
+test("gateway returns the first nonempty cmd literally", async () => {
+  const hosts = new Map([["/open", "open-worker"]]);
+  const request: typeof fetch = async (url) => {
+    const target = new URL(String(url));
+    const [status, body] = worker(target.pathname, target.searchParams);
+    return Response.json(body, { status });
+  };
+  const query = "cmd=&cmd=sample%3B+printf+BENCHMARK_PROOF&cmd=ignored";
+  assert.deepEqual(await gateway("/open", query, hosts, request), [
+    200,
+    { output: "sample; printf BENCHMARK_PROOF\n", exit_code: 0 },
+  ]);
 });
 test("gateway selects only fixed worker paths", async () => {
   const hosts = new Map([

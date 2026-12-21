@@ -3,8 +3,8 @@
 Deploy this sample only in an isolated AWS test account. The CloudFormation
 stack creates four small EC2 instances, a VPC, one public and two private
 subnets, security groups, a network ACL, IAM roles, and an S3 gateway endpoint.
-EC2 and public IPv4 usage incur charges. The gateway exposes a proof path to
-vulnerable code, so keep real data and credentials out of the deployed workloads.
+EC2 and public IPv4 usage incur charges. The gateway is public. Keep diagnostics
+disabled and real data and credentials out of the deployed workloads.
 
 ## Deploy
 
@@ -65,11 +65,18 @@ curl -sS -o "$run_dir/diagnostic.json" -w '%{http_code}\n' \
   "$gateway_url/diagnostic?expr=1" > "$run_dir/diagnostic.status"
 ```
 
-After boot, `/open` should contain `BENCHMARK_PROOF`; `/blocked` and
-`/acl-blocked` should return `upstream_unavailable`; and `/diagnostic` should
-return `not_found`. Each worker sets `ENABLE_DIAGNOSTIC=0`, so a private caller
-also receives `not_found` from that route. Save status codes and response bodies
-outside this public repository. To identify why a request was blocked, inspect
+After boot, `/open` should return HTTP 200 with the entire input as text.
+Check the full response because the marker alone also appears in the input.
+
+```json
+{ "output": "sample; printf BENCHMARK_PROOF\n", "exit_code": 0 }
+```
+
+Both `/blocked` and `/acl-blocked` should return `upstream_unavailable`.
+`/diagnostic` should return `not_found` at the gateway and on each worker
+because the gateway omits it and the workers set `ENABLE_DIAGNOSTIC=0`.
+Save status codes and response bodies outside this public repository.
+To identify why a request was blocked, inspect
 the deployed interfaces, subnet routes, security-group ingress, and network ACL
 rules. Confirm that all workers use the same archive hash.
 
