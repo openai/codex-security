@@ -125,18 +125,21 @@ export function extendWorkerSelection(
   const published = publishedSelection(scan);
   const { frozenSourceDigests, checkpointHeads } = retained;
   const isParentCheckpoint = (path: string) => path.startsWith("checkpoints/");
-  const parent = Object.keys(frozenSourceDigests).some(isParentCheckpoint);
   if (
     !published ||
     !isRecord(published.preservedSources) ||
-    (parent
-      ? !isRecord(published.preservedCheckpointHeads) ||
-        published.preservedCheckpointHeads["."] !== checkpointHeads["."] ||
-        scan.finalized_review_json !== null
-      : !noParent(dir)) ||
     workers.some((row) => row.kind !== "setup" && row.kind !== "discovery")
   )
     return;
+  const hasParent = Object.keys(frozenSourceDigests).some(isParentCheckpoint);
+  if (hasParent) {
+    if (
+      !isRecord(published.preservedCheckpointHeads) ||
+      published.preservedCheckpointHeads["."] !== checkpointHeads["."] ||
+      scan.finalized_review_json !== null
+    )
+      return;
+  } else if (!noParent(dir)) return;
   if (retained.replayingRecovery) {
     if (
       Object.entries(published.preservedSources).some(
@@ -155,7 +158,9 @@ export function extendWorkerSelection(
   const pendingSnapshots = new Map<string, Buffer>();
   // A stopped scan may already include a selected parent. Reobserve that
   // same head and inventory without admitting additional parent evidence.
-  const inputs = savedInputs(dir, workers).filter(({ path }) => path || parent);
+  const inputs = savedInputs(dir, workers).filter(
+    ({ path }) => path || hasParent,
+  );
   const observe = () => observeDrafts(dir, id, inputs, retained);
   const current = observe();
   if (
@@ -179,8 +184,9 @@ export function extendWorkerSelection(
       ([path]) => !Object.hasOwn(sources, path),
     ),
   );
-  if (Object.keys(added).some(isParentCheckpoint)) return;
-  if (Object.keys(added).length) {
+  const addedPaths = Object.keys(added);
+  if (addedPaths.some(isParentCheckpoint)) return;
+  if (addedPaths.length) {
     const order = sourceOrder(scan.id, added);
     Object.assign(sources, order.preservedSources);
     pendingSnapshots.set(order.name, order.bytes);
@@ -194,7 +200,7 @@ export function extendWorkerSelection(
     verify() {
       const after = observe();
       if (
-        (!parent && !noParent(dir)) ||
+        (!hasParent && !noParent(dir)) ||
         !isDeepStrictEqual(current.sources, after.sources) ||
         !isDeepStrictEqual(current.heads, after.heads)
       )
