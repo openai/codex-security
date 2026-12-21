@@ -1,6 +1,6 @@
-import type { RestorationIdentity } from "./contract-helpers.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanManifest } from "./models.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { realpath as callbackRealpath } from "node:fs";
