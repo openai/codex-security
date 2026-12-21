@@ -191,7 +191,11 @@
     if (typeof value !== "string") return null;
     const source = value.trim();
     if (!source || /[\\\u0000-\u001f\u007f]/.test(source)) return null;
-    if (source.startsWith("#")) return { url: source, external: false };
+    if (source.startsWith("#")) {
+      const { hash } = new URL(source, global.location.href);
+      // Emit only the escaped fragment and keep "#" even when URL.hash is empty.
+      return { url: "#" + hash.slice(1), external: false };
+    }
     if (!/^(?:https?:\/\/|mailto:)/i.test(source)) return null;
     try {
       const url = new URL(source);

@@ -66,7 +66,8 @@ test(
     await editor.getByRole("button", { name: "New ticket" }).click();
     const dialog = editor.getByRole("dialog", { name: "New ticket" });
     const assignment =
-      "\n# Evidence\n\nCheck $n < 10$ against [notes](notes.txt).\n";
+      "\n# Evidence\n\nCheck $n < 10$ against [notes](notes.txt).\n\n" +
+      '[Entry](#file%20"><img>) [Top](#) [Unsafe](javascript:alert%281%29)\n';
     await dialog.getByLabel("Title").fill("Check archive paths");
     await dialog.getByLabel("Assignment", { exact: true }).fill(assignment);
     await dialog.getByLabel("Add files").setInputFiles({
@@ -91,6 +92,24 @@ test(
     const detail = editor.url();
     await reader.setViewportSize({ width: 390, height: 844 });
     await reader.goto(detail);
+    await t.test(
+      "a fragment with markup stays in the current ticket",
+      async () => {
+        const markdown = reader.locator("#overview .markdown");
+        const link = (name) =>
+          markdown.getByRole("link", { name, exact: true });
+        const hash = "#file%20%22%3E%3Cimg%3E";
+        await expect(link("Entry")).toHaveAttribute("href", hash);
+        await expect(link("Top")).toHaveAttribute("href", "#");
+        await expect(markdown.locator("img")).toHaveCount(0);
+        await expect(
+          markdown.getByText("Unsafe", { exact: true }),
+        ).toBeVisible();
+        await expect(link("Unsafe")).toHaveCount(0);
+        await link("Entry").click();
+        await expect(reader).toHaveURL(new URL(hash, detail).href);
+      },
+    );
     await expect(
       reader.getByRole("button", { name: "Edit ticket" }),
     ).toHaveCount(0);
