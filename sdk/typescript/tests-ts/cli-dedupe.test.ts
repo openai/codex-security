@@ -97,24 +97,6 @@ test.each(["plain", "debug", "sync", "async"] as const)(
   },
 );
 
-test("preserves an ordinary filtered TOON scalar and token window", async () => {
-  const deps = dependencies();
-  deps.deduplicateScan = async (id) => emptyDedupeResult(id);
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      [
-        ...args.slice(0, -1),
-        "--format=toon",
-        "--filter-output=deduplicationStatus",
-        "--token-limit=10",
-      ],
-      deps,
-    ),
-  ).toBe(0);
-  expect(cli.stdout.text()).toBe("completed\n");
-});
-
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
   const onWorkbench = mock((_args: readonly string[], _input?: string) => ({
     workflow: {
@@ -166,15 +148,17 @@ test("resolves a saved workflow and passes explicit service, scope and concurren
   expect(JSON.parse(cli.stdout.text()).scanId).toBe("exact-scan");
 
   const explicit = createCliTest(main);
+  const view = ["--format=toon", "--filter-output=scanId", "--token-limit=10"];
   expect(
     await explicit.runCli(
-      ["dedupe", "--scan", "latest", "--workflow-id", "selected", "--json"],
+      ["dedupe", "--scan", "latest", "--workflow-id", "selected", ...view],
       deps,
     ),
     explicit.stderr.text(),
   ).toBe(0);
   const [selector, defaults] = deduplicate.mock.lastCall!;
   expect(selector).toBe("latest");
+  expect(explicit.stdout.text()).toBe("latest\n");
   expect(defaults.findingsUrl).toBeUndefined();
   expect(defaults).toMatchObject({
     allRepositories: false,

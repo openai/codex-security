@@ -6897,15 +6897,11 @@ export async function main(
               },
             );
             for (const refusal of result.refusals ?? []) {
-              try {
-                errorOutput.write(
-                  diagnosticValue(
-                    `codex-security: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.`,
-                  ) + "\n",
-                );
-              } catch {
-                // Optional diagnostics must not discard the completed result.
-              }
+              const message = `${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.`;
+              writeOptionalDiagnostic(
+                errorOutput,
+                `codex-security: ${diagnosticValue(message)}\n`,
+              );
             }
             return result;
           });
