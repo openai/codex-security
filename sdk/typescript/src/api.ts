@@ -677,10 +677,8 @@ function isRepositoryRelativePatchPath(value: string): boolean {
   );
 }
 
-const patchPathError =
-  "Each changedFiles entry must be a relative file path inside the repository.";
 const patchChangedFilesSchema = z.array(
-  z.string().min(1).refine(isRepositoryRelativePatchPath, patchPathError),
+  z.string().min(1).refine(isRepositoryRelativePatchPath),
 );
 const patchResponseSchema = z.strictObject({
   status: FindingPatchSchema.shape.status,
@@ -1736,10 +1734,12 @@ export class CodexSecurity {
         // Explain invalid paths without echoing the model's response.
         const invalidPath =
           error instanceof z.ZodError &&
-          error.issues.some((issue) => issue.message === patchPathError);
+          error.issues.some(
+            ({ path }) => path[0] === "changedFiles" && path.length > 1,
+          );
         throw new CodexSecurityError(
           invalidPath
-            ? `Finding patch returned an invalid result. ${patchPathError}`
+            ? "Finding patch returned an invalid result. Each changedFiles entry must be a relative file path inside the repository."
             : "Finding patch returned an invalid result.",
         );
       }
