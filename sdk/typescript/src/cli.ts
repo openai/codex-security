@@ -938,7 +938,7 @@ function importedPackageAdvisory({
   function advisoryId(value: unknown) {
     const id = typeof value === "string" ? value.trim() : "";
     if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
-    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
+    if (/^CVE-/i.test(id) && cveIdSchema.validate(id.toUpperCase()))
       return id.toUpperCase();
     return id;
   }
@@ -7918,7 +7918,7 @@ export async function main(
             );
           const cve =
             positionals.length === 1 &&
-            cveIdSchema.safeParse(positionals[0]!.trim().toUpperCase()).success;
+            cveIdSchema.validate(positionals[0]!.trim().toUpperCase());
           if (options.package && cve)
             throw new CodexSecurityError(
               `Cannot combine a CVE ID with --package. ${VALIDATION_INPUT_EXAMPLES}`,

@@ -5,7 +5,7 @@ export const cveIdSchema = z.string().regex(/^CVE-\d{4}-\d{4,}$/u);
 
 export function parseSubject(subject: string) {
   const id = subject.trim().toUpperCase();
-  return cveIdSchema.safeParse(id).success
+  return cveIdSchema.validate(id)
     ? { kind: "advisory" as const, id }
     : { kind: "package" as const, ...parseDependencyPackage(subject) };
 }

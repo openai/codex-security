@@ -2,7 +2,7 @@ import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type { Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
-import { requiredText, text } from "./scanner-import.js";
+import { isGuid, requiredText, text } from "./scanner-import.js";
 import { checkmarxOneId } from "./checkmarx-one.js";
 import {
   checkmarxResultViewer,
@@ -22,10 +22,7 @@ function checkmarxFormat(value: unknown) {
 }
 
 function scanKey(value: unknown, xml: boolean) {
-  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
-  return !xml && typeof value === "string" && uuid.test(value)
-    ? value.toLowerCase()
-    : value;
+  return !xml && isGuid(value) ? value.toLowerCase() : value;
 }
 
 /** A native payload can verify its occurrence ID. A projection can still identify its source. */

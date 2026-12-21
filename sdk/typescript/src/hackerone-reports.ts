@@ -22,6 +22,7 @@ import {
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
+import { cveIdSchema } from "./validation/package.js";
 import { parseJson } from "./value.js";
 
 // Windows ignores mkdir's mode. Create the staging directory with a protected
@@ -86,10 +87,6 @@ const scope = z.object({
   id,
   attributes: z.object({ asset_type: display(128) }).optional(),
 });
-const cve = z
-  .string()
-  .max(512)
-  .regex(/^CVE-[0-9]{4}-[0-9]{4,}$/u);
 const detail = z.object({
   id,
   type: z.literal("report"),
@@ -99,7 +96,7 @@ const detail = z.object({
     created_at: timestamp,
     submitted_at: timestamp,
     last_activity_at: timestamp,
-    cve_ids: z.array(cve).max(100).nullish(),
+    cve_ids: z.array(cveIdSchema.max(512)).max(100).nullish(),
   }),
   relationships: z.object({
     program: z.object({ data: z.object({ id, type: z.literal("program") }) }),
@@ -185,8 +182,8 @@ export async function exportHackerOneReports(options: {
     throw new CodexSecurityError("Choose a file for --output.");
   const ids = options.reportIds.split(",").map((item) => item.trim());
   if (
-    !id.safeParse(programId).success ||
-    !z.array(id).min(1).max(100).safeParse(ids).success ||
+    !id.validate(programId) ||
+    !z.array(id).min(1).max(100).validate(ids) ||
     new Set(ids).size !== ids.length
   )
     throw new CodexSecurityError(

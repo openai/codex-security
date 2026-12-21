@@ -1,4 +1,5 @@
 import { isAbsolute, join, relative, sep } from "node:path";
+import { regexes } from "zod/v4/core";
 import { isRecord } from "./record.js";
 
 export function sessionStartedAt(timestamp: unknown): number | null {
@@ -25,14 +26,7 @@ export function sessionOwnsTurn(
 }
 
 function uuid7Order(value: unknown): bigint | null {
-  if (
-    typeof value !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(
-      value,
-    )
-  ) {
-    return null;
-  }
+  if (typeof value !== "string" || !regexes.uuid7.test(value)) return null;
   return BigInt(`0x${value.replaceAll("-", "")}`);
 }
 
