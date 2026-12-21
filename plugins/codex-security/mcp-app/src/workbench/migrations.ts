@@ -30,7 +30,10 @@ export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
     version <= 72 ||
     (version >= 81 && version <= 87) ||
-    (version >= 89 && version <= 92),
+    version === 89 ||
+    version === 90 ||
+    version === 91 ||
+    version === 92,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
