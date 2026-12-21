@@ -7516,17 +7516,10 @@ export async function main(
                     if (scan === undefined) return undefined;
                     const status = asRecord(scan["progress"])?.["status"];
                     if (status === "complete") {
-                      const contract = await loadContract(scanDir, {
-                        pluginRoot:
-                          prompts.pluginRoot ?? (await bundledPluginRoot()),
-                        expectedScanId: scan.scanId,
-                        signal,
-                      });
+                      // The campaign verifies the seal and loads findings after
+                      // this lookup. Only cost and usage come from history.
                       return {
                         alreadyCompleted: true,
-                        manifest: contract.manifest,
-                        review: contract.review,
-                        findings: contract.findings,
                         cost:
                           recoveredScanCost.safeParse(scan["cost"]).data ??
                           null,

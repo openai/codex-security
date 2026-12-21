@@ -603,6 +603,23 @@ describe("multiscan", () => {
     },
   );
 
+  test("a damaged completion still requires authorization when registration is missing", async () => {
+    const { paths } = await repositoryFixture("unregistered");
+    const { configured, ledger, run, scanDir } = await sealed(paths);
+    const original = await readFile(ledger);
+    await rm(join(scanDir, "scan-manifest.json"));
+    const moved = {
+      ...configured,
+      environment: {
+        ...configured.environment,
+        CODEX_SECURITY_STATE_DIR: join(paths.root, "empty-state"),
+      },
+    };
+    await expect(runMultiscan(moved)).rejects.toThrow("--recover");
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await readFile(ledger)).toEqual(original);
+  });
+
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "resume-integrity");
@@ -2299,7 +2316,8 @@ describe("multiscan", () => {
   const previousStatus = "completed_with_incomplete_coverage";
 
   test.each([
-    ["partial", { coverage: "partial" }, false],
+    ["partial", { coverage: "partial" }, false, false],
+    ["partial with missing report", { coverage: "partial" }, false, true],
     [
       "stale",
       {
@@ -2307,16 +2325,18 @@ describe("multiscan", () => {
         warnings: ["cost_estimate_covers_earlier_usage"],
       },
       false,
+      false,
     ],
-    ["complete", { coverage: "complete" }, true],
-    ["legacy", undefined, true],
+    ["complete", { coverage: "complete" }, true, false],
+    ["legacy", undefined, true, false],
   ] satisfies [
     string,
     { coverage: string; warnings?: string[] } | undefined,
     boolean,
+    boolean,
   ][])(
     "bulk recovery reports only whole scan prices for %s usage",
-    async (_, usage, priced) => {
+    async (_, usage, priced, missingReport) => {
       const { paths } = await repositoryFixture("recovered-cost", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
@@ -2327,14 +2347,13 @@ describe("multiscan", () => {
       });
       const result = await runMultiscan({
         ...configured,
-        recoverScan: async (scanDir) => ({
-          ...(await completedScan(scanDir)),
-          alreadyCompleted: true,
-          cost,
-          ...(usage && { usage }),
-        }),
+        recoverScan: async (scanDir) => {
+          await completedScan(scanDir);
+          if (missingReport) await rm(join(scanDir, "report.md"));
+          return { alreadyCompleted: true, cost, usage };
+        },
       });
-      expect(result.completed).toBe(1);
+      expect(result.completed).toBe(missingReport ? 0 : 1);
       const receipt = (await results(result.resultsPath)).at(-1)!;
       expect(receipt["usage"]).toEqual(usage);
       expect(receipt["cost"]).toEqual(priced ? cost : undefined);
