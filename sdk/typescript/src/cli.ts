@@ -77,6 +77,7 @@ import {
   readlink,
   realpath,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -240,6 +241,7 @@ import {
 import {
   publishPatchReview,
   resolvePatchReviewPublisher,
+  type RunPatchReviewCommand,
 } from "./patch-publication.js";
 import { DEFAULT_DEDUPE_CONCURRENCY } from "./deduplication/deduplication.js";
 import {
@@ -8663,6 +8665,11 @@ export async function main(
             throw new CodexSecurityError(
               "Pull request creation for supplied issues requires a clean working tree and index.",
             );
+          const target =
+            publication?.target ??
+            (options.assessPatchRisk
+              ? await snapshots.assessmentTarget(repository)
+              : undefined);
           const patchBase =
             publication?.worktree ??
             (options.assessPatchRisk
@@ -8686,7 +8693,7 @@ export async function main(
               patchConfiguration,
               errorOutput,
               dependencies,
-              { ...skillOptions, publication },
+              { ...skillOptions, publication, target },
             );
           } else {
             report = captureOutput();
@@ -8713,6 +8720,7 @@ export async function main(
           }
 
           const interrupted = selected && isInterruptedExit(exitCode);
+          if (!selected) await target?.check();
           const diffOptions = publication ? ["--ignore-submodules=none"] : [];
           if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
@@ -10885,6 +10893,87 @@ function directPatchDetails(
   };
 }
 
+function patchTargetKey(branch: string): string {
+  return `branch.${branch}.codexSecurityPatchTarget`;
+}
+
+// An unchanged HEAD does not identify a worktree or the destinations of a push.
+async function capturePatchTarget(
+  repository: string,
+  dependencies: CliDependencies,
+  publish: boolean,
+  saved?: string,
+) {
+  const git = (args: string[]) =>
+    dependencies.runRepositoryCommand("git", args, repository, { trim: false });
+  const read = async () => {
+    const { environment } = dependencies;
+    // A no-op patch needs no remote, even with --create-pr.
+    const hasOrigin =
+      publish && (await git(["remote"])).split(/\r?\n/u).includes("origin");
+    const [directory, checkout, origin, destinations] = await Promise.all([
+      stat(repository, { bigint: true }),
+      git([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+        "--git-path",
+        "index",
+        "--git-path",
+        "objects",
+      ]),
+      hasOrigin && git(["remote", "get-url", "origin"]),
+      hasOrigin && git(["remote", "get-url", "--push", "--all", "origin"]),
+    ]);
+    // Keep credentials out of the receipt. Preserve the order of push URLs.
+    const digest = sha256Text(
+      JSON.stringify([
+        checkout,
+        origin,
+        destinations,
+        publish && [
+          environment["GH_REPO"],
+          environment["GH_HOST"],
+          environment["GITLAB_HOST"],
+          environment["GITLAB_URI"],
+          environment["GL_HOST"],
+        ],
+      ]),
+    );
+    return { digest, directory, origin, destinations };
+  };
+  const initial = await read();
+  if (saved && saved !== initial.digest)
+    throw new CodexSecurityError(
+      "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
+    );
+  return {
+    digest: initial.digest,
+    hasOrigin: initial.origin !== false,
+    publisher(run: RunPatchReviewCommand) {
+      return resolvePatchReviewPublisher(
+        initial.destinations ? initial.destinations.replace(/\r?\n$/u, "") : "",
+        dependencies.environment,
+        run,
+        initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
+      );
+    },
+    async check() {
+      const { digest, directory } = await read();
+      if (
+        digest !== initial.digest ||
+        directory.dev !== initial.directory.dev ||
+        directory.ino !== initial.directory.ino
+      )
+        throw new CodexSecurityError(
+          "The selected Git checkout or publication destination changed during patching. Local edits were kept for review.",
+        );
+    },
+  };
+}
+
 async function publishPatchBranch(
   repository: string,
   branch: string,
@@ -10893,19 +10982,22 @@ async function publishPatchBranch(
   body: string,
   stderr: Writable,
   dependencies: CliDependencies,
+  target: Awaited<ReturnType<typeof capturePatchTarget>>,
   signal?: AbortSignal,
 ): Promise<{ branch: string; url: string }> {
-  const run = (command: "git" | "gh" | "glab", args: readonly string[]) => {
+  const run = async (
+    command: "git" | "gh" | "glab",
+    args: readonly string[],
+  ) => {
     signal?.throwIfAborted();
+    if (command !== "git" || args[0] === "push") {
+      await target.check();
+      signal?.throwIfAborted();
+    }
     return dependencies.runRepositoryCommand(command, args, repository);
   };
   try {
-    const remote = await run("git", ["remote", "get-url", "--push", "origin"]);
-    const publisher = resolvePatchReviewPublisher(
-      remote,
-      dependencies.environment,
-      run,
-    );
+    const publisher = target.publisher(run);
     const url = await publishPatchReview({
       branch,
       commit,
@@ -10982,6 +11074,12 @@ async function resumePatchPullRequest(
     body,
     stderr,
     dependencies,
+    await capturePatchTarget(
+      repository,
+      dependencies,
+      true,
+      await saved(patchTargetKey(branch), ""),
+    ),
   );
 }
 
@@ -11021,6 +11119,7 @@ async function prepareSavedPatchPublication(
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
+  const target = await capturePatchTarget(repository, dependencies, true);
   const parent = await git(["rev-parse", "HEAD"]);
   const parentTree = await git(["rev-parse", parent + "^{tree}"]);
   let tree = parentTree;
@@ -11088,6 +11187,7 @@ async function prepareSavedPatchPublication(
 
   return {
     status,
+    target,
     parent,
     worktree,
     isClean: dirty.size === 0,
@@ -11135,6 +11235,11 @@ async function prepareSavedPatchPublication(
       return undefined;
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
+      await target.check();
+      if (!target.hasOrigin)
+        throw new CodexSecurityError(
+          "Publishing a patch requires an origin remote. Local edits were kept for review.",
+        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -11231,6 +11336,12 @@ async function createPatchPullRequest(
   const commit = await selection.commit(branch, stderr, signal);
   try {
     await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
+    await run([
+      "config",
+      "--local",
+      patchTargetKey(branch),
+      selection.target.digest,
+    ]);
     await run(["config", "--local", patchCommitKey(branch, status), commit]);
   } catch (error) {
     throw new CodexSecurityError(
@@ -11245,6 +11356,7 @@ async function createPatchPullRequest(
     body,
     stderr,
     dependencies,
+    selection.target,
     signal,
   );
 }
@@ -11559,6 +11671,9 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   }
   return {
     dependencies: local,
+    // Compare the caller's Git paths, before temporary object-store overrides.
+    assessmentTarget: (repository: string) =>
+      capturePatchTarget(repository, dependencies, false),
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
     async privateGit(repository: string, autocrlf: string) {
@@ -11798,9 +11913,11 @@ async function runFindingPatches(
   dependencies: CliDependencies,
   {
     publication,
+    target = publication?.target,
     ...options
   }: Omit<SkillRunOptions, "directory" | "findings"> & {
     publication?: PatchPublication;
+    target?: PatchPublication["target"];
   } = {},
   interactive = true,
 ): Promise<number> {
@@ -11862,6 +11979,7 @@ async function runFindingPatches(
         },
       );
       if (isInterruptedExit(status)) return status;
+      await target?.check();
       if (publication && typeof base === "string") {
         changes = { before: base, after: await snapshot() };
       } else {
@@ -12735,6 +12853,11 @@ async function runMultiPassPatches(
         privateGit,
       )
     : undefined;
+  const target =
+    publication?.target ??
+    (options.assessPatchRisk
+      ? await snapshots.assessmentTarget(repository)
+      : undefined);
   if (publication && options.supplied && !publication.isClean)
     throw new CodexSecurityError(
       "Pull request creation for supplied issues requires a clean working tree and index.",
@@ -12776,7 +12899,7 @@ async function runMultiPassPatches(
           publication.parent,
           signal,
         );
-      return runMultiPassWorker(
+      const result = await runMultiPassWorker(
         {
           repository,
           signal,
@@ -12797,6 +12920,8 @@ async function runMultiPassPatches(
         environment,
         runTurn,
       );
+      await target?.check();
+      return result;
     };
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
@@ -12975,6 +13100,7 @@ async function runMultiPassPatches(
       ),
     );
   }
+  if (options.assessPatchRisk) await target?.check();
   const patchRisk = options.assessPatchRisk
     ? await runPatchRiskAssessment(
         {
