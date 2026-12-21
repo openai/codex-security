@@ -4118,6 +4118,15 @@ their existing model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
+Use a single push URL for `origin`. GitHub lookup and draft creation both
+use its host and repository. The GitHub API host, including any custom HTTPS
+port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
+host-qualified `GH_REPO`. To send a draft from a fork to an upstream
+repository, configure `origin` to fetch from the upstream and push to the fork
+on the same host. Set `GH_REPO` to the upstream repository. An unrelated
+`GH_REPO` stops publication before a push. An open review for the same source
+branch at another commit also stops publication.
+
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.
@@ -4155,9 +4164,17 @@ prior edits or change during assessment, the CLI leaves the patch for review.
 If concurrent staging prevents an index update, the CLI preserves that staging
 and reports the conflict.
 
+Before patching, the CLI records the selected Git checkout for assessment and
+publication. For `--create-pr`, it also records the effective `origin` fetch URL,
+the push URL, and the GitHub or GitLab host and repository overrides. If those
+selections change, the CLI stops and leaves local edits available for review.
+Keep the selected directory in place until the command finishes.
+
 After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
-changed branches. Keep the same GitLab host setting.
+changed branches. New commits save a digest of the checkout and publication
+settings in the local branch configuration. Restore those settings before
+retrying. Older commits without a digest use the current settings.
 
 ### Patch Linear issues
 
