@@ -61,7 +61,7 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         }
         result = { thread: { id: message.params.threadId, path: join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
-        result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        result = { config: { model: env.FAKE_CODEX_MODEL, default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
       } else if (message.method === 'mcpServerStatus/list') {
@@ -72,7 +72,7 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {
-        result = { requirements: { allowedPermissionProfiles: { existing_profile: true } } };
+        result = { requirements: env.FAKE_CODEX_REQUIREMENTS ? JSON.parse(env.FAKE_CODEX_REQUIREMENTS) : { allowedPermissionProfiles: { existing_profile: true } } };
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
         return;
