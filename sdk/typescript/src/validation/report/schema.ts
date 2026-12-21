@@ -179,12 +179,12 @@ export type ExploitabilityAnalysis = z.output<
 export type VulnerabilityIdentity = z.output<
   typeof advisory | typeof hypothesis
 >;
-export type ExploitabilityVulnerabilityDraft = VulnerabilityIdentity & {
-  status: "complete" | "blocked" | "pending";
-  result: ExploitabilityResult | null;
-  analyses: ExploitabilityAnalysis[];
-  findings: ExploitabilityFinding[];
-};
+// Drafts may be marked complete before synthesis has produced their result.
+export type ExploitabilityVulnerabilityDraft = VulnerabilityIdentity &
+  Pick<
+    z.output<typeof exploitabilityVulnerabilitySchema>,
+    "status" | "result" | "analyses" | "findings"
+  >;
 export type ExploitabilityReportDraft = Omit<
   ExploitabilityReport,
   "vulnerabilities"
