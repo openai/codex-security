@@ -1370,6 +1370,33 @@ describe("semantic scan comparison", () => {
     });
   });
 
+  test("rejects a malformed workbench plan before looking up the current scan", async () => {
+    const workbench = mock(async () => ({ batches: "invalid" }));
+    await expect(
+      matchCompletedScan({
+        scanId: "current",
+        repository: "/repository",
+        previousFindings: [finding("before")],
+        falsePositives: [],
+        findings: [finding("after")],
+        workbench,
+      }),
+    ).rejects.toThrow("Invalid scan comparison input");
+    expect(workbench).toHaveBeenCalledTimes(1);
+  });
+
+  test("rejects numeric known IDs from JavaScript callers", async () => {
+    const input = {
+      before: [finding("before")],
+      after: [finding("after")],
+      knownFindingGroups: [[7]],
+    };
+    // @ts-expect-error JavaScript callers can supply non-string IDs.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "knownFindingGroups",
+    );
+  });
+
   test("rejects a confirmed match with conflicting same-scan uncertainty", async () => {
     const open = { findingId: "open", occurrenceId: "old-open" };
     const dismissed = { findingId: "dismissed", occurrenceId: "old-dismissed" };

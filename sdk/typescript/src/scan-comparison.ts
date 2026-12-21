@@ -107,26 +107,65 @@ interface SavedComparisonContext {
   crossModeOccurrenceIds?: readonly string[];
 }
 
-export interface ScanMatchingBatch {
-  supportsBatchSave?: boolean;
-  saveIfMissing?: boolean;
-  afterScanId: string;
-  afterFindings?: readonly Finding[];
-  beforeScans: ({
-    scanId: string;
-    findings?: readonly Finding[];
-  } & SavedComparisonContext)[];
-  knownFindingGroups?: readonly (readonly string[])[];
+const findingsSchema = z.array(z.looseObject({ occurrenceId: z.string() }));
+const ids = z.array(z.string());
+const knownFindingGroups = z.array(ids).optional();
+const crossModeOccurrenceIds = ids.optional();
+const matchingInputSchema = z.object({
+  before: findingsSchema,
+  after: findingsSchema,
+  knownFindingGroups,
+  crossModeOccurrenceIds,
+});
+const matchingBatchSchema = z.object({
+  supportsBatchSave: z.boolean().optional(),
+  saveIfMissing: z.boolean().optional(),
+  afterScanId: z.string(),
+  afterFindings: findingsSchema.optional(),
+  beforeScans: z.array(
+    z.object({
+      scanId: z.string(),
+      findings: findingsSchema.optional(),
+      crossModeOccurrenceIds,
+    }),
+  ),
+  knownFindingGroups,
+});
+const count = z.int().nonnegative();
+const batchesSchema = z.object({
+  batches: z.array(matchingBatchSchema),
+  findingsByScanId: z.record(z.string(), findingsSchema).optional(),
+});
+const matchingPlanSchema = batchesSchema.extend({
+  repository: z.string(),
+  scanCount: count,
+  unavailableScans: count,
+  skippedPairs: count,
+});
+
+export type ScanMatchingBatch = z.infer<typeof matchingBatchSchema>;
+export type ScanMatchingPlan = z.infer<typeof matchingPlanSchema>;
+
+function parseMatchingData<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success)
+    throw new CodexSecurityError(
+      `Invalid scan comparison input. ${z.prettifyError(parsed.error)}`,
+    );
+  return parsed.data;
 }
 
-export type ScanMatchingPlan = JsonObject & {
-  repository: string;
-  scanCount: number;
-  unavailableScans: number;
-  skippedPairs: number;
-  batches: ScanMatchingBatch[];
-  findingsByScanId?: Record<string, readonly Finding[]>;
-};
+export function parseMatchingPlan(value: unknown): ScanMatchingPlan {
+  return parseMatchingData(matchingPlanSchema, value);
+}
+
+export function parseMatchingInput(
+  value: unknown,
+): ScanComparisonInput & SavedComparisonContext {
+  const input = parseMatchingData(matchingInputSchema, value);
+  indexOccurrences(input);
+  return input;
+}
 
 export function resolveMatchingBatch(
   batch: ScanMatchingBatch,
@@ -159,6 +198,7 @@ export function resolveMatchingBatch(
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
+  indexOccurrences(input);
   return {
     beforeScans,
     afterScanId,
@@ -934,14 +974,17 @@ export async function matchCompletedScan(
     ),
   );
 
-  const plan = (await options.workbench([
-    "list-unmatched-scan-pairs",
-    "--repository",
-    options.repository,
-    "--after-scan-id",
-    options.scanId,
-  ])) as ScanMatchingPlan;
-  const selected = plan.batches?.find(
+  const plan = parseMatchingData(
+    batchesSchema,
+    await options.workbench([
+      "list-unmatched-scan-pairs",
+      "--repository",
+      options.repository,
+      "--after-scan-id",
+      options.scanId,
+    ]),
+  );
+  const selected = plan.batches.find(
     ({ afterScanId }) => afterScanId === options.scanId,
   );
   if (selected === undefined) return;
@@ -1422,7 +1465,7 @@ export async function comparisonEnvironment(
   return environment;
 }
 
-function indexComparisonInput(input: ScanComparisonInput) {
+function indexOccurrences(input: ScanComparisonInput) {
   if (!Array.isArray(input.before) || !Array.isArray(input.after))
     throw new CodexSecurityError("Scan comparison findings must be arrays.");
   const before = new Map<string, Finding>();
@@ -1432,7 +1475,7 @@ function indexComparisonInput(input: ScanComparisonInput) {
     [after, input.after],
   ] as const) {
     for (const finding of findings) {
-      const id = finding.occurrenceId;
+      const id = finding?.occurrenceId;
       if (
         typeof id !== "string" ||
         id.trim().length === 0 ||
@@ -1446,6 +1489,13 @@ function indexComparisonInput(input: ScanComparisonInput) {
       side.set(id, finding);
     }
   }
+  return { before, after };
+}
+
+function indexComparisonInput(input: ScanComparisonInput) {
+  const { before, after } = indexOccurrences(input);
+  if (!knownFindingGroups.validate(input.knownFindingGroups))
+    throw new CodexSecurityError("Invalid scan comparison knownFindingGroups.");
   if (before.size === 0 || after.size === 0) return undefined;
   return {
     before,
