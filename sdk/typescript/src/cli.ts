@@ -4542,7 +4542,11 @@ export async function main(
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
             selectedScans.push(
-              await resolveCompletedScan(requestedId, scanDependencies, true),
+              await resolveCompletedScan(
+                requestedId,
+                scanDependencies,
+                "worktree",
+              ),
             );
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
@@ -10470,7 +10474,7 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
-      purpose !== "history",
+      purpose === "history" ? "repository" : "worktree",
       "No saved scan was found for this repository.",
     );
 

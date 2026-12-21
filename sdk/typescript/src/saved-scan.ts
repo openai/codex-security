@@ -39,15 +39,17 @@ export async function resolveWorkflowScan(
   return { scanId: workflow["scanId"], scanDir: workflow["scanDir"] };
 }
 
+type LatestScope = "repository" | "worktree";
+
 export async function latestCompletedScanId(
   dependencies: SavedScanDependencies,
-  requireCurrentWorktree: boolean,
+  scope: LatestScope,
   missingMessage = "No completed saved scan was found for this repository.",
 ): Promise<string> {
   const { scans } = await dependencies.runWorkbench(
     workbenchArgs("list-scans", {
       repository: resolve(dependencies.currentDirectory()),
-      preferWorktree: requireCurrentWorktree,
+      preferWorktree: scope === "worktree",
       status: "complete",
       limit: 1,
     }),
@@ -55,7 +57,7 @@ export async function latestCompletedScanId(
   const latest = Array.isArray(scans) ? scans[0] : undefined;
   if (!isJsonObject(latest) || typeof latest["scanId"] !== "string")
     throw new CodexSecurityError(missingMessage);
-  if (requireCurrentWorktree && latest["inCurrentWorktree"] !== true)
+  if (scope === "worktree" && latest["inCurrentWorktree"] !== true)
     throw new CodexSecurityError(
       `No completed scan in this worktree. To use the saved checkout, pass --scan ${latest["scanId"]}.`,
     );
@@ -65,10 +67,10 @@ export async function latestCompletedScanId(
 export async function resolveCompletedScan(
   scanId: string,
   dependencies: SavedScanDependencies,
-  requireCurrentWorktree = false,
+  scope: LatestScope = "repository",
 ): Promise<SavedScan> {
   if (scanId === "latest")
-    scanId = await latestCompletedScanId(dependencies, requireCurrentWorktree);
+    scanId = await latestCompletedScanId(dependencies, scope);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId }),
   );
