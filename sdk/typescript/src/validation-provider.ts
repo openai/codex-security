@@ -258,6 +258,9 @@ function checkedAssessment(
         provider,
         "Inconsistent validation provider dispositions.",
       );
+    // Extensions survive validation and must also survive report serialization.
+    // Check the detached reply so failures only defer this occurrence.
+    JSON.stringify(reply);
     // Keep private Continuum retry evidence associated with the detached record.
     if (reply.record && original?.record) {
       const observation = continuumObservations.get(original.record);

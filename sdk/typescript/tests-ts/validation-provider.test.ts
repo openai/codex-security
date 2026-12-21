@@ -196,6 +196,21 @@ test("accepted replies retain extension data and private retry evidence without 
   expect(JSON.stringify(accepted)).not.toContain("private-id");
 });
 
+test("unencodable record extensions defer only the affected item", async () => {
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  for (const extension of [1n, cycle]) {
+    const record = {
+      ...validationRecord(provider.name, "one", "high"),
+      extension,
+    };
+    const results = await batch([{ ...valid, record }, valid]);
+    expect(results[0]?.disposition).toBe("deferred");
+    expect(results[1]).toEqual(valid);
+    expect(() => JSON.stringify(results)).not.toThrow();
+  }
+});
+
 test("uncopyable inputs skip submission and uncopyable replies defer only their slot", async () => {
   const extension = () => "raw payload";
   let calls = 0;
