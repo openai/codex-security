@@ -7992,18 +7992,8 @@ export async function main(
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
             const inputs = [];
-            for (const value of positionals) {
-              const input = await readValidationInput(value, cwd);
-              if (
-                !input.fromFile &&
-                !value.startsWith("text:") &&
-                /\.json$/iu.test(value)
-              )
-                throw new CodexSecurityError(
-                  `Could not find findings file ${diagnosticValue(value)}. Use text:VALUE for literal text.`,
-                );
-              inputs.push(input);
-            }
+            for (const value of positionals)
+              inputs.push(await readValidationInput(value, cwd));
             const context = await readValidationContext(cwd, options);
             return await runInvestigation(
               investigationContext("validate", options.auth),
@@ -10290,7 +10280,11 @@ async function readValidationContext(
   return [options.context, contextFile].filter(isNonEmptyString).join("\n\n");
 }
 
-async function readValidationInput(input: string, directory: string) {
+async function readValidationInput(
+  input: string,
+  directory: string,
+  requireJsonFile = true,
+) {
   const literal = input.startsWith("text:")
     ? input.slice("text:".length)
     : undefined;
@@ -10298,13 +10292,18 @@ async function readValidationInput(input: string, directory: string) {
     literal === undefined && input.trim() && !isWindowsNetworkPath(input)
       ? await readFindingFile(input, directory)
       : undefined;
+  const json = literal === undefined && /\.json$/iu.test(input);
+  if (requireJsonFile && json && file === undefined)
+    throw new CodexSecurityError(
+      `Could not find findings file ${diagnosticValue(input)}. Use text:VALUE for literal text.`,
+    );
   const contents = file?.contents ?? literal ?? input;
   if (!contents.trim())
     throw new CodexSecurityError("Finding or issue inputs must not be empty.");
   return {
     contents,
     path: file?.path,
-    json: file !== undefined && /\.json$/iu.test(input),
+    json: file !== undefined && json,
     fromFile: file !== undefined,
   };
 }
@@ -12884,14 +12883,13 @@ async function readSkillInputs(
       );
       continue;
     }
+    const remediation = skill === "fix-finding" || skill === "verify-fix";
     const { contents: value, fromFile } = await readValidationInput(
       input,
       directory,
+      remediation,
     );
-    const data =
-      skill === "fix-finding" || skill === "verify-fix"
-        ? standaloneRemediationText(value)
-        : value;
+    const data = remediation ? standaloneRemediationText(value) : value;
     if (fromFile && inputs.length === 1 && contents.length === 0)
       standaloneFileContents = data;
     contents.push(data);
