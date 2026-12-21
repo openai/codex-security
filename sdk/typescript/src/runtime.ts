@@ -29,7 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { notify } from "./value.js";
+import { isNonEmptyString, notify } from "./value.js";
 import {
   spawn,
   type ChildProcessWithoutNullStreams,
@@ -3139,6 +3139,14 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
   await retryWindowsDirectoryOperation(() =>
     rm(path, { recursive: true, force: true }),
   );
+}
+
+/** A turn/start reply must agree with any earlier turn/started notification. */
+export function appServerTurnId(payload: unknown, expected?: string) {
+  const id = asRecord(asRecord(payload)?.["turn"])?.["id"];
+  return isNonEmptyString(id) && (expected === undefined || id === expected)
+    ? id
+    : undefined;
 }
 
 /** @internal Write requests without changing how each client sends notifications and replies. */
