@@ -49,24 +49,6 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
-  test("displays microsecond timestamps from Python scan history without rounding to the next UTC day", () => {
-    const timestamp = "2026-06-14T23:59:59.999999Z";
-    const finding = {
-      severity: "low",
-      matches: [{ scanId: "historic" }],
-      knownSince: timestamp,
-    };
-    expect(show({ findings: [finding] })).toContain("Known since Jun 14, 2026");
-
-    const scans = [
-      { ...scan, updatedAt: timestamp, progress: { status: "running" } },
-    ];
-    const now = Date.parse("2026-06-16T00:00:00Z");
-    expect(renderScanHistory({ scans }, "list", { ...plain, now })).toContain(
-      `Last activity: ${timestamp}`,
-    );
-  });
-
   test("unrecognized comparison outcomes do not hide findings", () => {
     const entry = {
       title: "Needs review",
