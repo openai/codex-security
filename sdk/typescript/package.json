@@ -103,7 +103,7 @@
   "dependencies": {
     "@inquirer/checkbox": "7.0.0",
     "@inquirer/confirm": "8.0.0",
-    "@inquirer/input": "6.0.0",
+    "@inquirer/input": "7.0.0",
     "@inquirer/search": "6.0.0",
     "@linear/sdk": "104.2.0",
     "@octokit/core": "7.0.8",
