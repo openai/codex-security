@@ -3,6 +3,7 @@ import { isNumberObject } from "node:util/types";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
+  Provider,
   ExternalFindingEvidence,
   FindingImportRequest,
   FindingImportReceipt,
@@ -275,8 +276,9 @@ export function requireJsonNumber(value: number, label: string): void {
   requireSafeJsonInteger(value, label);
 }
 
-export const cloudImportProviders: readonly string[] =
-  schema.$defs.ImportSource.properties.provider.enum;
+export function isCloudImportProvider(provider: string): provider is Provider {
+  return schema.$defs.ImportSource.properties.provider.enum.includes(provider);
+}
 
 /** Report metadata is retained in previews and receipts without Cloud evidence size limits. */
 export function validateExternalReport(

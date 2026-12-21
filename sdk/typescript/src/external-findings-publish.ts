@@ -117,7 +117,7 @@ import {
 } from "./external-findings.js";
 import {
   canonicalNumber,
-  cloudImportProviders,
+  isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,
   validateExternalEvidence,
@@ -754,7 +754,7 @@ export async function prepareNormalizedPublication(
 ): Promise<PreparedExternalPublication> {
   const settings = snapshotImportOptions(options);
   requireCloudReader(settings);
-  if (!cloudImportProviders.includes(settings.provider))
+  if (!isCloudImportProvider(settings.provider))
     throw new CodexSecurityError("Unsupported Cloud import provider.");
   return preparePublicationInput(
     normalizedPublicationInput(input, settings.provider),
