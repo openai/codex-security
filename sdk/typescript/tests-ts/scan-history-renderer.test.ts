@@ -1,6 +1,7 @@
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
+import { historicalTime } from "../src/completion-time.js";
 import type { JsonObject } from "../src/config.js";
 import { renderScanHistory } from "../src/scan-history-renderer.js";
 
@@ -49,42 +50,31 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
-  test.each([
-    ["20260615T010000+0200", "Jun 14, 2026"],
-    ["20260615T010000.0000001+010000.0000002", "Jun 14, 2026"],
-    ["20260614T225959.9999999-010000.0000002", "Jun 15, 2026"],
-  ])(
-    "shows the known-since date for a compact timestamp (%s)",
-    (knownSince, date) => {
-      expect(
-        show({
-          findings: [
-            {
-              title: "Earlier finding",
-              severity: "low",
-              matches: [{ scanId: "historic" }],
-              knownSince,
-            },
-          ],
-        }),
-      ).toContain(`Known since ${date}`);
-    },
-  );
-
-  test("shows stale activity for an interrupted scan with a compact timestamp", () => {
-    const updatedAt = "20260614T020000+0200";
-    const scan = {
-      scanId: "interrupted",
-      targetPath: "/demo/service",
-      mode: "standard",
-      updatedAt,
-      progress: { status: "running" },
+  test("linked findings use the workbench date across midnight", () => {
+    const finding = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "historic" }],
     };
-    const output = renderScanHistory({ scans: [scan] }, "list", {
-      ...plain,
-      now: Date.UTC(2026, 5, 15),
-    });
-    expect(output).toContain(`Last activity: ${updatedAt}`);
+    const linked = (knownSince: string) =>
+      show({ findings: [{ ...finding, knownSince }] });
+    expect(linked("20260615T010000+010000.5")).toContain(
+      "Known since Jun 14, 2026",
+    );
+    // A fractional offset can move the date at the precision used for ordering.
+    const compact = "20260615T010000.0000001+010000.0000002";
+    const utc = new Date(historicalTime(compact)!.second * 1000).toISOString();
+    expect(linked(compact)).toBe(linked(utc));
+  });
+
+  test("compact scan activity becomes stale after exactly one day", () => {
+    const updatedAt = "20260614T020000.123+0200";
+    const scans = [{ ...scan, updatedAt, progress: { status: "running" } }];
+    const list = (now: number) =>
+      renderScanHistory({ scans }, "list", { ...plain, now });
+    const cutoff = Date.parse("2026-06-15T00:00:00.123Z");
+    expect(list(cutoff - 1)).not.toContain("Last activity");
+    expect(list(cutoff)).toContain(`Last activity: ${updatedAt}`);
   });
 
   test("unrecognized comparison outcomes do not hide findings", () => {

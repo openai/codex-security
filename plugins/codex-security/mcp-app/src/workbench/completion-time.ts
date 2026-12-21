@@ -1,5 +1,3 @@
-import { legacyTimestampParts } from "./legacy-timestamp.ts";
-
 type CompletionTime = { second: number; fraction: string };
 
 export function completionTime(value: unknown): CompletionTime | null {
@@ -9,7 +7,10 @@ export function completionTime(value: unknown): CompletionTime | null {
       value,
     );
   if (!match) return null;
-  const [, date, clock, fraction = "", zone] = match;
+  const date = match[1]!;
+  const clock = match[2]!;
+  const fraction = match[3] ?? "";
+  const zone = match[4]!;
   const local = date + "T" + clock;
   const millis = Date.parse(local + "Z");
   if (
@@ -36,22 +37,20 @@ export function historicalTime(value: unknown): CompletionTime | null {
   if (typeof value !== "string") return null;
   const result = completionTime(value);
   if (result) return result;
-  const parts = legacyTimestampParts(value);
+  const parts =
+    /^(\d{4})(-?)(\d\d)\2(\d\d).([\d:,.]+)([Zz]|[+-][\d:,.]+)$/su.exec(value);
   if (!parts) return null;
-  const {
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    zone,
-    fraction,
-    h,
-    m,
-    s,
-    sub,
-  } = parts;
+  const [, year, , month, day] = parts;
+  const time = parts[5]!;
+  const zone = parts[6]!;
+  // Hours, minutes and seconds may be compact or colon-separated. Both
+  // separators must agree within each clock or UTC offset.
+  const clock = /^(\d\d)(?:(:?)(\d\d)(?:\2(\d\d))?)?(?:[.,](\d+))?$/u;
+  const current = clock.exec(time);
+  const shift = clock.exec(zone.length === 1 ? "00" : zone.slice(1));
+  if (!current || !shift) return null;
+  const [, hour, , minute = "00", second = "00", fraction = ""] = current;
+  const [, h, , m = "00", s = "00", sub = ""] = shift;
   const local = completionTime(
     `${year}-${month}-${day}T${hour}:${minute}:${second}Z`,
   );

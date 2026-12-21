@@ -102,7 +102,7 @@ generate().then((models) => {
     "token-usage",
     "sqlite",
     "windows-path",
-    "workbench/legacy-timestamp",
+    "workbench/completion-time",
   ].map((name) => [
     `src/${basename(name)}.ts`,
     `/* Generated from plugin ${name}.ts. Run \`pnpm generate:models\`. */\n` +

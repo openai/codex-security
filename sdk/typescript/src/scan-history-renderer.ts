@@ -5,7 +5,7 @@ import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
-import { legacyTimestampParts } from "./legacy-timestamp.js";
+import { historicalTime } from "./completion-time.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -137,45 +137,10 @@ const shortId = (value: unknown) => clean(value).slice(0, 8);
 function savedTimestamp(value: string) {
   const parsed = Date.parse(value);
   if (Number.isFinite(parsed)) return parsed;
-  const parts = legacyTimestampParts(value);
-  if (!parts) return NaN;
-  const {
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    zone,
-    fraction,
-    h,
-    m,
-    s,
-    sub,
-  } = parts;
-  const iso = `${year}-${month}-${day}T${hour}:${minute}:${second}`;
-  const local = Date.parse(iso + "Z");
-  const offset = Number(h) * 3600 + Number(m) * 60 + Number(s);
-  if (
-    !Number.isFinite(local) ||
-    year === "0000" ||
-    !new Date(local).toISOString().startsWith(iso) ||
-    offset >= 86400
-  )
-    return NaN;
-  const direction = zone[0] === "-" ? 1 : -1;
-  const millis = local + direction * offset * 1_000;
-  if (!offset || !sub)
-    return millis + Number(fraction.slice(0, 3).padEnd(3, "0"));
-
-  // Fractional offsets can cross a second boundary even below Date's precision.
-  const width = Math.max(3, fraction.length, sub.length);
-  const scale = 10n ** BigInt(width - 3);
-  const delta =
-    BigInt(fraction.padEnd(width, "0")) +
-    BigInt(direction) * BigInt(sub.padEnd(width, "0"));
-  const rounding = delta < 0n && delta % scale !== 0n ? -1n : 0n;
-  return millis + Number(delta / scale + rounding);
+  // Use the workbench's ordering precision for compact dates and offsets.
+  const time = historicalTime(value);
+  if (!time) return NaN;
+  return time.second * 1000 + Number(time.fraction.slice(0, 3).padEnd(3, "0"));
 }
 
 export function savedScanTimestamps(scan: Record<string, unknown>) {
