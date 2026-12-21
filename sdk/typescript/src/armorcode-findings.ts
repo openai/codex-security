@@ -33,12 +33,15 @@ export function isArmorCodeFinding(row: ArmorCodeFinding): boolean {
 }
 
 function armorCodeId(finding: ArmorCodeFinding): string {
-  const key = idFields.find((field) => finding[field] != null);
-  const value = key && finding[key];
-  if (typeof value === "string")
-    return requiredText(value, "ArmorCode finding ID");
-  if (typeof value === "number" && Number.isSafeInteger(value))
-    return String(value);
+  for (const key of idFields) {
+    const value = finding[key];
+    if (value == null) continue;
+    if (typeof value === "string")
+      return requiredText(value, "ArmorCode finding ID");
+    if (typeof value === "number" && Number.isSafeInteger(value))
+      return String(value);
+    break;
+  }
   throw new Error("ArmorCode finding ID must be text or a safe integer.");
 }
 
