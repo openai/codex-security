@@ -237,7 +237,11 @@ For an `updated` event, `changedFields` names the revised fields, including
 changes to evidence outside the event's abbreviated preview.
 Deferred leads and candidates awaiting custom validation stay out of the
 reviewed feed. A stopped scan can contain reviewed updates without a final
-verdict. Check the scan status as well as the last page.
+verdict. If a rejection receipt is unavailable when results are saved,
+Standard and Diff can restore a withdrawn finding. This produces a
+`finalized` update on completion or a `reviewed` update when retaining
+stopped results. Check the scan status and read the feed again after
+recovery.
 
 ## Recover an interrupted task
 
