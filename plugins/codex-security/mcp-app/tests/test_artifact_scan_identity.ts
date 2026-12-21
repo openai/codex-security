@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
@@ -1076,6 +1083,34 @@ for (const layout of ["parent", "worker"] as const)
     assert.deepEqual(result.recovered, result.normal);
   });
 
+for (const archived of [false, true])
+  for (const source of ["result", "checkpoint"])
+    test(`stopping skips an invalid worker duplicate in a ${source}, archived=${archived}`, async (t) => {
+      const { normal, recovered, recover } = await recoveryPair(t, "deep");
+      const current = await worker(recovered);
+      const target = archived
+        ? await worker(current, "attempts/attempt-1")
+        : current;
+      const valid = candidate("Valid");
+      const independent = candidate("Sibling", "other");
+      const draft = target.findingsDraft([
+        valid,
+        { ...valid, severity: "high" },
+        independent,
+      ]);
+      if (source === "result") await writeJson(target.findingsPath, draft);
+      else await target.checkpoint(draft);
+      await normal.writeFindings([valid, independent], { complete: true });
+      const result = await recover({
+        workers: [{ ...savedWorker(current.root), attempt: archived ? 2 : 1 }],
+      });
+      assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+        "Sibling",
+        "Valid",
+      ]);
+      assert.match(String(result.warnings), /Skipped malformed finding 2/);
+    });
+
 for (const [layout, update] of [
   ["parent", "omitted"],
   ["worker", "partial"],
@@ -1548,6 +1583,111 @@ for (const reject of [true, false]) {
   });
 }
 
+async function archiveFixture(t: TestContext, live = false) {
+  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const current = await worker(
+    recovered,
+    live ? "artifacts/deep_discovery/workers/reviewer/output" : "reviewer",
+  );
+  const w = live ? current : await worker(current, "attempts/attempt-1");
+  const task = { id: "task", reason: "Inspect tests" };
+  const report = candidate("Accepted");
+  const extra = candidate("Independent", "other");
+  const selected = (receiptRefs: string[] = []) => ({
+    ...w.draft({
+      deferred: [task],
+      surfaces: [
+        { ...rejection, id: "settled", candidateId: "settled", receiptRefs },
+      ],
+    }),
+    findings: [report],
+  });
+  const loose = (complete: boolean) => ({
+    ...w.draft(
+      {
+        surfaces: [rejection],
+        ...(complete && {
+          resolvedDeferred: [{ id: task.id, reason: "Done" }],
+        }),
+      },
+      complete,
+    ),
+    findings: [extra, candidate("Resolved", "settled")],
+  });
+  async function check(missing = false) {
+    await normal.writeFindings([report, extra], { complete: true });
+    const result = await recover({
+      workers: [{ ...savedWorker(current.root), attempt: 2 }],
+    });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+      ...(missing ? ["Resolved"] : []),
+    ]);
+    assert.ok(
+      (result.recoveredCoverage.deferred as { reason: string }[]).some(
+        (row) => row.reason === task.reason,
+      ),
+    );
+  }
+  return { w, selected, loose, check, scanRoot: recovered.root };
+}
+
+async function checkArchivedDecisions(
+  t: TestContext,
+  variant: "partial" | "sparse" | "terminal",
+) {
+  const { w, selected, loose, check } = await archiveFixture(t);
+  const save = selectedCheckpoint(w);
+  await save(selected());
+  await dateDraftFiles(w.root, 100);
+  if (variant === "sparse") {
+    await save(w.draft());
+    await dateDraftFiles(w.root, 200, true);
+  }
+  await w.checkpoint(loose(variant === "terminal"));
+  await check();
+}
+test("a loose archived checkpoint cannot reverse the selected worker decisions", (t) =>
+  checkArchivedDecisions(t, "partial"));
+test("a sparse partial head preserves earlier decisions in the same archive", (t) =>
+  checkArchivedDecisions(t, "sparse"));
+test("an unselected terminal checkpoint cannot close an archived review task", (t) =>
+  checkArchivedDecisions(t, "terminal"));
+
+async function checkPartialRetry(
+  t: TestContext,
+  receipt?: "present" | "missing",
+) {
+  const { w, selected, loose, check, scanRoot } = await archiveFixture(t, true);
+  const ref = "artifacts/receipt.txt";
+  if (receipt) {
+    w.context.scanRoot = scanRoot;
+    await mkdir(path.join(w.root, "artifacts"), { recursive: true });
+    await writeFile(path.join(w.root, ref), "Checked the earlier caller.");
+  }
+  await w.write(selected(receipt ? [ref] : []));
+  await dateDraftFiles(w.root, 100);
+  await interruptDraftWrite(w.headPath, () => w.write(loose(true)));
+  const archive = path.join(path.dirname(w.root), "attempts", "attempt-1");
+  await mkdir(path.dirname(archive), { recursive: true });
+  await rename(w.root, archive);
+  await mkdir(w.root);
+  if (receipt === "missing") {
+    await rm(path.join(archive, ref));
+    await mkdir(path.join(w.root, "artifacts"));
+    await writeFile(path.join(w.root, ref), "A different review.");
+  }
+  await w.writeFindings([]);
+  await check(receipt === "missing");
+}
+test("a partial retry retains selected findings and tasks after an interrupted archive", (t) =>
+  checkPartialRetry(t));
+test("a retry honors a rejection backed by the archived receipt", (t) =>
+  checkPartialRetry(t, "present"));
+test("a retry cannot replace a missing archived receipt with a new local file", (t) =>
+  checkPartialRetry(t, "missing"));
+
 for (const interrupted of [false, true])
   test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
     const { normal, recovered, recover } = await recoveryPair(t, "deep");
@@ -1613,6 +1753,37 @@ test("a rejection cannot borrow deferred evidence from a candidate named after i
   const review = await w.read();
   assert.deepEqual(review.deferred, [pending]);
   assert.equal(review.surfaces[0].candidate, undefined);
+});
+
+test("derived IDs tell titles in every script apart and ignore list order", () => {
+  const rows = [
+    "Résumé review",
+    "Kullanıcı girişi",
+    "安全检查",
+    "订单导出存在 SQL 注入",
+    "用户搜索存在 SQL 注入",
+    "البحث لا يتحقق من المالك",
+    "Экспорт не проверяет владельца",
+    "πόδια",
+    "ποδιά",
+  ].map((title) => ({ ruleId: "example", title }));
+  const anchors = (input: typeof rows) =>
+    Object.fromEntries(
+      draftApi
+        .buildFindings(input)
+        .map((row: RecoveredFinding) => [row.title, row.identity.anchor]),
+    );
+  const original = anchors(rows);
+  assert.equal(new Set(Object.values(original)).size, rows.length);
+  assert.deepEqual(anchors(rows.toReversed()), original);
+  const decomposed = "ποδιά".normalize("NFD");
+  assert.equal(
+    anchors([{ ruleId: "example", title: decomposed }])[decomposed],
+    original["ποδιά"],
+  );
+  // Saved scans already use these slugs for Latin-script titles.
+  assert.equal(original["Résumé review"], "resume-review");
+  assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
 });
 
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
