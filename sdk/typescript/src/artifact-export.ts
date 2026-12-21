@@ -1,5 +1,6 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanManifest } from "./models.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { realpath as callbackRealpath } from "node:fs";
@@ -103,11 +104,13 @@ export function resolveArtifactFormat(
 }
 
 export async function writeThreatModel(
-  directory: string,
+  directory: string | RestorationIdentity,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const helper = await scanArtifactWriter(directory);
+  const helper = await scanArtifactWriter(
+    typeof directory === "string" ? directory : directory[0],
+  );
   return helper.projectSavedModel(directory, signal);
 }
 
