@@ -1373,13 +1373,20 @@ test.each([
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
+              const key = "shell_environment_policy.set.EXPLICIT";
               expect(worker).toHaveProperty(
-                "profileOverlay.shell_environment_policy.set.EXPLICIT",
+                `profileOverlay.${key}`,
                 "synthetic-assignment",
               );
-              expect(options.config).toMatchObject({
-                "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
-              });
+              if (options.nativeProfile) {
+                const parent = await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  options.nativeProfile,
+                );
+                expect(parent).toHaveProperty(key, "synthetic-assignment");
+              } else {
+                expect(options.config?.[key]).toBe("synthetic-assignment");
+              }
               expect(keys).not.toContain("OpenAI_Api_Key");
               expect(options.apiKey).toBe(
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
