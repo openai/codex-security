@@ -53,10 +53,14 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
-function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
+function docxBody(
+  body: string,
+  utf16Order?: "LE" | "BE",
+  bom = true,
+): Uint8Array {
   const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
   const bytes = utf16Order
-    ? Buffer.from("\uFEFF" + xml, "utf16le")
+    ? Buffer.from((bom ? "\uFEFF" : "") + xml, "utf16le")
     : Buffer.from(xml);
   if (utf16Order === "BE") bytes.swap16();
   return zipSync({ "word/document.xml": bytes });
@@ -297,13 +301,13 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 });
 
 test.each(["LE", "BE"] as const)(
-  "reads UTF-16%s DOCX document XML",
+  "reads UTF-16%s DOCX document XML with and without a byte order mark",
   async (order) => {
-    const path = await document(
-      "guide.docx",
-      docxBody("<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>", order),
-    );
-    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+    const body = "<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>";
+    for (const bom of [true, false]) {
+      const path = await document("guide.docx", docxBody(body, order, bom));
+      expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+    }
   },
 );
 
