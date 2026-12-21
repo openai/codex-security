@@ -43,7 +43,8 @@ another. With `--include-dependencies`, the CLI also asks a fresh reviewer
 to look for chains once both reviews finish. This requires at least two
 distinct leads, including a dependency match with readable source. A CVE
 and its OSV aliases count as one issue, even across releases or in a
-reimported Codex Security report.
+reimported Codex Security report. For OSV-Scanner SARIF, the reviewer
+uses the aliases in the rule’s `deprecatedIds` field.
 
 The reviewer uses the same `$chain-findings` skill you can invoke directly.
 It traces what the application checks and whether another issue lets the
@@ -74,6 +75,12 @@ In JSON, the first citation holds the remaining references in `chain`,
 the ordered CVE IDs in `cveIds` and the explanation in `chainDescription`.
 SARIF lists the citations in order in `properties.leads`. The first citation
 of each chain carries `cveIds` and `chainDescription`.
+
+Citations with known aliases also include `advisoryAliasGroups`. Each
+group lists IDs for one issue. When you reuse a SARIF export, these groups
+prevent other leads for the same issue from counting as separate steps.
+Older exports with only a flat list of `advisoryIds` do not distinguish
+aliases from independent issues.
 
 Suppose you reuse a Codex Security finding for a missing role check
 that lets a caller reach a vulnerable decoder. If the role check has
