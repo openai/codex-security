@@ -426,6 +426,7 @@ import {
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
+  appServerTurnId,
   executablePathForSpawn,
   environmentWithGit,
   expandHome,
@@ -13639,12 +13640,8 @@ export async function readSkillCommandOutput(
           }
           startTurn();
         } else if (value["id"] === 3) {
-          const id = asRecord(asRecord(value["result"])?.["turn"])?.["id"];
-          if (
-            !threadId ||
-            !isNonEmptyString(id) ||
-            (turnId !== undefined && turnId !== id)
-          ) {
+          const id = appServerTurnId(value["result"], turnId);
+          if (!threadId || !id) {
             fail("Codex returned an invalid turn reply.");
             continue;
           }
@@ -13652,8 +13649,8 @@ export async function readSkillCommandOutput(
           if (recovery) recovery.turnId = turnId;
         }
       } else if (value["method"] === "turn/started" && ownThread) {
-        const id = asRecord(params?.["turn"])?.["id"];
-        if (turnId === undefined && isNonEmptyString(id)) {
+        const id = appServerTurnId(params);
+        if (turnId === undefined && id !== undefined) {
           turnId = id;
           if (recovery) recovery.turnId = turnId;
         }
