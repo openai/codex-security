@@ -61,7 +61,9 @@ function recordedCost(json: string | null) {
       (Array.isArray(usage.warnings) && usage.warnings.includes(costWarning)))
   )
     return { recordedCost: null };
-  const checked = recoveredScanCost.safeParse("usage" in saved ? saved.cost : saved);
+  const checked = recoveredScanCost.safeParse(
+    "usage" in saved ? saved.cost : saved,
+  );
   return checked.success ? { recordedCost: checked.data } : {};
 }
 
