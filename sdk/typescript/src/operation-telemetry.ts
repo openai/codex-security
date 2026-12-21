@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
+import { SCAN_MODES } from "./scan-modes.js";
 import type { ScanUsageMeasurement } from "./cost.js";
 import { writeAtomicJson } from "./publication-state.js";
 import {
@@ -16,15 +18,27 @@ import {
 import { isNonEmptyString } from "./value.js";
 import { VERSION } from "./version.js";
 
-export type OperationOutcome =
-  "completed" | "failed" | "canceled" | "unresolved";
-export type OperationFailureCategory =
-  | "configuration"
-  | "authentication"
-  | "input"
-  | "budget"
-  | "execution"
-  | "canceled";
+const commands = [
+  "scan",
+  "patch",
+  "validate",
+  "policy",
+  "verify-fix",
+  "assess-patch-risk",
+  "exploitability",
+  "exploitability check", // Older local journals.
+] as const;
+const outcomes = ["completed", "failed", "canceled", "unresolved"] as const;
+const failureCategories = [
+  "configuration",
+  "authentication",
+  "input",
+  "budget",
+  "execution",
+  "canceled",
+] as const;
+export type OperationOutcome = (typeof outcomes)[number];
+export type OperationFailureCategory = (typeof failureCategories)[number];
 
 /** Content-free operational receipts. IDs are for joins, never metric labels. */
 export interface OperationTelemetryEvent {
@@ -38,15 +52,7 @@ export interface OperationTelemetryEvent {
   occurredAt: string;
   observedAt: string;
   type: "attempt_started" | "attempt_finished";
-  command:
-    | "scan"
-    | "patch"
-    | "validate"
-    | "policy"
-    | "verify-fix"
-    | "assess-patch-risk"
-    | "exploitability"
-    | "exploitability check"; // Older local journals.
+  command: (typeof commands)[number];
   surface: "cli" | "sdk";
   packageVersion: string;
   mode?: "standard" | "deep" | "multi-pass";
@@ -311,9 +317,109 @@ export class OperationTelemetry {
   }
 }
 
-function validAmount(value: number): boolean {
-  return Number.isFinite(value) && value >= 0;
-}
+const count = z.int().nonnegative();
+const amount = z.number().nonnegative();
+const timestamp = z.iso.datetime({ offset: true });
+const rates = z.looseObject({
+  input: amount,
+  cacheRead: amount,
+  cacheWrite: amount,
+  output: amount,
+});
+const cost = z.looseObject({
+  model: z.string(),
+  inputTokens: count,
+  cachedInputTokens: count,
+  cacheWriteInputTokens: count,
+  cacheWriteInputTokensReported: z.boolean().exactOptional(),
+  outputTokens: count,
+  estimatedUsd: amount,
+  estimatedUsdRange: z
+    .looseObject({
+      min: amount,
+      max: amount.nullable(),
+      context: z.literal("unknown"),
+    })
+    .exactOptional(),
+  pricing: z
+    .looseObject({
+      source: z.string(),
+      asOf: z.string(),
+      serviceTier: z.literal("standard"),
+      context: z.literal("short"),
+      usdPerMillionTokens: rates,
+      longContextUsdPerMillionTokens: rates.exactOptional(),
+    })
+    .exactOptional(),
+});
+const usage = z.looseObject({
+  input_tokens: count,
+  cached_input_tokens: count,
+  cache_write_input_tokens: count,
+  cache_write_input_tokens_reported: z.boolean().exactOptional(),
+  output_tokens: count,
+  reasoning_output_tokens: count,
+  total_tokens: count,
+});
+const measurement = z.looseObject({
+  coverage: z.enum(["complete", "partial", "unavailable"]),
+  // Preserve available tokens even when older receipts lack a usable price.
+  cost: cost.nullable().catch(null),
+  usage: usage.nullable().default(null),
+  observedAt: timestamp,
+  threadCount: count,
+  missingThreadCount: count,
+  coverageScope: z.array(z.string()).exactOptional(),
+  warnings: z.array(z.string()).exactOptional(),
+});
+// A price-only stub with no valid price or usage still identifies an attempt.
+// Leave its measurement absent instead of inventing thread counts or timestamps.
+const emptyMeasurement = measurement
+  .partial({ observedAt: true, threadCount: true, missingThreadCount: true })
+  .refine((m) => m.usage === null && m.cost === null)
+  .transform(() => undefined);
+
+const id = z.string().min(1);
+const receipt = z.looseObject({
+  schemaVersion: z.literal(1),
+  eventId: id,
+  operationId: z.string(), // Caller-provided IDs may be empty.
+  attemptId: id,
+  parentAttemptId: z.string().exactOptional(),
+  usageScopeId: id,
+  occurredAt: timestamp,
+  observedAt: timestamp,
+  command: z.enum(commands),
+  surface: z.enum(["cli", "sdk"]),
+  packageVersion: z.string().min(1),
+  mode: z.enum([...SCAN_MODES, "multi-pass"]).exactOptional(),
+  // Older receipts without this flag were counted as initial attempts.
+  resumed: z.boolean().default(false),
+  reusedResult: z.boolean().exactOptional(),
+  failureCategory: z.enum(failureCategories).exactOptional(),
+  durationMs: amount.exactOptional(),
+  measurement: measurement.or(emptyMeasurement).exactOptional(),
+  findingCount: count.exactOptional(),
+  reviewedSurfaceCount: count.exactOptional(),
+  deferredCount: count.exactOptional(),
+  pluginVersion: z.string().exactOptional(),
+  providerFamily: z.string().exactOptional(),
+  validationDisposition: z
+    .enum(["reportable", "suppressed", "not_applicable", "deferred"])
+    .exactOptional(),
+  artifactComplete: z.boolean().exactOptional(),
+  collection: z.looseObject({ persisted: count, writeFailures: count }),
+});
+const savedEvent = z.discriminatedUnion("type", [
+  receipt.extend({
+    type: z.literal("attempt_started"),
+    outcome: z.never().exactOptional(),
+  }),
+  receipt.extend({
+    type: z.literal("attempt_finished"),
+    outcome: z.enum(outcomes),
+  }),
+]);
 
 /** Read durable receipts, retaining explicit evidence of truncated/corrupt records. */
 export async function readOperationTelemetry(stateDirectory: string): Promise<{
@@ -335,30 +441,11 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
     )) {
       if (!line) continue;
       try {
-        const event = JSON.parse(line) as OperationTelemetryEvent;
-        if (
-          event.schemaVersion !== 1 ||
-          !isNonEmptyString(event.eventId) ||
-          !isNonEmptyString(event.attemptId) ||
-          typeof event.operationId !== "string" ||
-          !isNonEmptyString(event.usageScopeId) ||
-          (event.type === "attempt_finished"
-            ? !["completed", "failed", "canceled", "unresolved"].includes(
-                event.outcome ?? "",
-              )
-            : event.type !== "attempt_started" ||
-              event.outcome !== undefined) ||
-          (event.resumed !== undefined && typeof event.resumed !== "boolean") ||
-          (event.reusedResult !== undefined &&
-            typeof event.reusedResult !== "boolean") ||
-          (event.durationMs !== undefined && !validAmount(event.durationMs)) ||
-          (event.measurement !== undefined &&
-            !["complete", "partial", "unavailable"].includes(
-              event.measurement?.coverage,
-            ))
-        ) {
-          parseFailures++;
-        } else events.push(event);
+        const raw: unknown = JSON.parse(line);
+        const { measurement, ...event } = savedEvent.parse(raw);
+        events.push(
+          measurement === undefined ? event : { ...event, measurement },
+        );
       } catch {
         parseFailures++;
       }
@@ -433,7 +520,7 @@ export function summarizeOperationTelemetry(
     );
     usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     const estimate = event.measurement?.cost?.estimatedUsd;
-    const priced = estimate !== undefined && validAmount(estimate);
+    const priced = amount.validate(estimate);
     if (priced) pricedAttempts++;
     // Without the initial attempt, resumed usage may overlap another scope.
     if (origin.resumed === true) continue;

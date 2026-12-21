@@ -17,6 +17,7 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import type { WorkflowState } from "../src/finding-workflow.js";
 import { TestClient } from "./support/api-client.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -300,6 +301,18 @@ test("reports corrupt records, including an interrupted final write, while retai
   expect(terminal.type).toBe("attempt_finished");
   const invalid = [
     { schemaVersion: 2 },
+    { command: 42 },
+    { command: "unknown" },
+    { surface: "other" },
+    { packageVersion: undefined },
+    { occurredAt: undefined },
+    { observedAt: "yesterday" },
+    { collection: undefined },
+    { collection: { persisted: 1, writeFailures: -1 } },
+    { mode: "other" },
+    { findingCount: 0.5 },
+    { validationDisposition: "other" },
+    { measurement: { coverage: "partial", usage: { input_tokens: "5" } } },
     { operationId: undefined },
     { usageScopeId: undefined },
     { attemptId: "" },
@@ -325,6 +338,49 @@ test("reports corrupt records, including an interrupted final write, while retai
   });
 });
 
+test("reads older and extended receipts around malformed events without losing partial usage", async () => {
+  const directory = await temporaryDirectory();
+  const journal = new OperationTelemetry({ directory, ...journalOptions });
+  await journal.start();
+  await journal.finish("completed");
+  const { events } = await readOperationTelemetry(directory);
+  const start = {
+    ...events[0]!,
+    command: "exploitability check" as const,
+    resumed: undefined,
+    extension: { retained: true },
+  };
+  const measurement = {
+    ...measurementFromUsage({ input_tokens: 3, output_tokens: 1 }, "unpriced"),
+    coverage: "partial" as const,
+    missingThreadCount: 1,
+    extension: 2,
+  };
+  const end = {
+    ...events[1]!,
+    command: start.command,
+    measurement: { ...measurement, cost: {} },
+  };
+  const corrupt = { ...end, attemptId: "bad", eventId: "bad", command: 42 };
+  await writeFile(
+    join(directory, "telemetry", `${journal.attemptId}.jsonl`),
+    [start, corrupt, end].map((e) => JSON.stringify(e)).join("\n"),
+  );
+  const saved = await readOperationTelemetry(directory);
+  expect(saved.parseFailures).toBe(1);
+  expect(saved.events).toEqual([
+    { ...start, resumed: false },
+    { ...end, measurement: { ...measurement, cost: null } },
+  ]);
+  expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
+    attempts: 1,
+    outcomes: { completed: 1 },
+    observedTokens: 4,
+    totalTokens: null,
+    pricedAttempts: 0,
+  });
+});
+
 test.each([{}, { estimatedUsd: -1 }])(
   "a saved cost with no valid estimate leaves the attempt unpriced: %p",
   async (cost) => {
@@ -341,6 +397,8 @@ test.each([{}, { estimatedUsd: -1 }])(
       }),
     );
     const saved = await readOperationTelemetry(directory);
+    expect(saved.parseFailures).toBe(0);
+    expect(saved.events[0]).not.toHaveProperty("measurement");
     expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
       attempts: 1,
       pricedAttempts: 0,
