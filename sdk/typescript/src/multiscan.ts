@@ -275,6 +275,11 @@ export async function runMultiscan(
       ),
     )
   ).flat();
+  const executableRoots = (output: string) => [
+    ...sourceRoots,
+    join(output, "checkouts"),
+    join(output, "recovery-checkouts"),
+  ];
   const protectedSources = await Promise.all(
     sourceRoots.map(async (root) => {
       const path = root.toString();
@@ -294,11 +299,6 @@ export async function runMultiscan(
     options.outputDir,
     (link) => requireOutputOutsideRepositories(protectedSources, link),
   );
-  const executableRoots = (output: string) => [
-    ...sourceRoots,
-    join(output, "checkouts"),
-    join(output, "recovery-checkouts"),
-  ];
   const prompts = await resolveScanPrompts(options, () =>
     withProtectedExecutableRoots(
       executableRoots(requestedOutput),
