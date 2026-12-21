@@ -14,11 +14,7 @@ import {
   modelscanReportFormat,
   readModelScanFindings,
 } from "./modelscan-findings.js";
-import {
-  readTenableFindings,
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
+import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import {
   readTenzaiFindings,
@@ -72,13 +68,6 @@ export const LOCAL_ONLY_PROVIDERS = {
       references: readonly ExternalSourceRepository[],
     ) => localScannerRepository(url, references, "ModelScan").source,
   },
-  tenable: {
-    name: "Tenable",
-    format: tenableReportFormat,
-    read: (path: string, url = "", local?: LocalReaderContext) =>
-      readTenableFindings(path, url, local?.references),
-    checkout: tenableSourceRepository,
-  },
   tenzai: {
     name: "Tenzai",
     format: tenzaiReportFormat,
@@ -87,10 +76,6 @@ export const LOCAL_ONLY_PROVIDERS = {
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
-
-export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
-  .filter(isLocalOnly)
-  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
 
 export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
   return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
@@ -262,6 +247,10 @@ export async function readExternalFindings(
     };
   const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
+  if (provider === "tenable")
+    return {
+      findings: await readTenableFindings(path, url, references, target),
+    };
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];

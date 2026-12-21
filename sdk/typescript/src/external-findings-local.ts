@@ -1,3 +1,7 @@
+import {
+  tenableReportFormat,
+  tenableSourceRepository,
+} from "./tenable-findings.js";
 import { relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
@@ -46,6 +50,7 @@ import {
 } from "./external-findings.js";
 import {
   cloudRepositoryUrlKey,
+  type ExternalImportTarget,
   requireSafeJsonInteger,
   repositoryUrlKey,
   validateExternalEvidence,
@@ -61,8 +66,7 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
-  localOnlyReaders,
-  isLocalOnly,
+  requireCloudReader,
   type LocalFindingProvider,
 } from "./external-findings-read.js";
 import {
@@ -261,7 +265,7 @@ function findingKey(provider: string | undefined, id: string) {
 }
 
 function validateLocalFindings(current: ExternalFindings, selected?: string) {
-  const formats = new Set([current.report?.["format"]]);
+  checkNativeProvider(current.report?.["format"], selected, "local");
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
@@ -281,15 +285,12 @@ function validateLocalFindings(current: ExternalFindings, selected?: string) {
       throw new CodexSecurityError(
         "Imported evidence requires a title and severity.",
       );
-    formats.add(finding.evidence.source_data?.["format"]);
+    checkNativeProvider(
+      finding.evidence.source_data?.["format"],
+      selected,
+      "local",
+    );
   }
-  for (const { provider, name, format } of checkoutReaders)
-    if (selected !== provider && formats.has(format))
-      throw new CodexSecurityError(
-        provider === "modelscan"
-          ? "ModelScan evidence requires the native JSON report to verify model paths."
-          : `Retained ${name} evidence requires the ${provider} provider.`,
-      );
 }
 
 function checkStoredNumber(value: number): void {
@@ -953,13 +954,47 @@ export function distinctSourceRepositories(
   });
 }
 
-const crowdstrike = {
-  provider: "crowdstrike",
-  name: "CrowdStrike",
-  format: crowdstrikeReportFormat,
-  checkout: crowdstrikeCheckout,
+const checkoutReaders = {
+  ...LOCAL_ONLY_PROVIDERS,
+  tenable: {
+    name: "Tenable",
+    format: tenableReportFormat,
+    checkout: tenableSourceRepository.bind(null, "local"),
+  },
+  crowdstrike: {
+    name: "CrowdStrike",
+    format: crowdstrikeReportFormat,
+    checkout: crowdstrikeCheckout,
+  },
 } as const;
-const checkoutReaders = [...localOnlyReaders, crowdstrike];
+
+function needsCheckout(
+  provider: string,
+): provider is keyof typeof checkoutReaders {
+  return Object.hasOwn(checkoutReaders, provider);
+}
+
+const providersByFormat = new Map<unknown, keyof typeof checkoutReaders>(
+  Object.keys(checkoutReaders)
+    .filter(needsCheckout)
+    .map((provider) => [checkoutReaders[provider].format, provider]),
+);
+
+export function checkNativeProvider(
+  format: unknown,
+  selected: string | undefined,
+  target: ExternalImportTarget,
+) {
+  const provider = providersByFormat.get(format);
+  if (!provider) return;
+  if (target === "cloud") requireCloudReader({ provider });
+  if (provider !== selected)
+    throw new CodexSecurityError(
+      provider === "modelscan"
+        ? "ModelScan evidence requires the native JSON report to verify model paths."
+        : `Retained ${checkoutReaders[provider].name} evidence requires the ${provider} provider.`,
+    );
+}
 
 async function bindScannerCheckout(
   source: ExternalSourceRepository,
@@ -1013,7 +1048,7 @@ export async function prepareCrowdStrikeCloudReport(
     throw new CodexSecurityError(
       "CrowdStrike Cloud imports require a verified source repository URL.",
     );
-  await bindScannerCheckout(source, crowdstrike.name, context);
+  await bindScannerCheckout(source, checkoutReaders.crowdstrike.name, context);
   const report: ExternalFindings = {
     ...input,
     findings: [],
@@ -1103,9 +1138,8 @@ export async function prepareLocalImport(
     "import",
   );
   const references = [...readerSources, ...parsedSources];
-  if (provider === "crowdstrike" || isLocalOnly(provider)) {
-    const local =
-      provider === "crowdstrike" ? crowdstrike : LOCAL_ONLY_PROVIDERS[provider];
+  if (needsCheckout(provider)) {
+    const local = checkoutReaders[provider];
     const source = await local.checkout(
       current,
       options.sourceRepositoryUrl,
