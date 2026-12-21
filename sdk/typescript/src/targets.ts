@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -9,6 +10,7 @@ import { constants, realpathSync, type Stats } from "node:fs";
 import {
   lstat,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -403,14 +405,24 @@ export async function readGitPointer(
 
 /** @internal Git checks HEAD before consulting a common directory pointer. */
 export async function isGitHead(
-  directory: string,
+  path: string | Buffer,
   head: Stats,
   signal?: AbortSignal,
 ) {
-  const path = join(directory, "HEAD");
-  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
-  const contents = await readGitPointer(path, signal);
-  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+  if (head.isSymbolicLink()) {
+    const target = await readlink(path);
+    return target.startsWith("refs/") || target.startsWith(`refs${sep}`);
+  }
+  // Git's validate_headref inspects at most 255 bytes.
+  const header = Buffer.alloc(255);
+  const file = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NONBLOCK ?? 0) |
+      (constants.O_NOFOLLOW ?? 0),
+  );
+  await abortable(() => file.read(header), signal).finally(() => file.close());
+  return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
 }
 
 export async function isGitMetadataDirectory(
@@ -474,7 +486,8 @@ export async function isGitMetadataDirectory(
   if (!head.isFile() && !head.isSymbolicLink()) return false;
   const common = await metadata("commondir");
   if (common && !common.isFile()) {
-    if (!(await isGitHead(repository, head, signal))) return false;
+    if (!(await isGitHead(join(repository, "HEAD"), head, signal)))
+      return false;
     requireGitPointer(join(repository, "commondir"), common);
   }
   try {
@@ -580,13 +593,7 @@ export async function gitObjectDirectories(
     try {
       return realpathSync.native(path);
     } catch (error) {
-      if (
-        ["ENOENT", "ENOTDIR"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        )
-      )
-        return null;
-      throw error;
+      return nullIfMissingPath(error);
     }
   };
   while (pending.length > 0) {
@@ -1242,7 +1249,7 @@ export function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
-  const { code } = error as NodeJS.ErrnoException;
+  const code = nodeErrorCode(error);
   return (
     code === "ENOENT" ||
     code === "ENOTDIR" ||
@@ -1417,13 +1424,14 @@ function expandHome(value: string): string {
 }
 
 /** @internal */
-export function nullIfMissingFile(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT") return null;
+export function nullIfMissingFile(error: unknown): null {
+  if (nodeErrorCode(error) === "ENOENT") return null;
   throw error;
 }
 
 /** @internal */
-export function nullIfMissingPath(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+export function nullIfMissingPath(error: unknown): null {
+  const code = nodeErrorCode(error);
+  if (code === "ENOENT" || code === "ENOTDIR") return null;
   throw error;
 }

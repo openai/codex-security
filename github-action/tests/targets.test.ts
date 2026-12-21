@@ -65,7 +65,7 @@ test('PR target resolves merge base and preserves exact upload head identity', a
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
-  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']]) {
+  for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']] as const) {
     for (const origin of [
       `https://${host}/example/repo.git`, `https://${host}:443/example/repo`,
       `https://${host.toUpperCase()}/Example/Repo.git/`,
@@ -89,7 +89,8 @@ test('target resolution checks the configured SSH origin against the triggering 
   f.run('remote', 'set-url', 'origin', 'ssh://git@ssh.github.com:443/example/repo.git');
   const target = await resolveTarget(f.inputs({scope:'repository'}), schedule);
   assert.equal(target.scannedSha, head); assert.equal(target.publishable, true);
-  assert.equal(target.analysisRef, 'refs/heads/main'); assert.equal(target.diffBase, undefined);
+  assert.equal(target.analysisRef, 'refs/heads/main');
+  assert.equal(Object.hasOwn(target, 'diffBase'), false);
   await assert.rejects(resolveTarget(f.inputs(), enterpriseEvent), /origin does not match/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), {...schedule, repository:'example/other'}), /origin does not match/);
 });
@@ -265,7 +266,7 @@ test('worktree configuration is optional and clean linked checkouts are accepted
   for (const [key, value] of [
     ['http.https://github.com/.extraheader', 'AUTHORIZATION: bearer synthetic-worktree-key'],
     ['include.path', join(f.path, 'synthetic-external-config')],
-  ]) {
+  ] as const) {
     f.run('-C', checkout, 'config', '--worktree', key, value);
     await assert.rejects(resolveTarget(inputs, f.event(f.base, 'schedule')), /persist-credentials/);
     f.run('-C', checkout, 'config', '--worktree', '--unset', key);

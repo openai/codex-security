@@ -1,4 +1,3 @@
-import { delimiter, join } from "node:path";
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
 import { parseJsonLines, readJsonLines } from "./support/json.js";
@@ -19,6 +18,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import {
   resolveTrustedExecutable,
@@ -87,22 +87,30 @@ describe("multiscan", () => {
     { path, revision }: Awaited<ReturnType<typeof repository>>,
   ) {
     expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
+    const host = dirname(path);
     await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
+    await executable(join(host, "git"), "#!/bin/sh\nexit 0\n");
     const roots = await localFetchProtectionRoots(source);
     await withProtectedExecutableRoots(roots, async () => {
-      expect(
-        await resolveTrustedExecutable("git", { PATH: path }, []),
-      ).toBeNull();
+      const env = { PATH: [path, host].join(delimiter) };
+      expect(await resolveTrustedExecutable("git", env, [])).toMatchObject({
+        executable: join(host, "git"),
+      });
     });
   }
 
-  testPosix(
-    "skips a FIFO when Git selects the suffixed repository",
-    async () => {
+  testPosix.each(["FIFO", "stale commondir alias"])(
+    "protects only the selected suffixed repository after a %s",
+    async (kind) => {
       const root = await temporaryDirectory();
       const source = join(root, "source");
       const selected = await repository(root, "source.git");
-      expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      if (kind === "FIFO") {
+        expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      } else {
+        await repository(root, "source");
+        await writeFile(join(source, ".git", "commondir"), root + "/.\n");
+      }
       await expectProtectedSource(source, selected);
     },
   );
@@ -552,16 +560,27 @@ describe("multiscan", () => {
       "modern",
       `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
     ],
-  ] as const)("preserves duplicate owner keys (%s)", async (kind, owner) => {
+    [
+      "invalid UTF-8",
+      Buffer.from(
+        `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"\xff"}`,
+        "latin1",
+      ),
+    ],
+    [
+      "non-finite start time",
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
+    ],
+  ] as const)("preserves malformed lease owners (%s)", async (_kind, owner) => {
     const { paths } = await repositoryFixture("ambiguous");
     const lock = join(paths.output, ".lock");
     await mkdir(lock, { recursive: true, mode: 0o700 });
     const path = join(lock, "owner.json");
     await writeFile(path, owner);
-    if (kind === "modern") await expire(path);
+    await expire(path);
     await expect(
       runMultiscan(options(paths, client(completeRun))),
-    ).rejects.toThrow("unrecognized multiscan lock");
+    ).rejects.toThrow(/unrecognized multiscan lock|valid UTF-8/u);
     expect(await readFile(path)).toEqual(Buffer.from(owner));
   });
 
@@ -595,41 +614,33 @@ describe("multiscan", () => {
     }
   });
 
-  test("refuses campaign output inside the repository Git selects by appending .git", async () => {
-    const { paths, source } = await repositoryFixture("selected.git", "repo");
-    const requested = join(paths.root, "selected");
-    expect(git(source.path, "ls-remote", requested, "HEAD")).toBe(
-      `${source.revision}\tHEAD`,
-    );
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nrepo,${requested},${source.revision}\n`,
-    );
-    const outputDir = join(source.path, "results");
-    await expect(
-      runMultiscan({ ...options(paths, client(completeRun)), outputDir }),
-    ).rejects.toThrow("protected scan root");
-    await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  test("protects bare Git storage selected through a repository alias", async () => {
-    const { paths, source } = await repositoryFixture("source");
-    const storage = join(paths.root, "storage.git");
-    const alias = join(paths.root, "source-alias");
-    git(source.path, "clone", "--bare", "--quiet", source.path, storage);
-    await linkDirectory(storage, alias);
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nrepo,${alias},${source.revision}\n`,
-    );
-    const outputDir = join(storage, "results");
-    const configured = options(paths, client(completeRun));
-    await expect(runMultiscan({ ...configured, outputDir })).rejects.toThrow(
-      "protected scan root",
-    );
-    await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
-  });
+  test.each([".git fallback", "bare alias"])(
+    "protects the Git source selected by %s",
+    async (kind) => {
+      const { paths, source } = await repositoryFixture("source.git", "repo");
+      const requested = join(paths.root, "source");
+      let storage = source.path;
+      if (kind === "bare alias") {
+        storage = join(paths.root, "storage.git");
+        git(source.path, "clone", "--bare", "--quiet", source.path, storage);
+        await linkDirectory(storage, requested);
+      }
+      expect(git(storage, "ls-remote", requested, "HEAD")).toBe(
+        `${source.revision}\tHEAD`,
+      );
+      await writeFile(
+        paths.input,
+        `id,repository,revision\nrepo,${requested},${source.revision}\n`,
+      );
+      const outputDir = join(storage, "results");
+      const configured = options(paths, client(completeRun));
+      await expect(runMultiscan({ ...configured, outputDir })).rejects.toThrow(
+        "protected scan root",
+      );
+      await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+    },
+  );
 
   test("checks campaign output and repository links before creating files", async () => {
     const { paths, source } = await repositoryFixture("source");

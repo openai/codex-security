@@ -583,6 +583,7 @@ test("repeated publication conflicts re-read the winning terminal and never reve
     },
   );
   assert.equal(result.status, "draft_written");
+  assert.equal(result.complete, true);
   assert.equal(attempts, 10);
   assert.deepEqual(await readdir(path.join(f.root, "drafts")), []);
 });
@@ -793,6 +794,7 @@ test("parent publication builds the bound target and retains semantic finding, e
   const published = await f.read();
   assert.deepEqual(result, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     reviewState: published,
@@ -919,6 +921,26 @@ test("generated tasks reserve later explicit and candidate owners even when the 
     { ...owned, id: candidate },
   ]);
   for (const row of [first, second, owned]) assert.ok(!("id" in row));
+});
+
+test("anonymous and candidate tasks with the same base fill different suffix gaps", async (t) => {
+  const anonymous = { reason: "Review caller" };
+  const first = await fixture(t, "standard");
+  await first.writeReviewState({ deferred: [anonymous] });
+  const [{ id }] = (await first.read()).deferred;
+  const tasks = [
+    anonymous,
+    { candidateId: id, reason: "Candidate" },
+    { candidateId: id + "-2", reason: "Later candidate" },
+    { id, candidateId: "owner", reason: "Explicit" },
+    anonymous,
+  ];
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({ deferred: tasks });
+  assert.deepEqual(
+    (await f.read()).deferred.map((row: { id: string }) => row.id),
+    [id + "-3", id + "-2", id + "-2-2", id, id + "-4"],
+  );
 });
 
 test("the manifest references an existing regular, readable hardening portfolio", async (t) => {

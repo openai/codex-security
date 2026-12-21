@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
@@ -34,11 +35,9 @@ import {
   isAbsolute,
   join,
   parse as parsePath,
-  posix,
   relative,
   resolve,
   sep,
-  win32,
 } from "node:path";
 import {
   Codex,
@@ -56,6 +55,8 @@ import { asRecord, isRecord } from "./record.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
+  patchChangedFilesSchema,
+  filesMatchPatchStatus,
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
   verificationMethod,
@@ -64,6 +65,7 @@ import {
 import {
   createProfileCodex,
   createProviderProfile,
+  privateLaunchProfile,
   privateReplayOverrides,
   providerPreflightCommand,
   workspacePolicyConfig,
@@ -71,7 +73,7 @@ import {
 } from "./provider-profile.js";
 
 import {
-  NO_CREDENTIALS_MESSAGE,
+  noCredentialsMessage,
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
@@ -121,6 +123,7 @@ import {
   type ScanModelConfiguration,
   writeCodexConfig,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import {
   estimateScanCost,
   readScanBudgetUsage,
@@ -187,9 +190,9 @@ import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   assessFinding,
+  validationResponseSchema,
   type ValidationProvider,
-  type ValidationItemRecord,
-  type ValidationProvenance,
+  type ValidationProviderAssessment,
 } from "./validation-provider.js";
 export { SCAN_AUTH_MODES } from "./scan-settings.js";
 export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
@@ -235,13 +238,20 @@ import {
   deepModelFileInputs,
   validateDeepModelFileInputs,
 } from "./scan-inputs.js";
-import { scanRequestDigest } from "./finding-workflow.js";
 import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
-import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
-import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
+import {
+  recoveredUsage,
+  scanMetadataSchema,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
+import {
+  FindingWorkflow,
+  workflowDigest,
+  scanRequestDigest,
+} from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
@@ -250,6 +260,7 @@ import {
   type TurnResultMetadata,
 } from "./result.js";
 import {
+  bindPolicyOutput,
   formatSecurityPolicyText,
   inspectSecurityPolicySources,
   readSecurityPolicySnapshot,
@@ -295,6 +306,7 @@ import {
   type OperationTelemetryEvent,
 } from "./operation-telemetry.js";
 import {
+  CLI_NAME,
   CODEX_EXECUTABLE_VERSION,
   CODEX_SDK_VERSION,
   VERSION,
@@ -424,6 +436,7 @@ interface PreparedRuntime {
 }
 
 interface PreparedSession {
+  parentProfile?: ProviderProfile;
   toolRoots: readonly string[];
   pricingContext?: ScanPricingContext;
   safetyIdentifier?: string;
@@ -577,30 +590,26 @@ export interface ValidationOptions extends Pick<
   reasoningEffort?: string;
 }
 
-const validationResponseSchema = z.strictObject({
-  disposition: z.enum([
-    "reportable",
-    "suppressed",
-    "not_applicable",
-    "deferred",
-  ]),
-  report: z.string().trim().min(1),
-});
-
-export interface ValidationResult extends z.infer<
-  typeof validationResponseSchema
-> {
-  outputDir: string;
-  threadId: string | null;
-  provenance?: ValidationProvenance;
-  unavailable?: string;
-  record?: ValidationItemRecord;
-}
-
 const validationResultSchema = validationResponseSchema.extend({
   outputDir: z.string(),
   threadId: z.string().nullable(),
 });
+
+export interface ValidationResult
+  extends
+    z.infer<typeof validationResultSchema>,
+    Partial<
+      Pick<
+        ValidationProviderAssessment,
+        "provenance" | "unavailable" | "record"
+      >
+    > {}
+
+function isValidationProvider(
+  configured: ValidationProviderSettings | ValidationProvider,
+): configured is ValidationProvider {
+  return "validate" in configured && typeof configured.validate === "function";
+}
 
 const cachedValidationSchema = z.object({
   assessment: validationResultSchema,
@@ -663,24 +672,6 @@ type PatchOutcome = { readonly changedFiles: readonly string[] } & (
 
 export type PatchResult = PatchResultMetadata & PatchOutcome;
 
-function isRepositoryRelativePatchPath(value: string): boolean {
-  const posixPath = posix.normalize(value);
-  const windowsPath = win32.normalize(value);
-  return (
-    !posix.isAbsolute(value) &&
-    win32.parse(value).root === "" &&
-    posixPath !== "." &&
-    posixPath !== ".." &&
-    !posixPath.startsWith("../") &&
-    windowsPath !== "." &&
-    windowsPath !== ".." &&
-    !windowsPath.startsWith("..\\")
-  );
-}
-
-const patchChangedFilesSchema = z.array(
-  z.string().min(1).refine(isRepositoryRelativePatchPath),
-);
 const patchResponseSchema = z.strictObject({
   status: FindingPatchSchema.shape.status,
   changedFiles: patchChangedFilesSchema,
@@ -697,9 +688,8 @@ function patchOutcomeFromResponse(
   switch (status) {
     case "verified":
     case "no_change": {
-      const changed = changedFiles.length > 0;
       if (
-        changed !== (status === "verified") ||
+        !filesMatchPatchStatus(status, changedFiles) ||
         !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
@@ -1068,6 +1058,7 @@ export class CodexSecurity {
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
+      validationDisposition: (assessment) => assessment.disposition,
       repository: options.repositoryPath,
       options,
     });
@@ -1078,12 +1069,9 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider =
-        "validate" in configured && typeof configured.validate === "function"
-          ? configured
-          : validationProviderFromConfiguration(
-              configured as ValidationProviderSettings,
-            );
+      const provider = isValidationProvider(configured)
+        ? configured
+        : validationProviderFromConfiguration(configured);
       const assessment = await assessFinding(provider, options.finding, {
         repositoryPath: options.repositoryPath,
         signal,
@@ -1193,7 +1181,7 @@ export class CodexSecurity {
       let checkpoint:
         | {
             workflow: FindingWorkflow;
-            binding: JsonObject;
+            binding: WorkflowReviewBinding;
             key: string;
             replace: boolean;
           }
@@ -1272,7 +1260,7 @@ export class CodexSecurity {
             configuration,
           ),
         );
-        let source: JsonObject | null = null;
+        let source: WorkflowSource | null = null;
         // Caching is optional when private storage would exclude the entire target.
         if (!isWithin(sqliteHome, inputs.repository)) {
           if (isWithin(inputs.repository, sqliteHome)) {
@@ -1524,7 +1512,7 @@ export class CodexSecurity {
           privateStatePaths,
         });
         if (current !== null) {
-          if (workflowDigest(current) !== workflowDigest(binding["source"])) {
+          if (workflowDigest(current) !== workflowDigest(binding.source)) {
             throw new CodexSecurityError(
               "Repository changed during validation.",
             );
@@ -1714,9 +1702,17 @@ export class CodexSecurity {
         outcome = patchOutcomeFromResponse(
           patchResponseSchema.parse(JSON.parse(turn.finalResponse)),
         );
-      } catch {
+      } catch (error) {
+        // Explain invalid paths without echoing the model's response.
+        const invalidPath =
+          error instanceof z.ZodError &&
+          error.issues.some(
+            ({ path }) => path[0] === "changedFiles" && path.length > 1,
+          );
         throw new CodexSecurityError(
-          "Finding patch returned an invalid result.",
+          invalidPath
+            ? "Finding patch returned an invalid result. Each changedFiles entry must be a relative file path inside the repository."
+            : "Finding patch returned an invalid result.",
         );
       }
       const activeTracker = tracker;
@@ -1923,6 +1919,7 @@ export class CodexSecurity {
       budgetController.signal,
     ]);
     let outputDir = "";
+    let output: Awaited<ReturnType<typeof bindPolicyOutput>> | undefined;
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
@@ -1992,15 +1989,17 @@ export class CodexSecurity {
         this.#dependencies.preparePolicyOutputDirectory ??
         preparePolicyOutputDirectory
       )(outputDir);
+      output = await bindPolicyOutput(outputDir);
       if (options.knowledgeBasePaths?.length) {
         knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBasePaths,
           signal,
-          outputDir,
+          output,
           inputs.repository,
         );
       }
       notifyObserver(options, "onOutputDirReady")(outputDir);
+      await output.verify();
       const guidance = await resolveSecurityPolicyGuidance(
         target,
         runtime.plugin.pluginRoot,
@@ -2195,11 +2194,11 @@ export class CodexSecurity {
         }
       };
       return await runSecurityPolicyStages({
+        output,
         target,
         snapshot,
         policyPaths: inputs.policyPaths,
         gitMetadataPaths: inputs.gitMetadataPaths,
-        outputDir,
         guidance,
         pluginRoot: runtime.plugin.pluginRoot,
         ...(this.config.pluginPath === undefined
@@ -2231,6 +2230,11 @@ export class CodexSecurity {
     } finally {
       try {
         await knowledgeBase?.cleanup();
+      } catch (error) {
+        warnCleanupFailed(options, error, "policy generation");
+      }
+      try {
+        await output?.close();
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }
@@ -2289,6 +2293,7 @@ export class CodexSecurity {
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
     let findingUpdateTracker: FindingUpdateTracker | undefined;
+    let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
     const customValidation = {
@@ -2303,6 +2308,7 @@ export class CodexSecurity {
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
+    let observedPhase: ObservedScanPhase | undefined;
     let activeScan: RegisteredScan | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
@@ -2390,6 +2396,7 @@ export class CodexSecurity {
         temporaryRoot,
         mode,
       );
+      scanSession = session;
       const {
         runtime,
         runtimeHome,
@@ -2616,7 +2623,7 @@ export class CodexSecurity {
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
-              runtime.plugin.installedRoot,
+              standard ? shellPluginRoot : runtime.plugin.installedRoot,
               skillName,
               standard,
             );
@@ -2645,6 +2652,11 @@ export class CodexSecurity {
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const trackStoppedPhase =
+        standard &&
+        !hosted &&
+        options.validationPrompt === undefined &&
+        standardCapabilities?.["stoppedScanPhaseObservation"] === 1;
       const trackScopedInventory =
         options.resumeScanId === undefined &&
         !hosted &&
@@ -2664,11 +2676,9 @@ export class CodexSecurity {
       ): void => {
         const liveEvent =
           source?.reconciled === true ? undefined : source?.event;
-        if (
-          liveEvent !== undefined &&
-          !tracker.recordParentProgress(progress, liveEvent)
-        )
-          return;
+        const accepted =
+          liveEvent === undefined ||
+          tracker.recordParentProgress(progress, liveEvent);
         const inventory =
           source?.inventory === true ||
           (progress.phase === "discovery" &&
@@ -2681,9 +2691,26 @@ export class CodexSecurity {
           (source?.inventory !== true &&
             progress.filesCompleted < reviewedFileCount)
         ) {
-          if (liveEvent !== undefined) tracker.deferParentInventory(liveEvent);
+          if (accepted && liveEvent !== undefined)
+            tracker.deferParentInventory(liveEvent);
           return;
         }
+        // A coordinator message has a known observation time. A command can
+        // quote a marker and session replay can include older turns.
+        if (
+          trackStoppedPhase &&
+          liveEvent !== undefined &&
+          asRecord(liveEvent["item"])?.["type"] === "agent_message" &&
+          (accepted || tracker.matchesCurrentParentProgress(liveEvent))
+        ) {
+          observedPhase = {
+            phase: progress.phase,
+            observedAt: new Date(
+              (this.#dependencies.now ?? Date.now)(),
+            ).toISOString(),
+          };
+        }
+        if (!accepted) return;
         if (inventory) {
           scopeFileCount = filesTotal;
           tracker.setExpectedFilesTotal(filesTotal);
@@ -2785,7 +2812,7 @@ export class CodexSecurity {
           };
         }
       }
-      let replayOverrides: JsonObject = {};
+      let replayOverrides: JsonObject;
       if (fileProfile) {
         recipeConfig["profile"] = profileName;
         delete recipeConfig["skills"];
@@ -2794,9 +2821,22 @@ export class CodexSecurity {
         delete recipeConfig["model_providers"];
         replayOverrides = privateReplayOverrides(overrides, recipeConfig);
         removeReplayApprovalPolicy(replayOverrides, recipeConfig);
-        resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
-        // The readable recipe can contain a provider's defaults in place of its overrides.
+        // Keep explicit controls without freezing ambient login settings or
+        // SDK defaults. Resolve the selected inline profile before projecting.
+        const explicit = resolveCodexProfile(overrides);
+        // TOML resolution omits nulls that explicitly clear inherited login settings.
+        const controls = codexAuthConfig({ ...overrides, ...explicit });
+        for (const [key, value] of Object.entries(explicit)) {
+          const root = key.trim().split(".", 1)[0];
+          if (
+            root === "features" ||
+            root === "otel" ||
+            root === "shell_environment_policy"
+          )
+            controls[key] = value;
+        }
+        replayOverrides = privateReplayOverrides(controls, recipeConfig);
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",
@@ -2811,6 +2851,7 @@ export class CodexSecurity {
           }
         }
       }
+      resolveNestedConfigPaths(replayOverrides, scanDir);
       if (
         options.resumeScanId === undefined &&
         Object.keys(replayOverrides).length > 0
@@ -3335,22 +3376,23 @@ export class CodexSecurity {
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
         const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
-        const cost = stopped?.["cost"] as ScanCost | undefined;
-        if (typeof limit !== "number" || !cost)
+        const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
+        if (
+          typeof limit !== "number" ||
+          !Number.isFinite(limit) ||
+          limit < 0 ||
+          !cost
+        )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
           );
-        const usage = asRecord(stopped?.["usage"]);
-        const warnings = usage?.["warnings"];
+        const usage = recoveredUsage.safeParse(stopped?.["usage"]).data;
         throw new ScanCostLimitExceededError(
           limit,
           cost,
           scanDir,
-          usage?.["coverage"] === "complete" &&
-            !(
-              Array.isArray(warnings) &&
-              warnings.includes("cost_estimate_covers_earlier_usage")
-            ),
+          usage?.coverage === "complete" &&
+            !usage.warnings?.includes("cost_estimate_covers_earlier_usage"),
         );
       }
       costTracker = tracker;
@@ -3572,6 +3614,8 @@ export class CodexSecurity {
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
+        CODEX_SECURITY_POLICY_BASE:
+          "base" in normalized ? normalized.base : undefined,
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
@@ -3870,6 +3914,9 @@ export class CodexSecurity {
           scopeFileCount === null
             ? basePrompt
             : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${scopeFileCount}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
+        if (hosted && skillName === "security-scan")
+          prompt +=
+            "\nFinish in this turn. Wait for outstanding reviews and draft saves, then submit the full record_codex_security_scan_draft with complete:true, even with zero findings. Before returning, verify scan-manifest.json and findings.json exist and scan.complete is not false (omitted is valid). If a later save reopened the draft, review the new work and save again. Preserve unresolved items and leave blocked reviews incomplete.";
         if (options.excludePaths?.length)
           prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
         if (
@@ -4376,10 +4423,10 @@ export class CodexSecurity {
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
-          result.repositoryFindings = (await listRepositoryFindings(
+          result.repositoryFindings = await openRepositoryFindings(
             runWorkbench,
             targetId,
-          )) as RepositoryFinding[] | undefined;
+          );
         }
       } catch (error) {
         warnFailure("update repository findings", error);
@@ -4550,7 +4597,7 @@ export class CodexSecurity {
               ? "Retry after resolving the lead inputs"
               : "Resume when connected";
           failure = new ScanInterruptedError(
-            `${errorMessage(failure)}\n${next}: codex-security scans resume ${activeScan.id}`,
+            `${errorMessage(failure)}\n${next}: ${CLI_NAME} scans resume ${activeScan.id}`,
             scanDir,
             { cause: failure },
           );
@@ -4588,6 +4635,7 @@ export class CodexSecurity {
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
                 : snapshot?.cost),
+            observedPhase,
           );
           activeScan = null;
         } catch {}
@@ -4630,6 +4678,7 @@ export class CodexSecurity {
           clean(leadsDirectory),
           removeTargetPathsFile(targetPathsFile),
           clean(stagedPluginDirectory),
+          scanSession?.parentProfile?.cleanup(),
           savedProviderProfile?.cleanup(),
         ])) {
           if (cleanup.status === "rejected") {
@@ -4880,6 +4929,7 @@ export class CodexSecurity {
   async #trackOperation<T>(
     operation: () => Promise<T>,
     telemetry?: {
+      validationDisposition?: (result: T) => ValidationResult["disposition"];
       command: OperationTelemetryEvent["command"];
       repository: string;
       options: Omit<ScanOptions, "validationProvider">;
@@ -4966,9 +5016,9 @@ export class CodexSecurity {
               ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
-          : telemetry?.command === "validate"
+          : telemetry?.validationDisposition
             ? {
-                validationDisposition: (result as ValidationResult).disposition,
+                validationDisposition: telemetry.validationDisposition(result),
               }
             : {},
       );
@@ -5054,6 +5104,7 @@ export class CodexSecurity {
     );
     this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
+      CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
       ...(launch && {
         CODEX_SECURITY_SCAN_ID: launch.scanId,
@@ -5294,14 +5345,20 @@ export class CodexSecurity {
         CODEX_CLI_PATH: selected.executable,
       });
     }
+    if (mode === "deep") {
+      session.parentProfile = await privateLaunchProfile(
+        runtimeHome,
+        sdkCodexConfig,
+        runtime.providerProfile,
+      );
+    }
+    const profile = session.parentProfile ?? runtime.providerProfile;
     const codexOptions: CodexOptions & { nativeProfile?: string } = {
       ...(codexPathOverride === undefined
         ? {}
         : { codexPathOverride: executablePathForSpawn(codexPathOverride) }),
       ...(providerEnvKey !== undefined || apiKey === null ? {} : { apiKey }),
-      ...(runtime.providerProfile === undefined
-        ? {}
-        : { nativeProfile: runtime.providerProfile.name }),
+      ...(profile && { nativeProfile: profile.name }),
       configOverrides: [
         ...configOverrides,
         requestContext.configOverride,
@@ -5534,7 +5591,7 @@ export class CodexSecurity {
         nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
         if (!status.authenticated)
-          throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
+          throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
       }
       if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(
@@ -5890,10 +5947,10 @@ export class CodexSecurity {
         },
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      result.repositoryFindings = (await listRepositoryFindings(
+      result.repositoryFindings = await openRepositoryFindings(
         (args) => workbench(workbenchOptions, args),
         targetId,
-      )) as RepositoryFinding[] | undefined;
+      );
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6176,9 +6233,11 @@ export class CodexSecurity {
   }
 }
 
+type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
+
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
 export async function* findingPages(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   args: readonly string[],
 ): AsyncGenerator<JsonObject[] | undefined> {
   let offset = 0;
@@ -6208,7 +6267,7 @@ export async function* findingPages(
 }
 
 export async function listRepositoryFindings(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
@@ -6224,6 +6283,18 @@ export async function listRepositoryFindings(
     findings.push(...page);
   }
   return findings;
+}
+
+// History can contain partial rows. Only expose a complete projection on ScanResult.
+async function openRepositoryFindings(
+  workbench: FindingReader,
+  targetId: string,
+): Promise<readonly RepositoryFinding[] | undefined> {
+  const rows: unknown = await listRepositoryFindings(workbench, targetId);
+  return scanMetadataSchema.shape.repositoryFindings.validate(rows) &&
+    rows?.every((row) => row.status === "open")
+    ? rows
+    : undefined;
 }
 
 export function createSecurity(
@@ -7223,6 +7294,11 @@ function notifyScanLifecycle(
     notifyObserver(options, "onLifecycle")(snapshot.data);
 }
 
+interface ObservedScanPhase {
+  phase: ScanProgress["phase"];
+  observedAt: string;
+}
+
 async function stopRegisteredScan(
   workbench: typeof runWorkbench,
   activeScan: RegisteredScan,
@@ -7230,16 +7306,24 @@ async function stopRegisteredScan(
   canceled: boolean,
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
+  observedPhase?: ObservedScanPhase,
 ): Promise<void> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
-  const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
+  const stopArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
+  if (observedPhase)
+    stopArgs.push(
+      "--observed-phase",
+      observedPhase.phase,
+      "--phase-observed-at",
+      observedPhase.observedAt,
+    );
   if (canceled) {
     try {
       const stopped = await workbench(cleanupOptions, [
         "cancel-scan",
         "--scan-id",
         activeScan.id,
-        ...costArgs,
+        ...stopArgs,
       ]);
       // A workspace can already display a replacement when cancellation returns.
       const results = stopped["results"];
@@ -7261,7 +7345,7 @@ async function stopRegisteredScan(
     "--scan-id",
     activeScan.id,
     `--message=${errorMessage(error)}`,
-    ...costArgs,
+    ...stopArgs,
   ]);
   notifyScanLifecycle(options, failed["scan"], true);
 }
@@ -7338,8 +7422,11 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
-  // Accounting objects are also retained for limits, results and the journal.
+  // The scan retains these values for later decisions, reports and results.
   const snapshot =
+    observerName === "onAuthentication" ||
+    observerName === "onProgress" ||
+    observerName === "onDependencySources" ||
     observerName === "onMeasurement" ||
     observerName === "onCost" ||
     observerName === "onUsage" ||

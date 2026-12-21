@@ -11,6 +11,7 @@ const nativeTest =
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
+const actionSource = /^sdk\/typescript\/src\/(?:git-remote|models)\.ts$/;
 const evalFiles =
   /^evals\/(?:(?:dependency-validation|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 
@@ -80,10 +81,7 @@ export function selectChecks(paths, options) {
   const sourceBeyondSdkTests = source && !sdkTestsOnly;
   const action =
     full ||
-    paths.some(
-      (path) =>
-        actionFiles.test(path) || path === "sdk/typescript/src/git-remote.ts",
-    );
+    paths.some((path) => actionFiles.test(path) || actionSource.test(path));
   const compatibility = ["22.22.2", "24.15.0", "24", "26.0.0", "26"]
     .filter((version) => allUbuntuVersions || version !== "26")
     .map((version) => ({ os: "ubuntu-latest", node: version }));
@@ -129,7 +127,7 @@ if (isMain(import.meta.url)) {
       ? execFileSync(
           "git",
           ["diff", "--no-renames", "--name-status", "-z", "HEAD^1", "HEAD"],
-          { encoding: "utf8" },
+          { encoding: "utf8", maxBuffer: Infinity },
         )
           .split("\0")
           .filter(Boolean)

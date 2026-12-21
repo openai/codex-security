@@ -2,7 +2,7 @@ import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
-import { isRecord } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
@@ -23,6 +23,7 @@ import {
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 type TargetRelation = "same-target" | "clone";
 
@@ -154,7 +155,7 @@ export async function savedScanWorkbench(
       }
       if (environment["CODEX_SECURITY_GIT"] === "") {
         throw new CodexSecurityError(
-          "Could not verify the saved checkout automatically without a trusted Git executable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
+          `Could not verify the saved checkout automatically without a trusted Git executable. Use an explicit saved scan ID: ${CLI_NAME} dedupe --scan SCAN_ID`,
         );
       }
       return { scans: [] };
@@ -246,7 +247,7 @@ export async function savedCheckoutBoundaries(
   try {
     await access(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (nodeErrorCode(error) === "ENOENT") return undefined;
     throw error;
   }
   return readSnapshot(path, savedCheckouts);
@@ -612,7 +613,7 @@ async function latestTargets(
   }
   if (related.size === 0 && caller !== null && !git)
     throw new CodexSecurityError(
-      "No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
+      `No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: ${CLI_NAME} dedupe --scan SCAN_ID`,
     );
   return selected;
 }

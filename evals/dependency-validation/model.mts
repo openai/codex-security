@@ -4,7 +4,10 @@ import {
 } from "../../sdk/typescript/dist/codex-sdk-environment.js";
 import { cp, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import {
+  Codex,
+  type Usage,
+} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import * as auth from "../../sdk/typescript/dist/auth.js";
 import {
   createIsolatedHome,
@@ -41,7 +44,7 @@ interface ModelState {
     schema: unknown,
   ): Promise<{
     answer: unknown;
-    usage: unknown;
+    usage: Usage | null;
   }>;
 }
 
@@ -105,7 +108,7 @@ export async function runHostedAgent(
   const ambientHome = (
     auth as unknown as typeof import("../../sdk/typescript/src/auth.js")
   ).configuredCodexHome(process.env);
-  let usage: unknown;
+  let usage: Usage | null | undefined;
   await withEvalState(
     createIsolatedHome,
     ambientHome,

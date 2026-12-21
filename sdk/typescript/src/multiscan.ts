@@ -309,6 +309,11 @@ export async function runMultiscan(
       ),
     )
   ).flat();
+  const executableRoots = (output: string) => [
+    ...sourceRoots,
+    join(output, "checkouts"),
+    join(output, "recovery-checkouts"),
+  ];
   const protectedSources = await Promise.all(
     sourceRoots.map(async (root) => {
       const path = root.toString();
@@ -328,11 +333,6 @@ export async function runMultiscan(
     options.outputDir,
     (link) => requireOutputOutsideRepositories(protectedSources, link),
   );
-  const executableRoots = (output: string) => [
-    ...sourceRoots,
-    join(output, "checkouts"),
-    join(output, "recovery-checkouts"),
-  ];
   const prompts = await resolveScanPrompts(options, () =>
     withProtectedExecutableRoots(
       executableRoots(requestedOutput),
@@ -373,24 +373,18 @@ export async function runMultiscan(
   );
   const destination =
     existing ?? (await validateOutputDir(requestedOutput, true))!;
-  for (const name of [
-    ".supervisor",
-    ".lock",
-    "manifest.json",
-    "results.jsonl",
-    "artifacts",
-    "checkouts",
-    "recovery-checkouts",
-  ]) {
-    requireOutputOutsideRepositories(
-      protectedSources,
-      join(requestedOutput, name),
-    );
-    if (requestedOutput !== destination)
-      requireOutputOutsideRepositories(
-        protectedSources,
-        join(destination, name),
-      );
+  for (const root of new Set([requestedOutput, destination])) {
+    for (const name of [
+      ".supervisor",
+      ".lock",
+      "manifest.json",
+      "results.jsonl",
+      "artifacts",
+      "checkouts",
+      "recovery-checkouts",
+    ]) {
+      requireOutputOutsideRepositories(protectedSources, join(root, name));
+    }
   }
   const output = existing ?? (await ensureOutputDirectory(destination));
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
@@ -1379,7 +1373,9 @@ async function inspectLease(
     new Error(
       `Refusing to reclaim unrecognized multiscan lock: ${path}. Inspect it before retrying.`,
     );
-  if (!(await lstat(path)).isDirectory()) throw invalid();
+  const lock = await lstat(path);
+  if (!lock.isDirectory()) throw invalid();
+  let modifiedAt: number | undefined;
   for (const name of await readdir(path)) {
     if (name !== "owner.json" && name !== ".recovering") throw invalid();
     const entry = await lstat(join(path, name));
@@ -1389,21 +1385,15 @@ async function inspectLease(
       (name === ".recovering" && entry.size !== 0)
     )
       throw invalid();
+    if (name === "owner.json") modifiedAt = entry.mtimeMs;
   }
-  const ownerPath = join(path, "owner.json");
-  let owner: string;
-  let modifiedAt: number;
-  try {
-    owner = await readFile(ownerPath, "utf8");
-    modifiedAt = (await lstat(ownerPath)).mtimeMs;
-  } catch (error) {
-    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
+  if (modifiedAt === undefined)
     return {
       owner: undefined,
-      stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
+      stale: Date.now() - lock.mtimeMs > LOCK_LEASE_MS,
     };
-  }
 
+  const owner = await readUtf8File(join(path, "owner.json"));
   const identity = parseJson(() => owner);
   if (!isRecord(identity)) throw invalid();
   const { pid, ownerId, hostname: host, processStartedAt } = identity;
@@ -1414,7 +1404,7 @@ async function inspectLease(
     fields === 4 &&
     typeof ownerId === "string" &&
     typeof host === "string" &&
-    typeof processStartedAt === "number"
+    Number.isFinite(processStartedAt)
   ) {
     const sameProcess =
       pid === process.pid &&
