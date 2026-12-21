@@ -224,12 +224,10 @@ export function supplementalValidationStatus(
 
 function snapshotInput(finding: string | object) {
   try {
-    if (typeof finding === "string") return { input: finding };
-    if (isRecord(finding))
-      return {
-        occurrenceId: validationText(finding["occurrenceId"]),
-        input: structuredClone(finding),
-      };
+    const input = structuredClone(finding);
+    if (typeof input === "string") return { input };
+    if (isRecord(input))
+      return { input, occurrenceId: validationText(input["occurrenceId"]) };
   } catch {
     // A clone error can include the submitted value in its message.
   }
