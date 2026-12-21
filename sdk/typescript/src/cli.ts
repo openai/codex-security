@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { lfsSnapshot } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
@@ -11415,7 +11416,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
     dependencies: local,
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
-    async privateGit(repository: string) {
+    async privateGit(repository: string, autocrlf: string) {
       const format = await dependencies.runRepositoryCommand(
         "git",
         ["rev-parse", "--show-object-format"],
@@ -11439,7 +11440,9 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         GIT_WORK_TREE: repository,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_COUNT: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.autocrlf",
+        GIT_CONFIG_VALUE_0: autocrlf,
         GIT_CONFIG_PARAMETERS: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_ALLOW_PROTOCOL: "",
@@ -12544,11 +12547,33 @@ async function runMultiPassPatches(
     environment,
   );
 
+  const config = (args: string[], trim = true) =>
+    dependencies.runRepositoryCommand("git", args, repository, { trim });
+  const newline = await config([
+    "config",
+    "--type=bool-or-str",
+    "--default=false",
+    "core.autocrlf",
+  ]);
+  const privateGit = await snapshots.privateGit(repository, newline);
+  const autocrlf = newline === "false" ? undefined : newline;
+  // Local batches keep full LFS assets. Compare pointers only against HEAD.
+  const snapshotOptions =
+    options.createPr || (findings.length === 1 && options.allowNoPatch)
+      ? lfsSnapshot.options(await config(lfsSnapshot.query, false))
+      : [];
+
   // Use the same objects as the isolated checkouts. Once git apply starts,
   // finish reading back the edit before honoring cancellation.
   const local: CliDependencies = {
     ...dependencies,
     runRepositoryCommand(command, args, cwd, opts) {
+      if (
+        opts?.environment?.["GIT_DIR"] === privateGit.GIT_DIR &&
+        args[0] === "add" &&
+        args[1] === "--update"
+      )
+        args = [...snapshotOptions, ...args];
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
         // Even a temporary index can trigger post-index-change and fsmonitor.
@@ -12557,7 +12582,6 @@ async function runMultiPassPatches(
       });
     },
   };
-  const privateGit = await snapshots.privateGit(repository);
   const publication = options.createPr
     ? await prepareSavedPatchPublication(
         repository,
@@ -12617,6 +12641,7 @@ async function runMultiPassPatches(
           allowNoPatch: options.allowNoPatch,
           maxRounds,
           snapshotObjects: snapshots.directory,
+          autocrlf,
           finding: hasValidationAssessment(finding)
             ? issue
             : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
@@ -12774,6 +12799,7 @@ async function runMultiPassPatches(
           signal,
           submodules,
           snapshotObjects: snapshots.directory,
+          autocrlf,
         },
         tree,
         git,

@@ -51,7 +51,7 @@ type CitedFinding = {
 /** Check active references against the bound checkout without changing saved evidence. */
 export async function sourceReferenceWarnings(
   root: string,
-  findings: readonly CitedFinding[],
+  findings: readonly CitedFinding[] | ReadonlyMap<number, CitedFinding>,
   scope?: FindingPathScope,
 ): Promise<string[]> {
   const selected = scope && findingPathMatcher(scope);
