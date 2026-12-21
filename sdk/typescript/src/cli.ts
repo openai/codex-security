@@ -116,6 +116,7 @@ import {
   supportsJsonOutput,
   FRAMEWORK_VALUE_OPTIONS,
   INSPECTION_FLAGS,
+  MCP_SERVER_NAME,
   OUTPUT_OPTION,
   OUTPUT_SWITCHES,
 } from "./cli-integrations.js";
@@ -174,7 +175,7 @@ import {
   nativeLogoutArgs,
   prepareLoginConfig,
   parseApiKey,
-  NO_CREDENTIALS_MESSAGE,
+  noCredentialsMessage,
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
@@ -537,11 +538,14 @@ import {
 import {
   BUNDLED_PLUGIN_VERSION,
   checkForUpdate,
+  CLI_NAME,
   CODEX_EXECUTABLE_VERSION,
   CODEX_SDK_VERSION,
   formatUpdateNotice,
   installUpdate,
   invokedWithNpx,
+  PACKAGE_NAME,
+  SHORT_CLI_NAME,
   updateNoticeEnabled,
   type UpdateNotice,
   VERSION,
@@ -651,8 +655,7 @@ type SkillAccessProgram = "auto" | ScanOptions["cyberAccessProgram"];
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
   patchAccess?: SkillAccessProgram;
 };
-const VALIDATION_INPUT_EXAMPLES =
-  'Use cs validate CVE-2019-10744 or cs validate --package npm:lodash "Untrusted input reaches defaultsDeep".';
+const VALIDATION_INPUT_EXAMPLES = `Use ${SHORT_CLI_NAME} validate CVE-2019-10744 or ${SHORT_CLI_NAME} validate --package npm:lodash "Untrusted input reaches defaultsDeep".`;
 const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
@@ -2196,7 +2199,7 @@ export async function runCodexSkillCommand(
         onError: (error) => {
           void writeCliOutput(
             output.stderr,
-            `codex-security: Could not save operation telemetry: ${errorMessage(error)}\n`,
+            `${CLI_NAME}: Could not save operation telemetry: ${errorMessage(error)}\n`,
           ).catch(() => {});
         },
       });
@@ -2215,7 +2218,7 @@ export async function runCodexSkillCommand(
     } catch (error) {
       void writeCliOutput(
         output.stderr,
-        `codex-security: Could not start operation telemetry: ${errorMessage(error)}\n`,
+        `${CLI_NAME}: Could not start operation telemetry: ${errorMessage(error)}\n`,
       ).catch(() => {});
     }
   }
@@ -2457,7 +2460,7 @@ async function runCodexSkillProcess(
             )
           ).authenticated
         ) {
-          throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
+          throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
         }
         authentication = await runtimeScanAuthentication(
           selected,
@@ -2897,7 +2900,7 @@ async function runCodexSkillProcess(
           else
             await writeCliOutput(
               output.stderr,
-              `codex-security: ${diagnosticLines(message)}\n`,
+              `${CLI_NAME}: ${diagnosticLines(message)}\n`,
             );
           return code;
         };
@@ -2993,9 +2996,7 @@ async function forwardSignInHints(
   stderr: Readable,
   environment: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const cli = invokedWithNpx(environment)
-    ? "npx @openai/codex-security"
-    : "codex-security";
+  const cli = invokedWithNpx(environment) ? `npx ${PACKAGE_NAME}` : CLI_NAME;
   const hints = ["`codex login", "| codex login"];
   const rewrite = (text: string) =>
     text.replace(/(`|\| )codex login(?=[\s`]|$)/gu, `$1${cli} login`);
@@ -3335,7 +3336,7 @@ export async function main(
   function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
-      `codex-security: ${diagnosticLines(error)}\n${hint}`,
+      `${CLI_NAME}: ${diagnosticLines(error)}\n${hint}`,
     );
   }
   function failCommand(error: unknown, status = 2, hint = ""): never {
@@ -3360,7 +3361,7 @@ export async function main(
       return await run(signal);
     } catch (error) {
       errorOutput.write(
-        `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+        `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
       );
       exitCode = interruptedExitCode(signal) ?? 2;
       throw error;
@@ -3453,7 +3454,7 @@ export async function main(
               : `Matching ${progress.afterFindings} findings against ${progress.beforeIssues} known issues${(progress.pages ?? 1) > 1 ? ` (catalogue page ${progress.page}/${progress.pages})` : ""}.`;
           if (message === previousProgress) return;
           previousProgress = message;
-          errorOutput.write(`codex-security: ${message}\n`);
+          errorOutput.write(`${CLI_NAME}: ${message}\n`);
         },
       });
       controller.signal.throwIfAborted();
@@ -3467,7 +3468,7 @@ export async function main(
           : interrupted === "SIGTERM"
             ? "Finding matching terminated by SIGTERM. Saved comparisons are preserved."
             : errorMessage(error);
-      errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+      errorOutput.write(`${CLI_NAME}: ${diagnosticLines(message)}\n`);
       throw error;
     } finally {
       removeListeners();
@@ -3578,7 +3579,7 @@ export async function main(
           "Use the occurrence ID from findings list and explain why it does not apply.",
       },
     ],
-    hint: "Future scans of the repository can reuse the reason while it applies. Read the saved reason with codex-security findings show OCCURRENCE_ID.",
+    hint: `Future scans of the repository can reuse the reason while it applies. Read the saved reason with ${CLI_NAME} findings show OCCURRENCE_ID.`,
     destructive: true,
     args: findingOccurrenceArgs,
     options: z.object({
@@ -3847,13 +3848,13 @@ export async function main(
           (warning) =>
             writeOptionalDiagnostic(
               errorOutput,
-              `codex-security: ${diagnosticValue(warning)}\n`,
+              `${CLI_NAME}: ${diagnosticValue(warning)}\n`,
             ),
           dependencies.requestLeadData,
         );
       } catch (error) {
         exitCode = interruptedExitCode(controller.signal) ?? 2;
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
         throw error;
       } finally {
         remove();
@@ -3939,7 +3940,7 @@ export async function main(
           if (useDefaultOutput(format)) {
             writeOptionalDiagnostic(
               errorOutput,
-              "Use codex-security scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n",
+              `Use ${CLI_NAME} scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n`,
             );
           }
           throw error;
@@ -4087,7 +4088,7 @@ export async function main(
           };
         } catch (error) {
           const message = errorMessage(error);
-          errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+          errorOutput.write(`${CLI_NAME}: ${diagnosticLines(message)}\n`);
           return finishScanCommand(
             { exitCode: 2, error: message },
             format,
@@ -4134,7 +4135,7 @@ export async function main(
           let scanId = args.scanId;
           if (scanId === "latest")
             throw new CodexSecurityError(
-              "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+              `Omit latest to rerun the latest completed scan in this worktree. Use ${CLI_NAME} scans rerun.`,
             );
           let localScan: z.infer<typeof worktreeScan> | undefined;
           if (scanId === undefined) {
@@ -4144,7 +4145,7 @@ export async function main(
             scanId = localScan.scanId;
             if (!localScan.inCurrentWorktree)
               throw new CodexSecurityError(
-                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan.targetRevision ?? "unknown"}). To rerun there, use codex-security scans rerun ${scanId}.`,
+                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan.targetRevision ?? "unknown"}). To rerun there, use ${CLI_NAME} scans rerun ${scanId}.`,
               );
           }
           const saved = await dependencies.runWorkbench(
@@ -4220,7 +4221,7 @@ export async function main(
           };
         } catch (error) {
           const message = errorMessage(error);
-          errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+          errorOutput.write(`${CLI_NAME}: ${diagnosticLines(message)}\n`);
           return finishScanCommand(
             { exitCode: 2, error: message },
             format,
@@ -4335,11 +4336,11 @@ export async function main(
           ? "Publication canceled by Ctrl-C."
           : "Publication terminated by SIGTERM.";
       const recovery = error === signal ? "" : ` ${diagnosticValue(error)}`;
-      notify(() => errorOutput.write(`codex-security: ${reason}${recovery}\n`));
+      notify(() => errorOutput.write(`${CLI_NAME}: ${reason}${recovery}\n`));
       exitCode = signal === "SIGINT" ? 130 : 143;
     } else {
       notify(() =>
-        errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`),
+        errorOutput.write(`${CLI_NAME}: ${diagnosticLines(error)}\n`),
       );
       exitCode = 2;
     }
@@ -4451,7 +4452,7 @@ export async function main(
             try {
               dependencies.writeSynchronously(
                 errorOutput,
-                "codex-security: Publication force-stopped; reconcile retained Linear publication evidence before retrying.\n",
+                `${CLI_NAME}: Publication force-stopped; reconcile retained Linear publication evidence before retrying.\n`,
               );
             } catch {}
             (dependencies.terminatePublishers ?? terminatePublishers)();
@@ -4475,7 +4476,7 @@ export async function main(
               ? ""
               : ` ${diagnosticValue(publicationErrorMessage(error))}`;
           notify(() =>
-            errorOutput.write(`codex-security: ${reason}${recovery}\n`),
+            errorOutput.write(`${CLI_NAME}: ${reason}${recovery}\n`),
           );
           exitCode = signal === "SIGINT" ? 130 : 143;
           return true;
@@ -4626,7 +4627,7 @@ export async function main(
               dependencies.publishPrompt ?? createTerminalPrompt(errorOutput);
             if (!prompt.isInteractive()) {
               throw new CodexSecurityError(
-                `Interactive scan selection requires a terminal. Select a saved scan: codex-security publish scan --scan SCAN_ID --to ${options.to}${options.to === "linear" ? " --linear-team TEAM_ID" : ""}.`,
+                `Interactive scan selection requires a terminal. Select a saved scan: ${CLI_NAME} publish scan --scan SCAN_ID --to ${options.to}${options.to === "linear" ? " --linear-team TEAM_ID" : ""}.`,
               );
             }
             const saved = await scanDependencies.runWorkbench(
@@ -4881,7 +4882,7 @@ export async function main(
                   exitCode = 2;
                   notify(() =>
                     errorOutput.write(
-                      `codex-security: ${diagnosticValue(scanId ?? directory)}: ${diagnosticValue(message)}\n`,
+                      `${CLI_NAME}: ${diagnosticValue(scanId ?? directory)}: ${diagnosticValue(message)}\n`,
                     ),
                   );
                 }
@@ -4961,9 +4962,7 @@ export async function main(
             for (const warning of result.warnings) {
               if (typeof warning !== "string") continue;
               notify(() =>
-                errorOutput.write(
-                  `codex-security: ${diagnosticValue(warning)}\n`,
-                ),
+                errorOutput.write(`${CLI_NAME}: ${diagnosticValue(warning)}\n`),
               );
             }
           }
@@ -4987,13 +4986,13 @@ export async function main(
           if (singleCloudScanId !== undefined && cloudRequestStarted) {
             notify(() =>
               errorOutput.write(
-                `codex-security: Selected scan: ${diagnosticValue(singleCloudScanId)}\n`,
+                `${CLI_NAME}: Selected scan: ${diagnosticValue(singleCloudScanId)}\n`,
               ),
             );
           }
           if (!finishCancellation(error)) {
             notify(() =>
-              errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`),
+              errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`),
             );
             exitCode = 2;
           }
@@ -5034,7 +5033,7 @@ export async function main(
       ],
       hint:
         "Provide --source-key for every report. Omit --provider for automatic detection or select a reader explicitly for ambiguous formats. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
-        "For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed @openai/codex-security package.\n\n" +
+        `For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed ${PACKAGE_NAME} package.\n\n` +
         "Supported formats, repository setup, and export examples:\n" +
         "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
         "Use --full-output with --format json or --format jsonl.",
@@ -5087,7 +5086,7 @@ export async function main(
           }
           if (options.sourceRepositoryUrl !== undefined)
             writeDiagnostic(
-              "codex-security: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n",
+              `${CLI_NAME}: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n`,
             );
           const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
@@ -5457,7 +5456,7 @@ export async function main(
   }).command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
-    hint: "Save the complete --format json output for publish findings --provider github. Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, see codex-security scan import --help.",
+    hint: `Save the complete --format json output for publish findings --provider github. Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, see ${CLI_NAME} scan import --help.`,
     destructive: false,
     args: z.object({
       repository: requiredArgument.describe(
@@ -5535,7 +5534,7 @@ export async function main(
         : message;
       const github = provider === "GitHub" || provider === "GitHub advisory";
       errorOutput.write(
-        `codex-security: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
+        `${CLI_NAME}: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
       );
       // GitHub code scanning reports an Incur error even without --full-output.
       if (provider !== "GitHub") {
@@ -5630,7 +5629,7 @@ export async function main(
               repositoryName: options.repositoryName,
               warn: (message) =>
                 errorOutput.write(
-                  `codex-security: ${escapeTerminalText(message)}\n`,
+                  `${CLI_NAME}: ${escapeTerminalText(message)}\n`,
                 ),
             });
           },
@@ -6108,8 +6107,8 @@ export async function main(
   });
 
   const cliOptions: Cli.create.Options = {
-    aliases: ["cs"],
-    package: "@openai/codex-security",
+    aliases: SHORT_CLI_NAME === CLI_NAME ? [] : [SHORT_CLI_NAME],
+    package: PACKAGE_NAME,
     update: false,
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
@@ -6119,7 +6118,7 @@ export async function main(
         "Use info for read-only SDK metadata. Scans and other state-changing commands are CLI-only because the MCP transport cannot cancel active commands.",
     },
   };
-  const cli = Cli.create("codex-security", cliOptions)
+  const cli = Cli.create(CLI_NAME, cliOptions)
     .command("update", {
       options: z.object({}),
       description: "Update the CLI or show the command for this installation.",
@@ -6130,7 +6129,7 @@ export async function main(
         } catch (cause) {
           return error(commandFailure("UPDATE_FAILED", errorMessage(cause), 2));
         }
-        const name = "@openai/codex-security";
+        const name = PACKAGE_NAME;
         if (output.isTTY && useDefaultOutput(format))
           renderedOutput = `✓ Updated ${name}\n`;
         return { name };
@@ -6167,7 +6166,7 @@ export async function main(
       ],
       hint:
         "Save a draft without answering questions:\n" +
-        "  codex-security policy . --output-dir ../policy-draft --json\n\n" +
+        `  ${CLI_NAME} policy . --output-dir ../policy-draft --json\n\n` +
         "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.\n" +
         "Your existing policy stays unchanged until you replace it.",
       output: z.union([jsonDocument, z.string()]).optional(),
@@ -6262,7 +6261,7 @@ export async function main(
         } catch (error) {
           const message = errorMessage(error);
           try {
-            errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
+            errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
           } catch {}
           return fail(message, 2);
         }
@@ -6291,11 +6290,11 @@ export async function main(
         "Configuration notes:\n" +
         "CLI input/output paths are relative to the current directory (scope paths are repository-relative). Flags override project configuration, except model and effort selected by a native Codex profile; displayed defaults are built-in defaults. Use init to create a config and info -c FILE --json to inspect it.\n\n" +
         "Automation and results:\n" +
-        "  codex-security scan . --auth api-key --json --fail-on-severity high > ../scan-result.json\n" +
+        `  ${CLI_NAME} scan . --auth api-key --json --fail-on-severity high > ../scan-result.json\n` +
         "The API-key example requires OPENAI_API_KEY or CODEX_API_KEY. Progress and summaries go to stderr, including reviewed findings and subsequent changes during local Standard, Diff, and Deep scans. Completed scans leave stdout empty unless an output option is selected. --json writes results to stdout. Exit codes: 0 success (findings are report-only by default), 1 severity policy failed or patch blocked, 2 execution failure, 130/143 interrupted/terminated. Browse saved results with scans and findings; use export to save reports.\n\n" +
         "Import existing findings without security analysis:\n" +
-        "  codex-security scan import findings.csv\n" +
-        "  codex-security scan import findings.json --json\n" +
+        `  ${CLI_NAME} scan import findings.csv\n` +
+        `  ${CLI_NAME} scan import findings.json --json\n` +
         "See scan import --help for options. Use ./import to scan a repository named import.\n" +
         "Execution failures in JSON/JSONL --full-output return ok: false and keep scan results under data.",
       destructive: true,
@@ -6582,7 +6581,7 @@ export async function main(
           exitCode = 2;
           const message =
             "Cannot infer input format. Use --input-format csv or --input-format json.";
-          errorOutput.write(`codex-security: ${message}\n`);
+          errorOutput.write(`${CLI_NAME}: ${message}\n`);
           return incurError(commandFailure("INVALID_INPUT_FORMAT", message));
         }
         const outcome = await runImport({
@@ -6950,7 +6949,7 @@ export async function main(
                           .filter((part) => part !== undefined)
                           .join(" ");
                     errorOutput.write(
-                      `codex-security: ${debug ? "debug: " : ""}${diagnosticValue(message)}\n`,
+                      `${CLI_NAME}: ${debug ? "debug: " : ""}${diagnosticValue(message)}\n`,
                     );
                   } catch {
                     // Optional diagnostics must not discard the review result.
@@ -6969,7 +6968,7 @@ export async function main(
             for (const refusal of result.refusals ?? []) {
               try {
                 errorOutput.write(
-                  `codex-security: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
+                  `${CLI_NAME}: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
                 );
               } catch {
                 // Optional diagnostics must not discard the completed result.
@@ -7176,12 +7175,12 @@ export async function main(
             onWarning: (warning) => {
               const message = diagnosticValue(warning);
               if (dashboard !== null) dashboard.note(`Warning: ${message}`);
-              else errorOutput.write(`codex-security: warning: ${message}\n`);
+              else errorOutput.write(`${CLI_NAME}: warning: ${message}\n`);
             },
             onPlan: (components) => {
               if (dashboard === null && options.maxTotalCost !== undefined)
                 errorOutput.write(
-                  `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
+                  `${CLI_NAME}: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
                 );
               for (const component of components)
                 componentNames.set(component.id, component.name);
@@ -7219,7 +7218,7 @@ export async function main(
                 dashboard.showComponents("Combining duplicate findings");
               else
                 errorOutput.write(
-                  "codex-security: Matching component findings by root cause...\n",
+                  `${CLI_NAME}: Matching component findings by root cause...\n`,
                 );
             },
             environment: dependencies.environment,
@@ -7233,7 +7232,7 @@ export async function main(
                     ? ` (${formatUsd(component.maxCostUsd)} per component)`
                     : "";
                 errorOutput.write(
-                  `codex-security: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
+                  `${CLI_NAME}: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
                 );
               }
             },
@@ -7272,7 +7271,7 @@ export async function main(
               }),
             );
             const nextCommand = [
-              "codex-security",
+              CLI_NAME,
               "scan-components",
               quoteCliPath(repository),
               ...cliOptionTokens({
@@ -7520,7 +7519,7 @@ export async function main(
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
-                        `codex-security: ${scan.scanId}: ${saved["unavailable"]} Preserving this attempt and starting a new one.\n`,
+                        `${CLI_NAME}: ${scan.scanId}: ${saved["unavailable"]} Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
                     }
@@ -7535,7 +7534,7 @@ export async function main(
                         : null;
                     if (session?.workingDirectory !== scanDir) {
                       errorOutput.write(
-                        `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
+                        `${CLI_NAME}: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
                     }
@@ -7576,7 +7575,7 @@ export async function main(
             onBudget: ({ repositories, attempts, shareUsd }) => {
               if (options.maxTotalCost === undefined) return;
               errorOutput.write(
-                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
+                `${CLI_NAME}: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
               );
             },
             onProgress: ({
@@ -7603,17 +7602,17 @@ export async function main(
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
               errorOutput.write(
-                `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
+                `${CLI_NAME}: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
           if (result.deferred)
             errorOutput.write(
-              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+              `${CLI_NAME}: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
             );
           if (result.unstarted)
             errorOutput.write(
-              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+              `${CLI_NAME}: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
           exitCode =
             interruptedExitCode(signal) ??
@@ -7629,7 +7628,7 @@ export async function main(
             (error instanceof Error && error.name === "ExitPromptError"
               ? 130
               : 2);
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+          errorOutput.write(`${CLI_NAME}: ${diagnosticLines(error)}\n`);
           throw error;
         } finally {
           removeSignals();
@@ -7641,11 +7640,11 @@ export async function main(
         "Export saved findings or a threat model without running an analysis.",
       hint:
         "Examples:\n" +
-        "  codex-security export\n" +
-        "  codex-security export --export-format json --output -\n" +
-        "  codex-security export ../scan-results --export-format csv\n" +
-        "  codex-security export --export-format html\n" +
-        "  codex-security export --artifact threat-model --output -\n\n" +
+        `  ${CLI_NAME} export\n` +
+        `  ${CLI_NAME} export --export-format json --output -\n` +
+        `  ${CLI_NAME} export ../scan-results --export-format csv\n` +
+        `  ${CLI_NAME} export --export-format html\n` +
+        `  ${CLI_NAME} export --artifact threat-model --output -\n\n` +
         `Implicit filenames: ${Object.values(ARTIFACT_EXPORT_FILENAMES).join(", ")}.\n` +
         "Use --export-format for artifact format. The global --format option controls\n" +
         "framework output such as --schema; it does not change exported files.",
@@ -7804,7 +7803,7 @@ export async function main(
         { args: { findings: ["CVE-2019-10744"] } },
         { options: { package: "npm:lodash" } },
       ],
-      hint: "Check findings.json, pass a CVE ID or use --package npm:example. Add one description to investigate a suspected package issue instead of looking up published advisories. Save a report with --format html or --report-file review.json. Review findings with codex-security export --scan ID --export-format json --output -. For Tenzai, pass -c FILE and occurrence IDs explicitly. Each new test is paid, actively tests the target and sends details that can include code or secrets. Continuum defaults to all open findings and sends the full validation method and summary with include_local_validation enabled, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: `Check findings.json, pass a CVE ID or use --package npm:example. Add one description to investigate a suspected package issue instead of looking up published advisories. Save a report with --format html or --report-file review.json. Review findings with ${CLI_NAME} export --scan ID --export-format json --output -. For Tenzai, pass -c FILE and occurrence IDs explicitly. Each new test is paid, actively tests the target and sends details that can include code or secrets. Continuum defaults to all open findings and sends the full validation method and summary with include_local_validation enabled, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.`,
       output: z.union([jsonDocument, z.string()]).optional(),
       description:
         "Investigate findings, CVEs and packages, or validate saved findings with a provider.",
@@ -8125,7 +8124,7 @@ export async function main(
   const route =
     firstNonGlobal(argv, 0) === argv.length ? literalArgs : [...argv];
   let groupIndex = firstNonGlobal(route, 0);
-  if (route[groupIndex] === "codex-security")
+  if (route[groupIndex] === CLI_NAME)
     groupIndex = firstNonGlobal(route, groupIndex + 1);
   const legacy = route[groupIndex] === "exploitability";
   const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
@@ -8134,14 +8133,14 @@ export async function main(
   if (legacy && verb === undefined && helpRequested) {
     writeOptionalDiagnostic(
       errorOutput,
-      "Warning: cs exploitability is deprecated. Use cs validate.\n",
+      `Warning: ${SHORT_CLI_NAME} exploitability is deprecated. Use ${SHORT_CLI_NAME} validate.\n`,
     );
     return main(["validate", "--help"], output, errorOutput, dependencies);
   }
   if (legacy && verb === "check") {
     writeOptionalDiagnostic(
       errorOutput,
-      "Warning: cs exploitability check is deprecated. Use cs validate CVE-ID, cs validate findings.json, or cs validate --package ecosystem:name [description].\n",
+      `Warning: ${SHORT_CLI_NAME} exploitability check is deprecated. Use ${SHORT_CLI_NAME} validate CVE-ID, ${SHORT_CLI_NAME} validate findings.json, or ${SHORT_CLI_NAME} validate --package ecosystem:name [description].\n`,
     );
     if (helpRequested)
       return main(["validate", "--help"], output, errorOutput, dependencies);
@@ -8155,7 +8154,7 @@ export async function main(
   if (legacy && verb === "run") {
     writeOptionalDiagnostic(
       errorOutput,
-      "Warning: cs exploitability run is deprecated. Use cs validate session.\n",
+      `Warning: ${SHORT_CLI_NAME} exploitability run is deprecated. Use ${SHORT_CLI_NAME} validate session.\n`,
     );
     if (inspection) {
       route[groupIndex] = "validate";
@@ -8392,8 +8391,7 @@ export async function main(
           const message = errorMessage(error);
           if (workerDiagnostic === undefined || batchedVerification)
             await reportDiagnostic(
-              workerDiagnostic ??
-                `codex-security: ${diagnosticValue(message)}\n`,
+              workerDiagnostic ?? `${CLI_NAME}: ${diagnosticValue(message)}\n`,
             );
           return finishScan(
             { exitCode, error: message },
@@ -8779,7 +8777,7 @@ export async function main(
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
-          errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
+          errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
           if (!jsonOutput && !fullOutput) throw error;
           structuredError = true;
           const failure = {
@@ -8819,7 +8817,7 @@ export async function main(
       Cli.create("login", {
         description:
           "Sign in with ChatGPT or store credentials. Choose one sign-in mode.",
-        hint: "Check the effective sign-in with codex-security login status. For a remote machine use --device-auth if your workspace permits it. For SSH, on your local machine run:\n    ssh -L 1455:localhost:1455 user@remote\nThen, in that SSH session:\n    codex-security login\nOpen the sign-in URL locally and keep SSH connected until login finishes.\nhttps://learn.chatgpt.com/docs/auth?surface=cli#cli-fallback-forward-the-localhost-callback-over-ssh",
+        hint: `Check the effective sign-in with ${CLI_NAME} login status. For a remote machine use --device-auth if your workspace permits it. For SSH, on your local machine run:\n    ssh -L 1455:localhost:1455 user@remote\nThen, in that SSH session:\n    ${CLI_NAME} login\nOpen the sign-in URL locally and keep SSH connected until login finishes.\nhttps://learn.chatgpt.com/docs/auth?surface=cli#cli-fallback-forward-the-localhost-callback-over-ssh`,
         destructive: true,
         options: z.object({
           deviceAuth: optInFlag("Use device auth if your workspace allows it."),
@@ -8890,7 +8888,7 @@ export async function main(
         },
       }).command("status", {
         description: "Check authentication in the default CLI environment.",
-        hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
+        hint: `Use ${CLI_NAME} login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.`,
         output: z
           .object({
             authenticated: z.boolean(),
@@ -8959,7 +8957,7 @@ export async function main(
     .command("logout", {
       options: z.object({}),
       description: "Remove the stored Codex Security sign-in.",
-      hint: "Check the effective account with codex-security login status. Scans can still use an API key configured in your environment.",
+      hint: `Check the effective account with ${CLI_NAME} login status. Scans can still use an API key configured in your environment.`,
       destructive: true,
       async run() {
         exitCode = await withLoginEnvironment((environment) =>
@@ -9060,7 +9058,7 @@ export async function main(
         } catch (error) {
           if (signal.aborted) {
             exitCode = signal.reason === "SIGINT" ? 130 : 143;
-            errorOutput.write("codex-security: Feedback upload canceled.\n");
+            errorOutput.write(`${CLI_NAME}: Feedback upload canceled.\n`);
           }
           throw error;
         } finally {
@@ -9104,7 +9102,7 @@ export async function main(
         scanApprovalPolicy(codex, (warning) =>
           writeOptionalDiagnostic(
             errorOutput,
-            `codex-security: warning: ${diagnosticValue(warning)}\n`,
+            `${CLI_NAME}: warning: ${diagnosticValue(warning)}\n`,
           ),
         );
         const deep =
@@ -9286,7 +9284,7 @@ export async function main(
     }
     argv = [...argv, ...path];
   }
-  if (argv[commandIndex] === "codex-security") {
+  if (argv[commandIndex] === CLI_NAME) {
     argv = argv.toSpliced(commandIndex, 1);
     commandIndex = argv.findIndex(isPositional);
   }
@@ -9359,7 +9357,7 @@ export async function main(
       if (["skills", "skill", "mcp", "completions"].includes(command))
         return frameworkFlags.tokenError;
       if (inspection)
-        return `Unknown command ${diagnosticValue(command)}. Use codex-security --help.`;
+        return `Unknown command ${diagnosticValue(command)}. Use ${CLI_NAME} --help.`;
       return frameworkFlags.tokenError;
     }
     if (
@@ -9372,7 +9370,7 @@ export async function main(
       // Discovery otherwise widens an unknown path to its parent. Execution
       // already reports unknown verbs with Incur's spelling suggestions.
       return inspection
-        ? `Unknown command ${diagnosticValue(command + " " + following)}. Use codex-security ${command} --help.`
+        ? `Unknown command ${diagnosticValue(command + " " + following)}. Use ${CLI_NAME} ${command} --help.`
         : undefined;
     if (protocolFlag && !inspection) {
       const negative = "--no-" + protocolFlag.slice(2);
@@ -9749,7 +9747,7 @@ export async function main(
       frameworkArgv[0] === "--mcp" &&
       cliOptions.mcp
     ) {
-      await Mcp.serve("codex-security", VERSION, commands, {
+      await Mcp.serve(MCP_SERVER_NAME, VERSION, commands, {
         ...cliOptions.mcp,
         version: VERSION,
       });
@@ -9786,14 +9784,14 @@ export async function main(
   if (
     command !== undefined &&
     (argv.includes("--help") || argv.includes("-h")) &&
-    frameworkOutput.includes("\nUsage: codex-security <command>\n")
+    frameworkOutput.includes(`\nUsage: ${CLI_NAME} <command>\n`)
   ) {
     // Incur returns the root menu for unresolved application help paths.
     const parent = commands.get(command);
     const group = parent && "_group" in parent ? command : undefined;
     const path = group && following ? `${group} ${following}` : command;
     return reportError(
-      `Unknown command ${diagnosticValue(path)}. Use codex-security${group ? ` ${group}` : ""} --help.`,
+      `Unknown command ${diagnosticValue(path)}. Use ${CLI_NAME}${group ? ` ${group}` : ""} --help.`,
       "COMMAND_NOT_FOUND",
     );
   }
@@ -9995,7 +9993,7 @@ async function runScanImport(
         environment: dependencies.environment,
         onWarning: (warning) => {
           errorOutput.write(
-            `codex-security: warning: ${diagnosticValue(warning)}\n`,
+            `${CLI_NAME}: warning: ${diagnosticValue(warning)}\n`,
           );
         },
       },
@@ -10012,7 +10010,7 @@ async function runScanImport(
     const message = interruptedExitCode(signal)
       ? "Scan import canceled."
       : errorMessage(error);
-    errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
+    errorOutput.write(`${CLI_NAME}: ${diagnosticValue(message)}\n`);
     return {
       exitCode: interruptedExitCode(signal) ?? 2,
       error: message,
@@ -10556,7 +10554,7 @@ async function saveAssessments(
   if (warning)
     writeOptionalDiagnostic(
       stderr,
-      `codex-security: ${diagnosticValue(warning)}\n`,
+      `${CLI_NAME}: ${diagnosticValue(warning)}\n`,
     );
 }
 
@@ -10900,7 +10898,7 @@ async function publishPatchBranch(
     return { branch, url };
   } catch (error) {
     stderr.write(
-      `Patch commit saved. Retry from this repository with: codex-security patch --resume-pr ${safePatchText(branch)}\n`,
+      `Patch commit saved. Retry from this repository with: ${CLI_NAME} patch --resume-pr ${safePatchText(branch)}\n`,
     );
     throw error;
   }
@@ -11882,7 +11880,7 @@ async function runFindingPatches(
           patch = error ? failed(error, parsed.data.files) : parsed.data;
         }
       } catch {
-        stderr.write("codex-security: Patch results were not valid JSON.\n");
+        stderr.write(`${CLI_NAME}: Patch results were not valid JSON.\n`);
         patch = failed("Patch results were not valid JSON.");
       }
     }
@@ -13882,8 +13880,7 @@ export async function readSkillCommandOutput(
   };
 }
 
-const PATCH_SIGN_IN_RECOVERY =
-  "Run codex-security login, then retry the same patch command from the selected checkout.";
+const PATCH_SIGN_IN_RECOVERY = `Run ${CLI_NAME} login, then retry the same patch command from the selected checkout.`;
 const NATIVE_REFRESH_RECOVERY =
   /\b(?:your access token could not be refreshed because you have since logged out or signed in to another account\. Please sign in again\.|your authentication session could not be refreshed automatically\. Please log out and sign in again\.)/iu;
 const NATIVE_REFRESH_FAILURE =
@@ -14019,14 +14016,14 @@ const PREVIEW_LABEL =
   process.platform === "win32" ? "Next (PowerShell)" : "Next";
 
 function projectPreviewCommand(directory: string, path?: string): string {
-  if (path === undefined) return "codex-security scan . --dry-run";
+  if (path === undefined) return `${CLI_NAME} scan . --dry-run`;
   const local = relative(directory, path);
   let file = local.split(/[\\/]/u)[0] === ".." ? path : local;
   if (file.startsWith("-") || file.startsWith("~")) file = `./${file}`;
   // Keep terminal controls out of suggested commands and quote shell syntax.
   if (escapeTerminalText(file) !== file)
-    return "codex-security scan . -c FILE --dry-run (replace FILE with the selected path)";
-  return `codex-security scan . -c ${quoteCliPath(file)} --dry-run`;
+    return `${CLI_NAME} scan . -c FILE --dry-run (replace FILE with the selected path)`;
+  return `${CLI_NAME} scan . -c ${quoteCliPath(file)} --dry-run`;
 }
 
 function diagnosticValue(value: unknown): string {
@@ -14142,7 +14139,7 @@ async function executeScan(
   let maxCostUsd = arguments_.maxCostUsd;
   if (maxCostUsd !== undefined && arguments_.patch)
     throw new CodexSecurityError(
-      "--patch cannot be combined with a scan cost limit. Run the bounded scan first, then use `codex-security patch --scan SCAN_ID` separately.",
+      `--patch cannot be combined with a scan cost limit. Run the bounded scan first, then use \`${CLI_NAME} patch --scan SCAN_ID\` separately.`,
     );
   const showCost = arguments_.showCost === true || maxCostUsd !== undefined;
   let phase: string | null = null;
@@ -14173,7 +14170,7 @@ async function executeScan(
     });
     writeAboveProgress(() => {
       errorOutput.write(
-        `codex-security: debug: ${event}${attributes.length === 0 ? "" : ` ${attributes.join(" ")}`}\n`,
+        `${CLI_NAME}: debug: ${event}${attributes.length === 0 ? "" : ` ${attributes.join(" ")}`}\n`,
       );
     });
   };
@@ -14426,7 +14423,7 @@ async function executeScan(
     const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
     if (arguments_.mock) {
       errorOutput.write(
-        "codex-security: Mock scan. Synthetic findings only. No analysis or LLM calls.\n",
+        `${CLI_NAME}: Mock scan. Synthetic findings only. No analysis or LLM calls.\n`,
       );
     }
     if (dashboard === null) {
@@ -14658,7 +14655,7 @@ async function executeScan(
       onTrustedAccessStatus: (status) => {
         if (status === "granted") {
           errorOutput.write(
-            "codex-security: ✓ Your account has Trusted Access for Cyber.\n",
+            `${CLI_NAME}: ✓ Your account has Trusted Access for Cyber.\n`,
           );
         }
       },
@@ -14782,7 +14779,7 @@ async function executeScan(
       onDependencySources: (counts) =>
         writeAboveProgress(() =>
           errorOutput.write(
-            `codex-security: ${dependencySourceSummary(counts)}\n`,
+            `${CLI_NAME}: ${dependencySourceSummary(counts)}\n`,
           ),
         ),
       onWarning: (warning, details) => {
@@ -14792,7 +14789,7 @@ async function executeScan(
         }
         writeAboveProgress(() => {
           diagnostic("scan.warning", { message });
-          errorOutput.write(`codex-security: warning: ${message}\n`);
+          errorOutput.write(`${CLI_NAME}: warning: ${message}\n`);
         });
       },
       onObserverError: (observer, error) => {
@@ -14803,7 +14800,7 @@ async function executeScan(
         const warning = `${observer} observer failed: ${diagnosticValue(error)}`;
         if (dashboard === null) {
           writeAboveProgress(() => {
-            errorOutput.write(`codex-security: warning: ${warning}\n`);
+            errorOutput.write(`${CLI_NAME}: warning: ${warning}\n`);
           });
         } else {
           dashboard.note(`Warning: ${warning}`);
@@ -14843,7 +14840,7 @@ async function executeScan(
       try {
         writeAboveProgress(() =>
           errorOutput.write(
-            `codex-security: Starting a new scan with current checkout/context files.${changes.length ? ` Changed inputs: ${changes.join(", ")}.` : ""}\n`,
+            `${CLI_NAME}: Starting a new scan with current checkout/context files.${changes.length ? ` Changed inputs: ${changes.join(", ")}.` : ""}\n`,
           ),
         );
       } catch {
@@ -15014,7 +15011,7 @@ async function executeScan(
             message,
           };
           errorOutput.write(
-            `codex-security: Validation failed: ${diagnosticValue(message)}\n`,
+            `${CLI_NAME}: Validation failed: ${diagnosticValue(message)}\n`,
           );
           if (validation["reportPath"] !== undefined) {
             errorOutput.write(
@@ -15093,8 +15090,8 @@ async function executeScan(
     if (result !== null && arguments_.validate) {
       const exitCode = requestedSignal === "SIGINT" ? 130 : 143;
       const scanId = quoteCliPath(diagnosticValue(result.manifest.scan.id));
-      const message = `Validation interrupted. Original output directory: ${errorMessage(result.scanDir)}. Run${cliShellLabel(scanId)} codex-security scans show ${scanId} to inspect the completed scan.`;
-      errorOutput.write(`codex-security: ${message}\n`);
+      const message = `Validation interrupted. Original output directory: ${errorMessage(result.scanDir)}. Run${cliShellLabel(scanId)} ${CLI_NAME} scans show ${scanId} to inspect the completed scan.`;
+      errorOutput.write(`${CLI_NAME}: ${message}\n`);
       return {
         exitCode,
         error: message,
@@ -15189,7 +15186,7 @@ async function executeScan(
           costLimitNote:
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
-              ? " A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run codex-security scans show SCAN_ID."
+              ? ` A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run ${CLI_NAME} scans show SCAN_ID.`
               : ""),
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
@@ -15289,12 +15286,12 @@ async function executeScan(
   if (targetWarnings.length > 0) {
     const message =
       "Scan target changed during execution; results do not represent the current checkout.";
-    errorOutput.write(`codex-security: ${message}\n`);
+    errorOutput.write(`${CLI_NAME}: ${message}\n`);
     return finishResult(2, message);
   }
   if (result.manifest.scan.status !== "completed") {
     const message = `Scan ${result.manifest.scan.status}; available results were retained.`;
-    errorOutput.write(`codex-security: ${message}\n`);
+    errorOutput.write(`${CLI_NAME}: ${message}\n`);
     return finishResult(2, message);
   }
 
@@ -15345,7 +15342,7 @@ async function executeScan(
       throw error;
     const message =
       "Patch review canceled by Ctrl-C. Saved scan results were kept.";
-    errorOutput.write(`codex-security: ${message}\n`);
+    errorOutput.write(`${CLI_NAME}: ${message}\n`);
     return { ...finishResult(130, message), patchReviewCanceled: true };
   }
 
@@ -15443,7 +15440,7 @@ async function executeScan(
       scanData.patchSeverity = patchThreshold;
       scanData.patches = patches;
       if (isInterruptedExit(patchStatus)) {
-        errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
+        errorOutput.write(`${CLI_NAME}: ${PATCH_INTERRUPTED}\n`);
         return finishResult(patchStatus, PATCH_INTERRUPTED);
       }
       if (publication && patchStatus === 0) {
@@ -15459,7 +15456,7 @@ async function executeScan(
         }
       }
     } catch (error) {
-      errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+      errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
       scanData.patches = patches;
       return finishResult(2, errorMessage(error));
     } finally {
@@ -15558,7 +15555,7 @@ function authenticationFailureMessage(
   ) {
     return (
       "Authentication failed using a stored API key. " +
-      "Sign in again with 'codex-security login --with-api-key' or provide a valid API key."
+      `Sign in again with '${CLI_NAME} login --with-api-key' or provide a valid API key.`
     );
   }
   if (authentication?.method === "api_key") {
@@ -15573,9 +15570,9 @@ function authenticationFailureMessage(
   if (authentication?.method === "stored_credentials") {
     return authentication.credentialType === "chatgpt"
       ? "Authentication failed using stored ChatGPT credentials. " +
-          "Sign in again with 'codex-security login' or provide a valid API key."
+          `Sign in again with '${CLI_NAME} login' or provide a valid API key.`
       : "Authentication failed using stored credentials. " +
-          "Check 'codex-security login status' and refresh the stored login or provide a valid API key.";
+          `Check '${CLI_NAME} login status' and refresh the stored login or provide a valid API key.`;
   }
   return "Authentication failed. Check the selected provider's credentials and retry.";
 }
@@ -15638,12 +15635,12 @@ function scanFailureMessage(
     const recovery =
       refreshFailure[1]?.toLowerCase() === "was already used"
         ? "The refresh token was already used. Run"
-        : "If the sign-in recently changed, check 'npx @openai/codex-security login status' and retry. Otherwise run";
+        : `If the sign-in recently changed, check 'npx ${PACKAGE_NAME} login status' and retry. Otherwise run`;
     return (
       detail +
       "Codex Security's stored ChatGPT sign-in could not be refreshed. " +
       "Codex may still need it to load workspace-managed policies when an API key is selected for model authentication. " +
-      `${recovery} 'npx @openai/codex-security logout', then 'npx @openai/codex-security login'.`
+      `${recovery} 'npx ${PACKAGE_NAME} logout', then 'npx ${PACKAGE_NAME} login'.`
     );
   }
   switch (classification) {
@@ -15795,9 +15792,9 @@ function printScanReference(
   output.write(
     `\n${detail.join(" · ")}\n` +
       (selection === undefined ? "" : `Selected ${selection}.\n`) +
-      `Inspect${cliShellLabel(argument)}: codex-security scans show ${argument}\n` +
+      `Inspect${cliShellLabel(argument)}: ${CLI_NAME} scans show ${argument}\n` +
       (showLogs
-        ? `Logs${cliShellLabel(argument)}:    codex-security scans logs ${argument}\n`
+        ? `Logs${cliShellLabel(argument)}:    ${CLI_NAME} scans logs ${argument}\n`
         : ""),
   );
 }
@@ -15956,28 +15953,28 @@ function componentScanEventLine(
   requestedAuth?: ScanAuthMode,
 ): string | null {
   if (event.type === "warning")
-    return `codex-security: ${componentName} | warning: ${diagnosticValue(event.value)}\n`;
+    return `${CLI_NAME}: ${componentName} | warning: ${diagnosticValue(event.value)}\n`;
   if (event.type === "authentication") {
     return isChatGptAuthentication(event.value, requestedAuth)
-      ? `codex-security: ${componentName} | ${ACCOUNT_LIMITS_UNAVAILABLE}\n`
+      ? `${CLI_NAME}: ${componentName} | ${ACCOUNT_LIMITS_UNAVAILABLE}\n`
       : null;
   }
   if (event.type === "progress") {
     const progress = event.value;
     const count = formatScanProgressCount(progress, "status");
-    return `codex-security: ${componentName} ${scanPhase(progress.phase)} | ${count}\n`;
+    return `${CLI_NAME}: ${componentName} ${scanPhase(progress.phase)} | ${count}\n`;
   }
   if (event.type === "deep-progress") {
     const phase = event.value.consolidating
       ? "consolidating results"
       : "discovery";
-    return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+    return `${CLI_NAME}: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
   }
   if (event.type === "measurement") {
     const { usage, cost, coverage } = event.value;
     const partial = coverage === "partial" ? " (partial)" : "";
     const tokens = formatTokenUsage(usage);
-    const prefix = `codex-security: ${componentName} | `;
+    const prefix = `${CLI_NAME}: ${componentName} | `;
     return (
       `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
       (showCost
@@ -15989,17 +15986,17 @@ function componentScanEventLine(
     const tokens = formatTokenUsage(event.value);
     return tokens === null
       ? null
-      : `codex-security: ${componentName} | Tokens: ${tokens}\n`;
+      : `${CLI_NAME}: ${componentName} | Tokens: ${tokens}\n`;
   }
   if (event.type === "usage-observation") {
     const details = [
       formatUsageFreshness(event.value) ?? USAGE_TIME_UNAVAILABLE,
       formatAccountLimits(event.value),
     ].filter((detail) => detail !== null);
-    return `codex-security: ${componentName} | ${diagnosticValue(details.join(" | "))}\n`;
+    return `${CLI_NAME}: ${componentName} | ${diagnosticValue(details.join(" | "))}\n`;
   }
   if (event.type !== "cost" || !showCost) return null;
-  return `codex-security: ${componentName} | Cost: ${formatScanCost(event.value)}\n`;
+  return `${CLI_NAME}: ${componentName} | Cost: ${formatScanCost(event.value)}\n`;
 }
 
 function protectedRootErrorMessage(
@@ -16065,9 +16062,9 @@ function suggestedOutputArgument(protectedRoot: string): string | undefined {
 
 function importedFindingsCommand(repository: string): string {
   if (diagnosticValue(repository) !== repository)
-    return "From the repository directory, run codex-security findings imported.";
+    return `From the repository directory, run ${CLI_NAME} findings imported.`;
   const path = quoteCliPath(repository);
-  return `Stored evidence${cliShellLabel(path)}: codex-security findings imported ${path}`;
+  return `Stored evidence${cliShellLabel(path)}: ${CLI_NAME} findings imported ${path}`;
 }
 
 async function checkValidationTarget(
@@ -16160,7 +16157,7 @@ function showValidationRetry(
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
   const ids = pending.map((id) => quoteCliPath(diagnosticValue(id))).join(" ");
   stderr.write(
-    `To retry pending findings, keep the config and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} --provider continuum ${ids}\nChanging the payload or destination can create a new finding.\n`,
+    `To retry pending findings, keep the config and host state, then run${cliShellLabel(config)} ${CLI_NAME} validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} --provider continuum ${ids}\nChanging the payload or destination can create a new finding.\n`,
   );
 }
 
@@ -16635,11 +16632,11 @@ function interruptedExit(
 ): number {
   const ctrlC = signal === "SIGINT";
   errorOutput.write(
-    `codex-security: Scan ${ctrlC ? "canceled by Ctrl-C" : "terminated by SIGTERM"}.\n`,
+    `${CLI_NAME}: Scan ${ctrlC ? "canceled by Ctrl-C" : "terminated by SIGTERM"}.\n`,
   );
   if (scanDir) {
     errorOutput.write(
-      `codex-security: Output directory: ${errorMessage(scanDir)}\n`,
+      `${CLI_NAME}: Output directory: ${errorMessage(scanDir)}\n`,
     );
   }
   return ctrlC ? 130 : 143;
@@ -16675,7 +16672,7 @@ if (invokedAsMain()) {
       process.exitCode = exitCode;
     },
     (error: unknown) => {
-      process.stderr.write(`codex-security: ${diagnosticLines(error)}\n`);
+      process.stderr.write(`${CLI_NAME}: ${diagnosticLines(error)}\n`);
       process.exitCode = 2;
     },
   );

@@ -6,6 +6,9 @@ Both accept the same arguments and options. If `cs` runs another program, use
 conflict, use `npx @openai/codex-security` in place of either command for
 login and scanning. See the [installation guide](../README.md#install).
 
+For releases published under both names, you can also use the
+[Daybreak CLI](#daybreak-cli).
+
 ```bash
 codex-security --help
 codex-security scan --help
@@ -56,6 +59,30 @@ documented as lists still accept multiple values.
 - [Optimize a container image](#optimize-a-container-image) and test a replacement with Docker.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
+
+## Daybreak CLI
+
+If your release also ships as `@openai/daybreak`, you can install it alongside
+`@openai/codex-security` without changing existing scripts.
+
+```sh
+npm install --global @openai/daybreak
+daybreak --version
+daybreak scans show
+```
+
+Use `daybreak` in place of `codex-security` or `cs` in these examples. For
+one-off use, run `npx @openai/daybreak`. Each CLI updates its own package.
+Both use the same configuration, credentials and saved scans when run
+with the same state directory. Keep `codex-security.yaml` and existing
+`CODEX_SECURITY_*` variables. Installing Daybreak does not enable a cyber
+access program.
+
+Only `@openai/codex-security` provides `cs` and `codex-security`. Keep that
+installation while scripts, shell completions or generated skills use it.
+MCP registrations and pre-commit hooks can store absolute paths to the
+previous installation. Review them before uninstalling. See
+[local pre-commit checks](#local-pre-commit-checks) and the `mcp add` guidance below.
 
 ## Updating the CLI
 

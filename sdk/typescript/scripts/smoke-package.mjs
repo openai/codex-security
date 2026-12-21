@@ -1,6 +1,8 @@
 import {
   withInstalledConsumer,
+  compileConsumer,
   verifyInstalledCli,
+  verifyScopedCli,
   runSmokeCommand as run,
   installedMcpServer,
   assertScriptLauncher,
@@ -267,30 +269,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "Installed npm package does not match the complete bundled-plugin contract.",
   );
 
-  await cp(
-    join(packageRoot, "scripts", "fixtures", "package-consumer.ts"),
-    join(consumer, "consumer.ts"),
-  );
-  run(
-    process.execPath,
-    [
-      join(consumer, "node_modules", "typescript", "bin", "tsc"),
-      "--strict",
-      "--exactOptionalPropertyTypes",
-      "--noEmitOnError",
-      "--target",
-      "ES2022",
-      "--lib",
-      "ESNext",
-      "--module",
-      "NodeNext",
-      "--types",
-      "node",
-      "consumer.ts",
-    ],
-    { cwd: consumer },
-  );
-
+  await compileConsumer(consumer, packageManifest.name);
   const { sdk, server } = await import(
     pathToFileURL(join(consumer, "consumer.js")).href
   );
@@ -408,20 +387,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     assert.match(help, /\bpolicy\b/u);
   }
 
-  const scopedVersion = run(
-    npm.command,
-    [
-      ...npm.args,
-      "exec",
-      "--offline",
-      "--no",
-      "--",
-      packageManifest.name,
-      "--version",
-    ],
-    { cwd: consumer, capture: true },
-  );
-  assert.equal(scopedVersion.trim(), packageManifest.version);
+  verifyScopedCli(consumer, npm, packageManifest.name, packageManifest.version);
 
   const preload = join(consumer, "unavailable-cwd.mjs");
   await writeFile(

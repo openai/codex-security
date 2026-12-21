@@ -2,17 +2,22 @@ import { readFileSync } from "node:fs";
 import { compare, withDocker } from "./scripts/compare.mjs";
 import { runDemo } from "./demo/run.mjs";
 
-export async function run(args) {
+export async function run(args, cliName) {
   const [flag, path] = args;
-  const usage =
-    "codex-security optimize-container (--skill | --demo | --plan FILE)";
+  const usage = `${cliName} optimize-container (--skill | --demo | --plan FILE)`;
   if (args.length === 1) {
     if (flag === "--help") {
       console.log(usage);
       return 0;
     }
     if (flag === "--skill") {
-      process.stdout.write(readFileSync(new URL("SKILL.md", import.meta.url)));
+      const skill = readFileSync(new URL("SKILL.md", import.meta.url), "utf8");
+      process.stdout.write(
+        skill.replaceAll(
+          "codex-security optimize-container",
+          `${cliName} optimize-container`,
+        ),
+      );
       return 0;
     }
     if (flag === "--demo") return withDocker(undefined, runDemo);

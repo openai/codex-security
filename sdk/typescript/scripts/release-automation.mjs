@@ -5,13 +5,15 @@ import { assertExpectedGitHead } from "./package-provenance.mjs";
 
 /**
  * @typedef {Record<string, unknown>} ReleaseMetadata
- * @typedef {{ version: string, gitHead: string }} PublishedRelease
+ * @typedef {typeof packageName | typeof daybreakPackageName} ReleasePackage
+ * @typedef {{ version: string, gitHead: string, packageName?: ReleasePackage }} PublishedRelease
  * @typedef {PublishedRelease & { repository: string }} RepositoryRelease
  * @typedef {RepositoryRelease & { runId: string }} WorkflowRelease
  * @typedef {WorkflowRelease & { runAttempt: string, sha512: string }} ReleaseProvenance
  */
 
 const packageName = "@openai/codex-security";
+const daybreakPackageName = "@openai/daybreak";
 const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
 const provenancePredicate = "https://slsa.dev/provenance/v1";
 const publicNpmRegistry = "https://registry.npmjs.org/";
@@ -44,10 +46,13 @@ export function assertStableVersion(version) {
   return version;
 }
 
-/** @param {ReleaseMetadata} packageJson */
-export function releaseVersion(packageJson) {
-  if (packageJson?.name !== packageName) {
-    throw new Error("Release package must be @openai/codex-security.");
+/**
+ * @param {ReleaseMetadata} packageJson
+ * @param {ReleasePackage} [expectedName]
+ */
+export function releaseVersion(packageJson, expectedName = packageName) {
+  if (packageJson?.name !== expectedName) {
+    throw new Error(`Release package must be ${expectedName}.`);
   }
   return assertStableVersion(packageJson.version);
 }
@@ -512,7 +517,7 @@ export function releaseHistory(tag, history) {
  * @param {PublishedRelease} expected
  */
 export function verifyPublishedRelease(metadata, archive, expected) {
-  const version = releaseVersion(metadata);
+  const version = releaseVersion(metadata, expected.packageName);
   if (version !== expected.version) {
     throw new Error("Published npm package must match the release version.");
   }
@@ -634,13 +639,10 @@ function verifyAuditForRun(report, archive, expected, expectedRunId) {
     throw new Error("npm registry signatures and attestations must verify.");
   }
 
-  const version = releaseVersion({
-    name: packageName,
-    version: expected.version,
-  });
+  const name = expected.packageName ?? packageName;
+  const version = assertStableVersion(expected.version);
   const verified = report.verified.find(
-    (candidate) =>
-      candidate?.name === packageName && candidate.version === version,
+    (candidate) => candidate?.name === name && candidate.version === version,
   );
   if (verified === undefined) {
     throw new Error(
@@ -677,7 +679,7 @@ function verifyAuditForRun(report, archive, expected, expectedRunId) {
   }
 
   const sha512 = hash("sha512", archive);
-  const expectedSubject = `pkg:npm/%40openai/codex-security@${version}`;
+  const expectedSubject = `pkg:npm/${name.replaceAll("@", "%40")}@${version}`;
   if (
     !Array.isArray(statement.subject) ||
     !statement.subject.some(
@@ -863,11 +865,14 @@ function main() {
     return;
   }
 
+  const daybreak = command?.startsWith("daybreak-");
+  const verification = daybreak ? command.slice("daybreak-".length) : command;
   if (
-    (command === "verify-publication" && process.argv.length === 6) ||
+    (verification === "verify-publication" && process.argv.length === 6) ||
     (command === "verify-github-publication" && process.argv.length === 8) ||
-    (command === "verify-provenance" && process.argv.length === 8) ||
-    (command === "verify-recovered-provenance" && process.argv.length === 7)
+    (verification === "verify-provenance" && process.argv.length === 8) ||
+    (verification === "verify-recovered-provenance" &&
+      process.argv.length === 7)
   ) {
     const metadata = JSON.parse(readFileSync(0, "utf8"));
     const archive = readFileSync(process.argv[3]);
@@ -880,11 +885,12 @@ function main() {
       "verify-github-publication": verifyGitHubPublishedRelease,
       "verify-provenance": verifySignatureAudit,
       "verify-recovered-provenance": verifyRecoveredSignatureAudit,
-    }[command];
+    }[verification];
     const verified = verify(
       metadata,
       archive,
       {
+        packageName: daybreak ? daybreakPackageName : packageName,
         version: process.argv[4],
         gitHead: process.argv[5],
         repository: process.argv[6],
@@ -904,14 +910,14 @@ function main() {
       "(published npm versions JSON from stdin), " +
       "release-mode <version> (published npm versions JSON from stdin), " +
       "validate-release-notes <version> <release-notes-file>, " +
-      "verify-publication <archive> <version> <git-head> " +
+      "[daybreak-]verify-publication <archive> <version> <git-head> " +
       "(package metadata JSON from stdin), " +
       "verify-github-publication <archive> <version> <git-head> " +
       "<repository> <run-id> (package metadata JSON from stdin and " +
       "verified provenance from CODEX_SECURITY_VERIFIED_PROVENANCE), " +
-      "verify-provenance <archive> <version> <git-head> <repository> <run-id> " +
+      "[daybreak-]verify-provenance <archive> <version> <git-head> <repository> <run-id> " +
       "(signature audit JSON from stdin), or " +
-      "verify-recovered-provenance <archive> <version> <git-head> " +
+      "[daybreak-]verify-recovered-provenance <archive> <version> <git-head> " +
       "<repository> (signature audit JSON from stdin).",
   );
 }

@@ -386,11 +386,14 @@ export async function prepareLoginConfig(
 }
 
 /** @internal Shared login recovery guidance for model commands. */
-export const NO_CREDENTIALS_MESSAGE =
-  "No credentials were found. Run 'codex-security login'. On a remote or headless " +
-  "machine, use 'codex-security login --device-auth' if your workspace allows it. " +
-  "If device auth is disabled, see 'codex-security login --help' for browser login over SSH. " +
-  "For CI, set OPENAI_API_KEY or CODEX_API_KEY.";
+export function noCredentialsMessage(cliName: string) {
+  return (
+    `No credentials were found. Run '${cliName} login'. On a remote or headless ` +
+    `machine, use '${cliName} login --device-auth' if your workspace allows it. ` +
+    `If device auth is disabled, see '${cliName} login --help' for browser login over SSH. ` +
+    "For CI, set OPENAI_API_KEY or CODEX_API_KEY."
+  );
+}
 
 function preferredAuthUrl(value: string): string | null {
   for (const match of plainTerminalText(value).matchAll(
