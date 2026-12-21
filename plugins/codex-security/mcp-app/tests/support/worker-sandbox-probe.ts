@@ -17,15 +17,12 @@ if (control) {
   writeFileSync(workspace, id);
 }
 
+const host = "127.0.0.1";
 const udp = createSocket("udp4");
 udp.on("error", () => udp.close());
-udp.send("test", Number(udpPort), "127.0.0.1", () => udp.close());
+udp.send("test", Number(udpPort), host, () => udp.close());
 
-const request = get({
-  host: "127.0.0.1",
-  port,
-  path: "http://canary.invalid/",
-});
+const request = get({ host, port, path: "http://canary.invalid/" });
 const response = once(request, "response");
 if (control) {
   const [reply] = await response;

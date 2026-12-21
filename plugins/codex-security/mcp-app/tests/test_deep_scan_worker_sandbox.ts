@@ -7,7 +7,6 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
-import { importSource } from "./import-module.ts";
 import { executor } from "./support/deep-scan-executor-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
@@ -15,11 +14,7 @@ const {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID: workerId,
   prepareCliDeepScanSession,
   withPreflightClient,
-}: typeof import("../src/deep-scan/permission-profile-preflight.js") = await importSource(
-  "src/deep-scan/permission-profile-preflight.ts",
-);
-const { CODEX_SANDBOX_STATE_META_CAPABILITY, resolveDeepWorkerParentSandbox } =
-  await importSource("src/deep-scan/parent-sandbox.ts");
+}: typeof import("../src/deep-scan/permission-profile-preflight.js") = executor;
 const sdk = createRequire(import.meta.resolve("@openai/codex-sdk"));
 
 test(
@@ -29,17 +24,15 @@ test(
     const dirs = createTemporaryDirectories(true);
     t.after(dirs.cleanup);
     const root = await dirs.create("worker-sandbox-");
-    const source = join(root, "source");
     const state = join(root, "state");
     const home = join(state, "codex-home");
     const usage = join(root, "usage");
     const cwd = join(root, "workspace");
-    const files: string[] = [];
-    for (const dir of [source, state, home, usage, cwd]) {
+    const roots = [join(root, "source"), state, home, usage, cwd];
+    const canary = (dir: string) => join(dir, "canary");
+    for (const dir of roots) {
       await mkdir(dir, { mode: 0o700 });
-      const file = join(dir, "canary");
-      await writeFile(file, "synthetic");
-      files.push(file);
+      await writeFile(canary(dir), "synthetic");
     }
 
     const PATH = process.env.PATH ?? "/usr/bin:/bin";
@@ -63,24 +56,25 @@ test(
       configOverrides: control,
       prompt: "Sandbox fixture",
     });
-    const sandbox = resolveDeepWorkerParentSandbox({
-      _meta: { [CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile } },
+    const sandbox = executor.resolveDeepWorkerParentSandbox({
+      _meta: {
+        [executor.CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile },
+      },
     });
     assert.ok(sandbox.literalFilesystemDenies.includes(state));
     const profile = executor.workerPermissionProfile(sandbox, usage);
     const sessions = { control, [workerId]: selectProfile(workerId, profile) };
 
-    let connections = 0;
-    let packets = 0;
+    const received = { tcp: 0, udp: 0 };
     const proxy = createServer((req, res) => res.end(req.url));
     t.after(() => proxy.close());
-    proxy.on("connection", () => connections++);
+    proxy.on("connection", () => received.tcp++);
     await once(proxy.listen(0, "127.0.0.1"), "listening");
     const address = proxy.address();
     assert.ok(address && typeof address !== "string");
     const udp = createSocket("udp4");
     t.after(() => udp.close());
-    udp.on("message", () => packets++);
+    udp.on("message", () => received.udp++);
     await once(udp.bind(0, "127.0.0.1"), "listening");
 
     // command/exec does not report a profile ID. Exercise the native default
@@ -99,7 +93,7 @@ test(
             id,
             String(address.port),
             String(udp.address().port),
-            ...files,
+            ...roots.map(canary),
           ],
           cwd,
           timeoutMs: 10_000,
@@ -108,12 +102,11 @@ test(
         assert.equal(result.stdout, "synthetic");
       });
       // The control must reach both listeners, and the worker must add nothing.
-      assert.equal(connections, 1, `${id}: TCP connections`);
-      assert.equal(packets, 1, `${id}: UDP packets`);
+      assert.deepEqual(received, { tcp: 1, udp: 1 }, id);
     }
-    for (const file of files) {
-      const expected = file === join(cwd, "canary") ? "control" : "synthetic";
-      assert.equal(await readFile(file, "utf8"), expected, file);
+    for (const dir of roots) {
+      const expected = dir === cwd ? "control" : "synthetic";
+      assert.equal(await readFile(canary(dir), "utf8"), expected, dir);
     }
   },
 );
