@@ -60,6 +60,43 @@ function report(
   ).toString("utf8");
 }
 
+test("scoped Deep reports group worker instances without child extensions", () => {
+  const findings = [0, 1].map((index) => ({
+    ...issue,
+    occurrenceId: `occ_${index}`,
+    identity: { ...issue.identity, instance: String(index) },
+    provenance: {
+      ...issue.provenance,
+      candidateId: "shared",
+      sourceFindingIds: [`worker:${index}`],
+    },
+  }));
+  const text = scanReport(
+    { scan },
+    { findings },
+    { ...coverage, mode: "scoped_path" },
+  ).toString();
+  assert.ok(text.includes("| Reportable DSS findings | 1 |"));
+  assert.ok(text.includes("| Report instances | 2 |"));
+});
+
+test("retained worker findings without candidate IDs stay distinct", () => {
+  const findings = ["first", "second"].map((anchor) => ({
+    ...issue,
+    occurrenceId: `occ_${anchor}`,
+    findingId: `csf_${anchor}`,
+    identity: { anchor, instance: "primary" },
+    provenance: { ...issue.provenance, workerId: "worker" },
+  }));
+  const text = scanReport(
+    { scan: { ...scan, status: "interrupted" } },
+    { findings },
+    { ...coverage, mode: "scoped_path" },
+  ).toString();
+  assert.ok(text.includes("| Reportable DSS findings | 2 |"));
+  assert.ok(text.includes("| Report instances | 2 |"));
+});
+
 test("reports keep structured content inside its section and preserve authored Markdown", () => {
   const text = report({
     title: "Parser | boundary\n## Injected finding heading",

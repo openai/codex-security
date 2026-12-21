@@ -37,6 +37,7 @@ async function appServer(overrides) {
   const replies = {
     initialize: { userAgent: "package-fixture" },
     "config/read": { config, origins: {}, layers: null },
+    "configRequirements/read": { requirements: null },
     "mcpServerStatus/list": {
       data: [
         {

@@ -468,6 +468,8 @@ export interface ScanOptions extends ScanSettings, ScanObservers {
   rubricPath?: string;
   /** @internal Reuse captured knowledge inputs for related operations or resume. */
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
+  /** @internal Verify supplied SARIF against the inputs of a bulk campaign. */
+  expectedLeadsSha256?: string;
   /** @internal Resume a CLI Deep Scan with its saved launch recipe. */
   resumeScanId?: string;
   /** Save synthetic Standard scan results without calling Codex or a model. */
@@ -6039,6 +6041,13 @@ export class CodexSecurity {
       if (leads?.dependencySources.length)
         protectedRoots = [...protectedRoots, ...leads.dependencySources];
     }
+    if (
+      options.expectedLeadsSha256 !== undefined &&
+      leads?.recipe.leadsSha256 !== options.expectedLeadsSha256
+    )
+      throw new ConfigurationError(
+        "The SARIF inputs changed during this bulk scan. Restore the reports or start a new campaign.",
+      );
     const requestedOutput = await prepareScanOutputDir(
       options,
       protectedRoots,
