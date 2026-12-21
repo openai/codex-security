@@ -41,6 +41,7 @@ import {
   gitMarkerRoot,
   gitProtectionRoots,
   normalizeRepository,
+  resolveRepositoryPath,
 } from "../targets.js";
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
@@ -550,7 +551,7 @@ export function createValidationSessionCli(
             }),
             ...("repo" in opts &&
               typeof opts.repo === "string" && {
-                repo: resolveConfigPath(dir, opts.repo),
+                repo: resolveRepositoryPath(opts.repo, dir),
               }),
           };
           if (tool.name !== "finalize" && tool.name !== "draft")

@@ -8,6 +8,7 @@ import {
   summarizeDependencyReport,
 } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
+import { symlinkSync } from "node:fs";
 import { expect, spyOn, test } from "bun:test";
 import {
   mkdir,
@@ -147,6 +148,23 @@ async function fixture(root: string) {
     state: join(root, "run.sqlite"),
   };
 }
+
+test.skipIf(process.platform === "win32")(
+  "session init follows a directory link before resolving its parent",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("session-parent-");
+    const { run, repo } = await fixture(dir.path);
+    const service = join(repo, "service");
+    await mkdir(join(service, "src"), { recursive: true });
+    symlinkSync(join(service, "src"), join(repo, "shortcut"));
+    const init = ["init", ...hypothesis, "--repo"];
+    await run([...init, "repo/shortcut/.."]);
+    await expect(run([...init, repo])).rejects.toThrow(/different checkout/);
+    expect(await run([...init, service])).toMatchObject({
+      stage: "investigation",
+    });
+  },
+);
 
 test("trace coverage keeps exact manifest paths and identifies changes in scope", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-trace-");
