@@ -8,7 +8,7 @@ overrides:
   glob@13: 14.0.6
   minimatch@10: 11.0.10
   minimatch@11: 11.0.10
-  ws@8: 8.23.0
+  ws@8: 8.23.2
   get-uri@8.0.1>basic-ftp: 6.2.6
 
 importers:
@@ -1460,7 +1460,7 @@ packages:
       '@smithy/signature-v4': '>=5.4.0 <6'
       google-auth-library: '>=9.15.1 <12'
       undici: '>=5 <9'
-      ws: 8.23.0
+      ws: 8.23.2
       zod: ^3.25 || ^4.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
@@ -1852,8 +1852,8 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.2:
+    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2157,7 +2157,7 @@ snapshots:
   '@libsql/isomorphic-ws@0.1.5':
     dependencies:
       '@types/ws': 8.18.1
-      ws: 8.23.0
+      ws: 8.23.2
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -2658,7 +2658,7 @@ snapshots:
       '@socket.io/component-emitter': 3.1.2
       debug: 4.4.3
       engine.io-parser: 5.2.3
-      ws: 8.23.0
+      ws: 8.23.2
       xmlhttprequest-ssl: 2.1.2
     transitivePeerDependencies:
       - bufferutil
@@ -2677,7 +2677,7 @@ snapshots:
       cors: 2.8.6
       debug: 4.4.3
       engine.io-parser: 5.2.3
-      ws: 8.23.0
+      ws: 8.23.2
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3185,11 +3185,11 @@ snapshots:
     dependencies:
       mimic-function: 5.0.1
 
-  openai@7.80.0(google-auth-library@11.3.4)(undici@7.30.2)(ws@8.23.0)(zod@4.6.7):
+  openai@7.80.0(google-auth-library@11.3.4)(undici@7.30.2)(ws@8.23.2)(zod@4.6.7):
     optionalDependencies:
       google-auth-library: 11.3.4
       undici: 7.30.2
-      ws: 8.23.0
+      ws: 8.23.2
       zod: 4.6.7
 
   opener@1.5.2: {}
@@ -3307,7 +3307,7 @@ snapshots:
       lru-cache: 11.5.3
       minimatch: 11.0.10
       nunjucks: 3.2.4(chokidar@6.0.0)
-      openai: 7.80.0(google-auth-library@11.3.4)(undici@7.30.2)(ws@8.23.0)(zod@4.6.7)
+      openai: 7.80.0(google-auth-library@11.3.4)(undici@7.30.2)(ws@8.23.2)(zod@4.6.7)
       opener: 1.5.2
       ora: 10.0.0
       parse5: 8.1.1
@@ -3326,7 +3326,7 @@ snapshots:
       tsx: 4.23.15
       undici: 7.30.2
       winston: 3.19.0
-      ws: 8.23.0
+      ws: 8.23.2
       zod: 4.6.7
     optionalDependencies:
       '@fal-ai/client': 1.11.0
@@ -3532,7 +3532,7 @@ snapshots:
   socket.io-adapter@2.5.8:
     dependencies:
       debug: 4.4.3
-      ws: 8.23.0
+      ws: 8.23.2
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3690,7 +3690,7 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.23.0: {}
+  ws@8.23.2: {}
 
   xml-naming@0.3.0: {}
 
