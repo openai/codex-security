@@ -353,6 +353,11 @@ test("an instance named only in one description distinguishes reports with diffe
     ["raw.packet/id", "Leaks raw.packet/id.", 1],
     ["raw-packet", "Input is raw. Packet leaks", 0],
     ["raw-packet", "Draw-packet or raw-packets", 0],
+    ["raw-packet", "raw-packetのバイトが変更されずに通過する", 1],
+    ["raw-packet", "未検証のraw-packetがそのまま転送される", 1],
+    ["raw-packet", "未经验证的raw-packet被直接转发", 1],
+    ["raw-packet", "검증되지 않은 raw-packet이 전달된다", 1],
+    ["raw-packet", "未検証のdraw-packetsが転送される", 0],
   ] as const) {
     const packet = {
       ...base,

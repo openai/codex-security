@@ -243,10 +243,11 @@ function namesInstance(finding: Record<string, unknown>, instance: string) {
   return [finding.title, finding.summary, cause].some((value) => {
     if (typeof value !== "string") return false;
     const text = value.toLowerCase();
-    for (const { index } of text.matchAll(/[\p{L}\p{N}_]+/gu)) {
+    // Slugs are ASCII, so CJK text written directly beside one is not part of it.
+    for (const { index } of text.matchAll(/[\p{Script=Latin}\p{N}_]+/gu)) {
       if (
         text.startsWith(slug, index) &&
-        !/^[\p{L}\p{N}_]/u.test(text.slice(index + slug.length))
+        !/^[\p{Script=Latin}\p{N}_]/u.test(text.slice(index + slug.length))
       )
         return true;
     }
