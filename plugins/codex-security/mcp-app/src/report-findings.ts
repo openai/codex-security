@@ -1,5 +1,4 @@
-export { usesDeepPresentation } from "./contract-values";
-import { explicitCandidateId } from "./contract-values";
+import { explicitCandidateId, hasRequiredFindingText } from "./contract-values";
 import { mergeCauses, nonblank } from "./finding-evidence";
 import type { Finding, FindingLocation } from "./models";
 import { asRecord, isRecord, stringValues } from "./record";
@@ -22,6 +21,24 @@ import {
   strings,
   text,
 } from "./report-format";
+
+// Scoped scans share a coverage mode. Deep Scan records worker provenance
+// or legacy child metadata. Standard scans also keep provenance.candidateId.
+export function usesDeepPresentation(
+  mode: string,
+  findings: readonly Finding[],
+) {
+  return (
+    mode === "deep_repository" ||
+    (mode === "scoped_path" &&
+      findings.some(
+        (f) =>
+          hasRequiredFindingText(f.extensions?.candidateId) ||
+          hasRequiredFindingText(f.extensions?.reportId) ||
+          sourceWorker(f) !== undefined,
+      ))
+  );
+}
 
 type Fields = Record<string, unknown>;
 
@@ -49,10 +66,7 @@ function reportId(f: Finding) {
   );
 }
 
-function candidateKey({ finding, id }: Report) {
-  const candidate = explicitCandidateId(finding);
-  if (candidate === undefined) return JSON.stringify(id);
-  const { provenance } = finding;
+function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
@@ -63,10 +77,16 @@ function candidateKey({ finding, id }: Report) {
       ? /^([^\n]+):[0-9]+$/u.exec(source)?.[1]
       : undefined;
   const owner = provenance?.workerId;
-  return JSON.stringify([
-    worker ?? (typeof owner === "string" && owner.trim() ? owner : null),
-    candidate,
-  ]);
+  return (
+    worker ?? (typeof owner === "string" && owner.trim() ? owner : undefined)
+  );
+}
+
+function candidateKey({ finding, number }: Report) {
+  const candidate = explicitCandidateId(finding);
+  // Report labels can repeat across unrelated findings.
+  if (candidate === undefined) return number;
+  return JSON.stringify([sourceWorker(finding), candidate]);
 }
 
 function titleParts(f: Finding, id: string) {
