@@ -123,6 +123,7 @@ import {
   type ScanModelConfiguration,
   writeCodexConfig,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import {
   estimateScanCost,
   readScanBudgetUsage,
@@ -241,7 +242,11 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
-import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
+import {
+  recoveredUsage,
+  scanMetadataSchema,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -3401,22 +3406,23 @@ export class CodexSecurity {
         notifyScanLifecycle(options, stopped);
         notifyCompletionWarnings(options, completion, undefined);
         const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
-        const cost = stopped?.["cost"] as ScanCost | undefined;
-        if (typeof limit !== "number" || !cost)
+        const cost = recoveredScanCost.safeParse(stopped?.["cost"]).data;
+        if (
+          typeof limit !== "number" ||
+          !Number.isFinite(limit) ||
+          limit < 0 ||
+          !cost
+        )
           throw new IncompleteScanError(
             "The workbench did not return the recorded scan cost and limit.",
           );
-        const usage = asRecord(stopped?.["usage"]);
-        const warnings = usage?.["warnings"];
+        const usage = recoveredUsage.safeParse(stopped?.["usage"]).data;
         throw new ScanCostLimitExceededError(
           limit,
           cost,
           scanDir,
-          usage?.["coverage"] === "complete" &&
-            !(
-              Array.isArray(warnings) &&
-              warnings.includes("cost_estimate_covers_earlier_usage")
-            ),
+          usage?.coverage === "complete" &&
+            !usage.warnings?.includes("cost_estimate_covers_earlier_usage"),
         );
       }
       costTracker = tracker;
@@ -3638,6 +3644,8 @@ export class CodexSecurity {
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
+        CODEX_SECURITY_POLICY_BASE:
+          "base" in normalized ? normalized.base : undefined,
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
@@ -3936,6 +3944,9 @@ export class CodexSecurity {
           scopeFileCount === null
             ? basePrompt
             : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${scopeFileCount}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
+        if (hosted && skillName === "security-scan")
+          prompt +=
+            "\nFinish in this turn. Wait for outstanding reviews and draft saves, then submit the full record_codex_security_scan_draft with complete:true, even with zero findings. Before returning, verify scan-manifest.json and findings.json exist and scan.complete is not false (omitted is valid). If a later save reopened the draft, review the new work and save again. Preserve unresolved items and leave blocked reviews incomplete.";
         if (options.excludePaths?.length)
           prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
         if (
@@ -5123,6 +5134,7 @@ export class CodexSecurity {
     );
     this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
+      CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
       ...(launch && {
         CODEX_SECURITY_SCAN_ID: launch.scanId,

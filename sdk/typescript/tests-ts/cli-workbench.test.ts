@@ -351,7 +351,14 @@ describe("CLI workbench", () => {
   const before = [{ occurrenceId: "before" }];
   const after = [{ occurrenceId: "after" }];
   const pair = { matchingInputs: { before, after } };
+  const totals = {
+    repository: "/repo",
+    scanCount: 2,
+    unavailableScans: 0,
+    skippedPairs: 0,
+  };
   const plan = {
+    ...totals,
     findingsByScanId: { before, after },
     batches: [{ afterScanId: "after", beforeScans: [{ scanId: "before" }] }],
   };
@@ -541,6 +548,54 @@ describe("CLI workbench", () => {
     expect(command[0]).toBe("save-scan-comparison");
     expect(JSON.parse(payload!)).toEqual({ matches: [], uncertain: [] });
   });
+
+  const invalidInline = {
+    afterScanId: "after",
+    afterFindings: after,
+    beforeScans: [
+      { scanId: "before", findings: before, crossModeOccurrenceIds: [1] },
+    ],
+  };
+  const invalidInputs: [string, JsonObject][] = [
+    ["scanCount", { ...plan, scanCount: "2" }],
+    ["knownLeadIds", { matchingInputs: { before, after, knownLeadIds: [1] } }],
+    [
+      "knownLeadIds",
+      { ...plan, batches: [{ ...plan.batches[0], knownLeadIds: [1] }] },
+    ],
+    [
+      "knownFindingGroups",
+      { matchingInputs: { before, after, knownFindingGroups: [[1]] } },
+    ],
+    [
+      "findingsByScanId",
+      { ...plan, findingsByScanId: { before, after: [null] } },
+    ],
+    ["crossModeOccurrenceIds", { ...totals, batches: [invalidInline] }],
+    [
+      "globally unique",
+      {
+        ...plan,
+        findingsByScanId: { before: [...before, ...before], after: [] },
+      },
+    ],
+  ];
+  test.each(invalidInputs)(
+    "rejects malformed matching input before matching or saving (%s)",
+    async (diagnostic, reply) => {
+      const args = "matchingInputs" in reply ? ["before", "after"] : ["--all"];
+      const onWorkbench = mock(() => reply);
+      const onMatch = mock(rejecting("unexpected model call"));
+      expect(
+        await historyError(["scans", "match", ...args], {
+          onWorkbench,
+          onMatch,
+        }),
+      ).toContain(diagnostic);
+      expect(onMatch).not.toHaveBeenCalled();
+      expect(onWorkbench).toHaveBeenCalledTimes(1);
+    },
+  );
 
   test("rejects a missing scan before matching or saving any part of its batch", async () => {
     const onWorkbench = mock(() => ({
