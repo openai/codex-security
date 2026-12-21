@@ -57,6 +57,7 @@ const distModules = [
   "validation/investigation-session",
   "validation/investigation-workspace",
   "validation/linked-resources",
+  "validation/maven-version",
   "validation/options",
   "validation/package",
   "validation/python-version",

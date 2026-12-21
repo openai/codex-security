@@ -1,7 +1,7 @@
 import { addSubmodule, PatchScript } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -1366,6 +1366,77 @@ test.each(["HEAD", "touched file"])(
   },
 );
 
+function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
+  if (!publish) return f.cli();
+  return f.cli([finding, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, options) {
+      if (cmd === "gh")
+        return args[1] === "list" ? "" : "https://example.test/review/1";
+      return runRepositoryCommand(cmd, args, cwd, options);
+    },
+  });
+}
+
+test.each([true, false])(
+  "multi-pass respects checkout line endings (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    const repo = f.repository;
+    const file = join(repo, "value");
+    git(repo, "config", "core.autocrlf", "true");
+    await writeFile(file, "base\r\n");
+    git(repo, "add", "value");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    if (!publish) {
+      const existing = await f.cli(checkExisting, {
+        runCodex: existingFixRun(f.codex),
+      });
+      expect(existing.exitCode, existing.stderr).toBe(0);
+      expect(existing.result.patches[0].status).toBe("already_fixed");
+    }
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      expect(await readFile(join(directory, "value"), "utf8")).toBe("base\r\n");
+      await apply(directory);
+    };
+    const { exitCode, stderr } = await runPatch(f, publish);
+    expect(exitCode, stderr).toBe(0);
+    expect(await readFile(file, "utf8")).toBe("fix 1\r\n");
+    if (publish) {
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "cat-file", "-s", "HEAD:value")).toBe("6");
+    }
+  },
+);
+
+test.each([true, false])(
+  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo);
+    await writeFile(file, data);
+    const run = () =>
+      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
+        runCodex: existingFixRun(f.codex),
+      });
+    const clean = await run();
+    expect(clean.exitCode, clean.stderr).toBe(0);
+    expect(clean.result.patches[0].status).toBe("already_fixed");
+    expect(await readFile(file)).toEqual(data);
+    data[0] = 11;
+    await writeFile(file, data);
+    const edited = await run();
+    expect(edited.exitCode).toBe(2);
+    expect(edited.result.error.message).toContain(
+      publish ? "clean working tree" : "checkout changed",
+    );
+    expect(await readFile(file)).toEqual(data);
+  },
+);
+
 test.each([
   ["tracked", "value"],
   ["untracked", "dependency"],
@@ -1431,16 +1502,7 @@ test.each([
       if (source === "candidate")
         await writeFile(join(directory, ".gitattributes"), rule);
     };
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
+    const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
     const metadata = await readdir(join(repo, ".git"));
     for (const marker of ["filter-ran", "monitor-ran", "index-hook-ran"])
@@ -1450,6 +1512,40 @@ test.each([
     expect(await readFile(join(repo, "value"), "utf8")).toBe("fix 1\n");
   },
 );
+
+test.skipIf(process.platform === "win32")(
+  "multi-pass verifies a symbolic link replacing a tracked directory",
+  async () => {
+    const f = await fixture();
+    const path = join(f.repository, "legacy");
+    await mkdir(path);
+    await writeFile(join(path, "handler"), "old\n");
+    git(f.repository, "add", ".");
+    git(f.repository, "commit", "-qm", "Track legacy handler");
+    f.script.apply = async (directory) => {
+      await writeFile(join(directory, "value"), "fix\n");
+      await rm(join(directory, "legacy"), { recursive: true });
+      await symlink("value", join(directory, "legacy"));
+    };
+    const { exitCode, stderr, result } = await f.cli();
+    expect(exitCode, stderr).toBe(0);
+    expect(result.applied).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("fix\n");
+  },
+);
+
+test("multi-pass preserves a leading U+FEFF in the first new path", async () => {
+  const f = await fixture();
+  const path = "\uFEFFnotes";
+  f.script.apply = async (directory) => {
+    await writeFile(join(directory, "value"), "fix\n");
+    await writeFile(join(directory, path), "notes\n");
+  };
+  const { exitCode, stderr, result } = await f.cli();
+  expect(exitCode, stderr).toBe(0);
+  expect(result.files).toContain(path);
+  expect(await readFile(join(f.repository, path), "utf8")).toBe("notes\n");
+});
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();

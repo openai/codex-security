@@ -195,18 +195,45 @@ test("unborn snapshots follow case-only changes to indexed paths", async (t) => 
   writeFileSync(join(root, "src", "ignored"), "cache");
   assert.equal(await snapshot(), before);
   const { directoryPaths } = await importSource("src/helpers/inventory-git.ts");
+  const scoped = () =>
+    directoryContentDigest(join(root, "src"), [], "checkout", gitPath);
   assert.deepEqual(await directoryPaths(join(root, "src")), [file]);
+  const selected = await scoped();
+  assert.ok(selected);
   writeFileSync(file, "changed");
   assert.notEqual(await snapshot(), before);
+  assert.notEqual(await scoped(), selected);
   if (process.platform === "linux") {
     writeFileSync(join(root, "src", "FILE"), "ambiguous");
     await assert.rejects(snapshot(), /Ambiguous Git working tree path/);
+    await assert.rejects(scoped(), /Ambiguous Git working tree path/);
     git("config", "core.ignorecase", "false");
     const deleted = await snapshot();
     writeFileSync(file, "ignored");
     assert.equal(await snapshot(), deleted);
   }
 });
+
+test(
+  "scoped snapshots preserve undecodable directory names",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const { fsPath } = await importSource("src/helpers/helper-files.ts");
+    const scope = join(root, "\udcff");
+    const file = fsPath(join(scope, "source.py"));
+    mkdirSync(fsPath(scope));
+    writeFileSync(file, "before");
+    git("add", ".");
+    git("config", "core.ignorecase", "true");
+    const snapshot = () =>
+      directoryContentDigest(scope, [], "checkout", gitPath);
+    const before = await snapshot();
+    assert.ok(before);
+    writeFileSync(file, "after");
+    assert.notEqual(await snapshot(), before);
+  },
+);
 
 test(
   "checkout snapshots skip tracked and untracked .svn metadata and absent indexed files",
@@ -284,7 +311,7 @@ test(
     const alias = join(dir, "alias");
     symlinkSync(root, alias);
     assert.equal(generation(alias).generation, main.generation);
-    const linked = join(dir, "linked ");
+    const linked = join(dir, "linked\nworktree ");
     mkdirSync(linked.trimEnd());
     git("worktree", "add", "--quiet", "--detach", linked);
     assert.equal(generation(linked).generation, main.generation);

@@ -33,6 +33,7 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
+  autocrlf?: string;
   submodules?: SubmoduleSnapshot;
   dispatch?: {
     resume: boolean;
@@ -217,6 +218,17 @@ function submodulePaths(entries: string) {
     );
 }
 
+export async function hasPopulatedSubmodule(
+  repository: string,
+  entries: string,
+) {
+  for (const name of submodulePaths(entries)) {
+    const path = await submoduleDirectory(repository, name);
+    if (path && (await readdir(path)).length) return true;
+  }
+  return false;
+}
+
 export async function fingerprintSubmodules(
   repository: string,
   paths: readonly string[],
@@ -357,6 +369,8 @@ export async function checkout(
       "--template=",
       `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
     );
+    if (source.autocrlf)
+      await command("config", "core.autocrlf", source.autocrlf);
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
   }
 

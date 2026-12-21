@@ -265,6 +265,10 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
         const { findingId, occurrenceId, fingerprints, ...authored } = finding;
         parseCurrentFindings([authored], index);
       }
+      if (!isRecord(finding.identity))
+        throw new SealedContractError(
+          `findings[${index}].identity: expected an object with an anchor.`,
+        );
       Object.assign(
         finding,
         deriveFindingIdentity(

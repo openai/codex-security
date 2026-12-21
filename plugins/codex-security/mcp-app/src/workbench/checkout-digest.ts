@@ -22,10 +22,12 @@ import {
   checkoutGitFlags,
   decodeGitPath,
   encodeGitPath,
+  gitLine,
   offlineGitEnvironment,
+  scopedGitListing,
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
-import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
+import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
 import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
@@ -55,18 +57,21 @@ function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
   else hash.update(header).update(value);
 }
 
+type ExpectedDigest = string | null | ((digest: string) => boolean);
+
 // Only a stored v1 digest can select an earlier serialization. New snapshots
 // and genuinely changed checkouts always use the current digest.
 async function matchSnapshot(
   current: string | undefined,
-  expected: string | null | undefined,
+  expected: ExpectedDigest | undefined,
   alternate: () => Promise<string | undefined>,
 ) {
-  if (current && expected != null && current !== expected) {
-    const previous = await alternate();
-    if (!previous || previous === expected) return previous;
-  }
-  return current;
+  if (!current || expected == null) return current;
+  const matches = (digest: string) =>
+    typeof expected === "function" ? expected(digest) : digest === expected;
+  if (matches(current)) return current;
+  const previous = await alternate();
+  return !previous || matches(previous) ? previous : current;
 }
 
 export async function fileHash(
@@ -130,56 +135,67 @@ export function gitSelection(
   retained: Iterable<string> = [],
   onDiagnostic?: (error: Error) => void,
 ) {
-  const entries = gitRecords(
+  const ignoreCase = checkoutGit(
     git,
     target,
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    ["config", "--bool", "core.ignorecase"],
     env,
-    onDiagnostic,
+  ).stdout;
+  let repository = target;
+  if (ignoreCase.toString().trim() === "true") {
+    const root = checkoutGit(
+      git,
+      target,
+      ["rev-parse", "--show-toplevel"],
+      env,
+    );
+    if (root.status !== 0)
+      throw new Error("Could not locate Git working tree.");
+    repository = resolve(gitLine(root.stdout));
+  }
+  // A query inside a renamed directory can omit indexed files even with
+  // core.ignorecase. Use the same scoped selection as the scan inventory.
+  const prefix = inside(repository, target);
+  const { args, selected } = scopedGitListing(
+    repository,
+    target,
+    prefix === "." ? "" : prefix,
+    ignoreCase,
   );
+  const entries = gitRecords(git, repository, args, env, onDiagnostic);
   if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
-  return pathSelection(
-    git,
-    target,
-    [...entries, ...retained],
-    env,
-    onDiagnostic,
-  );
+  for (const name of retained)
+    entries.push(prefix === "." ? name : prefix + "/" + name);
+  return pathSelection(entries, selected, onDiagnostic);
 }
 
 function pathSelection(
-  git: string,
-  target: string,
   paths: readonly string[],
-  env?: NodeJS.ProcessEnv,
+  resolvePath: (raw: string) => string[] | undefined,
   onDiagnostic?: (error: Error) => void,
 ) {
   const names = new Set<string>();
   const directories = new Set<string>();
   const nested = new Set<string>();
-  const resolvePath = gitPathResolver(
-    target,
-    checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
-      .stdout,
-  );
   for (const raw of paths) {
     if (!raw) continue;
     // Git reports a directly selected gitlink as "./". Keep that marker for
     // admission without treating the directory itself as reviewable content.
-    if (onDiagnostic && raw === "./") {
-      nested.add(".");
-      continue;
-    }
     let parts;
     try {
-      parts = resolvePath(raw);
+      parts = raw === "./" ? [] : resolvePath(raw);
     } catch (error) {
       if (!onDiagnostic || !(error instanceof Error && "syscall" in error))
         throw error;
       onDiagnostic(error);
+      continue;
+    }
+    if (!parts) continue;
+    if (!parts.length) {
+      if (onDiagnostic) nested.add(".");
       continue;
     }
     const name = parts.join("/");
@@ -219,7 +235,7 @@ export type CheckoutReplay = {
 type DirectoryOptions = {
   replay?: CheckoutReplay;
   retained?: readonly string[];
-  expected?: string | null;
+  expected?: ExpectedDigest;
   order?: "component" | "path";
 };
 
@@ -287,7 +303,14 @@ export async function directoryContentDigest(
       if (!retained) return gitSelection(git, path);
       // The ordinary digest already covers the Git selection. Hash just the
       // retained leaves here, respecting each nested repository's inventory.
-      if (path === target) return pathSelection(git, path, retained);
+      if (path === target) {
+        const ignoreCase = checkoutGit(git, path, [
+          "config",
+          "--bool",
+          "core.ignorecase",
+        ]).stdout;
+        return pathSelection(retained, gitPathResolver(path, ignoreCase));
+      }
       return gitSelection(
         git,
         path,
@@ -297,11 +320,13 @@ export async function directoryContentDigest(
     }
   }
   const scope = inventory(target);
-  if (order === "path" && !scope) return;
+  if (order && !scope) return;
+  // Match the released Git inventory even before a scan ID is known.
+  // Plain directories and retained patch paths still use component order.
+  order ??= scope && !retained ? "path" : "component";
   const directory = createHash("sha256");
   field(directory, "format", "codex-security-directory/v1");
-  // Earlier Git inventories sorted whole paths. Buffer only the encoded
-  // metadata for that retry, never the files themselves.
+  // Buffer only encoded metadata for the path sort, never file contents.
   const records: [string, Buffer][] = [];
   const reader = openScanReadRoot(target, true);
   try {
@@ -317,7 +342,7 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
-      order: "path",
+      order: "component",
     }),
   );
 
@@ -538,7 +563,7 @@ async function appendUntracked(
   names: string[],
   git: string,
   replay?: CheckoutReplay,
-  order?: "path",
+  order?: "component",
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
@@ -666,8 +691,9 @@ export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
-  expected?: string | null,
+  expected?: ExpectedDigest,
   copy?: CheckoutReplay,
+  order?: "component",
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
@@ -768,7 +794,7 @@ export async function worktreeContentDigest(
   }
   async function calculate(
     stable: boolean,
-    order?: "path",
+    order?: "component",
   ): Promise<string | undefined> {
     const hash = createHash("sha256");
     field(hash, "format", format);
@@ -785,8 +811,14 @@ export async function worktreeContentDigest(
       return;
     const current = format + ":sha256:" + hash.digest("hex");
     return !order && names.some((name) => name.endsWith("/"))
-      ? matchSnapshot(current, expected, () => calculate(stable, "path"))
+      ? matchSnapshot(current, expected, () => calculate(stable, "component"))
       : current;
+  }
+  // A component-ordered launch snapshot can differ only inside a nested Git inventory.
+  if (order) {
+    if (untrackedNames(git, root, paths, replay)?.some((p) => p.endsWith("/")))
+      return calculate(true, order);
+    return;
   }
   // Older snapshots included display settings and hunk labels.
   return matchSnapshot(await calculate(true), expected, () => calculate(false));

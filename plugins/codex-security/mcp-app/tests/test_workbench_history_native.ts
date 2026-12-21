@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
-import { importModule } from "./import-module.ts";
+import { importModule, importPluginSource } from "./import-module.ts";
 
 const {
   setupTools,
@@ -228,6 +228,22 @@ for (const [type, high] of serials)
       await start(repository, "node");
       assert.equal(await list(repository), 2);
       assert.equal(await list(linked), 2);
+
+      const { startScan } = await importPluginSource(
+        "src/workbench/scan-start.ts",
+      );
+      const prompt = () =>
+        startScan(path, "start-prompt-only-scan", {
+          targetPath: repository,
+          scanRoot: outputs,
+          mode: "standard",
+          threadId: "owner",
+        });
+      const created = await prompt();
+      save(dev);
+      const joined = await prompt();
+      assert.equal(joined.startDisposition, "joined");
+      assert.equal(joined.scan.scanId, created.scan.scanId);
     } finally {
       db.close();
     }
