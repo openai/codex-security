@@ -377,14 +377,16 @@ async function checkoutRealpath(path: string) {
   return decodeUtf8(await realpath(path, { encoding: "buffer" }));
 }
 
+function checkoutRealpathSync(path: string) {
+  return decodeUtf8(realpathSync.native(path, { encoding: "buffer" }));
+}
+
 export function openTraceCheckout(checkout: string) {
   if (!isAbsolute(checkout))
     throw new Error("Dependency trace checkout must be an absolute directory.");
   const requested = resolve(checkout);
   const before = lstatSync(requested, { bigint: true });
-  const root = decodeUtf8(
-    realpathSync.native(requested, { encoding: "buffer" }),
-  );
+  const root = checkoutRealpathSync(requested);
   if (!before.isDirectory())
     throw new Error(
       "Dependency trace checkout is not a safe regular directory.",
@@ -422,7 +424,7 @@ async function checkoutTarget(checkout: TraceCheckout, requested: string) {
     if (
       current.dev !== before.dev ||
       current.ino !== before.ino ||
-      decodeUtf8(realpathSync.native(path, { encoding: "buffer" })) !== path
+      checkoutRealpathSync(path) !== path
     )
       throw new Error("The dependency trace scope changed during discovery.");
   }
