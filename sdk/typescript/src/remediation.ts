@@ -194,6 +194,13 @@ function parseRemediationResults(
   }
 }
 
+const patchEnvelope = z.object({ patches: z.array(z.unknown()) });
+
+export function parsePatchEntries(response: string): unknown[] {
+  const body = parseRemediationResults(response, "Patch");
+  return patchEnvelope.validate(body) ? body.patches : [];
+}
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
@@ -250,16 +257,15 @@ export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
-  const reported = parseRemediationResults(response, "Patch");
   const parsed = z
-    .object({ patches: z.tuple([hostedPatchSchema]) })
-    .safeParse(reported);
-  if (!parsed.success || parsed.data.patches[0].occurrenceId !== occurrenceId) {
+    .tuple([hostedPatchSchema])
+    .safeParse(parsePatchEntries(response));
+  if (!parsed.success || parsed.data[0].occurrenceId !== occurrenceId) {
     throw new CodexSecurityError(
       "No complete patch result was returned for this finding.",
     );
   }
-  const patch = parsed.data.patches[0];
+  const patch = parsed.data[0];
   const error = patchEvidenceError(patch);
   if (error) throw new CodexSecurityError(error);
   return patch;

@@ -254,6 +254,21 @@ test.each([
   },
 );
 
+test("hosted patch receipts reject additional occurrences", () => {
+  const patch = {
+    occurrenceId: "finding-1",
+    status: "no_change",
+    verification: "Already safe",
+    files: [],
+  };
+  const response = JSON.stringify({
+    patches: [patch, { ...patch, occurrenceId: "other" }],
+  });
+  expect(() => parseFindingPatch(response, patch.occurrenceId)).toThrow(
+    "No complete patch result",
+  );
+});
+
 test("malformed patch and verification results and unsuccessful executions keep their single host receipt", async () => {
   const input = await fixture();
   for (const operation of ["patch", "verify"] as const) {
