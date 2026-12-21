@@ -9411,18 +9411,19 @@ export async function main(
         packageSeen = true;
       }
       const positiveOption = canonicalOption.replace(/^--no-/, "--");
+      const name = cliOptionName(positiveOption);
+      const field =
+        optionFields && Object.hasOwn(optionFields, name)
+          ? unwrapOption(optionFields[name])
+          : undefined;
+      const negated = positiveOption !== canonicalOption;
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        const name = cliOptionName(option);
-        if (
-          optionFields &&
-          Object.hasOwn(optionFields, name) &&
-          unwrapOption(optionFields[name]) instanceof z.ZodBoolean
-        ) {
+        if (!negated && field instanceof z.ZodBoolean) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
       }
@@ -9431,15 +9432,14 @@ export async function main(
         commandPath === "import sonar" ||
         ["--scan", "--dry-run", "--mock"].includes(positiveOption)
       ) {
-        const field = unwrapOption(
-          optionFields?.[cliOptionName(positiveOption)],
-        );
+        if (field && negated && !(field instanceof z.ZodBoolean))
+          return `${positiveOption} cannot be negated.`;
         if (field && !(field instanceof z.ZodArray)) {
           const supplied =
             equals >= 0
               ? value.slice(equals + 1)
               : field instanceof z.ZodBoolean
-                ? String(positiveOption === canonicalOption)
+                ? String(!negated)
                 : argv[index + 1];
           const previous = scalarValues.get(positiveOption);
           if (previous !== undefined && previous !== supplied)

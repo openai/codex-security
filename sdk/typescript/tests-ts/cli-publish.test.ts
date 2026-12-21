@@ -75,6 +75,25 @@ test.each([
   expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
 });
 
+test("negating a finding selector cannot erase earlier selections", async () => {
+  const deps = dependencies();
+  const publish = mock(async () => publicationResult());
+  deps.publishScan = publish;
+  const { runCli, stderr } = createCliTest(main);
+  expect(
+    await runCli(
+      linearPublishArgs(
+        "--finding-id=one",
+        "--no-finding-id",
+        "--finding-id=two",
+      ),
+      deps,
+    ),
+  ).toBe(2);
+  expect(publish).not.toHaveBeenCalled();
+  expect(stderr.text()).toContain("--finding-id cannot be negated");
+});
+
 test("keeps identical publication flags and repeated finding selectors", async () => {
   const deps = dependencies();
   const publish = mock(async () => publicationResult());
