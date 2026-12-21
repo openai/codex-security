@@ -2533,7 +2533,8 @@ These providers import locally only:
 - **Tenable One Code Repository.** Use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test.** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
 - **ModelScan.** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
-- **CrowdStrike FCS CLI 4.x IaC.** Use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. See the [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md).
+
+For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
@@ -3445,8 +3446,20 @@ If another process saves a pair while `scans match --all` runs without `--force`
 the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
-does not verify remediation. A finding is resolved only after it was explicitly
-closed as already fixed. Excluded paths and uncertain matches remain unknown.
+does not verify remediation. For `resolved`, every earlier occurrence must have
+an already-fixed decision with a verification note for the exact Git commit
+scanned. The sealed review must cover all affected locations in that commit.
+Excluded paths and uncertain matches remain `unknown`. Deferred work, a dirty
+snapshot, missing Git objects or older records without verification evidence
+leave an otherwise covered absence `not_observed`. This also applies if the
+commit removed an affected file or if the run only imported or investigated
+supplied leads or used mock data. Verification does not carry over to a
+descendant commit, even if the files are unchanged. To verify a later commit,
+use the plugin's `set_codex_security_finding_triage` tool with
+`closeReason: "already_fixed"`, its full commit ID in `fixedRevision`, and a
+`note` describing how you checked the fix there. Older inline reviews may lack
+the saved follow-up state needed to establish coverage. Run a fresh scan in
+that case.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
