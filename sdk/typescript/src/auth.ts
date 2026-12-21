@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -101,7 +102,7 @@ export async function readCodexHomeConfig(
     ) as JsonObject;
   } catch (error) {
     signal?.throwIfAborted();
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new CodexSecurityError(
       `Could not read the configured Codex provider from ${path}: ${errorMessage(error)}`,
       { cause: error },

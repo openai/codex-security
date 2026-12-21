@@ -276,6 +276,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     [
       join(consumer, "node_modules", "typescript", "bin", "tsc"),
       "--strict",
+      "--exactOptionalPropertyTypes",
       "--noEmitOnError",
       "--target",
       "ES2022",
@@ -484,7 +485,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   for (const action of [["--demo"], ["--plan", "plan.json"]]) {
     const denied = spawnSync(
       process.execPath,
-      [installedEntry, "optimize-container", "--experimental", ...action],
+      [installedEntry, "optimize-container", ...action],
       {
         cwd: subdir,
         env: { ...launchEnvironment, PATH: checkout },

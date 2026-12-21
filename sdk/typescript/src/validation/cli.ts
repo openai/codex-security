@@ -41,6 +41,7 @@ import {
   gitMarkerRoot,
   gitProtectionRoots,
   normalizeRepository,
+  resolveRepositoryPath,
 } from "../targets.js";
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
@@ -51,11 +52,7 @@ import type {
 } from "./evidence-sources.js";
 import { investigationSkill } from "./instructions.js";
 
-import {
-  executeInvestigationRun,
-  isHostedReport,
-  investigationCommands,
-} from "./hosted.js";
+import { executeInvestigationRun, investigationCommands } from "./hosted.js";
 
 export interface DependencyAgentRequest {
   prompt: string;
@@ -253,7 +250,8 @@ export async function runInvestigation(
       model: options.model,
       effort: options.effort,
       codex: options.codex,
-      cyberAccessProgram: options.cyberAccessProgram,
+      cyberAccessProgram:
+        options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
     };
     const destination = dependencyReportDestination(
       cwd,
@@ -537,7 +535,7 @@ export function createValidationSessionCli(
               : undefined;
           const analyzer =
             tool.name === "init" ? analyzerInputOptions.parse(opts) : undefined;
-          const operation = await executeInvestigationRun(tool.name, {
+          const options = {
             state: resolveConfigPath(dir, opts.state),
             subject,
             signal,
@@ -553,13 +551,12 @@ export function createValidationSessionCli(
             }),
             ...("repo" in opts &&
               typeof opts.repo === "string" && {
-                repo: resolveConfigPath(dir, opts.repo),
+                repo: resolveRepositoryPath(opts.repo, dir),
               }),
-          });
+          };
           if (tool.name !== "finalize" && tool.name !== "draft")
-            return operation;
-          if (!isHostedReport(operation))
-            throw new CodexSecurityError("Missing investigation report.");
+            return executeInvestigationRun(tool.name, options);
+          const operation = await executeInvestigationRun(tool.name, options);
           const result = operation.report;
           const { reportFile: path, reportFormat } =
             dependencyReportDestination(
