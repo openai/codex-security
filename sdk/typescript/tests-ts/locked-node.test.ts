@@ -76,21 +76,16 @@ snapshots:
   ).toBeUndefined();
 });
 
-test("rejects duplicate pnpm package IDs before a later source can replace a release", () => {
-  const records =
-    "codec@1.2.3: {}\n'codec@1.2.3': {resolution: {directory: ../local}}";
-  const lock = "packages:\n  " + records.replaceAll("\n", "\n  ");
-  expect(() => lockfileParser("pnpm-lock.yaml")!(lock)).toThrow("duplicate");
-  expect(() =>
-    lockfileParser("pnpm-lock/shards/packages/c.yaml")!(records),
-  ).toThrow("duplicate");
-});
-
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
   for (const [path, text] of [
     ["package-lock.json", "{invalid"],
     ["package-lock.json", '{"packages":[]}'],
     ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
+    ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {}\n  'foo@1.0.0': {}"],
+    [
+      "pnpm-lock/shards/packages/c.yaml",
+      "codec@1.0.0: {}\ncodec@1.0.0: {resolution: {directory: ../local}}",
+    ],
     ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
   ] as const) {
     const parse = lockfileParser(path);
