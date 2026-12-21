@@ -313,15 +313,15 @@ test("saved patch and verification tasks receive complete sealed evidence and li
         return 0;
       },
     });
-    if (command === "patch") {
-      const closed = await expectCliExit(
-        2,
-        ["patch", fixture.canonical.findings[1]!.occurrenceId],
-        current,
-      );
-      expect(closed.stderr).toContain("requested open finding was not found");
-      expect(received).toHaveLength(0);
-    }
+    const closedId = fixture.canonical.findings[1]!.occurrenceId;
+    const closed = await expectCliExit(
+      2,
+      [command, full.occurrenceId, closedId],
+      current,
+    );
+    expect(closed.stderr).toContain(closedId);
+    expect(closed.stderr).not.toContain(full.occurrenceId);
+    expect(received).toHaveLength(0);
     const selection =
       command === "patch" ? [full.occurrenceId] : ["--scan", scanId];
     await expectCliExit(0, [command, ...selection, "--json"], current);

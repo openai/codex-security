@@ -10485,7 +10485,9 @@ async function selectSavedOccurrences(
       if (!remaining.size) break;
     }
     if (remaining.size > 0) {
-      throw new CodexSecurityError("The requested open finding was not found.");
+      throw new CodexSecurityError(
+        `No open finding matched ${[...remaining].join(", ")}.`,
+      );
     }
     const [owner] = scanIds;
     if (scanIds.size !== 1 || typeof owner !== "string") {
