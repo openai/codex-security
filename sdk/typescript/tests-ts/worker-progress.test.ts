@@ -82,6 +82,9 @@ test("ignores incomplete and unrelated events", () => {
       item: { type: "reasoning", text, aggregated_output: text },
     },
     { type: "item.completed", item: { type: "agent_message", text: null } },
+    message(
+      '{"phase":"validation","filesCompleted":1,"filesTotal":2,"started":1,"planned":2}',
+    ),
     message(`Example: ${progress(1)}\nExample: ${dispatch(1)}`),
     message(["~~~example with `ticks`", text, "~~~"].join("\n")),
     message(
@@ -145,7 +148,7 @@ test("reports valid progress in order through mixed command output, ignoring dis
   const event = command(
     [
       progress(0),
-      "<!-- A search result can include just the opening comment line.",
+      "--- server.py ---",
       progress(3),
       dispatch(1),
       `50%\r   \r${progress(2)}`,
@@ -225,7 +228,7 @@ test("requires a single live dispatch marker", () => {
   expect(
     workerStatusFromEvent(message(["```text", dispatch(1), "```"].join("\n"))),
   ).toBeNull();
-  for (const count of [0, 1]) {
+  for (const count of [0, 1, 3]) {
     expect(
       workerStatusFromEvent(message(`${dispatch(1)}\n${dispatch(count)}`)),
     ).toBeNull();
