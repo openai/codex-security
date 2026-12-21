@@ -55,7 +55,7 @@ export async function evaluate(out, proofs) {
   const scores = {};
   const results = [];
   for (const [i, entry] of manifest.entries()) {
-    const { slot, arm, task, repeat, choices, digest } = entry;
+    const { slot, arm, task, repeat, digest } = entry;
     for (const key of ["slot", "arm", "task", "repeat", "choices"])
       assert.deepEqual(
         entry[key],
