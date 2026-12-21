@@ -1,7 +1,7 @@
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
-import { isFindingAction } from "./cli-options";
+import { isFindingAction, type FindingActionCommand } from "./cli-options";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -101,23 +101,24 @@ async function setTriage(
     .run(decision);
 }
 
+const actionSchemas = {
+  "set-finding-triage": triage,
+  "request-finding-remediation": credential,
+  "request-finding-remediation-action": action,
+  "claim-finding-remediation-resend": credential,
+  "mark-finding-remediation-delivered": credential,
+  "release-finding-remediation-claim": credential,
+  "cancel-finding-remediation-request": credential,
+  "set-finding-remediation": workerUpdate,
+} satisfies Record<FindingActionCommand, z.ZodType>;
+
 export async function findingAction(
   path: string,
   command: string,
   payload: unknown,
 ) {
   if (!isFindingAction(command)) throw new Error("Unknown finding action.");
-  const schema =
-    command === "set-finding-remediation"
-      ? workerUpdate
-      : command === "set-finding-triage"
-        ? triage
-        : command === "request-finding-remediation-action"
-          ? action
-          : credential;
-  const request = schema.parse(payload) as z.infer<
-    typeof triage | typeof credential | typeof action | typeof workerUpdate
-  >;
+  const request = z.parse(actionSchemas[command], payload);
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
   requireSqliteText([id, note]);

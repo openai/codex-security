@@ -110,6 +110,7 @@ const findingActions = {
     },
   ),
 };
+export type FindingActionCommand = keyof typeof findingActions;
 export const isFindingAction = inGroup(findingActions);
 
 const definitions = {
