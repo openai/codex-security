@@ -25,15 +25,6 @@ export interface Finding {
 
 export type EmbeddedFinding = Embedded<Finding>;
 
-export function matchesStoredFindingId(body: unknown, id: string) {
-  return (
-    body !== null &&
-    typeof body === "object" &&
-    "findingId" in body &&
-    body.findingId === id
-  );
-}
-
 const insert = `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
   details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 export const findingTable = {
