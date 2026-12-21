@@ -75,4 +75,13 @@ full-repository Standard scan. Omit it to keep the default scan behavior.
 The SDK downloads public OSV archives by ecosystem and matches versions
 locally. The scan reviews matches alongside the code audit. An advisory match
 alone does not establish a finding. Missing source and failed downloads are
-coverage gaps. The code audit can still finish.
+coverage gaps. If one ecosystem's archive is unavailable, the app records
+the gap and keeps matches from the other archives it checked. The code
+audit can still finish. The completed report flags incomplete dependency
+coverage. Check `dependency-review/index.json` in the scan directory for
+the available matches and lookup diagnostics.
+
+Repeated starts of the same scan wait for dependency preparation and reuse
+its saved outcome. If the app cancels the request before that outcome is
+saved, joining the scan retries preparation. Start a new scan to refresh
+completed evidence or retry a recorded download failure.

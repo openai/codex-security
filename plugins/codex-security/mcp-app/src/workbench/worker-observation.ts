@@ -72,8 +72,7 @@ export function observeWorkers(
   const drafts: WorkerDraft[] = [];
   const warnings: string[] = [];
   // Unsealed reviews are projected in worker order into one receipt namespace.
-  const receiptPaths =
-    deadline && !preserveReduction ? new Map<string, string>() : undefined;
+  const receiptPaths = deadline ? new Map<string, string>() : undefined;
   const observations: Observations = { sources: {}, heads: {} };
   const saved = new Map<string, Buffer>();
   const root = openScanReadRoot(dir, true);
@@ -120,7 +119,8 @@ export function observeWorkers(
           saved,
           warnings,
           deadline,
-          !archived && row.status !== "succeeded" && !row.resultManifestPath,
+          // Only the live attempt can own the accepted result.
+          archived || (row.status !== "succeeded" && !row.resultManifestPath),
         );
         if (!evidence) return;
         const { payload, hasResult, model } = evidence;
@@ -146,16 +146,17 @@ export function observeWorkers(
         const draft = readWorkerDraft(
           payload,
           evidence.history,
-          (review, paths = receiptPaths) =>
+          (review, superseded) =>
             prepareWorkerReview(
               root,
               path,
               outputs[0]!.path,
               review,
               warnings,
-              paths,
+              superseded ? new Map(receiptPaths) : receiptPaths,
             ),
           deadline,
+          scan,
         );
         if (!draft) return;
         const { review: prepared, complete } = draft;

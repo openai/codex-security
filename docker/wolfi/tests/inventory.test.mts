@@ -141,6 +141,7 @@ test("retain the pinned notice and attribute the new ripgrep sources", async (t)
     ["0.175.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
     ["0.177.4-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
     ["0.178.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
+    ["0.179.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
   ] as const) {
     const legacy = version === "0.164.0-linux-x64";
     const { records, licenses } = await stage(t, version, "1.0.10", legacy);
