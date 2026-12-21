@@ -2005,7 +2005,7 @@ export class CodexSecurity {
         knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBasePaths,
           signal,
-          outputDir,
+          output,
           inputs.repository,
         );
       }
@@ -2241,12 +2241,12 @@ export class CodexSecurity {
       throw error;
     } finally {
       try {
-        await output?.close();
+        await knowledgeBase?.cleanup();
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }
       try {
-        await knowledgeBase?.cleanup();
+        await output?.close();
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }

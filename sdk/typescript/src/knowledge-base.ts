@@ -17,6 +17,7 @@ import { SaxesParser } from "saxes";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
+import type { bindPolicyOutput } from "./security-policy.js";
 import {
   documentSourceRoot,
   gitMarkerRoot,
@@ -153,7 +154,7 @@ export async function readKnowledgeBaseSnapshot(
 export async function prepareKnowledgeBase(
   input: readonly string[] | KnowledgeBaseSnapshot,
   signal?: AbortSignal,
-  directory?: string,
+  directory?: string | Awaited<ReturnType<typeof bindPolicyOutput>>,
   repository?: string,
 ): Promise<PreparedKnowledgeBase> {
   try {
@@ -162,12 +163,23 @@ export async function prepareKnowledgeBase(
         ? input
         : await readKnowledgeBaseSnapshot(input, signal, repository);
     const protectedRoots = await knowledgeBaseProtectedRoots(snapshot, signal);
+    const output = typeof directory === "object" ? directory : undefined;
+    const parent =
+      typeof directory === "object"
+        ? directory.identity[0]
+        : await realpath(directory ?? tmpdir());
+    await output?.verify();
     const path = await mkdtemp(
-      join(await realpath(directory ?? tmpdir()), "codex-security-knowledge-"),
+      join(output?.path ?? parent, "codex-security-knowledge-"),
     );
+    const cleanup = async () => {
+      if (output?.path === parent) await output.verify();
+      await rm(path, { recursive: true, force: true });
+    };
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
         signal?.throwIfAborted();
+        if (output?.path === parent) await output.verify();
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
           mode: 0o600,
@@ -175,14 +187,15 @@ export async function prepareKnowledgeBase(
         });
       }
     } catch (error) {
-      await rm(path, { recursive: true, force: true });
+      await cleanup().catch(() => undefined);
       throw error;
     }
     return {
-      path,
+      // The model cannot use the policy writer's private directory descriptor.
+      path: join(parent, basename(path)),
       sources: [...snapshot.sources],
       protectedRoots,
-      cleanup: () => rm(path, { recursive: true, force: true }),
+      cleanup,
     };
   } catch (error) {
     if (signal?.aborted || error instanceof ConfigurationError) throw error;

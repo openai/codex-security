@@ -383,7 +383,10 @@ describe("CodexSecurity policy API", () => {
     await using f = await setup();
     using _realpath = mode === "no procfs" ? hideProcfs() : null;
     const archived = join(f.root, "archived");
+    const context = join(f.root, "architecture.md");
+    await writeFile(context, "Private context");
     let stagedPath = "";
+    let knowledge = "";
     const open = filesystem.open;
     using _opening = spyOn(filesystem, "open").mockImplementation(
       async (...args: Parameters<typeof open>) => {
@@ -396,19 +399,29 @@ describe("CodexSecurity policy API", () => {
             mkdirSync(f.outputDir, { mode: 0o700 });
             stagedPath = String(args[0]);
             await writeFile(join(f.outputDir, basename(stagedPath)), "keep");
+            knowledge = basename(
+              f.configuration().env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!,
+            );
+            await mkdir(join(f.outputDir, knowledge));
+            await writeFile(join(f.outputDir, knowledge, "sentinel"), "keep");
           };
         }
         return file;
       },
     );
-    await expect(f.generate()).rejects.toThrow(
+    await expect(f.generate({ knowledgeBasePaths: [context] })).rejects.toThrow(
       "Policy output directory changed",
     );
     const name = basename(stagedPath);
-    expect(await readdir(f.outputDir)).toEqual([name]);
+    expect((await readdir(f.outputDir)).sort()).toEqual([name, knowledge]);
     expect(await readFile(join(f.outputDir, name), "utf8")).toBe("keep");
-    if (stagedPath.startsWith("/proc/self/fd/"))
+    expect(
+      await readFile(join(f.outputDir, knowledge, "sentinel"), "utf8"),
+    ).toBe("keep");
+    if (stagedPath.startsWith("/proc/self/fd/")) {
       expect(await readdir(archived)).not.toContain(name);
+      expect(await readdir(archived)).not.toContain(knowledge);
+    }
     expect(await readdir(archived)).toContain("project-spec.md");
   });
 
