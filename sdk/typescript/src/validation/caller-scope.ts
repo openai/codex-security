@@ -29,7 +29,11 @@ export function dependencyExclusions(paths: readonly string[] = []): string[] {
   ];
 }
 
-export type EndpointScope = { sources?: string[]; sinks?: string[] };
+export const endpointScopeSchema = z.strictObject({
+  sources: z.array(text).optional(),
+  sinks: z.array(text).optional(),
+});
+export type EndpointScope = z.infer<typeof endpointScopeSchema>;
 
 export function endpointScope(
   options: EndpointScope,

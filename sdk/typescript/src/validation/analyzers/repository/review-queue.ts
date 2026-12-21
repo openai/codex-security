@@ -9,8 +9,27 @@ import { z } from "zod";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { readDependencySourceCitation } from "../../source-identity.js";
 import { CodexSecurityError, errorMessage } from "../../../errors.js";
-import type { Claim, Decision } from "./claims.js";
+import type { Claim } from "./claims.js";
 import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
+
+export const reviewSchema = z.strictObject({
+  decisions: z.array(
+    z.strictObject({
+      id: text,
+      revision: z.number().int().positive(),
+      hash: text,
+      approved: z.boolean(),
+      evidenceKeys: z
+        .array(text)
+        .describe(
+          "Choose only the source, receipt or approved premise IDs that decided this claim. Use [] for a coverage-only decision.",
+        ),
+      reason: text,
+    }),
+  ),
+});
+
+export type Decision = z.infer<typeof reviewSchema>["decisions"][number];
 
 export const dependencyPremiseRefSchema = z.strictObject({
   id: text,
@@ -84,7 +103,7 @@ export function currentApproval(
   if (cache.has(key)) return cache.get(key);
   // An unresolved cycle cannot establish an independent premise.
   cache.set(key, undefined);
-  const decision = store.get<Decision>("dependency-review", ref.id);
+  const decision = store.get("dependency-review", ref.id);
   if (!decision?.approved || !sameRevision(decision, ref)) return;
   const current = store.claim<Claim["value"]>(ref.id);
   if (
@@ -181,7 +200,7 @@ export function createPremiseQueue(options: {
     if (decision) return { ...base, state: "approved", decision };
     const reason = failures.get(premiseKey(c));
     if (reason !== undefined) return { ...base, state: "rejected", reason };
-    const reviewed = store.get<Decision>("dependency-review", c.id);
+    const reviewed = store.get("dependency-review", c.id);
     if (reviewed && sameRevision(reviewed, c))
       return {
         ...base,

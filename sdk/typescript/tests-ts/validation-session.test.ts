@@ -13,6 +13,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { prepareStackInput } from "../src/validation/analyzers/stacks/packet.js";
+import { openSqliteDatabase } from "../src/sqlite.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import {
   investigationSkill,
@@ -804,9 +805,13 @@ test("a finalized investigation from another report version gives recovery instr
   const { repo, run, state } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
   const prior = { report: { schemaVersion: 3, status: "complete" } };
-  const store = new DependencyAttemptStore(state, { create: false });
+  const db = openSqliteDatabase(state);
   try {
-    store.set("investigation", "final", prior);
+    const json = JSON.stringify(prior);
+    db.prepare(
+      "INSERT INTO records(kind,id,value) VALUES('investigation','final',?)",
+    ).run(json);
+    expect(await run(["query-claims"], {})).toEqual({ claims: [] });
     for (const args of [
       ["next"],
       ["finalize", "--json"],
@@ -816,9 +821,15 @@ test("a finalized investigation from another report version gives recovery instr
       await expect(run(args)).rejects.toThrow(
         /schema version 3.*original.*new --state/u,
       );
-    expect(store.get("investigation", "final")).toEqual(prior);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM records WHERE kind='investigation' AND id='final'",
+        )
+        .get()?.["value"],
+    ).toBe(json);
   } finally {
-    store.close();
+    db.close();
   }
 });
 

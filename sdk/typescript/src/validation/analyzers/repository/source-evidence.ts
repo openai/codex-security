@@ -3,10 +3,8 @@ import { hash } from "node:crypto";
 import { z } from "zod";
 import type { JsonObject } from "../../../config.js";
 import { portableRelativePath } from "../../../contract-values.js";
-import {
-  type DependencyAttemptStore,
-  dependencyRecordHash,
-} from "../../attempt-store.js";
+import type { DependencyAttemptStore } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import {
   dependencyGitCommitSchema,
   readDependencyGitSource,
@@ -36,14 +34,15 @@ const requestSchema = z.discriminatedUnion("kind", [
   github,
   githubAdvisory,
 ]);
-interface SavedSource {
-  request: z.infer<typeof requestSchema>;
-  url?: string;
-  git?: { blob: string };
-  sha256: string;
-  capturedAt: string;
-  source: string;
-}
+export const savedSourceSchema = z.strictObject({
+  request: requestSchema,
+  url: z.string().optional(),
+  git: z.strictObject({ blob: z.string() }).optional(),
+  sha256: digest,
+  capturedAt: z.iso.datetime(),
+  source: z.string(),
+});
+type SavedSource = z.infer<typeof savedSourceSchema>;
 const rangeSchema = z.strictObject({
   sourceId: digest,
   startLine: z.number().int().positive(),
@@ -126,7 +125,7 @@ export function createDependencySourceTools(options: SourceOptions) {
   const pending = new Map<string, ReturnType<typeof capture>>();
 
   function read(sourceId: string) {
-    const artifact = store.get<SavedSource>("source-artifact", sourceId);
+    const artifact = store.get("source-artifact", sourceId);
     if (!artifact) throw new Error(`Unknown source evidence: ${sourceId}`);
     if (
       dependencyRecordHash(artifact) !== sourceId ||
@@ -137,7 +136,7 @@ export function createDependencySourceTools(options: SourceOptions) {
   }
 
   function cached(requestId: string) {
-    const sourceId = store.get<string>("source-request", requestId);
+    const sourceId = store.get("source-request", requestId);
     if (sourceId === undefined) return;
     const artifact = read(sourceId);
     if (dependencyRecordHash(artifact.request) !== requestId)
