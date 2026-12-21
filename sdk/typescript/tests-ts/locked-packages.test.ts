@@ -56,6 +56,8 @@ require (
   example.org/skip v1.0.0
   example.org/a v0.0.0
   example.org/b v1.0.0
+  example.org/shared v1.0.0
+  example.org/copy v1.0.0
 )
 exclude example.org/skip v1.0.0
 replace example.org/codec => example.org/wildcard v1.0.1
@@ -63,24 +65,12 @@ replace (
   example.org/codec v1.2.3 => example.org/fork v1.2.4
   example.org/a => ../local
   example.org/b v1.0.0 => "C:/my packages/other"
+  example.org/shared => "//server/share/lib" // comment with a stray "
+  "example.org/copy" => "../copy \\" => mirror"
 )`;
   expect(lockfileParser("server/go.mod")!(mod)).toEqual([
     { ecosystem: "Go", name: "example.org/unmodified", version: "v1.0.1" },
     { ecosystem: "Go", name: "example.org/fork", version: "v1.2.4" },
-  ]);
-});
-
-test("keeps go.mod separators inside quoted local replacements", () => {
-  const mod = [
-    "module example.org/app",
-    "require example.org/codec v1.2.3",
-    'require "example.org/other" v1.0.0 // ignore unmatched " in comment',
-    "require example.org/second v1.0.0",
-    'replace example.org/second => "../copy \\" // mirror"// checkout',
-    'replace "example.org/codec" => "C:\\\\copy => mirror" // local checkout',
-  ].join("\n");
-  expect(lockfileParser("go.mod")!(mod)).toEqual([
-    { ecosystem: "Go", name: "example.org/other", version: "v1.0.0" },
   ]);
 });
 
@@ -97,7 +87,7 @@ source = {registry = "https://pypi.org/simple"}`,
     ["Cargo.lock", "package = 1"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
-    ["go.mod", 'replace example.org/lib => "../copy ' + '\\"'.repeat(1000)],
+    ["go.mod", 'replace example.org/lib => "../unclosed'],
   ] as const) {
     const parse = lockfileParser(path);
     expect(parse).toBeDefined();

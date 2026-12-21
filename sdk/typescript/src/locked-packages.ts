@@ -62,10 +62,11 @@ function goRequirements(text: string) {
   const required: string[] = [];
   const excluded = new Set<string>();
   const replacements = new Map<string, string>();
+  // Quoted local paths can contain // and =>. Reject unterminated strings
+  // at their opening quote rather than retrying at each escaped quote.
+  const tokens = /\/\/|"((?:\\.|[^"\\])*)"|"|(?:[^\s"/]|\/(?!\/))+/gu;
   let block: string | undefined;
   for (const line of text.split(/\r?\n/u)) {
-    // Stop at the first unmatched quote instead of retrying at each escaped quote.
-    const tokens = /\/\/|"((?:\\.|[^"\\])*)"|"|(?:[^\s"/]|\/(?!\/))+/gu;
     const words: string[] = [];
     for (const [word, quoted] of line.matchAll(tokens)) {
       if (word === "//") break;
@@ -87,7 +88,7 @@ function goRequirements(text: string) {
       const separator = words.indexOf("=>");
       const from = words.slice(0, separator).join(" ");
       const to = words.slice(separator + 1).join(" ");
-      if (separator < 1 || !to || words.lastIndexOf("=>") !== separator)
+      if (separator < 0 || !from || !to || words.includes("=>", separator + 1))
         throw new Error("Invalid go.mod replacement.");
       replacements.set(from, to);
     }
