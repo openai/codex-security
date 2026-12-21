@@ -42,19 +42,19 @@ export function truncateUtf8(text: string, budget: number): string {
 
 export function renderTextPreview(data: Buffer, budget: number): string {
   if (budget <= 0) return "";
-  const text = decodeSource(data);
-  const raw = text.includes("\r") ? text.split(/\r\n?|\n/u) : text.split("\n");
+  const raw = decodeSource(data).split(/\r\n?|\n/u);
   const first = raw.findIndex((line) => line.trim());
   if (first < 0) return "";
   const last = raw.findLastIndex((line) => line.trim());
   if (first === last) {
     // Copy a trimmed substring so it doesn't retain the whole sample.
-    const line = raw[first];
-    if (Buffer.byteLength(line) > budget) return truncateUtf8(line, budget);
+    const line = truncateUtf8(raw[first], budget);
     return raw.length === 1 ? line : Buffer.from(line).toString();
   }
-  const complete = raw.slice(first, last + 1).join("\n");
-  if (Buffer.byteLength(complete) <= budget) return complete;
+  let bytes = last - first; // newlines
+  for (let i = first; i <= last && bytes <= budget; i++)
+    bytes += Buffer.byteLength(raw[i]);
+  if (bytes <= budget) return raw.slice(first, last + 1).join("\n");
   const selected = raw.filter((line) => line.trim());
   if (selected.length > 22) {
     const rest = selected.splice(12);
