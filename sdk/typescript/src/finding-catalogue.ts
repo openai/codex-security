@@ -169,7 +169,7 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((item) => asRecord(item) ?? [])
+    ? finding["locations"].filter(isRecord)
     : [];
   let controls = locations.filter(({ role }) => role === "root_control");
   if (controls.length === 0)
