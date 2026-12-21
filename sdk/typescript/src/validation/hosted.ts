@@ -24,8 +24,7 @@ import {
   premiseEvidence,
   reportedDisposition,
   reportedUse,
-  verifyProposedDisposition,
-  verifyProposedUse,
+  verifyAssessment,
   type Claim,
   type Scope,
 } from "./analyzers/repository/claims.js";
@@ -856,16 +855,7 @@ async function executeHosted(
                 fail("Unknown observation " + item.observationId))
               : undefined,
           };
-          const value: Claim["value"] =
-            "use" in item
-              ? { kind: "use", use: await verifyProposedUse(context, item.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    item.disposition,
-                  ),
-                };
+          const value = await verifyAssessment(context, item);
           return { item, value };
         }),
       );

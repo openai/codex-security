@@ -67,7 +67,7 @@ import {
   type Scope,
   investigationSchema,
   assessmentItems,
-  verifyProposedDisposition,
+  verifyAssessment,
   type AssessmentContext,
   isPositiveUse,
   reviewSchema,
@@ -333,16 +333,7 @@ function assessmentTool({
         assessments.map(async (a) => {
           const proposed = "use" in a ? a.use : a.disposition;
           const context = contextForScope(proposed.scope);
-          const value: Claim["value"] =
-            "use" in a
-              ? { kind: "use", use: await verifyProposedUse(context, a.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    a.disposition,
-                  ),
-                };
+          const value = await verifyAssessment(context, a);
           const id = "assessment:" + a.id.replace(/^assessment:/u, "");
           return { id, expectedRevision: a.expectedRevision, value };
         }),

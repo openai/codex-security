@@ -239,6 +239,26 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     time_budget_ms: 5000,
   });
   expect(trace).toHaveProperty("coverage");
+  // A bad dismissal in a mixed batch must also leave the valid use uncommitted.
+  await expect(
+    run(["record-assessments"], {
+      items: [
+        { id: "request", use: handler },
+        {
+          id: "dismissal",
+          disposition: {
+            scope: handler.scope,
+            kind: "dismissed",
+            reason: "No candidate identified.",
+            locations: [],
+            evidence: [],
+            observations: [],
+          },
+        },
+      ],
+    }),
+  ).rejects.toThrow(/coverage disposition requires original source/);
+  expect((await run(["next"])).assessments).toEqual([]);
   await run(["record-assessments"], {
     items: [{ id: "request", use: handler }],
   });
