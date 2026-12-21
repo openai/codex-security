@@ -2513,9 +2513,9 @@ stops the command before publication. You can still repeat selectors such as
 a `--no-` prefix.
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Supply a stable `--source-key` on every run. Choose a
-different key when you use the same export path for another asset. The CLI
-does not remember keys by filename.
+takes a checkout path. Supply a stable `--source-key` for every file import.
+Choose a different key when you use the same export path for another asset.
+The CLI does not remember keys by filename.
 
 Omit `--provider` to detect the reader from the report contents. Detection and
 validation use the same bytes, including for gzip reports. Use `--provider` for
@@ -2533,6 +2533,18 @@ codex-security publish findings /private/path/endor-findings.json --provider end
 
 After reviewing the findings and exclusions, rerun the command without
 `--dry-run` and confirm. [Save or publish and verify](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md#save-or-publish-and-verify).
+
+A nonempty local import prints its import ID. From that checkout, preview the
+saved batch for upload without the original file or reader options.
+
+```sh
+codex-security publish findings --import-id ID --to cloud --repository CLOUD_REPO --dry-run
+```
+
+Review the account, destination, evidence and exclusions before removing
+`--dry-run` and confirming. This requires a Cloud-supported source and the
+original finding versions. The workbench records Cloud receipts for acknowledged
+versions. If any version has changed, review a current import instead.
 
 When you pass `--source-repository-url` to `publish findings`, the command warns
 on stderr to verify that every finding belongs to the repository you specify.
