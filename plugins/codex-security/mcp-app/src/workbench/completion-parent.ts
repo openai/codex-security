@@ -277,12 +277,12 @@ export function captureParent(
           scope: { includePaths: [], excludePaths: [], ...scope },
         } as unknown as ScanManifest["scan"]);
   if (
-    scan.mode === "diff" &&
+    (scan.mode === "diff" || scan.mode === "standard") &&
     scan.status === "failed" &&
     [
       body.id,
       document?.scanId,
-      legacy ? coverage.scanId : asRecord(body.reviewState)?.scanId,
+      external ? external.scanId : asRecord(body.reviewState)?.scanId,
     ].some((id) => id !== undefined && id !== scan.id)
   )
     return;
