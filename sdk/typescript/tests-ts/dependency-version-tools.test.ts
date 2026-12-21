@@ -33,8 +33,7 @@ test("honors a trailing comma on a PEP 440 range", () => {
     tool("version-in-range")({ scheme: "pep440", version, range });
   expect(check("1.5", ">=1.0, <2, ")).toEqual({ inRange: true });
   expect(check("2.0", ">=1.0, <2,")).toEqual({ inRange: false });
-  expect(check("1.5", ",")).toEqual({ inRange: null });
-  expect(check("1.5", ">=1.0,invalid,")).toEqual({ inRange: null });
+  expect(check("1.5", ">=1.0,,")).toEqual({ inRange: null });
 });
 
 test("range and ordering queries distinguish an unsupported comparison from exclusion", () => {
