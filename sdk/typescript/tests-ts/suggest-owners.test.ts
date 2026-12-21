@@ -266,6 +266,27 @@ test("owner evidence requires all linked and recursive object stores to remain i
   expect(calls).toHaveLength(1);
 });
 
+test("invalid owner input identifies blank fields and explains line ranges", async () => {
+  const repo = await repository();
+  await expect(
+    suggestOwners(repo.path, [
+      {
+        ...finding,
+        title: "  ",
+        locations: [{ path: "handler.ts", startLine: 3, endLine: 2 }],
+      },
+    ]),
+  ).rejects.toMatchObject({
+    issues: [
+      { path: [0, "title"], message: expect.stringContaining("blank") },
+      {
+        path: [0, "locations", 0, "endLine"],
+        message: expect.stringContaining("startLine"),
+      },
+    ],
+  });
+});
+
 test("absent locations, invalid ranges and non-source entries abstain before inference", async () => {
   const repo = await repository();
   repo.git(

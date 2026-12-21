@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { stringify } from "smol-toml";
+import * as z from "zod/v4";
 import {
   CodexSdkWorkerExecutor,
   captureWorkerLaunches,
@@ -14,6 +15,12 @@ import { replaceEnvironment, restoreEnv } from "./support/fake-codex-source.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
+
+const launchSchema = z.object({
+  argv: z.array(z.string()),
+  requests: z.array(z.object({ method: z.string() })).optional(),
+  openaiAuthentication: z.object({ CODEX_API_KEY: z.string() }).optional(),
+});
 
 export async function testWorkerCyberAccessSettings() {
   const fixture = await fakeCodexFixture();
@@ -179,12 +186,14 @@ export async function testWorkerCyberAccessSettings() {
         launches.length = 0;
         await executor.run({ ...request, resumeThreadId });
         const records = await Promise.all(
-          launches.map((l) => readJson(l.markerPath)),
+          launches.map(async ({ markerPath }) =>
+            launchSchema.parse(await readJson(markerPath)),
+          ),
         );
-        const requested = (record: Record<string, any>, method: string) =>
-          record.requests?.some(
-            (req: { method: string }) => req.method === method,
-          );
+        const requested = (
+          record: z.infer<typeof launchSchema>,
+          method: string,
+        ) => record.requests?.some((req) => req.method === method);
         const preflight = records.find((r) => requested(r, "config/read"));
         const worker = records.find((r) => r.argv[0] === "exec");
         assert.ok(preflight, c.name);
@@ -208,7 +217,7 @@ export async function testWorkerCyberAccessSettings() {
           assertFlagPair(worker.argv, "--cyber-access-program", c.program);
         else assert.ok(!worker.argv.includes("--cyber-access-program"));
         assert.equal(
-          worker.openaiAuthentication.CODEX_API_KEY,
+          worker.openaiAuthentication?.CODEX_API_KEY,
           "synthetic-worker-api-key",
         );
       }

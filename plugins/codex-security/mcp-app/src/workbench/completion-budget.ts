@@ -8,8 +8,7 @@ import { nonblank } from "../finding-evidence";
 import { asRecord, isRecord } from "../record";
 import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
-import type { CoverageDocument, ScanManifest } from "../models";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
   completionTarget,
@@ -202,10 +201,7 @@ export function budgetDraft(
   const scope = asRecord(body.scope) ?? {};
   const coverage: Row | undefined = coverageBytes
     ? completionDocument(coverageBytes)
-    : trackingReviewState({
-        ...body,
-        scope,
-      } as unknown as ScanManifest["scan"]);
+    : draftReviewState({ ...body, scope: body.scope ?? scope });
   if (
     !coverage ||
     !Array.isArray(coverage.surfaces) ||
@@ -259,9 +255,7 @@ export function budgetDraft(
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });
-  const reviewState = checkpointReviewState(
-    coverage as unknown as CoverageDocument,
-  );
+  const reviewState = checkpointReviewState(coverage);
   delete body.coverageRef;
   delete body.complete;
   const updated = {
@@ -276,7 +270,7 @@ export function budgetDraft(
     documents: [
       { ...manifest, scan: updated },
       findings,
-      trackingReviewState(updated as unknown as ScanManifest["scan"]),
+      draftReviewState(updated),
     ] as const,
   };
 }

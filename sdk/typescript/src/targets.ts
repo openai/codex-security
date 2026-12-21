@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -580,13 +581,7 @@ export async function gitObjectDirectories(
     try {
       return realpathSync.native(path);
     } catch (error) {
-      if (
-        ["ENOENT", "ENOTDIR"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        )
-      )
-        return null;
-      throw error;
+      return nullIfMissingPath(error);
     }
   };
   while (pending.length > 0) {
@@ -1242,7 +1237,7 @@ export function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
-  const { code } = error as NodeJS.ErrnoException;
+  const code = nodeErrorCode(error);
   return (
     code === "ENOENT" ||
     code === "ENOTDIR" ||
@@ -1417,13 +1412,14 @@ function expandHome(value: string): string {
 }
 
 /** @internal */
-export function nullIfMissingFile(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT") return null;
+export function nullIfMissingFile(error: unknown): null {
+  if (nodeErrorCode(error) === "ENOENT") return null;
   throw error;
 }
 
 /** @internal */
-export function nullIfMissingPath(error: NodeJS.ErrnoException): null {
-  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+export function nullIfMissingPath(error: unknown): null {
+  const code = nodeErrorCode(error);
+  if (code === "ENOENT" || code === "ENOTDIR") return null;
   throw error;
 }

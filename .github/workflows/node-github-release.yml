@@ -39,6 +39,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       integrity: ${{ steps.artifact.outputs.integrity }}
       combined-approval: ${{ steps.artifact.outputs.combined-approval }}
+      paired: ${{ steps.artifact.outputs.paired }}
       has-action: ${{ steps.action.outputs.present }}
       has-container: ${{ steps.container.outputs.present }}
       has-wolfi: ${{ steps.container.outputs.wolfi }}
@@ -281,14 +282,23 @@ jobs:
 
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
           printf 'integrity=%s\n' "$(jq -r '."dist.integrity" // .dist.integrity' <<< "$metadata")" >> "$GITHUB_OUTPUT"
-          # Only the attempt identified by signed npm provenance can authorize
-          # images. If its job record is unavailable, request container review.
+          # Use the signing attempt even when a retry or backfill runs with different settings.
           signing_attempt=$(jq -er '.runAttempt' <<< "$verified_provenance")
           if combined_publisher="$(
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$verified_run_id/attempts/$signing_attempt/jobs?per_page=100" --paginate \
-              --jq '.jobs[] | select(.name == "Publish npm and container images") | .conclusion'
-          )" && [[ "$combined_publisher" == success ]]; then
-            echo 'combined-approval=true' >> "$GITHUB_OUTPUT"
+              --jq '.jobs[] | select(.name == "Publish npm and container images") |
+                {approved: (.conclusion == "success"),
+                 paired: any(.steps[]; .name == "Verify Daybreak publication and provenance" and .conclusion == "success")}'
+          )" && [[ -n "$combined_publisher" ]]; then
+            if [[ "$(jq -r .approved <<< "$combined_publisher")" == true ]]; then
+              echo 'combined-approval=true' >> "$GITHUB_OUTPUT"
+            fi
+            if [[ "$(jq -r .paired <<< "$combined_publisher")" == true ]]; then
+              echo 'paired=true' >> "$GITHUB_OUTPUT"
+            fi
+          elif git cat-file -e "$RELEASE_SHA:sdk/typescript/daybreak/README.md" 2>/dev/null; then
+            echo "Cannot determine which npm packages shipped. Retry when the signing job is available." >&2
+            exit 1
           fi
 
       - name: Detect Action release source
@@ -358,6 +368,7 @@ jobs:
     uses: ./.github/workflows/published-install-smoke.yml
     with:
       version: ${{ needs.release.outputs.version }}
+      paired: ${{ needs.release.outputs.paired == 'true' }}
       # Use current checks when recovering releases that predate exact-version smoke.
       ref: ${{ github.sha }}
 
