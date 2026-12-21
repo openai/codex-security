@@ -15,7 +15,7 @@ import {
   pythonVersionMatches,
 } from "./python-version.js";
 import { compareMavenVersions } from "./maven-version.js";
-import { dependencyRecordHash } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
