@@ -318,6 +318,7 @@ test("reports corrupt records, including an interrupted final write, while retai
     { ...events[0]!, failureCategory: "input" },
     { ...events[0]!, findingCount: 0 },
     { ...events[0]!, artifactComplete: false },
+    { ...events[0]!, validationDisposition: "reportable" },
   ];
   const lines = corrupt.map((event) => JSON.stringify(event));
   await appendFile(

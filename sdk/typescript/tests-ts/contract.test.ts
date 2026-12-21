@@ -23,12 +23,18 @@ import {
   sameCheckedFileDevice,
   validatedFileDigests,
 } from "../src/contract.js";
+import { isRecord } from "../src/record.js";
+import type {
+  ScanManifest,
+  FindingsDocument,
+  CoverageDocument,
+} from "../src/models.js";
 import type { NormalizedTarget, ScanExpectation } from "../src/index.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { createContractTestFixtures } from "./support/contract-fixture.js";
 import { reseal } from "./support/sealed-scan.js";
-import { readJson as readJsonFile, writeJson } from "./support/json.js";
+import { readJson, writeJson } from "./support/json.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const { temporaryDirectory, cleanup, copyExample } =
@@ -36,7 +42,11 @@ const { temporaryDirectory, cleanup, copyExample } =
 
 afterEach(cleanup);
 
-const readJson = readJsonFile<Record<string, any>>;
+function first<T>(items: T[]): T {
+  const [item] = items;
+  if (item === undefined) throw new Error("Expected a nonempty fixture array.");
+  return item;
+}
 
 const load = (scanDir: string, expectation?: ScanExpectation) =>
   loadContract(scanDir, {
@@ -51,15 +61,15 @@ async function editableContract() {
     coverage: join(scanDir, "coverage.json"),
   };
   const documents = {
-    manifest: await readJson(paths.manifest),
-    findings: await readJson(paths.findings),
-    coverage: await readJson(paths.coverage),
+    manifest: await readJson<ScanManifest>(paths.manifest),
+    findings: await readJson<FindingsDocument>(paths.findings),
+    coverage: await readJson<CoverageDocument>(paths.coverage),
   };
   return {
     scanDir,
     ...documents,
     scan: documents.manifest["scan"],
-    finding: documents.findings["findings"][0],
+    finding: first(documents.findings.findings),
     manifestPath: paths.manifest,
     findingsPath: paths.findings,
     coveragePath: paths.coverage,
@@ -90,7 +100,7 @@ async function exportBytes(scanDir: string) {
   );
 }
 
-async function exportedFindings(scanDir: string) {
+async function exportedFindings(scanDir: string): Promise<FindingsDocument> {
   return JSON.parse(new TextDecoder().decode(await exportBytes(scanDir)));
 }
 async function bothReject(
@@ -160,7 +170,7 @@ describe("canonical scan contract", () => {
   test("re-finalizing an imported bundle preserves its sealed projections", async () => {
     const scanDir = await copyExample();
     const manifestPath = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson(manifestPath);
+    const manifest = await readJson<ScanManifest>(manifestPath);
     const projections = ["report.md", "report.html", "exports/results.sarif"];
     for (const path of projections) {
       await mkdir(dirname(join(scanDir, path)), { recursive: true });
@@ -330,7 +340,7 @@ describe("canonical scan contract", () => {
   test("loads structured models with historical metadata extensions unchanged", async () => {
     const scanDir = await copyExample();
     const path = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson(path);
+    const manifest = await readJson<ScanManifest>(path);
     for (const extensions of [
       { scope: "Repository-wide", origin: "legacy-import" },
       { scope: { includePaths: 42 }, origin: { tool: "legacy" } },
@@ -370,23 +380,23 @@ describe("canonical scan contract", () => {
     }
   });
   test("normalizes pre-typed sealed finding details without changing the artifact", async () => {
-    const { scanDir, findings, findingsPath, saveAndSeal } =
+    const { scanDir, finding, findingsPath, saveAndSeal } =
       await editableContract();
     const legacyValidation = {
       evidence: { kind: "trace" },
       counterEvidence: [null, "The mitigation was checked."],
     };
     const legacyAttackPath = { steps: { first: "upload" } };
-    findings["findings"][0]["validation"] = legacyValidation;
-    findings["findings"][0]["attackPath"] = legacyAttackPath;
-    findings["findings"][0]["root_cause"] = null;
-    findings["findings"][0]["rootCause"] = {
-      summary: "Synthetic legacy details.",
-      evidenceRefs: [null, "evidence/source.md", 2],
-    };
-    findings["findings"][0]["code_evidence"] = [
-      { id: "legacy-source", code: "legacy_source()" },
-    ];
+    Object.assign(finding, {
+      validation: legacyValidation,
+      attackPath: legacyAttackPath,
+      root_cause: null,
+      rootCause: {
+        summary: "Synthetic legacy details.",
+        evidenceRefs: [null, "evidence/source.md", 2],
+      },
+      code_evidence: [{ id: "legacy-source", code: "legacy_source()" }],
+    });
     await saveAndSeal("findings");
 
     const originalBytes = await readFile(findingsPath);
@@ -416,7 +426,7 @@ describe("canonical scan contract", () => {
 
   test("rejects malformed canonical root-cause details", async () => {
     const { scanDir, finding, saveAndSeal } = await editableContract();
-    finding.rootCause = { summary: [] };
+    Object.assign(finding, { rootCause: { summary: [] } });
     await saveAndSeal("findings");
     await expect(load(scanDir)).rejects.toThrow("rootCause");
   });
@@ -433,23 +443,23 @@ describe("canonical scan contract", () => {
       });
     }
   });
-  test.each(["rootCause", "root_cause"])(
+  test.each(["rootCause", "root_cause"] as const)(
     "reads legacy %s evidence references in both readers without rewriting the seal",
     async (section) => {
-      const { scanDir, findings, findingsPath, saveAndSeal } =
+      const { scanDir, finding, findings, findingsPath, saveAndSeal } =
         await editableContract();
-      findings["findings"][0]["code_evidence"] = [
-        { id: "synthetic-evidence", code: "handler()" },
-      ];
-      findings["findings"][0][section] = {
-        summary: "Synthetic root cause.",
-        evidenceRefs: [null, "synthetic-evidence", 3],
-      };
+      finding.code_evidence = [{ id: "synthetic-evidence", code: "handler()" }];
+      Object.assign(finding, {
+        [section]: {
+          summary: "Synthetic root cause.",
+          evidenceRefs: [null, "synthetic-evidence", 3],
+        },
+      });
       await saveAndSeal("findings");
       const bytes = await readFile(findingsPath);
       expect(await exportedFindings(scanDir)).toEqual(findings);
       const loaded = await load(scanDir);
-      expect(loaded.findings.findings[0]?.[section as "rootCause"]).toEqual({
+      expect(loaded.findings.findings[0]?.[section]).toEqual({
         summary: "Synthetic root cause.",
         evidenceRefs: ["synthetic-evidence"],
       });
@@ -458,8 +468,9 @@ describe("canonical scan contract", () => {
   );
 
   test("rejects duplicate sealed findings in both readers", async () => {
-    const { scanDir, findings, saveAndSeal } = await editableContract();
-    findings["findings"].push(structuredClone(findings["findings"][0]));
+    const { scanDir, finding, findings, saveAndSeal } =
+      await editableContract();
+    findings.findings.push(structuredClone(finding));
     await saveAndSeal("findings");
     await bothReject(scanDir, "duplicate finding");
   });
@@ -481,6 +492,7 @@ describe("canonical scan contract", () => {
       finding["severity"]["scoringSystem"] = "synthetic";
       const parts = field.split(".");
       const object = parts.length === 1 ? finding : finding[parts[0]!];
+      if (!isRecord(object)) throw new Error(`Missing fixture field ${field}`);
       object[parts.at(-1)!] = text;
       await saveAndSeal("findings");
       if (field === "title" || field === "severity.scoringSystem")
@@ -502,8 +514,8 @@ describe("canonical scan contract", () => {
       endLine: 47,
     };
     const findingsPath = join(scanDir, "findings.json");
-    const findings = await readJson(findingsPath);
-    findings["findings"][0]["code_evidence"] = [evidence];
+    const findings = await readJson<FindingsDocument>(findingsPath);
+    first(findings.findings).code_evidence = [evidence];
     await writeJson(findingsPath, findings);
     const saved = new Map<string, Buffer<ArrayBuffer>>();
     for (const name of [
@@ -525,7 +537,7 @@ describe("canonical scan contract", () => {
     const result = await runEvents(scanDir, completedEvents());
     expect(result.manifest.scan.id).toBe("scan_example_001");
     expect(result.findings.findings[0]).toMatchObject({
-      findingId: exported.findings[0].findingId,
+      findingId: first(exported.findings).findingId,
       code_evidence: [evidence],
     });
     for (const [path, bytes] of saved)
@@ -598,7 +610,7 @@ describe("canonical scan contract", () => {
       recursive: true,
     });
     const path = join(pluginRoot, "schemas", "scan-manifest.schema.json");
-    const schema = await readJson(path);
+    const schema = await readJson<Record<string, unknown>>(path);
     schema["description"] = "x".repeat(4 * 1024 * 1024);
     schema["allOf"] = Array.from({ length: 129 }, () => ({ type: "object" }));
     await writeJson(path, schema);
@@ -632,15 +644,15 @@ describe("canonical scan contract", () => {
   test("rejects changed sealed artifacts and duplicate paths", async () => {
     const scanDir = await copyExample();
     const findingsPath = join(scanDir, "findings.json");
-    const findings = await readJson(findingsPath);
-    findings["findings"][0]["title"] = "tampered";
+    const findings = await readJson<FindingsDocument>(findingsPath);
+    first(findings.findings).title = "tampered";
     await writeJson(findingsPath, findings);
     await expect(load(scanDir)).rejects.toThrow("sealed artifact changed");
 
     const second = await copyExample();
     const manifestPath = join(second, "scan-manifest.json");
-    const manifest = await readJson(manifestPath);
-    manifest["scan"]["artifacts"].push({ ...manifest["scan"]["artifacts"][0] });
+    const manifest = await readJson<ScanManifest>(manifestPath);
+    manifest["scan"]["artifacts"].push({ ...first(manifest.scan.artifacts) });
     await writeJson(manifestPath, manifest);
     await expect(
       loadContract(second, { pluginRoot: PLUGIN_ROOT }),
@@ -650,7 +662,7 @@ describe("canonical scan contract", () => {
   test("rejects unsafe Windows and traversal artifact paths", async () => {
     const scanDir = await copyExample();
     const path = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson(path);
+    const manifest = await readJson<ScanManifest>(path);
     const invalidArtifact = {
       path: "",
       sha256: "0".repeat(64),
@@ -704,8 +716,8 @@ describe("canonical scan contract", () => {
     const contract = await load(scanDir);
     expect(contract.manifest.scan.scope.includePaths).toEqual(paths);
     for (const value of [
-      contract.findings.findings[0],
-      (await exportedFindings(scanDir)).findings[0],
+      first(contract.findings.findings),
+      first((await exportedFindings(scanDir)).findings),
     ]) {
       expect(value.locations).toEqual(finding.locations);
       expect(value.codeEvidence).toEqual(finding.codeEvidence);
@@ -778,11 +790,11 @@ describe("canonical scan contract", () => {
 
   test("both readers require endLine to be at least startLine", async () => {
     const { scanDir, finding, saveAndSeal } = await editableContract();
-    const location = finding.locations[0];
+    const location = first(finding.locations);
     location.endLine = location.startLine;
     await saveAndSeal("findings");
     expect((await load(scanDir)).findings.findings[0]?.locations[0]).toEqual(
-      (await exportedFindings(scanDir)).findings[0].locations[0],
+      first((await exportedFindings(scanDir)).findings).locations[0],
     );
     location.endLine--;
     await saveAndSeal("findings");
@@ -800,7 +812,7 @@ describe("canonical scan contract", () => {
     const { scanDir, scan, findingsPath, saveAndSeal } =
       await editableContract();
     await writeFile(join(scanDir, path), await readFile(findingsPath));
-    scan.artifacts.push({ ...scan.artifacts[0], path });
+    scan.artifacts.push({ ...first(scan.artifacts), path });
     await saveAndSeal("manifest");
     await bothReject(
       scanDir,
@@ -824,7 +836,7 @@ describe("canonical scan contract", () => {
   ] as const)("validates RFC 3339 timestamp %j", async (value, valid) => {
     const scanDir = await copyExample();
     const manifestPath = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson(manifestPath);
+    const manifest = await readJson<ScanManifest>(manifestPath);
     manifest["scan"]["completedAt"] = value;
     await writeJson(manifestPath, manifest);
     const loaded = load(scanDir);
@@ -835,7 +847,7 @@ describe("canonical scan contract", () => {
   test("loads current and legacy manifests and keeps the original digest", async () => {
     const scanDir = await copyExample();
     const path = join(scanDir, "scan-manifest.json");
-    const manifest = await readJson(path);
+    const manifest = await readJson<ScanManifest>(path);
     for (const legacyValue of [
       undefined,
       "legacy timestamp unrelated to completion",
@@ -903,11 +915,12 @@ describe("canonical scan contract", () => {
     ] as const) {
       const { scanDir, scan, coverage, finding, saveAndSeal } =
         await editableContract();
-      const original = finding.locations[0].path;
-      finding.locations[0].path = path;
+      const location = first(finding.locations);
+      const original = location.path;
+      location.path = path;
       await saveAndSeal("findings");
       await expect(load(scanDir)).rejects.toThrow(reason);
-      finding.locations[0].path = original;
+      location.path = original;
       scan.scope.includePaths = coverage["includePaths"] = [path];
       await saveAndSeal("manifest", "coverage", "findings");
       await expect(load(scanDir)).rejects.toThrow(reason);
@@ -925,19 +938,18 @@ describe("canonical scan contract", () => {
     await writeJson(manifestPath, manifest);
     await expect(load(scanDir)).rejects.toThrow("well-formed Unicode");
     scan.artifacts.pop();
-    coverage["surfaces"][0].receiptRefs = [path];
+    first(coverage.surfaces).receiptRefs = [path];
     await saveAndSeal("manifest", "coverage");
     await expect(load(scanDir)).rejects.toThrow("well-formed Unicode");
   });
   test("binds finding identity to its instance and Unicode target", async () => {
-    const { scanDir, manifest, findings, saveAndSeal } =
+    const { scanDir, manifest, findings, finding, saveAndSeal } =
       await editableContract();
     manifest["scan"]["target"]["targetId"] = "target_仓库_😀";
-    const first = findings["findings"][0];
-    const second = structuredClone(first);
-    first["identity"]["instance"] = "first-sink";
+    const second = structuredClone(finding);
+    finding.identity.instance = "first-sink";
     second["identity"]["instance"] = "second-sink";
-    setFindingIdentity(manifest["scan"], first);
+    setFindingIdentity(manifest.scan, finding);
     setFindingIdentity(manifest["scan"], second);
     findings["findings"].push(second);
     await saveAndSeal("manifest", "findings");
@@ -954,22 +966,22 @@ describe("canonical scan contract", () => {
 
   test("validates the scan mode and review exclusions in the manifest", async () => {
     const { scanDir, scan, manifest, manifestPath } = await editableContract();
-    scan.mode = "unknown";
+    Object.assign(scan, { mode: "unknown" });
     await writeJson(manifestPath, manifest);
     await expect(load(scanDir)).rejects.toThrow("/scan/mode");
 
     scan.mode = "repository";
-    scan.review = { excludedPaths: [42] };
+    Object.assign(scan, { review: { excludedPaths: [42] } });
     await writeJson(manifestPath, manifest);
     await expect(load(scanDir)).rejects.toThrow("/scan/review/excludedPaths/0");
   });
 
   test("identifies null and absent schema members", async () => {
     const { scanDir, finding, saveAndSeal } = await editableContract();
-    finding.severity.level = null;
+    Object.assign(finding.severity, { level: null });
     await saveAndSeal("findings");
     await expect(load(scanDir)).rejects.toThrow("/findings/0/severity/level");
-    delete finding.severity.level;
+    Reflect.deleteProperty(finding.severity, "level");
     await saveAndSeal("findings");
     await expect(load(scanDir)).rejects.toThrow("required property 'level'");
   });
@@ -1040,8 +1052,8 @@ describe("canonical scan contract", () => {
       extensions: { candidateId: " " },
     });
     finding.severity.vector = " ";
-    finding.locations[0].role = " ";
-    Object.assign(coverage["surfaces"][0], { notes: " ", riskArea: " " });
+    first(finding.locations).role = " ";
+    Object.assign(first(coverage.surfaces), { notes: " ", riskArea: " " });
     Object.assign(coverage, {
       explicitExclusions: [{ pattern: " ", reason: "ok" }],
       completeness: "partial",

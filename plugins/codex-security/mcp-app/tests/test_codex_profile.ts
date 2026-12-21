@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { ThreadEvent } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
 import {
   createCodexProfileClient,
@@ -123,7 +122,7 @@ async function fixture(mode = "success") {
       process.stdout.write("synthetic malformed token=fixture-secret\n");
       process.exit(0);
     }
-    emit({ type: "thread.started", thread_id: args.includes("resume") ? args[args.indexOf("resume") + 1] : "fixture-thread", native_field: "preserved" });
+    emit({ type: "thread.started", thread_id: args.includes("resume") ? args.at(-1) : "fixture-thread", native_field: "preserved" });
     if (process.env.PROFILE_TEST_MODE === "turn_failed") {
       emit({ type: "turn.failed", error: { message: "synthetic token=fixture-secret: upstream turn failure" } });
       process.exit(0);
@@ -142,7 +141,7 @@ async function fixture(mode = "success") {
       emit({ type: "item.completed", item: { type: "agent_message", id: "fixture-item", text: "synthetic token=fixture-secret" } });
       const completion = { type: "turn.completed" };
       if (process.env.PROFILE_TEST_MODE === "null_usage") completion.usage = null;
-      else if (process.env.PROFILE_TEST_MODE !== "missing_usage") completion.usage = { input_tokens: 2, cached_input_tokens: 1, output_tokens: 3, reasoning_output_tokens: 0, ...(args.includes("resume") ? { cache_write_input_tokens: 9 } : {}), ...(args.includes("existing-fixture") ? { cache_write_input_tokens: 0 } : {}) };
+      else if (process.env.PROFILE_TEST_MODE !== "missing_usage") completion.usage = { input_tokens: 2, cached_input_tokens: 1, output_tokens: 3, reasoning_output_tokens: 0, ...(args.includes("resume") ? { cache_write_input_tokens: 9 } : {}), ...(args.includes("--existing-fixture") ? { cache_write_input_tokens: 0 } : {}) };
       emit(completion);
       process.exit(0);
     }
@@ -187,7 +186,7 @@ test("native profile turns preserve settings, JSON events, schema cleanup, and r
   const previousEnvironment = process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK;
   process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK = "synthetic-parent-only-value";
   try {
-    const client = createCodexProfileClient<ThreadEvent>({
+    const client = createCodexProfileClient({
       ...f.options,
       baseUrl: "https://provider.example.test/v1",
       config: {
@@ -287,8 +286,8 @@ test("native profile turns preserve settings, JSON events, schema cleanup, and r
     assert.equal(result.usage?.cache_write_input_tokens, 9);
     const second = await f.record();
     assert.ok(!second.args.includes("--thread-source"));
-    assert.deepEqual(second.args.slice(-2), ["resume", "fixture-thread"]);
-    const resumed = client.resumeThread("existing-fixture", {
+    assert.deepEqual(second.args.slice(-3), ["resume", "--", "fixture-thread"]);
+    const resumed = client.resumeThread("--existing-fixture", {
       webSearchEnabled: false,
     });
     const explicit = await resumed.run("resumed synthetic prompt");
@@ -299,8 +298,12 @@ test("native profile turns preserve settings, JSON events, schema cleanup, and r
     );
     const third = await f.record();
     assertConfigOverrides(third.args, { web_search: "disabled" });
-    assert.deepEqual(third.args.slice(-2), ["resume", "existing-fixture"]);
-    assert.equal(resumed.id, "existing-fixture");
+    assert.deepEqual(third.args.slice(-3), [
+      "resume",
+      "--",
+      "--existing-fixture",
+    ]);
+    assert.equal(resumed.id, "--existing-fixture");
   } finally {
     if (previousEnvironment === undefined)
       delete process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK;

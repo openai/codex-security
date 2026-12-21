@@ -3,18 +3,37 @@ import {
   bindReceiptSelections,
   dependencyCitationRangeSchema,
   dependencyReceiptSelectionSchema,
-  type BoundReceiptSelection,
 } from "../../evidence.js";
 import { z } from "zod";
+import type { LedgerEntry, Premise } from "./claim-schemas.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { readDependencySourceCitation } from "../../source-identity.js";
 import { CodexSecurityError, errorMessage } from "../../../errors.js";
-import type { Claim, Decision } from "./claims.js";
+import type { Claim } from "./claims.js";
 import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
+
+export const reviewSchema = z.strictObject({
+  decisions: z.array(
+    z.strictObject({
+      id: text,
+      revision: z.number().int().positive(),
+      hash: text,
+      approved: z.boolean(),
+      evidenceKeys: z
+        .array(text)
+        .describe(
+          "Choose only the source, receipt or approved premise IDs that decided this claim. Use [] for a coverage-only decision.",
+        ),
+      reason: text,
+    }),
+  ),
+});
+
+export type Decision = z.infer<typeof reviewSchema>["decisions"][number];
 
 export const dependencyPremiseRefSchema = z.strictObject({
   id: text,
-  revision: z.number().int().positive(),
+  revision: z.int().positive(),
   hash: digest,
 });
 export type PremiseRef = z.infer<typeof dependencyPremiseRefSchema>;
@@ -33,7 +52,6 @@ const submission = z.strictObject({
     "A stable name for this premise, unique within the investigation.",
   ),
   expectedRevision: z
-    .number()
     .int()
     .nonnegative()
     .describe(
@@ -53,15 +71,9 @@ export const queryClaimsSchema = z.strictObject({
   ids: z.array(text).optional(),
   wait: z.boolean().optional(),
 });
-export type Premise = {
-  kind: "premise";
-  scope: string;
-  statement: string;
-  sources: Awaited<ReturnType<typeof readDependencySourceCitation>>[];
-  receiptIds: string[];
-  boundReceipts?: BoundReceiptSelection[];
-  dependencies: PremiseRef[];
-};
+export function isReviewClaim(row: LedgerEntry): row is Claim {
+  return row.value.kind !== "note";
+}
 
 export function claimFinding(value: Claim["value"]) {
   if (value.kind === "use") return value.use;
@@ -84,11 +96,12 @@ export function currentApproval(
   if (cache.has(key)) return cache.get(key);
   // An unresolved cycle cannot establish an independent premise.
   cache.set(key, undefined);
-  const decision = store.get<Decision>("dependency-review", ref.id);
+  const decision = store.get("dependency-review", ref.id);
   if (!decision?.approved || !sameRevision(decision, ref)) return;
-  const current = store.claim<Claim["value"]>(ref.id);
+  const current = store.claim(ref.id);
   if (
     current &&
+    isReviewClaim(current) &&
     sameRevision(current, ref) &&
     claimDependencies(current).every((dep) =>
       currentApproval(store, dep, cache),
@@ -181,7 +194,7 @@ export function createPremiseQueue(options: {
     if (decision) return { ...base, state: "approved", decision };
     const reason = failures.get(premiseKey(c));
     if (reason !== undefined) return { ...base, state: "rejected", reason };
-    const reviewed = store.get<Decision>("dependency-review", c.id);
+    const reviewed = store.get("dependency-review", c.id);
     if (reviewed && sameRevision(reviewed, c))
       return {
         ...base,
@@ -231,7 +244,8 @@ export function createPremiseQueue(options: {
       // A reviewer can be querying the batch it must finish.
       if (wait && mayWait) await drain(ids);
       return store
-        .claims<Claim["value"]>()
+        .claims()
+        .filter(isReviewClaim)
         .filter(
           (c) =>
             (c.value.kind === "premise" ||

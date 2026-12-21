@@ -163,8 +163,8 @@ durations. An invalid estimate leaves the attempt unpriced. A valid start
 without a usable terminal remains unresolved. The summary skips invalid
 records before deduplicating event IDs and counts attempts and operations
 separately. The first valid terminal receipt settles an attempt, so late
-cancellation cannot replace a completed result. It reports usage coverage and priced-attempt counts alongside
-observed cost. Duration samples can be pooled into histograms or
+cancellation cannot replace a completed result. It reports usage coverage and
+priced-attempt counts alongside observed cost. Duration samples can be pooled into histograms or
 percentiles; do not average percentiles from separate groups.
 
 `onTelemetry` is an optional SDK observer for these same receipts. An observer

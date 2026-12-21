@@ -289,6 +289,7 @@ test.each([
       Promise.withResolvers<void>(),
     ] as const;
     const snapshots: string[] = [];
+    const parentProfiles: string[] = [];
     async function run(index: 0 | 1, source: ProviderSource) {
       const scan = join(root, `scan-${index}`);
       await mkdir(scan, { mode: 0o700 });
@@ -363,15 +364,35 @@ test.each([
         },
         shell_environment_policy: {
           inherit: "none",
-          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
+          set: { SYNTHETIC_WORKER_VALUE: `synthetic-key-shell-value-${index}` },
         },
         web_search: index === 0 ? "disabled" : "cached",
+        chatgpt_base_url: `http://127.0.0.1:1/?token=synthetic-key-url-${index}`,
+        otel: {
+          exporter: {
+            "otlp-http": {
+              endpoint: "http://127.0.0.1:1",
+              protocol: "binary",
+              headers: { "X-Test": `synthetic-key-otel-${index}` },
+            },
+          },
+        },
       };
       const overrides = await providerOverrides(
         source,
         sourceHome,
         index,
-        { ...settings, agents, skills: { config: initialSkills } },
+        {
+          ...settings,
+          environment: { WORKER_ONLY: "synthetic-key-environment" },
+          shell_environment_policy: {
+            inherit: "none",
+            "set.SYNTHETIC_WORKER_VALUE":
+              settings.shell_environment_policy.set.SYNTHETIC_WORKER_VALUE,
+          },
+          agents,
+          skills: { config: initialSkills },
+        },
         routing,
       );
       await using client = new TestClient(
@@ -410,9 +431,11 @@ test.each([
                   },
                 },
               });
+              const { features, web_search, ...privateSettings } = settings;
+              const publicSettings = { features, web_search };
               expect(options.config).toMatchObject({
                 ...(fileProfile && { model: "gpt-5.6-terra" }),
-                ...settings,
+                ...publicSettings,
                 agents: fileProfile ? resolvedAgents : agents,
                 skills: {
                   config: expect.arrayContaining(
@@ -422,15 +445,20 @@ test.each([
               });
               expect(initialSkills[0]!.path).toBe(relativeSkill);
               expect(environment).toMatchObject(credentials);
-              expect(
-                JSON.stringify([options.config, options.configOverrides]),
-              ).not.toContain("synthetic-key-");
+              const parentFlags = [
+                ...profileConfigOverrides(options.config ?? {}),
+                ...(options.configOverrides ?? []),
+              ];
+              expect(parentFlags.join("\n")).not.toContain("synthetic-key-");
               if (process.platform !== "win32")
                 expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
               const worker = await workerRuntimeSettings(environment);
               expect(worker.environment).toEqual(credentials);
+              expect(JSON.stringify(worker.config)).not.toContain(
+                "synthetic-key-",
+              );
               expect(worker.config).toMatchObject({
-                ...settings,
+                ...publicSettings,
                 model_provider: providerId,
                 agents: resolvedAgents,
                 skills: {
@@ -438,11 +466,23 @@ test.each([
                 },
               });
               expect(worker.nativeProfile).toBeDefined();
-              expect(worker.nativeProfile).toBe(options.nativeProfile);
+              expect(worker.nativeProfile).not.toBe(options.nativeProfile);
               const native = await readProviderProfile(
                 sharedHome,
                 worker.nativeProfile!,
               );
+              const parent = join(
+                sharedHome,
+                `${options.nativeProfile}.config.toml`,
+              );
+              parentProfiles.push(parent);
+              if (process.platform !== "win32")
+                expect((await stat(parent)).mode & 0o777).toBe(0o600);
+              const expected = { ...native, ...privateSettings };
+              expect(parseToml(await readFile(parent, "utf8"))).toMatchObject(
+                expected,
+              );
+              expect(worker).toMatchObject({ profileOverlay: expected });
               const actual = (native["model_providers"] as JsonObject)[
                 providerId
               ] as JsonObject;
@@ -483,6 +523,7 @@ test.each([
     ]);
     for (const outcome of outcomes)
       if (outcome.status === "rejected") throw outcome.reason;
+    for (const path of parentProfiles) expect(existsSync(path)).toBe(false);
     expect(snapshots).toHaveLength(2);
     expect(snapshots[0]).not.toBe(snapshots[1]);
     for (const path of snapshots) expect(existsSync(dirname(path))).toBe(false);
@@ -1274,6 +1315,16 @@ test.each([
         ? {
             openai_base_url: endpoint,
             chatgpt_base_url: "https://account.example.test",
+            shell_environment_policy: { exclude: ["SYNTHETIC_PRIVATE_*"] },
+            otel: { exporter: "none", log_user_prompt: false },
+            ...(auth === "chatgpt"
+              ? { "features.view_image": false }
+              : { features: { view_image: false } }),
+            ...(auth === "api-key" && {
+              cli_auth_credentials_store: "ephemeral",
+              forced_login_method: "api",
+              forced_chatgpt_workspace_id: "synthetic-workspace",
+            }),
           }
         : {
             ...(probe && {
@@ -1322,6 +1373,11 @@ test.each([
       NO_PROXY: "example.invalid",
     };
     await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    if (auth === "chatgpt")
+      await writeFile(
+        join(environment.CODEX_HOME, "config.toml"),
+        'cli_auth_credentials_store = "file"\nforced_chatgpt_workspace_id = "synthetic-ambient"',
+      );
     await writeFile(
       join(environment.CODEX_HOME, "auth.json"),
       JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
@@ -1351,6 +1407,20 @@ test.each([
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
+              const key = "shell_environment_policy.set.EXPLICIT";
+              expect(worker).toHaveProperty(
+                `profileOverlay.${key}`,
+                "synthetic-assignment",
+              );
+              if (options.nativeProfile) {
+                const parent = await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  options.nativeProfile,
+                );
+                expect(parent).toHaveProperty(key, "synthetic-assignment");
+              } else {
+                expect(options.config?.[key]).toBe("synthetic-assignment");
+              }
               expect(keys).not.toContain("OpenAI_Api_Key");
               expect(options.apiKey).toBe(
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
@@ -1382,6 +1452,12 @@ test.each([
               expect(launched["chatgpt_base_url"]).toBe(
                 auth === "chatgpt" ? chatgpt_base_url : undefined,
               );
+              if (auth === "chatgpt") {
+                expect(launched["cli_auth_credentials_store"]).toBe("file");
+                expect(launched).not.toHaveProperty(
+                  "forced_chatgpt_workspace_id",
+                );
+              }
             }
             if (probe) {
               const flags = [
@@ -1420,6 +1496,10 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(auth === "chatgpt" && { forced_chatgpt_workspace_id: null }),
+        ...(provider === "openai" && {
+          "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
+        }),
         ...(selection === "root"
           ? routing
           : {
@@ -1432,7 +1512,12 @@ test.each([
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    const recipe = JSON.stringify(registration!["recipe"]);
+    expect(recipe).not.toContain(endpoint);
+    expect(recipe).not.toContain("SYNTHETIC_PRIVATE_*");
+    expect(recipe).not.toContain("synthetic-assignment");
+    expect(recipe).not.toContain("log_user_prompt");
+    expect(recipe).not.toContain("synthetic-workspace");
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],
@@ -1442,7 +1527,13 @@ test.each([
           environment,
           onWorkbench: () => registration,
         }),
-        createSecurity,
+        createSecurity: (config) => {
+          if (auth === "chatgpt")
+            expect(config.codexOverrides).not.toHaveProperty(
+              "cli_auth_credentials_store",
+            );
+          return createSecurity(config);
+        },
       },
     );
     expect(status, stderr.text()).toBe(2);

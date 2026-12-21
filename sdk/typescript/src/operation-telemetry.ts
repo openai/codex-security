@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
@@ -226,9 +227,11 @@ export class OperationTelemetry {
     // Native resume can still use either half of an incomplete binding.
     if (this.#options.resumeScanId !== undefined) {
       const { operationId, usageScopeId } = JSON.parse(data);
-      if (typeof operationId === "string") this.operationId = operationId;
-      if (isNonEmptyString(usageScopeId)) this.#usageScopeId = usageScopeId;
-      if (typeof operationId !== "string" || !isNonEmptyString(usageScopeId))
+      const hasOperation = typeof operationId === "string";
+      const hasScope = isNonEmptyString(usageScopeId);
+      if (hasOperation) this.operationId = operationId;
+      if (hasScope) this.#usageScopeId = usageScopeId;
+      if (!hasOperation || !hasScope)
         throw new Error("Invalid scan telemetry binding.");
       return;
     }
@@ -249,7 +252,7 @@ export class OperationTelemetry {
       await link(temporary, path);
       return null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (nodeErrorCode(error) !== "EEXIST") throw error;
       return await readFile(path, "utf8");
     } finally {
       await unlink(temporary);
@@ -420,12 +423,7 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
   const directory = join(stateDirectory, "telemetry");
   const events: OperationTelemetryEvent[] = [];
   let parseFailures = 0;
-  const names = await readdir(directory).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return [];
-      throw error;
-    },
-  );
+  const names = (await readdir(directory).catch(nullIfMissingFile)) ?? [];
   for (const name of names.filter((name) => name.endsWith(".jsonl")).sort()) {
     for (const line of (await readFile(join(directory, name), "utf8")).split(
       "\n",

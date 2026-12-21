@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Finding } from "../src/models.js";
+import type { CompletionBinding } from "../src/scan-finalization.js";
 import {
   importPluginSource,
   importSource,
@@ -250,7 +251,7 @@ test(
         revision: "b".repeat(40),
       },
       scope: { includePaths: ["src"], excludePaths: ["src/deps"] },
-    };
+    } satisfies CompletionBinding;
     {
       const path = join(directory, "findings.json");
       const rows = ["outside.js/child", "src/app.js", "src/deps/v.js"].map(
@@ -325,7 +326,7 @@ const stopped = {
       revision: "b".repeat(40),
     },
     scope: { includePaths: ["."], excludePaths: [] },
-  },
+  } satisfies CompletionBinding,
 };
 
 async function draftFindings(directory: string, rows: unknown[]) {
@@ -383,6 +384,7 @@ test("draft repair errors identify the original finding and nested location", as
   for (const [invalid, message] of [
     [null, /findings\[1\]: expected an object/],
     [first, /findings\[1\]: Duplicate occurrence identity/],
+    [{ ...second, identity: undefined }, /findings\[1\]\.identity/],
     [
       { ...second, remediation: undefined },
       /"path":\s*\[\s*1,\s*"remediation"\s*\]/,
@@ -543,6 +545,26 @@ test("stopped scans prefer stronger duplicates without losing the original obser
       ),
     );
   }
+});
+
+test("recovered legacy reviews assign stable IDs to unnamed pending work", async (t) => {
+  const { directory } = await fixture(t, true);
+  const path = join(directory, "coverage.json");
+  const coverage = JSON.parse(await readFile(path, "utf8"));
+  const pending = { reason: "Discovery timed out." };
+  coverage.deferred = [pending];
+  await writeFile(path, JSON.stringify(coverage));
+  const recover = async () =>
+    (await prepareScanFinalization(directory, stopped)).coverage.deferred;
+  const [row] = await recover();
+  assert.match(row.id, /^deferred-[0-9a-f]{16}$/u);
+  assert.deepEqual(await recover(), [{ ...pending, id: row.id }]);
+  coverage.deferred.push({ id: row.id, reason: "An existing task." });
+  await writeFile(path, JSON.stringify(coverage));
+  assert.deepEqual(await recover(), [
+    { ...pending, id: row.id + "-2" },
+    coverage.deferred[1],
+  ]);
 });
 
 test("stopped scans drop unsafe deferred paths and preserve the remaining review", async (t) => {

@@ -145,6 +145,12 @@ export const sessionCases = [
     usage(60, 6, 66),
     { ...parent, threadId: "scan-worker", parentThreadId: "scan-parent" },
   ),
+  scenario(
+    "resumed worker receipts need no paired counters to exclude inherited usage",
+    [32, 33, 34, 35, 36, 33, 25, 38, 39, 25, 41, 42, 25],
+    usage(60, 6, 66),
+    { ...parent, threadId: "scan-worker", parentThreadId: "scan-parent" },
+  ),
   ...variants("native usage only marks receipt gaps inside scan window", [
     ["150-False", [0, 43, 44, 25, 45], receipt],
     ["151-True", [0, 43, 46, 25, 45], warn(receipt, "token_record_incomplete")],
