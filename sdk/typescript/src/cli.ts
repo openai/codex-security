@@ -600,6 +600,8 @@ import {
   ScanSettingsSchema,
   pickScanSettings,
   atOrAboveSeverity,
+  isReportableFinding,
+  type ReportableFinding,
   type FailureSeverity,
   type ResolvedScanSettings,
 } from "./scan-settings.js";
@@ -15296,7 +15298,7 @@ async function executeScan(
   }
   const threshold = arguments_.failureSeverity;
   const findings = result.findings.findings;
-  const actionableFindings = findings.filter(atOrAboveSeverity("low"));
+  const actionableFindings = findings.filter(isReportableFinding);
   const scanData: ScanResultJSON & {
     warnings?: string[];
     validation?: typeof validation;
@@ -15391,7 +15393,7 @@ async function executeScan(
           dependencies.patchEditor ??
           (async (
             target: string,
-            candidates: readonly Finding[],
+            candidates: readonly ReportableFinding[],
             createPullRequest?: boolean,
           ) => {
             const { runPatchTui } = await import("./patch-tui.js");

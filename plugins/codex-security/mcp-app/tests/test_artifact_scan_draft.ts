@@ -583,6 +583,7 @@ test("repeated publication conflicts re-read the winning terminal and never reve
     },
   );
   assert.equal(result.status, "draft_written");
+  assert.equal(result.complete, true);
   assert.equal(attempts, 10);
   assert.deepEqual(await readdir(path.join(f.root, "drafts")), []);
 });
@@ -793,6 +794,7 @@ test("parent publication builds the bound target and retains semantic finding, e
   const published = await f.read();
   assert.deepEqual(result, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     reviewState: published,

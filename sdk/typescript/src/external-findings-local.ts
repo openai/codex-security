@@ -3,7 +3,7 @@ import {
   tenableSourceRepository,
 } from "./tenable-findings.js";
 import { relative, resolve, sep } from "node:path";
-import type { StoreCommand } from "./finding-store.js";
+import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
   semgrepPlatformFindingBinding,
@@ -40,6 +40,7 @@ import {
   cloneImportPreview,
   importSummary,
   reportForJson,
+  sourceSummarySchema,
   snapshotImportOptions,
   snapshotNormalizedFindings,
   snapshotSourceRepositories,
@@ -126,25 +127,43 @@ import {
   normalizeRepository,
 } from "./targets.js";
 
+const identity = z.string().min(1);
+const count = z.int().nonnegative();
+const revision = { id: identity, version: z.int().positive() };
+const source = { provider: identity, sourceKey: identity, createdAt: identity };
+const provenance = z.object({
+  sourceRepositories: z
+    .array(
+      z.object({
+        url: identity,
+        platform: z.enum(["github", "gitlab"]).exactOptional(),
+      }),
+    )
+    .exactOptional(),
+  inspectorProjectMap: z.array(z.tuple([identity, identity])).exactOptional(),
+});
+
+export interface ExternalFindingProvenance extends z.infer<typeof provenance> {}
+
+const storedFinding = z.object({
+  ...revision,
+  ...source,
+  repository: identity,
+  sourceFindingId: identity,
+  // The evidence validator adds defaults. Preserve the exact stored projection.
+  evidence: z.unknown().refine((value): value is ExternalFindingEvidence => {
+    validateExternalEvidence(structuredClone(value), "local");
+    return true;
+  }),
+  assessment: z.object({ state: z.literal("not_assessed") }),
+  updatedAt: identity,
+  provenance: provenance.exactOptional(),
+});
+
 /** A scanner source record, independent of a Codex assessment or completed scan. */
-export interface StoredExternalFinding {
-  id: string;
-  repository: string;
-  provider: string;
-  sourceKey: string;
-  sourceFindingId: string;
-  evidence: ExternalFindingEvidence;
-  assessment: { state: "not_assessed" };
-  version: number;
-  createdAt: string;
-  updatedAt: string;
+export interface StoredExternalFinding extends z.infer<typeof storedFinding> {
   /** Reader context required to publish this version without the original file. */
   provenance?: ExternalFindingProvenance;
-}
-
-export interface ExternalFindingProvenance {
-  sourceRepositories?: ExternalSourceRepository[];
-  inspectorProjectMap?: [string, string][];
 }
 
 type LocalFindingPins =
@@ -170,32 +189,32 @@ export interface SelectedLocalExternalFindings extends Omit<
   findings: StoredExternalFinding[];
 }
 
-export interface StoredExternalImport {
-  importId: string;
-  createdAt: string;
-  provider: string;
-  sourceKey: string;
-  count: number;
-}
+const storedImport = z.object({
+  ...source,
+  importId: identity,
+  count,
+});
+export interface StoredExternalImport extends z.infer<typeof storedImport> {}
 
-export interface LocalFindingReceipt {
-  id: string;
-  version: number;
-  receiptId: string;
-  outcome: "created" | "updated" | "unchanged" | "private_job";
-  cloudFindingId?: string;
-}
+const receipt = z.object({
+  ...revision,
+  receiptId: identity,
+  outcome: z.enum(["created", "updated", "unchanged", "private_job"]),
+  cloudFindingId: identity.exactOptional(),
+});
+export interface LocalFindingReceipt extends z.infer<typeof receipt> {}
 
-interface CloudFindingDestination {
-  cloudApiUrl: string;
-  accountId: string;
-  destinationId: string;
-}
+const destination = z.object({
+  cloudApiUrl: identity,
+  accountId: identity,
+  destinationId: identity,
+});
 
-export interface StoredFindingPublication
-  extends LocalFindingReceipt, CloudFindingDestination {
-  createdAt: string;
-}
+const publication = receipt.extend({
+  ...destination.shape,
+  createdAt: identity,
+});
+export interface StoredFindingPublication extends z.infer<typeof publication> {}
 
 export interface NormalizedLocalImportOptions {
   /** Local checkout or source directory to associate with these records. */
@@ -240,14 +259,18 @@ export interface PreparedLocalExternalImport {
   import(): Promise<LocalExternalImportResult>;
 }
 
+// Older Tenzai previews preserve the original UUID spelling.
+function findingKey(provider: string | undefined, id: string) {
+  return provider === "tenzai" ? id.toLowerCase() : id;
+}
+
 function validateLocalFindings(current: ExternalFindings, selected?: string) {
   checkNativeProvider(current.report?.["format"], selected, "local");
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    // Older Tenzai previews preserve the original UUID spelling.
     const id = finding.source_finding_id;
-    const key = selected === "tenzai" ? id.toLowerCase() : id;
+    const key = findingKey(selected, id);
     if (identities.has(key))
       throw new CodexSecurityError(
         `Duplicate source finding id ${JSON.stringify(id)}.`,
@@ -805,8 +828,7 @@ async function localContext<Mode extends "read" | "import">(
     K extends (Mode extends "import"
       ? "store-external-findings"
       : Exclude<keyof LocalFindingCommands, "store-external-findings">),
-    Input extends LocalFindingCommands[K]["input"],
-  >(command: K, input: Input) {
+  >(command: K, input: LocalFindingCommands[K]) {
     const payload = JSON.stringify({ repository, ...input });
     return async () => {
       const { signal, runWorkbench: execute = runWorkbench } = dependencies;
@@ -819,7 +841,7 @@ async function localContext<Mode extends "read" | "import">(
         );
         roots = await protect([...roots, ...current]);
       }
-      const result = await abortable(() => {
+      return abortable(() => {
         signal?.throwIfAborted();
         return execute(
           { ...options, protectedRoot: roots },
@@ -827,7 +849,6 @@ async function localContext<Mode extends "read" | "import">(
           payload,
         );
       }, signal);
-      return result as LocalFindingCommands<Input>[K]["output"];
     };
   }
   return { repository, selectedPath: path, options, prepare };
@@ -1734,7 +1755,26 @@ function preparedLocalStorage(
           counts: { created: 0, updated: 0, unchanged: 0 },
         };
       }
-      const { importId, findings, counts } = await store();
+      const { importId, findings, counts } = storeReply.parse(await store());
+      checkRows(findings, repository);
+      if (
+        findings.length !== current.findings.length ||
+        counts.created + counts.updated + counts.unchanged !==
+          findings.length ||
+        findings.some((row, index) => {
+          const id = current.findings[index]?.source_finding_id;
+          return (
+            id === undefined ||
+            row.provider !== provider ||
+            row.sourceKey !== sourceKey ||
+            findingKey(provider, row.sourceFindingId) !==
+              findingKey(provider, id)
+          );
+        })
+      )
+        throw new CodexSecurityError(
+          "Workbench did not acknowledge the imported findings.",
+        );
       return { ...summary, importId, findings, counts };
     },
   };
@@ -1755,13 +1795,16 @@ export async function readLocalExternalFindings(
   dependencies.signal?.throwIfAborted();
   const { id } = selection;
   if (id !== undefined) requireIdentity(id, "Finding id");
-  const { selectedPath, prepare } = await localContext(
+  const { repository, selectedPath, prepare } = await localContext(
     selection.repository,
     dependencies,
     "read",
   );
   const read = prepare("read-external-findings", { id });
-  const { findings } = await read();
+  const { findings } = readReply.parse(await read());
+  checkRows(findings, repository);
+  if (id !== undefined && findings.some((row) => row.id !== id))
+    throw invalidSelection();
   return { repository: selectedPath, findings };
 }
 
@@ -1780,9 +1823,26 @@ export async function selectLocalExternalFindings(
     throw new CodexSecurityError(
       "Select one import ID or a list of versioned findings.",
     );
-  const { prepare } = await localContext(repository, dependencies, "read");
-  const read = prepare("read-external-findings", pins);
-  return read();
+  const context = await localContext(repository, dependencies, "read");
+  const read = context.prepare("read-external-findings", pins);
+  const selected = selectionReply.parse(await read());
+  checkRows(selected.findings, context.repository);
+  validateSourceRecords(selected, "reader");
+  if (pins.findings) {
+    if (
+      selected.findings.length !== pins.findings.length ||
+      pins.findings.some(({ id, version }, index) => {
+        const row = selected.findings[index];
+        return row?.id !== id || row.version !== version;
+      })
+    )
+      throw invalidSelection();
+  } else if (
+    !selected.findings.length &&
+    !(pins.ifCurrent && selected.read === 0)
+  )
+    throw invalidSelection();
+  return selected;
 }
 
 /** List this checkout's nonempty imports, most recent first. */
@@ -1792,7 +1852,7 @@ export async function listLocalExternalImports(
 ): Promise<StoredExternalImport[]> {
   const { prepare } = await localContext(repository, dependencies, "read");
   const list = prepare("list-external-imports", {});
-  return (await list()).imports;
+  return importsReply.parse(await list()).imports;
 }
 
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
@@ -1803,7 +1863,7 @@ export async function recordExternalFindingPublications(
   const { repository, ...receipt } = input;
   const { prepare } = await localContext(repository, dependencies, "read");
   const record = prepare("record-external-finding-publications", receipt);
-  await record();
+  recordedReply.parse(await record());
 }
 
 /** Read the destination and receipt for each acknowledged finding version. */
@@ -1813,43 +1873,50 @@ export async function listLocalFindingPublications(
 ): Promise<StoredFindingPublication[]> {
   const { prepare } = await localContext(repository, dependencies, "read");
   const list = prepare("list-external-finding-publications", { id });
-  return (await list()).publications;
+  const { publications } = publicationsReply.parse(await list());
+  if (id !== undefined && publications.some((row) => row.id !== id))
+    throw invalidSelection();
+  return publications;
 }
 
-type PublicationReceipts = CloudFindingDestination & {
+type PublicationReceipts = z.infer<typeof destination> & {
   entries: LocalFindingReceipt[];
 };
 
-// Only pinned reads include the selection summary and any stored reader provenance.
-type FindingRows = { findings: Omit<StoredExternalFinding, "provenance">[] };
-type FindingRead =
-  | { id?: string; importId?: never; findings?: never }
-  | (LocalFindingPins & { id?: never });
+const readReply = z.object({ findings: z.array(storedFinding) });
+const selectionReply = sourceSummarySchema.extend(readReply.shape);
+const storeReply = readReply.extend({
+  importId: identity,
+  counts: z.object({ created: count, updated: count, unchanged: count }),
+});
+const importsReply = z.object({ imports: z.array(storedImport) });
+const publicationsReply = z.object({ publications: z.array(publication) });
+const recordedReply = z.object({ recorded: count });
 
-type LocalFindingCommands<Selection = FindingRead> = {
-  "read-external-findings": StoreCommand<
-    FindingRead,
-    Selection extends LocalFindingPins
-      ? SelectedLocalExternalFindings
-      : FindingRows
-  >;
-  "store-external-findings": StoreCommand<
-    ExternalFindings &
-      Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
-        provenance: ExternalFindingProvenance;
-      },
-    FindingRows & Pick<LocalExternalImportResult, "importId" | "counts">
-  >;
-  "list-external-imports": StoreCommand<
-    Record<string, never>,
-    { imports: StoredExternalImport[] }
-  >;
-  "record-external-finding-publications": StoreCommand<
-    PublicationReceipts,
-    { recorded: number }
-  >;
-  "list-external-finding-publications": StoreCommand<
-    { id?: string },
-    { publications: StoredFindingPublication[] }
-  >;
+function invalidSelection() {
+  return new CodexSecurityError(
+    "Workbench returned findings outside the requested selection.",
+  );
+}
+
+function checkRows(rows: StoredExternalFinding[], repository: string) {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.repository !== repository || ids.has(row.id))
+      throw invalidSelection();
+    ids.add(row.id);
+  }
+}
+
+type LocalFindingCommands = {
+  "read-external-findings":
+    | { id?: string; importId?: never; findings?: never }
+    | (LocalFindingPins & { id?: never });
+  "store-external-findings": ExternalFindings &
+    Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
+      provenance: ExternalFindingProvenance;
+    };
+  "list-external-imports": Record<string, never>;
+  "record-external-finding-publications": PublicationReceipts;
+  "list-external-finding-publications": { id?: string };
 };
