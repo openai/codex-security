@@ -28,10 +28,9 @@ import {
 } from "./runtime.js";
 import { canonicalJson } from "./record.js";
 import { notify } from "./value.js";
-import { VERSION } from "./version.js";
+import { CLI_NAME, VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
-const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = \"file\" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run 'codex-security login', then retry.";
+const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
 
 const cloudTokens = z.object({
   access_token: z.string().trim().min(1),

@@ -77,6 +77,7 @@
 - preserve explicit login, telemetry and feature settings on replay ([#4114](https://github.com/openai/codex-security/pull/4114))
 - reject partial patch selections for explicit finding IDs ([#4109](https://github.com/openai/codex-security/pull/4109))
 - limit latest to this worktree for publication and provider validation ([#4110](https://github.com/openai/codex-security/pull/4110))
+- support parallel Daybreak npm releases ([#4002](https://github.com/openai/codex-security/pull/4002))
 
 </details>
 
