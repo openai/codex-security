@@ -9454,10 +9454,7 @@ export async function main(
     }
     let lastPositionalIndex = -1;
     let packageSeen = false;
-    const publicationValues =
-      command === "publish" || commandPath === "import sonar"
-        ? new Map<string, string>()
-        : undefined;
+    const scalarValues = new Map<string, string>();
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -9496,7 +9493,13 @@ export async function main(
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
       }
-      if (publicationValues && field) {
+      if (
+        field &&
+        (command === "publish" ||
+          commandPath === "import sonar" ||
+          positiveOption === "--scan" ||
+          EXECUTION_FLAGS.has(positiveOption))
+      ) {
         if (negated && !isBoolean)
           return `${positiveOption} cannot be negated.`;
         if (!(field instanceof z.ZodArray)) {
@@ -9506,11 +9509,11 @@ export async function main(
               : isBoolean
                 ? String(!negated)
                 : argv[index + 1];
-          const previous = publicationValues.get(positiveOption);
+          const previous = scalarValues.get(positiveOption);
           if (previous !== undefined && previous !== supplied)
             return `Conflicting values for ${positiveOption}.`;
           if (supplied !== undefined)
-            publicationValues.set(positiveOption, supplied);
+            scalarValues.set(positiveOption, supplied);
         }
       }
       if (
