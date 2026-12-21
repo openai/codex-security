@@ -23,6 +23,63 @@ const tokens = {
   cache_write_tokens: 1,
 };
 
+const writeReceipt = (
+  receipts: string,
+  usage: object,
+  attemptId = "attempt",
+  observedAt = end,
+) =>
+  writeFile(
+    join(receipts, attemptId + ".json"),
+    JSON.stringify({
+      scanId: id,
+      kind: "discovery",
+      schemaVersion: 1,
+      attemptId,
+      threadId: "child",
+      source: "codex_sdk",
+      usageScope: "thread_cumulative",
+      startedAt: begin,
+      observedAt,
+      usage,
+    }),
+  );
+
+test("attempt names do not decide between partial worker cache counts", async (t) => {
+  const { usageReceipts } = await importSource(
+    "src/workbench/usage-receipts.ts",
+  );
+  const { timestamp } = await importSource("src/workbench/usage-values.ts");
+  const dirs = createTemporaryDirectories(true);
+  t.after(() => dirs.cleanup());
+  const state = await dirs.create("worker-usage-");
+  const files = join(state, "codex-home", "worker-usage", id);
+  await mkdir(files, { recursive: true });
+  // The final reading repeats the first with a weaker write minimum.
+  // The intermediate correction to the read count is newer than the first.
+  for (const names of ["abc", "cab"]) {
+    for (let i = 0; i < 3; i++)
+      await writeReceipt(
+        files,
+        {
+          ...tokens,
+          cached_input_tokens: i === 1 ? 1 : 0,
+          cache_write_tokens: i === 0 ? 2 : 0,
+          cache_write_input_tokens_reported: false,
+        },
+        names[i],
+        `2026-05-01T00:00:01.${i}Z`,
+      );
+    const { receipts } = usageReceipts(
+      state,
+      { id, mode: "deep", warnings: new Set() },
+      timestamp(begin),
+      timestamp(end),
+    );
+    assert.equal(receipts.get("child").tokens.cachedInputTokens, 1);
+  }
+});
+
 const usageTimes = {
   window: { startedAt: "2026-05-01T00:00:00.100001+00:00", endedAt: end },
   observedAt: end,
@@ -268,22 +325,7 @@ test(
     ]);
     await unlink(parent);
     await mkdir(receipts, { recursive: true });
-    const receipt = (usage: typeof tokens) =>
-      writeFile(
-        join(receipts, "attempt.json"),
-        JSON.stringify({
-          scanId: id,
-          kind: "discovery",
-          schemaVersion: 1,
-          attemptId: "attempt",
-          threadId: "child",
-          source: "codex_sdk",
-          usageScope: "thread_cumulative",
-          startedAt: begin,
-          observedAt: end,
-          usage,
-        }),
-      );
+    const receipt = (usage: typeof tokens) => writeReceipt(receipts, usage);
     // Three other threads contribute five tokens each. Overflow can occur
     // within the worker subtotal or only after adding the parent threads.
     const largeReceipt = (total_tokens: number) =>

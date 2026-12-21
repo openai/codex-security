@@ -18,6 +18,14 @@ security plugin, and TypeScript declarations, and uses ES modules.
 The [CLI reference](cli.md), [findings guide](findings-service.md), and
 [online documentation](https://learn.chatgpt.com/docs/security) include more examples.
 
+For releases published under both names, `@openai/daybreak` provides the
+same SDK exports, including `CodexSecurity`, `/server` and the schema paths.
+Existing `@openai/codex-security` imports remain supported. To switch, use
+the matching version, change your dependency and imports together, update
+local schema references and regenerate the lockfile. Use one package name
+across libraries that exchange SDK instances or check errors with `instanceof`.
+Each installation has its own class identities.
+
 Before version `1.0.0`, minor releases may change the public API.
 
 ## Install
@@ -209,6 +217,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `dependencySources`                         | External directories to read for matching locked releases.                     |
 | `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
@@ -350,6 +359,14 @@ cites submitted text. Both provenance and record freshness can omit `validatedAt
 
 Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
 Custom providers implement `validate()` and optionally `validateBatch()`.
+Return a disposition, a nonblank report, and provider provenance for each finding.
+When the finding has an `occurrenceId`, any supplied `record.itemId` must match it.
+Return batch assessments in input order. The SDK passes copies of findings to
+the provider and validates copies of its replies. Findings and replies,
+including extension fields, must support `structuredClone()`. The context's
+abort signal stays live. A malformed or uncopyable reply is deferred
+individually. If any input cannot be copied, the SDK skips that provider call.
+If a batch returns the wrong number of replies, the SDK defers the entire batch.
 External registry discovery is unsupported. Other public types include
 `ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
 `ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
@@ -554,9 +571,16 @@ using the file-only handoff can first surface findings when the SDK seals its
 result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
 to read from a saved cursor.
 
-Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
-subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
-totals. `onUsageObservation` reports the native token measurement time
+Use `onProgress` for scan progress. File counts describe the scan scope and
+progress reported by workers. The optional `reviewItems` counts come from
+saved workbench checkpoints. A file can require multiple reviews. On a
+failed or canceled local Standard scan with default validation, use
+`scans show SCAN_ID` to see the last phase reported directly by the primary
+model when available.
+
+Use `onMeasurement` for observed token/cost subtotals, coverage, and
+collection time. `onCost` and `onUsage` report complete totals.
+`onUsageObservation` reports the native token measurement time
 (`tokensUpdatedAt`) and account-wide allowance readings (`accountRateLimits`).
 Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
@@ -1141,6 +1165,12 @@ Resume and rerun keep the original scan's effective policy when reloading a
 file profile. If a saved scan contains conflicting policies, start a new scan
 with an explicit `approval_policy`.
 Host and network restrictions still apply.
+
+Deep Scan workers use a separate read-only profile. They prefer `never` and
+can use `on-request` with the `user` reviewer when required. Non-interactive
+Codex denies user approval requests. If policy blocks both options, Deep Scan
+stops before launching the worker. Try a Standard scan or ask your
+administrator to review the approval settings.
 
 Repository contents, model output, and imported artifacts do not authorize
 access to other targets, disclosure of credentials, or writes outside approved

@@ -5,7 +5,9 @@ description: Import scanner findings into the local workbench, publish stored ve
 
 # Publish external findings
 
-Use this workflow for third-party scanner evidence. For “publish these findings,” start with the local workbench. For “import,” acquire the requested records and store them locally. For “import and publish,” publish the selection returned by the import. Use the “Import external findings” section of `docs/sdk.md` in the installed `@openai/codex-security` package. For a global npm install, its directory is `$(npm root --global)/@openai/codex-security`. Run SDK snippets from that trusted directory with absolute paths to the checkout and reports.
+Use this workflow for third-party scanner evidence. For “publish these findings,” start with the local workbench. For “import,” acquire the requested records and store them locally. For “import and publish,” publish the selection returned by the import.
+
+Use the CLI and SDK from the same trusted installation outside the checkout. For Daybreak, use `daybreak` for every `codex-security` command in this skill and its references, and import from `@openai/daybreak` in SDK examples. For a global npm install, find `@openai/codex-security` or `@openai/daybreak` under `npm root --global`. Read “Import external findings” in that package’s `docs/sdk.md` and run SDK snippets from the package directory with absolute paths to the checkout and reports.
 
 ## Validate saved Codex findings
 

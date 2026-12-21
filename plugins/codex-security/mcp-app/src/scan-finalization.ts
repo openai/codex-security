@@ -46,6 +46,7 @@ import {
   scanProvenance,
   trackingReviewState,
 } from "./sealed-contract";
+import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
@@ -59,8 +60,9 @@ export type FindingScope =
   | ReadonlySet<string>;
 export interface FinalizationOptions {
   expectedCoverageMode?: string;
-  completionBinding?: Record<string, unknown>;
+  completionBinding?: CompletionBinding;
   recoverUnsealed?: boolean;
+  requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
@@ -71,15 +73,22 @@ export type PreparedScanFinalization = NonNullable<
   Awaited<ReturnType<typeof prepareScanFinalization>>
 >;
 
-type Binding = {
-  scanId: string;
+export type CompletionBinding = Pick<
+  Scan,
+  "startedAt" | "completedAt" | "producer" | "scope"
+> & {
+  scanId: Scan["id"];
   status?: Scan["status"];
-  producer: Scan["producer"];
-  startedAt: string;
-  completedAt: string;
   allowedTargetKinds: Scan["target"]["kind"][];
-  target: Partial<Scan["target"]>;
-  scope: Scan["scope"];
+  target: Pick<
+    Scan["target"],
+    | "targetId"
+    | "displayName"
+    | "revision"
+    | "baseRevision"
+    | "headRevision"
+    | "snapshotDigest"
+  >;
   coverageMode: CoverageDocument["mode"];
 };
 
@@ -88,7 +97,7 @@ const findingsFile = "findings.json";
 const coverageFile = "coverage.json";
 const portfolio = "hardening/hardening.md";
 
-function populateManifest(manifest: ScanManifest, binding?: Binding) {
+function populateManifest(manifest: ScanManifest, binding?: CompletionBinding) {
   manifest.documentType = "codex-security.scan-manifest";
   manifest.schemaVersion = "1.0";
   const scan = manifest.scan;
@@ -138,7 +147,7 @@ function populateManifest(manifest: ScanManifest, binding?: Binding) {
 function verifyBinding(
   scan: Scan,
   coverage: CoverageDocument,
-  binding: Binding,
+  binding: CompletionBinding,
 ) {
   const expected = {
     id: binding.scanId,
@@ -172,7 +181,7 @@ function populateArtifactEnvelope(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   findings.documentType = "codex-security.findings";
   findings.schemaVersion = "1.0";
@@ -191,10 +200,9 @@ export function bindScanDraft(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  completionBinding: Record<string, unknown>,
+  binding: CompletionBinding,
 ) {
   const { scan } = manifest;
-  const binding = completionBinding as Binding;
   if (manifestIsSealed(scan) || !Array.isArray(findings.findings))
     throw new SealedContractError(
       "Expected an unsealed manifest and a findings array.",
@@ -224,7 +232,7 @@ function populateDocuments(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   delete coverage.completeness;
   populateArtifactEnvelope(scan, findings, coverage, binding);
@@ -263,6 +271,10 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
         const { findingId, occurrenceId, fingerprints, ...authored } = finding;
         parseCurrentFindings([authored], index);
       }
+      if (!isRecord(finding.identity))
+        throw new SealedContractError(
+          `findings[${index}].identity: expected an object with an anchor.`,
+        );
       Object.assign(
         finding,
         deriveFindingIdentity(
@@ -290,6 +302,29 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
 
 function available(root: Reader, path: string) {
   return root.hasFile(portableRelativePath(path, "scan file"));
+}
+
+// The chain verdict covers the advisories the reviewer received. Lookup
+// failures need their own warning, even when no chain applies.
+async function dependencyWarning(reader: Reader) {
+  const name = "dependency-review/index.json";
+  const unavailable =
+    "Dependency advisory coverage is incomplete. The review index was unavailable.";
+  try {
+    const bytes = await reader.openFile(name)?.readAndClose();
+    const summary = bytes && asRecord(parseContractJson(bytes));
+    if (!summary) return unavailable;
+    if (
+      !Array.isArray(summary.index) ||
+      summary.error ||
+      (Array.isArray(summary.warnings) && summary.warnings.length) ||
+      (Array.isArray(summary.missing) && summary.missing.length) ||
+      summary.inconclusive
+    )
+      return `Dependency advisory coverage is incomplete. See ${name} for details.`;
+  } catch {
+    return unavailable;
+  }
 }
 
 function supplementary(scan: Scan, coverage: CoverageDocument) {
@@ -366,7 +401,7 @@ export async function prepareScanFinalization(
       throw new SealedContractError("manifest.scan: expected an object.");
     const wasSealed = manifestIsSealed(scan);
     if (wasSealed && draft) return;
-    const binding = options.completionBinding as Binding | undefined;
+    const binding = options.completionBinding;
     if (!wasSealed) {
       if (
         !draft &&
@@ -510,6 +545,17 @@ export async function prepareScanFinalization(
     findings.findings = selected;
     if (!wasSealed) {
       const refs = supplementary(scan, coverage);
+      if (options.requireDependencyChainReview) {
+        scan.extensions = {
+          ...asRecord(scan.extensions),
+          dependencyChainReview: requireDependencyChainReview(coverage),
+        };
+        const gap = await dependencyWarning(reader);
+        if (gap) {
+          warnings.push(gap);
+          (scan.scope.limitations ??= []).push(gap);
+        }
+      }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [
         record(findingsFile, findings),
@@ -772,12 +818,13 @@ export async function writePreparedScanFinalization(
 }
 
 export async function projectSavedModel(
-  scanDir: string,
+  source: string | readonly [string, string, string],
   signal?: AbortSignal,
   schemaDirectory?: string,
 ): Promise<string> {
   try {
     signal?.throwIfAborted();
+    const scanDir = typeof source === "string" ? source : source[0];
     const model = await readThreatModelExport(
       scanDir,
       signal,
@@ -785,6 +832,19 @@ export async function projectSavedModel(
       undefined,
       schemaDirectory,
     );
+    // A policy draft is bound before the model turn. A valid manifest in a
+    // replacement directory must never authorize publication there.
+    const { dev, ino } = model.scanIdentity;
+    const identity = [
+      resolve(scanDir),
+      String(BigInt.asUintN(64, dev)),
+      String(BigInt.asUintN(64, ino)),
+    ] as const;
+    if (
+      typeof source !== "string" &&
+      (source[1] !== identity[1] || source[2] !== identity[2])
+    )
+      throw new Error("Policy output directory changed during generation.");
     const name = "threatmodel.md";
     const output = lstatSync(join(scanDir, name), {
       bigint: true,
@@ -793,17 +853,7 @@ export async function projectSavedModel(
     if (await isSealedExport(scanDir, name, output, signal, model.unsealed))
       return "";
     signal?.throwIfAborted();
-    const { dev, ino } = model.scanIdentity;
-    await restoreScanArtifact(
-      [
-        resolve(scanDir),
-        String(BigInt.asUintN(64, dev)),
-        String(BigInt.asUintN(64, ino)),
-      ],
-      name,
-      model.contents,
-      true,
-    );
+    await restoreScanArtifact(identity, name, model.contents, true);
     return "";
   } catch (error) {
     signal?.throwIfAborted();

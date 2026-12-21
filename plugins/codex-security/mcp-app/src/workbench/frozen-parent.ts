@@ -8,7 +8,7 @@ import {
   readCompletionFile,
   readCompletionArtifact,
   type CompletionScan,
-  type workbenchCompletionBinding,
+  type CompletionBinding,
 } from "./completion-binding";
 import { completionDocument, simpleParent } from "./completion-parent";
 
@@ -21,26 +21,24 @@ export type CheckpointSelection = {
   pendingSnapshots?: ReadonlyMap<string, Buffer>;
 };
 
+function isRecordOf<T>(
+  input: unknown,
+  valid: (value: unknown) => value is T,
+): input is Record<string, T> {
+  return isRecord(input) && Object.values(input).every(valid);
+}
+
 export function frozenInputs(
   sources: unknown,
   heads: unknown,
 ): CheckpointSelection {
-  if (
-    !isRecord(sources) ||
-    !Object.values(sources).every((value) => typeof value === "string")
-  )
+  if (!isRecordOf(sources, (value) => typeof value === "string"))
     throw new Error("Invalid saved source digest.");
   if (
-    !isRecord(heads) ||
-    !Object.values(heads).every(
-      (value) => value === null || typeof value === "string",
-    )
+    !isRecordOf(heads, (value) => value === null || typeof value === "string")
   )
     throw new Error("Invalid saved checkpoint head.");
-  return {
-    frozenSourceDigests: sources as Record<string, string>,
-    checkpointHeads: heads as Record<string, string | null>,
-  };
+  return { frozenSourceDigests: sources, checkpointHeads: heads };
 }
 
 export function retainedEvidence(scan: CompletionScan) {
@@ -211,9 +209,7 @@ export function publishedSelection(scan: CompletionScan) {
   return body;
 }
 
-export function retainedTarget(
-  binding: ReturnType<typeof workbenchCompletionBinding>,
-) {
+export function retainedTarget(binding: CompletionBinding) {
   const target = binding.target;
   const kind =
     binding.allowedTargetKinds[0] === "git_worktree" &&

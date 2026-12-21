@@ -307,9 +307,21 @@ test("a package description reaches the investigator without an advisory lookup"
     "CVE-2099-0001 may expose the session key during decoding.";
   let issue: unknown;
   const result = await run(
-    ["validate", "--package", "npm:sample", description, "--json"],
+    [
+      "validate",
+      "--package",
+      "npm:sample",
+      description,
+      "--model",
+      "gpt-test",
+      "--json",
+    ],
     (...args) => {
-      issue ??= promptPacket(args[3] ?? args[1]!.appServer!.prompt).issue;
+      const output = args[1]!;
+      if (output.appServer)
+        expect(output.appServer.cyberAccessProgram).toBe("auto");
+      else expect(output.autoValidationModel).toBe("gpt-test");
+      issue ??= promptPacket(args[3] ?? output.appServer!.prompt).issue;
       return answer(...args);
     },
   );

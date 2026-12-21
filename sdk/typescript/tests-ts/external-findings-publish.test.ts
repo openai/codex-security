@@ -273,12 +273,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   );
   const parsed = await readVendorFindings(f.file);
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
@@ -930,6 +927,53 @@ test("normalized imports reject inconsistent counts and exclusion positions befo
       prepareNormalizedExternalPublication(selection, options, deps),
     ).rejects.toThrow(error);
   }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized imports check the serialized report and exclusions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const valid = selectedRows(localFinding());
+  const exclusion = {
+    position: 2,
+    source_finding_id: null,
+    reason: "Excluded",
+  };
+  for (const [fields, message] of [
+    [{ report: 42 }, "Report metadata"],
+    [{ excluded: [{ ...exclusion, reason: 42 }] }, "reason"],
+    [
+      { excluded: [{ ...exclusion, source_finding_id: false }] },
+      "source_finding_id",
+    ],
+    [{ excluded: "" }, "excluded"],
+  ] as const) {
+    const selection = {
+      ...valid,
+      toJSON: () => ({ ...valid, read: 2, ...fields }),
+    };
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(message);
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(message);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized Cloud publication requires a Cloud provider before authentication", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      {
+        ...options,
+        // @ts-expect-error A JavaScript caller can supply an unsupported provider.
+        provider: "invalid",
+      },
+      deps,
+    ),
+  ).rejects.toThrow("Unsupported Cloud import provider");
   expect(deps.credentials).not.toHaveBeenCalled();
 });
 
@@ -1905,7 +1949,7 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   const { semgrepPlatformScope, ...normalized } =
     normalizeSemgrepPlatformFindings(report, {}, "cloud");
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!, {
+  Object.assign(sarif.runs[0], {
     versionControlProvenance: [{ repositoryUri: url, branch: "other" }],
   });
   const findings = normalized.findings.concat(
@@ -1986,7 +2030,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   ).toBeUndefined();
   const other = "https://scm.example.test/Other/Project";
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, { versionControlProvenance: [{ repositoryUri: other }] });
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
@@ -3807,6 +3851,20 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
+test("a saved severity string cannot admit findings by substring", async () => {
+  const f = await fixture();
+  await f.loseResponse(await f.prepareFile());
+  const path = await f.pendingPath();
+  const bytes = JSON.stringify({
+    ...JSON.parse(await readFile(path, "utf8")),
+    repositorySeverities: "not-high",
+  });
+  await writeFile(path, bytes);
+  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
+  expect(await readFile(path, "utf8")).toBe(bytes);
+  expect(f.posts).toHaveLength(1);
+});
+
 test("lock cancellation does not report a saved receipt for another request", async () => {
   const f = await fixture();
   await f.failReadback(await f.prepareFile());
@@ -4943,6 +5001,79 @@ test("publication requires an affirmative confirmation to write findings", async
   expect(headless.stderr.text()).toContain("needs confirmation");
   expect(f.posts).toHaveLength(0);
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
+});
+
+test.each(["repository", "private"])(
+  "a prepared %s publication keeps its account and selection through a retry",
+  async (transport) => {
+    const { f, deps, inbox } = await privateUploadFixture([], "wiz");
+    if (transport === "repository") {
+      delete f.state.catalogHeaders[privateProvidersHeader];
+      f.state.brokenReadback = true;
+    }
+    const input = {
+      read: 2,
+      findings: [localFinding()],
+      excluded: [
+        { position: 2, source_finding_id: null, reason: "Unsupported row" },
+      ],
+      report: { scanner: "example" },
+    };
+    const credentials = {
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    };
+    const prepared = await prepareNormalizedExternalPublication(
+      input,
+      options,
+      {
+        ...deps,
+        credentials: async () => credentials,
+        onProgress({ phase }) {
+          if (phase === "uploading") {
+            credentials.account_id = "another-account";
+            credentials.access_token = "another-token";
+          }
+        },
+      },
+    );
+    expect(prepared.preview.accountId).toBe(f.state.accountId);
+    const failure = await publicationFailure(prepared);
+    expect(failure.message).toContain(
+      transport === "repository"
+        ? "Readback unavailable"
+        : "Interrupted private upload",
+    );
+    failure.result.excluded.length = 0;
+    failure.result.report!["scanner"] = "changed";
+    f.state.brokenReadback = false;
+    inbox.recoverUpload = true;
+    expect(await prepared.publish()).toMatchObject({
+      status: "partial",
+      excluded: input.excluded,
+      report: input.report,
+    });
+  },
+);
+
+test("invalid supplied credentials fail before discovery without reflecting their contents", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        ...deps,
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: " ",
+        }),
+      },
+    ),
+  ).rejects.toMatchObject({
+    message: "Cloud publication requires an access token and account ID.",
+  });
+  expect(deps.fetch).not.toHaveBeenCalled();
 });
 
 test("normalized SDK publication preserves caller evidence and exclusion accounting", async () => {
@@ -6156,8 +6287,7 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
-  const input = opengrepJson();
-  input.results = [];
+  const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
   await expect(
     f.prepareFile({
@@ -6165,7 +6295,7 @@ test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading"
       provider: "opengrep",
       sourceRepositoryUrl: "https://github.com/example/project",
     }),
-  ).rejects.toThrow(input.errors[0]!.message);
+  ).rejects.toThrow(input.errors[0].message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6229,11 +6359,12 @@ test("Semgrep native percent paths retain CE records through JSON-to-SARIF publi
 });
 
 test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input: any = semgrepSarif();
-  const run = input.runs[0];
+  const input = semgrepSarif();
+  const run = Object.assign(input.runs[0], {
+    originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
+  });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  run.originalUriBaseIds = { ROOT: { uri: "file:///outside/" } };
   const f = await fixture(input);
   const settings = {
     ...options,

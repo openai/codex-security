@@ -63,10 +63,10 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
 
 /** Stored findings may have only their retained native rows, without a report header. */
 export function tenableSourceRepository(
+  target: ExternalImportTarget,
   input: Pick<ExternalFindings, "findings" | "report">,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
-  target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
   const header =
     input.report ??

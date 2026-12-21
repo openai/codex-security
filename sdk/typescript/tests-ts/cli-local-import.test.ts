@@ -125,6 +125,10 @@ test.each([
 test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
   const f = await fixture("modelscan");
   const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  await f.write({ summary: modelscan.summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("total_scanned or scanned_files"),
+  });
   const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
   await f.write({ summary, issues: [], errors: [] });
   expect(await f.json(args, 2)).toMatchObject({

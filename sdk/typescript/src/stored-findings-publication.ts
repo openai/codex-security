@@ -3,7 +3,7 @@ import {
   crowdstrikeGitScan,
 } from "./crowdstrike-findings.js";
 import { isDeepStrictEqual } from "node:util";
-import cloudSchema from "../schemas/external-findings.schema.json" with { type: "json" };
+import { isCloudImportProvider } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
 import {
@@ -62,12 +62,6 @@ function reference({
   sourceFindingId,
 }: StoredExternalFinding): Reference {
   return { id, version, provider, sourceKey, sourceFindingId };
-}
-
-function cloudProvider(provider: string): provider is Provider {
-  return cloudSchema.$defs.ImportSource.properties.provider.enum.includes(
-    provider,
-  );
 }
 
 function cloudSelection(
@@ -218,7 +212,7 @@ export async function prepareStoredFindingsPublication(
   );
   for (const rows of bySource.values()) {
     const { provider, sourceKey, repository } = rows[0]!;
-    if (!cloudProvider(provider)) {
+    if (!isCloudImportProvider(provider)) {
       const reason = `The Cloud import contract does not support provider ${JSON.stringify(provider)}.`;
       for (const row of rows) excluded.push({ ...reference(row), reason });
       continue;
