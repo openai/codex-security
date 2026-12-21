@@ -12,7 +12,7 @@ import {
   realpath,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, posix, relative, sep } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { zipSync } from "fflate";
 import Papa from "papaparse";
 import type { CoverageDocument } from "../../src/models.js";
@@ -24,8 +24,7 @@ import {
   type NormalizedTarget,
 } from "../../src/targets.js";
 import { scanRequestDigest } from "../../src/finding-workflow.js";
-import { runWorkbench } from "../../src/runtime.js";
-import { loadContract } from "../../src/contract.js";
+import { expectedCoverageMode, loadContract } from "../../src/contract.js";
 import { workbenchCommand } from "./workbench-command.js";
 import { fakeResult } from "../cli-fixtures.js";
 import { createApiTestFixtures } from "./temporary-directories.js";
@@ -65,10 +64,26 @@ export function commit(path: string) {
     "-c",
     "user.email=multiscan@example.test",
     "commit",
+    "--no-gpg-sign",
     "-qm",
     "snapshot",
   );
   return git(path, "rev-parse", "HEAD");
+}
+
+export function writeRepositoryTask(
+  path: string,
+  id: string,
+  source: Awaited<ReturnType<typeof repository>>,
+  scope?: string,
+) {
+  const row = {
+    id,
+    repository: source.path,
+    revision: source.revision,
+    ...(scope && { scope }),
+  };
+  return writeFile(path, Papa.unparse([row], { newline: "\n" }) + "\n");
 }
 
 export async function customPlugin(
@@ -169,12 +184,7 @@ export async function registeredCampaignResult(
     revision: git(checkout, "rev-parse", "HEAD"),
   };
   manifest.scan.scope = { ...manifest.scan.scope, includePaths, excludePaths };
-  manifest.scan.mode =
-    target.kind === "paths"
-      ? "scoped_path"
-      : scan.mode === "deep"
-        ? "deep_repository"
-        : "repository";
+  manifest.scan.mode = expectedCoverageMode(target, scan.mode ?? "standard");
   if (outcome === "empty") findings.findings = [];
   for (const finding of findings.findings) {
     setFindingIdentity(manifest.scan, finding);
@@ -222,7 +232,6 @@ export async function registeredCampaignResult(
 export function createMultiscanFixtures() {
   const { temporaryDirectory, cleanup: cleanupDirectories } =
     createApiTestFixtures("codex-security-multiscan-");
-  const fixtureRoots = new Set<string>();
   const fixtureInputs = new Map<string, string>();
   const fixtureRequests = new Map<
     string,
@@ -231,6 +240,7 @@ export function createMultiscanFixtures() {
       repository: string;
       revision: string;
       digest: string;
+      mode: MultiscanOptions["mode"];
       maxCostUsd?: number;
       ownerSuggestions?: boolean;
       target: NormalizedTarget;
@@ -241,14 +251,12 @@ export function createMultiscanFixtures() {
   let emptyDatabase: Buffer | undefined;
   async function cleanup() {
     await cleanupDirectories();
-    fixtureRoots.clear();
     fixtureInputs.clear();
     fixtureRequests.clear();
     fixtureState = undefined;
   }
   async function fixture() {
     const root = await temporaryDirectory();
-    fixtureRoots.add(root);
     if (fixtureState === undefined) {
       fixtureState = join(root, "state");
       // Clone the closed, empty workbench after applying the real migrations once.
@@ -257,16 +265,10 @@ export function createMultiscanFixtures() {
         await mkdir(fixtureState, { mode: 0o700 });
         await writeFile(path, emptyDatabase, { mode: 0o600 });
       } else {
-        await runWorkbench(
-          {
-            pluginRoot: PLUGIN_ROOT,
-            environment: {
-              ...process.env,
-              CODEX_SECURITY_STATE_DIR: fixtureState,
-            },
-          },
-          ["database-info"],
-        );
+        await workbenchCommand({
+          ...process.env,
+          CODEX_SECURITY_STATE_DIR: fixtureState,
+        })(["database-info"]);
         emptyDatabase = await readFile(path);
       }
     }
@@ -277,41 +279,38 @@ export function createMultiscanFixtures() {
     };
   }
 
-  async function repositoryFixture(name: string, id = name) {
+  async function repositoryFixture(name: string, id = name, scope?: string) {
     const paths = await fixture();
     const source = await repository(paths.root, name);
-    await writeFile(
-      paths.input,
-      `id,repository,revision\n${id},${source.path},${source.revision}\n`,
-    );
+    await writeRepositoryTask(paths.input, id, source, scope);
     return { paths, source };
   }
 
-  async function fixtureTask(outputDir: string) {
-    const root = [...fixtureRoots].find((root) =>
-      outputDir.startsWith(root + sep),
-    );
-    if (root === undefined) return undefined;
-    const inventory = await readFile(
-      fixtureInputs.get(outputDir) ?? join(root, "repositories.csv"),
-      "utf8",
-    ).catch(() => undefined);
-    if (inventory === undefined) return undefined;
+  async function pinnedRevision(outputDir: string) {
+    const input = fixtureInputs.get(join(outputDir, "../../.."));
+    if (!input) throw new Error("Fixture scan has no inventory.");
     const id = basename(dirname(outputDir)).toLowerCase();
-    return Papa.parse<Record<string, string>>(inventory, {
-      header: true,
-      transformHeader: (header) => header.trim(),
-      skipEmptyLines: true,
-    }).data.find((entry) => entry["id"]?.trim().toLowerCase() === id);
+    const { data } = Papa.parse<Record<string, string>>(
+      await readFile(input, "utf8"),
+      {
+        header: true,
+        transformHeader: (header) => header.trim(),
+        skipEmptyLines: true,
+      },
+    );
+    const task = data.find((row) => row["id"]?.trim().toLowerCase() === id);
+    const revision = task?.["revision"]?.trim().toLowerCase();
+    if (!revision) throw new Error("Fixture scan has no pinned task revision.");
+    return revision;
   }
 
   async function completedScan(
     outputDir: string,
     completeness: "complete" | "partial" | "unknown" = "complete",
-    targetRoot?: string,
   ) {
     const request = fixtureRequests.get(outputDir);
-    targetRoot ??= request?.repository;
+    if (!request) throw new Error("Fixture scan has no registered request.");
+    const { id, repository, revision, target, mode, excludePaths } = request;
     await mkdir(outputDir, { recursive: true, mode: 0o700 });
     await chmod(outputDir, 0o700);
     await copyCompletedScanFixture(outputDir);
@@ -322,53 +321,19 @@ export function createMultiscanFixtures() {
     const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
     const findings = await readJson<ScanResult["findings"]>(findingsPath);
     const coverage = await readJson<CoverageDocument>(coveragePath);
-    if (request) {
-      manifest.scan.id = request.id;
-      findings.scanId = request.id;
-      coverage.scanId = request.id;
-      manifest.scan.scope.excludePaths = coverage.excludePaths =
-        request.excludePaths;
-      if (targetRoot !== undefined) request.repository = targetRoot;
-    }
-    const id = basename(dirname(outputDir));
-    const campaignRoot = dirname(dirname(dirname(outputDir)));
-    const task = await fixtureTask(outputDir);
-    if (task !== undefined) {
-      const checkout = targetRoot ?? join(campaignRoot, "checkouts", id);
-      manifest.scan.target.kind = "git_revision";
-      const digest = sha256(`local-workspace\0${checkout}`);
-      manifest.scan.target.targetId = `target_sha256_${digest}`;
-      manifest.scan.target.displayName = basename(checkout);
-      manifest.scan.target.revision =
-        request?.revision ?? task["revision"]!.trim().toLowerCase();
-      delete manifest.scan.target.snapshotDigest;
-      const scope = task["scope"]?.trim();
-      let normalizedScope = scope ? posix.normalize(scope) : ".";
-      if (scope) {
-        const canonicalScope = await realpath(join(checkout, scope)).catch(
-          () => undefined,
-        );
-        if (canonicalScope !== undefined) {
-          normalizedScope =
-            relative(await realpath(checkout), canonicalScope)
-              .split(sep)
-              .join("/") || ".";
-        }
-      }
-      const scoped = scope || request?.target.kind === "paths";
-      const includePaths =
-        !scope && request?.target.kind === "paths"
-          ? [...request.target.paths]
-          : [normalizedScope];
-      manifest.scan.scope.includePaths = includePaths;
-      coverage.includePaths = includePaths;
-      coverage.mode = scoped
-        ? "scoped_path"
-        : task["mode"]?.trim() === "deep"
-          ? "deep_repository"
-          : "repository";
-      coverage.inventoryStrategy = scoped ? "scoped_path" : "repository";
-    }
+    manifest.scan.id = findings.scanId = coverage.scanId = id;
+    manifest.scan.target = {
+      kind: "git_revision",
+      targetId: `target_sha256_${sha256(`local-workspace\0${repository}`)}`,
+      displayName: basename(repository),
+      revision,
+    };
+    manifest.scan.scope.excludePaths = coverage.excludePaths = excludePaths;
+    manifest.scan.scope.includePaths = coverage.includePaths =
+      target.kind === "paths" ? [...target.paths] : ["."];
+    coverage.mode = expectedCoverageMode(target, mode);
+    coverage.inventoryStrategy =
+      target.kind === "paths" ? "scoped_path" : "repository";
     for (const finding of findings.findings)
       setFindingIdentity(manifest.scan, finding);
     coverage["completeness"] = completeness;
@@ -397,15 +362,12 @@ export function createMultiscanFixtures() {
     revision?: string,
   ): Promise<void> {
     // The coordinator verified this immutable task SHA before calling the producer.
-    revision ??= (await fixtureTask(settings.outputDir!))?.["revision"]
-      ?.trim()
-      .toLowerCase();
-    if (revision === undefined)
-      throw new Error("Fixture scan has no pinned task revision.");
+    revision ??= await pinnedRevision(settings.outputDir!);
     fixtureRequests.set(settings.outputDir!, {
       id: fixtureRequests.get(settings.outputDir!)?.id ?? randomUUID(),
       repository,
       revision,
+      mode: settings.mode ?? "standard",
       digest: scanRequestDigest(config, settings, repository),
       maxCostUsd: settings.maxCostUsd,
       ownerSuggestions: settings.ownerSuggestions,
@@ -420,7 +382,10 @@ export function createMultiscanFixtures() {
     const request = fixtureRequests.get(outputDir);
     if (!request || !fixtureState) return;
     const bytes = await readFile(join(outputDir, "scan-manifest.json")).catch(
-      () => undefined,
+      (error) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
     );
     let manifest: ScanResult["manifest"] | undefined;
     try {
@@ -429,46 +394,43 @@ export function createMultiscanFixtures() {
       return;
     }
     if (manifest && manifest.scan.id !== request.id) return;
-    const database = new Database(join(fixtureState, "workbench.sqlite3"));
-    try {
-      const { id } = request;
-      const prior = database
-        .query("SELECT id FROM scans WHERE scan_dir = ?")
-        .get(outputDir) as { id: string } | null;
-      if (prior && prior.id !== id) return;
-      const timestamp = new Date().toISOString();
-      database.run(
-        "INSERT OR IGNORE INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)",
-        [id, timestamp, timestamp],
-      );
-      database.run(
-        `INSERT INTO scans (id, workspace_id, target_path, target_revision, target_id, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at, recipe_json, seal_manifest_digest)
-      VALUES (?, ?, ?, ?, ?, '.', 'standard', ?, ?, 'reporting', ?, ?, ?, ?, ?)
+    using database = new Database(join(fixtureState, "workbench.sqlite3"));
+    const {
+      id,
+      repository,
+      revision,
+      digest: scanRequestDigest,
+      ...settings
+    } = request;
+    const prior = database
+      .query("SELECT id FROM scans WHERE scan_dir = ?")
+      .get(outputDir) as { id: string } | null;
+    if (prior && prior.id !== id) return;
+    const timestamp = new Date().toISOString();
+    database.run(
+      "INSERT OR IGNORE INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)",
+      [id, timestamp, timestamp],
+    );
+    database.run(
+      `INSERT INTO scans (id, workspace_id, target_path, target_revision, target_id, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at, recipe_json, seal_manifest_digest)
+      VALUES (?, ?, ?, ?, ?, '.', ?, ?, ?, 'reporting', ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET target_path=excluded.target_path, status=excluded.status, recipe_json=excluded.recipe_json, seal_manifest_digest=excluded.seal_manifest_digest`,
-        [
-          id,
-          id,
-          request.repository,
-          request.revision,
-          manifest?.scan.target.targetId ?? "fixture-running-target",
-          outputDir,
-          bytes ? "complete" : "running",
-          timestamp,
-          timestamp,
-          timestamp,
-          JSON.stringify({
-            scanRequestDigest: request.digest,
-            maxCostUsd: request.maxCostUsd,
-            ownerSuggestions: request.ownerSuggestions,
-            target: request.target,
-            excludePaths: request.excludePaths,
-          }),
-          bytes ? `sha256:${sha256(bytes)}` : null,
-        ],
-      );
-    } finally {
-      database.close();
-    }
+      [
+        id,
+        id,
+        repository,
+        revision,
+        manifest?.scan.target.targetId ?? "fixture-running-target",
+        settings.mode,
+        outputDir,
+        bytes ? "complete" : "running",
+        timestamp,
+        timestamp,
+        timestamp,
+        JSON.stringify({ scanRequestDigest, ...settings }),
+        bytes ? `sha256:${sha256(bytes)}` : null,
+      ],
+    );
   }
 
   const completeRun: SecurityClient["run"] = (_repository, scanOptions = {}) =>
@@ -496,7 +458,10 @@ export function createMultiscanFixtures() {
       return {
         close: () => instance.close(),
         run: async (repository, settings = {}) => {
-          fixtureInputs.set(settings.outputDir!, selected.inputPath);
+          fixtureInputs.set(
+            join(settings.outputDir!, "../../.."),
+            selected.inputPath,
+          );
           await recordFixtureRequest(repository, settings, config);
           try {
             return await instance.run(repository, settings);

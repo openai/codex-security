@@ -1,6 +1,6 @@
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
-import { parseJsonLines, readJsonLines } from "./support/json.js";
+import { parseJsonLines, readJsonLines, jsonLines } from "./support/json.js";
 import {
   access,
   appendFile,
@@ -1254,21 +1254,16 @@ test("uses the pinned object format over conflicting Git defaults, including old
 });
 
 test("recovery advances past an ordinary retry interrupted during checkout allocation", async () => {
-  const { paths } = await repositoryFixture("retry-interruption");
-  await runMultiscan(
+  const id = "retry-interruption";
+  const { paths } = await repositoryFixture(id);
+  const { resultsPath: ledger } = await runMultiscan(
     options(paths, client(rejecting("Initial interrupted scan")), {
       maxAttempts: 1,
     }),
   );
-  const ledger = join(paths.output, "results.jsonl");
   const before = await readFile(ledger);
-  const attemptRoot = join(
-    paths.output,
-    "recovery-checkouts",
-    "retry-interruption",
-    "attempt-2",
-  );
-  const checkout = join(attemptRoot, "retry-interruption");
+  const attemptRoot = join(paths.output, "recovery-checkouts", id, "attempt-2");
+  const checkout = join(attemptRoot, id);
   const marker = join(checkout, "retained.txt");
   const originalMkdir = filesystem.mkdir;
   const runs = mock(completeRun);
@@ -1298,7 +1293,7 @@ test("recovery advances past an ordinary retry interrupted during checkout alloc
   expect(runs).toHaveBeenCalledTimes(0);
   // A killed process retains its checkout but cannot append its receipt.
   await writeFile(ledger, before);
-  const identity = await lstat(attemptRoot);
+  const { dev, ino } = await lstat(attemptRoot, { bigint: true });
   expect(
     await runMultiscan({
       ...configured,
@@ -1310,8 +1305,10 @@ test("recovery advances past an ordinary retry interrupted during checkout alloc
     attempt: 3,
     status: "completed",
   });
-  const retained = await lstat(attemptRoot);
-  expect([retained.dev, retained.ino]).toEqual([identity.dev, identity.ino]);
+  expect(await lstat(attemptRoot, { bigint: true })).toMatchObject({
+    dev,
+    ino,
+  });
   expect(await readFile(marker, "utf8")).toBe(
     "Retained interrupted checkout.\n",
   );
@@ -1336,10 +1333,7 @@ test.each([false, true])(
     const receipt = receipts.at(-1)!;
     expect(receipt["status"]).toBe("completed");
     receipt["cleanupPending"] = recover ? "checkout" : "recovery-checkout";
-    await writeFile(
-      resultsPath,
-      receipts.map((row) => JSON.stringify(row) + "\n").join(""),
-    );
+    await writeFile(resultsPath, jsonLines(receipts) + "\n");
     const other = recover
       ? join(paths.output, "checkouts", "done")
       : join(
@@ -1347,6 +1341,7 @@ test.each([false, true])(
           "recovery-checkouts",
           "done",
           `attempt-${receipt["attempt"]}`,
+          "done",
         );
     await mkdir(other, { recursive: true, mode: 0o700 });
     const retained = join(other, "retained.txt");

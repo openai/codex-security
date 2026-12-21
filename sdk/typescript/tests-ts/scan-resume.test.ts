@@ -1,5 +1,4 @@
 import {
-  appendFile,
   chmod,
   cp,
   mkdir,
@@ -59,6 +58,7 @@ type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
   overrun?: boolean;
+  batchOptions?: ScanOptions;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -74,6 +74,7 @@ type ResumeOptions = {
     config?: JsonObject;
     providerProfile?: JsonObject;
     requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+    scanRequestMaxCostUsd?: number;
   };
   resolvedDeep?: boolean;
   legacyKnowledge?: boolean;
@@ -128,6 +129,7 @@ async function interruptedScan({
   bulk = false,
   overrun = false,
   settings = {},
+  batchOptions,
   resolvedDeep = false,
   legacyKnowledge = false,
   beforeCheckpoint = false,
@@ -187,20 +189,17 @@ async function interruptedScan({
     },
     pluginVersion: "0.1.0",
     requiresScanPrompt: true,
-    ...(bulk
-      ? {
-          scanRequestDigest: scanRequestDigest(
-            { codexOverrides: {} },
-            {
-              mode,
-              outputDir: scanDir,
-              knowledgeBaseSnapshot: settings.knowledgeBasePaths?.length
-                ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
-                : undefined,
-            },
-          ),
-        }
-      : {}),
+    ...(bulk && {
+      scanRequestDigest: scanRequestDigest(
+        { codexOverrides: {} },
+        {
+          mode,
+          outputDir: scanDir,
+          knowledgeBaseSnapshot: knowledge,
+          ...batchOptions,
+        },
+      ),
+    }),
     ...settings,
     ...(knowledgeSnapshot === undefined
       ? {}
@@ -2020,33 +2019,16 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
 test.each([false, true])(
   "bulk recovery resumes a saved budgeted Deep session without an invocation cap (approved increases: %s)",
   async (increaseLimit) => {
+    const budget = { maxCostUsd: 6, ownerSuggestions: false };
     const f = await interruptedScan({
       bulk: true,
-      settings: { maxCostUsd: 6, ownerSuggestions: false },
-    });
-    const digest = scanRequestDigest(
-      { codexOverrides: {} },
-      {
-        mode: "deep",
-        outputDir: f.scanDir,
-        maxCostUsd: 6,
-        skipFindingMatching: true,
-        ownerSuggestions: false,
+      batchOptions: { ...budget, skipFindingMatching: true },
+      settings: {
+        ...budget,
+        ...(increaseLimit && { scanRequestMaxCostUsd: 6 }),
       },
-    );
+    });
     {
-      using db = new Database(
-        join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-      );
-      db.run(
-        "UPDATE scans SET recipe_json = json_set(recipe_json, '$.scanRequestDigest', ?) WHERE id = ?",
-        [digest, f.scanId],
-      );
-      if (increaseLimit)
-        db.run(
-          "UPDATE scans SET recipe_json = json_set(recipe_json, '$.scanRequestMaxCostUsd', 6) WHERE id = ?",
-          [f.scanId],
-        );
       using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
       sessions.run(
         "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER)",
@@ -2063,75 +2045,43 @@ test.each([false, true])(
     }
     if (increaseLimit) {
       for (const limit of [12, 18])
-        await f.command([
+        await f.scanCommand(
           "set-scan-cost-limit",
-          "--scan-id",
-          f.scanId,
           "--max-cost-usd",
           String(limit),
-        ]);
-      expect(
-        await f.command(["get-scan-recipe", "--scan-id", f.scanId]),
-      ).toMatchObject({
+        );
+      expect(await f.scanCommand("get-scan-recipe")).toMatchObject({
         recipe: {
           maxCostUsd: 18,
           scanRequestMaxCostUsd: 6,
-          scanRequestDigest: digest,
+          scanRequestDigest: f.recipe.scanRequestDigest,
         },
       });
     }
-    const { stdout, stderr, runCli } = createCliTest(main);
     let resumed = 0;
-    const code = await runCli(
-      ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-      resumeDependencies(f, () => ({
-        startThread: () => fail("Unexpected new session"),
-        resumeThread(threadId) {
-          expect(threadId).toBe(f.threadId);
-          resumed++;
-          return {
-            id: threadId,
-            async runStreamed() {
-              await appendFile(
-                f.sessionPath,
-                JSON.stringify({
-                  type: "event_msg",
-                  timestamp: new Date().toISOString(),
-                  payload: {
-                    type: "token_count",
-                    info: {
-                      total_token_usage: {
-                        input_tokens: 10000,
-                        cached_input_tokens: 0,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 2000,
-                        reasoning_output_tokens: 0,
-                        total_tokens: 12000,
-                      },
-                    },
-                  },
-                }) + "\n",
-              );
-              await finishDiscovery(f);
-              const usage = await f.command([
-                "read-scan-usage",
-                "--scan-id",
-                f.scanId,
-                "--thread-id",
-                threadId,
-              ]);
-              expect(usage, JSON.stringify(usage)).toMatchObject({
-                coverage: "complete",
-              });
-              return { events: completedEvents(threadId) };
-            },
-          };
-        },
-      })),
+    const { code, error, output } = await f.resume(
+      resumeTurn(f, async () => {
+        resumed++;
+        await appendRecord(f.sessionPath, {
+          ...legacyUsageRecord({
+            ...basicUsage(10000, 2000),
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            total_tokens: 12000,
+          }),
+          timestamp: new Date().toISOString(),
+        });
+        await finishDiscovery(f);
+        expect(
+          await f.scanCommand("read-scan-usage", "--thread-id", f.threadId),
+        ).toMatchObject({ coverage: "complete" });
+        return completed(f);
+      }),
     );
-    expect(code, stderr.text()).toBe(0);
+    expect(code, error).toBe(0);
     expect(resumed).toBe(1);
-    const result = JSON.parse(stdout.text());
+    const result = JSON.parse(output);
     expect(result).toMatchObject({ completed: 1, failed: 0 });
     const receipts = await readJsonLines(result.resultsPath);
     expect(receipts).toHaveLength(2);
@@ -2144,17 +2094,9 @@ test.each([false, true])(
     expect(await readdir(join(f.root, "artifacts", "repo"))).toEqual([
       "attempt-1",
     ]);
-    const repeated = createCliTest(main);
-    const repeatedCode = await repeated.runCli(
-      ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-      resumeDependencies(f, () => ({
-        startThread: () => fail("Unexpected new session for completed scan"),
-        resumeThread: () =>
-          fail("Unexpected resumed session for completed scan"),
-      })),
-    );
-    expect(repeatedCode, repeated.stderr.text()).toBe(0);
-    expect(JSON.parse(repeated.stdout.text())).toMatchObject({
+    const repeated = await f.resume(noLaunch(f));
+    expect(repeated.code, repeated.error).toBe(0);
+    expect(JSON.parse(repeated.output)).toMatchObject({
       completed: 1,
       failed: 0,
     });

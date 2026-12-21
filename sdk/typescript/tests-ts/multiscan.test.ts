@@ -1,5 +1,5 @@
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { normalizeTarget, DiffTarget } from "../src/targets.js";
+import { DiffTarget } from "../src/targets.js";
 import type { ScanResult } from "../src/result.js";
 import { loadContract } from "../src/contract.js";
 import {
@@ -30,10 +30,13 @@ import { preparedRuntime } from "./support/api-events.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting } from "./support/errors.js";
+import { readJson, writeJson } from "./support/json.js";
 import {
   type SecurityClient,
   type MultiscanOptions,
   createMultiscanFixtures,
+  commit,
+  writeRepositoryTask,
   git,
   repository,
   customPlugin,
@@ -1711,42 +1714,6 @@ second,${source.path},${source.revision}
 
 type ScanSettings = NonNullable<Parameters<SecurityClient["run"]>[1]>;
 type CampaignPaths = Awaited<ReturnType<typeof fixture>>;
-type CampaignSource = Awaited<ReturnType<typeof repository>>;
-
-function writeRecoveryTask(
-  paths: CampaignPaths,
-  source: CampaignSource,
-  scope?: string,
-  revision = source.revision,
-) {
-  const columns = scope
-    ? "id,repository,revision,scope"
-    : "id,repository,revision";
-  const row = ["repo", source.path, revision];
-  if (scope) row.push(scope);
-  return writeFile(paths.input, `${columns}\n${row.join(",")}\n`);
-}
-
-async function scopedRepository(name: string) {
-  const paths = await fixture();
-  const source = await repository(paths.root, name);
-  await writeRecoveryTask(paths, source, "src");
-  return { paths, source };
-}
-
-function commitFixture(repo: string, message: string) {
-  git(
-    repo,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.test",
-    "commit",
-    "-qm",
-    message,
-  );
-}
-
 function savedCampaign(
   paths: CampaignPaths,
   overrides: Partial<MultiscanOptions> = {},
@@ -1763,15 +1730,19 @@ function interruptCampaign(paths: CampaignPaths) {
 
 async function expectScanned(campaign: MultiscanOptions) {
   const summary = await runMultiscan(campaign);
-  expect(summary).toMatchObject({ completed: 1, skipped: 0 });
+  expect(summary).toMatchObject({ completed: 1, skipped: 0, failed: 0 });
   return summary;
 }
 
 async function expectReused(campaign: MultiscanOptions) {
-  expect(await runMultiscan(campaign)).toMatchObject({
-    completed: 1,
-    skipped: 1,
-  });
+  const summary = await runMultiscan(campaign);
+  expect(summary).toMatchObject({ completed: 1, skipped: 1, failed: 0 });
+  return summary;
+}
+
+async function checkoutIdentity(path: string) {
+  const { dev, ino } = await lstat(path, { bigint: true });
+  return { dev, ino };
 }
 
 test("qualified campaign reuses a completed recovery checkout", async () => {
@@ -1779,18 +1750,14 @@ test("qualified campaign reuses a completed recovery checkout", async () => {
   await interruptCampaign(paths);
   const originalCheckout = join(paths.output, "checkouts", "repo");
   git(paths.root, "clone", "--quiet", source.path, originalCheckout);
-  const originalIdentity = await lstat(originalCheckout);
+  const originalIdentity = await checkoutIdentity(originalCheckout);
   const { runs, campaign } = savedCampaign(paths, {
     recoverScan: async () => undefined,
   });
   await expectScanned(campaign);
   await expectReused(campaign);
   expect(runs).toHaveBeenCalledTimes(1);
-  const retainedIdentity = await lstat(originalCheckout);
-  expect([retainedIdentity.dev, retainedIdentity.ino]).toEqual([
-    originalIdentity.dev,
-    originalIdentity.ino,
-  ]);
+  expect(await checkoutIdentity(originalCheckout)).toEqual(originalIdentity);
 });
 
 for (const target of [["src"], ["src", "src/app.ts"]]) {
@@ -1800,7 +1767,7 @@ for (const target of [["src"], ["src", "src/app.ts"]]) {
     const campaign = options(paths, client(runs), {
       scanOptionsByMode: { standard: { target } },
     });
-    await runMultiscan(campaign);
+    await expectScanned(campaign);
     expect(runs.mock.calls[0]![1]!.target).toEqual(target);
     await expectReused(campaign);
     expect(runs).toHaveBeenCalledTimes(1);
@@ -1808,14 +1775,18 @@ for (const target of [["src"], ["src", "src/app.ts"]]) {
 }
 
 test("qualified campaign keeps a recorded checkout while rejecting a failed sealed attempt", async () => {
-  const { paths, source } = await scopedRepository("retained-checkout-source");
+  const { paths, source } = await repositoryFixture(
+    "retained-checkout-source",
+    "repo",
+    "src",
+  );
   let checkout = "";
   await runMultiscan(
     options(
       paths,
       client(async (root, settings = {}) => {
         checkout = root;
-        await completedScan(settings.outputDir!, "complete", root);
+        await completedScan(settings.outputDir!);
         throw new Error("Synthetic interruption after saved artifacts");
       }),
       { maxAttempts: 1 },
@@ -1823,30 +1794,26 @@ test("qualified campaign keeps a recorded checkout while rejecting a failed seal
   );
   // Restore the owned fixture checkout that an interrupted process would retain.
   git(paths.root, "clone", "--quiet", source.path, checkout);
-  const before = await lstat(checkout);
-  let preserved = false;
-  const runs = mock(completeRun);
+  const before = await checkoutIdentity(checkout);
   const recoverScan = mock(async (dir: string) => {
-    const current = await lstat(checkout).catch(() => undefined);
-    preserved = current?.dev === before.dev && current?.ino === before.ino;
-    return completedScan(dir, "complete", checkout);
+    expect(await checkoutIdentity(checkout)).toEqual(before);
+    return completedScan(dir);
   });
-  expect(
-    await runMultiscan(options(paths, client(runs), { recoverScan })),
-  ).toMatchObject({ completed: 1, failed: 0 });
-  expect(preserved).toBe(true);
-  expect(runs).toHaveBeenCalledTimes(0);
+  const { campaign, runs } = savedCampaign(paths, { recoverScan });
+  await expectScanned(campaign);
+  expect(runs).not.toHaveBeenCalled();
   expect(recoverScan).toHaveBeenCalledTimes(1);
 });
 
 test.each(["checkouts", "recovery-checkouts"] as const)(
   "completed reuse preserves the retained %s checkout when its source is unavailable",
   async (layout) => {
-    const { paths, source } = await scopedRepository("retained-reuse-source");
-    const campaign = options(paths, client(rejecting("Interrupted scan")), {
-      maxAttempts: 1,
-    });
-    await runMultiscan(campaign);
+    const { paths, source } = await repositoryFixture(
+      "retained-reuse-source",
+      "repo",
+      "src",
+    );
+    await interruptCampaign(paths);
     const dir = join(paths.output, "artifacts", "repo", "attempt-1");
     await mkdir(dir, { recursive: true });
     const checkout = join(
@@ -1865,31 +1832,17 @@ test.each(["checkouts", "recovery-checkouts"] as const)(
     await recordFixtureAuthority(dir);
     const marker = join(checkout, "retained.txt");
     await writeFile(marker, "Preserved interrupted checkout data.\n");
-    const identity = await lstat(checkout);
-    const recoverScan = mock((scanDir: string) =>
-      completedScan(scanDir, "complete", checkout),
-    );
-    const runs = mock(completeRun);
-    expect(
-      await runMultiscan({
-        ...campaign,
-        createSecurity: () => client(runs),
-        recoverScan,
-      }),
-    ).toMatchObject({ completed: 1, failed: 0 });
+    const identity = await checkoutIdentity(checkout);
+    const recoverScan = mock((scanDir: string) => completedScan(scanDir));
+    const { runs, campaign } = savedCampaign(paths, { maxAttempts: 1 });
+    await expectScanned({ ...campaign, recoverScan });
     await rename(
       source.path,
       join(paths.root, "temporarily-unavailable-source"),
     );
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      expect(
-        await runMultiscan({ ...campaign, createSecurity: () => client(runs) }),
-      ).toMatchObject({ completed: 1, failed: 0, skipped: 1 });
-      const retained = await lstat(checkout);
-      expect([retained.dev, retained.ino]).toEqual([
-        identity.dev,
-        identity.ino,
-      ]);
+      await expectReused(campaign);
+      expect(await checkoutIdentity(checkout)).toEqual(identity);
       expect(await readFile(marker, "utf8")).toBe(
         "Preserved interrupted checkout data.\n",
       );
@@ -1909,33 +1862,20 @@ test("qualified campaign replays warnings only from accepted saved attempts", as
     return completedScan(settings.outputDir!);
   });
   const campaign = options(paths, security);
-  const first = await runMultiscan(campaign);
-  expect(first.warnings).toEqual([{ repository: "repo", warnings: [warning] }]);
-  const acceptedProgress: string[] = [];
-  expect(
-    await runMultiscan({
-      ...campaign,
-      onProgress: (event) => {
-        if (event.warning) acceptedProgress.push(event.warning);
-      },
-    }),
-  ).toMatchObject({
-    skipped: 1,
-    warnings: [{ repository: "repo", warnings: [warning] }],
-  });
-  expect(acceptedProgress).toEqual([warning]);
+  const first = await expectScanned(campaign);
+  const warnings = [{ repository: "repo", warnings: [warning] }];
+  expect(first.warnings).toEqual(warnings);
+  const progress: string[] = [];
+  campaign.onProgress = ({ warning }) => {
+    if (warning) progress.push(warning);
+  };
+  expect((await expectReused(campaign)).warnings).toEqual(warnings);
+  expect(progress).toEqual([warning]);
   const dir = (await results(first.resultsPath))[0]!["outputDir"] as string;
   await appendFile(join(dir, "findings.json"), " ");
-  const freshProgress: string[] = [];
-  const fresh = await runMultiscan({
-    ...campaign,
-    onProgress: (event) => {
-      if (event.warning) freshProgress.push(event.warning);
-    },
-  });
-  expect(fresh).toMatchObject({ completed: 1, skipped: 0 });
-  expect(fresh).not.toHaveProperty("warnings");
-  expect(freshProgress).toEqual([]);
+  progress.length = 0;
+  expect(await expectScanned(campaign)).not.toHaveProperty("warnings");
+  expect(progress).toEqual([]);
   expect(attempts).toBe(2);
 });
 
@@ -1951,9 +1891,7 @@ for (const section of ["rootCause", "validation", "attackPath"] as const) {
       const first = await expectScanned(campaign);
       const dir = (await results(first.resultsPath))[0]!["outputDir"] as string;
       const path = join(dir, "findings.json");
-      const saved = JSON.parse(
-        await readFile(path, "utf8"),
-      ) as ScanResult["findings"];
+      const saved = await readJson<ScanResult["findings"]>(path);
       const finding = saved.findings[0]!;
       if (catalog !== "absent") {
         const evidence = { id: "saved-evidence", code: "extract()" };
@@ -1967,18 +1905,16 @@ for (const section of ["rootCause", "validation", "attackPath"] as const) {
             ? ["saved-evidence"]
             : ["saved-evidence", "obsolete-evidence"],
       };
-      await writeFile(path, JSON.stringify(saved));
+      await writeJson(path, saved);
       if (catalog === "absent") {
         const manifestPath = join(dir, "scan-manifest.json");
-        const manifest = JSON.parse(
-          await readFile(manifestPath, "utf8"),
-        ) as ScanResult["manifest"];
+        const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
         manifest.scan.artifacts.push({
           path: "report.md",
           mediaType: "text/markdown",
           sha256: "0".repeat(64),
         });
-        await writeFile(manifestPath, JSON.stringify(manifest));
+        await writeJson(manifestPath, manifest);
       }
       await reseal(dir);
       const loaded = (await loadContract(dir, { pluginRoot: PLUGIN_ROOT }))
@@ -1998,10 +1934,8 @@ testPosix.each(["initial scan", "ordinary retry", "recovery retry"] as const)(
     const paths = await fixture();
     const source = await repository(paths.root, "scope-layout-source");
     await symlink("../repo/src", join(source.path, "alias"), "dir");
-    git(source.path, "add", "alias");
-    commitFixture(source.path, "add checkout-relative scope alias");
-    const revision = git(source.path, "rev-parse", "HEAD");
-    await writeRecoveryTask(paths, source, "alias", revision);
+    source.revision = commit(source.path);
+    await writeRepositoryTask(paths.input, "repo", source, "alias");
     const { runs, campaign } = savedCampaign(paths, { maxAttempts: 1 });
     if (kind !== "initial scan") {
       runs.mockRejectedValueOnce(new Error("Transient scan failure"));
@@ -2035,8 +1969,10 @@ testPosix.each(["initial scan", "ordinary retry", "recovery retry"] as const)(
 );
 
 test("original coordinates reuse an existing pinned scope checkout without refetching", async () => {
-  const { paths, source } = await scopedRepository(
+  const { paths, source } = await repositoryFixture(
     "retained-coordinate-source",
+    "repo",
+    "src",
   );
   const { runs, campaign } = savedCampaign(paths);
   await expectScanned(campaign);
@@ -2048,27 +1984,18 @@ test("original coordinates reuse an existing pinned scope checkout without refet
 });
 
 async function completedConfiguredPaths(
-  checkout: string,
+  _checkout: string,
   settings: ScanSettings = {},
 ) {
-  const target = await normalizeTarget(checkout, settings.target!);
-  const result = await completedScan(settings.outputDir!, "complete", checkout);
+  const dir = settings.outputDir!;
+  const result = await completedScan(dir);
   // The contract permits any order for distinct scope paths.
-  const includePaths = [...target.paths].reverse();
-  result.manifest.scan.scope.includePaths = includePaths;
-  await writeFile(
-    join(settings.outputDir!, "scan-manifest.json"),
-    JSON.stringify(result.manifest),
-  );
-  const file = join(settings.outputDir!, "coverage.json");
-  const coverage = JSON.parse(await readFile(file, "utf8"));
-  Object.assign(coverage, {
-    mode: "scoped_path",
-    includePaths,
-    inventoryStrategy: "scoped_path",
-  });
-  await writeFile(file, JSON.stringify(coverage));
-  await reseal(settings.outputDir!);
+  const includePaths = [...result.manifest.scan.scope.includePaths].reverse();
+  result.manifest.scan.scope.includePaths = result.coverage.includePaths =
+    includePaths;
+  await writeJson(join(dir, "scan-manifest.json"), result.manifest);
+  await writeJson(join(dir, "coverage.json"), result.coverage);
+  await reseal(dir);
   return result;
 }
 test.each([
@@ -2088,12 +2015,11 @@ test.each([
       outputTokens: 5,
       estimatedUsd: 0.01,
     };
-    let scans = 0;
-    const security = client(async (_target, settings = {}) => {
-      scans += 1;
-      return Object.assign(await completedScan(settings.outputDir!), { cost });
-    });
-    const first = await runMultiscan(options(paths, security));
+    const scans = mock<SecurityClient["run"]>(async (...args) =>
+      Object.assign(await completeRun(...args), { cost }),
+    );
+    const campaign = options(paths, client(scans));
+    const first = await expectScanned(campaign);
     const [receipt] = await results(first.resultsPath);
     if (variation === "missing-cache-write") {
       delete (receipt!["cost"] as Record<string, unknown>)[
@@ -2107,17 +2033,9 @@ test.each([
     const bytes = JSON.stringify(receipt) + "\n";
     await writeFile(first.resultsPath, bytes);
     if (variation === "invalid-authority") {
-      await expect(runMultiscan(options(paths, security))).rejects.toThrow(
-        "receipt status",
-      );
-    } else {
-      expect(await runMultiscan(options(paths, security))).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 1,
-      });
-      expect(scans).toBe(1);
-      expect(await readFile(first.resultsPath, "utf8")).toBe(bytes);
-    }
+      await expect(runMultiscan(campaign)).rejects.toThrow("receipt status");
+    } else await expectReused(campaign);
+    expect(scans).toHaveBeenCalledTimes(1);
+    expect(await readFile(first.resultsPath, "utf8")).toBe(bytes);
   },
 );
