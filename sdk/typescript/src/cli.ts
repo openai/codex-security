@@ -9420,24 +9420,24 @@ export async function main(
           ? unwrapOption(optionFields[name])
           : undefined;
       const negated = positiveOption !== canonicalOption;
+      const isBoolean = field instanceof z.ZodBoolean;
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        if (!negated && field instanceof z.ZodBoolean) {
+        if (!negated && isBoolean) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
       }
-      if (publicationValues) {
-        if (field && negated && !(field instanceof z.ZodBoolean))
-          return `${positiveOption} cannot be negated.`;
-        if (field && !(field instanceof z.ZodArray)) {
+      if (publicationValues && field) {
+        if (negated && !isBoolean) return `${positiveOption} cannot be negated.`;
+        if (!(field instanceof z.ZodArray)) {
           const supplied =
             equals >= 0
               ? value.slice(equals + 1)
-              : field instanceof z.ZodBoolean
+              : isBoolean
                 ? String(!negated)
                 : argv[index + 1];
           const previous = publicationValues.get(positiveOption);
