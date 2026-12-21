@@ -7,7 +7,7 @@ import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
-import { findingSearch, severityOrder, validPage } from "./finding-index";
+import { findingSearch, severityOrder } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
@@ -191,10 +191,10 @@ export function listFindings(path: string, request: FindingPageRequest) {
     occurrenceHash,
   } = request;
   if (
-    !validPage(request) ||
-    (severity !== undefined && !severityOrder.includes(severity)) ||
-    (sort !== undefined && !lists.findingSort.includes(sort)) ||
-    (status !== undefined && !lists.findingChoices.status.includes(status))
+    !lists.pagination.validate(request) ||
+    !lists.findings.severity.validate(severity) ||
+    !lists.findings.sort.validate(sort) ||
+    !lists.findings.status.validate(status)
   )
     throw new Error("Invalid finding page filters or pagination.");
   return readHistory(path, read, async (db) => {

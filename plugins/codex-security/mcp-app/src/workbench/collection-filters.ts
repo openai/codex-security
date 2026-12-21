@@ -19,6 +19,8 @@ export const scanMode = z.enum(scanChoices.mode);
 export const findingStatus = z.enum(findingChoices.status);
 const limit = z.number().int().positive();
 const offset = z.number().int().nonnegative().optional();
+// Internal callers can request larger pages than the MCP tools.
+export const pagination = z.object({ limit: limit.optional(), offset });
 const query = z.string().trim().max(512).optional();
 const targetId = z.string().trim().min(1).max(256).optional();
 const page = { limit: limit.max(50).optional(), offset };
@@ -59,4 +61,3 @@ export const repositories = {
 };
 
 export type Fields<S extends z.ZodRawShape> = z.output<z.ZodObject<S>>;
-export type Page = Fields<typeof page>;

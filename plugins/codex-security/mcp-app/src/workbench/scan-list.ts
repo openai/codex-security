@@ -8,7 +8,6 @@ import { decodedRows } from "./sqlite-rows";
 import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory, requireSqliteText } from "./database";
-import { validPage } from "./finding-index";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 import {
   registerScanTime,
@@ -30,7 +29,8 @@ const scanFilters = z.object({
   skipUnverifiedRepository: z.boolean().optional(),
   preferWorktree: z.boolean().optional(),
 });
-export type ScanList = z.infer<typeof scanFilters> & lists.Page;
+export type ScanList = z.infer<typeof scanFilters> &
+  z.infer<typeof lists.pagination>;
 
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const filters: string[] = [];
@@ -191,7 +191,7 @@ export async function listScans(path: string, request: ScanList) {
   if (!scanFilters.validate(request))
     throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
-  if (!validPage({ limit, offset }))
+  if (!lists.pagination.validate(request))
     throw new Error(
       "limit must be a positive integer and offset a non-negative integer.",
     );
