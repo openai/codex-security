@@ -592,9 +592,9 @@ Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
 
-The development lock pins CLI 0.6.0. Releases with the legacy database helper
-also need Python 3.11 or later outside the checkout. GitHub-hosted Ubuntu 24.04
-includes Python. Use `actions/setup-python` to select another installation.
+Releases with the legacy database helper also need Python 3.11 or later
+outside the checkout. GitHub-hosted Ubuntu 24.04 includes Python. Use
+`actions/setup-python` to select another installation.
 Python helpers preserve the selected virtual environment and library settings.
 The release workflow updates the lock after verifying the published CLI.
 Node-only releases skip interpreter discovery.
@@ -700,10 +700,9 @@ bundles. CI tests the result adapter against the pinned CLI and SARIF exporter
 with synthetic scans; a local inference fixture checks request attribution and
 the analytics opt-out with synthetic credentials. Neither calls an external model.
 
-The `@openai/codex-security` dependency in `runtime/package.json` determines the
-installed CLI version. Main uses an already published CLI baseline so checks can
-run while a release PR prepares the next version; that baseline may lag the
-latest release. To upgrade it, update the dependency, regenerate
+The [runtime manifest](runtime/package.json) pins `@openai/codex-security` to
+a published CLI release so checks can run while a release PR prepares the next
+version. To upgrade the development baseline, update the pin, regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
 See [the release process](../RELEASING.md) for publication, verification, and
