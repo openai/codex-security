@@ -1,9 +1,12 @@
+import { Ajv } from "ajv";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeComparison } from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
 
-const { checkSameFix } = await importSource("src/deep-scan/same-fix.ts");
+const { checkSameFix, compareRecords } = await importSource(
+  "src/deep-scan/same-fix.ts",
+);
 const records = [0, 1].map(() => ({
   locations: [["fixture.ts", 1, 1]],
   evidence: [["fixture.ts", "lookup(id)"]],
@@ -23,8 +26,14 @@ for (const [pass, reviews, sources] of [
     [confirmation, { ...confirmation, same: false }],
   ],
   ["non-boolean confirmation", [review], [{ ...confirmation, same: "false" }]],
+  ["non-integer evidence", [{ ...review, leftEvidence: "0" }], [confirmation]],
+  ...[false, {}, "", null].map((survivingPaths) => [
+    `surviving paths ${JSON.stringify(survivingPaths)}`,
+    [review],
+    [{ ...confirmation, survivingPaths }],
+  ]),
 ]) {
-  test(`contradictory ${pass} preserves the two findings`, async () => {
+  test(`invalid ${pass} preserves the two findings`, async () => {
     const matches = await checkSameFix(
       groups,
       [],
@@ -44,6 +53,95 @@ for (const [pass, reviews, sources] of [
     assert.equal(matches.size, 0);
   });
 }
+
+for (const stage of ["reviews", "sources"]) {
+  test(`malformed duplicate ${stage} veto only their own pair`, async () => {
+    const groups = [0, 1, 2].map((id) => ({ id, worker: id === 2 ? 0 : -1 }));
+    const matches = await checkSameFix(
+      groups,
+      [],
+      [...records, records[0]],
+      new Map(),
+      new Map(groups.map(({ id }) => [id, [{ title: String(id) }]])),
+      fakeComparison(async (_prompt, schema) => {
+        if ("reviews" in schema.properties) {
+          return JSON.stringify({
+            reviews: [
+              review,
+              { ...review, pair: 1 },
+              ...(stage === "reviews" ? [{ pair: 0 }] : []),
+            ],
+          });
+        }
+        return JSON.stringify({
+          sources:
+            stage === "reviews"
+              ? [confirmation]
+              : [
+                  confirmation,
+                  { ...confirmation, id: 1 },
+                  { id: 0, same: true, survivingPaths: false },
+                ],
+        });
+      }),
+      assert.fail,
+    );
+    assert.deepEqual(matches, new Map([[2, new Set([1])]]));
+  });
+}
+
+test("comparison schemas require full native replies and accept abbreviated explanations on read", async () => {
+  const ajv = new Ajv();
+  const defect = { path: "fixture.ts", reports: [{ id: 0, evidence: 0 }] };
+  const compare = fakeComparison(async (_prompt, schema) => {
+    function replies(full: object, abbreviated: object) {
+      const validate = ajv.compile(schema);
+      assert.equal(validate(full), true);
+      assert.equal(validate(abbreviated), false);
+      assert.equal(validate({ ...full, extra: true }), false);
+      return JSON.stringify(abbreviated);
+    }
+    if ("defects" in schema.properties) {
+      const described = {
+        ...defect,
+        operation: "lookup",
+        failure: "unchecked",
+      };
+      return replies(
+        { defects: [described], uncertain: [] },
+        { defects: [defect], uncertain: [] },
+      );
+    }
+    if ("reviews" in schema.properties)
+      return replies(
+        { reviews: [{ ...review, reason: "same lookup" }] },
+        { reviews: [review] },
+      );
+    return replies(
+      { sources: [{ ...confirmation, fixA: "check", fixB: "check" }] },
+      { sources: [confirmation] },
+    );
+  });
+  assert.deepEqual(await compareRecords(records, compare), new Map([[0, [0]]]));
+  const matches = await checkSameFix(
+    groups,
+    [],
+    records,
+    new Map(),
+    new Map(groups.map(({ id }) => [id, [{ title: String(id) }]])),
+    compare,
+    assert.fail,
+  );
+  assert.deepEqual(matches, new Map([[1, new Set([0])]]));
+  await assert.rejects(
+    compareRecords(
+      records,
+      fakeComparison(async () =>
+        JSON.stringify({ defects: [defect], uncertain: "" }),
+      ),
+    ),
+  );
+});
 
 test("repeated observations are compared once without dropping distinct attack or validation evidence", async () => {
   const left = {
