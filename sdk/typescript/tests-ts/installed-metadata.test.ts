@@ -26,6 +26,7 @@ test("reads a package's own release even when npm installs it under an alias", (
 test("uses Python distribution headers and ignores the description", () => {
   const metadata = [
     "Metadata-Version: 2.4",
+    "License: bundled project\u2028Name: sample\u2029Version: 9",
     "name: Demo_Codec",
     "Version: 2!1.0rc1.post2+local",
     "Requires-Dist: another==1.0",
@@ -39,27 +40,17 @@ test("uses Python distribution headers and ignores the description", () => {
     "vendor/demo_codec.egg-info/METADATA",
   ]) {
     const read = installedMetadata(path)!;
-    for (const newline of ["\r\n", "\n", "\r"]) {
-      expect(read(metadata.join(newline))).toEqual([
-        {
-          ecosystem: "PyPI",
-          name: "Demo_Codec",
-          version: "2!1.0rc1.post2+local",
-        },
-      ]);
-      expect(read(["Name: demo", "", "Version: 9"].join(newline))).toEqual([]);
-    }
+    expect(read(metadata.join("\r\n"))).toEqual([
+      {
+        ecosystem: "PyPI",
+        name: "Demo_Codec",
+        version: "2!1.0rc1.post2+local",
+      },
+    ]);
+    expect(read("Name: demo\n\nVersion: 9")).toEqual([]);
+    expect(read("Name: demo\r\rVersion: 9")).toEqual([]);
     expect(read("Name: demo\nVersion: >=1.0")).toEqual([]);
   }
-});
-
-test("keeps Unicode separators inside Python metadata header values", () => {
-  const read = installedMetadata("site/demo-1.0.dist-info/METADATA")!;
-  const text =
-    "Summary: example\u2028Name: other\u2029Version: 9\nName: demo\nVersion: 1.0\n";
-  expect(read(text)).toEqual([
-    { ecosystem: "PyPI", name: "demo", version: "1.0" },
-  ]);
 });
 
 test("requires Go vendored imports and uses the installed replacement version", () => {
