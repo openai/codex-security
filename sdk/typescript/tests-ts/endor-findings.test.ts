@@ -138,6 +138,21 @@ test("recognizes complete empty Endor responses including omitted protobuf objec
   }
 });
 
+test("checks both Endor counts when the response has no page cursor", () => {
+  const objects = [endorFinding()];
+  const report = (total_size: number, count: string) => ({
+    list: { objects, response: { total_size } },
+    count_response: { count },
+  });
+  expect(() => normalizeEndorFindings(report(2, "1"))).toThrow(
+    "complete export",
+  );
+  expect(() => normalizeEndorFindings(report(1, "2"))).toThrow(
+    "complete export",
+  );
+  expect(project(report(1, "1"))).toEqual(project(objects));
+});
+
 test.each([
   [{ list: { response: { next_page_id: 2 } } }, "next_page_id"],
   [{ list: { items: [endorFinding()] } }, "Endor list.objects"],
