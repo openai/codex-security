@@ -179,27 +179,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test.each([
-  "    ```\n    " + progress(1),
-  "- Example\n\n  ~~~text\n    " + progress(1) + "\n    ~~~",
-  "1. Example\n\n    ```text\n   " + progress(1) + "\n   ```",
-])(
-  "keeps live markers after indented code or a fenced list example",
-  (example) => {
-    const event = message([example, "", progress(2), dispatch(2)].join("\n"));
-    expect(scanProgressUpdatesFromEvent(event)).toEqual([
-      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-    ]);
-    expect(workerStatusFromEvent(event)).toEqual({
-      kind: "dispatch",
-      phase: "ranking",
-      planned: 2,
-      started: 2,
-    });
-  },
-);
-
-test("reports only the live progress and dispatch after fenced and inline examples", () => {
+test("reports only live progress and dispatch after Markdown examples", () => {
   const event = message(
     [
       "~~~text",
@@ -208,11 +188,18 @@ test("reports only the live progress and dispatch after fenced and inline exampl
       dispatch(1),
       "~~~",
       "```example with `ticks```",
+      "    ```\n    " + progress(1),
+      progress(0),
+      "- Example\n\n  ~~~text\n    " + progress(1) + "\n    ~~~",
+      progress(1),
+      "1. Example\n\n    ```text\n   " + progress(1) + "\n   ```",
       progress(2),
       dispatch(2),
     ].join("\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
+    { phase: "discovery", filesCompleted: 1, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
   expect(workerStatusFromEvent(event)).toEqual({

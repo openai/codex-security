@@ -141,15 +141,13 @@ function linesOutsideFences(text: string): string[] {
   for (const line of text.split(/\r\n?|\n/u)) {
     // List fences use indentation relative to the item. Keep the original
     // line for marker matching, which always requires column zero.
-    let content = line;
-    if (listIndent && line.startsWith(listIndent)) {
-      content = line.slice(listIndent.length);
-    } else if (fence === null && line.trim() !== "") {
+    let indent = line.startsWith(listIndent) ? listIndent.length : 0;
+    if (!indent && !fence && line.trim()) {
       const item = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)/u.exec(line);
-      listIndent = " ".repeat(item?.[0].length ?? 0);
-      content = line.slice(listIndent.length);
+      indent = item?.[0].length ?? 0;
+      listIndent = " ".repeat(indent);
     }
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(content);
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line.slice(indent));
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
