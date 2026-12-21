@@ -1403,8 +1403,12 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   const events: string[] = [];
   const executor = draftExecutor((request, options) => {
     expect(request.scope.paths).toEqual(["."]);
+    // @ts-expect-error A JavaScript executor can send an invalid event.
+    options.onEvent?.({ type: "invalid" });
     options.onEvent?.(progressEvent);
-    options.onEvent?.(activityEvent);
+    const activity = structuredClone(activityEvent);
+    options.onEvent?.(activity);
+    activity.activity.paths.push("mutated after dispatch");
   });
   class Options {
     get executor() {
@@ -1412,6 +1416,7 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
     }
     onEvent(event: ScanExecutionEvent) {
       events.push(event.type);
+      if (event.type === "activity") events.push(...event.activity.paths);
       if (event.type === "progress")
         throw new Error("Optional progress failed");
     }
@@ -1430,6 +1435,9 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   );
   expect(events).toContain("progress");
   expect(events).toContain("activity");
+  expect(events).toContain("service-a/index.ts");
+  expect(events).not.toContain("mutated after dispatch");
+  expect(events).not.toContain("invalid");
 });
 
 async function telemetry(input: HostedScanInput) {
