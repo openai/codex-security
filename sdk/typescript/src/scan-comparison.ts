@@ -104,10 +104,12 @@ export interface ScanComparisonInput {
 }
 
 interface SavedComparisonContext {
+  knownLeadIds?: readonly string[];
   crossModeOccurrenceIds?: readonly string[];
 }
 
 export interface ScanMatchingBatch {
+  knownLeadIds?: readonly string[];
   supportsBatchSave?: boolean;
   saveIfMissing?: boolean;
   afterScanId: string;
@@ -157,6 +159,7 @@ export function resolveMatchingBatch(
     before: beforeScans.flatMap(({ findings }) => findings),
     after,
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
+    ...(batch.knownLeadIds ? { knownLeadIds: batch.knownLeadIds } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
   return {
@@ -928,9 +931,9 @@ export async function matchCompletedScan(
       Array.isArray(finding["knownScanIds"]) ? finding["knownScanIds"] : [],
     ),
   );
-  const falsePositiveScans = new Map(
-    options.falsePositives.map(
-      ({ findingId, sourceScanId }) => [findingId, sourceScanId] as const,
+  const dismissals = new Set(
+    options.falsePositives.map(({ findingId, sourceScanId }) =>
+      JSON.stringify([sourceScanId, findingId]),
     ),
   );
 
@@ -956,7 +959,7 @@ export async function matchCompletedScan(
       findings.some(
         (finding) =>
           previousOccurrences.has(finding.occurrenceId) ||
-          falsePositiveScans.get(finding["findingId"]) === scanId,
+          dismissals.has(JSON.stringify([scanId, finding["findingId"]])),
       ),
   );
   if (batch.beforeScans.length === 0) return;
@@ -985,19 +988,18 @@ function reconcileComparison(
   comparison: ScanComparisonResult;
   complete: boolean;
 } {
-  const roots = findingGroupRoots(
-    response.matches.map((match) =>
-      [...match.beforeOccurrenceIds, ...match.afterOccurrenceIds].map(
-        input.issueKey,
-      ),
-    ),
-  );
-  const key = (id: string) => {
-    const stable = input.issueKey(id);
-    return roots.get(stable) ?? stable;
-  };
   const expandBefore = (id: string) =>
     input.catalogue.get(id)!.map((finding) => finding.occurrenceId);
+  const groups = response.matches.map((match) => [
+    ...match.beforeOccurrenceIds.flatMap(expandBefore),
+    ...match.afterOccurrenceIds,
+  ]);
+  const issueKey = input.issueKeys(groups);
+  const roots = findingGroupRoots(groups.map((group) => group.map(issueKey)));
+  const key = (id: string) => {
+    const stable = issueKey(id);
+    return roots.get(stable) ?? stable;
+  };
   // Model-selected occurrences lead each side, followed by implicit links in input order.
   function groupSide(side: "before" | "after") {
     const preferred = response.matches.flatMap((match) =>
@@ -1422,7 +1424,9 @@ export async function comparisonEnvironment(
   return environment;
 }
 
-function indexComparisonInput(input: ScanComparisonInput) {
+function indexComparisonInput(
+  input: ScanComparisonInput & SavedComparisonContext,
+) {
   if (!Array.isArray(input.before) || !Array.isArray(input.after))
     throw new CodexSecurityError("Scan comparison findings must be arrays.");
   const before = new Map<string, Finding>();
@@ -1450,7 +1454,12 @@ function indexComparisonInput(input: ScanComparisonInput) {
   return {
     before,
     after,
-    ...findingHistory(input.before, input.after, input.knownFindingGroups),
+    ...findingHistory(
+      input.before,
+      input.after,
+      input.knownFindingGroups,
+      input.knownLeadIds,
+    ),
   };
 }
 
