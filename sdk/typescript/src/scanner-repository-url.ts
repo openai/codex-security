@@ -92,19 +92,19 @@ export function scannerRepositoryBinding(
       ? "gitlab"
       : references.find((ref) => ref.platform)?.platform;
   const source: ExternalSourceRepository = { url, platform };
-  const expected = target === "cloud" ? cloudRepositoryUrlKey(url) : undefined;
+  // A declared GitLab project keeps its case-sensitive path, even on a custom host.
+  const key = platform === "gitlab" ? repositoryUrlKey : cloudRepositoryUrlKey;
+  const expected = target === "cloud" ? key(url) : undefined;
   function check(claim: unknown) {
     const retained = declaredScannerRepositoryUrl(claim, provider, target);
-    if (target === "cloud") {
-      if (cloudRepositoryUrlKey(retained) !== expected)
-        throw new CodexSecurityError(
-          `${provider} repository URL does not match --source-repository-url.`,
-        );
-    } else if (!hostedRepositoryMatches(source, retained)) {
+    const matches =
+      expected === undefined
+        ? hostedRepositoryMatches(source, retained)
+        : key(retained) === expected;
+    if (!matches)
       throw new CodexSecurityError(
         `${provider} findings name a different repository than --source-repository-url.`,
       );
-    }
     return retained;
   }
   for (const ref of references) {

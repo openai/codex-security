@@ -169,6 +169,8 @@ test("file and normalized imports verify repository and finding identity, even f
 });
 
 const cloudFixture = createPublicationFixture();
+const readCloudReport = (file: string) =>
+  readTenableFindings(file, repositoryUrl, [], "cloud");
 async function destination() {
   const cloud = await cloudFixture(report, repositoryUrl);
   cloud.state.mediaType =
@@ -177,7 +179,7 @@ async function destination() {
   return cloud;
 }
 
-test("only Cloud folds repository path case on custom GitHub Enterprise hosts", async () => {
+test("Cloud folds custom GitHub path case but respects explicit GitLab mappings", async () => {
   await using fixture = await checkout();
   const original = "https://git.example.com/Org/Repo";
   const declared = original.toLowerCase();
@@ -185,6 +187,14 @@ test("only Cloud folds repository path case on custom GitHub Enterprise hosts", 
   await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
     /different repository/,
   );
+  await expect(
+    readTenableFindings(
+      fixture.file,
+      declared,
+      [{ url: declared, platform: "gitlab" }],
+      "cloud",
+    ),
+  ).rejects.toThrow(/repository/);
   const result = await readTenableFindings(fixture.file, declared, [], "cloud");
   expect(result.findings[0]!.evidence.source_data).toMatchObject({
     repository_url: original,
@@ -201,12 +211,7 @@ test("Cloud excludes oversized Tenable fields and IDs while retaining eligible f
       { ...row, finding_id: "x".repeat(513) },
     ],
   });
-  const result = await readTenableFindings(
-    fixture.file,
-    repositoryUrl,
-    [],
-    "cloud",
-  );
+  const result = await readCloudReport(fixture.file);
   expect(result.read).toBe(3);
   expect(result.findings.map((item) => item.source_finding_id)).toEqual([
     "00018",
@@ -248,12 +253,7 @@ test("the CLI publishes a Tenable finding with its literal ID, source and eviden
 
 test("Cloud requires a verified Tenable repository independent of the report and rows", async () => {
   const cloud = await destination();
-  const parsed = await readTenableFindings(
-    cloud.file,
-    repositoryUrl,
-    [],
-    "cloud",
-  );
+  const parsed = await readCloudReport(cloud.file);
   const settings = { ...options, provider: source.provider };
   const deps = { ...cloud.deps, sourceRepositories: [{ url: repositoryUrl }] };
   await expect(
@@ -275,12 +275,7 @@ test("Cloud requires a verified Tenable repository independent of the report and
 
 test("normalized Tenable publication rejects changed identities and mislabeled native rows before upload", async () => {
   const cloud = await destination();
-  const parsed = await readTenableFindings(
-    cloud.file,
-    repositoryUrl,
-    [],
-    "cloud",
-  );
+  const parsed = await readCloudReport(cloud.file);
   const settings = { ...options, ...source };
   const otherId = structuredClone(parsed);
   otherId.findings[0]!.source_finding_id = "17";
