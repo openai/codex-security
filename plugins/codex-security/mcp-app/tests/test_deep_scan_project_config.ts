@@ -57,6 +57,23 @@ test("explicit BOM-prefixed JSON retains zero subagents, equivalent time limits 
   );
 });
 
+test("empty or partial settings do not apply defaults or authorize validation", async (t) => {
+  const root = await temporaryDirectory("deep-project-config-", true);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "security.json");
+  for (const input of [
+    {},
+    { scan: { deep: {}, validation: {} } },
+    { scan: { validation: { continuum: validation.continuum, tenzai } } },
+  ]) {
+    await writeFile(path, JSON.stringify(input));
+    assert.deepEqual(await readDeepScanProjectConfig(path, root), {
+      path,
+      settings: {},
+    });
+  }
+});
+
 await test("unsupported settings and contradictory time aliases fail before launch", async () => {
   const root = await temporaryDirectory("deep-project-rejections-");
   try {
