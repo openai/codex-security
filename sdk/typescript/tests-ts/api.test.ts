@@ -7369,7 +7369,24 @@ await import(pathToFileURL(process.argv[1]));
                 contract: { target: { allowedKinds: ["git_revision"] } },
               };
             if (args[0] === "complete-scan")
-              return { scan: { cost: { estimatedUsd: 2 } } };
+              return {
+                scan: {
+                  cost: {
+                    model: "test",
+                    inputTokens: 10,
+                    cachedInputTokens: 2,
+                    cacheWriteInputTokens: 0,
+                    outputTokens: 4,
+                    estimatedUsd: 2,
+                    // A bad optional range must not mask the recorded stop.
+                    estimatedUsdRange: {
+                      context: "unknown",
+                      min: "bad",
+                      max: null,
+                    },
+                  },
+                },
+              };
             return mockWorkbench(args, input);
           },
         },
