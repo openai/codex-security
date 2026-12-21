@@ -915,8 +915,13 @@ export async function runSecurityPolicyStages(options: {
       );
       await output.verify();
       await rename(temporary, join(output.path, MANIFEST_NAME));
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
+    } catch (error) {
+      try {
+        // Without a pinned descriptor, cleanup could target a replacement.
+        if (output.path === outputDir) await output.verify();
+        await rm(temporary, { force: true });
+      } catch {}
+      throw error;
     }
   };
   const saveModelDocument = async (): Promise<string | null> => {

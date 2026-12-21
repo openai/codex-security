@@ -16,7 +16,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import Ajv, { type AnySchema } from "ajv";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -318,16 +318,20 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
-  test("the output guard also detects a replaced directory without procfs", async () => {
-    const files = await fixture();
+  function hideProcfs() {
     const original = filesystem.realpath;
-    using _realpath = spyOn(filesystem, "realpath").mockImplementation((async (
+    return spyOn(filesystem, "realpath").mockImplementation((async (
       ...args: Parameters<typeof original>
     ) => {
       if (String(args[0]).startsWith("/proc/self/fd/"))
         throw Object.assign(new Error("No procfs"), { code: "ENOENT" });
       return original(...args);
     }) as typeof original);
+  }
+
+  test("the output guard also detects a replaced directory without procfs", async () => {
+    const files = await fixture();
+    using _realpath = hideProcfs();
     await using f = createPolicyClient(files);
     await expect(
       f.generate({
@@ -374,9 +378,12 @@ describe("CodexSecurity policy API", () => {
     },
   );
 
-  test("rechecks the output directory before publishing a staged checkpoint", async () => {
+  const modes = ["native", "no procfs"];
+  test.each(modes)("rechecks a staged checkpoint (%s)", async (mode) => {
     await using f = await setup();
+    using _realpath = mode === "no procfs" ? hideProcfs() : null;
     const archived = join(f.root, "archived");
+    let stagedPath = "";
     const open = filesystem.open;
     using _opening = spyOn(filesystem, "open").mockImplementation(
       async (...args: Parameters<typeof open>) => {
@@ -387,6 +394,8 @@ describe("CodexSecurity policy API", () => {
             await close();
             renameSync(f.outputDir, archived);
             mkdirSync(f.outputDir, { mode: 0o700 });
+            stagedPath = String(args[0]);
+            await writeFile(join(f.outputDir, basename(stagedPath)), "keep");
           };
         }
         return file;
@@ -395,7 +404,11 @@ describe("CodexSecurity policy API", () => {
     await expect(f.generate()).rejects.toThrow(
       "Policy output directory changed",
     );
-    expect(await readdir(f.outputDir)).toEqual([]);
+    const name = basename(stagedPath);
+    expect(await readdir(f.outputDir)).toEqual([name]);
+    expect(await readFile(join(f.outputDir, name), "utf8")).toBe("keep");
+    if (stagedPath.startsWith("/proc/self/fd/"))
+      expect(await readdir(archived)).not.toContain(name);
     expect(await readdir(archived)).toContain("project-spec.md");
   });
 
