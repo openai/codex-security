@@ -6,6 +6,7 @@ import {
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
+import { remediationAction } from "./remediation-options";
 import { selectRow } from "./sqlite-rows";
 import { timestamp } from "./usage-values";
 
@@ -14,10 +15,10 @@ export const credential = z.strictObject({
   requestId: z.guid().toLowerCase(),
   actionToken: z.guid().toLowerCase(),
 });
-export const action = credential.extend({
+export const versionedCredential = credential.extend({
   expectedVersion: z.int().positive(),
-  action: z.enum(["apply", "verify"]),
 });
+export const action = versionedCredential.extend({ action: remediationAction });
 type Credential = z.infer<typeof credential>;
 export type Attempt = {
   request_id: string;

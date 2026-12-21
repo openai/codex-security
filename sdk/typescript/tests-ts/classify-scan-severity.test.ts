@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifyScanDirectorySeverity,
   type ClassifyScanSeverityOptions,
@@ -33,6 +33,7 @@ import {
   type PrepareScanPublicationOptions,
 } from "../src/publication.js";
 import { publishScanInternal } from "../src/publish.js";
+import * as runtime from "../src/runtime.js";
 import { runWorkbench } from "../src/runtime.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -926,4 +927,52 @@ test("retrying a failed result write needs no new model calls", async () => {
   expect((await readClassification(scanId))!.assessments).toEqual(
     result.assessments,
   );
+});
+
+test("saved severity replies must identify the requested scan and selected findings", async () => {
+  const { classify, readClassification } = await fixture();
+  const {
+    scanId,
+    assessments,
+    assessedAt,
+    classificationRuns,
+    rubricSha256,
+    knowledgeBaseSha256,
+  } = await classify({
+    codex: recordingClassifier().codex,
+    classificationRuns: 1,
+  });
+  const binding = {
+    assessedAt,
+    classificationRuns: classificationRuns ?? null,
+    rubricSha256,
+    knowledgeBaseSha256,
+  };
+  const rows = assessments.map((item) => ({ ...item, ...binding }));
+  const saved = {
+    ...binding,
+    scanId,
+    assessments: rows,
+    findingIds: rows.map((row) => row.findingId),
+  };
+  const first = rows[0]!;
+  using workbench = spyOn(runtime, "runWorkbench");
+  workbench.mockResolvedValue({});
+  expect(await readClassification(scanId)).toBeUndefined();
+  workbench.mockResolvedValue({ ...saved, scanId: "other" });
+  await expect(readClassification(scanId)).rejects.toThrow("another scan");
+  for (const fields of [
+    { findingIds: [first.findingId, "other"] },
+    { findingIds: [first.findingId, first.findingId] },
+    { assessments: [first, first] },
+  ]) {
+    workbench.mockResolvedValue({ ...saved, ...fields });
+    await expect(readClassification(scanId)).rejects.toThrow("finding ID");
+  }
+  workbench.mockResolvedValue({
+    assessments: [{ ...first, classificationRuns: null, inputSha256: 42 }],
+  });
+  await expect(
+    classify({ codex: recordingClassifier().codex }),
+  ).rejects.toThrow("inputSha256");
 });

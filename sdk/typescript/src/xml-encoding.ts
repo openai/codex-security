@@ -1,3 +1,4 @@
+/* Generated from plugin xml-encoding.ts. Run `pnpm generate:models`. */
 // XML can signal its byte order with a BOM or the opening '<' code unit.
 export function xmlEncoding(bytes: Uint8Array) {
   const [first, second] = bytes;
