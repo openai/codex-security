@@ -2,7 +2,7 @@ import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { asRecord } from './json.ts';
-import { readReportFile, type ScanResults } from './results.ts';
+import { readFinding, readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
 
 export async function collectReports(result: ScanResults): Promise<Map<string, Buffer>> {
@@ -18,6 +18,8 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
     let document;
     try {
       document = asRecord(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data)));
+      if (name === 'findings.json' && Array.isArray(document?.findings))
+        document.findings.forEach(readFinding);
     } catch (error) {
       throw new Error(`Invalid required report: ${name}. ${error instanceof Error ? error.message : String(error)}`);
     }

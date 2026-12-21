@@ -100280,8 +100280,13 @@ function memberCount(source) {
   }
   return count;
 }
+function hasResultMessage(result) {
+  if (!isRecord(result) || !isRecord(result.message)) return false;
+  const { text, id, markdown, arguments: args } = result.message;
+  return (text !== void 0 || id !== void 0) && [text, id, markdown].every((field) => field === void 0 || typeof field === "string") && (args === void 0 || Array.isArray(args) && args.every((arg) => typeof arg === "string"));
+}
 function isSarifReport(value) {
-  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
+  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0 && (run.results === void 0 || Array.isArray(run.results) && run.results.every(hasResultMessage)));
 }
 function parseSarif(bytes) {
   const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -100497,6 +100502,8 @@ async function collectReports(result) {
     let document2;
     try {
       document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
+      if (name === "findings.json" && Array.isArray(document2?.findings))
+        document2.findings.forEach(readFinding);
     } catch (error2) {
       throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
     }
