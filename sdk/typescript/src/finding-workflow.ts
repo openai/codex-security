@@ -200,10 +200,9 @@ export class FindingWorkflow {
   ): Promise<WorkflowSource | null> {
     const { source } = await this.request("source", { ...options, repository });
     if (source === null && options.optional) return null;
-    const parsed = workflowSourceSchema.safeParse(source);
-    if (!parsed.success)
+    if (!workflowSourceSchema.validate(source))
       throw new CodexSecurityError("Invalid workflow source snapshot.");
-    return parsed.data;
+    return source;
   }
 
   async getReview(key: string): Promise<unknown> {
