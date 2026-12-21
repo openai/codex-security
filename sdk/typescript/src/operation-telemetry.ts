@@ -206,7 +206,8 @@ export class OperationTelemetry {
       if (!review) return;
       // Concurrent clients must agree on the first completely published ID.
       try {
-        await writeAtomicJson(path, this.#bindingContents(), "exclusive");
+        const binding = { operationId: this.operationId };
+        await writeAtomicJson(path, binding, "exclusive");
         return;
       } catch (error) {
         if (nodeErrorCode(error) !== "EEXIST") throw error;
@@ -230,20 +231,22 @@ export class OperationTelemetry {
     this.operationId = saved.operationId;
   }
 
-  #bindingContents() {
-    return this.#options.command === "scan"
-      ? { ...this.context, usageScopeId: this.#usageScopeId }
-      : { operationId: this.operationId };
+  bindScan(scanId: string) {
+    return this.#bind(scanId, {
+      ...this.context,
+      usageScopeId: this.#usageScopeId,
+    });
   }
 
-  async bindOperation(bindingId: string): Promise<void> {
+  bindReview(reviewId: string) {
+    return this.#bind(reviewId, { operationId: this.operationId });
+  }
+
+  async #bind(bindingId: string, contents: object): Promise<void> {
     if (!this.#ready) return;
     try {
       // A concurrent resume must never read a truncated cumulative usage scope.
-      await writeAtomicJson(
-        this.#bindingPath(bindingId),
-        this.#bindingContents(),
-      );
+      await writeAtomicJson(this.#bindingPath(bindingId), contents);
     } catch (error) {
       this.#error(error);
     }

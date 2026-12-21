@@ -1567,7 +1567,7 @@ export class CodexSecurity {
           if (evidence !== null) {
             // Make the generated destination joinable before the cache becomes visible.
             if (inputs.outputDir === null)
-              await this.#operationTelemetry?.bindOperation(
+              await this.#operationTelemetry?.bindReview(
                 validationBinding(workflow.id, key, outputDir),
               );
             await workflow.saveReview(
@@ -3399,7 +3399,7 @@ export class CodexSecurity {
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
       activeScan = { id: scanId, options: workbenchOptions };
-      await this.#operationTelemetry?.bindOperation(scanId);
+      await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
       notifyScanRegistered(

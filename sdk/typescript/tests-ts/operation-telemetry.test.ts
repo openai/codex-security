@@ -387,7 +387,7 @@ test.each(["scan", "validate"] as const)(
     const journal = new OperationTelemetry(options);
     await journal.start();
     await journal.activatePersistence([], { bindingId: "saved" });
-    if (command === "scan") await journal.bindOperation("saved");
+    if (command === "scan") await journal.bindScan("saved");
     await journal.finish("completed");
     const root = join(directory, "telemetry");
     const name = (await readdir(root)).find((name) =>
@@ -491,7 +491,7 @@ test.each(["operationId", "usageScopeId"] as const)(
       context: { operationId: "" },
     });
     await first.start();
-    await first.bindOperation("scan");
+    await first.bindScan("scan");
     await first.finish("failed");
     const store = join(directory, "telemetry");
     const binding = (await readdir(store)).find((name) =>
@@ -504,7 +504,7 @@ test.each(["operationId", "usageScopeId"] as const)(
       resumeScanId: "scan",
     });
     await resumed.start();
-    await resumed.bindOperation("scan");
+    await resumed.bindScan("scan");
     await resumed.finish("completed");
     const { events, parseFailures } = await readOperationTelemetry(directory);
     expect(parseFailures).toBe(0);
@@ -727,7 +727,7 @@ test("a canceled scan, cumulative resume and fresh retry charge each usage scope
   const options = { directory, ...journalOptions };
   const scan = new OperationTelemetry(options);
   await scan.start();
-  await scan.bindOperation("canceled-scan");
+  await scan.bindScan("canceled-scan");
   scan.measurement = measurement(4);
   await scan.finish("canceled");
 
@@ -736,7 +736,7 @@ test("a canceled scan, cumulative resume and fresh retry charge each usage scope
     resumeScanId: "canceled-scan",
   });
   await resume.start();
-  await resume.bindOperation("canceled-scan");
+  await resume.bindScan("canceled-scan");
   resume.measurement = measurement(7);
   await resume.finish("completed", { findingCount: 1 });
   await resume.finish("canceled");
@@ -773,7 +773,7 @@ async function checkAttemptSummary(deferred: boolean) {
   const options = { directory, ...journalOptions };
   const first = new OperationTelemetry(options);
   await first.start();
-  await first.bindOperation("synthetic-scan");
+  await first.bindScan("synthetic-scan");
   first.measurement = { ...measurement(10), coverage: "partial" };
   await first.finish("failed");
   await first.finish("completed");
@@ -794,7 +794,7 @@ async function checkAttemptSummary(deferred: boolean) {
   const binding = join(dir, name);
   const prior = join(directory, "old-binding");
   await link(binding, prior);
-  await resumed.bindOperation("synthetic-scan");
+  await resumed.bindScan("synthetic-scan");
   expect((await Bun.file(prior).json()).attemptId).toBe(first.attemptId);
   expect((await Bun.file(binding).json()).attemptId).toBe(resumed.attemptId);
   resumed.measurement = measurement(15);
