@@ -1,24 +1,35 @@
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { compare, docker, remove, withCleanup } from "../scripts/compare.mjs";
+
+export async function buildImage(
+  tags,
+  target,
+  context,
+  { dockerfile, args = {} } = {},
+) {
+  const tag = "codex-security-optimizer:" + randomUUID();
+  await docker(
+    "build",
+    "--network=none",
+    "-q",
+    "-t",
+    tag,
+    "--target",
+    target,
+    ...(dockerfile ? ["-f", dockerfile] : []),
+    ...Object.entries(args).flatMap(([key, value]) => [
+      "--build-arg",
+      key + "=" + value,
+    ]),
+    context,
+  );
+  tags.push(tag);
+  return docker("image", "inspect", "-f", "{{.Id}}", tag);
+}
 
 export async function demo() {
   const tags = [];
-  async function build(target) {
-    const tag = `codex-security-demo:${randomUUID()}`;
-    await docker(
-      "build",
-      "--network=none",
-      "-q",
-      "--target",
-      target,
-      "-t",
-      tag,
-      fileURLToPath(new URL(".", import.meta.url)),
-    );
-    tags.push(tag);
-    return docker("image", "inspect", "-f", "{{.Id}}", tag);
-  }
+  const build = (target) => buildImage(tags, target, import.meta.dirname);
   let report;
   return withCleanup(
     async () => {

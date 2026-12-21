@@ -3,7 +3,7 @@ import { test } from "bun:test";
 import {
   assessSavings,
   layerCosts,
-  measureLayers,
+  createLayerMeter,
   preferredPair,
   scoreSavings,
 } from "../bin/optimize-container/scripts/layers.mjs";
@@ -12,20 +12,25 @@ function image(Id: string, Size: number, ...Layers: string[]) {
   return { Id, Size, RootFS: { Layers } };
 }
 
+function histories(rows: Record<string, string>) {
+  return createLayerMeter(async (...args: string[]) => {
+    assert.ok(args.includes("--human=false"));
+    const row = rows[args.at(-1)!];
+    if (!row) throw new Error("history unavailable");
+    return row;
+  });
+}
+
 test("deduplicates only common parent chains and skips history metadata", async () => {
   const source = image("source", 100, "base", "tools", "payload");
   const app = image("app", 75, "base", "runtime", "payload");
   const dev = image("dev", 80, "base", "runtime", "shell");
-  const histories = new Map([
-    ["source", "0\n5\n45\n0\n50"],
-    ["app", "5\n20\n0\n50"],
-    ["dev", "10\n20\n50"],
-  ]);
-  async function docker(...args: string[]) {
-    assert.ok(args.includes("--human=false"));
-    return histories.get(args.at(-1)!);
-  }
-  assert.deepEqual(await layerCosts(docker, source, app, dev), {
+  const measure = histories({
+    source: "0\n5\n45\n0\n50",
+    app: "5\n20\n0\n50",
+    dev: "10\n20\n50",
+  });
+  assert.deepEqual(await layerCosts(measure, source, app, dev), {
     sourceAppSharedBytes: 50,
     appIncrementalBytes: 25,
     appDevSharedBytes: 70,
@@ -40,15 +45,12 @@ test("flattening can increase update cost despite reducing gross size", async ()
   const source = image("source", 100, "base", "payload");
   const app = image("flat", 97, "flattened", "empty");
   const calls: string[] = [];
-  const result = await layerCosts(
-    async (...args: string[]) => {
-      calls.push(args.at(-1)!);
-      return args.at(-1) === "source" ? "60\n40" : "0\n0\n97";
-    },
-    source,
-    app,
-    app,
-  );
+  const measureLayers = createLayerMeter(async (...args: string[]) => {
+    calls.push(args.at(-1)!);
+    return args.at(-1) === "source" ? "60\n40" : "0\n0\n97";
+  });
+  const result = await layerCosts(measureLayers, source, app, app);
+  await measureLayers([source, app]);
   assert.deepEqual(calls, ["source", "flat"]);
   assert.equal(result.appIncrementalBytes, 97);
   assert.equal(result.pairBytes, 97);
@@ -66,13 +68,11 @@ test("flattening can increase update cost despite reducing gross size", async ()
 test("uses both histories to account for a shared zero-byte WORKDIR layer", async () => {
   const first = image("first", 105, "runtime", "workdir", "notes");
   const second = image("second", 107, "runtime", "workdir", "reviews");
-  const result = await layerCosts(
-    async (...args: string[]) =>
-      args.at(-1) === "first" ? "0\n5\n0\n0\n100" : "0\n7\n0\n0\n100",
-    first,
-    first,
-    second,
-  );
+  const measure = histories({
+    first: "0\n5\n0\n0\n100",
+    second: "0\n7\n0\n0\n100",
+  });
+  const result = await layerCosts(measure, first, first, second);
   assert.equal(result.appDevSharedBytes, 100);
   assert.equal(result.pairBytes, 112);
 });
@@ -81,16 +81,10 @@ test("ambiguous, unavailable or inconsistent history leaves estimates unknown", 
   const source = image("source", 10, "base", "empty", "a");
   const app = image("app", 9, "base", "empty", "b");
   const dev = image("dev", 11, "base", "empty", "c");
-  const result = await layerCosts(
-    async (...args: string[]) => {
-      if (args.at(-1) === "source") throw new Error("history unavailable");
-      // The zero-byte filesystem layer could fall before or after the 9.
-      return args.at(-1) === "app" ? "0\n9\n0\n0" : "4\n0\n5";
-    },
-    source,
-    app,
-    dev,
-  );
+  // The zero-byte filesystem layer could fall before or after the 9.
+  const measure = histories({ app: "0\n9\n0\n0", dev: "4\n0\n5" });
+  const result = await layerCosts(measure, source, app, dev);
+  assert.deepEqual((await measure([app])).warnings, []);
   assert.equal(result.sourceLastNonemptyLayerBytes, null);
   assert.equal(result.appLastNonemptyLayerBytes, 9);
   assert.equal(result.appIncrementalBytes, null);
@@ -108,12 +102,8 @@ test("ambiguous, unavailable or inconsistent history leaves estimates unknown", 
 test("a matching total cannot validate an impossible layer count", async () => {
   const source = image("source", 100, "base", "payload");
   const app = image("app", 80, "flat");
-  const costs = await layerCosts(
-    async (...args: string[]) => (args.at(-1) === "source" ? "100" : "30\n50"),
-    source,
-    app,
-    app,
-  );
+  const measure = histories({ source: "100", app: "30\n50" });
+  const costs = await layerCosts(measure, source, app, app);
   assert.equal(costs.pairBytes, 80);
   assert.equal(costs.sourceLastNonemptyLayerBytes, null);
   assert.equal(costs.appLastNonemptyLayerBytes, null);
@@ -186,20 +176,19 @@ test("a cached toolchain changes the winner without double-counting nested prefi
   const independent = image("independent", 80, "base", "tools", "payload");
   const sibling = image("sibling", 85, "base", "tools", "other");
   const base = image("base", 50, "base");
-  const histories = new Map([
-    ["source", "10\n90"],
-    ["app", "10\n50"],
-    ["integrated", "20\n10\n50"],
-    ["independent", "10\n20\n50"],
-    ["sibling", "15\n20\n50"],
-    ["base", "50"],
-  ]);
-  const docker = async (...args: string[]) => histories.get(args.at(-1)!);
+  const measureLayers = histories({
+    source: "10\n90",
+    app: "10\n50",
+    integrated: "20\n10\n50",
+    independent: "10\n20\n50",
+    sibling: "15\n20\n50",
+    base: "50",
+  });
   async function assess(
     dev: ReturnType<typeof image>,
     peers: ReturnType<typeof image>[],
   ) {
-    const costs = await layerCosts(docker, source, app, dev, peers);
+    const costs = await layerCosts(measureLayers, source, app, dev, peers);
     return {
       ...pair(60, costs.pairBytes, 10),
       layerCosts: costs,
@@ -226,20 +215,16 @@ test("a tiny notice layer cannot hide the measured cost of replacing the app", a
   const updatedSource = image("source2", 101, "base", "v2", "notice");
   const app = image("app", 80, "flat-v1", "notice");
   const updatedApp = image("app2", 81, "flat-v2", "notice");
-  const history = new Map([
-    ["source", "1\n9\n90"],
-    ["source2", "1\n10\n90"],
-    ["app", "1\n79"],
-    ["app2", "1\n80"],
-  ]);
-  const costs = await layerCosts(
-    async (...args: string[]) => history.get(args.at(-1)!),
-    source,
-    app,
-    app,
-    [updatedApp],
-    { updatedSource, updatedApp },
-  );
+  const measure = histories({
+    source: "1\n9\n90",
+    source2: "1\n10\n90",
+    app: "1\n79",
+    app2: "1\n80",
+  });
+  const costs = await layerCosts(measure, source, app, app, [updatedApp], {
+    updatedSource,
+    updatedApp,
+  });
   assert.equal(costs.sourceLastNonemptyLayerBytes, 1);
   assert.equal(costs.appLastNonemptyLayerBytes, 1);
   // Cold install and refresh are independent of other installed images.
@@ -260,12 +245,13 @@ test("ambiguous measured refresh cannot fall back to a passing estimate", async 
   const source = image("source", 100, "source");
   const app = image("app", 81, "base", "v1", "notice");
   const updatedApp = image("app2", 81, "base", "v2", "notice");
-  const docker = async (...args: string[]) => {
-    if (args.at(-1) === "source") return "100";
-    if (args.at(-1) === "base") return "80";
-    return "0\n1\n80\n0";
-  };
-  const costs = await layerCosts(docker, source, app, app, [], {
+  const measureLayers = histories({
+    source: "100",
+    base: "80",
+    app: "0\n1\n80\n0",
+    app2: "0\n1\n80\n0",
+  });
+  const costs = await layerCosts(measureLayers, source, app, app, [], {
     updatedSource: source,
     updatedApp,
   });
@@ -281,7 +267,7 @@ test("ambiguous measured refresh cannot fall back to a passing estimate", async 
 
   // An image with the exact shared chain can resolve the ambiguity.
   const base = image("base", 80, "base");
-  const { additional } = await measureLayers(docker, [app, updatedApp, base]);
+  const { additional } = await measureLayers([app, updatedApp, base]);
   assert.equal(additional([app, updatedApp]), null);
   assert.equal(additional([app, updatedApp, base]), 82);
   assert.equal(additional([base, updatedApp, app]), 82);
@@ -292,16 +278,18 @@ test("joint rollout and rollback count each chain once above the actual cache", 
   const current = image("current", 82, "base", "tools", "new");
   const alias = image("alias", 82, "base", "tools", "new");
   const sibling = image("sibling", 55, "base", "other");
-  const histories = new Map([
-    ["previous", "10\n20\n50"],
-    ["current", "12\n20\n50"],
-    ["alias", "12\n20\n50"],
-    ["sibling", "5\n50"],
+  const measureLayers = histories({
+    previous: "10\n20\n50",
+    current: "12\n20\n50",
+    alias: "12\n20\n50",
+    sibling: "5\n50",
+  });
+  const { additional } = await measureLayers([
+    previous,
+    current,
+    alias,
+    sibling,
   ]);
-  const { additional } = await measureLayers(
-    async (...args: string[]) => histories.get(args.at(-1)!),
-    [previous, current, alias, sibling],
-  );
   const rollout = [current, alias, current, sibling];
   assert.equal(additional(rollout), 87);
   assert.equal(additional(rollout, [previous, previous]), 17);

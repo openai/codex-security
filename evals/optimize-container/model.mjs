@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -10,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readPrompt, validChoice } from "./experiment.mjs";
 import { layoutDockerfile } from "./fixtures/proposal/index.mjs";
 
 const [out, model] = process.argv.slice(2);
@@ -21,7 +21,7 @@ const layers = {
 };
 const json = (value) => JSON.stringify(value, null, 2) + "\n";
 
-function run(cwd, input, record, task) {
+function run(cwd, input, record, { task, choices }) {
   // Only the prompt goes to stdin. Keep the answer key and other trials
   // outside the working directory, including when resuming a partial run.
   const schemaPath = join(cwd, "schema.json");
@@ -101,37 +101,25 @@ function run(cwd, input, record, task) {
       layoutDockerfile(answer);
       return answer;
     }
-    if (
-      typeof answer?.choice === "string" &&
-      /^[A-Z]$/.test(answer.choice) &&
-      typeof answer.reason === "string" &&
-      answer.reason.trim() &&
-      Object.keys(answer).length === 2
-    )
-      return answer;
+    if (validChoice(choices, answer)) return answer;
   } catch {
     // Do not retain a malformed response or JSON parser excerpts.
   }
   record.error = "Invalid answer";
 }
 
-for (const { slot, task, digest } of manifest) {
+for (const entry of manifest) {
+  const { slot } = entry;
   assert(typeof slot === "string" && /^\d+$/.test(slot), "Invalid trial slot");
   const dir = join(out, slot);
   const path = join(dir, "answer.json");
   if (existsSync(path)) continue;
-  const prompt = readFileSync(join(dir, "prompt.txt"));
-  if (digest !== undefined)
-    assert.equal(
-      createHash("sha256").update(prompt).digest("hex"),
-      digest,
-      "Modified prompt in " + slot,
-    );
+  const prompt = await readPrompt(dir, entry);
   const cwd = mkdtempSync(join(tmpdir(), "optimizer-model-"));
   const record = { model: model ?? "default", usage: null, error: null };
   const start = Date.now();
   try {
-    const answer = run(cwd, prompt, record, task);
+    const answer = run(cwd, prompt, record, entry);
     if (answer) writeFileSync(path, json(answer), { flag: "wx" });
     else process.exitCode = 1;
   } catch (error) {

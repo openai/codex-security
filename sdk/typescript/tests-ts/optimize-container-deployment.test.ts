@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { selectDeployment } from "../bin/optimize-container/scripts/deployment.mjs";
-import { measureLayers } from "../bin/optimize-container/scripts/layers.mjs";
+import { createLayerMeter } from "../bin/optimize-container/scripts/layers.mjs";
 
 function image(Id: string, ...layers: [string, number][]) {
   const sizes = layers.map(([, bytes]) => bytes);
@@ -25,11 +25,10 @@ const apps = [
 async function fixture(...extra: ReturnType<typeof image>[]) {
   const images = [...originals, ...apps, ...extra];
   const byId = new Map(images.map((item) => [item.Id, item]));
-  const measurements = await measureLayers(
+  const measureLayers = createLayerMeter(
     async (...args: string[]) => byId.get(args.at(-1)!)!.history,
-    images,
   );
-  return { byId, measurements };
+  return { byId, measurements: await measureLayers(images) };
 }
 
 test("two individually oversized pairs can win together by sharing app and dev layers", async () => {

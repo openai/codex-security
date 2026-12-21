@@ -33,7 +33,7 @@ async function measure(docker, image) {
 function prefixSizes(image, history, n) {
   const suffix = image.RootFS.Layers.length - n;
   if (!suffix) return new Set([image.Size]);
-  if (!history) return null;
+  if (!history?.sizes) return null;
   const possible = new Set();
   let bytes = 0;
   let nonempty = 0;
@@ -77,19 +77,23 @@ function sharedBytes(image, installed, group, measurements) {
   return matches.every((match) => bytes <= match.Size) ? bytes : null;
 }
 
-// Read histories once, then price different sets of images on the same host.
-export async function measureLayers(docker, images) {
+// Keep one snapshot per immutable ID for all pairs and configurations.
+// A missing history prevents estimates, but needn't stop compatibility checks.
+export function createLayerMeter(docker) {
   const measurements = new Map();
-  const warnings = [];
-  for (const image of images) {
-    if (measurements.has(image.Id)) continue;
-    try {
-      measurements.set(image.Id, await measure(docker, image));
-    } catch (error) {
-      // Keep testing compatibility even when we cannot recommend a winner.
-      measurements.set(image.Id, null);
-      warnings.push(`${image.Id}: ${error.message}`);
+  async function read(images) {
+    const warnings = new Set();
+    for (const image of images) {
+      if (!measurements.has(image.Id)) {
+        const history = await measure(docker, image).catch((error) => ({
+          warning: image.Id + ": " + error.message,
+        }));
+        measurements.set(image.Id, history);
+      }
+      const { warning } = measurements.get(image.Id);
+      if (warning) warnings.add(warning);
     }
+    return { additional, last, warnings: [...warnings] };
   }
   function additional(requested, installed = []) {
     const present = [...installed];
@@ -107,13 +111,13 @@ export async function measureLayers(docker, images) {
     return total;
   }
   const last = (image) => measurements.get(image.Id)?.last ?? null;
-  return { additional, last, warnings };
+  return read;
 }
 
 // These are uncompressed local bytes. The newest nonempty layer estimates
 // update cost only when a rebuild changes that layer alone.
 export async function layerCosts(
-  docker,
+  measureLayers,
   source,
   app,
   dev,
@@ -122,7 +126,7 @@ export async function layerCosts(
 ) {
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
-  const { additional, last, warnings } = await measureLayers(docker, images);
+  const { additional, last, warnings } = await measureLayers(images);
   const incremental = additional([app], [source]);
   const pairBytes = additional([app, dev]);
   const costs = {

@@ -9,9 +9,11 @@ import { join, resolve } from "node:path";
 import {
   docker,
   remove,
+  runOnce,
   withCleanup,
   withDocker,
 } from "../../sdk/typescript/bin/optimize-container/scripts/compare.mjs";
+import { buildImage } from "../../sdk/typescript/bin/optimize-container/demo/run.mjs";
 
 const repo = resolve(import.meta.dirname, "../..");
 const cli = join(repo, "sdk/typescript/bin/codex-security.mjs");
@@ -42,7 +44,6 @@ for (const name of cases) {
   const dir = join(root, name);
   await mkdir(dir);
   const tags = [];
-  const localTag = () => "optimizer-eval:" + randomUUID();
   const save = (key, object) =>
     writeFile(join(dir, key + ".json"), JSON.stringify(object, null, 2) + "\n");
   const ctx = {
@@ -59,59 +60,20 @@ for (const name of cases) {
         tagsBefore?.length,
         "The input scanner must already have a local tag",
       );
-      const tag = localTag();
+      const tag = "optimizer-eval:" + randomUUID();
       await docker("tag", id, tag);
       tags.push(tag);
       return tag;
     },
-    async build(target, context, { dockerfile, args = {} } = {}) {
-      const tag = localTag();
-      await docker(
-        "build",
-        "--network=none",
-        "-q",
-        "-t",
-        tag,
-        "--target",
-        target,
-        ...(dockerfile ? ["-f", dockerfile] : []),
-        ...Object.entries(args).flatMap(([key, value]) => [
-          "--build-arg",
-          key + "=" + value,
-        ]),
-        context,
-      );
-      tags.push(tag);
-      return docker("image", "inspect", "--format", "{{.Id}}", tag);
-    },
+    build: (target, context, options) =>
+      buildImage(tags, target, context, options),
     command(id, ...args) {
       return this.execute(id, args);
     },
-    async execute(id, args, entrypoint) {
-      const cid = await docker(
-        "create",
-        "--pull=never",
-        "--network=none",
-        ...(entrypoint ? ["--entrypoint", entrypoint] : []),
-        id,
-        ...args,
-      );
-      return withCleanup(
-        async () => {
-          const stdout = await docker("start", "-a", cid);
-          assert.equal(
-            await docker(
-              "container",
-              "inspect",
-              "-f",
-              "{{.State.ExitCode}} {{.State.OOMKilled}}",
-              cid,
-            ),
-            "0 false",
-          );
-          return stdout;
-        },
-        () => remove("container", [cid]),
+    execute(id, args, entrypoint) {
+      return runOnce(
+        ["--network=none", ...(entrypoint ? ["--entrypoint", entrypoint] : [])],
+        [id, ...args],
       );
     },
     async compare(label, plan) {

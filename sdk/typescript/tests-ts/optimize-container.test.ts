@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { buildImage } from "../bin/optimize-container/demo/run.mjs";
 import { readPlan } from "../bin/optimize-container/run.mjs";
 import {
   parseProbe,
@@ -13,11 +13,18 @@ import {
   checkShutdown,
   compare,
   differences,
-  docker,
   remove,
   withCleanup,
   withDocker,
 } from "../bin/optimize-container/scripts/compare.mjs";
+
+const id = "sha256:" + "1".repeat(64);
+const pair = { app: id, dev: id };
+const plan = { source: id, probe: id, checks: ["ok"], candidates: [pair] };
+
+function rejectPlan(overrides: object, reason: RegExp) {
+  assert.throws(() => compare({ ...plan, ...overrides }), reason);
+}
 
 test("semantic changes, missing checks and failed references cannot pass", () => {
   const keys = ["published", "locale"];
@@ -48,60 +55,28 @@ test("semantic changes, missing checks and failed references cannot pass", () =>
     [],
   );
   assert.throws(() => differences(null, { other: true }, keys));
-  assert.throws(() => compare({ checks: [] }), /check names/);
-  assert.throws(
-    () =>
-      compare({ checks: keys, candidates: [{}], state: ["/data,source=/"] }),
-    /volume path/,
-  );
-  assert.throws(
-    () => compare({ checks: keys, candidates: [{}], source: "demo:latest" }),
-    /image ID/,
-  );
+  rejectPlan({ checks: [] }, /check names/);
+  rejectPlan({ observations: ["ok"] }, /check names/);
 });
 
 test("command status and stateful assertions must be explicit and unambiguous", () => {
-  const plan = { checks: ["ok"], candidates: [{}] };
-  assert.throws(() => compare({ ...plan, mode: "batch" }), /mode/);
-  assert.throws(() => compare({ ...plan, exitCode: 1 }), /exitCode/);
-  for (const exitCode of [null, "0", -1, 1.5, 256]) {
-    assert.throws(
-      () => compare({ ...plan, mode: "command", exitCode }),
-      /exitCode/,
-    );
-  }
-  for (const checks of [["ok"], ["stateRead"], ["stateWrite"]]) {
-    assert.throws(
-      () => compare({ ...plan, checks, state: ["/data"] }),
-      /stateRead and stateWrite/,
-    );
-  }
-  assert.throws(
-    () => compare({ ...plan, observations: ["ok"] }),
-    /check names/,
-  );
+  rejectPlan({ mode: "batch" }, /mode/);
+  rejectPlan({ exitCode: 1 }, /exitCode/);
+  for (const exitCode of [null, "0", -1, 1.5, 256])
+    rejectPlan({ mode: "command", exitCode }, /exitCode/);
+  for (const checks of [["ok"], ["stateRead"], ["stateWrite"]])
+    rejectPlan({ checks, state: ["/data"] }, /stateRead and stateWrite/);
 });
 
-test("rejects ignored options, duplicate state and excessive volume creation", () => {
-  const plan = { checks: ["ok"], candidates: [{}] };
-  assert.throws(() => compare({ ...plan, privileged: true }), /Unrecognized/);
-  assert.throws(
-    () => compare({ ...plan, coInstalled: "image" }),
-    /coInstalled/,
-  );
-  for (const key of ["args", "env", "state"]) {
-    assert.throws(
-      () =>
-        compare({ ...plan, candidates: [{ app: "a", dev: "d", [key]: [] }] }),
-      /only app and dev/,
-    );
-  }
+test("rejects ignored options, invalid paths and excessive volume creation", () => {
+  rejectPlan({ privileged: true }, /Unrecognized/);
+  rejectPlan({ coInstalled: "image" }, /coInstalled/);
   for (const state of [
+    ["/data,source=/"],
     ["/a", "/a"],
     Array.from({ length: 33 }, (_, i) => `/v${i}`),
-  ]) {
-    assert.throws(() => compare({ ...plan, state }), /volume path/);
-  }
+  ])
+    rejectPlan({ state }, /volume path/);
 });
 
 test("cleanup failures identify the operation and generated resources", async () => {
@@ -119,50 +94,27 @@ test("cleanup failures identify the operation and generated resources", async ()
 });
 
 test("validation workloads cannot replace the targets or weaken state checks", () => {
-  const id = "sha256:" + "1".repeat(64);
-  const plan = {
-    source: id,
-    probe: id,
-    checks: ["stateRead", "stateWrite"],
-    state: ["/data"],
-    candidates: [{ app: id, dev: id }],
-  };
-  const extra = { probe: id, checks: plan.checks };
-  assert.throws(() => compare({ ...plan, validation: "x" }), /validation/);
+  const checks = ["stateRead", "stateWrite"];
+  const extra = { probe: id, checks };
+  const reject = (workload: object, reason: RegExp) =>
+    rejectPlan({ checks, state: ["/data"], validation: [workload] }, reason);
+  rejectPlan({ validation: "x" }, /validation/);
   for (const fields of [
     { source: id },
     { state: [] },
     { candidates: [] },
     { mode: "command" },
-  ]) {
-    assert.throws(
-      () => compare({ ...plan, validation: [{ ...extra, ...fields }] }),
-      /workload/,
-    );
-  }
-  assert.throws(
-    () => compare({ ...plan, validation: [{ ...extra, checks: ["ok"] }] }),
-    /stateRead and stateWrite/,
-  );
-  assert.throws(
-    () => compare({ ...plan, validation: [{ probe: id }] }),
-    /check names/,
-  );
-  assert.throws(
-    () => compare({ ...plan, validation: [{ checks: plan.checks }] }),
-    /image ID/,
-  );
-  assert.throws(
-    () => compare({ ...plan, validation: [{ ...extra, exitCode: 1 }] }),
-    /exitCode/,
-  );
+  ])
+    reject({ ...extra, ...fields }, /workload/);
+  reject({ ...extra, checks: ["ok"] }, /stateRead and stateWrite/);
+  reject({ probe: id }, /check names/);
+  reject({ checks }, /image ID/);
+  reject({ ...extra, exitCode: 1 }, /exitCode/);
 });
 
 test("proposals supply only candidate IDs to the reviewer's validation plan", async () => {
   await using dir = await scopedTemporaryDirectory("review-");
   const path = join(dir.path, "plan.json");
-  const id = "sha256:" + "2".repeat(64);
-  const pair = { app: id, dev: id };
   const checks = { probe: id, checks: ["ok"] };
   const plan = {
     source: id,
@@ -245,34 +197,17 @@ test("proposal plans require a reserved workload and an unambiguous local file",
 });
 
 test("rebuild costs require a complete set of immutable IDs", () => {
-  const id = "sha256:" + "1".repeat(64);
-  const pair = { app: id, dev: id };
-  const plan = { source: id, probe: id, checks: ["ok"], candidates: [pair] };
   const updated = { ...pair, updatedApp: id };
-  assert.throws(() => compare({ ...plan, updatedSource: id }), /updatedApp/);
-  assert.throws(
-    () => compare({ ...plan, candidates: [updated] }),
-    /updatedSource/,
-  );
-  assert.throws(
-    () => compare({ ...plan, updatedSource: id, candidates: [updated, pair] }),
-    /updatedApp/,
-  );
-  assert.throws(
-    () =>
-      compare({
-        ...plan,
-        updatedSource: id,
-        candidates: [{ ...pair, updatedApp: "latest" }],
-      }),
+  rejectPlan({ updatedSource: id }, /updatedApp/);
+  rejectPlan({ candidates: [updated] }, /updatedSource/);
+  rejectPlan({ updatedSource: id, candidates: [updated, pair] }, /updatedApp/);
+  rejectPlan(
+    { updatedSource: id, candidates: [{ ...pair, updatedApp: "latest" }] },
     /image ID/,
   );
 });
 
 test("deployment configurations are validated before any service runs", () => {
-  const id = "sha256:" + "1".repeat(64);
-  const pair = { app: id, dev: id };
-  const plan = { source: id, probe: id, checks: ["ok"], candidates: [pair] };
   const input = { services: [plan, plan], configurations: [[0, null]] };
   for (const configurations of [
     [],
@@ -284,33 +219,17 @@ test("deployment configurations are validated before any service runs", () => {
   ]) {
     assert.throws(() => compare({ ...input, configurations }), /configuration/);
   }
-  assert.throws(
-    () => compare({ ...input, services: [plan, { ...plan, coInstalled: [] }] }),
-    /coInstalled/,
-  );
-  assert.throws(
-    () =>
-      compare({
-        ...input,
-        services: [
-          plan,
-          {
-            ...plan,
-            updatedSource: id,
-            candidates: [{ ...pair, updatedApp: id }],
-          },
-        ],
-      }),
+  const rejectService = (fields: object, reason: RegExp) =>
+    assert.throws(
+      () => compare({ ...input, services: [plan, { ...plan, ...fields }] }),
+      reason,
+    );
+  rejectService({ coInstalled: [] }, /coInstalled/);
+  rejectService(
+    { updatedSource: id, candidates: [{ ...pair, updatedApp: id }] },
     /all services/,
   );
-  assert.throws(
-    () =>
-      compare({
-        ...input,
-        services: [plan, { ...plan, validation: [{ ...plan }] }],
-      }),
-    /workload/,
-  );
+  rejectService({ validation: [plan] }, /workload/);
   assert.throws(
     () => compare({ ...input, privileged: true }),
     /deployment option/,
@@ -453,21 +372,7 @@ echo '{"stateRead":true,"stateWrite":true}'
 `,
     );
     const tags: string[] = [];
-    const build = async (target: string) => {
-      const tag = "command-test:" + randomUUID();
-      await docker(
-        "build",
-        "--network=none",
-        "-q",
-        "--target",
-        target,
-        "-t",
-        tag,
-        temp.path,
-      );
-      tags.push(tag);
-      return docker("image", "inspect", "-f", "{{.Id}}", tag);
-    };
+    const build = (target: string) => buildImage(tags, target, temp.path);
     await withDocker(undefined, () =>
       withCleanup(
         async () => {
@@ -510,24 +415,16 @@ echo '{"stateRead":true,"stateWrite":true}'
 );
 
 test("validates every image before starting the reference", () => {
-  const id = "sha256:" + "1".repeat(64);
-  const pair = { app: id, dev: id };
-  const plan = { source: id, probe: id, checks: ["ok"] };
-  assert.throws(
-    () =>
-      compare({ ...plan, candidates: [pair], coInstalled: ["service:latest"] }),
-    /image ID/,
-  );
-  const comparePair = (candidate: unknown) => () =>
-    compare({ ...plan, candidates: [pair, candidate] });
+  rejectPlan({ source: "demo:latest" }, /image ID/);
+  rejectPlan({ coInstalled: ["service:latest"] }, /image ID/);
   for (const invalid of [{}, { app: id }, { ...pair, dev: "demo:latest" }])
-    assert.throws(comparePair(invalid), /image ID/);
-  const extra = ["checks", "env", "state"].map((key) => ({
+    rejectPlan({ candidates: [pair, invalid] }, /image ID/);
+  const extra = ["args", "checks", "env", "state"].map((key) => ({
     ...pair,
     [key]: [],
   }));
   for (const invalid of [null, [], ...extra])
-    assert.throws(comparePair(invalid), /only app and dev/);
+    rejectPlan({ candidates: [pair, invalid] }, /only app and dev/);
 });
 
 test("probe check names must be unique after decoding JSON escapes", () => {

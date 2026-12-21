@@ -13,6 +13,26 @@ const plugin = join(
 const cli = join(repo, "sdk/typescript/bin/codex-security.mjs");
 const arms = ["plain", "previous", "current"];
 
+function promptDigest(prompt) {
+  return createHash("sha256").update(prompt).digest("hex");
+}
+
+export async function readPrompt(dir, { digest, slot }) {
+  const prompt = await readFile(join(dir, "prompt.txt"));
+  assert.equal(promptDigest(prompt), digest, "Modified prompt in " + slot);
+  return prompt;
+}
+
+export function validChoice(choices, answer) {
+  return (
+    typeof answer?.choice === "string" &&
+    Object.hasOwn(choices, answer.choice) &&
+    typeof answer.reason === "string" &&
+    answer.reason.trim() &&
+    Object.keys(answer).length === 2
+  );
+}
+
 function rotate(items, n) {
   const i = n % items.length;
   return [...items.slice(i), ...items.slice(0, i)];
@@ -44,7 +64,7 @@ export function trials(tasks, instructions) {
           .filter(Boolean)
           .join("\n\n");
         const slot = String(entries.length + 1).padStart(2, "0");
-        const digest = createHash("sha256").update(prompt).digest("hex");
+        const digest = promptDigest(prompt);
         entries.push({
           slot,
           task: task.id,
@@ -83,7 +103,7 @@ async function prepare(out, baseline) {
   if (baseline === "layout") {
     const { layoutPrompt } = await import("./fixtures/proposal/index.mjs");
     const prompt = await layoutPrompt(current);
-    const digest = createHash("sha256").update(prompt).digest("hex");
+    const digest = promptDigest(prompt);
     entries = [{ slot: "01", task: "layout", digest, prompt }];
   } else {
     const previous = skill(

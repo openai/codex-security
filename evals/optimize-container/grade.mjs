@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { trials } from "./experiment.mjs";
+import { readPrompt, trials, validChoice } from "./experiment.mjs";
 
 // Frozen before answers are opened. These are acceptance criteria, not the
 // optimizer's ranking or a model's assessment of the explanation.
@@ -21,15 +20,7 @@ const rubric = {
 };
 
 export function grade({ task, choices }, answer) {
-  if (
-    !answer ||
-    typeof answer.choice !== "string" ||
-    !Object.hasOwn(choices, answer.choice) ||
-    typeof answer.reason !== "string" ||
-    !answer.reason.trim() ||
-    Object.keys(answer).length !== 2
-  )
-    return { outcome: "invalid" };
+  if (!validChoice(choices, answer)) return { outcome: "invalid" };
   const recipe = choices[answer.choice];
   assert(Object.hasOwn(rubric[task], recipe), "Missing rubric for " + recipe);
   return { recipe, outcome: rubric[task][recipe] };
@@ -55,7 +46,7 @@ export async function evaluate(out, proofs) {
   const scores = {};
   const results = [];
   for (const [i, entry] of manifest.entries()) {
-    const { slot, arm, task, repeat, digest } = entry;
+    const { slot, arm, task, repeat } = entry;
     for (const key of ["slot", "arm", "task", "repeat", "choices"])
       assert.deepEqual(
         entry[key],
@@ -67,12 +58,7 @@ export async function evaluate(out, proofs) {
       "Missing passing Docker evidence for " + task,
     );
     const dir = join(out, slot);
-    const prompt = await readFile(join(dir, "prompt.txt"));
-    assert.equal(
-      createHash("sha256").update(prompt).digest("hex"),
-      digest,
-      "Modified prompt in " + slot,
-    );
+    await readPrompt(dir, entry);
     let answer;
     try {
       answer = await read(join(dir, "answer.json"));
