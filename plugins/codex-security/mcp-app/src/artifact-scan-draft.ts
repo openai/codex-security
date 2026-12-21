@@ -209,6 +209,8 @@ type NormalizedDraft<T extends CanonicalDraft = CanonicalDraft> = Omit<
 
 export interface ScanDraftResult {
   scanId: string;
+  /** Completion of this Standard parent write after reconciling earlier saves. */
+  complete?: boolean;
   findingCount: number;
   surfaceCount: number;
   reviewState: Pick<NormalizedReview, "surfaces" | "deferred">;
@@ -253,6 +255,10 @@ export function scanDraftToolResponse(
   );
   return {
     ...receipt,
+    ...(receipt.complete === false && {
+      nextStep:
+        "This draft is incomplete. Continue the review in this turn. After all pending saves finish, submit the full draft with complete:true. Leave blocked work incomplete.",
+    }),
     deferredCount: reviewState.deferred.length,
     ...(retainedSurfaces.length ? { retainedSurfaces } : {}),
     ...(retainedDeferred.length ? { retainedDeferred } : {}),
@@ -468,11 +474,20 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
             findingScope,
           )
         : [];
-    return draftResult(reconciled.scanId, findings.length, reviewState, [
-      ...(preserved.warnings ?? []),
-      ...(documentWarnings ?? []),
-      ...references,
-    ]);
+    const result = draftResult(
+      reconciled.scanId,
+      findings.length,
+      reviewState,
+      [
+        ...(preserved.warnings ?? []),
+        ...(documentWarnings ?? []),
+        ...references,
+      ],
+    );
+    // A late progress save may leave an accepted final intact or reopen it.
+    if (context.mode === "standard")
+      result.complete = reconciled.complete !== false;
+    return result;
   }
 }
 
