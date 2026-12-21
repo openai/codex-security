@@ -1,5 +1,3 @@
-import type { JSONType } from "zod/v4";
-
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
   html: "findings.html",
@@ -11,12 +9,16 @@ export const ARTIFACT_EXPORT_FILENAMES = {
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
 
+// The plugin typechecks the SDK copy with only plugin dependencies installed.
+type JsonValue =
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
 export interface ArtifactProjection {
   contents?: Buffer;
   stderr: string;
   metadata?: {
     path: string;
-    provenance: Record<string, JSONType>;
+    provenance: Record<string, JsonValue>;
     threatModel: Record<string, unknown>;
   };
 }
