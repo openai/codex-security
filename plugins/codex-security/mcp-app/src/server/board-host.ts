@@ -6,6 +6,7 @@ import {
 } from "../deep-scan/executor.js";
 import { resolveDeepWorkerParentSandbox } from "../deep-scan/parent-sandbox.js";
 import type { SnapshotEndpoint } from "../kanban/thorough/snapshot-tools.ts";
+import { requireSqlite } from "../sqlite.js";
 import { statePath } from "../workbench/state-path.js";
 
 type Extra = Parameters<ToolCallback>[0];
@@ -33,6 +34,7 @@ export async function boardRequest(
     host.pluginRoot,
     sourceRoot,
   );
+  requireSqlite();
   const [{ parentReadGuard, withinLocation }, { openLocalBoard }] =
     await Promise.all([
       import("./parent-read-guard.ts"),

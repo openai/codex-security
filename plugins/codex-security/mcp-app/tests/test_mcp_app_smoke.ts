@@ -369,6 +369,17 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   assert.deepEqual(initialized.capabilities.logging, {});
 
   const toolList = await listTools();
+  const withoutSqlite = await connect({
+    args: ["--no-experimental-sqlite", serverPath, "--stdio"],
+  });
+  await withoutSqlite.reject(
+    "get_codex_security_thorough_scan",
+    { boardId: "a".repeat(32), view: "files" },
+    /node:sqlite\.DatabaseSync is unavailable/,
+    deepOwner,
+  );
+  assert.deepEqual(await withoutSqlite.listTools(), toolList);
+
   function tool(name: string) {
     const entry = toolList.find(
       (entry: { name: string }) => entry.name === name,

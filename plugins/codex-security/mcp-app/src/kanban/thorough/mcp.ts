@@ -1,14 +1,13 @@
 import { isAbsolute } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
-import { serveSnapshot } from "./reader-server.ts";
 import { boardRequest, type BoardHost } from "../../server/board-host.ts";
 import {
   readingAnnotations,
   writingAnnotations,
 } from "../../server/tool-annotations.ts";
 import type { BoardConnection } from "../index.ts";
-import { openBindings, assertSamePlan } from "./bindings.ts";
+import type { openBindings } from "./bindings.ts";
 import { challenge, threat, trace, validate, discovery } from "./schemas.ts";
 import {
   inventory,
@@ -85,6 +84,7 @@ async function withStore(
     bindings: Bindings,
   ) => Promise<ThoroughResult>,
 ) {
+  const { openBindings } = await import("./bindings.ts");
   const connection = request.openBoard();
   try {
     const bindings = openBindings(request.dataDir);
@@ -178,6 +178,7 @@ async function resume(
       );
       if (coverage) return page(coverage, q);
     }
+    const { assertSamePlan } = await import("./bindings.ts");
     assertSamePlan(plan, await loadPlan(c, boardId, request.signal));
     const inv = await snapshot(request, plan, !("view" in q));
     try {
@@ -216,6 +217,7 @@ async function review(
   if (inv.plan.assumptionPolicy) order.push(challenge);
   order.push(discovery);
   const priority = Object.fromEntries(order.map((s) => [s, all[s]]));
+  const { serveSnapshot } = await import("./reader-server.ts");
   const reader = await serveSnapshot(workingDirectory);
   try {
     const executor = request.executor(reader);
