@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { constants, promises } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { MODEL_FILE_SETTINGS, type JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { workflowDigest } from "./finding-workflow.js";
 import {
@@ -9,6 +11,7 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { readRegularInputFile } from "./prompt-files.js";
+import { isRecord } from "./record.js";
 
 const KNOWLEDGE_SNAPSHOT_FILE = ".scan-knowledge.json";
 
@@ -41,6 +44,96 @@ export function scanInputIdentity(
             ),
           },
   };
+}
+
+const legacyModelFileDigests = {
+  model_instructions_file: "modelInstructionsFileSha256",
+  experimental_compact_prompt_file: "compactPromptFileSha256",
+  model_catalog_json: "modelCatalogFileSha256",
+} as const;
+
+async function modelFileInput(
+  config: JsonObject,
+  setting: (typeof MODEL_FILE_SETTINGS)[number],
+  signal?: AbortSignal,
+) {
+  const path = config[setting];
+  if (typeof path !== "string" || !path) return null;
+  const file = await promises.open(
+    path,
+    constants.O_RDONLY | constants.O_NONBLOCK,
+  );
+  try {
+    if (!(await file.stat()).isFile())
+      throw new CodexSecurityError(
+        `Expected a regular file for ${setting}: ${path}`,
+      );
+    return {
+      path,
+      sha256: createHash("sha256")
+        .update(await file.readFile({ signal }))
+        .digest("hex"),
+    };
+  } finally {
+    await file.close();
+  }
+}
+
+export async function deepModelFileInputs(
+  config: JsonObject,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const inputs: JsonObject = {};
+  for (const setting of MODEL_FILE_SETTINGS)
+    inputs[setting] = await modelFileInput(config, setting, signal);
+  return inputs;
+}
+
+export async function validateDeepModelFileInputs(
+  original: unknown,
+  config: JsonObject,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!isRecord(original)) return;
+  const inputs = original["modelFileInputs"];
+  if (inputs !== undefined && !isRecord(inputs))
+    throw new CodexSecurityError(
+      "Invalid model-file input receipt for the saved Deep Scan.",
+    );
+  for (const setting of MODEL_FILE_SETTINGS) {
+    const saved = inputs?.[setting];
+    const priorDigest = original[legacyModelFileDigests[setting]];
+    if (saved === undefined && priorDigest === undefined) continue;
+    if (
+      saved !== undefined &&
+      saved !== null &&
+      (!isRecord(saved) ||
+        typeof saved["path"] !== "string" ||
+        typeof saved["sha256"] !== "string")
+    )
+      throw new CodexSecurityError(
+        `Invalid saved Deep Scan input for ${setting}.`,
+      );
+    let current;
+    try {
+      current = await modelFileInput(config, setting, signal);
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw new CodexSecurityError(
+        `Could not read the saved Deep Scan's ${setting}: ${errorMessage(cause)}. Restore the original file and resume the scan.`,
+        { cause },
+      );
+    }
+    const expected =
+      saved === undefined ? priorDigest : (saved?.["sha256"] ?? null);
+    if (
+      (current?.sha256 ?? null) !== expected ||
+      (isRecord(saved) && current?.path !== saved["path"])
+    )
+      throw new CodexSecurityError(
+        `The saved Deep Scan's ${setting} changed. Restore the original input and resume the scan, or start a new scan.`,
+      );
+  }
 }
 
 export async function saveScanKnowledge(
