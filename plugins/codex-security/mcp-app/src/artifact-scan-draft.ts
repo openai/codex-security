@@ -21,6 +21,7 @@ import {
 } from "./contract-values.js";
 import {
   coverageReceiptComponents,
+  receiptChecker,
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
@@ -44,7 +45,7 @@ import {
   replaceArtifactJson,
   replaceArtifactText,
 } from "./artifact-io.js";
-import { readScanFile } from "./scan-read-root.js";
+import { openScanReadRoot, readScanFile } from "./scan-read-root.js";
 import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
@@ -1125,7 +1126,13 @@ export async function recoverSavedDraft(
       ? head.input
       : previous.input;
   if (context.layout === "worker" && accepted && accepted !== input)
-    preserveWorkerDecisions(accepted, saved);
+    preserveWorkerDecisions([accepted], saved);
+  // A retry can archive an interrupted write before its checkpoint head
+  // advances. Apply the same selection rule within each archived attempt.
+  const { archived } = observation;
+  const archivedReview = preserveArchivedDecisions(
+    archived ? [archived, ...archives] : archives,
+  );
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1134,7 +1141,9 @@ export async function recoverSavedDraft(
   );
   const modelSource = selectObservationModel(result, observation);
   if (context.layout === "worker" && input.complete !== false) {
-    const review = structuredClone(accepted ?? input);
+    const review = structuredClone(
+      (archived ? archivedReview : accepted) ?? input,
+    );
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return {
       ...selected,
@@ -1145,28 +1154,77 @@ export async function recoverSavedDraft(
   return { ...selected, input: result, modelSource };
 }
 
+// A partial retry can carry unselected decisions into its own result.
+function preserveArchivedDecisions(
+  archived: ArchivedDraft[],
+  retry?: ArtifactContext,
+) {
+  let newestReview: CanonicalDraft | undefined;
+  for (const attempt of Map.groupBy(archived, (row) => row.attempt).values()) {
+    const selected = attempt.findIndex((row) => row.head || row.result);
+    if (selected <= 0) continue;
+    if (attempt[0] === archived[0]) newestReview = attempt[selected].input;
+    const pending = attempt.slice(0, selected);
+    for (const { input } of pending) delete input.reviewState.resolvedDeferred;
+    // Recovery already checked receipts. A live retry must verify them
+    // at the archive-qualified paths before carrying forward loose findings.
+    const root = retry && openScanReadRoot(workerPaths(retry).scanRoot);
+    try {
+      preserveWorkerDecisions(
+        attempt.slice(selected).map((row) => row.input),
+        retry ? pending : attempt,
+        root && receiptChecker(root),
+      );
+    } finally {
+      root?.close();
+    }
+  }
+  return newestReview;
+}
+
 // A loose observation may contribute independent findings and revisions,
 // but cannot reverse the selected worker's candidate decisions. A surface ID
 // can independently name a different candidate.
 function preserveWorkerDecisions(
-  accepted: CanonicalDraft,
+  selected: CanonicalDraft[],
   saved: SavedScanDraft[],
+  checkReceipt?: ReturnType<typeof receiptChecker>,
 ) {
-  const reported = new Set(accepted.findings.map(findingCandidateId));
-  const rejected = new Set(
-    accepted.reviewState.surfaces
-      .filter(candidateDisposition)
-      .map((surface) => surface.candidateId),
-  );
+  // Partial drafts can omit earlier decisions. Read the newest decision
+  // for each candidate, stopping at the last complete selection.
+  const decisions = new Map<string, "reported" | "rejected">();
+  const reported = (id: string) => decisions.get(id) === "reported";
+  for (const draft of selected) {
+    for (const item of draft.findings) {
+      const id = findingCandidateId(item);
+      if (id && !decisions.has(id)) decisions.set(id, "reported");
+    }
+    for (const surface of draft.reviewState.surfaces) {
+      if (!candidateDisposition(surface) || reported(surface.candidateId))
+        continue;
+      if (checkReceipt) {
+        try {
+          surface.receiptRefs?.forEach(checkReceipt);
+        } catch {
+          continue;
+        }
+      }
+      decisions.set(surface.candidateId, "rejected");
+    }
+    if (draft.complete !== false) break;
+  }
+  const hasRejections = decisions
+    .values()
+    .some((value) => value === "rejected");
   for (const { input } of saved) {
-    if (input === accepted) continue;
-    if (rejected.size)
+    if (input === selected[0]) continue;
+    if (hasRejections)
       input.findings = input.findings.filter((row) => {
         const id = findingCandidateId(row);
-        return !id || !rejected.has(id) || reported.has(id);
+        return !id || decisions.get(id) !== "rejected";
       });
     for (const surface of input.reviewState.surfaces)
-      if (candidateDisposition(surface) && reported.has(surface.candidateId))
+      if (candidateDisposition(surface) && reported(surface.candidateId))
         surface.disposition = "needs_follow_up";
   }
 }
@@ -1231,7 +1289,7 @@ async function readDraftSources(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ) {
   const previous = recovering
     ? undefined
@@ -1251,6 +1309,8 @@ async function readDraftSources(
     context.layout === "worker"
       ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
       : [];
+  if (!savedArchives && archived.length)
+    preserveArchivedDecisions(archived, context);
   if (previous?.input)
     current.unshift({ input: previous.input, modifiedMs: previous.modifiedMs });
   current.sort(
@@ -1265,7 +1325,7 @@ async function preserveScanDraft(
   context: ArtifactContext,
   input: CanonicalDraft,
   recovering?: SavedScanDraft[],
-  savedArchives?: SavedScanDraft[],
+  savedArchives?: ArchivedDraft[],
 ): Promise<PreservedDraft> {
   requireFiniteNumbers(input);
   if (context.layout === "worker") validateWorkerReport(input);
@@ -4026,13 +4086,16 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const identifier = value
-    .normalize("NFKD")
+  const text = value.normalize("NFKD").toLowerCase();
+  const identifier = text
     .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase()
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  return identifier || fallback;
+  // The ASCII slug drops letters from other scripts. Keep accents and
+  // separators in the digest to distinguish words and paths.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {

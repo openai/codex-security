@@ -22,8 +22,8 @@ import {
   text,
 } from "./report-format";
 
-// Standard findings keep provenance.candidateId; only Deep Scan child metadata
-// selects grouped report rows. CSV exports also treat candidate IDs as deep.
+// Scoped scans share a coverage mode. Deep Scan records worker provenance
+// or legacy child metadata. Standard scans also keep provenance.candidateId.
 export function usesDeepPresentation(
   mode: string,
   findings: readonly Finding[],
@@ -34,7 +34,8 @@ export function usesDeepPresentation(
       findings.some(
         (f) =>
           hasRequiredFindingText(f.extensions?.candidateId) ||
-          hasRequiredFindingText(f.extensions?.reportId),
+          hasRequiredFindingText(f.extensions?.reportId) ||
+          sourceWorker(f) !== undefined,
       ))
   );
 }
@@ -65,10 +66,7 @@ function reportId(f: Finding) {
   );
 }
 
-function candidateKey({ finding, id }: Report) {
-  const candidate = explicitCandidateId(finding);
-  if (candidate === undefined) return JSON.stringify(id);
-  const { provenance } = finding;
+function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
@@ -79,10 +77,16 @@ function candidateKey({ finding, id }: Report) {
       ? /^([^\n]+):[0-9]+$/u.exec(source)?.[1]
       : undefined;
   const owner = provenance?.workerId;
-  return JSON.stringify([
-    worker ?? (typeof owner === "string" && owner.trim() ? owner : null),
-    candidate,
-  ]);
+  return (
+    worker ?? (typeof owner === "string" && owner.trim() ? owner : undefined)
+  );
+}
+
+function candidateKey({ finding, number }: Report) {
+  const candidate = explicitCandidateId(finding);
+  // Report labels can repeat across unrelated findings.
+  if (candidate === undefined) return number;
+  return JSON.stringify([sourceWorker(finding), candidate]);
 }
 
 function titleParts(f: Finding, id: string) {
