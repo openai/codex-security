@@ -328,17 +328,19 @@ function currentPremises(store: DependencyAttemptStore, refs: PremiseRef[]) {
   const pending = [...refs];
   while (pending.length) {
     const ref = pending.pop()!;
-    const row = store.claim<Claim["value"]>(ref.id);
+    const row = store.claim(ref.id);
     if (!row || row.value.kind !== "premise" || !sameRevision(ref, row))
       fail("Missing or stale supporting premise " + ref.id);
     if (rows.has(row.id)) continue;
-    rows.set(row.id, row);
+    rows.set(row.id, { ...row, value: row.value });
     pending.push(...row.value.dependencies);
   }
   return [...rows.values()];
 }
 
-type HostedClaim = Claim & { value: { observationId?: string } };
+type HostedClaim = Claim & {
+  value: Extract<Claim["value"], { kind: "use" | "disposition" }>;
+};
 // Publish cited ranges and bounded projections. Full receipts stay local.
 function citedEvidence(
   claims: Claim[],
@@ -594,8 +596,11 @@ async function executeHosted(
     );
   function findings() {
     return store
-      .claims<HostedClaim["value"]>()
-      .filter((c) => c.value.kind === "use" || c.value.kind === "disposition");
+      .claims()
+      .filter(
+        (c): c is HostedClaim =>
+          c.value.kind === "use" || c.value.kind === "disposition",
+      );
   }
   function coverage(claims: HostedClaim[]) {
     const remaining = new Set(captures.keys());
@@ -732,9 +737,7 @@ async function executeHosted(
     "query-claims"() {
       const { ids } = claimsQuery.parse(input);
       return {
-        claims: store
-          .claims<HostedClaim["value"]>()
-          .filter((c) => !ids || ids.includes(c.id)),
+        claims: store.claims().filter((c) => !ids || ids.includes(c.id)),
       };
     },
     "record-observations"() {

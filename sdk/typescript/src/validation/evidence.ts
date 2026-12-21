@@ -1,15 +1,19 @@
 import { z } from "zod";
 import { filePath } from "./schemas.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "./attempt-store.js";
+import type { DependencyAttemptStore } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import {
   dependencyGitCommitSchema,
   readDependencySourceCitation,
 } from "./source-identity.js";
 import { CodexSecurityError } from "../errors.js";
+import type {
+  LedgerEntry,
+  BoundReceiptSelection,
+  SourceNote,
+} from "./analyzers/repository/claim-schemas.js";
+export type { BoundReceiptSelection } from "./analyzers/repository/claim-schemas.js";
 
 // z.json() validates all JSON types, but its parsed records drop the literal
 // "__proto__" key. Keep the original JSON when recording immutable evidence.
@@ -172,10 +176,6 @@ export function bindReceiptSelections(
   return [...new Map(bindings.map((row) => [row.key, row])).values()];
 }
 
-export type BoundReceiptSelection = ReturnType<
-  typeof bindReceiptSelections
->[number];
-
 export const selectedReceiptKey = (row: BoundReceiptSelection) =>
   "receipt:" + row.key;
 export function selectedReceiptReference({
@@ -207,15 +207,6 @@ export const dependencySourceNoteQuerySchema = z.strictObject({
   id: z.string().trim().min(1).optional(),
   search: z.string().trim().min(1).optional(),
 });
-
-// Source notes share the premise ledger, but never establish a reviewed premise.
-type SourceNote = {
-  kind: "note";
-  question: string;
-  scope: string;
-  statement: string;
-  sources: Awaited<ReturnType<typeof readDependencySourceCitation>>[];
-};
 
 export async function recordSourceNote(
   options: {
@@ -289,11 +280,11 @@ export function queryDependencySourceNotes(
 ) {
   const { id, search } = dependencySourceNoteQuerySchema.parse(raw);
   const notes = store
-    .claims<SourceNote>()
+    .claims()
     .filter(
-      ({ value }) =>
-        value.kind === "note" &&
-        (search === undefined || JSON.stringify(value).includes(search)),
+      (row): row is LedgerEntry & { value: SourceNote } =>
+        row.value.kind === "note" &&
+        (search === undefined || JSON.stringify(row.value).includes(search)),
     );
   if (id !== undefined)
     return { note: notes.find((note) => note.id === id) ?? null };
