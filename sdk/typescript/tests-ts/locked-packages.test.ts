@@ -56,8 +56,9 @@ require (
   example.org/skip v1.0.0
   example.org/a v0.0.0
   example.org/b v1.0.0
-  example.org/shared v1.0.0
+  "example.org/shared" "v1.0.0"
   example.org/copy v1.0.0
+  example.org/windows v1.0.0
 )
 exclude example.org/skip v1.0.0
 replace example.org/codec => example.org/wildcard v1.0.1
@@ -65,12 +66,27 @@ replace (
   example.org/codec v1.2.3 => example.org/fork v1.2.4
   example.org/a => ../local
   example.org/b v1.0.0 => "C:/my packages/other"
+  example.org/windows => "C:\\\\local packages\\\\lib"
   example.org/shared => "//server/share/lib" // comment with a stray "
   "example.org/copy" => "../copy \\" => mirror"
 )`;
   expect(lockfileParser("server/go.mod")!(mod)).toEqual([
     { ecosystem: "Go", name: "example.org/unmodified", version: "v1.0.1" },
     { ecosystem: "Go", name: "example.org/fork", version: "v1.2.4" },
+  ]);
+});
+
+test("go.mod matches escaped names and versions before applying replacements", () => {
+  const mod = String.raw`module example.org/app
+require(
+  example.org/lib v1.0.0
+  example.org/other v1.0.0
+)
+replace "example.org/l\x69b" "v1.\060.0" => "example.org/f\u006frk" v1.2.0
+replace "example.org/other v1.0.0" => ../local`;
+  expect(lockfileParser("go.mod")!(mod)).toEqual([
+    { ecosystem: "Go", name: "example.org/fork", version: "v1.2.0" },
+    { ecosystem: "Go", name: "example.org/other", version: "v1.0.0" },
   ]);
 });
 
@@ -88,6 +104,14 @@ source = {registry = "https://pypi.org/simple"}`,
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
     ["go.mod", 'replace example.org/lib => "../unclosed'],
+    ["go.mod", 'replace example.org/lib => "../bad\\q"'],
+    ["go.mod", 'replace example.org/lib => "../local" v1.0.0'],
+    ["go.mod", 'replace example.org/lib => "example.org/fork v1.0.0"'],
+    ["go.mod", 'require example.org/lib"v1.0.0"'],
+    ["go.mod", 'require "example.org/lib v1.0.0"'],
+    ["go.mod", 'replace example.org/lib =>"../local"'],
+    ["go.mod", 'replace example.org/lib "=>" "../local"'],
+    ["go.mod", 'require (\nexample.org/lib v1.0.0\n")"'],
   ] as const) {
     const parse = lockfileParser(path);
     expect(parse).toBeDefined();
