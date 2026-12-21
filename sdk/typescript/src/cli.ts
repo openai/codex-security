@@ -9441,7 +9441,8 @@ export async function main(
           positiveOption === "--scan" ||
           EXECUTION_FLAGS.has(positiveOption))
       ) {
-        if (negated && !isBoolean) return `${positiveOption} cannot be negated.`;
+        if (negated && !isBoolean)
+          return `${positiveOption} cannot be negated.`;
         if (!(field instanceof z.ZodArray)) {
           const supplied =
             equals >= 0
