@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { matchesGeneration } from "./repository-scope";
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
@@ -19,6 +20,7 @@ import { withWorkbenchDatabase } from "./database";
 import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { captureTarget, selectedDiff } from "./registration-target";
+import { leadsOnly } from "./scan-metadata";
 import { scanContract } from "./scan-contract";
 import { recheckScanTarget, retryScanStart } from "./scan-start";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
@@ -185,9 +187,23 @@ export async function registerCliScan(path: string, args: Registration) {
     const options = { ...args, scanDir, archivedScanDir };
     const inspect = () => inspectRegistration(db, options);
     const selected = await inspect();
+    const { registration, recipe } = selected.launch;
+    const kind = isRecord(recipe.import)
+      ? "import"
+      : recipe.mock === true
+        ? "mock"
+        : "scan";
+    const instructions =
+      kind === "scan"
+        ? instructionDigest(
+            process.env._CODEX_SECURITY_INSTRUCTION_ROOT,
+            undefined,
+            registration.customValidationSources,
+          )
+        : null;
     return retryScanStart(db, async () => {
       const current = await recheckScanTarget(db, selected, inspect);
-      return register(db, options, current);
+      return register(db, options, current, kind, instructions);
     });
   });
 }
@@ -226,16 +242,13 @@ function register(
   db: DatabaseSync,
   args: Registration,
   selected: Awaited<ReturnType<typeof inspectRegistration>>,
+  kind: string,
+  instructions: string | null,
 ) {
   const { scanDir } = args;
   const { repository, launch, binding, identity, scope } = selected;
   const { registration, recipe } = launch;
   const mode = identity.diff ? "diff" : launch.mode;
-  const kind = isRecord(recipe.import)
-    ? "import"
-    : recipe.mock === true
-      ? "mock"
-      : "scan";
   const config = kind === "scan" ? launch.config : {};
   const model = text(
     "model" in registration ? registration.model : config.model,
@@ -270,11 +283,6 @@ function register(
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
-  const standard = kind === "scan" && mode === "standard";
-  const leadsOnly =
-    Array.isArray(recipe.leadSources) &&
-    recipe.leadSources.length > 0 &&
-    !recipe.leadSources.includes("dependencies");
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
@@ -329,13 +337,20 @@ function register(
       };
       insertWorkspace(db, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        cli: { kind, surface, packageVersion, hosted, leadsOnly },
+        cli: {
+          kind,
+          surface,
+          packageVersion,
+          hosted,
+          leadsOnly: leadsOnly(recipe),
+        },
       });
       db.prepare(
         "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",

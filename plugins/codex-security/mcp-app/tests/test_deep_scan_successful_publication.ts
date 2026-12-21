@@ -179,6 +179,38 @@ test(
   },
 );
 
+test(
+  "Deep publication preserves measured bundles in order when a worker measurement is missing",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const parent = f.db
+      .prepare("SELECT instruction_digest FROM scans WHERE id=?")
+      .get(f.scanId)!.instruction_digest;
+    assert.match(String(parent), /^sha256:[a-f0-9]{64}$/);
+    const a = "sha256:" + "a".repeat(64);
+    const b = "sha256:" + "b".repeat(64);
+    for (const [i, digest] of [b, null, a, b].entries()) {
+      const worker = await createWorkerFixture(
+        f.deepScan,
+        "review-" + i,
+        "discovery",
+      );
+      insertWorker(f.db, worker, "succeeded");
+      f.db
+        .prepare(
+          "UPDATE deep_scan_workers SET started_at=?, instruction_digest=? WHERE id=?",
+        )
+        .run("2026-01-01T00:00:0" + i + "Z", digest, worker.id);
+    }
+    await f.complete(true);
+    const manifest = await f.json("scan-manifest.json");
+    assert.deepEqual(manifest.scan.producer.instructionDigests, [parent, b, a]);
+    await f.complete();
+    assert.deepEqual(await f.json("scan-manifest.json"), manifest);
+  },
+);
+
 for (const inline of [false, true]) {
   const layout = inline ? "inline review" : "coverage file";
   test(
