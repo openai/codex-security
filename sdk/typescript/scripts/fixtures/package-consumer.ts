@@ -34,14 +34,14 @@ export async function scan(repository: string, file: string) {
     },
   };
   const result: sdk.ScanResult = await client.run(repository, selected);
-  for (const finding of result.repositoryFindings ?? []) {
-    finding satisfies {
-      severity: sdk.Finding["severity"];
-      knownSince?: string;
-      knownScanIds?: string[];
-      matchedFindingIds?: string[];
-    };
-  }
+  result.repositoryFindings satisfies
+    | readonly {
+        severity: sdk.Finding["severity"];
+        knownSince?: string;
+        knownScanIds?: string[];
+        matchedFindingIds?: string[];
+      }[]
+    | undefined;
   result.review.deferredCount satisfies number | undefined;
   if (options.failureSeverity)
     result.hasFindingsAtOrAbove(options.failureSeverity) satisfies boolean;
