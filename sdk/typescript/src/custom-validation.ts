@@ -75,18 +75,19 @@ interface DraftManifest {
   };
 }
 
-export interface ValidationInput {
+export interface CustomValidationInput {
   prompt: string;
   scanDir: string;
   writer: ScanArtifactRestorer;
 }
 
 async function writeJson(
-  { scanDir, writer }: ValidationInput,
+  { scanDir, writer }: CustomValidationInput,
   name: string,
   value: unknown,
   signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const root = await lstat(scanDir);
   if (!root.isDirectory())
     throw new IncompleteScanError(
@@ -109,7 +110,7 @@ async function writeJson(
 }
 
 export function writeCustomValidationStatus(
-  output: ValidationInput,
+  output: CustomValidationInput,
   status: unknown,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -183,7 +184,7 @@ function customValidationSchema(
   };
 }
 
-interface CustomValidationOptions extends ValidationInput {
+interface CustomValidationOptions extends CustomValidationInput {
   repository: string;
   target: NormalizedTarget;
   scanId: string;

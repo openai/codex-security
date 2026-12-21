@@ -621,20 +621,14 @@ describe("custom validation", () => {
         },
       },
     };
-    await expect(
-      writeCustomValidationStatus(
-        output,
-        { status: "running" },
-        controller.signal,
-      ),
-    ).rejects.toThrow("validation canceled");
-    await expect(
-      writeCustomValidationStatus(
-        output,
-        { status: "complete" },
-        controller.signal,
-      ),
-    ).rejects.toThrow("validation canceled");
+    const write = (status: unknown) =>
+      writeCustomValidationStatus(output, status, controller.signal);
+    await expect(write({ status: "running" })).rejects.toThrow(
+      "validation canceled",
+    );
+    const toJSON = mock(() => ({ status: "complete" }));
+    await expect(write({ toJSON })).rejects.toThrow("validation canceled");
+    expect(toJSON).not.toHaveBeenCalled();
     expect(await json(join(f.scanDir, resultName))).toEqual({
       status: "running",
     });

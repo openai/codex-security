@@ -207,7 +207,7 @@ import {
 import {
   runCustomValidation,
   writeCustomValidationStatus,
-  type ValidationInput,
+  type CustomValidationInput,
 } from "./custom-validation.js";
 import {
   customDiscoveryPrompt,
@@ -2310,7 +2310,7 @@ export class CodexSecurity {
     let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
-    let validationInput: ValidationInput | undefined;
+    let validationInput: CustomValidationInput | undefined;
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
@@ -4151,7 +4151,7 @@ export class CodexSecurity {
               scanDir,
               scanId,
               signal,
-              customValidation: options.validationPrompt !== undefined,
+              customValidation: validationInput !== undefined,
               workbench: (args, input) =>
                 workbench(workbenchOptions, args, input),
             });
