@@ -4,6 +4,7 @@ import { text, digest } from "./schemas.js";
 import { z } from "zod";
 import { dependencyPremiseRefSchema } from "./analyzers/repository/review-queue.js";
 import {
+  containsLine,
   dependencyGitCommitSchema,
   dependencyTargetSchema,
 } from "./source-identity.js";
@@ -16,6 +17,10 @@ import {
 const lineReference = z.strictObject({
   path: z.string().min(1),
   line: z.number().int().positive(),
+});
+
+const site = lineReference.extend({
+  commit: dependencyGitCommitSchema.optional(),
 });
 
 const condition = z
@@ -49,25 +54,19 @@ const dependencyUseProofSchema = z.strictObject({
 
 export function assertDependencyUseProofCitations(
   proof: z.infer<typeof dependencyUseProofSchema>,
-  evidence: readonly {
-    path: string;
-    startLine: number;
-    endLine: number;
-    commit?: string;
-  }[],
+  evidence: readonly z.infer<typeof dependencyCitationRangeSchema>[],
   context = "this use",
 ): void {
-  const refs: { path: string; line: number; commit?: string }[] =
-    proof.conditions.flatMap(({ citations }) => citations);
+  const refs: z.infer<typeof site>[] = proof.conditions.flatMap(
+    ({ citations }) => citations,
+  );
   if (proof.sink) refs.push(proof.sink.callSite);
   for (const { path, line, commit } of refs) {
     if (
       !evidence.some(
         (cite) =>
-          cite.path === path &&
-          (commit === undefined || cite.commit === commit) &&
-          cite.startLine <= line &&
-          line <= cite.endLine,
+          containsLine(cite, path, line) &&
+          (commit === undefined || cite.commit === commit),
       )
     )
       throw new Error(
@@ -250,9 +249,6 @@ const serviceAssociation = z.strictObject({
     .describe(
       "Original bound evidence that establishes this service association.",
     ),
-});
-const site = lineReference.extend({
-  commit: dependencyGitCommitSchema.optional(),
 });
 const argument = text.describe(
   "Exact single-line expression carrying the input at the cited site. Omit when ambiguous.",

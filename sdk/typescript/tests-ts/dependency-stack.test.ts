@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
-import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { readRuntimeStackCaptures } from "../src/validation/analyzers/stacks/runtime-receipts.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/validation/attempt-store.js";
 import {
   validateTriggerAnalysis,
   lookupDependencyAdvisory,
@@ -31,6 +35,25 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
+
+test("stored runtime receipts still validate the nested stack payload", () => {
+  const store = new DependencyAttemptStore(":memory:");
+  const read = (result: Record<string, unknown>) => {
+    const data = { server: "trace", tool: "read", arguments: {}, result };
+    const sha256 = dependencyRecordHash(data);
+    store.set("evidence", sha256, { ...data, sha256 });
+    return readRuntimeStackCaptures(store, sha256);
+  };
+  try {
+    const captures = [{ query: {}, stacks: [] }];
+    const packet = { format: "codex-security.stacks/v2", captures };
+    expect(read(packet)).toEqual(captures);
+    expect(read({ structuredContent: packet })).toEqual(captures);
+    expect(() => read({ structuredContent: null })).toThrow();
+  } finally {
+    store.close();
+  }
+});
 
 test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
   const sourceRevision = "a".repeat(40);

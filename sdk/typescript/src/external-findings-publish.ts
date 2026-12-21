@@ -22,7 +22,11 @@ import {
   unsuccessfulJob,
   type PrivateImportJob,
 } from "./private-finding-import.js";
-import { readCloudCredentials } from "./cloud-publish.js";
+import {
+  readCloudCredentials,
+  snapshotCloudCredentials,
+  type CloudCredentials,
+} from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
@@ -110,6 +114,7 @@ import {
   snapshotImportOptions,
   validateSourceRecords,
   cloneImportPreview,
+  importSummary,
   snapshotNormalizedFindings,
   type ExternalFindings,
 } from "./external-findings.js";
@@ -153,7 +158,7 @@ export interface ExternalPublicationDependencies {
   sourceRepositories?: readonly ExternalSourceRepository[];
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
-  credentials?: () => Promise<{ access_token: string; account_id: string }>;
+  credentials?: () => Promise<CloudCredentials>;
   signal?: AbortSignal;
   onProgress?: (event: ExternalPublicationProgress) => void;
 }
@@ -1158,10 +1163,11 @@ async function preparePublicationInput(
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
   cloudFindingsUrl(environment, repository);
-  const credentials = await (
-    dependencies.credentials ??
-    (() => readCloudCredentials(environment, dependencies.signal))
-  )();
+  const getCredentials = dependencies.credentials;
+  const credentials =
+    getCredentials == null
+      ? await readCloudCredentials(environment, dependencies.signal)
+      : snapshotCloudCredentials(await getCredentials());
   let canStartJob = false;
   let repositorySeverities: string[] | undefined;
   const jobVersionHeader = "Codex-Security-Private-Import-Job-Version";
@@ -1854,10 +1860,7 @@ async function preparePublicationInput(
           const result: ExternalPublicationResult = {
             cloudApiUrl: preview.cloudApiUrl,
             status: "interrupted",
-            read: parsed.read,
-            ready: parsed.findings.length,
-            report: parsed.report,
-            excluded: parsed.excluded,
+            ...importSummary(parsed),
             receipts: [],
             counts: { created: 0, updated: 0, unchanged: 0, error: 0 },
             failures: [],
@@ -2112,12 +2115,7 @@ async function preparePublicationInput(
           cloudUrl: preview.cloudUrl,
           status:
             direct.excluded.length || counts.error ? "partial" : "complete",
-          read: parsed.read,
-          ...(parsed.report === undefined
-            ? {}
-            : snapshotNormalizedFindings({ report: parsed.report })),
-          ready,
-          excluded: direct.excluded,
+          ...importSummary(direct),
           receipts: acknowledged.map(({ receipt }) => receipt),
           counts,
           failures,

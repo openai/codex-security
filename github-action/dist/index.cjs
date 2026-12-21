@@ -99797,6 +99797,7 @@ function validateEvent(event) {
       throw new Error("Pull request context does not identify valid immutable revisions.");
     return { head: pr.head.sha, base: pr.base.sha, number };
   }
+  return void 0;
 }
 function gitEnvironment() {
   return {
@@ -100384,7 +100385,7 @@ function prepareSarif(root, scanId) {
       const id = properties.codexSecurityScanId;
       if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
-    if (changed) return Buffer.from(JSON.stringify(sarif));
+    return changed ? Buffer.from(JSON.stringify(sarif)) : void 0;
   });
 }
 function isSeverity(value) {

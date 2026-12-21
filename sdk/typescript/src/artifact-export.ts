@@ -28,7 +28,12 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import { abortable, nullIfMissingFile, pathAncestors } from "./targets.js";
+import {
+  abortable,
+  gitMarkerRoot,
+  nullIfMissingFile,
+  pathAncestors,
+} from "./targets.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
@@ -38,6 +43,7 @@ import {
   resolveParentTraversal,
   runWorkbench,
   scanArtifactWriter,
+  validateDirectoryLinks,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -247,24 +253,35 @@ export async function resolveArtifactExportOutput(
   return {
     ...arguments_,
     scanDir: canonicalScan,
-    output: await resolveExportFile(
-      arguments_.output,
-      currentDirectory,
-      scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
-    ),
+    output:
+      arguments_.output === "-"
+        ? "-"
+        : await resolveExportFile(
+            arguments_.output,
+            await exportCheckoutRoot(currentDirectory, arguments_.signal),
+            scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
+          ),
     avitTemplate:
       arguments_.avitTemplate &&
       resolveConfigPath(currentDirectory, arguments_.avitTemplate),
   };
 }
 
+/** Use the same checkout for all file exports. */
+export async function exportCheckoutRoot(
+  directory: string,
+  signal?: AbortSignal,
+) {
+  const current = await exportRealpath(directory, true);
+  return (await gitMarkerRoot(current, signal, "outermost", true)) ?? current;
+}
+
 /** Resolve the selected parent without following a checkout-controlled directory link. */
 export async function resolveExportFile(
   output: string,
-  currentDirectory: string,
+  checkout: string,
   scanLocalPath?: string,
 ): Promise<string> {
-  if (output === "-") return output;
   if (!output.isWellFormed())
     throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   let outputPath = scanLocalPath;
@@ -278,23 +295,22 @@ export async function resolveExportFile(
       );
     outputPath = join(parent, basename(output));
   }
-  const canonicalCurrent = await exportRealpath(currentDirectory, true);
   let traversedSymlink = false;
   let expectedOutput: string | undefined;
   for (const directory of pathAncestors(dirname(output))) {
     const metadata = await lstat(directory).catch(nullIfMissingFile);
-    const current = relative(currentDirectory, directory) === "";
+    const current = relative(checkout, directory) === "";
     if (!metadata && !current) continue;
     const canonicalDirectory = current
-      ? canonicalCurrent
+      ? checkout
       : process.platform === "win32"
         ? await nativeRealpath(directory)
         : await exportRealpath(directory);
     expectedOutput ??= resolve(canonicalDirectory, relative(directory, output));
     if (
-      isWithin(canonicalCurrent, canonicalDirectory) &&
+      isWithin(checkout, canonicalDirectory) &&
       (traversedSymlink ||
-        !isWithin(canonicalCurrent, outputPath) ||
+        !isWithin(checkout, outputPath) ||
         relative(expectedOutput, outputPath) !== "")
     ) {
       throw new CodexSecurityError(
@@ -306,6 +322,13 @@ export async function resolveExportFile(
     traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
     if (current) break;
   }
+  if (traversedSymlink)
+    await validateDirectoryLinks(output, (link) => {
+      if (isWithin(checkout, link))
+        throw new CodexSecurityError(
+          "The export output path cannot traverse a repository symlink.",
+        );
+    });
   return outputPath;
 }
 

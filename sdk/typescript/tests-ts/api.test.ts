@@ -1471,9 +1471,13 @@ describe("CodexSecurity orchestration", () => {
                 ...auth,
                 model_context_window: 96000,
               };
-              expect(effective).toMatchObject({
-                ...expected,
-                ...files,
+              expect(effective).toMatchObject({ ...expected, ...files });
+              expect(effective).not.toHaveProperty("otel");
+              const profile = join(
+                env["CODEX_HOME"]!,
+                `${options.nativeProfile}.config.toml`,
+              );
+              expect(parseToml(await readFile(profile, "utf8"))).toMatchObject({
                 otel: otel(""),
               });
               expect(projected).toMatchObject({

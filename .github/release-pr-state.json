@@ -3,11 +3,11 @@
   "baseCommit": "cc2c36e002363dbeee9fea051bacd7605284dcab",
   "sections": {
     "highlights": {
-      "generatedHash": "451d8ecce15f9f873caa44142f523593e0295eca72e00a01c6ca1d1c67f35272",
+      "generatedHash": "93a97ed5d56d54d3fef527b104884c03c699d0389803ef16af49dfc7e3062891",
       "humanOwned": false
     },
     "upgrades": {
-      "generatedHash": "f0e089f37da057fc30882ef40dfe50f6b52abdc17018bf2d70c34afb22c66fe2",
+      "generatedHash": "932fc0cbb138b6774c99c40544ea0b311ff3a2c73112c8968ab502c4926c531e",
       "humanOwned": false
     }
   }

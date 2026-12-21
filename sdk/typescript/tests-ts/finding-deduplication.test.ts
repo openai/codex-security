@@ -69,11 +69,11 @@ function merge(finding: Finding) {
   };
 }
 
-function ids(findings: readonly Finding[]) {
+function ids(findings: readonly Pick<Finding, "findingId">[]) {
   return findings.map((finding) => finding.findingId);
 }
 function screening(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   nominate: (a: string, b: string) => boolean = () => true,
 ) {
   const [anchor, ...neighbors] = ids(findings);

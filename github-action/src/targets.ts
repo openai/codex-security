@@ -41,6 +41,7 @@ export function validateEvent(event: EventContext) {
       throw new Error('Pull request context does not identify valid immutable revisions.');
     return {head: pr.head.sha, base: pr.base.sha, number};
   }
+  return undefined;
 }
 export function gitEnvironment(): NodeJS.ProcessEnv {
   return {

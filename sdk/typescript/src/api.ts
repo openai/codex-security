@@ -64,6 +64,7 @@ import {
 import {
   createProfileCodex,
   createProviderProfile,
+  privateLaunchProfile,
   privateReplayOverrides,
   providerPreflightCommand,
   workspacePolicyConfig,
@@ -424,6 +425,7 @@ interface PreparedRuntime {
 }
 
 interface PreparedSession {
+  parentProfile?: ProviderProfile;
   toolRoots: readonly string[];
   pricingContext?: ScanPricingContext;
   safetyIdentifier?: string;
@@ -2314,6 +2316,7 @@ export class CodexSecurity {
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
     let findingUpdateTracker: FindingUpdateTracker | undefined;
+    let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
     const customValidation = {
@@ -2415,6 +2418,7 @@ export class CodexSecurity {
         temporaryRoot,
         mode,
       );
+      scanSession = session;
       const {
         runtime,
         runtimeHome,
@@ -2641,7 +2645,7 @@ export class CodexSecurity {
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
-              runtime.plugin.installedRoot,
+              standard ? shellPluginRoot : runtime.plugin.installedRoot,
               skillName,
               standard,
             );
@@ -2821,7 +2825,12 @@ export class CodexSecurity {
         removeReplayApprovalPolicy(replayOverrides, recipeConfig);
         resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
-        // The readable recipe can contain a provider's defaults in place of its overrides.
+        // Keep explicit shell settings private, including literal dotted SDK keys.
+        const explicit = resolveCodexProfile(overrides);
+        for (const [key, value] of Object.entries(explicit)) {
+          const root = key.trim().split(".", 1)[0];
+          if (root === "shell_environment_policy") replayOverrides[key] = value;
+        }
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",
@@ -4653,6 +4662,7 @@ export class CodexSecurity {
           clean(leadsDirectory),
           removeTargetPathsFile(targetPathsFile),
           clean(stagedPluginDirectory),
+          scanSession?.parentProfile?.cleanup(),
           savedProviderProfile?.cleanup(),
         ])) {
           if (cleanup.status === "rejected") {
@@ -5317,14 +5327,20 @@ export class CodexSecurity {
         CODEX_CLI_PATH: selected.executable,
       });
     }
+    if (mode === "deep") {
+      session.parentProfile = await privateLaunchProfile(
+        runtimeHome,
+        sdkCodexConfig,
+        runtime.providerProfile,
+      );
+    }
+    const profile = session.parentProfile ?? runtime.providerProfile;
     const codexOptions: CodexOptions & { nativeProfile?: string } = {
       ...(codexPathOverride === undefined
         ? {}
         : { codexPathOverride: executablePathForSpawn(codexPathOverride) }),
       ...(providerEnvKey !== undefined || apiKey === null ? {} : { apiKey }),
-      ...(runtime.providerProfile === undefined
-        ? {}
-        : { nativeProfile: runtime.providerProfile.name }),
+      ...(profile && { nativeProfile: profile.name }),
       configOverrides: [
         ...configOverrides,
         requestContext.configOverride,

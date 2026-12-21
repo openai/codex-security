@@ -1,3 +1,4 @@
+import * as lists from "./src/workbench/collection-filters.js";
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
   PayloadCommand,
@@ -141,7 +142,6 @@ const daybreakEntitlementContextSchema = z.object({
 const uuid = z.uuid();
 const optionalId = uuid.optional();
 const optionalTargetSummary = requiredText.max(2400).optional();
-const scanMode = z.enum(["diff", "standard", "deep"]);
 const revision = requiredText.max(512);
 const diffTargetSchema = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -167,7 +167,7 @@ const reviewChanges = diffTargetSchema
 const securityFocus = "Optional security focus supplied by the user.";
 const openSchema = {
   diffTarget: reviewChanges,
-  mode: scanMode
+  mode: lists.scanMode
     .optional()
     .describe("Initial scan mode inferred from the user's request."),
   scope: optionalPath.describe(
@@ -313,7 +313,7 @@ const projectConfigPathSchema = optionalPath.describe(
 const scanSetup = {
   projectConfigPath: projectConfigPathSchema,
   diffTarget: diffTargetSchema.optional(),
-  mode: scanMode,
+  mode: lists.scanMode,
   scope: pathSchema,
 };
 const setupInspectionSchema = { ...scanSetup, targetPath: pathSchema };
@@ -422,12 +422,10 @@ const scanContextSchema = {
   ),
 };
 const findingTriageSchema = {
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  closeReason: lists.findingCloseReason.optional(),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
-  status: z.enum(["open", "closed"]),
+  status: lists.findingStatus,
 };
 const findingRemediationSchema = {
   actionToken: uuid,
@@ -474,55 +472,6 @@ const findingsExportSchema = {
   artifact: z.enum(["findings", "threat-model"]).default("findings"),
   format: z.enum(["csv", "json", "sarif", "md"]).optional(),
   ...scanSchema,
-};
-const collectionPageSchema = {
-  limit: positiveInteger.max(50).optional(),
-  offset: optionalCount,
-};
-const findingCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  severity: z
-    .enum(["critical", "high", "medium", "low", "informational"])
-    .optional(),
-  status: z.enum(["open", "closed"]).optional(),
-};
-const targetCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  targetId: requiredText.max(256).optional(),
-};
-const findingsPageSchema = {
-  occurrenceHash: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
-  ...collectionPageSchema,
-  ...findingCollectionFiltersSchema,
-  ...scanSchema,
-};
-const globalFindingsPageSchema = {
-  ...findingCollectionFiltersSchema,
-  limit: positiveInteger.max(20).optional(),
-  offset: optionalCount,
-  targetId: requiredText.max(256).optional(),
-};
-const scanListSchema = {
-  scanId: scanSchema.scanId.optional(),
-  sort: z
-    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  mode: scanMode.optional(),
-  status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
-};
-const repositoryListSchema = {
-  sort: z
-    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
 };
 export function createCodexSecurityServer(): McpServer {
   const server = new McpServer(
@@ -1394,7 +1343,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_scans",
-    scanListSchema,
+    { scanId: scanSchema.scanId.optional(), ...lists.scans },
     "List Codex Security Scans",
     "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
     workbenchAction("list-scans", "Loaded Codex Security scan summaries."),
@@ -1402,7 +1351,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_global_findings",
-    globalFindingsPageSchema,
+    lists.globalFindings,
     "List Codex Security Global Findings",
     "App-only. Read the latest plugin-owned finding occurrence for each stable repository target and finding identity.",
     workbenchAction(
@@ -1413,7 +1362,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_repositories",
-    repositoryListSchema,
+    lists.repositories,
     "List Codex Security Repositories",
     "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
     workbenchAction("list-repositories", "Loaded Codex Security repositories."),
@@ -1810,7 +1759,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.write(
     "list_codex_security_findings",
-    findingsPageSchema,
+    { ...lists.findings, ...scanSchema },
     "List Codex Security Findings",
     "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
     workbenchAction(
