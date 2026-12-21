@@ -104,6 +104,9 @@
 - validate recovered scan prices and workflow bindings ([#4172](https://github.com/openai/codex-security/pull/4172))
 - let SECURITY.md delegate standalone token alerts ([#2278](https://github.com/openai/codex-security/pull/2278))
 - coordinate Standard draft saves across MCP servers ([#4184](https://github.com/openai/codex-security/pull/4184))
+- require verified fixes and sealed coverage for resolved findings ([#3965](https://github.com/openai/codex-security/pull/3965))
+- publish verified CrowdStrike findings to Cloud ([#2719](https://github.com/openai/codex-security/pull/2719))
+- validate cached assessment timestamps before replay ([#4179](https://github.com/openai/codex-security/pull/4179))
 
 </details>
 
