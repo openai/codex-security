@@ -2,7 +2,6 @@ import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
   scanDraftCheckpointName,
-  scanDraftInputSchema,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
 import { isDeepStrictEqual } from "node:util";
@@ -95,14 +94,9 @@ async function matchesCheckpoint(root: string, dir: string, scanId: string) {
   try {
     const result = await read("result.json");
     if (result.scanId !== scanId) return false;
-    const name = scanDraftCheckpointName(result);
-    const checkpoint = await read("checkpoints/" + name).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      // A merged review can serialize keys in a different order. Use the
-      // writer's schema to locate the checkpoint, but compare the raw result.
-      const saved = scanDraftInputSchema.parse(result);
-      return read("checkpoints/" + scanDraftCheckpointName(saved));
-    });
+    const checkpoint = await read(
+      "checkpoints/" + scanDraftCheckpointName(result),
+    );
     return isDeepStrictEqual(result, checkpoint);
   } catch {
     return false;
