@@ -298,6 +298,22 @@ test("a conflicting early turn ID retries the review on a fresh thread", async (
   expect(server.sessions).toHaveLength(2);
 });
 
+test("a duplicate thread reply cannot transfer a pending decision to another thread", async () => {
+  const duplicate = JSON.stringify({
+    id: 3,
+    result: { thread: { id: "other", ephemeral: true, path: null } },
+  });
+  const server = await reviewServer([
+    { turns: [[submit(same), duplicate, completed]] },
+    success,
+  ]);
+  expect(await server.run()).toEqual(distinct);
+  expect(server.sessions).toHaveLength(2);
+  expect(
+    server.sessions[0]!.messages().filter((m) => m.method === "turn/start"),
+  ).toHaveLength(1);
+});
+
 test("prompts for correction on the same thread and ignores the previous turn", async () => {
   const staleStart = {
     method: "turn/started",

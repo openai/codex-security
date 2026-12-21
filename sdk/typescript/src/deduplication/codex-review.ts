@@ -307,12 +307,20 @@ export class CodexReviewRunner {
           signal: this.signal,
         },
       );
-      const { lines, send, sendRequest, close, errors } = openCodexStdio(
-        child,
-        this.signal,
-        (message) =>
-          emitDiagnostic(onDiagnostic, { event: "review.stderr", message }),
+      const {
+        lines,
+        send,
+        sendRequest: request,
+        close,
+        errors,
+      } = openCodexStdio(child, this.signal, (message) =>
+        emitDiagnostic(onDiagnostic, { event: "review.stderr", message }),
       );
+      let pendingId: number | undefined;
+      function sendRequest(id: number, method: string, params: object) {
+        pendingId = id;
+        request(id, method, params);
+      }
       const startThread = () =>
         sendRequest(3, "thread/start", {
           model: review.model,
@@ -386,7 +394,6 @@ export class CodexReviewRunner {
         });
       let threadId: string | undefined;
       let turnId: string | undefined;
-      let turnConfirmed = false;
       let accepted: T | undefined;
       let validationFailure: string | undefined;
       let finalResponse: string | undefined;
@@ -395,7 +402,6 @@ export class CodexReviewRunner {
         this.signal?.throwIfAborted();
         turns++;
         turnId = undefined;
-        turnConfirmed = false;
         validationFailure = undefined;
         finalResponse = undefined;
         sendRequest(3 + state.attempts, "turn/start", {
@@ -437,7 +443,7 @@ export class CodexReviewRunner {
               details: { method, ...params },
             });
           }
-          if (id !== undefined && typeof method === "string") {
+          if (id !== undefined && method !== undefined) {
             if (typeof id !== "string" && typeof id !== "number")
               throw transportFailure(
                 "Codex returned an invalid review request ID.",
@@ -508,6 +514,10 @@ export class CodexReviewRunner {
                 error: { code: -32601, message: "Unsupported review request" },
               });
             }
+          } else if (id !== undefined && id !== pendingId) {
+            throw transportFailure(
+              "Codex returned an unexpected review reply ID.",
+            );
           } else if (error != null) {
             const cause = asRecord(error);
             const reason = cause?.["message"];
@@ -556,7 +566,7 @@ export class CodexReviewRunner {
                 "Codex returned an invalid review turn reply.",
               );
             turnId = confirmed;
-            turnConfirmed = true;
+            pendingId = undefined;
           } else if (method === "turn/started" && ownThread) {
             turnId ??= appServerTurnId(params);
           } else if (
@@ -569,7 +579,7 @@ export class CodexReviewRunner {
           } else if (method === "turn/completed" && ownThread) {
             const turn = asRecord(params?.["turn"]);
             if (!turnId || turn?.["id"] !== turnId) continue;
-            if (!turnConfirmed || !isNonEmptyString(turn["status"]))
+            if (pendingId !== undefined || !isNonEmptyString(turn["status"]))
               throw transportFailure(
                 "Codex did not confirm the completed review turn.",
               );
