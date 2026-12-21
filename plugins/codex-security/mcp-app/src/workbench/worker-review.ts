@@ -1,4 +1,5 @@
 import { basename, dirname } from "node:path";
+import { surfaceDispositionSchema } from "../artifact-contracts";
 import { recordReceiptPath } from "../coverage-publication";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -13,7 +14,7 @@ export function prepareWorkerReview(
   active: string,
   review: Record<string, unknown>,
   warnings: string[],
-  unsealedPaths: Map<string, string> | undefined,
+  deadlinePaths: Map<string, string> | undefined,
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
@@ -37,6 +38,25 @@ export function prepareWorkerReview(
       if (typeof row.id === "string") {
         if (ids.has(row.id)) return;
         ids.add(row.id);
+      }
+      // Worker drafts can attach partial or complete proof to pending and
+      // closed candidates. Keep it in the worker files, out of parent rows.
+      if (
+        deadlinePaths &&
+        (key === "deferred" || (key === "surfaces" && row.candidateId))
+      ) {
+        delete row.candidate;
+        delete row.finding;
+      }
+      if (
+        deadlinePaths &&
+        key === "surfaces" &&
+        !surfaceDispositionSchema.safeParse(row.disposition).success
+      ) {
+        warnings.push(
+          `Could not verify a worker review disposition in ${path}.`,
+        );
+        row.disposition = "needs_follow_up";
       }
       const inherited =
         isRecord(row.provenance) &&
@@ -88,7 +108,7 @@ export function prepareWorkerReview(
               : [path + "/" + refPath, refPath];
           const ref = options.find((name) => root.hasFile(name));
           if (!ref) throw new Error("missing artifact");
-          if (unsealedPaths) recordReceiptPath(unsealedPaths, ref);
+          if (deadlinePaths) recordReceiptPath(deadlinePaths, ref);
           refs.push(ref);
         } catch (error) {
           warnings.push(

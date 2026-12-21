@@ -499,9 +499,13 @@ If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Kee
 Hub token on the gateway.
 
 Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits `namespace`, which Codex uses for its scan-completion tool. Support can
-vary by route. A dry run checks configuration only. Verify a full Standard scan
-with code you can share with Hugging Face and the selected inference provider.
+omits `namespace` and `web_search`. Codex uses a namespaced tool to finish the
+scan and may request web search. If your route rejects these tools, use a
+gateway that translates namespaced calls and handles web search, or disable
+web search if that is the only unsupported tool.
+
+A dry run checks configuration only. Verify a full Standard scan with code you
+can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -727,6 +731,7 @@ codex-security scan . --path src --path tests
 codex-security scan . --exclude-path examples/
 codex-security scan . --diff origin/main --json
 codex-security scan . --working-tree
+codex-security scan . --no-chaining
 codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
@@ -735,6 +740,15 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+By default, scans check whether one finding lets an attacker exploit another.
+With `--no-chaining`, the CLI omits the review instructions and chaining guide
+from the plugin files it gives Standard scans, diff scans, and Deep Scan
+workers. Scans still validate individual findings and assess their attack paths.
+The separate [chain review for SARIF and dependency leads](lead-scans.md#check-for-chains)
+is unchanged.
+`bulk-scan` and `scan-components` apply the flag to every scan. `scans resume`
+and `scans rerun` keep the saved setting.
 
 Before the first discovery worker starts, Deep Scan checks the selected paths
 for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
@@ -2195,9 +2209,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 
@@ -3406,6 +3422,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
@@ -3415,6 +3434,8 @@ For offline review, run `codex-security export --scan SCAN_ID --export-format ht
 and open `./findings.html`. This self-contained snapshot includes informational
 findings, warnings, and available details of deferred work. Expand a finding
 for locations and remediation. Check the workbench for current triage.
+If lead review stopped early, HTML and SARIF include a warning even when
+the Standard scan completed.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3729,8 +3750,13 @@ With `--json`, each entry in `patches` reports one outcome.
   `applied: false` and skips assessment and publication.
 - `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
 
-Each entry lists that step’s files. The total counts net changes. A failed
-check after application still reports `applied: true`.
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
 
 #### Coordinate a resumable patch
 
@@ -3899,7 +3925,19 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
-Standard mode publishes saved-finding changes verified in the same turn.
+Standard mode publishes only changes verified in the same turn as the saved
+finding. If the tree to publish differs from a finding's reviewed tree, the
+CLI checks that finding again in an isolated checkout. It rechecks every
+finding if ignored files or populated submodules were present at the start
+or after any patch turn. These checks include `no_change` findings when the
+PR contains other fixes.
+
+The check uses one extra `verify-fix` turn per batch of affected findings.
+Installed dependencies and build caches can trigger this cost even when
+unrelated to the fix. Submodules remain uninitialized in the checkout.
+If the verifier cannot confirm every fix, the CLI keeps the local edits and
+stops before creating the commit.
+
 Multi-pass commits only accepted changes with `git commit-tree`, which skips
 local commit hooks. Run required checks separately before publishing.
 

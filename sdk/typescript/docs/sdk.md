@@ -209,6 +209,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `chaining`                                  | Set to `false` to skip the review for vulnerability chains (default `true`).   |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `dependencySources`                         | External directories to read for matching locked releases.                     |
 | `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
@@ -1124,6 +1125,12 @@ Resume and rerun keep the original scan's effective policy when reloading a
 file profile. If a saved scan contains conflicting policies, start a new scan
 with an explicit `approval_policy`.
 Host and network restrictions still apply.
+
+Deep Scan workers use a separate read-only profile. They prefer `never` and
+can use `on-request` with the `user` reviewer when required. Non-interactive
+Codex denies user approval requests. If policy blocks both options, Deep Scan
+stops before launching the worker. Try a Standard scan or ask your
+administrator to review the approval settings.
 
 Repository contents, model output, and imported artifacts do not authorize
 access to other targets, disclosure of credentials, or writes outside approved
