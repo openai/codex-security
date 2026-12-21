@@ -429,8 +429,12 @@ test.each([
                 expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
               const worker = await workerRuntimeSettings(environment);
               expect(worker.environment).toEqual(credentials);
+              const { shell_environment_policy, ...publicSettings } = settings;
+              expect(worker.config).not.toHaveProperty(
+                "shell_environment_policy",
+              );
               expect(worker.config).toMatchObject({
-                ...settings,
+                ...publicSettings,
                 model_provider: providerId,
                 agents: resolvedAgents,
                 skills: {
@@ -443,6 +447,9 @@ test.each([
                 sharedHome,
                 worker.nativeProfile!,
               );
+              expect(worker).toMatchObject({
+                profileOverlay: { ...native, shell_environment_policy },
+              });
               const actual = (native["model_providers"] as JsonObject)[
                 providerId
               ] as JsonObject;
