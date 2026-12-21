@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { ThreadEvent } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
 import {
   createCodexProfileClient,
@@ -187,7 +186,7 @@ test("native profile turns preserve settings, JSON events, schema cleanup, and r
   const previousEnvironment = process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK;
   process.env.PROFILE_CLIENT_SHOULD_NOT_LEAK = "synthetic-parent-only-value";
   try {
-    const client = createCodexProfileClient<ThreadEvent>({
+    const client = createCodexProfileClient({
       ...f.options,
       baseUrl: "https://provider.example.test/v1",
       config: {

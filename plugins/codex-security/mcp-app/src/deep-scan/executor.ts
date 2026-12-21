@@ -24,11 +24,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import {
-  Codex,
-  type CyberAccessProgram,
-  type ThreadEvent,
-} from "@openai/codex-sdk";
+import { Codex, type CyberAccessProgram } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -563,7 +559,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const codex =
         nativeProfile === undefined
           ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
+          : createCodexProfileClient({
               ...codexOptions,
               profileName: nativeProfile,
             });

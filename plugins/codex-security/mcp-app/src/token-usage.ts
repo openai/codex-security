@@ -1,10 +1,7 @@
-export interface ScanTokenUsage {
-  input_tokens: number;
-  cached_input_tokens: number;
-  cache_write_input_tokens: number;
+import type { Usage } from "@openai/codex-sdk";
+
+export interface ScanTokenUsage extends Usage {
   cache_write_input_tokens_reported?: boolean;
-  output_tokens: number;
-  reasoning_output_tokens: number;
   total_tokens: number;
 }
 
