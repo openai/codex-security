@@ -38,6 +38,10 @@ test("compact manifests identify packages by key and deduplicate across dependen
   for (const name of ["codec", "other"]) {
     const facts = dependencyEvidence(json, "package.json", name);
     assert.deepEqual(
+      dependencyEvidence("\uFEFF" + json, "package.json", name),
+      facts,
+    );
+    assert.deepEqual(
       facts.map((fact) => [fact.line, fact.step.to?.name, fact.step.to?.scope]),
       [[1, name, "package.json"]],
     );
@@ -52,21 +56,12 @@ test("line citations follow effective JSON keys, including escaped and duplicate
     '"^3"},',
     '"nested":[{"codec":"example"}]}',
   ].join("\n");
-  const [fact] = dependencyEvidence(contents, "package.json", "codec");
-  assert.equal(fact?.line, 4);
-});
-
-test("a leading UTF-8 BOM keeps the npm declaration and its line, and still requires valid JSON", () => {
-  const json = '{\n  "dependencies": {\n    "codec": "1"\n  }\n}';
-  const lines = (contents: string) =>
-    dependencyEvidence(contents, "package.json", "codec").map(
-      ({ line }) => line,
-    );
-  assert.deepEqual(lines(json), [3]);
-  assert.deepEqual(lines("\uFEFF" + json), [3]);
-  assert.deepEqual(lines('\uFEFF{"dependencies":{"codec":"1"}}'), [1]);
-  for (const contents of ["\uFEFF" + json + ",", "\uFEFF\uFEFF" + json])
-    assert.deepEqual(lines(contents), []);
+  const facts = dependencyEvidence(contents, "package.json", "codec");
+  assert.equal(facts[0]?.line, 4);
+  assert.deepEqual(
+    dependencyEvidence("\uFEFF" + contents, "package.json", "codec"),
+    facts,
+  );
 });
 
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
@@ -79,6 +74,8 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"other.tgz"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
+    '\uFEFF{"dependencies":{"codec":"1"},}',
+    '\uFEFF\uFEFF{"dependencies":{"codec":"1"}}',
     '{"dependencies":{"codec":"1"},"dependencies":{}}',
     "null",
   ]) {
