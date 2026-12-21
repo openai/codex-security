@@ -3847,6 +3847,32 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
+test("rejects malformed saved metadata before preview and again before upload", async () => {
+  const f = await fixture();
+  const path = await f.loseResponse(await f.prepareFile());
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const retry = await f.prepareFile();
+  for (const invalid of [
+    { approvedRepositoryPlatform: "github" },
+    { approvedRepositoryUrl: 17 },
+    { trivyRepositoryUrl: [] },
+    { inspectorProjectMapRequired: false },
+    { semgrepPartialScopeDigest: {} },
+    { receipts: null },
+    { receipts: {} },
+  ]) {
+    const bytes = JSON.stringify({ ...saved, ...invalid });
+    await writeFile(path, bytes);
+    await expect(f.prepareFile()).rejects.toThrow("Saved publication metadata");
+    await expect(retry.publish()).rejects.toThrow("Saved publication metadata");
+    expect(await readFile(path, "utf8")).toBe(bytes);
+  }
+  expect(f.posts).toHaveLength(1);
+  await writeFile(path, JSON.stringify(saved));
+  expect((await retry.publish()).status).toBe("complete");
+  expect(f.posts[1]).toBe(f.posts[0]);
+});
+
 test("a saved severity string cannot admit findings by substring", async () => {
   const f = await fixture();
   await f.loseResponse(await f.prepareFile());

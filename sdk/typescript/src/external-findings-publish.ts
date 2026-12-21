@@ -216,19 +216,21 @@ export class ExternalPublicationError extends CodexSecurityError {
   }
 }
 
-const savedSeverities = z.array(z.string()).optional();
-
-interface SavedSubmission {
-  accountId: string;
-  trivyRepositoryUrl?: string;
-  requests: FindingImportRequest[];
-  receipts?: FindingImportReceipt[];
-  repositorySeverities?: z.infer<typeof savedSeverities>;
-  semgrepPartialScopeDigest?: string;
+const savedMetadata = z.object({
+  accountId: z.string(),
+  trivyRepositoryUrl: z.string().min(1).optional(),
+  // Match each receipt to its request under the publication lock.
+  receipts: z.array(z.unknown()).optional(),
+  repositorySeverities: z.array(z.string()).optional(),
+  semgrepPartialScopeDigest: z.string().optional(),
   /** Catalog URL when this source selection was approved, before any repository rename. */
-  approvedRepositoryUrl?: string;
-  approvedRepositoryPlatform?: "other";
-  inspectorProjectMapRequired?: true;
+  approvedRepositoryUrl: z.string().min(1).optional(),
+  approvedRepositoryPlatform: z.literal("other").optional(),
+  inspectorProjectMapRequired: z.literal(true).optional(),
+});
+
+interface SavedSubmission extends z.infer<typeof savedMetadata> {
+  requests: FindingImportRequest[];
 }
 
 export interface ExternalPublicationPreview extends ExternalFindings {
@@ -1410,21 +1412,19 @@ async function preparePublicationInput(
       ),
     );
   }
-  function readSaved(
-    content: SavedSubmission | null | undefined,
-  ): SavedSubmission {
+  function readSaved(input: unknown): SavedSubmission {
     if (
-      !content ||
-      content.accountId !== credentials.account_id ||
-      !Array.isArray(content.requests) ||
-      content.requests.length === 0
+      !isRecord(input) ||
+      input["accountId"] !== credentials.account_id ||
+      !Array.isArray(input["requests"]) ||
+      input["requests"].length === 0
     )
       throw new Error("Saved import account or requests do not match.");
-    content.requests = content.requests.map(validateImportRequest);
-    const actual = submissionFindings(content.requests);
+    const requests = input["requests"].map(validateImportRequest);
+    const actual = submissionFindings(requests);
     for (const finding of actual) checkRetainedTrivyProvider(provider, finding);
     if (
-      content.requests.some(
+      requests.some(
         (batch) =>
           batch.repository.id !== destination.id ||
           batch.repository.repo_connector_id !==
@@ -1434,10 +1434,15 @@ async function preparePublicationInput(
     )
       throw new Error("Saved import destination does not match.");
     checkFindingProvider({ ...parsed, findings: actual }, provider);
-    if (!savedSeverities.validate(content.repositorySeverities))
+    if (!savedMetadata.validate(input))
       throw new CodexSecurityError(
-        "Saved repository severities must be an array of strings.",
+        savedMetadata.shape.repositorySeverities.validate(
+          input["repositorySeverities"],
+        )
+          ? "Saved publication metadata is invalid."
+          : "Saved repository severities must be an array of strings.",
       );
+    const content = { ...input, requests };
     const expected = repositoryFindings(parsed, content.repositorySeverities);
     if (canonicalJson(actual) !== canonicalJson(expected.map(wireFinding)))
       throw new CodexSecurityError(
