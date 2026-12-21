@@ -3196,12 +3196,13 @@ The bundled CLI can read a saved recipe by scan ID.
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
-`http_headers`. It also retains explicit `shell_environment_policy` settings,
-including exclusions and values assigned with `set`. If you use `env_key` or
-`env_http_headers`, the profile stores the variable names. Set those variables
-when you rerun or resume. Settings inherited from a named file profile are
-reloaded from that file. If an older scan omitted your endpoint or shell
-policy, start a new scan with the original settings.
+`http_headers`. It also retains explicit login restrictions, credential-store
+selection, feature overrides omitted from the recipe, OpenTelemetry settings
+(including exporter headers), and `shell_environment_policy` exclusions and
+assignments. If you use `env_key` or `env_http_headers`, the profile stores
+the variable names. Set those variables when you rerun or resume. Settings
+inherited from a named file profile are reloaded from that file. If an older
+scan omitted an override you need, start a new scan with the original settings.
 
 When routing through environment variables, set them for each launch, including
 rerun and resume. Deep workers inherit `CODEX_OSS_BASE_URL` and `CODEX_OSS_PORT`

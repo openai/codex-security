@@ -2838,7 +2838,7 @@ export class CodexSecurity {
           };
         }
       }
-      let replayOverrides: JsonObject = {};
+      let replayOverrides: JsonObject;
       if (fileProfile) {
         recipeConfig["profile"] = profileName;
         delete recipeConfig["skills"];
@@ -2847,14 +2847,22 @@ export class CodexSecurity {
         delete recipeConfig["model_providers"];
         replayOverrides = privateReplayOverrides(overrides, recipeConfig);
         removeReplayApprovalPolicy(replayOverrides, recipeConfig);
-        resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
-        // Keep explicit shell settings private, including literal dotted SDK keys.
+        // Keep explicit controls without freezing ambient login settings or
+        // SDK defaults. Resolve the selected inline profile before projecting.
         const explicit = resolveCodexProfile(overrides);
+        // TOML resolution omits nulls that explicitly clear inherited login settings.
+        const controls = codexAuthConfig({ ...overrides, ...explicit });
         for (const [key, value] of Object.entries(explicit)) {
           const root = key.trim().split(".", 1)[0];
-          if (root === "shell_environment_policy") replayOverrides[key] = value;
+          if (
+            root === "features" ||
+            root === "otel" ||
+            root === "shell_environment_policy"
+          )
+            controls[key] = value;
         }
+        replayOverrides = privateReplayOverrides(controls, recipeConfig);
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",
@@ -2869,6 +2877,7 @@ export class CodexSecurity {
           }
         }
       }
+      resolveNestedConfigPaths(replayOverrides, scanDir);
       if (
         options.resumeScanId === undefined &&
         Object.keys(replayOverrides).length > 0

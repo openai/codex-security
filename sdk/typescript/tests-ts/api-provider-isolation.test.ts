@@ -1316,6 +1316,15 @@ test.each([
             openai_base_url: endpoint,
             chatgpt_base_url: "https://account.example.test",
             shell_environment_policy: { exclude: ["SYNTHETIC_PRIVATE_*"] },
+            otel: { exporter: "none", log_user_prompt: false },
+            ...(auth === "chatgpt"
+              ? { "features.view_image": false }
+              : { features: { view_image: false } }),
+            ...(auth === "api-key" && {
+              cli_auth_credentials_store: "ephemeral",
+              forced_login_method: "api",
+              forced_chatgpt_workspace_id: "synthetic-workspace",
+            }),
           }
         : {
             ...(probe && {
@@ -1364,6 +1373,11 @@ test.each([
       NO_PROXY: "example.invalid",
     };
     await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    if (auth === "chatgpt")
+      await writeFile(
+        join(environment.CODEX_HOME, "config.toml"),
+        'cli_auth_credentials_store = "file"\nforced_chatgpt_workspace_id = "synthetic-ambient"',
+      );
     await writeFile(
       join(environment.CODEX_HOME, "auth.json"),
       JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
@@ -1438,6 +1452,12 @@ test.each([
               expect(launched["chatgpt_base_url"]).toBe(
                 auth === "chatgpt" ? chatgpt_base_url : undefined,
               );
+              if (auth === "chatgpt") {
+                expect(launched["cli_auth_credentials_store"]).toBe("file");
+                expect(launched).not.toHaveProperty(
+                  "forced_chatgpt_workspace_id",
+                );
+              }
             }
             if (probe) {
               const flags = [
@@ -1476,6 +1496,7 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(auth === "chatgpt" && { forced_chatgpt_workspace_id: null }),
         ...(provider === "openai" && {
           "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
         }),
@@ -1495,6 +1516,8 @@ test.each([
     expect(recipe).not.toContain(endpoint);
     expect(recipe).not.toContain("SYNTHETIC_PRIVATE_*");
     expect(recipe).not.toContain("synthetic-assignment");
+    expect(recipe).not.toContain("log_user_prompt");
+    expect(recipe).not.toContain("synthetic-workspace");
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],
@@ -1504,7 +1527,13 @@ test.each([
           environment,
           onWorkbench: () => registration,
         }),
-        createSecurity,
+        createSecurity: (config) => {
+          if (auth === "chatgpt")
+            expect(config.codexOverrides).not.toHaveProperty(
+              "cli_auth_credentials_store",
+            );
+          return createSecurity(config);
+        },
       },
     );
     expect(status, stderr.text()).toBe(2);
