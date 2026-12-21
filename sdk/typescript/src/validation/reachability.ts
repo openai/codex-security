@@ -15,7 +15,7 @@ import {
 
 const lineReference = z.strictObject({
   path: z.string().min(1),
-  line: z.number().int().positive(),
+  line: z.int().positive(),
 });
 
 const condition = z
@@ -29,7 +29,7 @@ const condition = z
     ({ status, citations }) => status === "unknown" || citations.length > 0,
     {
       path: ["citations"],
-      message: "A met or ruled-out condition requires at least one cited line.",
+      error: "A met or ruled-out condition requires at least one cited line.",
     },
   );
 
@@ -337,7 +337,7 @@ export const dependencyCoverageDispositionSchema = z.strictObject({
     .array(
       z.strictObject({
         path: z.string(),
-        line: z.number().int().positive().optional(),
+        line: z.int().positive().optional(),
       }),
     )
     .optional(),
@@ -366,7 +366,7 @@ export const dependencyClaimEvidenceSchema = z.strictObject({
   receipts: z.record(text, evidenceJsonValue),
 });
 
-const tokens = z.number().int().nonnegative();
+const tokens = z.int().nonnegative();
 // Keep the result and completeness separate. Zero matches in a partial search
 // cannot rule out callers in files the tool never examined.
 export const dependencySearchSchema = z.strictObject({
@@ -409,8 +409,8 @@ const unavailableDataCoverage = z.discriminatedUnion("basis", [
   z.strictObject({
     basis: z.literal("observed_scope"),
     scope: text,
-    checked: z.number().int().min(2),
-    missing: z.number().int().min(2),
+    checked: z.int().min(2),
+    missing: z.int().min(2),
     checks: z.array(requiredRecordCheck).min(2),
     representativeness: text,
   }),
@@ -444,7 +444,7 @@ const retainedEvidence = z.strictObject({
   assessmentRevisions: z.array(
     z.strictObject({
       id: text,
-      revision: z.number().int().positive(),
+      revision: z.int().positive(),
       status: text,
     }),
   ),

@@ -311,7 +311,7 @@ function assessmentTool({
   const assessmentInput = z.strictObject({
     assessments: assessmentItems({
       id: text,
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.int().nonnegative(),
     }),
   });
   return {

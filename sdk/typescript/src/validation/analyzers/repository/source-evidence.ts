@@ -46,8 +46,8 @@ interface SavedSource {
 }
 const rangeSchema = z.strictObject({
   sourceId: digest,
-  startLine: z.number().int().positive(),
-  endLine: z.number().int().positive(),
+  startLine: z.int().positive(),
+  endLine: z.int().positive(),
 });
 const excerptSchema = z.union([
   rangeSchema,

@@ -87,13 +87,13 @@ const severityAssessmentSchema = decisionSchema.extend({
 });
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
-  assessedAt: z.string().datetime(),
+  assessedAt: z.iso.datetime(),
   /** Absent on legacy results whose review count was not recorded. */
   classificationRuns: classificationRunsSchema.optional(),
   /** SHA-256 of the exact policy text, or the ordered document digest for collections and legacy results. */
   rubricSha256: digestSchema.nullable(),
   /** Unversioned file inputs and legacy results omit the rubric revision. */
-  rubricRevision: z.number().int().positive().optional(),
+  rubricRevision: z.int().positive().optional(),
   knowledgeBaseSha256: digestSchema.nullable(),
   assessments: z.array(severityAssessmentSchema),
 });

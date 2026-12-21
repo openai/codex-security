@@ -44,13 +44,11 @@ export const traceInputSchema = z
         "Record source evidence and candidates without requesting service or runtime lookups. Resolve selected consumers separately.",
       ),
     time_budget_ms: z
-      .number()
       .int()
       .positive()
       .max(600_000)
       .describe("Wall-clock budget for this invocation in milliseconds."),
     max_hops: z
-      .number()
       .int()
       .min(0)
       .max(8)
@@ -60,15 +58,15 @@ export const traceInputSchema = z
   })
   .refine((request) => !request.source_terms || !!request.symbol, {
     path: ["source_terms"],
-    message: "An operation symbol is required with source_terms.",
+    error: "An operation symbol is required with source_terms.",
   })
   .refine((request) => !request.source_terms || !request.files, {
     path: ["source_terms"],
-    message: "Use source_terms with directories, or supply exact files.",
+    error: "Use source_terms with directories, or supply exact files.",
   })
   .refine((request) => !request.source_symbol || !!request.symbol, {
     path: ["symbol"],
-    message: "A sink symbol is required with source_symbol.",
+    error: "A sink symbol is required with source_symbol.",
   });
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
@@ -90,7 +88,7 @@ export const serviceInputSchema = z
       ),
   })
   .refine(({ project, paths }) => project || paths, {
-    message: "Supply paths to resolve or a project to search.",
+    error: "Supply paths to resolve or a project to search.",
   });
 
 export const graphQuerySchema = z.strictObject({

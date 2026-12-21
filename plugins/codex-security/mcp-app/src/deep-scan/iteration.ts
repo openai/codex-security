@@ -341,7 +341,7 @@ function addLocations(finding: Finding, source: Pick<Finding, "locations">) {
 // Keep the original repair groups as comparison inputs even after two reports
 // are published as one. A later batch must see the same reports after a resume.
 const repairGroupSchema = z.strictObject({
-  order: z.number().int().nonnegative(),
+  order: z.int().nonnegative(),
   sources: z.array(z.string()),
   representative: findingSchema.optional(),
 });

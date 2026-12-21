@@ -3,7 +3,7 @@ import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
 
-const rpcId = z.union([z.string(), z.number().int()]);
+const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
 const request = envelope.extend({
   id: rpcId,
@@ -28,7 +28,7 @@ const response = z.union([
   envelope.extend({
     id: rpcId,
     error: z.strictObject({
-      code: z.number().int(),
+      code: z.int(),
       message: z.string(),
       data: z.unknown().optional(),
     }),

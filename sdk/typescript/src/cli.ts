@@ -691,7 +691,7 @@ const SCAN_MODEL_OPTIONS = {
   ).shape,
   provider: PROVIDER_OPTION,
 };
-const positiveInteger = z.number().int().positive();
+const positiveInteger = z.int().positive();
 
 const ARCHIVE_EXISTING_OPTION = optInFlag(
   "Archive existing results; requires --output-dir.",
@@ -1673,7 +1673,7 @@ const scanPreflightOutput = z.looseObject({
   model: z.string(),
   reasoningEffort: z.string(),
   modelProvider: z.string().optional(),
-  configuredParentSessionThreadLimit: z.number().int().positive().optional(),
+  configuredParentSessionThreadLimit: z.int().positive().optional(),
   outputDir: z.string().nullable(),
   stateDirectory: z.string().optional(),
   archiveDir: z.string().optional(),
@@ -1716,7 +1716,6 @@ function scanOutputSchema(
   return z
     .union([
       z
-        .number()
         .int()
         .nonnegative()
         .describe("Token count for the rendered scan output."),
@@ -3587,13 +3586,11 @@ export async function main(
         .optional()
         .describe("Triage status (defaults to open for repository views)."),
       offset: z
-        .number()
         .int()
         .nonnegative()
         .optional()
         .describe("Number of findings to skip."),
       limit: z
-        .number()
         .int()
         .positive()
         .optional()
@@ -4331,7 +4328,7 @@ export async function main(
         )
         .describe("Publish to linear or custom (required)."),
       findingsUrl: optionValue("--findings-url")
-        .url()
+        .check(z.url())
         .optional()
         .describe(
           "Findings API base URL; required with --to custom (for example http://localhost:3000).",
@@ -5760,7 +5757,7 @@ export async function main(
           ref: z.string(),
           product: z.enum(SEMGREP_PLATFORM_PRODUCTS),
           repositoryAliases: z.array(z.string()),
-          findingCount: z.number().int().nonnegative(),
+          findingCount: z.int().nonnegative(),
           findings: z.array(
             z.string().describe("JSON text of a native Semgrep finding."),
           ),
@@ -6792,7 +6789,6 @@ export async function main(
           "Search all repositories instead of only the saved scan's repository.",
         ),
         findingsUrl: z
-          .string()
           .url()
           .optional()
           .describe("Findings API base URL for service-backed deduplication."),
@@ -9165,7 +9161,7 @@ export async function main(
         ),
       }),
       output: z.object({
-        reports: z.number().int(),
+        reports: z.int(),
         output: z.string(),
         warnings: z.array(z.string()).optional(),
       }),

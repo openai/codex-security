@@ -11,7 +11,7 @@ const rubricFields = z.strictObject({
   markdown: z
     .string()
     .refine((value) => value.trim().length > 0, "Rubric must not be blank."),
-  revision: z.number().int().positive(),
+  revision: z.int().positive(),
 });
 const rubricConfigSchema = rubricFields.extend({
   markdown: rubricFields.shape.markdown.refine(

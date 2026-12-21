@@ -29,12 +29,12 @@ export const recoveryHandoffClaimTokenSchema = z
     /^recovery_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
   );
 export const handoffClaimTokenSchema = z.union([
-  z.string().uuid(),
+  z.uuid(),
   recoveryHandoffClaimTokenSchema,
 ]);
 const handoffClaimSchema = z.object({
   claimToken: handoffClaimTokenSchema,
-  scanId: z.string().uuid(),
+  scanId: z.uuid(),
 });
 const handoffTakeoverSchema = handoffClaimSchema.extend({
   takeOverStale: z.boolean().optional(),
