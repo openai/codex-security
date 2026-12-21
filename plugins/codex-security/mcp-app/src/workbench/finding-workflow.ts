@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
-import * as z from "zod/v4";
+import { recoveredScanCost } from "../scan-cost-schema";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
   parseJson,
@@ -18,7 +18,7 @@ import { prepareTargetCheck } from "./checked-target";
 import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
 import { dataVersion, transaction } from "./transaction";
-import { costWarning, recordedEstimate } from "./usage-schema";
+import { costWarning } from "./usage-schema";
 import { parseUsageJson } from "./usage-values";
 
 const bindings = {
@@ -45,36 +45,6 @@ type State = RecordValue & {
   };
   scope?: { repositoryId?: string; allRepositories?: boolean };
 };
-const amount = z.number().nonnegative();
-const bounds = z
-  .object({
-    context: z.literal("unknown"),
-    min: amount,
-    max: amount.nullable(),
-  })
-  .refine((v) => v.max === null || v.min <= v.max);
-const rates = z.object({
-  input: amount,
-  cacheRead: amount,
-  cacheWrite: amount,
-  output: amount,
-});
-const pricing = z.object({
-  asOf: z.string(),
-  source: z.string(),
-  context: z.literal("short"),
-  serviceTier: z.literal("standard"),
-  usdPerMillionTokens: rates,
-  longContextUsdPerMillionTokens: rates.optional().catch(undefined),
-});
-
-// Older receipts can carry independently invalid pricing and range metadata.
-const recorded = recordedEstimate.safeExtend({
-  cacheWriteInputTokensReported: z.boolean().optional().catch(undefined),
-  estimatedUsdRange: bounds.optional().catch(undefined),
-  pricing: pricing.optional().catch(undefined),
-});
-
 function recordedCost(json: string | null) {
   if (!json) return {};
   let saved: unknown;
@@ -92,7 +62,9 @@ function recordedCost(json: string | null) {
       (Array.isArray(usage.warnings) && usage.warnings.includes(costWarning)))
   )
     return { recordedCost: null };
-  const checked = recorded.safeParse("usage" in saved ? saved.cost : saved);
+  const checked = recoveredScanCost.safeParse(
+    "usage" in saved ? saved.cost : saved,
+  );
   return checked.success ? { recordedCost: checked.data } : {};
 }
 
@@ -309,8 +281,8 @@ function change(
     state[field] = value;
   }
   if (args.action !== "bind") {
-    const stage = args.stage as Stage;
-    if (!stages.includes(stage)) throw new Error("Unknown workflow stage.");
+    const stage = stages.find((candidate) => candidate === args.stage);
+    if (!stage) throw new Error("Unknown workflow stage.");
     const current = state.stages[stage];
     if (current.status !== "completed") {
       if (args.action === "begin") {

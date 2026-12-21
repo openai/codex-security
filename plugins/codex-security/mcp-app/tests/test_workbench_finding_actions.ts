@@ -14,6 +14,35 @@ const { findingAction } = await importSource(
   { define: bundledMcpDefine("helpers") },
 );
 
+test("finding actions reject payloads for other commands before opening the database", async () => {
+  const request = {
+    occurrenceId: "finding",
+    requestId: randomUUID(),
+    actionToken: randomUUID(),
+  };
+  const update = { ...request, expectedVersion: 1, state: "failed" };
+  const mismatches = {
+    "set-finding-triage": request,
+    "request-finding-remediation": update,
+    "request-finding-remediation-action": update,
+    "claim-finding-remediation-resend": update,
+    "mark-finding-remediation-delivered": update,
+    "release-finding-remediation-claim": update,
+    "cancel-finding-remediation-request": update,
+    "set-finding-remediation": {
+      ...request,
+      expectedVersion: 1,
+      action: "apply",
+    },
+  };
+  for (const [command, payload] of Object.entries(mismatches))
+    await assert.rejects(
+      findingAction("", command, payload),
+      { name: "ZodError" },
+      command,
+    );
+});
+
 test(
   "finding decisions and remediation ownership agree between the CLI and direct writes",
   { skip: process.platform !== "linux" },

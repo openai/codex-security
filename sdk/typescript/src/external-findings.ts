@@ -87,7 +87,13 @@ export function validateSourceEnvelope(input: ExternalFindings) {
 }
 
 export function validateSourceRecords(
-  { read, findings, excluded }: ExternalFindings,
+  {
+    read,
+    findings,
+    excluded,
+  }: Pick<ExternalFindings, "read" | "excluded"> & {
+    findings: readonly unknown[];
+  },
   mode: "reader" | "custom",
 ) {
   // A reader can group traces or return a subset of the records it read.
@@ -106,6 +112,8 @@ export function validateSourceRecords(
     }
   }
 }
+
+export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;

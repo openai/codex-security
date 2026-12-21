@@ -12,7 +12,7 @@ import {
   legacyModelPaths,
   loadSealedContract,
   readThreatModelExport,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
 import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
@@ -197,9 +197,7 @@ async function coverageFields(
     coverage = file.value;
     if (includeDetails) deferred = deferredFields(file.value, undefined);
   } else {
-    coverage = trackingReviewState(
-      saved as Parameters<typeof trackingReviewState>[0],
-    );
+    coverage = draftReviewState(saved);
     if (includeDetails && scan.seal_manifest_digest)
       deferred = deferredFields(
         finalizedReview(scan) ?? saved.reviewState,
