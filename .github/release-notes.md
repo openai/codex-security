@@ -1,13 +1,15 @@
-<!-- release-version: 0.15.1 -->
+<!-- release-version: 0.15.2 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-The [Fix Security Finding (Multipass) skill](https://github.com/openai/codex-security/blob/npm-v0.15.1/docs/multi-pass.md#propose-a-patch-in-the-plugin) can now propose a fix on hosts where it previously stopped because it couldn’t confirm isolation between Codex subagents. It returns a reviewed diff and leaves your checkout unchanged.
+<details>
+<summary>Changes to review for highlights</summary>
 
-- **Patch reviews.** When all subagent slots are busy, the skill queues work. It keeps the requested number of candidates and waits for three reviews of each patch before choosing a fix.
-- **Dependencies.** This release updates the libraries for interactive bulk scans, CSV imports and archive handling in the GitHub Action. It also updates system packages in the Wolfi image.
+- reject incomplete Endor lists without a next-page token ([#3958](https://github.com/openai/codex-security/pull/3958))
+
+</details>
 
 <!-- release-section: highlights:end -->
 
@@ -15,8 +17,6 @@ The [Fix Security Finding (Multipass) skill](https://github.com/openai/codex-sec
 
 ## Upgrade notes
 
-**Subagent isolation.** Each solver, reviewer and judge gets a fresh conversation and a separate working copy. On shared hosts, the skill relies on instructions to keep agents within their assignments. If you require enforced isolation, confirm that your host blocks access to other agents’ sessions and files before running the skill.
-
-This change applies only to the plugin skill. The CLI workflow for `cs patch --mode multi-pass` is unchanged.
+No additional migration steps are documented for this release.
 
 <!-- release-section: upgrades:end -->
