@@ -10280,11 +10280,7 @@ async function readValidationContext(
   return [options.context, contextFile].filter(isNonEmptyString).join("\n\n");
 }
 
-async function readValidationInput(
-  input: string,
-  directory: string,
-  requireJsonFile = true,
-) {
+async function readValidationInput(input: string, directory: string) {
   const literal = input.startsWith("text:")
     ? input.slice("text:".length)
     : undefined;
@@ -10293,7 +10289,7 @@ async function readValidationInput(
       ? await readFindingFile(input, directory)
       : undefined;
   const json = literal === undefined && /\.json$/iu.test(input);
-  if (requireJsonFile && json && file === undefined)
+  if (json && file === undefined)
     throw new CodexSecurityError(
       `Could not find findings file ${diagnosticValue(input)}. Use text:VALUE for literal text.`,
     );
@@ -10303,7 +10299,7 @@ async function readValidationInput(
   return {
     contents,
     path: file?.path,
-    json: file !== undefined && json,
+    json,
     fromFile: file !== undefined,
   };
 }
@@ -12883,13 +12879,14 @@ async function readSkillInputs(
       );
       continue;
     }
-    const remediation = skill === "fix-finding" || skill === "verify-fix";
     const { contents: value, fromFile } = await readValidationInput(
       input,
       directory,
-      remediation,
     );
-    const data = remediation ? standaloneRemediationText(value) : value;
+    const data =
+      skill === "fix-finding" || skill === "verify-fix"
+        ? standaloneRemediationText(value)
+        : value;
     if (fromFile && inputs.length === 1 && contents.length === 0)
       standaloneFileContents = data;
     contents.push(data);

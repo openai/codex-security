@@ -841,7 +841,7 @@ describe("CLI skill commands", () => {
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
   });
 
-  test.each(["patch", "verify-fix"])(
+  test.each(["validate", "patch", "verify-fix"])(
     "%s rejects missing JSON files and accepts escaped filenames",
     async (command) => {
       const directory = await skillState.temporaryDirectory();
