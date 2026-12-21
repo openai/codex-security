@@ -459,11 +459,15 @@ export class ScanDashboard {
         input.setRawMode?.(this.#inputWasRaw);
         input.pause?.();
       }
-      this.#stream.write(
-        `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
-      );
     } finally {
-      this.#terminalErrors.stop();
+      // Input can close during an interruption while output is still usable.
+      try {
+        this.#stream.write(
+          `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
+        );
+      } finally {
+        this.#terminalErrors.stop();
+      }
     }
   }
 
