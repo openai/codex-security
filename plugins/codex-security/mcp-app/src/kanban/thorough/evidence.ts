@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { z } from "zod";
 import type { Entry, Inventory } from "./contracts.ts";
 import { source } from "./inventory.ts";
-import { discoveryReceipt, model } from "./schemas.ts";
+import {
+  assumptionDiscoveryReceipt,
+  challengeDecision,
+  discoveryReceipt,
+  model,
+} from "./schemas.ts";
+import type { challengeTask } from "./board-plan.ts";
+import type { Assumption } from "./schemas.ts";
 import type { attack, delivery, evidence, validation } from "./schemas.ts";
 
 function deliveredBytes(bytes: Buffer, pages: z.infer<typeof delivery>) {
@@ -71,7 +79,11 @@ export class Evidence {
   }
 
   async review(entry: Entry, value: unknown) {
-    const result = discoveryReceipt.parse(value);
+    const result: z.infer<typeof discoveryReceipt> & {
+      assumptions?: Assumption[];
+    } = this.inv.plan.assumptionPolicy
+      ? assumptionDiscoveryReceipt.parse(value)
+      : discoveryReceipt.parse(value);
     const bytes = await source(this.inv, entry);
     if (
       result.path !== entry.path ||
@@ -108,6 +120,26 @@ export class Evidence {
     if (!partial && remaining.size)
       throw Error("Missing function evidence for " + [...remaining][0]);
 
+    const seen = new Set<string>();
+    const assumptions = result.assumptions ?? [];
+    for (const a of assumptions) {
+      if (a.at.path !== entry.path)
+        throw Error(
+          "Assumption must identify an operation in the assigned file.",
+        );
+      const operation = view(a.at.start, a.at.end);
+      if (!operation.includes(Buffer.from(a.at.quote)))
+        throw Error("Assumption quote does not match the operation.");
+      if (partial) requireDelivery(operation);
+      const key = JSON.stringify([a.at, a.condition]);
+      if (seen.has(key))
+        throw Error("Duplicate assumption at the same operation.");
+      seen.add(key);
+    }
+    await this.citations(
+      assumptions.flatMap((a) => (a.status === "supported" ? a.evidence : [])),
+    );
+
     const unique = new Set<string>();
     for (const s of result.suspicions) {
       if (
@@ -119,6 +151,23 @@ export class Evidence {
       if (unique.has(key)) throw Error("Duplicate candidate.");
       unique.add(key);
     }
+    return result;
+  }
+
+  async challenge(task: ReturnType<typeof challengeTask>, value: unknown) {
+    const result = challengeDecision.parse(value);
+    if (result.challengeId !== task.id)
+      throw Error("Decision for another assumption.");
+    if (!result.evidence.length && result.status !== "deferred")
+      throw Error("Resolving an assumption requires source evidence.");
+    await this.citations(result.evidence);
+    if ((result.status === "counterexample") !== (result.suspicion !== null))
+      throw Error("Supply a suspicion only and always for a counterexample.");
+    if (
+      result.suspicion &&
+      !isDeepStrictEqual(result.suspicion.at, task.assumption.at)
+    )
+      throw Error("Counterexample must identify the original operation.");
     return result;
   }
 

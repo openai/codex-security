@@ -9,7 +9,7 @@ import {
 } from "../../server/tool-annotations.ts";
 import type { BoardConnection } from "../index.ts";
 import { openBindings, assertSamePlan } from "./bindings.ts";
-import { threat, trace, validate, discovery } from "./schemas.ts";
+import { challenge, threat, trace, validate, discovery } from "./schemas.ts";
 import {
   inventory,
   start,
@@ -102,12 +102,16 @@ const saveInput = (q: z.infer<typeof planInput>) =>
   JSON.stringify([q.repo, q.ref, q.scope, q.userContext]);
 const snapshot = (
   request: Request,
-  target: Pick<Plan, "repo" | "commit" | "userContext"> & { scope?: string[] },
+  target:
+    | Plan
+    | (Pick<Plan, "repo" | "commit" | "userContext"> & { scope?: string[] }),
   withReader = false,
 ) =>
   inventory({
     withReader,
     ...target,
+    assumptionPolicy:
+      "digest" in target ? (target.assumptionPolicy ?? null) : undefined,
     signal: request.signal,
     checkRead: request.assertReadable,
   });
@@ -207,10 +211,11 @@ async function review(
 ): Promise<PoolResult> {
   const { workingDirectory } = inv;
   const all = stages(inv, { pluginRoot: host.pluginRoot });
-  // Surface a candidate's disposition before spending more turns discovering new candidates.
-  const priority = Object.fromEntries(
-    [threat, trace, validate, discovery].map((s) => [s, all[s]]),
-  );
+  // Resolve outstanding questions before starting another file review.
+  const order = [threat, trace, validate];
+  if (inv.plan.assumptionPolicy) order.push(challenge);
+  order.push(discovery);
+  const priority = Object.fromEntries(order.map((s) => [s, all[s]]));
   const reader = await serveSnapshot(workingDirectory);
   try {
     const executor = request.executor(reader);
@@ -285,7 +290,7 @@ export function registerThoroughTools(server: McpServer, host: BoardHost) {
       _meta,
       annotations: readingAnnotations,
       description:
-        "Reconcile saved evidence with the planned Git tree. Inspect gaps, files, candidates, reportable findings, issues or lines of the threat model. Makes no model calls.",
+        "Reconcile saved evidence with the planned Git tree. Gaps include unfinished source reviews, unanswered assumption challenges and unresolved candidates. Inspect all files, challenges, candidates, reportable findings, issues or lines of the threat model. Makes no model calls.",
     },
     (q, extra) => resume(coordinator, extra, q),
   );

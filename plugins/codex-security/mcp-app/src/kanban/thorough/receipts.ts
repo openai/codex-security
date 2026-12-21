@@ -2,6 +2,7 @@ import type { Ticket } from "../types.ts";
 import {
   body,
   candidate,
+  type challengeTask,
   closingHash,
   fileAssignment,
   parents,
@@ -13,6 +14,8 @@ import { Evidence } from "./evidence.ts";
 import { digest } from "./inventory.ts";
 import {
   attack,
+  challenge,
+  challengeColumn,
   decisionColumn,
   discovery,
   fileColumn,
@@ -66,20 +69,51 @@ export async function fileReceipt(
   return { id: t.id, hash, review };
 }
 
+export async function challengeReceipt(
+  ev: Evidence,
+  t: Ticket,
+  expected: ReturnType<typeof challengeTask>,
+  file: Predecessor,
+  gate: Predecessor,
+) {
+  if (
+    !ev.inv.plan.assumptionPolicy ||
+    !file.hash ||
+    t.parent !== file.id ||
+    t.assignment !== JSON.stringify(expected)
+  )
+    throw Error("Challenge does not match the question in its file review.");
+  parents(t, file.id, gate.id);
+  if (!t.closed) {
+    waiting(t, challenge);
+    return;
+  }
+  const decision = await ev.challenge(
+    expected,
+    body(reports(t, 1)[0], challenge, t, file.hash),
+  );
+  const hash = closingHash(t, challengeColumn[decision.status]);
+  return { id: t.id, hash, decision };
+}
+
 export async function candidateReceipt(
   ev: Evidence,
   t: Ticket,
   expected: ReturnType<typeof candidate>,
   file: Predecessor,
   gate: Predecessor,
+  challenger?: Predecessor,
 ) {
+  const producer = challenger ?? file;
   if (
     t.assignment !== JSON.stringify(expected) ||
+    !!expected.challengeId !== !!challenger ||
     !file.hash ||
-    t.parent !== file.id
+    !producer.hash ||
+    t.parent !== producer.id
   )
     throw Error("Candidate does not match its discovery receipt.");
-  parents(t, file.id, gate.id);
+  parents(t, file.id, gate.id, ...(challenger ? [challenger.id] : []));
   if (t.stage === validate) {
     waiting(t, validate);
     return;
@@ -89,7 +123,7 @@ export async function candidateReceipt(
   const v = await ev.decision(
     validation,
     expected.id,
-    body(r[0], validate, t, file.hash),
+    body(r[0], validate, t, producer.hash),
   );
   if (!t.closed) {
     waiting(t, trace, 1);

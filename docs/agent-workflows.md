@@ -78,6 +78,13 @@ Existing root and component `SECURITY.md` files already guide scans. Use
 [policy generation](../sdk/typescript/docs/cli.md#generate-a-security-policy)
 to draft or update one.
 
+To see which files and security assumptions still need review, ask Codex
+**“Plan a thorough scan of HEAD and show me the board before starting workers.”**
+On new [Thorough boards](../plugins/codex-security/skills/security-scan/references/thorough-mode.md),
+you can follow a question such as “Does every caller check ownership?” from
+the line that raised it to the evidence that answers it. Unanswered questions
+stay visible even when a scan has no findings.
+
 ### Review a skill before installation
 
 To review a skill before giving it to a coding agent, ask

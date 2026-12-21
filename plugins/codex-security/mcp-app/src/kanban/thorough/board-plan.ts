@@ -7,7 +7,7 @@ import type { Entry, Inventory } from "./contracts.ts";
 import { digest } from "./inventory.ts";
 import {
   boardPrompt,
-  boardStages,
+  stagesFor,
   discovery,
   done,
   receipt,
@@ -15,12 +15,18 @@ import {
   threat,
   unsupported,
 } from "./schemas.ts";
-import type { deferred, findings, suspicion } from "./schemas.ts";
+import type {
+  Assumption,
+  deferred,
+  findings,
+  openAssumption,
+  suspicion,
+} from "./schemas.ts";
 
 export function readPlan(b: Board, inv?: Inventory) {
-  if (b.revision !== 1 || !isDeepStrictEqual(b.stages, boardStages))
-    throw Error("Expected an unmodified Thorough audit board.");
   const { plan } = boardPrompt.parse(JSON.parse(b.prompt ?? "null"));
+  if (b.revision !== 1 || !isDeepStrictEqual(b.stages, stagesFor(plan)))
+    throw Error("Expected an unmodified Thorough audit board.");
   // Compare the entire plan. The digest alone could be transplanted.
   if (inv && !isDeepStrictEqual(plan, inv.plan))
     throw Error("Audit and source inventory differ.");
@@ -52,19 +58,49 @@ export const fileAssignment = (inv: Inventory, e: Entry) =>
     blob: e.oid,
     unsupported: e.unsupported,
   });
+export function challengeTask(
+  inv: Inventory,
+  key: string,
+  assumption: z.infer<typeof openAssumption>,
+) {
+  return {
+    plan: inv.plan.digest,
+    kind: "challenge" as const,
+    id: digest([inv.plan.digest, key, assumption]),
+    key,
+    assumption,
+  };
+}
 export function candidate(
   inv: Inventory,
   key: string,
   value: z.infer<typeof suspicion>,
+  challengeId?: string,
 ) {
-  const id = digest([inv.plan.digest, key, value]);
+  const id = digest([
+    inv.plan.digest,
+    key,
+    value,
+    ...(challengeId ? [challengeId] : []),
+  ]);
   return {
     plan: inv.plan.digest,
     kind: "candidate" as const,
     id,
     key,
     suspicion: value,
+    ...(challengeId && { challengeId }),
   };
+}
+
+export function openQuestions(
+  inv: Inventory,
+  key: string,
+  assumptions: Assumption[] = [],
+) {
+  return assumptions
+    .filter((a) => a.status === "open")
+    .map((a) => challengeTask(inv, key, a));
 }
 
 export async function start(
@@ -85,7 +121,7 @@ export async function start(
       board: {
         name: "Security review of " + inv.plan.commit.slice(0, 12),
         prompt: JSON.stringify(prompt),
-        stages: boardStages,
+        stages: stagesFor(inv.plan),
       },
     },
     signal,

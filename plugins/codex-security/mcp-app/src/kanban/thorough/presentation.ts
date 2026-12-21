@@ -1,15 +1,22 @@
-import type { Coverage } from "./contracts.ts";
+import {
+  challengeResolved,
+  type Challenge,
+  type Coverage,
+} from "./contracts.ts";
 import type { PoolResult } from "./pool.ts";
 
 export const views = [
   "gaps",
   "files",
+  "challenges",
   "candidates",
   "findings",
   "issues",
   "threatModel",
 ] as const;
 function* gaps(c: Coverage) {
+  for (const item of c.challenges)
+    if (!challengeResolved(item)) yield { kind: "challenge", ...item };
   for (const file of c.files)
     if (file.status !== "reviewed" || file.unknownFunctions)
       yield { kind: "file", ...file };
@@ -21,13 +28,33 @@ function* gaps(c: Coverage) {
 
 export function summary({
   files,
+  challenges,
   candidates,
   issues,
   threatModel,
   ...coverage
 }: Coverage) {
+  // A legacy board with no challenge tickets cannot attest that its reviewers
+  // found zero assumptions requiring follow-up.
+  const tracked = coverage.plan.assumptionPolicy !== undefined;
+  const counts: Record<Challenge["status"], number> = {
+    pending: 0,
+    held: 0,
+    deferred: 0,
+    invalid: 0,
+    supported: 0,
+    counterexample: 0,
+  };
+  let unresolved = 0;
+  for (const c of challenges) {
+    counts[c.status]++;
+    if (!challengeResolved(c)) unresolved++;
+  }
   return {
     ...coverage,
+    challenges: tracked ? challenges.length : null,
+    unresolvedChallenges: tracked ? unresolved : null,
+    challengeTotals: tracked ? counts : null,
     candidates: candidates.length,
     findings: candidates.filter((c) => c.status === "reportable").length,
     findingCountUnit: "reportable_candidate" as const,
@@ -92,6 +119,26 @@ function describe(item: Page["items"][number]) {
   if (!("path" in item)) return item.reason;
   const id = item.ticketId ? " · Ticket " + item.ticketId : "";
   const path = JSON.stringify(item.path);
+  if ("question" in item) {
+    return [
+      `${item.question} · ${item.status}${id}`,
+      item.reason,
+      item.condition,
+      item.consequence,
+      `${path}, lines ${item.start}–${item.end} · Source review ${item.sourceTicketId}`,
+      item.quote,
+      ...(item.evidence ?? []).map(
+        (e) =>
+          `${JSON.stringify(e.path)}, lines ${e.start}–${e.end}\n  ${e.quote}`,
+      ),
+      item.candidateId &&
+        (item.candidateTicketId
+          ? "Validation ticket " + item.candidateTicketId
+          : "Missing validation ticket for candidate " + item.candidateId),
+    ]
+      .filter(Boolean)
+      .join("\n  ");
+  }
   if ("title" in item) {
     return [
       [item.severity, item.title, item.status].filter(Boolean).join(" · ") + id,
@@ -99,6 +146,8 @@ function describe(item: Page["items"][number]) {
       item.hypothesis,
       item.validation,
       item.attackPath,
+      item.challengeTicketId &&
+        "Assumption challenge ticket " + item.challengeTicketId,
     ]
       .filter(Boolean)
       .join("\n  ");
@@ -127,9 +176,35 @@ function coverageLines(data: ReturnType<typeof summary>) {
     ? count(data.findings, "reportable finding")
     : "No reportable findings";
   const lines = [
-    `Coverage is ${data.complete ? "complete" : "incomplete"}. Reviewed ${t.reviewed} of ${count(t.files, "file")}, with ${outstanding}. ${findings}${data.complete ? "" : " so far"}.`,
+    `Coverage is ${data.complete ? "complete" : "incomplete"}. Reviewed ${t.reviewed} of ${count(t.files, "file")}${t.reviewed < t.files ? ", with " + outstanding : ""}. ${findings}${data.complete ? "" : " so far"}.`,
     `Reviews cover ${t.reviewedLines} of ${count(t.lines, "inventoried line")} and ${t.reviewedFunctions} of ${count(t.functions, "identified function")}.`,
   ];
+  const ch = data.challengeTotals;
+  if (!ch) {
+    lines.push(
+      "This board predates assumption challenges. Its completion status does not cover them.",
+    );
+  } else if (data.challenges) {
+    const blockers = [
+      ch.pending && `${ch.pending} pending`,
+      ch.held && `${ch.held} held`,
+      ch.deferred && `${ch.deferred} deferred`,
+      ch.invalid && `${ch.invalid} with invalid evidence`,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    lines.push(
+      `Resolved ${ch.supported + ch.counterexample} of ${count(data.challenges, "recorded assumption challenge")}` +
+        (blockers
+          ? ` (${blockers}). Each unanswered question is listed in gaps.`
+          : "."),
+    );
+  } else {
+    lines.push(
+      "No assumption challenges recorded" +
+        (data.fileReviewComplete ? "." : " so far."),
+    );
+  }
   if (data.findings)
     lines.push(
       "Each finding is a reportable candidate. Several candidates can share a root cause.",
@@ -186,7 +261,10 @@ export function present(data: ThoroughResult, storePath: string) {
       "",
       interruption.message,
     );
-  if ("view" in data) {
+  if (
+    "view" in data &&
+    !(data.view === "challenges" && data.challenges === null)
+  ) {
     const { view, items, offset, total, nextOffset } = data;
     const label =
       view === "threatModel"

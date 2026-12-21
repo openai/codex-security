@@ -20,9 +20,25 @@ A repository with 500 reviewable files takes at least 501 turns to cover. Allow 
 
 To continue after an interruption or budget stop, use the same board ID. The host reopens the pinned commit and checks its identity and read permissions. Accepted reports survive a restart. A different commit gets a fresh board, even for unchanged files whose callers or security assumptions may have changed.
 
+## Check what a file assumes about its callers
+
+In the [photo lab](../../../examples/intent-audit/fixture/src/labels.mjs), `pickupLabel(order)` returns a pickup code. To keep the code private, each caller must check that the order belongs to the customer. A reviewer can ask **“Does every route check ownership before calling pickupLabel?”** The [desk](../../../examples/intent-audit/fixture/src/desk.mjs) checks ownership. The [kiosk](../../../examples/intent-audit/fixture/src/kiosk.mjs) checks only that the customer has a session. The kiosk is a counterexample.
+
+Under **Assumptions** in a file report, expand a condition to see where the code relies on it and what would happen if it were false. A **Supported** entry includes the evidence that settled it. **Follow-up requested** means the reviewer opened an **Assumption challenge** ticket. Each attempt to answer it uses one review from the budget. A file can have no material assumptions to report.
+
+Select **Awaiting assumption review** on the board for pending or held tickets. Open a ticket to read the question, then check **Latest report** for the answer.
+
+| Answer | What to inspect |
+| --- | --- |
+| Evidence supports the assumption | The cited code and the reviewer’s explanation of why the condition holds. The ticket closes without opening a finding. |
+| Counterexample found | The route that violates the condition. Follow the link to check the validation ticket’s status. A counterexample still needs validation and attack-path analysis before it can become a finding. |
+| Question still unresolved | The evidence the reviewer needs. If a caller is outside the snapshot, include it in the scope of a new plan. |
+
+For a list that includes answered questions, use the `challenges` view of `get_codex_security_thorough_scan`. It lists questions sent for a separate review. The summary reports their total and how many remain unresolved. Plans created before assumption challenges keep their original workflow and return `null` for both counts. To use challenges on the same commit, create a new plan.
+
 ## Report findings and gaps
 
-Call `get_codex_security_thorough_scan` for the board. Reportable instances can share a root cause. Group those instances when describing distinct vulnerabilities. Use the `findings` view for reportable issues and `gaps` for paths with unfinished reviews or unknown function counts. Follow `nextOffset` and pass the same cursor in `atCursor` across pages. Restart from the first page if the board changes.
+Call `get_codex_security_thorough_scan` for the board. Reportable instances can share a root cause. Group those instances when describing distinct vulnerabilities. Use the `findings` view for reportable issues and `gaps` for unresolved challenges, unfinished reviews or unknown function counts. Follow `nextOffset` and pass the same cursor in `atCursor` across pages. Restart from the first page if the board changes.
 
 Lead with reportable findings and **reviewed files / files in scope**. When the scan is incomplete, say what prevented completion and name the affected paths. Include the commit and board ID so the next person can pick up where you stopped.
 
@@ -30,7 +46,7 @@ Lead with reportable findings and **reviewed files / files in scope**. When the 
 | --- | --- |
 | Every file reviewed | The host observed the source reader deliver every byte of each file. It checked the worker’s line and function assessments against the pinned source. |
 | Function counts unknown | Some files lack a usable parser. Report the reviewed count among known functions and identify where the denominator is unknown. |
-| Workflow complete | Every planned stage finished and every candidate has a disposition. |
+| Workflow complete | Every planned stage finished, every challenge was answered and every candidate has a disposition. |
 | Complete | All three checks passed. This establishes what each worker received and reported. Vulnerabilities can still escape detection. |
 
 The local coordinator and store operator are trusted. Receipts are unsigned. Reconciliation checks the evidence against the pinned tree. It cannot detect a fabricated history from someone with write access to the store or prove that a reviewer understood the code.

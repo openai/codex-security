@@ -3,21 +3,26 @@ import type { BoardConnection } from "../index.ts";
 import type { Ticket } from "../types.ts";
 import {
   candidate,
+  type challengeTask,
   fileAssignment,
+  openQuestions,
   parents,
   readPlan,
   readTask,
   reports,
 } from "./board-plan.ts";
-import type {
-  Candidate,
-  Coverage,
-  FileCoverage,
-  Inventory,
+import {
+  challengeResolved,
+  type Candidate,
+  type Challenge,
+  type Coverage,
+  type FileCoverage,
+  type Inventory,
 } from "./contracts.ts";
 import { Evidence } from "./evidence.ts";
 import {
   candidateReceipt,
+  challengeReceipt,
   fileReceipt,
   modelReceipt,
   type Predecessor,
@@ -29,6 +34,13 @@ export { CoverageCache } from "./coverage-cache.ts";
 export { loadPlan, seed, start } from "./board-plan.ts";
 export { inventory } from "./inventory.ts";
 export { stages } from "./stages.ts";
+
+function invalidateChallenge(c: Challenge, reason: string) {
+  c.status = "invalid";
+  c.reason = reason;
+  delete c.evidence;
+  delete c.candidateId;
+}
 
 // Reconstruct coverage from the pinned tree and current receipts. Count work
 // once per source identity, regardless of tickets, retries or findings.
@@ -57,10 +69,49 @@ export async function reconcile(
     reason: "Missing ticket.",
   }));
   const rows = new Map(files.map((r) => [r.key, r]));
+  const challenges = new Map<
+    string,
+    {
+      result: Challenge;
+      task: ReturnType<typeof challengeTask>;
+      file: Predecessor;
+    }
+  >();
+  type CandidateTask = ReturnType<typeof candidate>;
   const candidates = new Map<
     string,
-    { result: Candidate; task: ReturnType<typeof candidate>; file: Predecessor }
+    {
+      result: Candidate;
+      task: CandidateTask;
+      file: Predecessor;
+      challenge?: Predecessor;
+    }
   >();
+  function expectCandidate(
+    task: CandidateTask,
+    file: Predecessor,
+    challenge?: Predecessor,
+  ) {
+    const { title, hypothesis, at } = task.suspicion;
+    candidates.set(task.id, {
+      task,
+      file,
+      challenge,
+      result: {
+        id: task.id,
+        ...(challenge && {
+          challengeId: task.challengeId,
+          challengeTicketId: challenge.id,
+        }),
+        title,
+        hypothesis,
+        path: at.path,
+        start: at.start,
+        end: at.end,
+        status: "unvalidated",
+      },
+    });
+  }
   let gate: Predecessor | undefined,
     badModel = false,
     threatModel: string | undefined,
@@ -70,7 +121,9 @@ export async function reconcile(
     const task = readTask(inv, t);
     if (!t.closed) {
       inFlight = true;
-      if (task.kind !== "file" && t.hold) issues.push(t.id + ": " + t.hold);
+      // Files and challenges have their own gap rows with the hold reason.
+      if (t.hold && (task.kind === "model" || task.kind === "candidate"))
+        issues.push(t.id + ": " + t.hold);
     }
     if (task.kind === "model") {
       try {
@@ -118,19 +171,22 @@ export async function reconcile(
         row.reason = review.deferred.length
           ? review.deferred.join("\n")
           : undefined;
-        for (const s of review.suspicions) {
-          const task = candidate(inv, e.key, s);
-          candidates.set(task.id, {
+        const file = { id, hash };
+        for (const s of review.suspicions)
+          expectCandidate(candidate(inv, e.key, s), file);
+        for (const task of openQuestions(inv, e.key, review.assumptions)) {
+          const a = task.assumption;
+          challenges.set(task.id, {
             task,
-            file: { id, hash },
+            file,
             result: {
+              ...a.at,
               id: task.id,
-              title: s.title,
-              hypothesis: s.hypothesis,
-              path: e.path,
-              start: s.at.start,
-              end: s.at.end,
-              status: "unvalidated",
+              sourceTicketId: id,
+              condition: a.condition,
+              consequence: a.consequence,
+              question: a.question,
+              status: "pending",
             },
           });
         }
@@ -141,6 +197,38 @@ export async function reconcile(
       }
       return;
     }
+    if (task.kind === "challenge") {
+      const match = challenges.get(task.id);
+      if (!match || !gate)
+        throw Error("Challenge without a discovery receipt.");
+      const { result, file } = match;
+      try {
+        if (result.ticketId) throw Error("Duplicate challenge ticket.");
+        result.ticketId = t.id;
+        const receipt = await challengeReceipt(ev, t, match.task, file, gate);
+        if (!receipt) {
+          if (t.hold) {
+            result.status = "held";
+            result.reason = t.hold;
+          }
+          return;
+        }
+        const { status, reasoning, evidence, suspicion } = receipt.decision;
+        result.status = status;
+        result.reason = reasoning;
+        result.evidence = evidence;
+        if (suspicion) {
+          const next = candidate(inv, task.key, suspicion, task.id);
+          expectCandidate(next, file, receipt);
+          result.candidateId = next.id;
+        }
+      } catch (error) {
+        invalidateChallenge(result, message(error));
+        throw error;
+      }
+      return;
+    }
+
     const match = candidates.get(task.id);
     if (!match || !gate) throw Error("Candidate without a discovery receipt.");
     const { result } = match;
@@ -152,7 +240,14 @@ export async function reconcile(
       throw Error("Duplicate candidate ticket.");
     }
     result.ticketId = t.id;
-    const receipt = await candidateReceipt(ev, t, match.task, match.file, gate);
+    const receipt = await candidateReceipt(
+      ev,
+      t,
+      match.task,
+      match.file,
+      gate,
+      match.challenge,
+    );
     if (receipt) {
       result.status = receipt.a?.status ?? receipt.v.status;
       result.validation = receipt.v.reasoning;
@@ -223,9 +318,29 @@ export async function reconcile(
       totals.reviewedLines += f.lines;
     }
   }
+  // A duplicate ticket may appear after its descendants. Check the entire
+  // chain before giving any verdict or finding credit.
+  const checkedChallenges: Challenge[] = [];
+  for (const { task, result } of challenges.values()) {
+    if (badModel || rows.get(task.key)?.status === "invalid")
+      invalidateChallenge(
+        result,
+        "The source review or threat model is invalid.",
+      );
+    else if (!result.ticketId) {
+      invalidateChallenge(result, "Missing challenge ticket.");
+      issues.push("Missing challenge ticket for " + result.id);
+    }
+    checkedChallenges.push(result);
+  }
   const outcomes: Candidate[] = [];
   for (const { task, result } of candidates.values()) {
     if (badModel || rows.get(task.key)?.status === "invalid") continue;
+    if (result.challengeId) {
+      const parent = challenges.get(result.challengeId)?.result;
+      if (parent?.status !== "counterexample") continue;
+      if (result.ticketId) parent.candidateTicketId = result.ticketId;
+    }
     if (!result.ticketId)
       issues.push("Missing validation ticket for " + result.id);
     outcomes.push(result);
@@ -237,6 +352,7 @@ export async function reconcile(
     !issues.length &&
     !totals.pending &&
     !totals.deferred &&
+    checkedChallenges.every(challengeResolved) &&
     outcomes.every(
       (c) => c.status === "reportable" || c.status === "dismissed",
     );
@@ -254,6 +370,7 @@ export async function reconcile(
     complete: workflowComplete && functionReviewComplete,
     files,
     candidates: outcomes,
+    challenges: checkedChallenges,
     totals,
     issues,
   };

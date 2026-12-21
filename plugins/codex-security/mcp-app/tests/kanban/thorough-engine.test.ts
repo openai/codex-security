@@ -69,6 +69,7 @@ function review(blob: string, id: string) {
       },
     ],
     functions: [{ id, quote: at.quote, assessment: "No local tenant check." }],
+    assumptions: [],
     suspicions: [suspicion],
     deferred: [] as string[],
   };

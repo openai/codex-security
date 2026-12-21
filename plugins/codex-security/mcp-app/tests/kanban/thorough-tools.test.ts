@@ -17,6 +17,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { StructuredReviewRequest } from "../../src/kanban/review-executor.ts";
+import { openBindings } from "../../src/kanban/thorough/bindings.ts";
+import { inventory, start } from "../../src/kanban/thorough/engine.ts";
 import type { page, summary } from "../../src/kanban/thorough/presentation.ts";
 import type { PoolResult } from "../../src/kanban/thorough/pool.ts";
 import { openLocalBoard, newId } from "../../src/kanban/index.ts";
@@ -175,7 +177,10 @@ test("only a parent session can manage a scan or retrieve stored results", async
   await assert.rejects(child("get", { boardId }), /parent session/);
 });
 
-async function review({ prompt, workingDirectory }: StructuredReviewRequest) {
+async function review(
+  { prompt, workingDirectory }: StructuredReviewRequest,
+  { legacy = false } = {},
+) {
   const { file } = JSON.parse(prompt.split("\n").at(-1)!);
   const path = file?.path ?? "one.js";
   const bytes = await readFile(join(workingDirectory, "source", path));
@@ -192,6 +197,7 @@ async function review({ prompt, workingDirectory }: StructuredReviewRequest) {
             assessment,
             ranges: [{ start: 1, end: 1, sha256, assessment }],
             functions: [],
+            assumptions: legacy ? undefined : [],
             suspicions: [],
             deferred: [],
           }
@@ -204,6 +210,54 @@ async function review({ prompt, workingDirectory }: StructuredReviewRequest) {
     ),
   };
 }
+
+test("Plan, Get and Run reopen a legacy board without claiming its assumptions were checked", async (t) => {
+  const { session, storeDir, plan } = await fixture(t);
+  const inv = await inventory({
+    repo: plan.repo,
+    commit: plan.ref,
+    assumptionPolicy: null,
+  });
+  const c = openLocalBoard({ dataDir: storeDir });
+  const bindings = openBindings(storeDir);
+  let boardId: string;
+  try {
+    assert.ok(!Object.hasOwn(inv.plan, "assumptionPolicy"));
+    const input = JSON.stringify([plan.repo, plan.ref, null, null]);
+    const { runId } = bindings.reserve(plan.requestId, input, inv.plan);
+    ({ boardId } = await start(c, inv, { runId }));
+    bindings.bind(plan.requestId, boardId);
+  } finally {
+    bindings.close();
+    c.close();
+    await inv.dispose();
+  }
+
+  t.mock.method(
+    api.CodexSdkWorkerExecutor.prototype,
+    "review",
+    (q: StructuredReviewRequest) => {
+      assert.ok(!Object.hasOwn(q.schema.properties as object, "assumptions"));
+      return review(q, { legacy: true });
+    },
+  );
+  const first = await session();
+  assert.equal((await first("plan", plan)).boardId, boardId);
+  const part = await first("run", { boardId, maxReviews: 2 });
+  assert.equal(part.totals.reviewed, 1);
+  const next = await session();
+  assert.deepEqual((await next("get", { boardId })).totals, part.totals);
+  const final = await next("run", { boardId, maxReviews: 2 });
+  assert.equal(final.complete, true);
+  assert.equal(final.challenges, null);
+  assert.equal(final.unresolvedChallenges, null);
+  assert.deepEqual(final.plan, inv.plan);
+
+  const fresh = await next("plan", { ...plan, requestId: newId() });
+  assert.equal(fresh.plan.assumptionPolicy, "challenge-v1");
+  assert.notEqual(fresh.plan.digest, inv.plan.digest);
+  assert.equal(fresh.challenges, 0);
+});
 
 test("repeating an interrupted Plan repairs one board at its original commit", async (t) => {
   const { session, git, repo, plan, storeDir } = await fixture(t);
@@ -500,3 +554,65 @@ test(
     assert.equal(resumed.complete, true);
   },
 );
+
+test("one more attempt takes the waiting question before the next file", async (t) => {
+  const { session, plan } = await fixture(t);
+  const question = "Does the caller reject counts above the limit?";
+  const reason = "None of the three files imports this constant.";
+  t.mock.method(
+    api.CodexSdkWorkerExecutor.prototype,
+    "review",
+    async (q: StructuredReviewRequest) => {
+      const { challenge } = JSON.parse(q.prompt.split("\n").at(-1)!);
+      if (challenge)
+        return {
+          finalResponse: JSON.stringify({
+            challengeId: challenge.id,
+            status: "deferred",
+            reasoning: reason,
+            evidence: [],
+            suspicion: null,
+          }),
+        };
+      const reply = await review(q);
+      if (q.sourcePath === "one.js") {
+        const report = JSON.parse(reply.finalResponse);
+        report.assumptions.push({
+          status: "open",
+          condition: "A caller must enforce the exported limit.",
+          consequence: "Defining the constant alone leaves counts unbounded.",
+          at: { path: "one.js", start: 1, end: 1, quote: code.trim() },
+          question,
+        });
+        reply.finalResponse = JSON.stringify(report);
+      }
+      return reply;
+    },
+  );
+  const call = await session();
+  const { boardId } = await call("plan", plan);
+  const first = await call("run", { boardId, maxReviews: 2 });
+  assert.equal(first.totals.reviewed, 1);
+  assert.equal(first.challengeTotals?.pending, 1);
+
+  const resume = await session();
+  const next = await resume("run", { boardId, maxReviews: 1 });
+  assert.deepEqual(next.totals, first.totals);
+  assert.equal(next.challengeTotals?.deferred, 1);
+  const all = await call("get", { boardId, view: "challenges" });
+  const row = all.items?.[0];
+  assert.ok(
+    row && typeof row !== "string" && "question" in row && row.ticketId,
+  );
+  assert.equal(row.question, question);
+  assert.equal(row.reason, reason);
+  const gaps = await call("get", { boardId, limit: 1, atCursor: all.cursor });
+  assert.deepEqual(gaps.items, [{ kind: "challenge", ...row }]);
+  assert.equal(gaps.nextOffset, 1);
+
+  const final = await resume("run", { boardId, maxReviews: 2 });
+  assert.equal(final.fileReviewComplete, true);
+  assert.equal(final.complete, false);
+  assert.equal(final.unresolvedChallenges, 1);
+  assert.equal(final.unresolvedCandidates, 0);
+});

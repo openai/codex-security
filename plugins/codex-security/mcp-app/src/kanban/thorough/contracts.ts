@@ -20,6 +20,7 @@ export interface Entry {
 export interface Plan {
   version: 1;
   evidencePolicy: "source-delivery-v1";
+  assumptionPolicy?: "challenge-v1"; // Absent on boards planned before assumption review.
   repo: string;
   commit: string;
   tree: string;
@@ -54,6 +55,8 @@ export interface FileCoverage {
 
 export interface Candidate {
   id: string;
+  challengeId?: string;
+  challengeTicketId?: string;
   path: string;
   start: number;
   end: number;
@@ -66,12 +69,44 @@ export interface Candidate {
   severity?: "low" | "medium" | "high" | "critical";
 }
 
+interface SourceCitation {
+  path: string;
+  start: number;
+  end: number;
+  quote: string;
+}
+
+export interface Challenge extends SourceCitation {
+  id: string;
+  sourceTicketId: string;
+  ticketId?: string;
+  condition: string;
+  consequence: string;
+  question: string;
+  status:
+    | "pending"
+    | "held"
+    | "deferred"
+    | "invalid"
+    | "supported"
+    | "counterexample";
+  reason?: string;
+  evidence?: SourceCitation[];
+  candidateId?: string;
+  candidateTicketId?: string;
+}
+
+// A counterexample answers the question. It opens a separate candidate that
+// needs validation before the scan can finish.
+export const challengeResolved = (c: Challenge) =>
+  c.status === "supported" || c.status === "counterexample";
+
 export interface Coverage {
   cursor: number;
   boardId: string;
   plan: Plan;
   threatModel?: string;
-  complete: boolean; // Full file review, known function denominator and candidate dispositions.
+  complete: boolean; // Full source coverage with all required challenges and candidates resolved.
   fileReviewComplete: boolean;
   functionReviewComplete: boolean;
   workflowComplete: boolean;
@@ -91,4 +126,5 @@ export interface Coverage {
   issues: string[];
   files: FileCoverage[];
   candidates: Candidate[];
+  challenges: Challenge[];
 }

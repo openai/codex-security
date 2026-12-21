@@ -17,7 +17,7 @@ import { pipeline } from "node:stream/promises";
 import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import { isWithin } from "../../trusted-executable.ts";
-import type { Entry, Inventory } from "./contracts.ts";
+import type { Entry, Inventory, Plan } from "./contracts.ts";
 import { parseFunctions, parsePython } from "./functions.ts";
 import { leaves, rootTree } from "./git-tree.ts";
 import { pinnedGit } from "./pinned-git.ts";
@@ -135,13 +135,14 @@ async function consume(
 export async function inventory(options: {
   repo: string;
   withReader?: boolean;
+  assumptionPolicy?: Plan["assumptionPolicy"] | null; // null reproduces a legacy digest.
   commit: string;
   scope?: string[];
   checkRead?: (path: string) => void;
   userContext?: string;
   signal?: AbortSignal;
 }): Promise<Inventory> {
-  const { signal } = options,
+  const { signal, assumptionPolicy = "challenge-v1" } = options,
     scope = scopes(options.scope ?? []);
   const { check, reauthorize } = readPolicy(options.checkRead);
   check(resolve(options.repo));
@@ -310,6 +311,7 @@ export async function inventory(options: {
     const identity = {
       version: 1 as const,
       evidencePolicy: "source-delivery-v1" as const,
+      ...(assumptionPolicy && { assumptionPolicy }),
       repo,
       commit,
       tree,

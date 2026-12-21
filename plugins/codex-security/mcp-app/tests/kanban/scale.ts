@@ -119,6 +119,7 @@ try {
             },
           ],
           ranges: [{ start: 1, end: 1, sha256, assessment }],
+          assumptions: [],
           suspicions: [],
           deferred: [],
         }),
