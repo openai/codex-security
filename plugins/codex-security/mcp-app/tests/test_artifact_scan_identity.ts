@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
@@ -1575,6 +1582,111 @@ for (const reject of [true, false]) {
     ]);
   });
 }
+
+async function archiveFixture(t: TestContext, live = false) {
+  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const current = await worker(
+    recovered,
+    live ? "artifacts/deep_discovery/workers/reviewer/output" : "reviewer",
+  );
+  const w = live ? current : await worker(current, "attempts/attempt-1");
+  const task = { id: "task", reason: "Inspect tests" };
+  const report = candidate("Accepted");
+  const extra = candidate("Independent", "other");
+  const selected = (receiptRefs: string[] = []) => ({
+    ...w.draft({
+      deferred: [task],
+      surfaces: [
+        { ...rejection, id: "settled", candidateId: "settled", receiptRefs },
+      ],
+    }),
+    findings: [report],
+  });
+  const loose = (complete: boolean) => ({
+    ...w.draft(
+      {
+        surfaces: [rejection],
+        ...(complete && {
+          resolvedDeferred: [{ id: task.id, reason: "Done" }],
+        }),
+      },
+      complete,
+    ),
+    findings: [extra, candidate("Resolved", "settled")],
+  });
+  async function check(missing = false) {
+    await normal.writeFindings([report, extra], { complete: true });
+    const result = await recover({
+      workers: [{ ...savedWorker(current.root), attempt: 2 }],
+    });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+      ...(missing ? ["Resolved"] : []),
+    ]);
+    assert.ok(
+      (result.recoveredCoverage.deferred as { reason: string }[]).some(
+        (row) => row.reason === task.reason,
+      ),
+    );
+  }
+  return { w, selected, loose, check, scanRoot: recovered.root };
+}
+
+async function checkArchivedDecisions(
+  t: TestContext,
+  variant: "partial" | "sparse" | "terminal",
+) {
+  const { w, selected, loose, check } = await archiveFixture(t);
+  const save = selectedCheckpoint(w);
+  await save(selected());
+  await dateDraftFiles(w.root, 100);
+  if (variant === "sparse") {
+    await save(w.draft());
+    await dateDraftFiles(w.root, 200, true);
+  }
+  await w.checkpoint(loose(variant === "terminal"));
+  await check();
+}
+test("a loose archived checkpoint cannot reverse the selected worker decisions", (t) =>
+  checkArchivedDecisions(t, "partial"));
+test("a sparse partial head preserves earlier decisions in the same archive", (t) =>
+  checkArchivedDecisions(t, "sparse"));
+test("an unselected terminal checkpoint cannot close an archived review task", (t) =>
+  checkArchivedDecisions(t, "terminal"));
+
+async function checkPartialRetry(
+  t: TestContext,
+  receipt?: "present" | "missing",
+) {
+  const { w, selected, loose, check, scanRoot } = await archiveFixture(t, true);
+  const ref = "artifacts/receipt.txt";
+  if (receipt) {
+    w.context.scanRoot = scanRoot;
+    await mkdir(path.join(w.root, "artifacts"), { recursive: true });
+    await writeFile(path.join(w.root, ref), "Checked the earlier caller.");
+  }
+  await w.write(selected(receipt ? [ref] : []));
+  await dateDraftFiles(w.root, 100);
+  await interruptDraftWrite(w.headPath, () => w.write(loose(true)));
+  const archive = path.join(path.dirname(w.root), "attempts", "attempt-1");
+  await mkdir(path.dirname(archive), { recursive: true });
+  await rename(w.root, archive);
+  await mkdir(w.root);
+  if (receipt === "missing") {
+    await rm(path.join(archive, ref));
+    await mkdir(path.join(w.root, "artifacts"));
+    await writeFile(path.join(w.root, ref), "A different review.");
+  }
+  await w.writeFindings([]);
+  await check(receipt === "missing");
+}
+test("a partial retry retains selected findings and tasks after an interrupted archive", (t) =>
+  checkPartialRetry(t));
+test("a retry honors a rejection backed by the archived receipt", (t) =>
+  checkPartialRetry(t, "present"));
+test("a retry cannot replace a missing archived receipt with a new local file", (t) =>
+  checkPartialRetry(t, "missing"));
 
 for (const interrupted of [false, true])
   test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {

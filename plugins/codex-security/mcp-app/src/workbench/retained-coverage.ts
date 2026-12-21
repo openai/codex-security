@@ -21,10 +21,7 @@ import {
   portableRelativePath,
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
-import {
-  coverageReceiptComponents,
-  recordReceiptPath,
-} from "../coverage-publication";
+import { receiptChecker } from "../coverage-publication";
 import type { FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
 import type { FindingScope } from "../scan-finalization";
@@ -82,19 +79,6 @@ function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
     while (ids.has("discarded-finding-" + index)) index++;
     deferred.push({ id: "discarded-finding-" + index++, reason });
   }
-}
-
-function receiptChecker(root: ReturnType<typeof openScanReadRoot>) {
-  const paths = new Map<string, string>();
-  return (ref: unknown) => {
-    if (typeof ref !== "string") throw new Error("expected a string");
-    const name = coverageReceiptComponents(ref).join("/");
-    if (!name.startsWith("artifacts/"))
-      throw new Error("expected a file under artifacts/");
-    if (!root.hasFile(name)) throw new Error("missing scan artifact");
-    recordReceiptPath(paths, name);
-    return name;
-  };
 }
 
 // Salvage individual rows independently. A missing receipt can never support
