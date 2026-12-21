@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   findingIdMap,
+  matchesStoredGroups,
   requireNeighborhood,
   serviceFinding,
   localNeighborhood,
@@ -257,7 +258,16 @@ export class LocalDeduplication {
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
-    await this.command({ action: "commit", groups, cacheKeys: this.cacheKeys });
+    const submitted = groups.map((ids) => [...ids]);
+    const reply = await this.command({
+      action: "commit",
+      groups: submitted,
+      cacheKeys: this.cacheKeys,
+    });
+    if (!matchesStoredGroups(reply, submitted))
+      throw new CodexSecurityError(
+        "Local deduplication returned an invalid group acknowledgment.",
+      );
   }
 
   private async command(payload: LocalPayload) {

@@ -164,3 +164,31 @@ export function requireNeighborhood<T extends StoredFinding>(
       `Potential-duplicates lookup for ${findingId} returned a different finding.`,
     );
 }
+
+export const storedGroups = z.object({
+  groups: z.array(
+    z.object({
+      groupId: z.string().min(1),
+      findingIds: z.array(z.string().min(1)),
+      createdAt: z.string().min(1),
+    }),
+  ),
+});
+
+// The workbench coalesces duplicate members and duplicate groups. Require one
+// acknowledgment for each distinct set, regardless of either ordering.
+export function matchesStoredGroups(
+  body: unknown,
+  submitted: readonly string[][],
+): body is z.infer<typeof storedGroups> {
+  if (!storedGroups.validate(body)) return false;
+  const expected = new Set(
+    submitted.map((ids) => JSON.stringify([...new Set(ids)].sort())),
+  );
+  return (
+    body.groups.length === expected.size &&
+    body.groups.every(({ findingIds }) =>
+      expected.delete(JSON.stringify([...findingIds].sort())),
+    )
+  );
+}

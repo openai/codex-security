@@ -2,9 +2,11 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { isNumberObject } from "node:util/types";
 import { z } from "zod";
 import {
+  matchesStoredGroups,
   requireNeighborhood,
   serviceFinding,
   serviceNeighborhood,
+  storedGroups,
 } from "../deduplication/finding-schema.js";
 import {
   bundledPluginRoot,
@@ -25,15 +27,6 @@ const id = z.string().min(1);
 const count = z.int().nonnegative();
 const database = z.object({ databasePath: id });
 const inserted = z.object({ findingIds: z.array(id) });
-const groups = z.object({
-  groups: z.array(
-    z.object({
-      groupId: id,
-      findingIds: z.array(id),
-      createdAt: z.string().min(1),
-    }),
-  ),
-});
 const page = z.object({
   findings: z.array(serviceFinding),
   limit: count,
@@ -56,9 +49,10 @@ const replies: {
     entries.every((entry, i) => entry.finding.findingId === body.findingIds[i])
       ? body
       : undefined,
-  "store-dedupe-groups": (body) => (groups.validate(body) ? body : undefined),
+  "store-dedupe-groups": (body, input) =>
+    matchesStoredGroups(body, input.groups) ? body : undefined,
   "list-dedupe-groups": (body, { findingId }) =>
-    groups.validate(body) &&
+    storedGroups.validate(body) &&
     body.groups.every((group) => group.findingIds.includes(findingId))
       ? body
       : undefined,
@@ -108,7 +102,9 @@ export class SqliteFindingsStore implements FindingsStore {
   }
 
   async storeDedupeGroups(groups: readonly string[][]) {
-    return (await this.run("store-dedupe-groups", { groups })).groups;
+    const submitted = groups.map((ids) => [...ids]);
+    const reply = await this.run("store-dedupe-groups", { groups: submitted });
+    return reply.groups;
   }
 
   async listDedupeGroups(findingId: string) {
