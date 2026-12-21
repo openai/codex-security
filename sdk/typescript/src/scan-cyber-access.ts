@@ -233,7 +233,12 @@ async function readWorkspaceCatalog(
     config,
     workflow,
   }: ScanCyberAccessOptions,
-  route: { apiKey?: string; url?: string; masked: boolean },
+  route: {
+    apiKey?: string;
+    url?: string;
+    masked: boolean;
+    privateRoute: boolean;
+  },
 ) {
   const { apiKey, masked } = route;
   const response = await request("config/read", { cwd, includeLayers: masked });
@@ -294,7 +299,7 @@ async function readWorkspaceCatalog(
   const catalogUrl = required ? nativeUrl : (route.url ?? nativeUrl);
   if (!apiKey) {
     // A private provider URL cannot be passed through app-server argv.
-    if (!catalogFile && catalogUrl !== nativeUrl)
+    if (!catalogFile && (route.privateRoute || catalogUrl !== nativeUrl))
       return { program: fallbackProgram(model, onWarning, workflow) };
     return { model, catalogFile };
   }
@@ -367,8 +372,13 @@ export async function resolveScanCyberAccessProgram(
   // Native Codex merges provider fields across layers, retaining inherited URLs.
   const configuredUrl = provider?.["model_catalog_url"];
   const url = typeof configuredUrl === "string" ? configuredUrl : undefined;
+  const native = await nativePermissionPreflight();
+  const workspaceConfig = workspacePolicyConfig(projected, apiKey, "preflight");
+  // App-server can't load a private profile. Never probe a different route.
+  const privateRoute = native.takePrivateProfile(workspaceConfig) !== undefined;
   const masked =
-    (Boolean(apiKey) || url !== undefined) && !projected["model_catalog_json"];
+    (Boolean(apiKey) || url !== undefined || privateRoute) &&
+    !projected["model_catalog_json"];
   const scratch = await prepareOutputDir(
     undefined,
     "catalog",
@@ -391,7 +401,7 @@ export async function resolveScanCyberAccessProgram(
     );
     const policyOverrides = await preflightConfigOverrides(
       {
-        ...workspacePolicyConfig(projected, apiKey, "preflight"),
+        ...workspaceConfig,
         ...pickSettings(resolved, ["analytics", "analytics.enabled"]),
         sqlite_home: sqliteHome,
         // A catalog read needs no background refresh of the user's plugins.
@@ -399,7 +409,6 @@ export async function resolveScanCyberAccessProgram(
       },
       options.nativeProfile,
     );
-    const native = await nativePermissionPreflight();
     const probe = <T>(
       overrides: string[],
       operation: (request: AppServerRequest) => Promise<T>,
@@ -428,7 +437,12 @@ export async function resolveScanCyberAccessProgram(
       ? [...policyOverrides, `model_catalog_json=${inlineToml(policyCatalog)}`]
       : policyOverrides;
     const workspace = await probe(overrides, (request) =>
-      readWorkspaceCatalog(request, options, { apiKey, url, masked }),
+      readWorkspaceCatalog(request, options, {
+        apiKey,
+        url,
+        masked,
+        privateRoute,
+      }),
     );
     if ("program" in workspace) return workspace.program;
     const readProgram = (request: AppServerRequest) =>

@@ -4,6 +4,8 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import * as z from "zod/v4";
+import { asRecord, isRecord } from "../src/record.ts";
 import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import type { DeepScanCoordinator } from "../src/deep-scan/coordinator.ts";
 import {
@@ -29,7 +31,17 @@ type Result = Awaited<ReturnType<Client["callTool"]>>;
 
 function ok(result: Result) {
   assert.notEqual(result.isError, true, JSON.stringify(result.content));
-  return result.structuredContent as Record<string, any>;
+  assert.ok(isRecord(result.structuredContent));
+  return result.structuredContent;
+}
+
+const scanResult = z.looseObject({
+  scanId: z.string(),
+  progress: z.object({ status: z.string() }),
+});
+
+function workspaceScan(result: Result) {
+  return scanResult.parse(asRecord(ok(result).workspace)?.results);
 }
 
 function rejected(result: Result, message: string) {
@@ -181,7 +193,8 @@ test(
     await joined.promise;
     await setImmediate();
     sealing.release();
-    assert.equal(ok(await result).completion.scan.reportAvailable, true);
+    const completion = asRecord(ok(await result).completion);
+    assert.equal(asRecord(completion?.scan)?.reportAvailable, true);
     assert.equal(scan.calls.filter((cmd) => cmd === "complete-scan").length, 1);
   },
 );
@@ -262,7 +275,7 @@ for (const [stage, status] of [
       await setImmediate();
       assert.equal(scan.workerRunning(), false);
       scan.release();
-      const saved = ok(await cancel).workspace.results;
+      const saved = workspaceScan(await cancel);
       assert.equal(saved.progress.status, status);
       assert.equal(scan.calls.includes("cancel-scan"), false);
       if (status === "failed") {
@@ -292,7 +305,10 @@ for (const lost of [false, true]) {
       });
       await publication.entered;
       const failure = await scan.fail();
-      assert.equal(ok(failure).scan.progress.status, "canceled");
+      assert.equal(
+        scanResult.parse(ok(failure).scan).progress.status,
+        "canceled",
+      );
       assert.match(JSON.stringify(failure.content), /already canceled/);
       assert.equal(returned, false);
       assert.equal((await scan.deep()).status, "canceled");
@@ -302,10 +318,7 @@ for (const lost of [false, true]) {
         rejected(await cancel, lostMessage);
         rejected(await scan.started, lostMessage);
       } else {
-        assert.equal(
-          ok(await cancel).workspace.results.progress.status,
-          "canceled",
-        );
+        assert.equal(workspaceScan(await cancel).progress.status, "canceled");
         assert.equal(ok(await scan.started).status, "canceled");
       }
       assert.equal((await scan.saved()).findingCount, 1);
@@ -328,10 +341,7 @@ for (const timing of ["before", "during"]) {
       read.release();
       scan.release();
       if (timing === "before") {
-        assert.equal(
-          ok(await cancel).workspace.results.progress.status,
-          "complete",
-        );
+        assert.equal(workspaceScan(await cancel).progress.status, "complete");
         assert.equal(scan.calls.includes("cancel-scan"), false);
       } else rejected(await cancel, "Only a running scan can be canceled");
       assert.equal((await scan.coordinator.settled()).status, "succeeded");
@@ -367,8 +377,8 @@ test(
       assert.deepEqual(response._meta, {
         "codex/telemetry": { span: { target_id: scan.scanId } },
       });
-    assert.equal(ok(responses[0]).workspace.results.scanId, next);
-    const original = ok(responses[1]).workspace.results;
+    assert.equal(workspaceScan(responses[0]).scanId, next);
+    const original = workspaceScan(responses[1]);
     assert.equal(original.scanId, scan.scanId);
     assert.equal(original.progress.status, "canceled");
     assert.equal(scan.calls.filter((c) => c === "cancel-scan").length, 1);
@@ -396,9 +406,9 @@ test(
         return local(...args);
       },
     );
-    const canceled = ok(await scan.cancel());
+    const canceled = workspaceScan(await scan.cancel());
     assert.equal(late.mock.callCount(), 1);
-    assert.equal(canceled.workspace.results.progress.status, "canceled");
+    assert.equal(canceled.progress.status, "canceled");
     assert.equal((await scan.saved()).progress.status, "canceled");
     finishing.release();
     assert.equal((await scan.coordinator.settled()).status, "succeeded");

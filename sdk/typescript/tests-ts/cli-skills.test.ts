@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -1635,6 +1635,116 @@ process.stdout.write(JSON.stringify({
       params: { threadId: thread, turn: { id: turn, status: "completed" } },
     };
   }
+
+  function readTurn(
+    events: unknown[],
+    onCoordinatorAnswer?: (answer: string) => Promise<string | undefined>,
+  ) {
+    return readSkillCommandOutput(Readable.from([jsonLines(events)]), {
+      threadSource: "security_validation",
+      cyberAccessProgram: "standard",
+      prompt: "Validate the finding",
+      input: new PassThrough(),
+      ...(onCoordinatorAnswer && { onCoordinatorAnswer }),
+    });
+  }
+
+  const threadReply = { id: 2, result: { thread: { id: threadId } } };
+  const turnReply = { id: 3, result: { turn: { id: turnId } } };
+
+  test("missing IDs cannot identify an active turn before its start replies", async () => {
+    const result = await readTurn([
+      {
+        method: "item/completed",
+        params: { item: item("Unrelated").params.item },
+      },
+      { method: "turn/completed", params: { turn: { status: "completed" } } },
+    ]);
+    expect(result).toEqual({ completed: false });
+  });
+
+  test("rejects invalid IDs in thread and turn replies", async () => {
+    expect(
+      await readTurn([{ id: 2, result: { thread: { id: 17 } } }]),
+    ).toMatchObject({
+      completed: false,
+      error: expect.stringContaining("thread"),
+    });
+    expect(
+      await readTurn([threadReply, { id: 3, result: { turn: { id: "" } } }]),
+    ).toMatchObject({
+      completed: false,
+      error: expect.stringContaining("turn"),
+    });
+  });
+
+  test.each([threadId, "replacement"])(
+    "a duplicate thread reply cannot reuse a pending answer (%s)",
+    async (nextThread) => {
+      const result = await readTurn([
+        threadReply,
+        turnReply,
+        item("Pending answer"),
+        { id: 2, result: { thread: { id: nextThread } } },
+        completed(nextThread),
+      ]);
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned a duplicate thread reply.",
+      });
+    },
+  );
+
+  const early = [
+    threadReply,
+    { method: "turn/started", params: { threadId, turn: { id: turnId } } },
+    item("Early answer"),
+  ];
+
+  test.each(["completion", "reply"])(
+    "review requires matching turn IDs with %s first",
+    async (first) => {
+      const review = mock(async (_answer: string) => undefined);
+      function respond(reply: unknown) {
+        const last =
+          first === "completion" ? [completed(), reply] : [reply, completed()];
+        return readTurn([...early, ...last], review);
+      }
+      const other = { id: 3, result: { turn: { id: "other" } } };
+      const result = await respond(other);
+      expect(review).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned an invalid turn reply.",
+      });
+      expect(await respond(turnReply)).toEqual({
+        completed: true,
+        message: "Early answer",
+      });
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(review).toHaveBeenCalledWith("Early answer");
+    },
+  );
+
+  test("an unconfirmed completion cannot submit an answer", async () => {
+    const review = mock(async () => undefined);
+    const result = await readTurn([...early, completed()], review);
+    expect(review).not.toHaveBeenCalled();
+    expect(result).toEqual({ completed: false });
+  });
+
+  test("only string agent messages can be final answers", async () => {
+    const result = await readTurn([
+      threadReply,
+      turnReply,
+      {
+        method: "item/completed",
+        params: { threadId, turnId, item: { type: "agentMessage", text: 17 } },
+      },
+      completed(),
+    ]);
+    expect(result).toEqual({ completed: true });
+  });
 
   async function patchTranscript(events: unknown[]) {
     const directory = await skillState.temporaryDirectory();

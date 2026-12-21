@@ -97,10 +97,11 @@ async function confirmSources(
   claimsFor: (id: number) => ReturnType<typeof claim>[],
   compare: CompareReports,
   onReviewError: (error: unknown) => void,
+  onConfirmed: (pair: Pair) => void,
 ) {
-  const rejected = new Set<number>();
   type Claim = ReturnType<typeof claim>;
-  const batch: { pair: Pair; A: Claim; B: Claim }[] = [];
+  type Review = { pair: Pair; remaining: number; rejected: boolean };
+  const batch: { review: Review; A: Claim; B: Claim }[] = [];
   async function gradeBatch() {
     const results = gradeInContext(
       batch,
@@ -112,8 +113,8 @@ async function confirmSources(
           sourceSchema,
           readSources,
         ),
-      ({ pair }, error) => {
-        rejected.add(pair.id);
+      ({ review }, error) => {
+        review.rejected = true;
         onReviewError(error);
       },
     );
@@ -129,26 +130,37 @@ async function confirmSources(
       );
     }
     for await (const [part, same] of results) {
-      for (const [id, { pair }] of part.entries())
-        if (!same.has(id)) rejected.add(pair.id);
+      // A pair can span batches and split retries. Keep its match as soon
+      // as every source agrees, even if a later request fails.
+      for (const [id, { review }] of part.entries()) {
+        if (!same.has(id)) review.rejected = true;
+        review.remaining--;
+        if (!review.rejected && review.remaining === 0)
+          onConfirmed(review.pair);
+      }
     }
     batch.length = 0;
   }
   // A single surviving path rejects the pair. Generate only the cases we still need.
   nextPair: for (const pair of pairs) {
     const left = claimsFor(pair.left);
-    for (const A of claimsFor(pair.right)) {
+    const right = claimsFor(pair.right);
+    const review = {
+      pair,
+      remaining: left.length * right.length,
+      rejected: false,
+    };
+    for (const A of right) {
       for (const B of left) {
-        batch.push({ pair, A, B });
+        batch.push({ review, A, B });
         if (batch.length === 4) {
           await gradeBatch();
-          if (rejected.has(pair.id)) continue nextPair;
+          if (review.rejected) continue nextPair;
         }
       }
     }
   }
   if (batch.length) await gradeBatch();
-  return pairs.filter(({ id }) => !rejected.has(id));
 }
 
 export function sharesSource(a: ComparisonReport, b: ComparisonReport) {
@@ -275,24 +287,24 @@ export async function checkSameFix(
     }
     return proposed;
   }
-  async function acceptReviews(proposed: Pair[]) {
-    for (const { left, right } of await confirmSources(
-      proposed,
-      claimsFor,
-      compare,
-      onReviewError,
-    )) {
-      const earlier = matches.get(right) ?? new Set<number>();
-      earlier.add(left);
-      matches.set(right, earlier);
-    }
+  function accept({ left, right }: Pair) {
+    const earlier = matches.get(right) ?? new Set<number>();
+    earlier.add(left);
+    matches.set(right, earlier);
   }
   async function reviewBatch(pairs: Pair[]) {
     try {
       const results = gradeInContext(pairs, requestReview, (_pair, error) =>
         onReviewError(error),
       );
-      for await (const [, proposed] of results) await acceptReviews(proposed);
+      for await (const [, proposed] of results)
+        await confirmSources(
+          proposed,
+          claimsFor,
+          compare,
+          onReviewError,
+          accept,
+        );
     } catch (error) {
       onReviewError(error);
     }
