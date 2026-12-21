@@ -86,7 +86,7 @@ jobs:
           SCANNER_TARBALL="$archive" SCANNER_RUNTIME_LOCK="$lock" SCANNER_SHA="$sha" \
             node docker/wolfi/payload/stage.mts "$fixture/staged"
           expected=$(jq -er .payload_sha256 docker/wolfi/build-inputs.json)
-          gzip -dc "$fixture/staged/payload.tar.gz" | sha256sum | cut -d' ' -f1 | grep -Fxq "$expected"
+          gzip -dc "$fixture/staged/payload.tar.gz" | sha256sum | cut -d' ' -f1 | grep -Fx "$expected" > /dev/null
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -199,7 +199,7 @@ jobs:
           [[ $version == "$SCANNER_VERSION" ]]
           jq -e --arg sri "$SCANNER_INTEGRITY" 'any(.installed_npm[]; .path == "node_modules/@openai/codex-security" and .integrity == $sri)' "$out/public-components.json" >/dev/null
           docker run --rm --network=none --pull=never --entrypoint /usr/bin/node codex-security:wolfi-amd64 \
-            -p 'require("/usr/share/licenses/codex-security/SOURCES.json").scanner_source' | grep -Fxq "https://github.com/openai/codex-security/tree/$SCANNER_SHA"
+            -p 'require("/usr/share/licenses/codex-security/SOURCES.json").scanner_source' | grep -Fx "https://github.com/openai/codex-security/tree/$SCANNER_SHA" > /dev/null
           if [[ -f "$RUNNER_TEMP/scanner/base-sources.json" ]]; then
             docker run --rm --network=none --pull=never --entrypoint cat codex-security:wolfi-amd64 \
               /usr/share/licenses/codex-security/SOURCES.json | cmp - "$RUNNER_TEMP/scanner/base-sources.json"

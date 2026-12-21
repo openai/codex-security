@@ -263,10 +263,12 @@ file even if it is enabled in your personal Codex configuration.
 For the plugin inside Codex, use the desktop Daybreak toggle or `/daybreak` in
 an interactive CLI session. For headless Codex, use `codex exec -c daybreak=true`
 or set top-level `daybreak = true` in the configuration loaded by the runner.
-Deep Scan inherits the active turn's effective access program from its saved
-Codex session, including an explicit Standard selection. Discovery workers retain that selection when resumed. If the host does not supply a
-persisted turn context, workers use their runner configuration; CLI and SDK scans
-use the explicit scan settings above.
+Deep Scan workers inherit the program requested by the active Codex turn,
+including an explicit Standard selection. If the turn left the choice to the
+server, workers do the same unless you configured a program or Daybreak
+setting for them. This also applies when workers resume. If the host doesn't
+save the turn context, workers use their runner configuration. CLI and SDK
+scans use the explicit scan settings above.
 
 The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
@@ -500,9 +502,13 @@ If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Kee
 Hub token on the gateway.
 
 Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits `namespace`, which Codex uses for its scan-completion tool. Support can
-vary by route. A dry run checks configuration only. Verify a full Standard scan
-with code you can share with Hugging Face and the selected inference provider.
+omits `namespace` and `web_search`. Codex uses a namespaced tool to finish the
+scan and may request web search. If your route rejects these tools, use a
+gateway that translates namespaced calls and handles web search, or disable
+web search if that is the only unsupported tool.
+
+A dry run checks configuration only. Verify a full Standard scan with code you
+can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -1451,6 +1457,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
@@ -1639,6 +1649,20 @@ The built-in CLI and SDK helpers for component planning, finding matching,
 severity classification, and owner suggestions work from text. They disable
 `view_image` for those turns. Fresh and resumed Deep Scan discovery workers
 keep the scan's own tool settings.
+
+When a worker needs shell assignments, telemetry exporter tables or endpoint
+URLs with user information, a query or a fragment, Deep Scan combines them
+with the selected provider profile in a temporary file in `CODEX_HOME`
+(default `~/.codex`). This keeps those settings out of worker and preflight
+arguments. The file has mode `0600` on Unix. On Windows, Deep Scan uses
+Windows PowerShell to restrict access to the owner, SYSTEM and administrators
+and verifies the permissions before writing.
+
+Deep Scan removes the file when Codex reports that the thread has started, or
+when the worker exits or fails to launch. If the coordinator stops abruptly
+during startup, a `codex_security_worker_<UUID>.config.toml` file containing
+credentials can remain. Once all scans using that home have stopped, delete
+any leftover files with that exact naming pattern. Keep other profile files.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
@@ -2206,9 +2230,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 
@@ -3417,6 +3443,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
@@ -3426,6 +3455,8 @@ For offline review, run `codex-security export --scan SCAN_ID --export-format ht
 and open `./findings.html`. This self-contained snapshot includes informational
 findings, warnings, and available details of deferred work. Expand a finding
 for locations and remediation. Check the workbench for current triage.
+If lead review stopped early, HTML and SARIF include a warning even when
+the Standard scan completed.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3726,6 +3757,13 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
+Multi-pass snapshots, role checkouts and patch application honor Git's
+`core.autocrlf` setting. Changing it starts a new checkpoint.
+Publication snapshots and checks for an existing fix use Git LFS pointer
+identities for tracked assets when the checkout uses the standard LFS filter.
+An unchanged hydrated asset stays on disk. The publication review sees its
+pointer. These comparisons do not run checkout filter commands.
+
 For each finding, `--candidates N` creates at most N candidate checkouts
 across all rounds. Export, three independent read-only reviews per patch,
 and judging reuse those checkouts. A later round reuses the selected
@@ -3740,8 +3778,13 @@ With `--json`, each entry in `patches` reports one outcome.
   `applied: false` and skips assessment and publication.
 - `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
 
-Each entry lists that step’s files. The total counts net changes. A failed
-check after application still reports `applied: true`.
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
 
 #### Coordinate a resumable patch
 
@@ -3910,7 +3953,19 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
-Standard mode publishes saved-finding changes verified in the same turn.
+Standard mode publishes only changes verified in the same turn as the saved
+finding. If the tree to publish differs from a finding's reviewed tree, the
+CLI checks that finding again in an isolated checkout. It rechecks every
+finding if ignored files or populated submodules were present at the start
+or after any patch turn. These checks include `no_change` findings when the
+PR contains other fixes.
+
+The check uses one extra `verify-fix` turn per batch of affected findings.
+Installed dependencies and build caches can trigger this cost even when
+unrelated to the fix. Submodules remain uninitialized in the checkout.
+If the verifier cannot confirm every fix, the CLI keeps the local edits and
+stops before creating the commit.
+
 Multi-pass commits only accepted changes with `git commit-tree`, which skips
 local commit hooks. Run required checks separately before publishing.
 
