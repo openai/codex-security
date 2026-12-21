@@ -412,6 +412,31 @@ test(
 );
 
 test(
+  "a stopped Standard scan leaves findings from another scan unsealed",
+  linux,
+  async (t) => {
+    const { scanId, scanDir, findings, invoke } = await setup(t);
+    const path = join(scanDir, "findings.json");
+    const foreign = JSON.stringify({
+      scanId: "c650ae05-90be-4275-959e-af952eaeddb2",
+      findings,
+    });
+    await writeFile(path, foreign);
+
+    const { scan } = invoke("fail-scan", { message: "stopped" });
+    assert.equal(scan.sealManifestDigest, null);
+    assert.match(scan.warnings.join("\n"), /different scan/);
+    assert.deepEqual(invoke("get-scan").scan.findings, []);
+    assert.equal(await readFile(path, "utf8"), foreign);
+
+    await writeFile(path, JSON.stringify({ scanId, findings }));
+    const recovered = invoke("recover-scan-results").scan;
+    assert.ok(recovered.sealManifestDigest);
+    assert.equal(recovered.findings[0].title, findings[0].title);
+  },
+);
+
+test(
   "a stopped parent is sealed once and the CLI reader verifies its evidence",
   linux,
   async (t) => {

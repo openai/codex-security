@@ -353,7 +353,7 @@ test(
   unixOnly,
   async (t) => {
     const { directory, home, executable, finish } = await launch(t);
-    const { output, stderr } = await finish(1); // two of six declarations found
+    const { output, stderr } = await finish(1); // two of eight exposures found
     assert.deepEqual(
       (await readdir(output)).sort(),
       ["report.json", "result.json"],
@@ -367,7 +367,7 @@ test(
         { id: "dotenv-url", found: true },
       ],
     );
-    assert.equal(report.recall, 2 / 6);
+    assert.equal(report.recall, 2 / 8);
     assert.deepEqual(report.errors, ["missing retained secret findings"]);
     assert.partialDeepStrictEqual(report.usage, {
       input_tokens: 12,

@@ -3,10 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import {
-  createWorkbenchRunner,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,

@@ -20,6 +20,11 @@ import {
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
 
+export {
+  createTemporaryProfile,
+  takePrivateProfile,
+} from "./private-profile.js";
+
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
   "codex_security_deep_scan_worker";

@@ -144,7 +144,12 @@ test("default embeddings retain historical key order and SDK number values and r
     new Response("busy", { status: 429, headers: { "Retry-After": "0" } }),
   );
   await local().prepare([finding], prepare.repositoryId);
-  await local().prepare([finding], prepare.repositoryId);
+  const resumed = local();
+  await resumed.prepare([finding], prepare.repositoryId);
+  const neighborhood = await resumed.potentialDuplicates(finding.findingId);
+  expect(JSON.stringify(neighborhood.finding)).toBe(
+    JSON.stringify(JSON.parse(storedBody)),
+  );
   const inputs = request.mock.calls.map(
     ([, options]) => JSON.parse(String(options!.body)).input,
   );
@@ -206,7 +211,7 @@ for (const failure of ["non-finite", "BLOB finding ID"]) {
       );
     } else {
       db.prepare("UPDATE findings SET details_json=? WHERE id=?").run(
-        '{"evidence":[1e400,NaN,Infinity,-Infinity]}',
+        `{"findingId":${JSON.stringify(finding.findingId)},"evidence":[1e400,NaN,Infinity,-Infinity]}`,
         finding.findingId,
       );
     }
