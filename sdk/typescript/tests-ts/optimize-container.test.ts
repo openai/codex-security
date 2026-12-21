@@ -126,28 +126,32 @@ function cli(...args: string[]) {
   });
 }
 
-test("Docker actions require explicit opt-in and unambiguous arguments", () => {
+test("optimize-container accepts one action without an experimental flag", () => {
+  const help = cli("--help");
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /optimize-container/);
+  assert.doesNotMatch(help.stdout, /--experimental/);
   for (const args of [
-    ["--demo"],
-    ["--skill"],
-    ["--plan", "missing"],
-    ["--experimental", "--demo", "--plan", "missing"],
-    ["--experimental", "--plan", "--help"],
+    [],
+    ["--experimental", "--skill"],
+    ["--demo", "--plan", "missing"],
+    ["--plan"],
+    ["--plan", "--help"],
   ]) {
     const result = cli(...args);
     assert.equal(result.status, 2);
-    assert.match(result.stderr, /--experimental/);
+    assert.equal(result.stderr, help.stdout);
     assert.equal(result.stdout, "");
   }
-  const skill = cli("--experimental", "--skill");
+  const skill = cli("--skill");
   assert.equal(skill.status, 0);
-  assert.match(skill.stdout, /--experimental --plan/);
+  assert.match(skill.stdout, /optimize-container --plan/);
 });
 
 test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
   "replacement detects lost state and selects a smaller non-root pair",
   () => {
-    const result = cli("--experimental", "--demo");
+    const result = cli("--demo");
     assert.equal(result.status, 0, result.stderr);
     const { candidates, selected } = JSON.parse(result.stdout);
     assert.match(candidates[0].error, /USER/);

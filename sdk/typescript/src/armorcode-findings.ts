@@ -18,11 +18,30 @@ import {
 
 type ArmorCodeFinding = Record<string, unknown>;
 
-function armorCodeId(value: unknown): string {
-  if (typeof value === "string")
-    return requiredText(value, "ArmorCode finding ID");
-  if (typeof value === "number" && Number.isSafeInteger(value))
-    return String(value);
+const idFields = ["source_finding_id", "findingId", "id", "finding_id"];
+
+function findingTitle(row: ArmorCodeFinding) {
+  return row["title"] ?? row["name"] ?? row["findingName"];
+}
+
+export function isArmorCodeFinding(row: ArmorCodeFinding): boolean {
+  return (
+    "scanType" in row &&
+    idFields.some((key) => key in row) &&
+    text(findingTitle(row)) !== null
+  );
+}
+
+function armorCodeId(finding: ArmorCodeFinding): string {
+  for (const key of idFields) {
+    const value = finding[key];
+    if (value == null) continue;
+    if (typeof value === "string")
+      return requiredText(value, "ArmorCode finding ID");
+    if (typeof value === "number" && Number.isSafeInteger(value))
+      return String(value);
+    break;
+  }
   throw new Error("ArmorCode finding ID must be text or a safe integer.");
 }
 
@@ -137,10 +156,7 @@ export function normalizeArmorCodeFindings(
       const { url, findingUrl } = finding;
       const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
       const base = {
-        title: requiredText(
-          finding["title"] ?? finding["name"] ?? finding["findingName"],
-          "ArmorCode finding title",
-        ),
+        title: requiredText(findingTitle(finding), "ArmorCode finding title"),
         severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
         description: isSast
           ? description
@@ -189,13 +205,7 @@ export function normalizeArmorCodeFindings(
         { advisory_ids },
       );
     },
-    (finding) =>
-      armorCodeId(
-        finding["source_finding_id"] ??
-          finding["findingId"] ??
-          finding["id"] ??
-          finding["finding_id"],
-      ),
+    armorCodeId,
     target,
     { report },
   );

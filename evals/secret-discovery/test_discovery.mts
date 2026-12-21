@@ -472,6 +472,7 @@ test("stages only source, the nested policy inventory and production instruction
   for (const name of [
     "core-scan.md",
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
   ]) {
     assert.deepEqual(
@@ -527,6 +528,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
     );
     assert.equal(prepared.referenceSha256[name], hash("sha256", expected));
   }
+  assert.ok(!("chain-findings.md" in prepared.referenceSha256));
   assert.ok(!("focused-investigator.md" in prepared.referenceSha256));
 });
 

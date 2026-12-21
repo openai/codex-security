@@ -353,7 +353,7 @@ test(
   unixOnly,
   async (t) => {
     const { directory, home, executable, finish } = await launch(t);
-    const { output, stderr } = await finish(1); // two of six declarations found
+    const { output, stderr } = await finish(1); // two of eight exposures found
     assert.deepEqual(
       (await readdir(output)).sort(),
       ["report.json", "result.json"],

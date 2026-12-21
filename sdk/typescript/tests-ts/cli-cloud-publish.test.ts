@@ -62,6 +62,7 @@ async function savedScansFixture(signals = new FakeSignals()) {
       return {
         scanId,
         scanDir,
+        inCurrentWorktree: true,
         targetSummary: `example/repo-${index}`,
         progress: { status: "complete" },
         findingCount: 1,
@@ -285,6 +286,7 @@ describe("publish scan to Cloud", () => {
       "list-scans",
       "--repository",
       resolve(deps.currentDirectory()),
+      "--prefer-worktree",
       "--status",
       "complete",
       "--limit",

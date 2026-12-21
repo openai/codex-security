@@ -1,4 +1,5 @@
 import { readScanFile, type ScanFile } from "./scan-read-root.js";
+import { isRecord } from "./record.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -141,10 +142,10 @@ export async function readArtifactJsonObject(
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 export async function readArtifactJsonl<Row>(

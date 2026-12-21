@@ -1,4 +1,5 @@
 import { runHostCli } from "./support/host-cli.mjs";
+import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { hash } from "node:crypto";
@@ -42,6 +43,7 @@ import {
   type ScanExecutionResult,
   type ScanExecutor,
 } from "../src/scan-executor.js";
+import type { ScanManifest } from "../src/models.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import {
@@ -417,7 +419,7 @@ test.each(sealedScopes)(
       runtime: { environment: { CODEX_SECURITY_SURFACE: "sdk" } },
     });
     expect(result.scope.paths).toEqual(normalized);
-    const manifest = await readJson<any>(
+    const manifest = await readJson<ScanManifest>(
       join(result.outputDirectory, "scan-manifest.json"),
     );
     expect(manifest.scan.target.revision).toBe(input.revision);
@@ -443,7 +445,7 @@ test.each(sealedScopes)(
         "scan-manifest.json",
         "findings.json",
         "report.md",
-        ...Object.keys(manifest.scan.preservedSources ?? {}),
+        ...Object.keys(manifest.scan["preservedSources"] ?? {}),
       ]),
     );
     for (const artifact of manifest.scan.artifacts)
@@ -704,8 +706,12 @@ test("sealed review with follow-up diagnostics remains completed", async () => {
   const result = await runHostedScan(await fixture(), {
     executor: draftExecutor(async (request) => {
       const file = join(request.runtime.outputDirectory, "scan-manifest.json");
-      const manifest = await readJson<any>(file);
-      manifest.scan.reviewState.surfaces[0].disposition = "needs_follow_up";
+      const manifest = await readJson<{
+        scan: { reviewState: Awaited<ReturnType<typeof writeDraft>> };
+      }>(file);
+      const [surface] = manifest.scan.reviewState.surfaces;
+      ok(surface);
+      surface.disposition = "needs_follow_up";
       await writeJson(file, manifest);
     }),
   });
@@ -927,8 +933,8 @@ test("hosted receipts hash MCP checkpoints as written", async () => {
   const checkpoint = result.artifacts.find(
     ({ path, sha256 }) =>
       path.startsWith("checkpoints/") &&
-      Object.hasOwn(manifest.scan.preservedSources, path) &&
-      sha256 !== manifest.scan.preservedSources[path],
+      Object.hasOwn(manifest.scan["preservedSources"], path) &&
+      sha256 !== manifest.scan["preservedSources"][path],
   );
   expect(checkpoint).toBeDefined();
   const contents = await readFile(
@@ -961,10 +967,10 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
     "missing",
     "service-a/generated.ts",
   ]);
-  const manifest = await readJson<any>(
+  const manifest = await readJson<ScanManifest>(
     join(result.outputDirectory, "scan-manifest.json"),
   );
-  expect(manifest.scan.scope.excludePaths).toEqual(result.scope.excludePaths);
+  expect(result.scope.excludePaths).toEqual(manifest.scan.scope.excludePaths);
   const rejected = noExecution();
   await expect(
     runHostedScan(
@@ -1277,7 +1283,7 @@ test.each(["paths", "diff", "cancel"])(
     const response = messages.at(-1);
     expect(response.result.baseRevision).toBe(baseRevision);
     if (baseRevision) {
-      const { scan } = await readJson<any>(
+      const { scan } = await readJson<ScanManifest>(
         join(input.outputDirectory, "scan-manifest.json"),
       );
       expect(scan).toMatchObject({
@@ -1400,8 +1406,12 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   const events: string[] = [];
   const executor = draftExecutor((request, options) => {
     expect(request.scope.paths).toEqual(["."]);
+    // @ts-expect-error A JavaScript executor can send an invalid event.
+    options.onEvent?.({ type: "invalid" });
     options.onEvent?.(progressEvent);
-    options.onEvent?.(activityEvent);
+    const activity = structuredClone(activityEvent);
+    options.onEvent?.(activity);
+    activity.activity.paths.push("mutated after dispatch");
   });
   class Options {
     get executor() {
@@ -1409,6 +1419,7 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
     }
     onEvent(event: ScanExecutionEvent) {
       events.push(event.type);
+      if (event.type === "activity") events.push(...event.activity.paths);
       if (event.type === "progress")
         throw new Error("Optional progress failed");
     }
@@ -1427,6 +1438,9 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   );
   expect(events).toContain("progress");
   expect(events).toContain("activity");
+  expect(events).toContain("service-a/index.ts");
+  expect(events).not.toContain("mutated after dispatch");
+  expect(events).not.toContain("invalid");
 });
 
 async function telemetry(input: HostedScanInput) {
@@ -1616,14 +1630,23 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
   const input = new PassThrough();
   const output = new PassThrough();
   const lines = createInterface({ input: output });
-  const messages: any[] = [];
+  type Message = { jsonrpc: "2.0" } & (
+    | { method: "execution.run"; params: ScanExecutionRequest; id: string }
+    | {
+        method: "scan.progress";
+        id?: never;
+        params: { id: string; event: ScanExecutionEvent };
+      }
+    | { method?: never; id: string; result: hostedScan.HostedScanResult }
+  );
+  const messages: Message[] = [];
   let execution: ScanExecutionResult | undefined;
   using _close = failHostedCleanup();
   try {
     const finished = runHostedScanProtocol(input, output);
     send(input, { id: "run", method: "run", params });
     for await (const line of lines) {
-      const message = JSON.parse(line);
+      const message: Message = JSON.parse(line);
       messages.push(message);
       if (message.method === "execution.run") {
         execution = receipt(message.params, {
@@ -1651,7 +1674,7 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
         execution,
       },
     });
-    expect(messages.at(-1).result.execution).toEqual(execution);
+    expect(messages.at(-1)).toHaveProperty("result.execution", execution);
     expect(messages.filter((message) => "error" in message)).toEqual([]);
     expect(messages).toContainEqual({
       jsonrpc: "2.0",
