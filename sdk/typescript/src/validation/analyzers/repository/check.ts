@@ -1,6 +1,6 @@
 import { fail, text, parseModelJson, byteBudget } from "../../schemas.js";
 import { investigationSkill, repositorySkill } from "../../instructions.js";
-import { issueScopes } from "./scopes.js";
+import { issueScopes, type Scope } from "./scopes.js";
 import { dependencyReceiptSelectionSchema } from "../../evidence.js";
 import { createDependencyBlockEvidence } from "./blocked-evidence.js";
 import {
@@ -9,6 +9,8 @@ import {
   investigationServer,
 } from "../../investigation-session.js";
 import {
+  reviewSchema,
+  type Decision,
   createPremiseQueue,
   claimDependencies,
   premiseProblem,
@@ -64,16 +66,13 @@ import {
   previousApprovedUse,
   selectedPremises,
   DependencyReviewRejection,
-  type Scope,
   investigationSchema,
   assessmentItems,
   verifyProposedDisposition,
   type AssessmentContext,
   isPositiveUse,
-  reviewSchema,
   verifyProposedUse,
   type Claim,
-  type Decision,
   type VerifiedUse,
 } from "./claims.js";
 import {

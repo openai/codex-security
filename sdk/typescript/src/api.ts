@@ -64,6 +64,7 @@ import {
 import {
   createProfileCodex,
   createProviderProfile,
+  privateLaunchProfile,
   privateReplayOverrides,
   providerPreflightCommand,
   workspacePolicyConfig,
@@ -249,6 +250,7 @@ import {
   type TurnResultMetadata,
 } from "./result.js";
 import {
+  bindPolicyOutput,
   formatSecurityPolicyText,
   inspectSecurityPolicySources,
   readSecurityPolicySnapshot,
@@ -423,6 +425,7 @@ interface PreparedRuntime {
 }
 
 interface PreparedSession {
+  parentProfile?: ProviderProfile;
   toolRoots: readonly string[];
   pricingContext?: ScanPricingContext;
   safetyIdentifier?: string;
@@ -1939,6 +1942,7 @@ export class CodexSecurity {
       budgetController.signal,
     ]);
     let outputDir = "";
+    let output: Awaited<ReturnType<typeof bindPolicyOutput>> | undefined;
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
@@ -2008,15 +2012,17 @@ export class CodexSecurity {
         this.#dependencies.preparePolicyOutputDirectory ??
         preparePolicyOutputDirectory
       )(outputDir);
+      output = await bindPolicyOutput(outputDir);
       if (options.knowledgeBasePaths?.length) {
         knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBasePaths,
           signal,
-          outputDir,
+          output,
           inputs.repository,
         );
       }
       notifyObserver(options, "onOutputDirReady")(outputDir);
+      await output.verify();
       const guidance = await resolveSecurityPolicyGuidance(
         target,
         runtime.plugin.pluginRoot,
@@ -2211,11 +2217,11 @@ export class CodexSecurity {
         }
       };
       return await runSecurityPolicyStages({
+        output,
         target,
         snapshot,
         policyPaths: inputs.policyPaths,
         gitMetadataPaths: inputs.gitMetadataPaths,
-        outputDir,
         guidance,
         pluginRoot: runtime.plugin.pluginRoot,
         ...(this.config.pluginPath === undefined
@@ -2247,6 +2253,11 @@ export class CodexSecurity {
     } finally {
       try {
         await knowledgeBase?.cleanup();
+      } catch (error) {
+        warnCleanupFailed(options, error, "policy generation");
+      }
+      try {
+        await output?.close();
       } catch (error) {
         warnCleanupFailed(options, error, "policy generation");
       }
@@ -2305,6 +2316,7 @@ export class CodexSecurity {
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
     let findingUpdateTracker: FindingUpdateTracker | undefined;
+    let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
     const customValidation = {
@@ -2406,6 +2418,7 @@ export class CodexSecurity {
         temporaryRoot,
         mode,
       );
+      scanSession = session;
       const {
         runtime,
         runtimeHome,
@@ -2632,7 +2645,7 @@ export class CodexSecurity {
         options.validationPrompt === undefined
           ? undefined
           : await customDiscoveryPrompt(
-              runtime.plugin.installedRoot,
+              standard ? shellPluginRoot : runtime.plugin.installedRoot,
               skillName,
               standard,
             );
@@ -4658,6 +4671,7 @@ export class CodexSecurity {
           clean(leadsDirectory),
           removeTargetPathsFile(targetPathsFile),
           clean(stagedPluginDirectory),
+          scanSession?.parentProfile?.cleanup(),
           savedProviderProfile?.cleanup(),
         ])) {
           if (cleanup.status === "rejected") {
@@ -5322,14 +5336,20 @@ export class CodexSecurity {
         CODEX_CLI_PATH: selected.executable,
       });
     }
+    if (mode === "deep") {
+      session.parentProfile = await privateLaunchProfile(
+        runtimeHome,
+        sdkCodexConfig,
+        runtime.providerProfile,
+      );
+    }
+    const profile = session.parentProfile ?? runtime.providerProfile;
     const codexOptions: CodexOptions & { nativeProfile?: string } = {
       ...(codexPathOverride === undefined
         ? {}
         : { codexPathOverride: executablePathForSpawn(codexPathOverride) }),
       ...(providerEnvKey !== undefined || apiKey === null ? {} : { apiKey }),
-      ...(runtime.providerProfile === undefined
-        ? {}
-        : { nativeProfile: runtime.providerProfile.name }),
+      ...(profile && { nativeProfile: profile.name }),
       configOverrides: [
         ...configOverrides,
         requestContext.configOverride,
@@ -7366,8 +7386,11 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
-  // Accounting objects are also retained for limits, results and the journal.
+  // The scan retains these values for later decisions, reports and results.
   const snapshot =
+    observerName === "onAuthentication" ||
+    observerName === "onProgress" ||
+    observerName === "onDependencySources" ||
     observerName === "onMeasurement" ||
     observerName === "onCost" ||
     observerName === "onUsage" ||

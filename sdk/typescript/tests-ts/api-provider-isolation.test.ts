@@ -289,6 +289,7 @@ test.each([
       Promise.withResolvers<void>(),
     ] as const;
     const snapshots: string[] = [];
+    const parentProfiles: string[] = [];
     async function run(index: 0 | 1, source: ProviderSource) {
       const scan = join(root, `scan-${index}`);
       await mkdir(scan, { mode: 0o700 });
@@ -363,15 +364,35 @@ test.each([
         },
         shell_environment_policy: {
           inherit: "none",
-          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
+          set: { SYNTHETIC_WORKER_VALUE: `synthetic-key-shell-value-${index}` },
         },
         web_search: index === 0 ? "disabled" : "cached",
+        chatgpt_base_url: `http://127.0.0.1:1/?token=synthetic-key-url-${index}`,
+        otel: {
+          exporter: {
+            "otlp-http": {
+              endpoint: "http://127.0.0.1:1",
+              protocol: "binary",
+              headers: { "X-Test": `synthetic-key-otel-${index}` },
+            },
+          },
+        },
       };
       const overrides = await providerOverrides(
         source,
         sourceHome,
         index,
-        { ...settings, agents, skills: { config: initialSkills } },
+        {
+          ...settings,
+          environment: { WORKER_ONLY: "synthetic-key-environment" },
+          shell_environment_policy: {
+            inherit: "none",
+            "set.SYNTHETIC_WORKER_VALUE":
+              settings.shell_environment_policy.set.SYNTHETIC_WORKER_VALUE,
+          },
+          agents,
+          skills: { config: initialSkills },
+        },
         routing,
       );
       await using client = new TestClient(
@@ -410,9 +431,11 @@ test.each([
                   },
                 },
               });
+              const { features, web_search, ...privateSettings } = settings;
+              const publicSettings = { features, web_search };
               expect(options.config).toMatchObject({
                 ...(fileProfile && { model: "gpt-5.6-terra" }),
-                ...settings,
+                ...publicSettings,
                 agents: fileProfile ? resolvedAgents : agents,
                 skills: {
                   config: expect.arrayContaining(
@@ -422,16 +445,17 @@ test.each([
               });
               expect(initialSkills[0]!.path).toBe(relativeSkill);
               expect(environment).toMatchObject(credentials);
-              expect(
-                JSON.stringify([options.config, options.configOverrides]),
-              ).not.toContain("synthetic-key-");
+              const parentFlags = [
+                ...profileConfigOverrides(options.config ?? {}),
+                ...(options.configOverrides ?? []),
+              ];
+              expect(parentFlags.join("\n")).not.toContain("synthetic-key-");
               if (process.platform !== "win32")
                 expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
               const worker = await workerRuntimeSettings(environment);
               expect(worker.environment).toEqual(credentials);
-              const { shell_environment_policy, ...publicSettings } = settings;
-              expect(worker.config).not.toHaveProperty(
-                "shell_environment_policy",
+              expect(JSON.stringify(worker.config)).not.toContain(
+                "synthetic-key-",
               );
               expect(worker.config).toMatchObject({
                 ...publicSettings,
@@ -442,14 +466,23 @@ test.each([
                 },
               });
               expect(worker.nativeProfile).toBeDefined();
-              expect(worker.nativeProfile).toBe(options.nativeProfile);
+              expect(worker.nativeProfile).not.toBe(options.nativeProfile);
               const native = await readProviderProfile(
                 sharedHome,
                 worker.nativeProfile!,
               );
-              expect(worker).toMatchObject({
-                profileOverlay: { ...native, shell_environment_policy },
-              });
+              const parent = join(
+                sharedHome,
+                `${options.nativeProfile}.config.toml`,
+              );
+              parentProfiles.push(parent);
+              if (process.platform !== "win32")
+                expect((await stat(parent)).mode & 0o777).toBe(0o600);
+              const expected = { ...native, ...privateSettings };
+              expect(parseToml(await readFile(parent, "utf8"))).toMatchObject(
+                expected,
+              );
+              expect(worker).toMatchObject({ profileOverlay: expected });
               const actual = (native["model_providers"] as JsonObject)[
                 providerId
               ] as JsonObject;
@@ -490,6 +523,7 @@ test.each([
     ]);
     for (const outcome of outcomes)
       if (outcome.status === "rejected") throw outcome.reason;
+    for (const path of parentProfiles) expect(existsSync(path)).toBe(false);
     expect(snapshots).toHaveLength(2);
     expect(snapshots[0]).not.toBe(snapshots[1]);
     for (const path of snapshots) expect(existsSync(dirname(path))).toBe(false);

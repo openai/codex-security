@@ -6,6 +6,7 @@ import {
 } from "./external-import-contract.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
+  exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
   scannerPrimaryUrl,
@@ -638,7 +639,7 @@ function normalizeFindings(
           item.kind === "sca_csv"
             ? text(record?.["ID"])
             : (text(record?.["source_finding_id"]) ?? text(record?.["id"])),
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }
