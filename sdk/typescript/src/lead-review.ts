@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { z } from "zod";
 import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
+import type { CitedFinding } from "./contract-helpers.js";
 import type { DependencyAlert } from "./dependency-leads.js";
 import { isExternalSource, sourceInstructions } from "./dependency-sources.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
@@ -182,6 +183,7 @@ async function validateSubmission(review: Review, args: unknown) {
     .map((row) => ({ ...row, identity: semanticIdentity.parse(row.identity) }));
   const external = (site: { path: string }) =>
     isExternalSource(sourcePath(site));
+  const chains = new Map<number, CitedFinding>();
   for (const [index, finding] of checked.entries()) {
     const { steps, chainDescription } = rows[index]!;
     const dependencies = steps.flatMap(({ citation, copies }) => {
@@ -203,12 +205,20 @@ async function validateSubmission(review: Review, args: unknown) {
       if (!dependencies.length && codeEvidence.some(external))
         throw new Error("External evidence requires a matched dependency.");
     }
-    if (dependencies.length) {
-      for (const { sites } of steps)
-        if (sites) checkLeadEvidence(sites, codeEvidence);
+    if (steps.length > 1 || dependencies.length)
+      for (const { sites } of steps) checkLeadEvidence(sites, codeEvidence);
+    if (dependencies.length)
       await dependencyEvidence(review, locations, codeEvidence, dependencies);
-    }
+    else if (steps.length > 1 && steps.some(({ sites }) => sites?.length))
+      chains.set(index, { locations: [], codeEvidence });
     finding.provenance["lead"] = citeChain(steps, chainDescription);
+  }
+  if (chains.size) {
+    const warnings = await helper.sourceReferenceWarnings(
+      review.repository,
+      chains,
+    );
+    if (warnings.length) throw new Error(warnings.join("\n"));
   }
   return checked;
 }
@@ -311,7 +321,7 @@ function instructions({
       );
   }
   paragraphs.push(
-    "Submit one finding per chain. Put the skill’s “How they link” explanation in chainDescription. Cite the first result normally and the remaining results in attack order in chain (report, run, result, ruleId for each). The report derives linked CVEs from these citations.",
+    "Submit one finding per chain. For each result that identifies a source location, include codeEvidence overlapping at least one of its sites. Put the skill’s “How they link” explanation in chainDescription. Cite the first result normally and the remaining results in attack order in chain (report, run, result, ruleId for each). The report derives linked CVEs from these citations.",
     "In each summary name the original rule ID if present, identify any affected package and version, and explain how an attacker can trigger the lead. Start codeEvidence at an exposed application entry point. If several handlers call the same service, cite one that accepts this input. Follow it through each guard to the affected implementation with repository-relative paths and line numbers. Omit unrelated or unsupported issues.",
     "For resource exhaustion, compare work or retained state to attacker input after caller limits and cleanup. Identify who else is affected and how the fix prevents that growth.",
     `Under ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT")}, follow references/validate-scan-findings.md and references/finding-detail-fields.md. Apply inherited SECURITY.md guidance and the selected severity rubric. Independently verify each candidate in source. Show gains beyond starting privileges, strongest counterevidence and remaining uncertainty.`,

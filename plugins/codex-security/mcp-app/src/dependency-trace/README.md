@@ -4,6 +4,8 @@
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
+Pass project, file and graph node names exactly as they appear in the checkout. Leading and trailing spaces are significant. Directory discovery treats dollar signs in operation names such as `api.$read` literally.
+
 File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
 
 A session binds its reads to the original checkout. If the checkout or search directory is replaced during discovery, start a new session. An incomplete filename list leaves coverage incomplete even when some files matched.
