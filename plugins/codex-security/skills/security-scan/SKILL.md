@@ -1,9 +1,11 @@
 ---
 name: security-scan
-description: "Find vulnerabilities in the current source of a whole repository or selected paths. This is the default single-pass audit. Use the diff skill for PR, commit, branch, or working-tree changes and the deep skill for an explicitly requested deep scan."
+description: "Find vulnerabilities in the current source of a whole repository or selected paths. Use the single-pass audit by default. Select Thorough mode when explicitly requested or when the user asks for a board covering every file. Use the diff skill for PR, commit, branch, or working-tree changes and the deep skill for an explicitly requested deep scan."
 ---
 
 # Security Scan
+
+If the user requests Thorough mode or asks for a board covering every file, follow [Thorough mode](references/thorough-mode.md) for the entire run, including resume and reporting. A new Thorough run pins a Git commit. Its plan shows the exact scope and outstanding work before launching reviewers. Keep existing SDK and Standard scans in their original mode.
 
 Find vulnerabilities an attacker could actually exploit. Start from code that accepts untrusted input or exercises authority, or from a rule the platform enforces directly. Follow it to the operation it controls. Check the real enforcement point, its callers, and the strongest evidence that the suspected attack is blocked. For an exposed credential, the relevant path is who can read it and what access it grants.
 
@@ -11,7 +13,7 @@ If your reader opens one skill at a time, use `$codex-security:security-referenc
 
 Use [the core audit](../../references/core-scan.md) for the independent baseline, focused investigations, and validation. Give reviewers the authorized source and security context. Keep scan administration in the parent. Report findings with source lines and concrete impact. Record what you reviewed and what remains uncertain.
 
-## Run the audit
+## Run a Standard audit
 
 Bind the target and scope before reading source. If the SDK supplied `CODEX_SECURITY_SCAN_ID` and `CODEX_SECURITY_SCAN_DIR`, follow its launch instructions or the [SDK handoff](references/scan-results.md). For a native scan, use the `standard-scan` topic in [the runtime instructions](../../references/skill-runtime.md) for startup and checkpoints. Require a running Standard scan, follow the [account access advisory](../../references/access-advisory.md) when directed at launch, and resume the saved phase using [managed scan progress](references/managed-scan.md).
 

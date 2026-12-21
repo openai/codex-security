@@ -16,6 +16,7 @@ import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  copyFile,
   mkdir,
   readFile,
   realpath,
@@ -295,6 +296,61 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
   );
 });
 
+test("listing tools works without the board resources installed", async (t) => {
+  const { root, connect, repository } = await fixture(t);
+  const runtime = path.join(root, "mcp");
+  await mkdir(path.join(runtime, "kanban"), { recursive: true });
+  const install = (file: string) =>
+    copyFile(path.join(pluginRoot, "mcp", file), path.join(runtime, file));
+  await Promise.all(
+    ["package.json", "server.mjs", "server.mjs.br"].map(install),
+  );
+  const server = await connect({
+    args: [path.join(runtime, "server.mjs"), "--stdio"],
+    env: { CODEX_SECURITY_PLUGIN_ROOT: pluginRoot },
+  });
+  const name = "plan_codex_security_thorough_scan";
+  assert.ok(
+    (await server.listTools()).some(
+      (tool: { name: string }) => tool.name === name,
+    ),
+  );
+
+  // Install the resources into the already-running server before first use.
+  await Promise.all(
+    ["index.mjs", "functions.mjs", "parent-read-guard.mjs"].map((file) =>
+      install(path.join("kanban", file)),
+    ),
+  );
+  const repo = await repository();
+  await writeFile(
+    path.join(repo, "count.ts"),
+    "export const count = () => 1;\n",
+  );
+  for (const args of [
+    ["init", "-q"],
+    ["add", "-f", "count.ts"],
+    [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "--no-gpg-sign",
+      "-qm",
+      "fixture",
+    ],
+  ])
+    gitText(args, { cwd: repo });
+  const plan = await server.read(
+    name,
+    { repo, ref: "HEAD", requestId: "lazy" },
+    deepOwner,
+  );
+  assert.equal(plan.totals.files, 1);
+  assert.equal(plan.totals.functions, 1);
+});
+
 test("the stdio catalog grants only the intended model and app capabilities", async (t) => {
   const { stateDir, connect } = await fixture(t);
   const { initialized, listTools } = await connect();
@@ -313,6 +369,17 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   assert.deepEqual(initialized.capabilities.logging, {});
 
   const toolList = await listTools();
+  const withoutSqlite = await connect({
+    args: ["--no-experimental-sqlite", serverPath, "--stdio"],
+  });
+  await withoutSqlite.reject(
+    "get_codex_security_thorough_scan",
+    { boardId: "a".repeat(32), view: "files" },
+    /node:sqlite\.DatabaseSync is unavailable/,
+    deepOwner,
+  );
+  assert.deepEqual(await withoutSqlite.listTools(), toolList);
+
   function tool(name: string) {
     const entry = toolList.find(
       (entry: { name: string }) => entry.name === name,
@@ -329,6 +396,10 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       startStandard,
       updateContext,
       startDeep,
+      "run_codex_security_example_audit",
+      "plan_codex_security_thorough_scan",
+      "run_codex_security_thorough_scan",
+      "get_codex_security_thorough_scan",
       cancelScan,
       updateProgress,
       completeScan,

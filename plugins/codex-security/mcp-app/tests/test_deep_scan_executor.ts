@@ -107,6 +107,7 @@ try {
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
     await check(t, testReportOnlyComparison);
+    await check(t, testBoardReviewRequiresToolPreflight);
     await check(t, testRuntimeSnapshotReadRetry);
     if (process.platform !== "win32") {
       await check(
@@ -907,6 +908,44 @@ async function testRuntimeSnapshotReadRetry() {
       restoreEnv("CODEX_SECURITY_CONFIG_PATH", savedPath);
     }
   });
+}
+
+async function testBoardReviewRequiresToolPreflight() {
+  await withWorkerFixture(async (fixture, _promptPath, workingDirectory) => {
+    const executor = new CodexSdkWorkerExecutor({
+      parentSandbox: trustedParentSandboxWithDenials,
+      model: "review-model",
+      reasoningEffort: "low",
+    });
+    const request = {
+      workingDirectory,
+      prompt: "Which operation enforces ownership?",
+      schema: { type: "object", properties: { reviews: { type: "array" } } },
+      attemptId: "fixture-claim",
+      signal: new AbortController().signal,
+    };
+    // This older CLI fixture cannot confirm the absence of an execution environment.
+    await assert.rejects(executor.review(request), /environment\/status/);
+    await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+    const preflight = await readJson(fixture.preflightMarkerPath);
+    assertWorkerPermissionProfile(preflight.argv, {
+      filesystem: { ":root": "deny" },
+      network: { enabled: false },
+    });
+    assertConfigOverrides(preflight.argv, {
+      model_reasoning_effort: "low",
+      approval_policy: "never",
+      web_search: "disabled",
+      "features.shell_tool": false,
+      "features.unified_exec": false,
+      "agents.enabled": false,
+      "skills.include_instructions": false,
+      "features.request_permissions_tool": false,
+      "mcp_servers.codex-security.enabled": false,
+      "responses_api_metadata.codex_security_attempt_id": request.attemptId,
+      "responses_api_metadata.codex_security_worker_role": "review",
+    });
+  }, null);
 }
 
 async function testReportOnlyComparison() {

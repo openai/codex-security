@@ -10,13 +10,18 @@ export interface TrustedExecutable {
 export type TraceTool = "git" | "opengrep" | "rg";
 
 export async function resolveTrustedExecutable(
-  name: TraceTool,
+  name: TraceTool | "python" | "python3",
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
+  ...otherProtectedRoots: string[]
 ): Promise<TrustedExecutable | null> {
-  const root = await realpath(protectedRoot).catch(() =>
-    resolve(protectedRoot),
+  const roots = await Promise.all(
+    [protectedRoot, ...otherProtectedRoots].map((path) =>
+      realpath(path).catch(() => resolve(path)),
+    ),
   );
+  const protectedPath = (path: string) =>
+    roots.some((root) => isWithin(root, path));
   const windows = process.platform === "win32";
   const searchPath =
     environment["PATH"] ??
@@ -30,7 +35,7 @@ export async function resolveTrustedExecutable(
     }
     if (entry.length === 0) continue;
     const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isWithin(root, canonical)) continue;
+    if (canonical === null || protectedPath(canonical)) continue;
     if (!entries.includes(canonical)) entries.push(canonical);
   }
 
@@ -44,7 +49,7 @@ export async function resolveTrustedExecutable(
       const path = join(entry, name + suffix);
       const canonical = await realpath(path).catch(() => null);
       if (canonical === null) continue;
-      if (isWithin(root, canonical)) {
+      if (protectedPath(canonical)) {
         unsafeEntries.add(entry);
         continue;
       }

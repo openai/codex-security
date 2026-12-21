@@ -1,6 +1,6 @@
 ---
 name: deep-security-scan
-description: Run repeated Standard security scans of a repository or scoped path when the user requests a deep, exhaustive, or multi-pass audit. For changes to a PR, commit, branch or working tree, use security-diff-scan.
+description: Run repeated Standard security scans of a repository or scoped path when the user requests a deep, exhaustive, or multi-pass audit. For explicit Thorough mode or a board covering every file, use security-scan. For changes to a PR, commit, branch or working tree, use security-diff-scan.
 ---
 
 # Deep Security Scan

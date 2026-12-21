@@ -1,0 +1,20 @@
+{
+  "app.css": "src/kanban/ui/assets/app.css",
+  "app.js": "src/kanban/ui/assets/app.js",
+  "markdown.js": "src/kanban/ui/assets/markdown.js",
+  "sidebar-init.js": "src/kanban/ui/assets/sidebar-init.js",
+  "vendor/README.md": "src/kanban/ui/assets/offline.md",
+  "vendor/katex.min.js": "node_modules/katex/dist/katex.min.js",
+  "vendor/licenses/dompurify-LICENSE": "node_modules/dompurify/LICENSE",
+  "vendor/licenses/dompurify-LICENSE-MPL": "node_modules/dompurify/LICENSE-MPL",
+  "vendor/licenses/katex-LICENSE": "node_modules/katex/LICENSE",
+  "vendor/licenses/marked-LICENSE": "node_modules/marked/LICENSE",
+  "vendor/licenses/noble-hashes-LICENSE": "node_modules/@noble/hashes/LICENSE",
+  "vendor/marked.umd.js": "node_modules/marked/lib/marked.umd.js",
+  "vendor/noble/_md.js": "node_modules/@noble/hashes/_md.js",
+  "vendor/noble/_u64.js": "node_modules/@noble/hashes/_u64.js",
+  "vendor/noble/package.json": "src/kanban/ui/assets/browser-module.json",
+  "vendor/noble/sha2.js": "node_modules/@noble/hashes/sha2.js",
+  "vendor/noble/utils.js": "node_modules/@noble/hashes/utils.js",
+  "vendor/purify.min.js": "node_modules/dompurify/dist/purify.min.js"
+}

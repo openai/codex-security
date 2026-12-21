@@ -304,6 +304,14 @@ jobs:
         run: >-
           node --experimental-strip-types ../../../sdk/typescript/scripts/run-mcp-test-shard.mts
           ${{ matrix.shard }} ${{ strategy.job-total }}
+      - name: Test packaged agent board and workers
+        if: matrix.shard == 1
+        working-directory: plugins/codex-security/mcp-app
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tini bubblewrap
+          install -D -t .preview/mcp ../../../sdk/typescript/_bundled_plugin/mcp/{kanban,intent-audit}.cjs
+          node --experimental-strip-types --test --test-concurrency=2 "tests/kanban/*.test.ts"
       - name: Upload MCP test reports
         if: always()
         continue-on-error: true
@@ -338,6 +346,8 @@ jobs:
         run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
       - name: Build and test the standalone host runtime
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
+      - name: Reconcile a thorough scan on the native filesystem
+        run: node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/kanban/thorough-engine.test.ts
 
   plugin-source:
     if: fromJSON(needs.classify-changes.outputs.required).plugin-source

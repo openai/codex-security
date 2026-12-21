@@ -1,6 +1,7 @@
 import * as sdk from "@openai/codex-security";
 import * as server from "@openai/codex-security/server";
-export { sdk, server };
+import * as kanban from "@openai/codex-security/kanban";
+export { sdk, server, kanban };
 
 // The smoke runner imports this consumer after compiling it with NodeNext.
 // These examples check the installed declaration files.
