@@ -1009,8 +1009,10 @@ calls fall outside scan cost accounting. `--validate` excludes `--dry-run`,
 
 Configure AWS Continuum, Tenzai or both in [one trusted file](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md#choose-the-destination).
 On `validate --scan`, `--provider` overrides the optional `scan.validation.provider`
-default. Without a default, choose a provider explicitly. `--scan latest` spans
-linked worktrees. Use exact IDs for comparisons and retries. Review the full
+default. Without a default, choose a provider explicitly. For submissions,
+`--scan latest` selects the most recent completed scan in this worktree.
+`--history --scan latest` still spans linked worktrees. Use exact IDs to
+select another worktree or for comparisons and retries. Review the full
 export first because summaries can truncate sensitive text.
 
 ```sh
@@ -2742,7 +2744,7 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
-prefix of at least eight characters, or `latest` for the current repository.
+prefix of at least eight characters, or `latest` for the current worktree.
 Local sealed artifacts are required. If two saved IDs point to the same
 directory, the CLI checks each ID against the sealed scan and reports any
 mismatch in the batch failures. Dry runs need no login or network access.
@@ -2790,8 +2792,10 @@ with that full ID. Reusing `latest` could select a newer scan.
 codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 ```
 
-Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
-for the picker. Live publication and `--skip-existing` require local history.
+Select one completed scan by ID, prefix, `latest`, or directory. Omit the selector
+for the picker. For all publication destinations, `latest` selects the most recent
+completed scan in this worktree. Use an ID to select a scan from another worktree.
+Live publication and `--skip-existing` require local history.
 A directory-only dry run does not. If a finding has an attack chain, the
 Linear description includes the linked CVEs and how they connect.
 

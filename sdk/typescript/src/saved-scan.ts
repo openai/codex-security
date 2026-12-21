@@ -67,9 +67,10 @@ export async function latestCompletedScanId(
 export async function resolveCompletedScan(
   scanId: string,
   dependencies: SavedScanDependencies,
+  scope: LatestScope = "repository",
 ): Promise<SavedScan> {
   if (scanId === "latest")
-    scanId = await latestCompletedScanId(dependencies, "repository");
+    scanId = await latestCompletedScanId(dependencies, scope);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId }),
   );
