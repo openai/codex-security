@@ -34,6 +34,7 @@ import {
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
+import { trackLfsPointers } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -676,6 +677,30 @@ describe("scan target normalization", () => {
     });
     expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
     expect(existsSync(leaked)).toBe(false);
+  });
+
+  test("committed diffs accept touched LFS assets and reject changed bytes", async () => {
+    const repo = await repository();
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo, ".git/info/attributes");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    const check = () => validateCommittedDiffCheckout(repo, target);
+    for (const name of ["asset.bin", "crlf.bin", "trimmed.bin"])
+      await utimes(join(repo, name), 1, 1);
+    await check();
+    await writeFile(file, data);
+    // Reset the stat cache after hydration without requiring a Git LFS binary.
+    const blob = git(repo, "rev-parse", "HEAD:asset.bin");
+    git(repo, "update-index", "--cacheinfo", "100644", blob, "asset.bin");
+    await check();
+    await utimes(file, 2, 2);
+    await check();
+    data[0] = 42;
+    await writeFile(file, data);
+    await expect(check()).rejects.toThrow(/clean repository checkout/u);
   });
 
   test("validates a populated submodule with its own Git settings", async () => {
