@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
@@ -131,8 +132,7 @@ export async function readCodexAuthConfig(
       integersAsBigInt: "asNeeded",
     }) as JsonObject;
   } catch (error) {
-    if (!required || (error as NodeJS.ErrnoException).code === "ENOENT")
-      return {};
+    if (!required || nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
       `Could not read Codex sign-in settings from ${join(home, "config.toml")}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
@@ -615,7 +615,7 @@ export async function readCodexFileProfile(
     const path = join(profileHome, `${profileName}.config.toml`);
     nativeProfile = parse(await readUtf8File(path)) as JsonObject;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
       error instanceof CodexSecurityError
         ? error.message

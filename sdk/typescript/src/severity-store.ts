@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { randomUUID } from "node:crypto";
 import { rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -115,7 +116,7 @@ export class SeverityStore {
         ),
       );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if (nodeErrorCode(error) === "ENOENT") return undefined;
       throw error;
     }
     const saved = await this.run("read-severity-classification", { scanId });

@@ -1,3 +1,5 @@
+import { asRecord, isRecord } from "./record.js";
+
 export type ComparisonFinding = { occurrenceId: string } & Record<
   string,
   unknown
@@ -70,16 +72,13 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
 
 export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const rootCause = finding["rootCause"] ?? finding["root_cause"];
-  const attackPath = record(finding["attackPath"]);
+  const attackPath = asRecord(finding["attackPath"]);
   const dataFlow =
     attackPath?.["dataFlow"] ??
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((value) => {
-        const location = record(value);
-        return location === undefined ? [] : [location];
-      })
+    ? finding["locations"].filter(isRecord)
     : [];
   let controls = locations.filter(
     (location) => location["role"] === "root_control",
@@ -104,7 +103,7 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
       rootCause:
         (typeof rootCause === "string"
           ? rootCause
-          : record(rootCause)?.["summary"]) ?? finding["summary"],
+          : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
       locations: controls.map((location) =>
         pick(location, ["path", "startLine", "endLine", "role"]),
@@ -122,15 +121,9 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   };
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 function pick(value: unknown, fields: readonly string[]): unknown {
   if (typeof value === "string") return value;
-  const object = record(value);
+  const object = asRecord(value);
   return object === undefined
     ? undefined
     : present(
@@ -146,7 +139,7 @@ function present(value: Record<string, unknown>): Record<string, unknown> {
         item !== null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
-        (record(item) === undefined || Object.keys(item as object).length > 0),
+        (!isRecord(item) || Object.keys(item).length > 0),
     ),
   );
 }

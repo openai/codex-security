@@ -4,6 +4,7 @@ import {
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
+import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
   parseJsonOrJsonl,
@@ -135,11 +136,7 @@ type InputRecord = {
   kind?: "sca" | "sca_csv" | RepositoryFindingKind | "cloud_configuration";
 };
 
-type RepositoryMetadata = {
-  id: string | null;
-  name: string | null;
-  url: string;
-};
+type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
 type FindingInput = {
   records: InputRecord[];

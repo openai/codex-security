@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { randomUUID } from "node:crypto";
 import { importTargetName } from "./contract-values.js";
@@ -193,7 +194,7 @@ export async function importScan(
       signal?.throwIfAborted();
       await publishExclusive(temporary, sourcePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (nodeErrorCode(error) !== "EEXIST") throw error;
       if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
