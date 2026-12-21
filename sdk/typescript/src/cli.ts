@@ -5203,9 +5203,9 @@ export async function main(
               `${labels[event.phase]}${event.total === undefined ? "..." : `: ${event.completed}/${event.total}`}\n`,
             );
           };
+          const { importId, inspectorProjectArn, ...readerOptions } = options;
           let selectedProvider = options.provider;
           try {
-            const { importId, inspectorProjectArn, ...readerOptions } = options;
             const directory = dependencies.currentDirectory();
             const cloudDependencies = {
               sourceCheckout: directory,
@@ -5218,11 +5218,10 @@ export async function main(
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            const prepareFile = async (
-              report: string,
-              provider: ExternalFindingsReader,
-              sourceKey: string,
-            ) => {
+            const prepareFile = async (report: string, sourceKey: string) => {
+              const provider =
+                options.provider ??
+                (await detectScannerProvider(report, signal));
               selectedProvider = provider;
               let inspectorProjectMap: Map<string, string> | undefined;
               if (inspectorProjectArn !== undefined) {
@@ -5275,18 +5274,10 @@ export async function main(
                     "Provide a report file with --source-key or use --import-id.",
                   );
                 const report = resolveInputPath(args.file, directory);
+                const prepare = () => prepareFile(report, sourceKey);
                 return provider === undefined
-                  ? withScannerInput(
-                      report,
-                      async () =>
-                        prepareFile(
-                          report,
-                          await detectScannerProvider(report, signal),
-                          sourceKey,
-                        ),
-                      signal,
-                    )
-                  : prepareFile(report, provider, sourceKey);
+                  ? withScannerInput(report, prepare, signal)
+                  : prepare();
               }
               if (options.to !== "cloud")
                 throw new CodexSecurityError(
@@ -5420,7 +5411,7 @@ export async function main(
             }
             if (!(await confirmImport(preview, showPreview))) {
               if (humanSummary) renderedOutput = "No findings published.\n";
-              return { published: false, preview };
+              return { published: false, importId, preview };
             }
             const result = await prepared.publish();
             if (result.status === "partial") exitCode = 1;
@@ -5467,11 +5458,12 @@ export async function main(
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
-              return { ...error.result };
+              return { ...error.result, importId };
             }
             if (selection && !machineFormat) showExclusions(selection.excluded);
             const failure = {
               status: "failed",
+              importId,
               error: message,
               ...(machineFormat &&
                 selection && {

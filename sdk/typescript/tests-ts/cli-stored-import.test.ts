@@ -25,14 +25,18 @@ async function fixture(
     ...local.environment,
     CODEX_HOME: cloud.environment.CODEX_HOME,
   };
-  async function run(args: string[], exit = 0, cwd = local.repository) {
+  async function invoke(args: string[], exit = 0, cwd = local.repository) {
     const cli = createCliTest(main);
-    const code = await cli.runCli([...args, "--format", "json"], {
+    const code = await cli.runCli(args, {
       ...cloud.cliDeps,
       currentDirectory: () => cwd,
       environment,
     });
     expect(code, cli.stderr.text()).toBe(exit);
+    return cli;
+  }
+  async function run(args: string[], exit = 0, cwd = local.repository) {
+    const cli = await invoke([...args, "--format", "json"], exit, cwd);
     if (exit !== 0 && !cli.stdout.text()) return { error: cli.stderr.text() };
     return JSON.parse(cli.stdout.text());
   }
@@ -67,7 +71,8 @@ async function fixture(
     previewFile,
     history,
     cloud,
-    environment,
+    previewText: async () =>
+      (await invoke([...publish, "--dry-run"])).stderr.text(),
     run,
     save,
     saved,
@@ -88,6 +93,7 @@ test("the CLI publishes an auto-detected import after the export is removed and 
     findings: [{ evidence: { source_data: finding } }],
   });
   expect(await run(publish, 2)).toMatchObject({
+    importId: saved.importId,
     error: expect.stringContaining("confirmation"),
   });
   expect(cloud.posts).toHaveLength(0);
@@ -170,21 +176,15 @@ test("a saved batch with no eligible Cloud rows reports the original exclusions 
 
 test("saved OpenGrep previews retain the scanner's incomplete coverage warning", async () => {
   await using local = await localFindingsFixture({ remote });
-  const { cloud, environment, publish } = await fixture(
+  const { cloud, previewText } = await fixture(
     local,
     "opengrep",
     opengrepJson(),
   );
-  const cli = createCliTest(main);
-  const code = await cli.runCli([...publish, "--dry-run"], {
-    ...cloud.cliDeps,
-    currentDirectory: () => local.repository,
-    environment,
-  });
-  expect(code, cli.stderr.text()).toBe(0);
-  expect(cli.stderr.text()).toContain("Reader: OpenGrep");
-  expect(cli.stderr.text()).toContain("Scan coverage may be incomplete");
-  expect(cli.stderr.text()).toContain(opengrepJson().errors[0]!.message);
+  const text = await previewText();
+  expect(text).toContain("Reader: OpenGrep");
+  expect(text).toContain("Scan coverage may be incomplete");
+  expect(text).toContain(opengrepJson().errors[0]!.message);
   expect(cloud.posts).toHaveLength(0);
 });
 
@@ -192,18 +192,10 @@ test("saved GitHub alerts keep the GitHub provider when OpenGrep produced the al
   await using local = await localFindingsFixture({ remote });
   const alert = importedAlert();
   alert.alert.tool.name = "OpenGrep";
-  const { cloud, environment, publish } = await fixture(local, "github", [
-    alert,
-  ]);
-  const cli = createCliTest(main);
-  const code = await cli.runCli([...publish, "--dry-run"], {
-    ...cloud.cliDeps,
-    currentDirectory: () => local.repository,
-    environment,
-  });
-  expect(code, cli.stderr.text()).toBe(0);
-  expect(cli.stderr.text()).toContain("Source: github");
-  expect(cli.stderr.text()).not.toContain("Reader: OpenGrep");
+  const { previewText } = await fixture(local, "github", [alert]);
+  const text = await previewText();
+  expect(text).toContain("Source: github");
+  expect(text).not.toContain("Reader: OpenGrep");
 });
 
 test("stored CLI uploads reject a different checkout or superseded finding version before contacting Cloud", async () => {

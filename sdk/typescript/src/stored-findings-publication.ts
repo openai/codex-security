@@ -218,10 +218,6 @@ export async function prepareStoredImportPublication(
     dependencies,
     true,
   );
-  if (groups.length !== 1)
-    throw new CodexSecurityError(
-      "A saved import must contain exactly one source.",
-    );
   return groups[0]!;
 }
 
@@ -238,6 +234,10 @@ async function prepareGroups(
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
     JSON.stringify([provider, sourceKey]),
   );
+  if (requirePublishable && bySource.size !== 1)
+    throw new CodexSecurityError(
+      "A saved import must contain exactly one source.",
+    );
   for (const rows of bySource.values()) {
     const { provider, sourceKey, repository } = rows[0]!;
     if (!isCloudImportProvider(provider)) {
