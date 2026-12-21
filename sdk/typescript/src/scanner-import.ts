@@ -739,6 +739,17 @@ export function resolveSarifResult(context: SarifContext, result: SarifObject) {
   };
 }
 
+export function exclusionReason(error: unknown): string {
+  // Cloning or serializing nested evidence can run out of stack at different
+  // rows on retry. Abort the import before it can save a partial batch.
+  if (
+    error instanceof RangeError &&
+    error.message.startsWith("Maximum call stack size exceeded")
+  )
+    throw error;
+  return errorMessage(error);
+}
+
 /** Append the evidence or its exclusion at the original input position. */
 export function appendFinding(
   result: ExternalFindings,
@@ -752,7 +763,7 @@ export function appendFinding(
     result.excluded.push({
       position,
       source_finding_id: id,
-      reason: errorMessage(error),
+      reason: exclusionReason(error),
     });
   }
 }
@@ -808,7 +819,7 @@ export function normalizeRecords<T>(
       counts.set(id, (counts.get(id) ?? 0) + 1);
       return { value, id };
     } catch (error) {
-      return { id: null, reason: errorMessage(error) };
+      return { id: null, reason: exclusionReason(error) };
     }
   });
   for (const [index, { value, id, reason }] of identified.entries()) {

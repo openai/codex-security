@@ -2456,6 +2456,10 @@ exits with status 1. If all records are excluded, both commands exit with
 status 2. A clean empty report exits with status 0 in either mode and stores
 no findings.
 
+If processing deeply nested evidence exhausts the JavaScript call stack while
+reading a finding ID or preparing a finding, the import stops before saving any
+records from that batch. Previously saved records stay intact.
+
 Preview the same file and source key again for the intended destination before
 publishing. Semgrep Guardian selections, Web API SAST selections and full
 project collections support both destinations. Choose the [Semgrep import method](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md) that matches your source.
