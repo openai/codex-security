@@ -4026,13 +4026,16 @@ function requireTextArray(
 }
 
 function semanticIdentifier(value: string, fallback: string): string {
-  const identifier = value
-    .normalize("NFKD")
+  const text = value.normalize("NFKD").toLowerCase();
+  const identifier = text
     .replace(/[\u0300-\u036f]/gu, "")
-    .toLowerCase()
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  return identifier || fallback;
+  // The ASCII slug drops letters from other scripts. Keep accents and
+  // separators in the digest to distinguish words and paths.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {
