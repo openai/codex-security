@@ -499,9 +499,13 @@ If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Kee
 Hub token on the gateway.
 
 Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits `namespace`, which Codex uses for its scan-completion tool. Support can
-vary by route. A dry run checks configuration only. Verify a full Standard scan
-with code you can share with Hugging Face and the selected inference provider.
+omits `namespace` and `web_search`. Codex uses a namespaced tool to finish the
+scan and may request web search. If your route rejects these tools, use a
+gateway that translates namespaced calls and handles web search, or disable
+web search if that is the only unsupported tool.
+
+A dry run checks configuration only. Verify a full Standard scan with code you
+can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -727,6 +731,7 @@ codex-security scan . --path src --path tests
 codex-security scan . --exclude-path examples/
 codex-security scan . --diff origin/main --json
 codex-security scan . --working-tree
+codex-security scan . --no-chaining
 codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
@@ -735,6 +740,15 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+By default, scans check whether one finding lets an attacker exploit another.
+With `--no-chaining`, the CLI omits the review instructions and chaining guide
+from the plugin files it gives Standard scans, diff scans, and Deep Scan
+workers. Scans still validate individual findings and assess their attack paths.
+The separate [chain review for SARIF and dependency leads](lead-scans.md#check-for-chains)
+is unchanged.
+`bulk-scan` and `scan-components` apply the flag to every scan. `scans resume`
+and `scans rerun` keep the saved setting.
 
 Before the first discovery worker starts, Deep Scan checks the selected paths
 for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
@@ -1048,11 +1062,17 @@ codex-security scans show SCAN_ID --json
 codex-security scans logs SCAN_ID
 ```
 
-Replace `SCAN_ID` with the ID from the completion or failure summary. A scan can
-fail after registration but before writing its artifacts; investigate those
-failures through its history record and any available logs. When artifacts were
-retained, use the saved results directory returned by `scans show` to inspect
-the saved files:
+Replace `SCAN_ID` with the ID from the completion or failure summary. A scan
+can fail after registration and leave the results directory empty. Check
+the scan history and any available logs to see where it stopped.
+
+If the provider refuses the first request in a Standard scan before the
+model responds or uses a tool, the CLI may already have listed the files
+in scope. File review hasn't started, so there's no review checkpoint or
+report to recover. A scan marked `failed` can't resume.
+
+If the scan saved results, look for these files in the directory returned
+by `scans show`.
 
 | File                 | What to check                                                                                                                                                                                            |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1434,6 +1454,10 @@ every severity, including unrated entries, and skips malware records
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 
+Advisory matching uses the version a package declares. If your app uses a
+fork that kept the upstream version number, check whether the installed
+source includes the fix even when no advisory matches.
+
 #### Prepare local source
 
 If dependencies are installed outside the checkout, pass one
@@ -1512,6 +1536,12 @@ When dependency review is enabled, Standard keeps its own team. The lead
 reviewer uses the selected scope and exclusions without plugins, apps, web
 search or workbench access. All phases share `--max-cost`. The
 [investigation allowance](#set-investigation-time) starts after setup.
+
+With a resolved dependency and a second distinct lead, the CLI saves
+both reviews and starts a [chain reviewer](lead-scans.md#check-for-chains).
+Even at a worker limit of `1`, this adds a model session. If it reports
+a chain in a file already covered by a finding, a further session may
+check whether the two describe the same bug. Both count toward `--max-cost`.
 
 #### Trace findings to their source
 
@@ -1636,6 +1666,9 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+`info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
+Use `--codex "approval_policy='never'"` to deny permission requests.
+
 To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:
@@ -1719,8 +1752,8 @@ Model requests include Codex Security attribution in `responses_api_metadata`:
 `codex_security_package_version`, and `codex_security_plugin_version` when the
 selected plugin declares a version. The shared context adds
 `codex_security_provider` for the configured provider family when the wrapper
-selects a provider, and
-`codex_security_scan_mode` for scans. Custom provider names use `custom`.
+selects a provider, `codex_security_scan_mode` for scans, and
+`codex_security_patch_mode` for patches. Custom provider names use `custom`.
 Provider attribution reflects the wrapper's selected profile or default;
 native managed configuration may select a different provider before inference.
 The GitHub Action supplies `codex_security_integration=github_action`;
@@ -1848,6 +1881,25 @@ and does not migrate existing credentials or reports.
 
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
+
+On Linux or WSL2, if `bwrap: execvp` reports `Permission denied` for
+`codex-linux-sandbox` under `codex-home/tmp/arg0-linux/`, check whether
+`bwrap --help` lists `--argv0`. Without that option, Codex can try to start
+the helper through a link inside the protected credential directory.
+
+Keep the `CODEX_HOME` deny rule in place. If the system copy lacks `--argv0`
+and your host permits it, try the copy bundled with Codex. Look for
+`codex-resources` alongside the native Codex `bin` directory and use its
+absolute path in this check.
+
+```bash
+/path/to/codex-resources/bwrap --help | grep -F -- '--argv0'
+```
+
+If the option appears, prefix the diagnostic command with
+`PATH="/path/to/codex-resources:$PATH"`. If it succeeds, use the same
+prefix on your scan command. This selects Bubblewrap for that invocation
+without changing your shell's default.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. Staged plugin files inherit permissions from
@@ -2161,9 +2213,11 @@ When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
-Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path` selections
-require a new output directory. Version 1 manifests also require a new directory
+Changes to project configuration, supplied SARIF reports, extracted knowledge-base
+text, staged document filenames, direct Codex overrides, or explicit
+`--plugin-path` selections require a new output directory. Each attempt verifies the
+SARIF files against the campaign. Use a new directory for an older campaign
+that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
 
@@ -2330,8 +2384,15 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
-The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
+takes a checkout path. Supply a stable `--source-key` on every run. Choose a
+different key when you use the same export path for another asset. The CLI
+does not remember keys by filename.
+
+Omit `--provider` to detect the reader from the report contents. Detection and
+validation use the same bytes, including for gzip reports. Use `--provider` for
+unknown or ambiguous formats. Native Semgrep and OpenGrep JSON require an
+explicit reader because their formats overlap and their finding IDs differ.
+`--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
 and branch in the source key.
@@ -2357,6 +2418,13 @@ These providers import locally only:
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
+
+In a terminal, `findings imported` groups Trivy and normalized Grype packages
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
@@ -2678,7 +2746,8 @@ codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 
 Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
 for the picker. Live publication and `--skip-existing` require local history.
-A directory-only dry run does not.
+A directory-only dry run does not. If a finding has an attack chain, the
+Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
@@ -2999,8 +3068,23 @@ in the workbench, without changing sealed report timestamps.
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list --scan SCAN_ID`                        | Browse occurrences from one scan, including closed ones.                         |
+| `findings show OCCURRENCE_ID`                         | Show an occurrence, its location, related findings and triage decision.          |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+
+By default, `findings list` returns all open findings for the repository.
+Use `--all-repositories` for all saved repositories or `--scan` with an ID
+or unique prefix for one run. Omit the repository argument with either option.
+Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
+Search matches every recorded source path on the displayed occurrence, even
+when the list shows a different path.
+Filtered lists and explicit scan or all-repository views return a page of 20
+by default. Use `--limit` for a smaller page and pass `nextOffset` to
+`--offset` to continue. Repository views return at most 20 groups per page.
+The per-scan view shows individual occurrences, including those outside the
+`scans show` preview. Read the saved decision directly with
+`findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
@@ -3144,7 +3228,15 @@ checkout identity. If the workbench cannot verify an older scan, use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard scan continues in its original Codex session with
+and accumulated cost. Before continuing model work, the CLI and SDK check the
+paths and contents of the files selected by `model_instructions_file`,
+`experimental_compact_prompt_file` and `model_catalog_json` for a Deep Scan.
+Selecting a different path requires a new scan even if the file has identical
+contents. To resume, restore the original setting and bytes. Older scans
+check only the inputs they recorded. Reading a sealed result or finishing a
+recorded budget stop requires no new model turn or input check.
+
+A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
@@ -3178,7 +3270,10 @@ New records save the authentication mode, explicit safety
 identifier, and post-scan prompt; older records cannot reconstruct missing values.
 A failed connection leaves the scan available for another resume attempt.
 Compatible scans can resume after plugin updates; sealed results keep their
-original producer version. Unsupported artifacts are rejected without rewriting them.
+original producer version. When available, `scan.producer.instructionDigests`
+in the manifest records the bundles selected at registration and by Deep workers
+that started, including replacement workers on resume. Unsupported artifacts
+are rejected without rewriting them.
 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
@@ -3331,6 +3426,9 @@ warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
+For scans created by `cs scan import`, HTML and SARIF warn that no security
+analysis was performed and coverage is unknown, even if the file had no findings.
+
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
@@ -3340,6 +3438,8 @@ For offline review, run `codex-security export --scan SCAN_ID --export-format ht
 and open `./findings.html`. This self-contained snapshot includes informational
 findings, warnings, and available details of deferred work. Expand a finding
 for locations and remediation. Check the workbench for current triage.
+If lead review stopped early, HTML and SARIF include a warning even when
+the Standard scan completed.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3381,7 +3481,10 @@ the first CWE when available, otherwise the Codex finding ID. Technical details
 include that ID, the primary file and line, the summary, and remediation. For
 **Steps to reproduce**, review any recorded attack-path steps and complete blank
 cells before uploading. Both text fields have a 1,000-character limit. An ellipsis
-marks shortened text. Other template columns keep their original values.
+marks shortened text. If a finding has multiple attack chains, Technical
+details lists each chain's steps before explaining how they connect. If the
+field is too short, the CLI directs you to the full scan report.
+Other template columns keep their original values.
 
 The output defaults to `servicenow-avit.csv`. Upload the completed file in the
 same ServiceNow screen. Each upload creates a new penetration-test form for the
@@ -3562,21 +3665,19 @@ for dependencies.
 ### Experimental dependency validation sessions
 
 Use `cs validate session` to let your agent investigate a dependency one
-step at a time. The CLI saves progress in a SQLite file. Enable sessions
-in your agent’s environment and give it the bundled instructions.
+step at a time. The CLI saves progress in a SQLite file. Give your agent
+the bundled instructions with `cs validate session skill`.
 Replace `checkout` with your repository path.
 
 ```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 cs validate session next --state run.sqlite
 ```
 
 To resume a session, use `next` with the same state file.
-The [session guide](dependency-exploitability.md)
-shows how to record evidence and export a report. Only the `session`
-subcommands require this environment setting.
+The [session guide](validation-session.md)
+shows how to record evidence and export a report.
 
 ## Patch existing findings
 
@@ -3596,15 +3697,86 @@ If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
 
+When the selected provider requires stored OpenAI credentials, the patch worker
+checks the account after provider routing and before a standard patch or
+multi-pass solver starts. API-key runs skip this check.
+If the session expires, run `codex-security login` and retry the same patch
+command from that checkout. Failed patches include the worker's diagnostic
+when available.
+
 `patch --scan latest` and `verify-fix --scan latest` use the repository's latest
 completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
-Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
-for defaults and overrides.
-Saved-scan patching and fix verification use the complete sealed finding evidence
-and exclude findings that are currently closed in triage.
+Use `--json` with saved findings, text or files. Standard mode saves a Codex
+desktop task per finding. Saved-scan patching and verification use the sealed
+evidence and skip findings closed in triage. See [model selection](#choose-a-patch-model).
+
+#### Choose a patch mode
+
+`patch` defaults to `--mode standard`. `scan --patch` always uses standard
+mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+checkout root or select a saved finding targeting one.
+
+```bash
+codex-security patch --scan SCAN_ID --mode multi-pass --candidates 2 --max-rounds 2 --json
+```
+
+These flags customize `--mode multi-pass` (serial by default).
+
+- `--candidates N` selects parallel routing with N initial solvers, even for `1`.
+- `--allow-no-patch` enables judge-confirmed existing fixes. Requires
+  `--candidates` and defaults off.
+- `--max-rounds N` limits rounds per finding (default `3`).
+
+Counts must be positive integers. Larger values increase model usage.
+Validation and sandbox flags require standard mode.
+
+For one multi-pass finding without `--create-pr`, start with a clean checkout
+and leave it unchanged during the run. The CLI pins `HEAD` and skips
+working-tree snapshots. Candidates start from that commit, excluding local
+edits. The CLI checks the winning patch's paths before and after application,
+including added and deleted files. Before reporting `already_fixed`, the CLI
+checks all tracked files against `HEAD`. Batches and `--create-pr` still take
+working-tree snapshots.
+
+Multi-pass snapshots, role checkouts and patch application honor Git's
+`core.autocrlf` setting. Changing it starts a new checkpoint.
+Publication snapshots and checks for an existing fix use Git LFS pointer
+identities for tracked assets when the checkout uses the standard LFS filter.
+An unchanged hydrated asset stays on disk. The publication review sees its
+pointer. These comparisons do not run checkout filter commands.
+
+For each finding, `--candidates N` creates at most N candidate checkouts
+across all rounds. Export, three independent read-only reviews per patch,
+and judging reuse those checkouts. A later round reuses the selected
+checkout or restores one to the base after rejection. Earlier patches
+remain available as diffs.
+
+With `--json`, each entry in `patches` reports one outcome.
+
+- `accepted` applies the patch and permits risk assessment and publication.
+- `already_fixed` gives the judge’s explanation and solver checks without a
+  score or edits. If every finding is already fixed, the CLI exits 0 with
+  `applied: false` and skips assessment and publication.
+- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+
+Each entry lists that step’s files. The total counts net changes. After
+the last accepted patch, the CLI rechecks each earlier `accepted` and
+`already_fixed` finding on the final tree. If a saved-scan PR omits local
+edits present during review, the CLI rechecks every accepted and existing
+fix on the tree to publish. Each recheck uses one additional `verify-fix`
+turn. A failed or inconclusive check blocks publication, returns a nonzero
+exit code and still reports `applied: true`.
+
+#### Coordinate a resumable patch
+
+If you supply the agents, run `cs patch run skill` for the
+[workflow and example input](hosted-multi-pass-patch/SKILL.md). The CLI
+[exports a reviewed diff](hosted-remediation.md#resumable-patches) without
+applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
+
+#### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -3692,12 +3864,15 @@ behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
 for `patch` and the patch step of `scan --patch` when you haven't chosen a
 model. Discovery and validation keep their usual settings.
 
-Codex must list Astra for your login or API project with support for the
-selected reasoning effort and Cyber access program. If the CLI can't confirm
-compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
-prints the model, effort and reason for its automatic choice on stderr.
-It uses that choice for all findings in the batch and for `--assess-patch-risk`.
-Cost and latency may differ from the scan.
+Astra requires access for your login or API project, reasoning effort and
+Cyber access program. If compatibility is unclear, the CLI keeps the usual
+model (default `gpt-5.6-sol`).
+
+- Standard mode prints the model, effort and reason on stderr and uses that
+  model for the batch and `--assess-patch-risk`.
+- In multi-pass mode, each solver selects its model independently.
+  Reviewers and the judge use the configured default. An explicit model
+  applies to all roles.
 
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
@@ -3757,19 +3932,34 @@ including code, HTML, and math, retain their original text.
 GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 ```
 
-Both providers return `pullRequest: { branch, url }`. Saved-finding publication
-includes files changed and verified in the same patch turn. If a selected file
-already had local edits, the CLI keeps the patch in the working tree for review.
-For both supplied issues and saved findings, the risk assessment and commit
-use the same Git tree. If a selected file changes during assessment, the CLI
-stops publication and keeps the edits for review. If staging changed
-during the run and Git cannot update the index, the CLI reports it and keeps
-the existing staging.
-Existing reviews are reused only for the same commit in the same project.
-For supplied issues, `--create-pr` requires a clean working tree and index.
-If publication fails, run the printed
-`patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. Retain the GitLab host setting on resume.
+Both providers return `pullRequest: { branch, url }` and reuse existing
+reviews only for the same project and commit. Supplied issues, including
+Linear imports, require a clean working tree and index.
+
+Standard mode publishes only changes verified in the same turn as the saved
+finding. If the tree to publish differs from a finding's reviewed tree, the
+CLI checks that finding again in an isolated checkout. It rechecks every
+finding if ignored files or populated submodules were present at the start
+or after any patch turn. These checks include `no_change` findings when the
+PR contains other fixes.
+
+The check uses one extra `verify-fix` turn per batch of affected findings.
+Installed dependencies and build caches can trigger this cost even when
+unrelated to the fix. Submodules remain uninitialized in the checkout.
+If the verifier cannot confirm every fix, the CLI keeps the local edits and
+stops before creating the commit.
+
+Multi-pass commits only accepted changes with `git commit-tree`, which skips
+local commit hooks. Run required checks separately before publishing.
+
+Assessment and publication use the same Git tree. If selected files have
+prior edits or change during assessment, the CLI leaves the patch for review.
+If concurrent staging prevents an index update, the CLI preserves that staging
+and reports the conflict.
+
+After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
+the same repository if a receipt was saved. It reuses the commit and rejects
+changed branches. Keep the same GitLab host setting.
 
 ### Patch Linear issues
 

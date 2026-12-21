@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
 import { readFile, type FileHandle } from "node:fs/promises";
 import { posix } from "node:path";
@@ -327,10 +328,40 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function readScannerInput(path: string | FileHandle) {
+async function loadScannerInput(path: string | FileHandle) {
   const bytes = await readFile(path);
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
+}
+
+type ScannerSnapshot = {
+  path: string;
+  input?: Awaited<ReturnType<typeof loadScannerInput>>;
+};
+const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
+
+/** Keep detection and the selected reader on one decompressed input, including for pipes. */
+export async function withScannerInput<T>(
+  path: string,
+  prepare: () => Promise<T>,
+): Promise<T> {
+  const snapshot: ScannerSnapshot = {
+    path,
+    input: await loadScannerInput(path),
+  };
+  try {
+    return await activeReport.run(snapshot, prepare);
+  } finally {
+    // Detached tasks may keep the async context after preparation.
+    delete snapshot.input;
+  }
+}
+
+function readScannerInput(path: string | FileHandle) {
+  const snapshot = activeReport.getStore();
+  return snapshot?.path === path && snapshot.input
+    ? snapshot.input
+    : loadScannerInput(path);
 }
 
 export async function readScannerBytes(
@@ -514,8 +545,7 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
   };
 }
 
-/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
-export function directSarifLocation(location: unknown, label: string) {
+export function physicalSarifLocation(location: unknown, label: string) {
   const physical = record(
     record(location, label)["physicalLocation"] ?? {},
     "Physical location",
@@ -524,6 +554,32 @@ export function directSarifLocation(location: unknown, label: string) {
     physical["artifactLocation"] ?? {},
     "Artifact location",
   );
+  return { physical, artifact };
+}
+
+export function directSarifArtifactPath(
+  { index, uri, uriBaseId }: SarifObject,
+  semgrepRun?: SarifObject,
+) {
+  if (index !== undefined) return null;
+  if (uriBaseId === undefined) {
+    const label = semgrepRun ? "Semgrep artifact URI" : "SARIF artifact URI";
+    return decodeURIComponent(requiredText(uri, label));
+  }
+
+  // Native Semgrep and OpenGrep emit literal paths under an implicit %SRCROOT%.
+  if (uriBaseId !== "%SRCROOT%" || !semgrepRun) return null;
+  const bases = record(
+    semgrepRun["originalUriBaseIds"] ?? {},
+    "SARIF URI bases",
+  );
+  if (bases[uriBaseId] !== undefined) return null;
+  return requiredText(uri, "Semgrep artifact URI");
+}
+
+/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
+export function directSarifLocation(location: unknown, label: string) {
+  const { physical, artifact } = physicalSarifLocation(location, label);
   if (artifact["index"] !== undefined || artifact["uriBaseId"] !== undefined)
     return;
   return { physical, uri: text(artifact["uri"]) };

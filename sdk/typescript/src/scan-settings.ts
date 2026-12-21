@@ -117,6 +117,11 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  chaining: z.boolean().optional().meta({
+    default: true,
+    description:
+      "By default, check whether one finding makes another exploitable. Use --no-chaining to skip this review.",
+  }),
   leadSources: z
     .array(inputPath)
     .optional()

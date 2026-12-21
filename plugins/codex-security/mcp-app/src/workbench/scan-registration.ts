@@ -1,3 +1,4 @@
+import { instructionDigest } from "./instruction-digest";
 import { matchesGeneration } from "./repository-scope";
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
@@ -185,9 +186,23 @@ export async function registerCliScan(path: string, args: Registration) {
     const options = { ...args, scanDir, archivedScanDir };
     const inspect = () => inspectRegistration(db, options);
     const selected = await inspect();
+    const { registration, recipe } = selected.launch;
+    const kind = isRecord(recipe.import)
+      ? "import"
+      : recipe.mock === true
+        ? "mock"
+        : "scan";
+    const instructions =
+      kind === "scan"
+        ? instructionDigest(
+            process.env._CODEX_SECURITY_INSTRUCTION_ROOT,
+            undefined,
+            registration.customValidationSources,
+          )
+        : null;
     return retryScanStart(db, async () => {
       const current = await recheckScanTarget(db, selected, inspect);
-      return register(db, options, current);
+      return register(db, options, current, kind, instructions);
     });
   });
 }
@@ -226,16 +241,13 @@ function register(
   db: DatabaseSync,
   args: Registration,
   selected: Awaited<ReturnType<typeof inspectRegistration>>,
+  kind: string,
+  instructions: string | null,
 ) {
   const { scanDir } = args;
   const { repository, launch, binding, identity, scope } = selected;
   const { registration, recipe } = launch;
   const mode = identity.diff ? "diff" : launch.mode;
-  const kind = isRecord(recipe.import)
-    ? "import"
-    : recipe.mock === true
-      ? "mock"
-      : "scan";
   const config = kind === "scan" ? launch.config : {};
   const model = text(
     "model" in registration ? registration.model : config.model,
@@ -329,13 +341,20 @@ function register(
       };
       insertWorkspace(db, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        cli: { kind, surface, packageVersion, hosted, leadsOnly },
+        cli: {
+          kind,
+          surface,
+          packageVersion,
+          hosted,
+          leadsOnly,
+        },
       });
       db.prepare(
         "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",

@@ -803,6 +803,49 @@ test("standard corrections without anchors preserve triage through Stop, complet
   }
 });
 
+test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  async function scan(titles: string[]) {
+    const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+      randomUUID(),
+    );
+    const claim = { scanId, handoffClaimToken };
+    await tools.call(recordDraft, {
+      ...claim,
+      reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      findings: titles.map((title) => ({
+        ...finding("output", fixtureFile),
+        identity: undefined,
+        title,
+      })),
+    });
+    await tools.call(complete, claim);
+    const result = await tools.call<CompletedResult>(getCompleted, claim);
+    return result.findings.findings;
+  }
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
+  const [first] = await scan([dismissed]);
+  await tools.call("set_codex_security_finding_triage", {
+    occurrenceId: first!.occurrenceId,
+    status: "closed",
+    closeReason: "false_positive",
+    note: "Only administrators can access this route.",
+  });
+  await scan([added, dismissed]);
+  const page = await tools.call<{ findings: { title: string }[] }>(
+    "list_codex_security_global_findings",
+    { status: "open" },
+  );
+  assert.deepEqual(
+    page.findings.map((row) => row.title),
+    [added],
+  );
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

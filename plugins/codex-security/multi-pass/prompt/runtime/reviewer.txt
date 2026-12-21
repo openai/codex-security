@@ -1,0 +1,3 @@
+The exact patch at candidate_patch_path is already applied to this checkout.
+Verify the solver's claims independently. Keep the checkout unchanged and
+put temporary diagnostics outside it. Record actual commands and observations.

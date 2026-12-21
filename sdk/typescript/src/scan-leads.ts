@@ -2,12 +2,16 @@ import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { DependencyAlert } from "./dependency-leads.js";
 import { dependencySourceRoots } from "./dependency-sources.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
-import { readRegularInputFileBytes } from "./prompt-files.js";
+import { indexLeadReports, type LeadReport } from "./lead-reports.js";
+import {
+  type DocumentRootSource,
+  readRegularInputFileBytes,
+} from "./prompt-files.js";
 import { resolveInputPath } from "./runtime.js";
+import { sarifLeadContext } from "./sarif-leads.js";
 import {
   DEFAULT_LEAD_WORKERS,
   DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
@@ -32,18 +36,6 @@ export const leadSourcePreview = z.object({
 });
 export type LeadSourcePreview = z.infer<typeof leadSourcePreview>;
 
-export type LeadReport = {
-  runs: {
-    result: number;
-    ruleId: string | null;
-    package?: string;
-    versions?: string[];
-  }[][];
-} & (
-  | { sha256: string }
-  | { hasScores: boolean; copies: DependencyAlert["copies"][] }
-);
-
 export type ScanLeads = NonNullable<
   Awaited<ReturnType<typeof prepareScanLeads>>
 >;
@@ -52,6 +44,28 @@ export function resolveLeadSources(sources: string[], directory: string) {
   return sources.map((source) =>
     source === "dependencies" ? source : resolveInputPath(source, directory),
   );
+}
+
+export async function readScanLeadInputs(
+  leadSources: string[],
+  repository: string | DocumentRootSource,
+) {
+  const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
+  const inputs: LeadSourcePreview[] = [];
+  const supplied = new Map<string, LeadReport & { content: Buffer }>();
+  for (const source of sources) {
+    if (source === "dependencies") {
+      inputs.push({ source });
+    } else {
+      const bytes = await readRegularInputFileBytes(source, repository);
+      const sha256 = hash("sha256", bytes);
+      const { alerts, content, runs } = activeReport(bytes);
+      inputs.push({ source, sha256, alerts });
+      if (alerts) supplied.set(sha256, { content, runs, sha256 });
+    }
+  }
+
+  return { sources, inputs, supplied, digest: inputDigest(inputs) };
 }
 
 export async function prepareScanLeads(
@@ -101,25 +115,14 @@ export async function prepareScanLeads(
       "The reviewer count must be a positive integer, including the coordinator.",
     );
 
-  const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const dependencySources = await dependencySourceRoots(
     directories,
     repository,
   );
-  const inputs: LeadSourcePreview[] = [];
-  const supplied = new Map<string, LeadReport & { content: Buffer }>();
-  for (const source of sources) {
-    if (source === "dependencies") {
-      inputs.push({ source });
-    } else {
-      const bytes = await readRegularInputFileBytes(source, repository);
-      const sha256 = hash("sha256", bytes);
-      const { alerts, content, runs } = activeReport(bytes);
-      inputs.push({ source, sha256, alerts });
-      if (alerts) supplied.set(sha256, { content, runs, sha256 });
-    }
-  }
-
+  const { sources, inputs, supplied, digest } = await readScanLeadInputs(
+    leadSources,
+    repository,
+  );
   const settings = {
     leadWorkers: leadWorkers ?? DEFAULT_LEAD_WORKERS,
     ...(dependencies && {
@@ -127,7 +130,6 @@ export async function prepareScanLeads(
         onLeadResolutionFailure ?? DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
     }),
   };
-  const digest = inputDigest(inputs);
   return {
     dependencySources,
     preview: {
@@ -179,7 +181,7 @@ async function dependencyReport(options: DependencyResolution) {
       })),
     ],
     hasScores: Boolean(scores),
-    copies: alerts.map((alert) => alert.copies),
+    matches: alerts.map(({ ids, copies }) => ({ ids, copies })),
   };
 }
 
@@ -204,7 +206,7 @@ export async function stageScanLeads(
     });
     index.set(name, report);
   }
-  return { reports: index, hasDependencies: Boolean(dependencies) };
+  return indexLeadReports(index);
 }
 
 function inputDigest(inputs: LeadSourcePreview[]) {
@@ -228,10 +230,11 @@ function activeReport(bytes: Buffer) {
       const run = record(value, "SARIF run");
       const tool = record(run["tool"], "SARIF tool");
       const driver = record(tool["driver"], "SARIF driver");
-      validateSarifRun(run, requiredText(driver["name"], "SARIF driver name"));
+      const name = requiredText(driver["name"], "SARIF driver name");
+      validateSarifRun(run, name);
       const results = optionalArray(run["results"], "SARIF results");
       const ids: LeadReport["runs"][number] = [];
-      const ruleId = resultRuleId(tool);
+      const resolveRule = resultRule(tool);
       const active = [];
       for (const [index, value] of results.entries()) {
         const result = record(value, "SARIF result");
@@ -246,7 +249,12 @@ function activeReport(bytes: Buffer) {
           continue;
         }
         // The reviewer sees filtered indexes. Preserve the input index as well.
-        ids[active.length] = { result: index, ruleId: ruleId(result) };
+        const { ruleId, descriptor } = resolveRule(result);
+        ids[active.length] = {
+          result: index,
+          ruleId,
+          context: sarifLeadContext(result, run, name, descriptor),
+        };
         active.push(result);
         alerts++;
       }
@@ -340,7 +348,7 @@ function leadReferences<T>(
   };
 }
 
-function resultRuleId(tool: Record<string, unknown>) {
+function resultRule(tool: Record<string, unknown>) {
   const components = leadReferences(
     [tool["driver"], ...optionalArray(tool["extensions"], "SARIF extensions")],
     "name",
@@ -348,7 +356,7 @@ function resultRuleId(tool: Record<string, unknown>) {
       leadReferences(
         optionalArray(component["rules"], "SARIF rules"),
         "id",
-        (rule) => text(rule["id"]),
+        (rule) => rule,
       ),
   );
   return (result: Record<string, unknown>) => {
@@ -372,13 +380,13 @@ function resultRuleId(tool: Record<string, unknown>) {
       id: rule["id"] !== undefined || indexed ? rule["id"] : result["ruleId"],
       guid: rule["guid"],
     });
-    if (descriptor === null || new Set(indexes).size > 1)
+    const parent = text((descriptor ?? rule)["id"]);
+    if ((descriptor && parent === null) || new Set(indexes).size > 1)
       throw new Error("Invalid SARIF rule reference.");
-    const parent = descriptor ?? text(rule["id"]);
     if (result["rule"] !== undefined && !id && !parent)
       throw new Error("Unresolved SARIF rule reference.");
     if (id && parent && id !== parent && !id.startsWith(parent + "/"))
       throw new Error("SARIF rule IDs disagree.");
-    return id ?? parent;
+    return { ruleId: id ?? parent, descriptor };
   };
 }

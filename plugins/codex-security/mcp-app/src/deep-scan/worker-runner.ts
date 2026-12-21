@@ -443,7 +443,6 @@ export class DeepScanWorkerRunner {
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
-          await this.archiveWorkerAttempt(artifactDir, attempt);
           if (validationStarted) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
@@ -457,6 +456,15 @@ export class DeepScanWorkerRunner {
             });
           }
         }
+        await archiveDirectory(
+          artifactDir,
+          join(
+            dirname(artifactDir),
+            "attempts",
+            `attempt-${String(attempt).padStart(2, "0")}`,
+          ),
+          !!resumableThreadId,
+        );
         await finishAttempt("failed");
         const delayMs = Math.ceil(
           this.options.retryDelaysMs[attempt - 1] *
@@ -479,17 +487,6 @@ export class DeepScanWorkerRunner {
         if (outcome !== "validated") await finishAttempt(outcome);
       }
     }
-  }
-
-  private async archiveWorkerAttempt(artifactDir: string, attempt: number) {
-    await archiveDirectory(
-      artifactDir,
-      join(
-        dirname(artifactDir),
-        "attempts",
-        `attempt-${String(attempt).padStart(2, "0")}`,
-      ),
-    );
   }
 
   private cancelAttempt(
