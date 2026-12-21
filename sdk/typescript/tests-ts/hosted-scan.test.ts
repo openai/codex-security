@@ -2084,17 +2084,18 @@ test("ordinary SDK rejects the removed hosted option instead of using local infe
   ).rejects.toThrow("Use runHostedScan with an executor");
 });
 
+const hostRequest = { id: "run", method: "run", params: {} };
+function hostOperation(run: Parameters<typeof runHostProtocol>[2]["run"]) {
+  return { label: "Scan", requestMethod: "execution.run", run };
+}
+
 test.each(["invalid", "truncated", "valid"])(
   "decodes %s UTF-8 across host writes",
   async (variant) => {
     const input = new PassThrough();
-    const output = new PassThrough();
+    const output = capture();
     const run = mock(async () => ({ status: "completed" }));
-    const finished = runHostProtocol(input, output, {
-      label: "Scan",
-      requestMethod: "execution.run",
-      run,
-    });
+    const finished = runHostProtocol(input, output.stream, hostOperation(run));
     input.write('{"jsonrpc":"2.0","id":"');
     input.write(Buffer.from([0xc3]));
     if (variant === "truncated") input.end();
@@ -2104,96 +2105,76 @@ test.each(["invalid", "truncated", "valid"])(
     }
     expect(await finished).toBe(variant === "valid" ? 0 : 2);
     expect(run).toHaveBeenCalledTimes(variant === "valid" ? 1 : 0);
-    expect(JSON.parse(output.read().toString())).toMatchObject(
+    expect(JSON.parse(output.text())).toMatchObject(
       variant === "valid" ? { id: "é" } : { error: { code: -32700 } },
     );
     input.destroy();
-    output.destroy();
   },
 );
 
 test("an already interrupted host never starts a buffered run", async () => {
   const input = new PassThrough();
-  const output = new PassThrough();
   const run = mock(async () => ({ status: "completed" }));
-  send(input, { id: "run", method: "run", params: {} });
+  send(input, hostRequest);
   const code = await runHostProtocol(
     input,
-    output,
-    { label: "Scan", requestMethod: "execution.run", run },
+    capture().stream,
+    hostOperation(run),
     AbortSignal.abort(),
   );
   expect(code).toBe(2);
   expect(run).not.toHaveBeenCalled();
   input.destroy();
-  output.destroy();
 });
 
-test("a disconnected host releases a scan that never settles", async () => {
+async function startHost(run: Parameters<typeof runHostProtocol>[2]["run"]) {
   const input = new PassThrough();
-  const output = new PassThrough();
   const started = Promise.withResolvers<AbortSignal>();
-  const finished = runHostProtocol(input, output, {
-    label: "Scan",
-    requestMethod: "execution.run",
-    async run(_params, _execute, signal) {
+  const finished = runHostProtocol(
+    input,
+    capture().stream,
+    hostOperation((params, execute, signal, progress) => {
       started.resolve(signal);
-      return new Promise<never>(() => {});
-    },
-  });
-  send(input, { id: "run", method: "run", params: {} });
-  const signal = await started.promise;
+      return run(params, execute, signal, progress);
+    }),
+  );
+  send(input, hostRequest);
+  return { input, finished, signal: await started.promise };
+}
+
+test("a disconnected host releases a scan that never settles", async () => {
+  const { input, finished, signal } = await startHost(
+    () => new Promise<never>(() => {}),
+  );
   input.end();
   expect(await finished).toBe(2);
   expect(signal.aborted).toBe(true);
-  output.destroy();
 });
 
 test("a disconnected host waits for local execution cleanup", async () => {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const started = Promise.withResolvers<void>();
   let cleaned = false;
-  const finished = runHostProtocol(input, output, {
-    label: "Scan",
-    requestMethod: "execution.run",
-    async run(_params, execute) {
-      started.resolve();
-      try {
-        await execute("worker", {});
-        return { status: "completed" };
-      } finally {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        cleaned = true;
-      }
-    },
+  const { input, finished } = await startHost(async (_params, execute) => {
+    try {
+      await execute("worker", {});
+      return { status: "completed" };
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      cleaned = true;
+    }
   });
-  send(input, { id: "run", method: "run", params: {} });
-  await started.promise;
   input.end();
   expect(await finished).toBe(2);
   expect(cleaned).toBe(true);
-  output.destroy();
 });
 
 test.each(["joined", "split"])(
   "keeps a receipt before malformed UTF-8 in %s reads",
   async (variant) => {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const started = Promise.withResolvers<void>();
     let receipt: unknown;
-    const finished = runHostProtocol(input, output, {
-      label: "Scan",
-      requestMethod: "execution.run",
-      async run(_params, execute) {
-        started.resolve();
-        receipt = await execute("worker", {});
-        return { status: "failed" };
-      },
+    const { input, finished } = await startHost(async (_params, execute) => {
+      receipt = await execute("worker", {});
+      return { status: "failed" };
     });
-    send(input, { id: "run", method: "run", params: {} });
-    await started.promise;
     const result = { status: "failed", usage: { tokens: 27 } };
     const reply = Buffer.from(
       JSON.stringify({ jsonrpc: "2.0", id: "worker", result }) + "\r\n",
@@ -2207,6 +2188,5 @@ test.each(["joined", "split"])(
     expect(await finished).toBe(2);
     expect(receipt).toEqual(result);
     input.destroy();
-    output.destroy();
   },
 );

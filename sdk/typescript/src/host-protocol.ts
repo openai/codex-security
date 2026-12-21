@@ -360,14 +360,10 @@ export async function runHostProtocol(
     // Give it the same grace period as CLI child termination, even if the
     // operation ignores cancellation or the host has stopped reading.
     if (code === 2 && activeRun) {
-      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const deadline = setTimeout(resolve, 1_000);
       try {
-        await Promise.race([
-          activeRun,
-          new Promise<void>((resolve) => {
-            deadline = setTimeout(resolve, 1_000);
-          }),
-        ]);
+        await Promise.race([activeRun, promise]);
       } finally {
         clearTimeout(deadline);
       }
