@@ -1,4 +1,6 @@
+import * as lists from "./collection-filters";
 import { replaceableFailureKinds } from "../deep-scan/types.js";
+import { remediationAction, remediationState } from "./remediation-options.ts";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
 
 type Rules = {
@@ -25,12 +27,8 @@ function inGroup<T extends object>(group: T) {
 }
 
 const setup = {
-  mode: ["diff", "standard", "deep"],
+  mode: lists.scanChoices.mode,
   "diff-target-kind": ["working_tree", "commit", "range"],
-};
-const findingFilters = {
-  severity: ["critical", "high", "medium", "low", "informational"],
-  status: ["open", "closed"],
 };
 const userContext: [string, boolean] = [
   "user-context user-context-stdin",
@@ -82,11 +80,11 @@ export const isHandoffCommand = inGroup(handoffs);
 const findingActions = {
   "set-finding-triage": longCommand(
     "occurrence-id status",
-    "close-reason note",
+    "close-reason note fixed-revision",
     {
       choices: {
-        status: ["open", "closed"],
-        "close-reason": ["already_fixed", "wont_fix", "false_positive"],
+        status: lists.findingChoices.status,
+        "close-reason": lists.findingCloseReason.options,
       },
     },
   ),
@@ -94,7 +92,7 @@ const findingActions = {
   "request-finding-remediation-action": longCommand(
     "occurrence-id request-id expected-version action action-token",
     "",
-    { choices: { action: ["apply", "verify"] } },
+    { choices: { action: remediationAction.options } },
   ),
   "claim-finding-remediation-resend": remediation,
   "mark-finding-remediation-delivered": remediation,
@@ -103,13 +101,10 @@ const findingActions = {
   "set-finding-remediation": longCommand(
     "occurrence-id request-id action-token expected-version state",
     "assigned-finding summary patch-stdin patch-path patch-digest base-revision verification-summary",
-    {
-      choices: {
-        state: ["generated", "applied", "verifying", "verified", "failed"],
-      },
-    },
+    { choices: { state: remediationState.options } },
   ),
 };
+export type FindingActionCommand = keyof typeof findingActions;
 export const isFindingAction = inGroup(findingActions);
 
 const definitions = {
@@ -186,11 +181,7 @@ const definitions = {
     "",
     "query sort scan-id target-id status mode repository prefer-worktree scan-root offset limit",
     {
-      choices: {
-        sort: ["started_desc", "started_asc", "name_desc", "name_asc"],
-        status: ["running", "complete", "failed", "canceled"],
-        mode: ["diff", "standard", "deep"],
-      },
+      choices: lists.scanChoices,
     },
   ),
   "list-unmatched-scan-pairs": command("repository", "after-scan-id force"),
@@ -232,19 +223,20 @@ const definitions = {
   "list-global-findings": command(
     "",
     "query severity status target-id repository offset limit",
-    { choices: findingFilters, exclusive: [["target-id repository", false]] },
+    {
+      choices: lists.findingChoices,
+      exclusive: [["target-id repository", false]],
+    },
   ),
   "list-repositories": command("", "query sort target-id status offset limit", {
-    choices: {
-      sort: ["updated_desc", "updated_asc", "name_desc", "name_asc"],
-      status: ["scanned", "not_scanned", "open_findings"],
-    },
+    choices: lists.repositoryChoices,
   }),
   "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
+  "get-finding": longCommand("occurrence-id"),
   "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",
-    { choices: { sort: ["severity_asc", "severity_desc"], ...findingFilters } },
+    { choices: { sort: lists.findingSort, ...lists.findingChoices } },
   ),
   "update-progress": command(
     "scan-id",
@@ -265,10 +257,13 @@ const definitions = {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },
   }),
   "complete-budget-exhausted-scan": command("scan-id cost-json", "message"),
-  "cancel-scan": longCommand("scan-id", "thread-id cost-json"),
+  "cancel-scan": longCommand(
+    "scan-id",
+    "thread-id cost-json observed-phase phase-observed-at",
+  ),
   "fail-scan": longCommand(
     "scan-id message",
-    "model-thread-id claim-token cost-json",
+    "model-thread-id claim-token cost-json observed-phase phase-observed-at",
   ),
   "preserve-scan-results": longCommand(
     "scan-id",

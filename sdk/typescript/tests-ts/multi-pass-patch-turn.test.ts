@@ -16,18 +16,25 @@ const signal = new AbortController().signal;
 const answer = String.raw`{"ratings":{"abcd":8,"ab\u0063d":6}}`;
 
 // Drive the real app-server reader with synthetic replies to the requests it sends.
-function appServer(fault?: "policy") {
+function appServer({
+  fault,
+  apiKeyConfig,
+}: { fault?: "policy"; apiKeyConfig?: object } = {}) {
   const requests = new Map<string, unknown>();
   const replies: Record<string, object> = {
     initialize: {},
-    "config/read": { config: { daybreak: true }, layers: [] },
+    "config/read": { config: apiKeyConfig ?? { daybreak: true }, layers: [] },
+    "account/login/start": {},
     "thread/start": {
       thread: { id: "judge", ephemeral: true },
       model: "fixture",
       modelProvider: "openai",
     },
     "experimentalFeature/list": {
-      data: [{ name: "cli_daybreak", enabled: true }],
+      data: [
+        { name: "cli_daybreak", enabled: true },
+        { name: "api_key_cyber_access_programs", enabled: true },
+      ],
     },
     "account/read": { account: { type: "chatgpt" } },
     "model/list": {
@@ -110,6 +117,8 @@ function appServer(fault?: "policy") {
       patchSchema: outputSchema,
       sandbox: "read-only",
       threadSource: "security_validation",
+      cyberAccessProgram: "auto",
+      ...(apiKeyConfig && { apiKey: "SYNTHETIC_KEY" }),
     });
     if (fault === "policy") expect(signal.aborted).toBe(true);
     if (result.error) throw new Error(result.error);
@@ -143,9 +152,29 @@ test("an ephemeral judge selects Daybreak per turn and captures only its own suc
   expect(reply.verifiedCalls).toBe(1);
 });
 
+test("a read-only patch judge selects Blue after API-key login", async () => {
+  const { run, requests } = appServer({ apiKeyConfig: { model: "fixture" } });
+  await runPatchTurn(run, signal, judge);
+  expect(requests.has("account/login/start")).toBe(true);
+  expect(requests.get("thread/start")).toMatchObject({ sandbox: "read-only" });
+  expect(requests.get("turn/start")).toMatchObject({
+    cyberAccessProgram: "daybreakBlue",
+  });
+});
+
+test("a read-only patch judge checks the catalog route before login", async () => {
+  const { run, requests } = appServer({
+    apiKeyConfig: { chatgpt_base_url: "https://workspace.example.test" },
+  });
+  await expect(runPatchTurn(run, signal, judge)).rejects.toThrow(
+    "trusted patch catalog route",
+  );
+  expect(requests.has("account/login/start")).toBe(false);
+});
+
 test("a terminal policy block cancels the role", async () => {
   await expect(
-    runPatchTurn(appServer("policy").run, signal, judge),
+    runPatchTurn(appServer({ fault: "policy" }).run, signal, judge),
   ).rejects.toThrow("Policy stop");
 });
 

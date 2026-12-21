@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { updateStoredFinding } from "./external-findings-local-helpers.js";
 import {
   normalizeSnykIssues,
@@ -14,6 +14,23 @@ import {
   snykTransport as transport,
   snykIssue as issue,
 } from "./support/snyk-rest-fixtures.js";
+
+test("Snyk replay cannot return a partial batch when retaining issue JSON exhausts the stack", () => {
+  const other = issue();
+  other.id = "55555555-5555-4555-8555-555555555555";
+  other.attributes.key = "second-key";
+  const report = snykRestFixture("open-source", { issues: [issue(), other] });
+  expect(normalizeSnykIssues(report).findings).toHaveLength(2);
+
+  // Simulate deeply nested native data without relying on a runtime's stack size.
+  const stringify = JSON.stringify;
+  const overflow = new RangeError("Maximum call stack size exceeded.");
+  using _bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
+    if (args[0]?.id === other.id) throw overflow;
+    return Reflect.apply(stringify, JSON, args);
+  });
+  expect(() => normalizeSnykIssues(report)).toThrow(overflow);
+});
 
 test("the Issues normalizer keeps long issue titles by default", () => {
   const row = issue();

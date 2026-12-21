@@ -39,6 +39,7 @@ export function usageCounts(usage: unknown): Tokens | undefined {
 
 const caches = ["cacheWriteInputTokens", "cachedInputTokens"] as const;
 type Cache = (typeof caches)[number];
+type ReceiptBaseline = { counts: Tokens; prefixMissing?: Cache[] };
 
 function snapshot(payload: Record<string, unknown>) {
   const usage = isRecord(payload.info)
@@ -47,11 +48,15 @@ function snapshot(payload: Record<string, unknown>) {
   if (!isRecord(usage)) return;
   const counts = usageCounts(usage);
   if (!counts) return;
+  return { counts, missing: missingCaches(usage) };
+}
+
+function missingCaches(usage: Record<string, unknown>) {
   const missing: Cache[] = [];
   if (!("cached_input_tokens" in usage)) missing.push("cachedInputTokens");
   if (!("cache_write_input_tokens" in usage || "cache_write_tokens" in usage))
     missing.push("cacheWriteInputTokens");
-  return { counts, missing };
+  return missing;
 }
 
 function baseline(previous: Tokens, counts: Tokens, missing: Cache[]) {
@@ -83,6 +88,10 @@ export class LegacyCounters {
   private current = emptyTokens();
   private completed = emptyTokens();
   private firstReplayCounter = true;
+  private receiptOnly = true;
+  private pending?: ReceiptBaseline;
+  private candidate?: ReceiptBaseline;
+  private replayed?: Tokens;
 
   constructor(private result: RolloutUsage) {}
 
@@ -90,7 +99,52 @@ export class LegacyCounters {
     this.firstReplayCounter = true;
   }
 
+  // Native thread totals can include compaction or exclude an inherited
+  // prefix. Extend the legacy baseline by individual response increments.
+  receipt(usage: Tokens, prefix?: Record<string, unknown>) {
+    if (!this.receiptOnly) return;
+    const candidate = (this.candidate ??= {
+      counts: { ...(this.pending?.counts ?? this.previous) },
+      prefixMissing: this.pending?.prefixMissing ?? this.prefixMissing,
+    });
+    if (
+      tokenFields.some(
+        (key) => !Number.isSafeInteger(candidate.counts[key] + usage[key]),
+      )
+    ) {
+      this.receiptOnly = false;
+      return;
+    }
+    addTokens(candidate.counts, usage);
+    if (prefix && uncachedInput(usage) > 0) {
+      const missing = new Set(candidate.prefixMissing);
+      for (const key of missingCaches(prefix)) missing.add(key);
+      candidate.prefixMissing = [...missing];
+    }
+  }
+
+  compacted() {
+    this.pending = undefined;
+    this.receiptOnly = false;
+  }
+
+  replayReceipt(usage: Tokens) {
+    this.replayed = usage;
+  }
+
   finishTurn(receipts?: Tokens) {
+    // Suppress a matching same-turn replay without hiding fresh increments.
+    const replay = this.replayed;
+    if (
+      replay &&
+      this.previous.totalTokens === replay.totalTokens &&
+      tokenFields.every((key) => replay[key] === this.current[key])
+    )
+      receipts ??= emptyTokens();
+    this.replayed = undefined;
+    if (this.receiptOnly && this.candidate) this.pending = this.candidate;
+    this.candidate = undefined;
+    this.receiptOnly = true;
     addTokens(this.result.tokens, receipts ?? this.current);
     if (!receipts) {
       addTokens(this.completed, this.current);
@@ -116,6 +170,37 @@ export class LegacyCounters {
     if (window === "replay" && this.firstReplayCounter) {
       this.previous = emptyTokens();
       this.firstReplayCounter = false;
+    }
+    this.receiptOnly = false;
+    // A real counter in the same turn wins in either event order. A
+    // subsequent reset may also put the counter below the inferred total.
+    const pending = this.pending;
+    this.pending = undefined;
+    if (pending) {
+      // Even an unchanged total can represent a new response after a reset.
+      const last = isRecord(payload.info)
+        ? usageCounts(payload.info.last_token_usage)
+        : undefined;
+      if (
+        counts.inputTokens - pending.counts.inputTokens >=
+          (last?.inputTokens ?? 0) &&
+        counts.outputTokens - pending.counts.outputTokens >=
+          (last?.outputTokens ?? 0) &&
+        // Inferred cache fields must fit the actual counter after a reset.
+        baseline(pending.counts, counts, missing)
+      ) {
+        this.previous = pending.counts;
+        this.prefixMissing = pending.prefixMissing;
+      } else if (
+        counts.totalTokens > this.previous.totalTokens &&
+        last?.inputTokens === counts.inputTokens &&
+        last.outputTokens === counts.outputTokens
+      ) {
+        // The entire growing counter belongs to the latest response.
+        // Subtracting the real pre-receipt counter would lose that usage.
+        this.previous = emptyTokens();
+        this.prefixMissing = undefined;
+      }
     }
     const previous = this.previous;
     const reset = counts.totalTokens < previous.totalTokens;

@@ -59,7 +59,9 @@ codex-security validate --scan SCAN_ID -c codex-security.yaml --provider tenzai 
 ```
 
 New submissions require the original checkout and source snapshot.
-`--scan latest` spans linked worktrees. Use exact IDs for retries and comparisons.
+For submissions, `--scan latest` selects the most recent completed scan in this
+worktree. With `--history` it spans linked worktrees. Use exact IDs to select a
+scan from another worktree or for retries and comparisons.
 
 ## Compare saved assessments
 
