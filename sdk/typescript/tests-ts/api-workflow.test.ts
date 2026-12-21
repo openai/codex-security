@@ -289,6 +289,7 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
     await expect(
       client.run(repository, {
         workflowId: "legacy",
+        telemetryContext: { operationId: "new-retry" },
         outputDir,
         knowledgeBasePaths: [knowledge],
       }),
@@ -348,6 +349,7 @@ test("reuses the stored workflow digest for prepared documents and relative outp
     {},
     {
       outputDir: relative(process.cwd(), scanDir),
+      telemetryContext: { operationId: "new-retry" },
       knowledgeBasePaths: [source],
       knowledgeBaseSnapshot: snapshot,
     },
