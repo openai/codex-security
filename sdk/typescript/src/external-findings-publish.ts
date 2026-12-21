@@ -1,3 +1,5 @@
+import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
+import { prepareCrowdStrikeCloudReport } from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
@@ -113,6 +115,7 @@ import {
   snapshotSourceRepositories,
   type ExternalSourceRepository,
   snapshotImportOptions,
+  sourcePositionCounter,
   validateSourceEnvelope,
   validateSourceRecords,
   cloneImportPreview,
@@ -127,6 +130,8 @@ import {
   isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,
+  scannerImportMediaType,
+  checkScannerImportMedia,
   validateExternalEvidence,
   validateExternalReport,
   validateImportReceipt,
@@ -148,6 +153,8 @@ export interface NormalizedExternalPublicationOptions {
   repository: string;
   provider: Provider;
   sourceKey: string;
+  /** Verified source repository URL for a CrowdStrike report. */
+  sourceRepositoryUrl?: string;
   /** Full Inspector project ARNs mapped to independently verified repository URLs. */
   inspectorProjectMap?: ReadonlyMap<string, string>;
 }
@@ -159,6 +166,8 @@ export interface ExternalPublicationOptions extends LocalExternalImportOptions {
 
 /** Optional transport, account, cancellation, and progress hooks. */
 export interface ExternalPublicationDependencies {
+  /** Directory FCS scanned. Defaults to the working directory for file and SDK imports. */
+  sourceCheckout?: string;
   /** Independently verified source repositories supplied by the reader. */
   sourceRepositories?: readonly ExternalSourceRepository[];
   environment?: NodeJS.ProcessEnv;
@@ -318,6 +327,8 @@ type RecordPublicationReceipts = (
 export interface WorkbenchPublication {
   checkout: string;
   findings: readonly { id: string; version: number }[];
+  /** Original IDs by projected Cloud ID, for local exclusions and receipts. */
+  localSourceIds: Map<string, string>;
   record: RecordPublicationReceipts;
 }
 
@@ -415,15 +426,16 @@ function repositorySelection(
   report: ExternalFindings,
   severities: readonly string[] | undefined,
   sourcePositions: PublicationSelection["sourcePositions"],
+  localSourceIds?: ReadonlyMap<string, string>,
 ): ExternalFindings {
   const findings = repositoryFindings(report, severities);
   if (findings.length === report.findings.length) return report;
   const excluded = [...report.excluded];
-  const skipped = new Set(excluded.map(({ position }) => position));
+  const nextPosition = sourcePositionCounter(excluded);
   function exclude(position: number, id: string | null, severity: string) {
     excluded.push({
       position,
-      source_finding_id: id,
+      source_finding_id: id && (localSourceIds?.get(id) ?? id),
       reason: `The repository publisher does not accept severity ${JSON.stringify(severity)}. A local import or an available private inbox can retain this finding.`,
     });
   }
@@ -434,15 +446,12 @@ function repositorySelection(
     const [only] = report.findings;
     const id =
       only && report.findings.length === 1 ? only.source_finding_id : null;
-    for (let row = 1; row <= report.read; row++)
-      if (!skipped.has(row)) exclude(row, id, "unknown");
+    for (let row = nextPosition(); row <= report.read; row = nextPosition())
+      exclude(row, id, "unknown");
   } else {
     const retained = new Set(findings);
-    let position = 0;
     for (const finding of report.findings) {
-      do {
-        position++;
-      } while (skipped.has(position));
+      const position = nextPosition();
       if (retained.has(finding)) continue;
       const { source_finding_id, evidence } = finding;
       for (const row of sourcePositions?.get(source_finding_id) ?? [position])
@@ -625,6 +634,10 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
+    if (format === crowdstrikeReportFormat && provider !== "crowdstrike")
+      throw new CodexSecurityError(
+        "Retained CrowdStrike evidence requires the crowdstrike provider.",
+      );
     for (const reader of localOnlyReaders)
       if (format === reader.format) requireCloudReader(reader);
     if (format === guardianSelectionFormat && provider !== "semgrep")
@@ -762,6 +775,9 @@ export async function prepareNormalizedPublication(
     dependencies,
     snapshotSourceRepositories(dependencies.sourceRepositories),
     workbench,
+    settings.provider === "crowdstrike"
+      ? settings.sourceRepositoryUrl
+      : undefined,
   );
 }
 
@@ -1119,7 +1135,8 @@ async function preparePublicationInput(
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
   const fileSource = fileSourceDeclaration(provider, declaredUrl, "cloud");
-  const record = workbench === "preview" ? undefined : workbench?.record;
+  const stored = workbench === "preview" ? undefined : workbench;
+  const record = stored?.record;
   function progress(
     phase: ExternalPublicationProgress["phase"],
     completed = 0,
@@ -1161,6 +1178,17 @@ async function preparePublicationInput(
     if (!parsed.findings.length) throw new NoPublishableFindingsError(parsed);
   }
   if (typeof supplied !== "function") checkSelection(supplied);
+  const crowdstrike =
+    provider === "crowdstrike" && typeof supplied !== "function"
+      ? await prepareCrowdStrikeCloudReport(
+          supplied.current,
+          declaredUrl,
+          readerSources,
+          stored?.checkout ?? dependencies.sourceCheckout ?? process.cwd(),
+          dependencies,
+          stored?.localSourceIds,
+        )
+      : undefined;
   progress("discovering");
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
@@ -1171,6 +1199,8 @@ async function preparePublicationInput(
     getCredentials == null
       ? await readCloudCredentials(environment, dependencies.signal)
       : snapshotCloudCredentials(await getCredentials());
+  const mediaType = scannerImportMediaType(provider);
+  let importScope: "personal" | "workspace" | undefined;
   let canStartJob = false;
   let repositorySeverities: string[] | undefined;
   const jobVersionHeader = "Codex-Security-Private-Import-Job-Version";
@@ -1194,11 +1224,11 @@ async function preparePublicationInput(
         headers: {
           Authorization: `Bearer ${credentials.access_token}`,
           "ChatGPT-Account-ID": credentials.account_id,
-          Accept: "application/json",
+          Accept: mediaType,
           ...(repositoryCatalog
             ? { [jobVersionHeader]: requestedJobVersion }
             : {}),
-          ...(body ? { "Content-Type": "application/json" } : {}),
+          ...(body ? { "Content-Type": mediaType } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
         redirect: "error",
@@ -1222,19 +1252,37 @@ async function preparePublicationInput(
       if (retryAfter) message += ` Retry-After: ${retryAfter}.`;
       throw new CloudImportError(response.status, message);
     }
+    checkScannerImportMedia(response, mediaType);
     if (repositoryCatalog) {
       const advertised = (header: string) =>
         response.headers
           .get(header)
           ?.split(",")
           .map((item) => item.trim());
-      repositorySeverities = advertised(
-        "Codex-Security-Repository-Import-Severities",
-      );
-      canStartJob =
+      const enabled =
         advertised("Codex-Security-Private-Import-Providers")?.includes(
           provider,
         ) ?? false;
+      if (mediaType !== "application/json") {
+        // Pin the route across catalog pages and the final check before writing.
+        const scope = response.headers.get("Codex-Security-Import-Scope");
+        if (
+          (scope !== "personal" && scope !== "workspace") ||
+          (importScope && scope !== importScope)
+        )
+          throw new CodexSecurityError(
+            "Cloud returned an invalid import scope for this account.",
+          );
+        if (importScope === "workspace" && enabled !== canStartJob)
+          throw new CodexSecurityError(
+            "Private import provider availability changed. Review the destination again.",
+          );
+        importScope = scope;
+      }
+      repositorySeverities = advertised(
+        "Codex-Security-Repository-Import-Severities",
+      );
+      canStartJob = enabled;
       jobApiVersion =
         response.headers.get(jobVersionHeader) === requestedJobVersion
           ? providerJobVersion
@@ -1284,7 +1332,7 @@ async function preparePublicationInput(
   const resolved = deferred ? await supplied(destination) : supplied;
   if (deferred) checkSelection(resolved);
   const report: ExternalFindings & Partial<SnykIssuesFindings> =
-    resolved.current;
+    crowdstrike?.report ?? resolved.current;
   const source = { provider, source_key: sourceKey };
   const importPrefix = provider === "sonar" ? "/v2" : "";
   const sourceReportsPath = importPrefix + sourcePath(destination);
@@ -1331,14 +1379,16 @@ async function preparePublicationInput(
       ({ repository }) => repository.reset_marker !== destination.reset_marker,
     );
   }
-  async function confirmReset() {
-    // A newer pending request may have been written while the catalog response
-    // was in flight. Confirm the reset after observing this immutable request.
+  async function confirmDestination() {
     const confirmed = await discoverDestination();
     if (
       confirmed.id !== destination.id ||
       confirmed.repo_connector_id !== destination.repo_connector_id ||
-      confirmed.reset_marker !== destination.reset_marker
+      confirmed.reset_marker !== destination.reset_marker ||
+      (importScope &&
+        catalogKey(confirmed.url) !== catalogKey(destination.url)) ||
+      (importScope === "personal" &&
+        confirmed.import_environment_id !== destination.import_environment_id)
     )
       throw new CodexSecurityError(
         "The repository changed while preparing this publication. Review the destination again.",
@@ -1438,7 +1488,8 @@ async function preparePublicationInput(
     await underPublishLock(async () => {
       const current = await readPending();
       if (current && sameSubmission(current, saved)) {
-        await confirmReset();
+        // A newer pending request may have been written during discovery.
+        await confirmDestination();
         if (record && current.receipts?.length) {
           await record(
             {
@@ -1468,8 +1519,21 @@ async function preparePublicationInput(
   const readPrivate = async () =>
     parsePrivateCheckpoint(await readOptionalFile(privatePath));
   const privateSaved = await readPrivate();
-  const usePrivateImport =
-    !saved && (canStartJob || privateSaved !== undefined);
+  if (
+    (importScope === "workspace" && saved) ||
+    (importScope === "personal" && privateSaved)
+  )
+    throw new CodexSecurityError(
+      "The saved submission belongs to a different import scope.",
+    );
+  // Only a job ID permits readback without a new file or job submission.
+  if (importScope === "workspace" && !canStartJob && !privateSaved?.jobId)
+    throw new CodexSecurityError(
+      "Private findings import is unavailable for this account or provider.",
+    );
+  const usePrivateImport = importScope
+    ? importScope === "workspace"
+    : !saved && (canStartJob || privateSaved !== undefined);
   const scopedSource = provider === "continuum" ? source : undefined;
   async function preparePrivateAttempt() {
     if (sourceKey.trim() !== sourceKey)
@@ -1631,6 +1695,13 @@ async function preparePublicationInput(
           `Finding ${JSON.stringify(id)} belongs to ${JSON.stringify(url)}, which does not match the selected Cloud repository ${JSON.stringify(destination.url)}. Verify the source repository mapping before publishing.`,
         );
     }
+    if (
+      crowdstrike &&
+      catalogKey(crowdstrike.source.url) !== catalogKey(approvedUrl)
+    )
+      throw new CodexSecurityError(
+        "CrowdStrike's source repository does not match the selected Cloud repository.",
+      );
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
     requireDestination("Declared source", fileSource);
@@ -1780,7 +1851,8 @@ async function preparePublicationInput(
     function requireAccess(value: typeof context, saved: typeof previous) {
       if (
         !value.can_read ||
-        (!saved && !canStartJob) ||
+        (!canStartJob &&
+          (!saved || (importScope === "workspace" && !saved.jobId))) ||
         (!saved?.jobId &&
           ((!saved?.fileId && !value.can_upload) ||
             !acceptsJob(value, report.format)))
@@ -1850,6 +1922,7 @@ async function preparePublicationInput(
             throw new CodexSecurityError(
               "A repository submission is pending. Review its saved request before continuing.",
             );
+          if (importScope && !active?.jobId) await confirmDestination();
           const checkpoint = active ?? {
             ...binding,
             sourceCheckpoint,
@@ -1977,6 +2050,7 @@ async function preparePublicationInput(
       parsed,
       severities,
       resolved.sourcePositions,
+      crowdstrike?.localSourceIds,
     );
     const ready = direct.findings.length;
     if (!ready) throw new NoPublishableFindingsError(direct);
@@ -2078,7 +2152,7 @@ async function preparePublicationInput(
       semgrepPartialScopeDigest: bindSemgrepScope
         ? suppliedSemgrepScopeDigest()
         : saved?.semgrepPartialScopeDigest,
-      approvedRepositoryUrl: hosted ? approvedUrl : undefined,
+      approvedRepositoryUrl: hosted || crowdstrike ? approvedUrl : undefined,
     };
     if (
       saved?.approvedRepositoryPlatform ||
@@ -2197,6 +2271,8 @@ async function preparePublicationInput(
           throw new CodexSecurityError(
             "Saved publication has more receipts than requests.",
           );
+        if (importScope && cached.length < requests.length)
+          await confirmDestination();
         const acknowledged: AcknowledgedBatch[] = [];
         let verified = 0;
         try {

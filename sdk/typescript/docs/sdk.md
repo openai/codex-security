@@ -990,6 +990,14 @@ returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
 
+For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
+`prepareExternalPublication` or `prepareNormalizedExternalPublication` to
+the directory that FCS scanned. It defaults to the current working directory.
+Cloud publication checks the files and Git remote against the report and
+destination. Saved imports use their original checkout. The standalone
+`readCrowdStrikeFindings(path, url, "cloud")` reader applies Cloud limits
+per detection. Omitting the third argument preserves local limits.
+
 In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
 on the object you reviewed. If Cloud rejects the revision, compare the current

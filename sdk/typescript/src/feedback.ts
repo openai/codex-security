@@ -3,9 +3,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
-import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { configuredCodexHome, readNativeCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { isConfigTable } from "./config.js";
+import { isTomlTable } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
@@ -38,9 +38,9 @@ export async function sendFeedback(
   const { scan, environment, includeLogs } = options;
   options.signal?.throwIfAborted();
   const codexHome = codexSecurityCredentialHome(environment);
-  const config = await readCodexHomeConfig(environment);
+  const config = await readNativeCodexHomeConfig(environment);
   const feedback = config["feedback"];
-  if (feedback !== undefined && !isConfigTable(feedback))
+  if (feedback !== undefined && !isTomlTable(feedback))
     throw new CodexSecurityError(
       "Codex feedback must be a table. Use feedback.enabled = false to disable feedback.",
     );
