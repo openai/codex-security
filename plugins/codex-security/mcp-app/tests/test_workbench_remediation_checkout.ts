@@ -9,6 +9,7 @@ import {
   rename,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,7 +17,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  legacyCheckout,
+} from "./workbench-repository-fixture.ts";
 
 const {
   remediationCheckoutSnapshot: snapshot,
@@ -212,45 +216,51 @@ for (const [folder, pattern] of [
     },
   );
 
-// The current v1 order visits a/x first. Earlier Git inventories sorted a.txt first.
-for (const [nested, current, saved] of [
-  [
-    false,
-    "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341",
-    "cfb7fe15950bd10114889f9521ad52473d47d46a4209d915fc3d8a292df2579b",
-  ],
-  [
-    true,
-    "8233072d94f84378157ec653b8ef504064919168b86dd5310997aa067457a73d",
-    "7488afbb3a916b84fd80c8745a3f14b218d3a382054da62f21c7ce624cbd394d",
-  ],
-] as const)
+// Python listed a.txt before a/x. Earlier Node snapshots visited a/x first.
+for (const nested of [false, true])
   linuxTest(
-    `saved full-path snapshots still verify for ${nested ? "nested" : "unborn"} Git repositories`,
+    `Python scans rejoin and component-ordered patches still verify for ${nested ? "nested" : "unborn"} Git repositories`,
     async (t) => {
-      const { targetPath, git, start, openDatabase } =
-        await createRepositoryHistory(t);
-      const repo = join(targetPath, "nested");
-      git("init", "-q", repo);
-      await chmod(repo, 0o700);
-      await mkdir(join(repo, "a"));
-      const file = join(repo, "a/x");
-      const sibling = join(repo, "a.txt");
-      await writeFile(file, "before\n", { mode: 0o600 });
-      await writeFile(sibling, "sibling\n", { mode: 0o600 });
+      const { file, sibling, repo, command, request, openDatabase, legacy } =
+        await legacyCheckout(t, nested);
+      const python = nested
+        ? "7488afbb3a916b84fd80c8745a3f14b218d3a382054da62f21c7ce624cbd394d"
+        : "cfb7fe15950bd10114889f9521ad52473d47d46a4209d915fc3d8a292df2579b";
       await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
       await writeFile(rawPath(repo, "ignored-\xff"), "");
-      const scanId = await start(nested ? targetPath : repo);
+      const prompt = () =>
+        command("start-prompt-only-scan", { ...request, mode: "standard" });
+      const { scanId } = (await prompt()).scan;
       const db = openDatabase();
+      const setDigest = db.prepare(
+        "UPDATE scans SET target_snapshot_digest=? WHERE id=?",
+      );
+      const prefix = "codex-security-snapshot/v1:sha256:";
+      setDigest.run(prefix + python, scanId);
+      assert.equal((await prompt()).scan.scanId, scanId);
+
+      const retained = nested ? "nested/ignored-saved" : "ignored-saved";
+      const hidden = join(repo, "ignored-saved");
+      await writeFile(hidden, "original", { mode: 0o600 });
+      const reviewed = await directoryContentDigest(
+        request.targetPath,
+        [],
+        "checkout",
+        "/usr/bin/git",
+        { retained: [retained] },
+      );
+      const applied = prefix + hash("sha256", legacy + "\0" + reviewed);
+      const verifyApplied = () =>
+        snapshot(db, scanId, undefined, applied, JSON.stringify([retained]));
+      assert.equal((await verifyApplied())?.digest, applied);
+      await writeFile(hidden, "changed");
+      await assert.rejects(verifyApplied(), /Working-tree contents changed/);
+
       const path = nested ? "nested/a/x" : "a/x";
       const attempt = await review(db, scanId, editedFile(path));
-      const prefix = "codex-security-snapshot/v1:sha256:";
-      assert.equal(attempt.base_content_digest, prefix + current);
-      attempt.base_content_digest = prefix + saved;
-      db.prepare("UPDATE scans SET target_snapshot_digest=? WHERE id=?").run(
-        attempt.base_content_digest,
-        scanId,
-      );
+      assert.equal(attempt.base_content_digest, prefix + python);
+      attempt.base_content_digest = legacy;
+      setDigest.run(attempt.base_content_digest, scanId);
       assert.equal(await prepareTargetCheck(db, scanId)?.(), true);
       await writeFile(file, "after\n");
       await attempt.check();
@@ -432,6 +442,69 @@ linuxTest(
     assert.equal(existsSync(join(targetPath, "filter.result")), false);
   },
 );
+
+linuxTest("snapshots include stale and modified Git LFS files", async (t) => {
+  const { git, targetPath, commit } = await createRepositoryHistory(t);
+  const file = join(targetPath, "asset.bin");
+  const data = Buffer.from([0, 1, 2]);
+  await writeFile(
+    file,
+    `version https://git-lfs.github.com/spec/v1\noid sha256:${hash("sha256", data)}\nsize 3\n`,
+  );
+  await writeFile(join(targetPath, "empty.bin"), "");
+  git("add", "asset.bin", "empty.bin");
+  commit("-qm", "pointer");
+  const revision = git("rev-parse", "HEAD").trim();
+  const blob = git("rev-parse", "HEAD:asset.bin").trim();
+  await writeFile(
+    join(targetPath, ".git/info/attributes"),
+    "*.bin filter=lfs -text\n",
+  );
+  git("config", "filter.lfs.clean", "git-lfs clean -- %f");
+  git("config", "filter.lfs.process", "git-lfs filter-process");
+  git("config", "filter.lfs.required", "true");
+  const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
+  const before = await digest();
+  assert.ok(before);
+  await writeFile(file, data);
+  git("update-index", "--cacheinfo", "100644", blob, "asset.bin");
+  await utimes(file, 1, 1);
+  await utimes(join(targetPath, "empty.bin"), 1, 1);
+  assert.equal(await digest(), before);
+  const refresh = checkoutGit(
+    "/usr/bin/git",
+    targetPath,
+    ["status", "--porcelain"],
+    { GIT_OPTIONAL_LOCKS: "1", NODE_OPTIONS: "--require=./must-not-load" },
+  );
+  assert.equal(refresh.status, 0);
+  assert.equal(refresh.stdout.length, 0);
+  assert.equal(await digest(), before);
+  await writeFile(file, Buffer.from([0, 1, 3]));
+  const after = await digest();
+  assert.ok(after);
+  assert.notEqual(after, before);
+
+  git("config", "filter.lfs.process", "echo called > filter.result");
+  assert.equal(await digest(), undefined);
+  assert.equal(existsSync(join(targetPath, "filter.result")), false);
+  git("config", "filter.lfs.process", "git-lfs filter-process");
+
+  const parent = join(targetPath, "..", "parent");
+  await mkdir(parent);
+  const parentGit = (...args: string[]) => git("-C", parent, ...args);
+  parentGit("init", "-q");
+  parentGit("config", "user.name", "Test");
+  parentGit("config", "user.email", "test@example.com");
+  parentGit("update-index", "--add", "--cacheinfo", "160000", revision, "sub");
+  parentGit("commit", "--no-gpg-sign", "-qm", "submodule");
+  await rename(targetPath, join(parent, "sub"));
+  const nested = () => worktreeContentDigest("/usr/bin/git", parent, ".");
+  await assert.rejects(nested(), /Dirty Git submodules/);
+  await writeFile(join(parent, "sub/asset.bin"), data);
+  await utimes(join(parent, "sub/asset.bin"), 2, 2);
+  assert.equal(await nested(), before);
+});
 
 function addedFile(name: string, line = "new") {
   return `--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${line}\n`;

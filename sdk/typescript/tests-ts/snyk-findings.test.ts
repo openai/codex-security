@@ -15,6 +15,24 @@ import {
   snykSarif,
 } from "./support/snyk-import-fixtures.js";
 
+test("Snyk readers keep the primary ID first and deduplicate repeated aliases", () => {
+  const json = snykJson();
+  const exported = snykPluginExport();
+  const sarif = snykSarif();
+  const primary = "SNYK-EXAMPLE-1";
+  const cve = "CVE-2099-0001";
+  json.vulnerabilities[0]!.identifiers.CVE.push(primary, cve);
+  exported.findings[0]!.rule.aliases.cve.push(cve, primary);
+  sarif.runs[0]!.tool.driver.rules[0]!.fullDescription.text += " " + cve;
+  for (const report of [
+    normalizeSnykJson(json),
+    normalizeSnykFindingsExport(exported),
+    normalizeSnykSarif(sarif),
+  ]) {
+    expect(report.findings[0]!.evidence.advisory_ids).toEqual([primary, cve]);
+  }
+});
+
 async function read(input: unknown) {
   await using root = await scopedTemporaryDirectory("snyk-report-");
   const path = join(root.path, "report");
