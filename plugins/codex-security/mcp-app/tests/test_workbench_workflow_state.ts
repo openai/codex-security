@@ -288,6 +288,25 @@ test("workflow review checkpoints belong to one workflow and require explicit va
   assert.deepEqual(get(), { decision: "DISTINCT" });
   save("DUPLICATE", true, "scan-validation");
   assert.deepEqual(get(), { decision: "DUPLICATE" });
+  for (const invalid of [
+    { version: "1" },
+    { source: { repository: "/repo" } },
+    { scope: { repositoryId: "repo", allRepositories: true } },
+  ]) {
+    assert.throws(
+      () =>
+        workflowReview(db, {
+          id,
+          key,
+          action: "save-review",
+          replace: true,
+          binding: { ...binding, stage: "scan-validation", ...invalid },
+          result: {},
+        }),
+      /Invalid workflow review binding/,
+    );
+    assert.deepEqual(get(), { decision: "DUPLICATE" });
+  }
 });
 
 test("concurrent scan registrations cannot replace the workflow severity rubric", async (t) => {

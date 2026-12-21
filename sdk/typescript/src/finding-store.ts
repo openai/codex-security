@@ -23,19 +23,31 @@ export const workflowSourceSchema = z.looseObject({
 });
 export type WorkflowSource = z.infer<typeof workflowSourceSchema>;
 
-export interface WorkflowReviewBinding {
-  version: number;
-  codexVersion: string;
-  source: WorkflowSource;
-  scope: Partial<FindingSearchScope>;
-  scanId?: string | null;
-  stage?: string;
-  model: string;
-  effort: string;
-  settingsDigest?: string;
-  promptDigest: string;
-  contractDigest: string;
-}
+export const workflowReviewBindingSchema = z.object({
+  version: z.int().positive(),
+  codexVersion: z.string(),
+  source: workflowSourceSchema,
+  // Scan validation has no repository scope. Older single-repository
+  // requests explicitly set allRepositories to false.
+  scope: z.union([
+    z.strictObject({
+      repositoryId: z.string().min(1).optional(),
+      allRepositories: z.literal(false).optional(),
+    }),
+    z.strictObject({
+      repositoryId: z.never().optional(),
+      allRepositories: z.literal(true),
+    }),
+  ]),
+  scanId: z.string().nullable().optional(),
+  stage: z.string().optional(),
+  model: z.string(),
+  effort: z.string(),
+  settingsDigest: z.string().optional(),
+  promptDigest: z.string(),
+  contractDigest: z.string(),
+});
+export type WorkflowReviewBinding = z.infer<typeof workflowReviewBindingSchema>;
 
 export interface FindingSourceSnapshot {
   repositoryId: string | null;

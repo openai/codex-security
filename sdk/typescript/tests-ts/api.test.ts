@@ -50,7 +50,6 @@ import {
   InvalidTargetError,
   OutputDirectoryError,
   OutputInsideProtectedRootError,
-  type RepositoryFinding,
   type ScanAuthentication,
   ScanCostLimitExceededError,
   type DeepScanProgress,
@@ -6467,20 +6466,6 @@ await import(pathToFileURL(process.argv[1]));
     expect(errors).toEqual(["onWorkerEvent"]);
   });
 
-  function openFinding(findingId: string, occurrenceId = findingId) {
-    return {
-      findingId,
-      occurrenceId,
-      targetId: "target_sha256_example",
-      scanId: "scan_example_001",
-      title: "Open finding",
-      summary: "Reported in this scan.",
-      severity: { level: "high" },
-      status: "open",
-      confirmedInLatestScan: true,
-    } satisfies RepositoryFinding;
-  }
-
   test("gives validation more than fifty reviewed findings as an artifact and returns paginated open history", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const context = join(scanDir, "artifacts", "01_context");
@@ -6496,7 +6481,7 @@ await import(pathToFileURL(process.argv[1]));
     let sealed = false;
     const targetId = "target_sha256_example";
     const scanId = "scan_example_001";
-    const current = [openFinding("first"), openFinding("second")] as const;
+    const current = [{ findingId: "first" }, { findingId: "second" }];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input): Promise<JsonObject> => {
@@ -6513,9 +6498,9 @@ await import(pathToFileURL(process.argv[1]));
               findings: [{ findingId: "closed", title: "Closed route" }],
             };
           if (!args.includes("--offset"))
-            return { findings: [current[0]], nextOffset: 3 };
+            return { findings: [current[0]!], nextOffset: 3 };
           expect(args[args.indexOf("--offset") + 1]).toBe("3");
-          return { findings: [current[1]] };
+          return { findings: [current[1]!] };
         }
         return mockWorkbench(args, input);
       },
@@ -6659,11 +6644,7 @@ await import(pathToFileURL(process.argv[1]));
             expect(progressSignal?.aborted).toBe(true);
             if (!args.includes("open"))
               return { findings: [...previous, current] };
-            return {
-              findings: saved.length
-                ? []
-                : [openFinding(current.findingId, current.occurrenceId)],
-            };
+            return { findings: saved.length ? [] : [current] };
           case "save-scan-comparison":
             expect(args).toContain(prior.scanId);
             expect(args).toContain(current.scanId);
@@ -6717,25 +6698,6 @@ await import(pathToFileURL(process.argv[1]));
       expect(matchFindings.mock.calls.length).toBe(
         failure === "matcher unavailable" ? 1 : 0,
       );
-    });
-
-    test("falls back to the current scan when a later repository page is incomplete", async () => {
-      const f = await history();
-      await using client = TestClient.withDependencies({
-        ...f.dependencies,
-        runWorkbench: async (options, args, input): Promise<JsonObject> => {
-          if (args[0] !== "list-global-findings")
-            return f.dependencies.runWorkbench(options, args, input);
-          if (args.includes("--offset"))
-            return { findings: [{ findingId: "incomplete" }] };
-          return { findings: [openFinding("first")], nextOffset: 1 };
-        },
-      });
-      const result = await f.run(client, { skipFindingMatching: true });
-      expect(result.repositoryFindings).toBeUndefined();
-      expect(
-        result.findings.findings.map(({ findingId }) => findingId),
-      ).toContain(current.findingId);
     });
 
     test("skips model matching for a bounded batch and still returns open findings", async () => {

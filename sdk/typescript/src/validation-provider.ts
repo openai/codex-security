@@ -1,4 +1,3 @@
-import type { ValidationDisposition } from "./finding-store.js";
 import { errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
 
@@ -74,7 +73,7 @@ export interface ValidationItemRecord {
 }
 
 export interface ValidationProviderAssessment {
-  disposition: ValidationDisposition;
+  disposition: "reportable" | "suppressed" | "not_applicable" | "deferred";
   report: string;
   provenance: ValidationProvenance;
   unavailable?: string;
