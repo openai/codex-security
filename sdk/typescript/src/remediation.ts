@@ -222,6 +222,8 @@ export function parseFindingVerifications(
 }
 
 function isRepositoryRelativePatchPath(value: string): boolean {
+  // A trailing separator, "." or ".." names a directory.
+  if (value.includes("\0") || /[/\\]\.{0,2}$/u.test(value)) return false;
   const posixPath = posix.normalize(value);
   const windowsPath = win32.normalize(value);
   return (

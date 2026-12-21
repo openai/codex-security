@@ -213,6 +213,9 @@ test.each([
     files: ["src/../../outside.ts"],
   },
   { status: "verified", verification: "Checked", files: ["C:outside.ts"] },
+  { status: "verified", verification: "Checked", files: ["./"] },
+  { status: "verified", verification: "Checked", files: ["src\\..\\"] },
+  { status: "verified", verification: "Checked", files: ["a\0.ts"] },
   { status: "failed", reason: "Test failed", files: ["..\\outside.ts"] },
   { status: "no_change", verification: " " },
   { status: "verified", verification: "\x1b[0m" },
@@ -241,6 +244,7 @@ test.each([
 });
 
 test.each([
+  { status: "verified", files: ["./src/a.ts"], verification: "Checked" },
   { status: "no_change", files: [], verification: "Already safe" },
   { status: "blocked", files: [], reason: "Unavailable source" },
   { status: "failed", files: ["src/guard.ts"], reason: "Test failed" },
