@@ -89,7 +89,8 @@ export function tenableSourceRepository(
   );
   if (input.report) check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
-    validateExternalEvidence(evidence, target);
+    // Cloud publication already validated each normalized finding.
+    if (target === "local") validateExternalEvidence(evidence, target);
     const claim = evidence.details?.repository?.url;
     if (claim !== undefined) check(claim);
     const data = evidence.source_data;
@@ -127,13 +128,12 @@ export async function readTenableFindings(
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = check(repository_url);
-  const ids = new Set<string>();
   const report = {
     format: tenableReportFormat,
-    repositoryUrl: repository,
+    repositoryUrl: check(repository_url),
     asset,
   };
+  const ids = new Set<string>();
   for (const finding of rows) {
     if (finding.asset_id !== asset.asset_id)
       throw new Error(
@@ -145,10 +145,6 @@ export async function readTenableFindings(
   }
   function evidence(finding: (typeof rows)[number]) {
     const severity = finding.severity.trim().toLowerCase();
-    const locations = findingLocations(
-      finding.code_file_path,
-      finding.code_line_number,
-    );
     return validateExternalEvidence(
       {
         title: finding.finding_name,
@@ -156,7 +152,10 @@ export async function readTenableFindings(
           severity === "info" ? "informational" : severity,
         ),
         description: text(finding.description),
-        locations,
+        locations: findingLocations(
+          finding.code_file_path,
+          finding.code_line_number,
+        ),
         source_data: {
           format: tenableReportFormat,
           repository_url,
