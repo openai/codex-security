@@ -495,7 +495,7 @@ async function publishScanAttempt(
   telemetry.counts.created = handoffResults.created.length;
   const unresolved = result.failed
     .map(({ findingId }) => pending.get(findingId)!)
-    .filter((item) => item.confirmed);
+    .filter((item) => item.id !== null);
   telemetry.counts.acknowledged =
     handoffResults.created.length + unresolved.length;
   telemetry.counts.failed = handoffResults.indeterminate
@@ -574,7 +574,7 @@ async function publishScanAttempt(
   }
   for (const { findingId } of result.created) {
     const acknowledgment = pending.get(findingId);
-    if (!acknowledgment?.id) continue;
+    if (!acknowledgment?.saved) continue;
     try {
       await rm(acknowledgment.file, { force: true });
     } catch (cause) {
@@ -821,9 +821,9 @@ async function resolvePublicationAssignee(
 
 type LinearAcknowledgment = {
   file: string;
+  // Null means no acknowledgment. An empty file means Linear confirmed a create without an ID.
   id: string | null;
-  confirmed?: boolean;
-  saved?: boolean;
+  saved: boolean;
 };
 
 function linearPublicationDirectory(environment: NodeJS.ProcessEnv) {
@@ -856,12 +856,7 @@ async function linearAcknowledgments(
       throw new CodexSecurityError(
         `Linear acknowledged finding ${findingId} without a usable issue ID. Reconcile ${file} with Linear before retrying.`,
       );
-    pending.set(findingId, {
-      file,
-      id,
-      confirmed: id !== null,
-      saved: id !== null,
-    });
+    pending.set(findingId, { file, id, saved: id !== null });
   }
   return pending;
 }
@@ -903,7 +898,6 @@ async function publishLinearApiIssues(
           | { issueIdentifier: string; url: string }
           | { error: string; possibleMutation?: true };
         const acknowledgment = pending.get(issue.findingId)!;
-        let mutationSucceeded = acknowledgment.id !== null;
         try {
           let result;
           if (acknowledgment.id !== null) {
@@ -915,30 +909,27 @@ async function publishLinearApiIssues(
               ...content,
               ...(assigneeId === undefined ? {} : { assigneeId }),
             });
-            mutationSucceeded = response.success;
-            if (!mutationSucceeded)
+            if (!response.success)
               throw new CodexSecurityError("Linear did not create an issue.");
-            acknowledgment.confirmed = true;
-            // Accessing response.issue starts a separate network request.
-            if (response.issueId != null) {
-              acknowledgment.id = response.issueId;
-              await writePrivateFile(
-                acknowledgment.file,
-                acknowledgment.id,
-                "create",
+            // Accessing response.issue starts a separate request. A restart
+            // must not create a second issue, even if the response omitted its ID.
+            acknowledgment.id = response.issueId ?? "";
+            await writePrivateFile(
+              acknowledgment.file,
+              acknowledgment.id,
+              "create",
+            );
+            acknowledgment.saved = true;
+            if (acknowledgment.id && !regexes.guid.test(acknowledgment.id))
+              throw new CodexSecurityError(
+                "Linear returned an invalid issue ID.",
               );
-              acknowledgment.saved = true;
-              if (!regexes.guid.test(acknowledgment.id))
-                throw new CodexSecurityError(
-                  "Linear returned an invalid issue ID.",
-                );
-            }
             result = await response.issue;
           }
           if (!result)
             throw new CodexSecurityError("Linear did not create an issue.");
           if (
-            acknowledgment.id !== null &&
+            acknowledgment.id &&
             result.id?.toLowerCase() !== acknowledgment.id.toLowerCase()
           )
             throw new CodexSecurityError(
@@ -946,12 +937,12 @@ async function publishLinearApiIssues(
             );
           outcome = { issueIdentifier: result.identifier, url: result.url };
         } catch (error) {
+          const mutationSucceeded = acknowledgment.id !== null;
           if (mutationSucceeded && !acknowledgment.saved) {
             // If the ID write failed, try to leave a reconciliation marker so
             // a transient disk failure cannot silently trigger another create.
             try {
               await writePrivateFile(acknowledgment.file, "", "create");
-              acknowledgment.saved = acknowledgment.id === null;
             } catch (cause) {
               error = new Error(
                 `${errorMessage(error)}. ${errorMessage(cause)}`,
