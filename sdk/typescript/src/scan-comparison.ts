@@ -54,6 +54,7 @@ import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
+  privateLaunchProfile,
   type ProviderProfile,
   providerPreflightCommand,
   workspacePolicyConfig,
@@ -771,8 +772,16 @@ export async function withReadOnlyCodex<T>(
           { environment, headerEnvironment: hostAuth ? source : undefined },
         )
       : undefined;
-  const profile = options.nativeProfile ?? ownProfile;
+  const providerProfile = options.nativeProfile ?? ownProfile;
+  let privateProfile: ProviderProfile | undefined;
   try {
+    const catalogConfig = { ...codexOptions.config };
+    privateProfile = await privateLaunchProfile(
+      configuredCodexHome(environment),
+      codexOptions.config,
+      providerProfile,
+    );
+    const profile = privateProfile ?? providerProfile;
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
       configOverrides.push(...(profile.configOverrides ?? []));
@@ -836,7 +845,7 @@ export async function withReadOnlyCodex<T>(
           ...(projectKey && { CODEX_API_KEY: projectKey }),
         },
         config: {
-          ...codexOptions.config,
+          ...catalogConfig,
           responses_api_metadata: requestContext.metadata,
           ...(isRecord(providers) ? { model_providers: providers } : {}),
         },
@@ -856,7 +865,7 @@ export async function withReadOnlyCodex<T>(
           );
     return await useClient(codex);
   } finally {
-    await ownProfile?.cleanup();
+    await Promise.all([privateProfile?.cleanup(), ownProfile?.cleanup()]);
   }
 }
 

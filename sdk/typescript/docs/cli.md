@@ -1649,19 +1649,24 @@ severity classification, and owner suggestions work from text. They disable
 `view_image` for those turns. Fresh and resumed Deep Scan discovery workers
 keep the scan's own tool settings.
 
-When a worker needs shell assignments, telemetry exporter tables or endpoint
-URLs with user information, a query or a fragment, Deep Scan combines them
-with the selected provider profile in a temporary file in `CODEX_HOME`
-(default `~/.codex`). This keeps those settings out of worker and preflight
-arguments. The file has mode `0600` on Unix. On Windows, Deep Scan uses
-Windows PowerShell to restrict access to the owner, SYSTEM and administrators
-and verifies the permissions before writing.
+When a parent or worker needs shell assignments, telemetry exporter tables, or
+an `openai_base_url` or `chatgpt_base_url` with user information, a query or a
+fragment, Deep Scan combines them with the selected provider profile in a
+temporary file in `CODEX_HOME` (default `~/.codex`). This keeps those settings
+out of native parent, worker and preflight arguments. The file has mode `0600`
+on Unix. On Windows, Deep Scan uses Windows PowerShell to restrict access to
+the owner, SYSTEM and administrators and verifies the permissions before
+writing.
 
-Deep Scan removes the file when Codex reports that the thread has started, or
-when the worker exits or fails to launch. If the coordinator stops abruptly
-during startup, a `codex_security_worker_<UUID>.config.toml` file containing
-credentials can remain. Once all scans using that home have stopped, delete
-any leftover files with that exact naming pattern. Keep other profile files.
+Worker copies are removed at thread startup or exit. Parent copies are removed
+after the scan, including any follow-up turn. An abrupt stop can leave credentials
+in `codex_security_parent_<UUID>.config.toml` or
+`codex_security_worker_<UUID>.config.toml`. Once all scans using that home have
+stopped, delete leftover files with those exact patterns. Keep other profiles.
+
+With a stored login and a private base URL, automatic program selection uses a
+local model catalog if available. Otherwise it warns and requests Standard.
+Use a named profile to keep private values out of your own CLI invocation.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing

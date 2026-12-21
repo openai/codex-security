@@ -642,6 +642,26 @@ describe("semantic scan comparison", () => {
     expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
   });
 
+  test("comparison keeps private endpoint settings out of preflight and turn arguments", async () => {
+    const home = await temporaryDirectory();
+    const model = captureModel(home);
+    const endpoint = "http://127.0.0.1:1/v1?token=synthetic-secret";
+    await matchScanFindingsInternal(
+      pair,
+      comparisonOptions(
+        home,
+        { openai_base_url: endpoint },
+        { OPENAI_API_KEY: "key" },
+      ),
+      { surface: "cli" },
+    );
+    const { profile, privateConfig } = await model.turn();
+    expect(privateConfig?.["openai_base_url"]).toBe(endpoint);
+    expect(existsSync(profile!)).toBe(false);
+    for (const { args } of model.launches)
+      expect(args.join(" ")).not.toContain("synthetic-secret");
+  });
+
   test("component planning and matching use the scan provider over an ambient selection", async () => {
     const home = await temporaryDirectory();
     const repo = await temporaryDirectory();
