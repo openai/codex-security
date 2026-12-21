@@ -75,7 +75,7 @@ const catalogSettings = [
 
 function pickSettings(
   source: JsonValue | undefined,
-  keys: string[],
+  keys: readonly string[],
 ): JsonObject {
   if (!isRecord(source)) return {};
   return Object.fromEntries(
@@ -91,7 +91,7 @@ export function scanRoutingFeatures(features: JsonValue | undefined) {
 }
 
 export function configuredDaybreakFeatures(features: JsonValue | undefined) {
-  return pickSettings(features, [...DAYBREAK_FEATURES]);
+  return pickSettings(features, DAYBREAK_FEATURES);
 }
 
 // Keep the original order of literal dotted flags and tables. A native profile
@@ -204,18 +204,21 @@ export async function skillAccessProgram(
   const features = asRecord(config["features"]);
   const enabled = (name: string) =>
     features?.[name] === false ? false : flags.get(name);
-  if (account === "apiKey")
-    requireApiKeyForwarding(enabled("api_key_cyber_access_programs"));
-  if (config["daybreak"] === false || enabled("cli_daybreak") === false)
-    return "standard" as const;
+  if (requiresStandard(account, config, enabled)) return "standard" as const;
   return catalogProgram(String(config["model"]), request, warn, "skill");
 }
 
-function requireApiKeyForwarding(enabled: unknown) {
-  if (enabled !== true)
+// The API key must forward the selected program even when the operator opts out.
+function requiresStandard(
+  account: unknown,
+  config: Record<string, unknown>,
+  enabled: (name: string) => unknown,
+) {
+  if (account === "apiKey" && enabled("api_key_cyber_access_programs") !== true)
     throw new ConfigurationError(
       "Cannot request Standard or Daybreak Blue with API-key Cyber access program forwarding disabled. Enable features.api_key_cyber_access_programs to avoid an implicit server default.",
     );
+  return config["daybreak"] === false || enabled("cli_daybreak") === false;
 }
 
 // Finish selection here when possible. Otherwise return only the settings needed
@@ -258,10 +261,9 @@ async function readWorkspaceCatalog(
       !policy["allowedLoginMethods"].includes("api")
     )
       return { program: undefined };
-    requireApiKeyForwarding(enabled("api_key_cyber_access_programs"));
   } else if (accountType !== "chatgpt") return { program: undefined };
 
-  if (settings["daybreak"] === false || enabled("cli_daybreak") === false)
+  if (requiresStandard(accountType, settings, enabled))
     return { program: "standard" as const };
   if (typeof settings["model"] === "string") model = settings["model"];
   if (!apiKey && !masked)
