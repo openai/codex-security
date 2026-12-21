@@ -2287,8 +2287,11 @@ target. Recreating a checkout at the same path does not restore its identity.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
-source and campaign checkout. Inventory uses an external ripgrep executable or
-the copy shipped with the selected Codex installation.
+source and campaign checkout. If Git resolves a CSV entry `project` to
+`project.git`, the campaign excludes tools in `project.git`. For linked
+worktrees, tool selection excludes the worktree and its shared Git storage.
+Inventory uses an external ripgrep executable or the copy shipped with the
+selected Codex installation.
 
 On POSIX, campaign processes and script-based inventory tools search readable
 tool directories. Launchers must be readable so their shebang interpreters can
@@ -2360,6 +2363,12 @@ Stop a stalled supervisor before retrying. After a crash, its lease can take
 up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
 they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
 that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
+
+If recovery reports an unrecognized `.lock`, stop all supervisors that share
+the campaign, including those on other hosts. Inspect the lock without following
+links. If you can confirm it is abandoned, move the entire `.lock` entry aside
+to preserve its contents and retry with `--recover`. If ownership is unclear,
+leave it in place and contact the campaign owner.
 
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
