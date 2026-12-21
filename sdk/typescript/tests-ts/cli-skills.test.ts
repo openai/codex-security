@@ -1636,12 +1636,16 @@ process.stdout.write(JSON.stringify({
     };
   }
 
-  function readTurn(events: unknown[]) {
+  function readTurn(
+    events: unknown[],
+    onCoordinatorAnswer?: (answer: string) => Promise<string | undefined>,
+  ) {
     return readSkillCommandOutput(Readable.from([jsonLines(events)]), {
       threadSource: "security_validation",
       cyberAccessProgram: "standard",
       prompt: "Validate the finding",
       input: new PassThrough(),
+      ...(onCoordinatorAnswer && { onCoordinatorAnswer }),
     });
   }
 
@@ -1691,21 +1695,42 @@ process.stdout.write(JSON.stringify({
     },
   );
 
-  test("an early turn notification must agree with the start reply", async () => {
-    const started = {
-      method: "turn/started",
-      params: { threadId, turn: { id: turnId } },
-    };
-    const early = [threadReply, started, item("Early answer")];
-    expect(await readTurn([...early, turnReply, completed()])).toEqual({
-      completed: true,
-      message: "Early answer",
-    });
-    const other = { id: 3, result: { turn: { id: "other" } } };
-    expect(await readTurn([...early, other])).toMatchObject({
-      completed: false,
-      error: expect.stringContaining("turn"),
-    });
+  const early = [
+    threadReply,
+    { method: "turn/started", params: { threadId, turn: { id: turnId } } },
+    item("Early answer"),
+  ];
+
+  test.each(["completion", "reply"])(
+    "review requires matching turn IDs with %s first",
+    async (first) => {
+      const review = mock(async (_answer: string) => undefined);
+      function respond(reply: unknown) {
+        const last =
+          first === "completion" ? [completed(), reply] : [reply, completed()];
+        return readTurn([...early, ...last], review);
+      }
+      const other = { id: 3, result: { turn: { id: "other" } } };
+      const result = await respond(other);
+      expect(review).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned an invalid turn reply.",
+      });
+      expect(await respond(turnReply)).toEqual({
+        completed: true,
+        message: "Early answer",
+      });
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(review).toHaveBeenCalledWith("Early answer");
+    },
+  );
+
+  test("an unconfirmed completion cannot submit an answer", async () => {
+    const review = mock(async () => undefined);
+    const result = await readTurn([...early, completed()], review);
+    expect(review).not.toHaveBeenCalled();
+    expect(result).toEqual({ completed: false });
   });
 
   test("only string agent messages can be final answers", async () => {

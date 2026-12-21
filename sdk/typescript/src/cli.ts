@@ -13264,6 +13264,8 @@ export async function readSkillCommandOutput(
   let error: string | undefined;
   let threadId: string | undefined;
   let turnId: string | undefined;
+  // A turn/started notification can precede its turn/start reply.
+  let provisional: { complete?: () => void } | undefined;
   let completed = false;
   let sandboxUnavailable = false;
   let accountDiagnostic: string | undefined;
@@ -13313,8 +13315,11 @@ export async function readSkillCommandOutput(
       daybreakRequest = { id, resolve, reject };
       sendRequest(id, method, params);
     });
-  function fail(message: string) {
-    error = message;
+  function fail(detail: string) {
+    connectionClosed = true;
+    completed = false;
+    message = undefined;
+    error = detail;
     appServer?.input.end();
   }
   const selected = appServer?.cyberAccessProgram;
@@ -13565,9 +13570,6 @@ export async function readSkillCommandOutput(
           configureThread(value);
         } else if (value["id"] === 2) {
           if (threadId !== undefined) {
-            connectionClosed = true;
-            completed = false;
-            message = undefined;
             fail("Codex returned a duplicate thread reply.");
             continue;
           }
@@ -13654,27 +13656,39 @@ export async function readSkillCommandOutput(
           }
           turnId = id;
           if (recovery) recovery.turnId = turnId;
+          const complete = provisional?.complete;
+          provisional = undefined;
+          complete?.();
         }
       } else if (value["method"] === "turn/started" && ownThread) {
         const id = appServerTurnId(params);
         if (turnId === undefined && id !== undefined) {
+          provisional = {};
           turnId = id;
           if (recovery) recovery.turnId = turnId;
         }
       } else if (value["method"] === "turn/completed" && ownThread) {
         const turn = asRecord(params?.["turn"]);
         if (!turnId || turn?.["id"] !== turnId) continue;
-        if (patchSchema) notify(() => appServer.onEvent?.(value));
-        completed = turn["status"] === "completed";
-        if (!completed) {
-          const detail = asRecord(turn["error"])?.["message"];
-          error =
-            typeof detail === "string"
-              ? detail
-              : "Codex did not complete the patch.";
-        }
-        finishTurn();
-      } else if (value["method"] === "item/completed" && ownTurn) {
+        const complete = () => {
+          if (patchSchema) notify(() => appServer.onEvent?.(value));
+          completed = turn["status"] === "completed";
+          if (!completed) {
+            const detail = asRecord(turn["error"])?.["message"];
+            error =
+              typeof detail === "string"
+                ? detail
+                : "Codex did not complete the patch.";
+          }
+          finishTurn();
+        };
+        if (provisional) provisional.complete ??= complete;
+        else complete();
+      } else if (
+        value["method"] === "item/completed" &&
+        ownTurn &&
+        !provisional?.complete
+      ) {
         const item = asRecord(params?.["item"]);
         if (item?.["type"] === "agentMessage" && item["phase"] !== "commentary")
           message = typeof item["text"] === "string" ? item["text"] : undefined;
@@ -13706,6 +13720,7 @@ export async function readSkillCommandOutput(
     }
   }
   connectionClosed = true;
+  if (provisional) message = undefined;
   coordinator?.close();
   await settling;
   if (callbackFailure) throw callbackFailure.cause;
