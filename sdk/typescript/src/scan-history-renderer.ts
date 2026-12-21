@@ -28,6 +28,9 @@ const historyFindings = z.array(findingView);
 const progress = z.looseObject({
   status: z.string(),
   coverage: record.nullish(),
+  lastObservedPhase: z
+    .object({ phase: z.string(), observedAt: z.string() })
+    .optional(),
 });
 const savedScope = z.object({
   mode: z.string(),
@@ -506,8 +509,14 @@ export function renderScanHistory(
         }
       }
     } else {
+      const observation = result.progress.lastObservedPhase;
+      if (observation)
+        field(
+          "LAST REPORTED PHASE",
+          clean(observation.phase) + separator + clean(observation.observedAt),
+        );
       const parts = [];
-      if (worklistRows != null)
+      if (worklistRows && closedRows != null)
         parts.push(`${clean(closedRows)} of ${clean(worklistRows)} reviewed`);
       if (filesTotal != null) parts.push(quantity(filesTotal, "file"));
       if (parts.length) field("REVIEW", parts.join(separator));

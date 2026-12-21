@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -20,27 +21,13 @@ import {
 } from "./scan-summary";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 
-type Filters = {
-  limit?: number;
-  offset?: number;
-  query?: string;
-  status?: string;
-  targetId?: string;
-};
-export type GlobalFindings = Filters & {
+export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
   identifiers?: string[];
-  severity?: string;
   repository?: string;
 };
-export type RepositoryList = Filters & { sort?: string };
+export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "informational",
-];
+export const severityOrder: readonly string[] = lists.findingChoices.severity;
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
@@ -52,15 +39,6 @@ function readIndex<T>(
     requireSupportedHistory(database);
     return read(database, databaseDecoder(database));
   });
-}
-
-export function validPage({ limit = 20, offset = 0 }: Filters) {
-  return (
-    Number.isSafeInteger(limit) &&
-    limit > 0 &&
-    Number.isSafeInteger(offset) &&
-    offset >= 0
-  );
 }
 
 function matches(query: string, ...fields: (string | null)[]) {
@@ -101,11 +79,9 @@ export async function listGlobalFindings(
   emitPage?: (page: unknown) => void,
 ) {
   if (
-    !validPage(request) ||
-    (request.severity !== undefined &&
-      !severityOrder.includes(request.severity)) ||
-    (request.status !== undefined &&
-      !["closed", "open"].includes(request.status)) ||
+    !lists.pagination.validate(request) ||
+    !lists.globalFindings.severity.validate(request.severity) ||
+    !lists.globalFindings.status.validate(request.status) ||
     (request.repository !== undefined &&
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
@@ -328,13 +304,9 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
 export async function listRepositories(path: string, request: RepositoryList) {
   const { sort, offset = 0, limit = offset ? 20 : undefined, status } = request;
   if (
-    !validPage(request) ||
-    (sort !== undefined &&
-      !["updated_asc", "updated_desc", "name_asc", "name_desc"].includes(
-        sort,
-      )) ||
-    (status !== undefined &&
-      !["scanned", "not_scanned", "open_findings"].includes(status))
+    !lists.pagination.validate(request) ||
+    !lists.repositories.sort.validate(sort) ||
+    !lists.repositories.status.validate(status)
   )
     throw new Error("Invalid repository filters or pagination.");
   function page(all: Repository[]) {

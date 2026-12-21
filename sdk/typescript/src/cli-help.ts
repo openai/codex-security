@@ -24,7 +24,7 @@ const COMMAND_GROUPS = {
 const SCAN_GROUPS = {
   "Scope (at most one: --path, --diff, --working-tree)":
     "path diff head working-tree base",
-  Configuration: "config mode knowledge-base dry-run",
+  Configuration: "config mode chaining knowledge-base dry-run",
   "Dependencies and leads (local scans)":
     "include-dependencies dependency-source dependency-workers leads lead-workers on-lead-resolution-failure",
   "Model and authentication": "auth model effort provider",
@@ -293,7 +293,14 @@ export function formatCliHelp(
     } else if (title === "Commands:") {
       const rows = parseRows(lines);
       if (command) table("Commands", rows);
-      else table("Other commands", rows, COMMAND_GROUPS);
+      else {
+        // The standalone launcher handles this command outside the scan router.
+        rows.push({
+          label: "optimize-container",
+          description: "Test replacement container images with Docker.",
+        });
+        table("Other commands", rows, COMMAND_GROUPS);
+      }
     } else if (title === "Options:") {
       const options = parseRows(lines)
         .filter(

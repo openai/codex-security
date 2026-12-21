@@ -1,8 +1,14 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { lfsSnapshot } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
+import {
+  configuredDaybreakFeatures,
+  resolveScanCyberAccessProgram,
+  skillAccessProgram,
+} from "./scan-cyber-access.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
@@ -13,6 +19,7 @@ import {
 } from "./cli-signals.js";
 import {
   appServerCyberAccessProgram,
+  daybreakAccountType,
   preferredPatchModel,
 } from "./cli-daybreak.js";
 import type {
@@ -35,7 +42,12 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
-import { isNonEmptyString, notify, parseJson } from "./value.js";
+import {
+  isNonEmptyString,
+  notify,
+  parseJson,
+  unwrapJsonFence,
+} from "./value.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -425,6 +437,7 @@ import {
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
+  appServerTurnId,
   executablePathForSpawn,
   environmentWithGit,
   expandHome,
@@ -472,7 +485,7 @@ import {
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard, wrapActivity } from "./scan-dashboard.js";
-import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import { fitCell, fitLine } from "./terminal-columns.js";
 import {
   TerminalErrorListener,
   type TerminalStream,
@@ -505,6 +518,7 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
@@ -633,7 +647,10 @@ const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
-type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
+type SkillAccessProgram = "auto" | ScanOptions["cyberAccessProgram"];
+type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
+  patchAccess?: SkillAccessProgram;
+};
 const VALIDATION_INPUT_EXAMPLES =
   'Use cs validate CVE-2019-10744 or cs validate --package npm:lodash "Untrusted input reaches defaultsDeep".';
 const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
@@ -689,7 +706,7 @@ const SCAN_MODEL_OPTIONS = {
   ).shape,
   provider: PROVIDER_OPTION,
 };
-const positiveInteger = z.number().int().positive();
+const positiveInteger = z.int().positive();
 
 const ARCHIVE_EXISTING_OPTION = optInFlag(
   "Archive existing results; requires --output-dir.",
@@ -700,6 +717,12 @@ const VERBOSE_OPTION = optInFlag(
 const SHOW_COST_OPTION = optInFlag(
   "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
+const EXECUTION_FLAGS = new Set([
+  "--dry-run",
+  "--mock",
+  "--external-sandbox",
+  "--create-pr",
+]);
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
 );
@@ -763,7 +786,7 @@ function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
   return commandOptions({
-    scan: `${verb} open findings from a saved scan ID or the latest completed scan.`,
+    scan: `${verb} open findings from a saved scan ID or latest (most recent completed scan in this worktree).`,
     severity: FailureSeveritySchema.optional().describe(
       `${verb} saved findings at or above LEVEL.`,
     ),
@@ -818,9 +841,9 @@ function publicationDestination(
       "--linear-assignee requires --linear-api-key or CODEX_SECURITY_LINEAR_API_KEY.",
     );
   }
-  const teamId =
-    options.linearTeam?.trim() ||
-    environment["CODEX_SECURITY_LINEAR_TEAM"]?.trim();
+  const teamId = (
+    options.linearTeam ?? environment["CODEX_SECURITY_LINEAR_TEAM"]
+  )?.trim();
   if (!teamId) {
     throw new CodexSecurityError(
       "--linear-team or CODEX_SECURITY_LINEAR_TEAM is required.",
@@ -879,19 +902,6 @@ function publicationScanAge(timestamp: string, now: number): string {
   return "just now";
 }
 
-function fitProgressLine(line: string, width: number): string {
-  const plain = stripVTControlCharacters(line);
-  let ellipsisIndex = 0;
-  let used = 0;
-  for (const { index, segment } of graphemes.segment(plain)) {
-    used += stringWidth(segment);
-    if (used > width)
-      return width > 0 ? `${plain.slice(0, ellipsisIndex)}…` : "";
-    if (used < width) ellipsisIndex = index + segment.length;
-  }
-  return line;
-}
-
 function publicationIssueUrl(value: string | undefined): string | undefined {
   if (
     value === undefined ||
@@ -936,9 +946,8 @@ function importedPackageAdvisory({
   function advisoryId(value: unknown) {
     const id = typeof value === "string" ? value.trim() : "";
     if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
-    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
-      return id.toUpperCase();
-    return id;
+    const cve = id.toUpperCase();
+    return cveIdSchema.validate(cve) ? cve : id;
   }
 
   const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
@@ -974,9 +983,7 @@ function renderImportedFindings(
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
       if (message && message !== evidence.title)
-        lines.push(
-          fitProgressLine(`  Message: ${diagnosticValue(message)}`, width),
-        );
+        lines.push(fitLine(`  Message: ${diagnosticValue(message)}`, width));
     }
     const scanner = evidence.details?.scanner_origin?.trim();
     if (scanner && scanner.toLowerCase() !== provider.toLowerCase())
@@ -1196,10 +1203,7 @@ function publicationProgress(
   function write(message: string, compact = false) {
     const sanitized = diagnosticValue(message);
     const visible = compact
-      ? fitProgressLine(
-          sanitized,
-          Math.max(24, Math.min(stream.columns ?? 120, 160)),
-        )
+      ? fitLine(sanitized, Math.max(24, Math.min(stream.columns ?? 120, 160)))
       : sanitized;
     stream.write(`${visible}\n`);
   }
@@ -1667,10 +1671,11 @@ const scanPreflightOutput = z.looseObject({
   repository: z.string(),
   target: resolvedTargetSchema,
   mode: ScanSettingsSchema.shape.mode.unwrap(),
+  chaining: ScanSettingsSchema.shape.chaining,
   model: z.string(),
   reasoningEffort: z.string(),
   modelProvider: z.string().optional(),
-  configuredParentSessionThreadLimit: z.number().int().positive().optional(),
+  configuredParentSessionThreadLimit: z.int().positive().optional(),
   outputDir: z.string().nullable(),
   stateDirectory: z.string().optional(),
   archiveDir: z.string().optional(),
@@ -1713,7 +1718,6 @@ function scanOutputSchema(
   return z
     .union([
       z
-        .number()
         .int()
         .nonnegative()
         .describe("Token count for the rendered scan output."),
@@ -1758,12 +1762,17 @@ interface SkillAppServer {
   readonly patchRole?: PatchRole["role"];
   readonly prompt: string;
   readonly threadSource: SkillThreadSource;
-  readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
+  readonly onAutomaticPatchModel?: (
+    model: string,
+    reason: string,
+    program?: ScanOptions["cyberAccessProgram"],
+  ) => void;
   readonly linkedEvidence?: DependencyCoordinatorEvents;
   readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
   readonly sandbox?: "read-only" | "workspace-write";
   readonly externalSandbox?: boolean;
-  readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  readonly cyberAccessProgram?: SkillAccessProgram;
+  readonly onAccessWarning?: (message: string) => void;
   readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
 }
 
@@ -1774,6 +1783,7 @@ interface SkillCommandOutput {
   readonly directory?: string;
   readonly auth?: ScanAuthMode;
   readonly modelProvider?: string;
+  readonly autoValidationModel?: string;
   readonly codexOverrides?: JsonObject;
   readonly stackTarget?: string;
   readonly readOnly?: boolean;
@@ -1818,7 +1828,7 @@ interface SkillRunOptions {
   readonly auth?: ScanAuthMode;
   scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
-  cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  cyberAccessProgram?: SkillAccessProgram;
   safetyIdentifier?: string;
   directory?: string;
   findings?: readonly (Finding | string)[];
@@ -2585,6 +2595,65 @@ async function runCodexSkillProcess(
               : ["--config", `${key}=${inlineToml(authConfig[key])}`],
           ),
         ];
+      }
+      // Validation may switch homes or ignore user config. Use the same
+      // operator-selected catalog for discovery, investigation, and review.
+      const openAi = (provider ?? "openai") === "openai";
+      const file = ambientConfig["model_catalog_json"];
+      const catalog =
+        openAi &&
+        (output.autoValidationModel || output.appServer?.linkedEvidence) &&
+        typeof file === "string"
+          ? resolve(
+              configuredCodexHome(processEnvironment),
+              expandHome(file, processEnvironment),
+            )
+          : null;
+      if (catalog)
+        args = [
+          ...args,
+          "--config",
+          `model_catalog_json=${inlineToml(catalog)}`,
+        ];
+      // Ephemeral validation uses exec, so discover the program before launch,
+      // with the selected identity and without loading checkout settings.
+      if (output.autoValidationModel && openAi) {
+        const config = resolved.config;
+        const features = configuredDaybreakFeatures(config["features"]);
+        const program = await resolveScanCyberAccessProgram({
+          command,
+          cwd: NEUTRAL_CODEX_CWD,
+          environment: definedEnvironment(selected),
+          config: {
+            model_provider: "openai",
+            analytics: config["analytics"] ?? null,
+            responses_api_metadata: output.requestMetadata ?? {},
+            daybreak: config["daybreak"] ?? null,
+            features,
+            model_catalog_json: catalog,
+          },
+          model: output.autoValidationModel,
+          workflow: "skill",
+          signal: output.signal ?? new AbortController().signal,
+          onWarning: (message) =>
+            writeOptionalDiagnostic(output.stderr, message + "\n"),
+        });
+        if (program)
+          args = ["exec", "--cyber-access-program", program, ...args.slice(1)];
+        // Investigations already forward these gates. Plain exec ignores the user file.
+        if (!output.investigationServers)
+          args = [
+            ...args,
+            ...Object.entries(features).flatMap(([key, value]) => [
+              "--config",
+              `features.${key}=${inlineToml(value)}`,
+            ]),
+          ];
+        if (
+          config["daybreak"] === true &&
+          resolved.overrides["daybreak"] === undefined
+        )
+          args = [...args, "--config", "daybreak=true"];
       }
       if (
         output.appServer === undefined &&
@@ -3584,13 +3653,11 @@ export async function main(
         .optional()
         .describe("Triage status (defaults to open for repository views)."),
       offset: z
-        .number()
         .int()
         .nonnegative()
         .optional()
         .describe("Number of findings to skip."),
       limit: z
-        .number()
         .int()
         .positive()
         .optional()
@@ -4313,7 +4380,7 @@ export async function main(
       workflowId:
         "Resume the named local scan, custom publication, and dedupe workflow.",
       scan: repeatedValue("--scan").describe(
-        "Saved scan ID, unique prefix, or latest; Linear and custom accept one scan.",
+        "Saved scan ID, unique prefix, or latest in this worktree. Linear and custom accept one scan.",
       ),
       scanDir: repeatedValue("--scan-dir").describe(
         "Repeat to select multiple scan directories where supported; use the positional argument for one.",
@@ -4328,7 +4395,7 @@ export async function main(
         )
         .describe("Publish to linear or custom (required)."),
       findingsUrl: optionValue("--findings-url")
-        .url()
+        .check(z.url())
         .optional()
         .describe(
           "Findings API base URL; required with --to custom (for example http://localhost:3000).",
@@ -4539,7 +4606,11 @@ export async function main(
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
             selectedScans.push(
-              await resolveCompletedScan(requestedId, scanDependencies),
+              await resolveCompletedScan(
+                requestedId,
+                scanDependencies,
+                "worktree",
+              ),
             );
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
@@ -5156,8 +5227,11 @@ export async function main(
             };
             const selected =
               options.provider === undefined
-                ? await withScannerInput(report, async () =>
-                    prepare(await detectScannerProvider(report, signal)),
+                ? await withScannerInput(
+                    report,
+                    async () =>
+                      prepare(await detectScannerProvider(report, signal)),
+                    signal,
                   )
                 : await prepare(options.provider);
             if (selected.to === "local") {
@@ -5757,7 +5831,7 @@ export async function main(
           ref: z.string(),
           product: z.enum(SEMGREP_PLATFORM_PRODUCTS),
           repositoryAliases: z.array(z.string()),
-          findingCount: z.number().int().nonnegative(),
+          findingCount: z.int().nonnegative(),
           findings: z.array(
             z.string().describe("JSON text of a native Semgrep finding."),
           ),
@@ -6269,6 +6343,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         leads: optionalRepeatedValue("--leads").describe(
           "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
         ),
@@ -6788,7 +6863,6 @@ export async function main(
           "Search all repositories instead of only the saved scan's repository.",
         ),
         findingsUrl: z
-          .string()
           .url()
           .optional()
           .describe("Findings API base URL for service-backed deduplication."),
@@ -6965,6 +7039,7 @@ export async function main(
         knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
           "Read shared security docs for every component.",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         scanPromptFile: "Append instructions from FILE to every scan.",
         postScanPromptFile: POST_SCAN_PROMPT_OPTION,
         ...modelOptions("Model for planning and component scans.").shape,
@@ -7270,6 +7345,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "Default scan mode for repositories without a CSV mode.",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         scanPromptFile: "Append instructions from FILE to every scan.",
         validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
           "Replace final validation with FILE for every standard scan.",
@@ -7355,7 +7431,7 @@ export async function main(
             outputDir = settings.outputDir;
           }
           const scanOptionsByMode =
-            project === undefined
+            project === undefined && settings.chaining === undefined
               ? undefined
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
@@ -7743,7 +7819,7 @@ export async function main(
         package:
           "Check a package such as npm:lodash against published advisories or one supplied description.",
         config: PROJECT_CONFIG_OPTION,
-        scan: "Select a completed scan by ID or latest. Submissions use open findings.",
+        scan: "Select a completed scan by ID or latest. Submissions use open findings and limit latest to this worktree.",
         provider:
           "Choose continuum or tenzai for this saved scan. Overrides scan.validation.provider.",
         history: optInFlag(
@@ -7912,7 +7988,7 @@ export async function main(
             );
           const cve =
             positionals.length === 1 &&
-            cveIdSchema.safeParse(positionals[0]!.trim().toUpperCase()).success;
+            cveIdSchema.validate(positionals[0]!.trim().toUpperCase());
           if (options.package && cve)
             throw new CodexSecurityError(
               `Cannot combine a CVE ID with --package. ${VALIDATION_INPUT_EXAMPLES}`,
@@ -7986,18 +8062,8 @@ export async function main(
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
             const inputs = [];
-            for (const value of positionals) {
-              const input = await readValidationInput(value, cwd);
-              if (
-                !input.fromFile &&
-                !value.startsWith("text:") &&
-                /\.json$/iu.test(value)
-              )
-                throw new CodexSecurityError(
-                  `Could not find findings file ${diagnosticValue(value)}. Use text:VALUE for literal text.`,
-                );
-              inputs.push(input);
-            }
+            for (const value of positionals)
+              inputs.push(await readValidationInput(value, cwd));
             const context = await readValidationContext(cwd, options);
             return await runInvestigation(
               investigationContext("validate", options.auth),
@@ -8118,7 +8184,7 @@ export async function main(
       destructive: false,
       args: z.object({
         findings: findingArguments.describe(
-          "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+          "Finding text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID.",
         ),
       }),
       options: z.object({
@@ -8127,7 +8193,9 @@ export async function main(
         ),
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
-        ...MODEL_OPTIONS.shape,
+        ...modelOptions(
+          `Model to use (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}). On OpenAI, prefer Daybreak Blue when available. Use --codex daybreak=false for Standard.`,
+        ).shape,
         ...remediationInputOptions("Verify").shape,
         codex: SKILL_CONFIG_OPTIONS.shape.codex,
       }),
@@ -8259,6 +8327,7 @@ export async function main(
                     directory: repository,
                     findings,
                     auth: options.auth,
+                    cyberAccessProgram: "auto",
                     verificationIds: batchIds,
                     signal: controller?.signal,
                     verificationMode: options.verificationMode,
@@ -8356,7 +8425,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Pass saved IDs separately from text and files. Use text:VALUE for text resembling a path or ID. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -8387,7 +8456,7 @@ export async function main(
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}.`,
+          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8512,6 +8581,11 @@ export async function main(
             imports.length === 0
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
+          // Standard patch pins the first automatic selection for the whole batch.
+          const patchConfiguration = {
+            ...options,
+            patchAccess: "auto" as const,
+          };
           if (options.mode === "multi-pass") {
             const controller = new AbortController();
             const removeSignals = listenForAbort(dependencies, controller);
@@ -8529,7 +8603,7 @@ export async function main(
               await runMultiPassPatches(
                 findings,
                 {
-                  ...options,
+                  ...patchConfiguration,
                   repository,
                   environment,
                   signal: controller.signal,
@@ -8554,8 +8628,6 @@ export async function main(
               removeSignals();
             }
           }
-          // Standard patch pins the first automatic selection for the whole batch.
-          const patchConfiguration: SkillConfiguration = { ...options };
           const publication =
             options.createPr && (!selected || selected.findings.length > 0)
               ? await prepareSavedPatchPublication(repository, dependencies)
@@ -9159,7 +9231,7 @@ export async function main(
         ),
       }),
       output: z.object({
-        reports: z.number().int(),
+        reports: z.int(),
         output: z.string(),
         warnings: z.array(z.string()).optional(),
       }),
@@ -9385,6 +9457,7 @@ export async function main(
     }
     let lastPositionalIndex = -1;
     let packageSeen = false;
+    const scalarValues = new Map<string, string>();
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -9398,36 +9471,65 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
+      const spacedBoolean =
+        equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "");
       if (commandPath === "validate" && canonicalOption === "--package") {
         if (packageSeen)
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
         packageSeen = true;
       }
+      const positiveOption = canonicalOption.replace(/^--no-/, "--");
+      const name = cliOptionName(positiveOption);
+      const field =
+        optionFields && Object.hasOwn(optionFields, name)
+          ? unwrapOption(optionFields[name])
+          : undefined;
+      const negated = positiveOption !== canonicalOption;
+      const isBoolean = field instanceof z.ZodBoolean;
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
-        const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        const name = option
-          .slice(2)
-          .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        if (
-          optionFields &&
-          Object.hasOwn(optionFields, name) &&
-          isBooleanOption(optionFields[name])
-        ) {
+        if (!negated && isBoolean) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
       }
       if (
+        field &&
+        (command === "publish" ||
+          commandPath === "import sonar" ||
+          positiveOption === "--scan" ||
+          EXECUTION_FLAGS.has(positiveOption))
+      ) {
+        if (negated && !isBoolean)
+          return `${positiveOption} cannot be negated.`;
+        if (!(field instanceof z.ZodArray)) {
+          const supplied =
+            equals >= 0
+              ? value.slice(equals + 1)
+              : isBoolean
+                ? String(!negated)
+                : argv[index + 1];
+          const previous = scalarValues.get(positiveOption);
+          if (previous !== undefined && previous !== supplied)
+            return `Conflicting values for ${positiveOption}.`;
+          if (supplied !== undefined)
+            scalarValues.set(positiveOption, supplied);
+        }
+      }
+      if (
         command === "feedback" &&
-        canonicalOption === "--include-logs" &&
-        equals < 0 &&
-        ["true", "false"].includes(argv[index + 1] ?? "")
+        ["--include-logs", "--no-include-logs"].includes(canonicalOption) &&
+        spacedBoolean
       ) {
         return "Use --include-logs to attach logs, or --include-logs=false or --no-include-logs to omit them.";
+      }
+      if (spacedBoolean) {
+        const flag = canonicalOption.replace(/^--no-/, "--");
+        if (EXECUTION_FLAGS.has(flag))
+          return `Use ${flag}, ${flag}=true, or ${flag}=false. A separate boolean would be treated as an input.`;
       }
       if (equals >= 0 || !valueOptions.has(canonicalOption)) continue;
       const next = argv[index + 1];
@@ -10114,6 +10216,12 @@ function parseFrameworkArguments(
   };
 }
 
+function cliOptionName(flag: string): string {
+  return flag
+    .slice(2)
+    .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
 function cliOptionFlag(key: string): string {
   return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
@@ -10136,11 +10244,11 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
   return tokens;
 }
 
-function isBooleanOption(field: unknown): boolean {
+function unwrapOption(field: unknown): unknown {
   while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
     field = field.unwrap();
   }
-  return field instanceof z.ZodBoolean;
+  return field;
 }
 
 function prepareCliCommands(
@@ -10172,7 +10280,7 @@ function prepareCliCommands(
       command.options = options.meta({ required: input.required ?? [] });
     }
     for (const [name, field] of Object.entries(options.shape)) {
-      if (isBooleanOption(field)) continue;
+      if (unwrapOption(field) instanceof z.ZodBoolean) continue;
       valueOptions.add(cliOptionFlag(name));
       const alias = command.alias?.[name];
       if (alias !== undefined) valueOptions.add(`-${alias}`);
@@ -10292,13 +10400,18 @@ async function readValidationInput(input: string, directory: string) {
     literal === undefined && input.trim() && !isWindowsNetworkPath(input)
       ? await readFindingFile(input, directory)
       : undefined;
+  const json = literal === undefined && /\.json$/iu.test(input);
+  if (json && file === undefined)
+    throw new CodexSecurityError(
+      `Could not find findings file ${diagnosticValue(input)}. Use text:VALUE for literal text.`,
+    );
   const contents = file?.contents ?? literal ?? input;
   if (!contents.trim())
     throw new CodexSecurityError("Finding or issue inputs must not be empty.");
   return {
     contents,
     path: file?.path,
-    json: file !== undefined && /\.json$/iu.test(input),
+    json,
     fromFile: file !== undefined,
   };
 }
@@ -10377,8 +10490,7 @@ function resolveRemediationInputs(
     );
   }
   const savedFindings =
-    scan !== undefined ||
-    (positionals.length > 0 && positionals.every(isFindingIdentifier));
+    scan !== undefined || positionals.some(isFindingIdentifier);
   if (savedFindings && linear) {
     throw new CodexSecurityError(
       "Saved findings cannot be combined with Linear issues or projects.",
@@ -10464,6 +10576,7 @@ async function selectSavedOccurrences(
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
+      purpose === "history" ? "repository" : "worktree",
       "No saved scan was found for this repository.",
     );
 
@@ -10492,7 +10605,9 @@ async function selectSavedOccurrences(
       if (!remaining.size) break;
     }
     if (remaining.size > 0) {
-      throw new CodexSecurityError("The requested open finding was not found.");
+      throw new CodexSecurityError(
+        `No open finding matched ${[...remaining].join(", ")}.`,
+      );
     }
     const [owner] = scanIds;
     if (scanIds.size !== 1 || typeof owner !== "string") {
@@ -10582,11 +10697,15 @@ async function selectSavedOccurrences(
         (finding.findingId && requested.has(finding.findingId))) &&
       (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
-  for (const finding of purpose === "validation" ? selected : findings) {
+  for (const finding of selected) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
     if (finding.findingId) requested.delete(finding.findingId);
   }
+  if (requested.size && !purpose)
+    throw new CodexSecurityError(
+      `Cannot select ${[...requested].join(", ")}. Each requested ID must match an open finding in the selected scan and meet any severity threshold.`,
+    );
   if (requested.size)
     throw new CodexSecurityError(
       purpose === "validation"
@@ -11256,9 +11375,8 @@ async function parsePatchRiskReport(
     );
   }
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const value = parseJson(() => unwrapJsonFence(receipt));
   const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
@@ -11439,7 +11557,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
     dependencies: local,
     // A private index alone still consults checkout filters, even during
     // write-tree. Only share the object store with the caller's repository.
-    async privateGit(repository: string) {
+    async privateGit(repository: string, autocrlf: string) {
       const format = await dependencies.runRepositoryCommand(
         "git",
         ["rev-parse", "--show-object-format"],
@@ -11463,7 +11581,9 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
         GIT_WORK_TREE: repository,
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_COUNT: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.autocrlf",
+        GIT_CONFIG_VALUE_0: autocrlf,
         GIT_CONFIG_PARAMETERS: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_ALLOW_PROTOCOL: "",
@@ -11557,6 +11677,7 @@ async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
   privateGit?: NodeJS.ProcessEnv,
+  localInputs?: { present: boolean },
 ): Promise<string> {
   const sourcePathspecs = [
     "--",
@@ -11609,14 +11730,34 @@ async function snapshotPatchTree(
           undefined,
           false,
         );
-        await worktree(["add", "--update", ...sourcePathspecs]);
+        const { refreshTrackedPatchFiles } =
+          await import("./multi-pass/patch.js");
+        await refreshTrackedPatchFiles(worktree, sourcePathspecs.slice(1));
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
       } else await run(["add", "--all", ...sourcePathspecs]);
-      return worktree(["write-tree"]);
+      const tree = await worktree(["write-tree"]);
+      if (!localInputs || localInputs.present) return tree;
+
+      // Use the snapshot index so staging cannot hide local helpers.
+      const ignored = await run([
+        "ls-files",
+        "-oiz",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+      ]);
+      if (ignored) localInputs.present = true;
+      else {
+        const { hasPopulatedSubmodule } =
+          await import("./multi-pass/workspace.js");
+        const entries = await run(["ls-tree", "-rdz", tree]);
+        localInputs.present = await hasPopulatedSubmodule(repository, entries);
+      }
+      return tree;
     },
     privateGit,
   );
@@ -11668,6 +11809,13 @@ async function runFindingPatches(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
+  const reviewed: { finding: Finding; patch: FindingPatch; tree: string }[] =
+    [];
+  // A turn can rely on a local helper that a later turn removes. Remember
+  // omitted inputs seen at the start or after any turn, even on equal trees.
+  const localInputs = { present: false };
+  const snapshot = () =>
+    snapshotPatchTree(repository, dependencies, undefined, localInputs);
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
@@ -11684,7 +11832,10 @@ async function runFindingPatches(
     let status: number;
     let changes: Set<string> | { before: string; after: string };
     try {
-      const base = await snapshotPatchState(repository, dependencies);
+      const base =
+        publication && !reviewed.length
+          ? await snapshot()
+          : await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11708,10 +11859,7 @@ async function runFindingPatches(
       );
       if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
-        changes = {
-          before: base,
-          after: await snapshotPatchTree(repository, dependencies),
-        };
+        changes = { before: base, after: await snapshot() };
       } else {
         // Compare against this turn only, including both sides of a rename.
         const { files } = await capturePatchChanges(
@@ -11800,9 +11948,117 @@ async function runFindingPatches(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
     patches.push(patch);
+    if (!(changes instanceof Set))
+      reviewed.push({ finding, patch, tree: changes.after });
   }
   if (patches.some(({ status }) => status === "failed")) return 2;
-  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
+  if (patches.some(({ status }) => status === "blocked")) return 1;
+  if (!publication?.hasChanges) return 0;
+  // A later edit or an omitted local change can invalidate a verdict
+  // even when the finding's own files have not changed.
+  const affected = localInputs.present
+    ? reviewed
+    : reviewed.filter(({ tree }) => tree !== publication.tree);
+  if (!affected.length) return 0;
+
+  return verifySavedPatchTree(
+    affected,
+    repository,
+    publication.tree,
+    configuration,
+    options,
+    stderr,
+    dependencies,
+  );
+}
+
+async function verifySavedPatchTree(
+  affected: { finding: Finding; patch: FindingPatch }[],
+  repository: string,
+  tree: string,
+  configuration: SkillConfiguration,
+  options: SkillRunOptions,
+  stderr: Writable,
+  dependencies: CliDependencies,
+) {
+  const controller = new AbortController();
+  const removeSignals = listenForAbort(dependencies, controller);
+  const { signal } = controller;
+  let exit = 0;
+  function invalidate(patch: FindingPatch, reason: string) {
+    patch.status = "failed";
+    delete patch.verification;
+    patch.reason = reason;
+  }
+  try {
+    stderr.write(
+      `Rechecking ${formatItemCount(affected.length, "finding")} on the tree to publish.\n`,
+    );
+    const batches = await verificationBatches(
+      affected.map(({ finding }) => finding),
+      await bundledPluginRoot(),
+      options.verificationMode,
+    );
+    async function verify(directory: string) {
+      const results: FindingVerification[] = [];
+      for (const findings of batches) {
+        const ids = findings.map(({ occurrenceId }) => occurrenceId);
+        const response = captureOutput();
+        exit = await runSkill(
+          "verify-fix",
+          [],
+          configuration,
+          response.stream,
+          stderr,
+          dependencies,
+          {
+            ...options,
+            directory,
+            findings,
+            verificationIds: ids,
+            signal,
+            findingInstructions: undefined,
+          },
+        );
+        if (exit !== 0)
+          throw new CodexSecurityError(
+            `Final verification exited with status ${exit}.`,
+          );
+        results.push(...parseFindingVerifications(response.text(), ids));
+      }
+      return results;
+    }
+    const { withFinalPatch } = await import("./multi-pass/patch.js");
+    const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
+    // Leave gitlinks uninitialized as in a fresh clone. Standard patches
+    // may update them, so copying local dependency contents would be unsafe.
+    const submodules = await snapshotSubmodules(repository, "", signal);
+    const source = { repository, signal, submodules };
+    const results = await withPatchIndex(repository, dependencies, (git) =>
+      withFinalPatch(source, tree, git, dependencies.environment, verify),
+    );
+    signal.throwIfAborted();
+    for (const [index, { patch }] of affected.entries()) {
+      const { status, evidence } = results[index]!;
+      if (status === "fixed") patch.verification = evidence;
+      else {
+        const reason = `Final verification (${status}): ${evidence}`;
+        invalidate(patch, reason);
+        stderr.write(
+          `${safePatchText(patch.occurrenceId)}: ${safePatchText(reason)}\n`,
+        );
+        exit = 2;
+      }
+    }
+    return exit;
+  } catch (error) {
+    const reason = `Could not verify the tree to publish. ${errorMessage(error)}`;
+    for (const { patch } of affected) invalidate(patch, reason);
+    stderr.write(`${safePatchText(reason)}\n`);
+    return interruptedExitCode(signal) ?? (isInterruptedExit(exit) ? exit : 2);
+  } finally {
+    removeSignals();
+  }
 }
 
 function captureOutput() {
@@ -12105,6 +12361,9 @@ async function executeDependencyAgent(
   // Pass only the selected provider to host authentication. Its credentials
   // belong in the private Codex home, never in a child process argument.
   const { model_providers: definitions, ...publicSettings } = overrides;
+  const accessFeatures = configuredDaybreakFeatures(nativeFeatures);
+  if (request.cyberAccessProgram)
+    accessFeatures["api_key_cyber_access_programs"] ??= true;
   const selectedDefinition =
     provider &&
     isJsonObject(definitions) &&
@@ -12140,12 +12399,7 @@ async function executeDependencyAgent(
       multi_agent: false,
       multi_agent_v2: request.coordinator === true,
       ...(request.coordinator && { multi_agent_v2_dynamic_tools: true }),
-      ...(request.cyberAccessProgram && {
-        api_key_cyber_access_programs:
-          (isJsonObject(nativeFeatures)
-            ? nativeFeatures["api_key_cyber_access_programs"]
-            : undefined) ?? true,
-      }),
+      ...accessFeatures,
     },
     ...(request.coordinator && {
       agents: {
@@ -12195,11 +12449,16 @@ async function executeDependencyAgent(
     {
       command,
       directory: request.directory,
+      autoValidationModel:
+        !linkedEvidence && !request.cyberAccessProgram
+          ? model.model
+          : undefined,
       signal: request.signal,
       auth,
       modelProvider: provider,
       codexOverrides: {
         ...publicSettings,
+        features: accessFeatures,
         ...(provider &&
           selectedDefinition !== undefined && {
             model_providers: { [provider]: selectedDefinition },
@@ -12214,7 +12473,9 @@ async function executeDependencyAgent(
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          cyberAccessProgram: request.cyberAccessProgram,
+          cyberAccessProgram: request.cyberAccessProgram ?? "auto",
+          onAccessWarning: (message) =>
+            writeOptionalDiagnostic(stderr, message + "\n"),
         },
       }),
       ...(request.stackTarget && { stackTarget: request.stackTarget }),
@@ -12323,7 +12584,9 @@ async function prepareMultiPassRuntime(
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
     serviceTier: effective["service_tier"],
-    daybreak: effective["daybreak"],
+    daybreak:
+      effective["daybreak"] ??
+      (provider === "openai" ? options.patchAccess : undefined),
     features: effective["features"],
   });
 
@@ -12432,11 +12695,33 @@ async function runMultiPassPatches(
     environment,
   );
 
+  const config = (args: string[], trim = true) =>
+    dependencies.runRepositoryCommand("git", args, repository, { trim });
+  const newline = await config([
+    "config",
+    "--type=bool-or-str",
+    "--default=false",
+    "core.autocrlf",
+  ]);
+  const privateGit = await snapshots.privateGit(repository, newline);
+  const autocrlf = newline === "false" ? undefined : newline;
+  // Local batches keep full LFS assets. Compare pointers only against HEAD.
+  const snapshotOptions =
+    options.createPr || (findings.length === 1 && options.allowNoPatch)
+      ? lfsSnapshot.options(await config(lfsSnapshot.query, false))
+      : [];
+
   // Use the same objects as the isolated checkouts. Once git apply starts,
   // finish reading back the edit before honoring cancellation.
   const local: CliDependencies = {
     ...dependencies,
     runRepositoryCommand(command, args, cwd, opts) {
+      if (
+        opts?.environment?.["GIT_DIR"] === privateGit.GIT_DIR &&
+        args[0] === "add" &&
+        args[1] === "--update"
+      )
+        args = [...snapshotOptions, ...args];
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
         // Even a temporary index can trigger post-index-change and fsmonitor.
@@ -12445,7 +12730,6 @@ async function runMultiPassPatches(
       });
     },
   };
-  const privateGit = await snapshots.privateGit(repository);
   const publication = options.createPr
     ? await prepareSavedPatchPublication(
         repository,
@@ -12464,12 +12748,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const accepted: {
-    index: number;
-    id: string;
-    files: string[];
-    description: string;
-  }[] = [];
+  const descriptions = new Map<number, string>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -12488,14 +12767,19 @@ async function runMultiPassPatches(
       findings.length,
     );
     const supplied = options.supplied?.[i];
-    const identifier =
-      typeof finding === "string" ? supplied!.id : finding.occurrenceId;
     progress.startPatch(finding, i, supplied?.label);
-    const repair = (
+    const repair = async (
       commit: string,
       submodules: MultiPassPatchInput["submodules"],
-    ) =>
-      runMultiPassWorker(
+    ) => {
+      if (publication)
+        await requireCleanSubmodules(
+          repository,
+          submodules.paths,
+          publication.parent,
+          signal,
+        );
+      return runMultiPassWorker(
         {
           repository,
           signal,
@@ -12505,6 +12789,7 @@ async function runMultiPassPatches(
           allowNoPatch: options.allowNoPatch,
           maxRounds,
           snapshotObjects: snapshots.directory,
+          autocrlf,
           finding: hasValidationAssessment(finding)
             ? issue
             : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
@@ -12515,6 +12800,7 @@ async function runMultiPassPatches(
         environment,
         runTurn,
       );
+    };
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
     try {
@@ -12581,16 +12867,14 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    accepted.push({
-      index: i,
-      id: identifier,
-      files: changed,
-      description: [
+    descriptions.set(
+      i,
+      [
         `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
         candidate.output.pr_desc_md,
         `Final score ${rating.score}/10.`,
       ].join("\n\n"),
-    });
+    );
     patches.push({
       ...id,
       status: result.status,
@@ -12626,12 +12910,13 @@ async function runMultiPassPatches(
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(
       "NO_PATCH_APPLIED",
-      accepted.length
+      base
         ? "No multi-pass changes remain in the final tree."
         : "No multi-pass patch was applied.",
     );
   }
-  if (publication && publication.tree !== head) {
+  const excludesEdits = publication !== undefined && publication.tree !== head;
+  if (excludesEdits) {
     files = await patchTreePaths(
       repository,
       local,
@@ -12643,14 +12928,15 @@ async function runMultiPassPatches(
   if (findings.length > 1)
     stderr.write(`Patch applied. Files changed: ${files.length}.\n`);
 
-  // A later patch can undo a guard even if its file still differs from
-  // the base. Recheck only findings whose accepted paths were touched again.
-  const later = new Set<string>();
-  const affected: typeof accepted = [];
-  for (const step of [...accepted].reverse()) {
-    if (step.files.some((file) => later.has(file))) affected.unshift(step);
-    for (const file of step.files) later.add(file);
-  }
+  // A later patch can undo an earlier fix by changing a shared helper.
+  // Publication can also omit local changes any verdict depended on.
+  const lastEdit = patches.findLastIndex(
+    (patch) => patch["status"] === "accepted",
+  );
+  const affected = [...findings.entries()].filter(
+    ([i]) =>
+      (excludesEdits || i < lastEdit) && patches[i]!["status"] !== "failed",
+  );
   if (affected.length) {
     const tree = publication?.tree ?? head;
     const submodules = finalSubmodules;
@@ -12661,25 +12947,26 @@ async function runMultiPassPatches(
           signal,
           submodules,
           snapshotObjects: snapshots.directory,
+          autocrlf,
         },
         tree,
         git,
         environment,
         async (directory) => {
-          for (const step of affected) {
-            const { id, index } = step;
+          for (const [index, finding] of affected) {
+            const id =
+              typeof finding === "string"
+                ? options.supplied![index]!.id
+                : finding.occurrenceId;
             signal.throwIfAborted();
             stderr.write(
               `Rechecking ${safePatchText(id)} against the final tree.\n`,
             );
-            const verification = await verifyFinal(
-              directory,
-              id,
-              findings[index]!,
-            );
+            const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            step.description = verification.evidence;
+            if (descriptions.has(index))
+              descriptions.set(index, verification.evidence);
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -12717,7 +13004,7 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      accepted.map((step) => step.description).join("\n\n---\n\n"),
+      [...descriptions.values()].join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -12977,6 +13264,7 @@ async function runSkill(
       {
         onFailure: options.onFailure,
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
+        autoValidationModel: validate ? model : undefined,
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         telemetryMode: patchMode,
         requestMetadata: requestContext.metadata,
@@ -12996,10 +13284,16 @@ async function runSkill(
                 threadSource,
                 patchSchema: patchRole?.outputSchema,
                 patchRole: patchRole?.role,
+                cyberAccessProgram:
+                  options.cyberAccessProgram ?? configuration.patchAccess,
+                onAccessWarning: (message: string) =>
+                  stderr.write(`${safePatchText(message)}\n`),
                 onAutomaticPatchModel:
                   patch && !readOnlyReview && overrides["model"] === undefined
-                    ? (selected, reason) => {
+                    ? (selected, reason, program) => {
                         configuration.model = selected;
+                        if (configuration.patchAccess && program)
+                          configuration.patchAccess = program;
                         const message = `Patch model: ${selected} (${reasoningEffort}) · ${reason}.`;
                         if (options.patchProgress)
                           options.patchProgress.note(message);
@@ -13010,9 +13304,6 @@ async function runSkill(
                       }
                     : undefined,
                 ...(options.externalSandbox ? { externalSandbox: true } : {}),
-                ...(options.cyberAccessProgram === undefined
-                  ? {}
-                  : { cyberAccessProgram: options.cyberAccessProgram }),
                 ...(readOnlyReview ? { sandbox: "read-only" as const } : {}),
                 ...(options.onEvent === undefined
                   ? {}
@@ -13032,7 +13323,7 @@ async function runSkill(
 
 // Validate effective routes before account or catalog requests, even when
 // a project disables Daybreak.
-function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
+function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
   const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
   const routes = {
     "model_providers.openai.model_catalog_url": provider?.["model_catalog_url"],
@@ -13089,6 +13380,18 @@ function repositoryMcpOverrides(layers: unknown[]) {
   return { conflict, overrides: { mcp_servers: Object.fromEntries(entries) } };
 }
 
+// Keep thread history and status for investigation recovery.
+const appServerThreadReply = z.object({
+  thread: z.looseObject({
+    id: z.string().min(1),
+    ephemeral: z.boolean().optional(),
+  }),
+  activePermissionProfile: z.object({ id: z.string() }).nullish(),
+  model: optionalText,
+  modelProvider: optionalText,
+  sandbox: z.unknown().refine(isConfigTable).optional(),
+});
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: SkillAppServer & {
@@ -13112,12 +13415,15 @@ export async function readSkillCommandOutput(
   let error: string | undefined;
   let threadId: string | undefined;
   let turnId: string | undefined;
+  // A turn/started notification can precede its turn/start reply.
+  let provisional: { complete?: () => void } | undefined;
   let completed = false;
   let sandboxUnavailable = false;
   let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
-  let model: string;
-  let provider: string;
+  let layers: unknown;
+  let model: string | undefined;
+  let provider: string | undefined;
   let daybreakRequestId = 0;
   let daybreakRequest:
     | {
@@ -13135,8 +13441,10 @@ export async function readSkillCommandOutput(
   const sendRequest = appServerRequests<JsonObject>(send);
   const patch =
     appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const requested = appServer?.cyberAccessProgram;
+  const checkCatalog = patch || requested === "auto";
   const login = (apiKey: string) =>
-    sendRequest(patch ? "patch-login" : "login", "account/login/start", {
+    sendRequest(checkCatalog ? "patch-login" : "login", "account/login/start", {
       type: "apiKey",
       apiKey,
     });
@@ -13161,20 +13469,23 @@ export async function readSkillCommandOutput(
       daybreakRequest = { id, resolve, reject };
       sendRequest(id, method, params);
     });
-  function fail(message: string) {
-    error = message;
+  function fail(detail: string) {
+    connectionClosed = true;
+    completed = false;
+    message = undefined;
+    error = detail;
     appServer?.input.end();
   }
-  const selected = appServer?.cyberAccessProgram;
-  const explicitProgram =
-    selected === "daybreak_blue"
-      ? "daybreakBlue"
-      : selected === "daybreak_red"
-        ? "daybreakRed"
-        : selected;
+  let selected = requested === "auto" ? undefined : requested;
+  function selectedProgram() {
+    if (selected === "daybreak_blue") return "daybreakBlue";
+    if (selected === "daybreak_red") return "daybreakRed";
+    return selected;
+  }
   let patchChoice: Awaited<ReturnType<typeof preferredPatchModel>> | undefined;
   const startTurn = (prompt = appServer!.prompt): void => {
     if (connectionClosed) return;
+    const explicitProgram = selectedProgram();
     const program =
       explicitProgram === undefined
         ? appServerCyberAccessProgram(
@@ -13189,8 +13500,12 @@ export async function readSkillCommandOutput(
     void program.then(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
-        if (patchChoice)
-          appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
+        if (patchChoice && model !== undefined)
+          appServer?.onAutomaticPatchModel?.(
+            model,
+            patchChoice.reason,
+            selected,
+          );
         if (recovery) recovery.sent = true;
         sendRequest(3, "turn/start", {
           threadId: threadId!,
@@ -13272,17 +13587,18 @@ export async function readSkillCommandOutput(
       ...(threadConfig === undefined ? {} : { config: threadConfig }),
     });
   };
-  function configureThread(value: Record<string, unknown>) {
+  async function configureThread(value: Record<string, unknown>) {
     if (appServer === undefined) return;
     const result = asRecord(value["result"]);
     if (value["id"] === 4) {
       const settings = result?.["config"];
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
-      if (patch) {
-        if (!hasConfig || !trustedPatchCatalog(config, result?.["origins"]))
+      layers = result?.["layers"];
+      if (checkCatalog) {
+        if (!hasConfig || !trustedSkillCatalog(config, result?.["origins"]))
           return fail(
-            "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
+            `Codex could not verify a trusted ${patch || appServer.patchSchema ? "patch" : "model"} catalog route. Remove repository endpoint overrides and retry.`,
           );
         if (appServer.checkPatchAccount)
           return sendRequest("patch-account", "account/read", {
@@ -13299,25 +13615,41 @@ export async function readSkillCommandOutput(
       accountDiagnostic = (value["error"] as { message: string } | undefined)
         ?.message;
     }
+    const openAi =
+      (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
+      "openai";
+    if (requested === "auto" && openAi && config["daybreak"] !== true) {
+      const account =
+        value["id"] === "patch-account"
+          ? asRecord(result?.["account"])?.["type"]
+          : appServer.apiKey !== undefined
+            ? "apiKey"
+            : await daybreakAccountType(request);
+      selected = await skillAccessProgram(
+        config,
+        account,
+        request,
+        appServer.onAccessWarning,
+      );
+      if (connectionClosed) return;
+    }
     if (!coordinator && appServer.sandbox !== "read-only") {
       if (
         appServer.onAutomaticPatchModel &&
         config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
-        (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
-          "openai"
+        openAi
       ) {
         // Keep consuming responses while discovery uses this authenticated connection.
-        void preferredPatchModel(config, explicitProgram, request).then(
-          (choice) => {
-            if (connectionClosed) return;
-            patchChoice = choice;
-            startThread();
-          },
+        patchChoice = await preferredPatchModel(
+          config,
+          selectedProgram(),
+          request,
         );
-      } else startThread();
+        if (connectionClosed) return;
+      }
+      startThread();
       return;
     }
-    const layers = result?.["layers"];
     if (!Array.isArray(layers))
       return fail(
         coordinator
@@ -13345,7 +13677,7 @@ export async function readSkillCommandOutput(
   }
 
   for await (const line of createInterface({ input: Readable.from(stream) })) {
-    if (line.trim().length === 0) continue;
+    if (connectionClosed || line.trim().length === 0) continue;
     const value = asRecord(parseJson(() => line));
     if (!value) continue;
     if (appServer !== undefined) {
@@ -13354,19 +13686,12 @@ export async function readSkillCommandOutput(
         coordinator?.abortCall(value, completed ? undefined : turnId)
       )
         continue;
-      const params = value["params"];
-      if (
-        typeof params === "object" &&
-        params !== null &&
-        "threadId" in params &&
-        params.threadId === threadId &&
-        "turnId" in params &&
-        params.turnId === turnId
-      ) {
-        try {
-          appServer.onEvent?.(value);
-        } catch {}
-      }
+      const params = asRecord(value["params"]);
+      const ownThread =
+        threadId !== undefined && params?.["threadId"] === threadId;
+      const ownTurn =
+        ownThread && turnId !== undefined && params?.["turnId"] === turnId;
+      if (ownTurn) notify(() => appServer.onEvent?.(value));
       if (value["id"] !== undefined) {
         const readingAccount = value["id"] === "patch-account";
         const rpcError = value["error"] as { message: string } | undefined;
@@ -13391,7 +13716,7 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (!patch && appServer.apiKey !== undefined) {
+            if (!checkCatalog && appServer.apiKey !== undefined) {
               login(appServer.apiKey);
               continue;
             }
@@ -13417,16 +13742,21 @@ export async function readSkillCommandOutput(
           value["id"] === "patch-login" ||
           readingAccount
         ) {
-          configureThread(value);
+          void configureThread(value).catch((failure: unknown) =>
+            fail(errorMessage(failure)),
+          );
         } else if (value["id"] === 2) {
+          if (threadId !== undefined) {
+            fail("Codex returned a duplicate thread reply.");
+            continue;
+          }
           await appServer.onThreadStarted?.();
-          const result = value["result"] as {
-            thread: { id: string; ephemeral?: boolean; turns?: unknown[] };
-            activePermissionProfile?: { id: string };
-            sandbox: JsonObject;
-            model: string;
-            modelProvider: string;
-          };
+          const parsed = appServerThreadReply.safeParse(value["result"]);
+          if (!parsed.success) {
+            fail("Codex returned an invalid thread reply.");
+            continue;
+          }
+          const result = parsed.data;
           if (
             coordinator &&
             (result.activePermissionProfile?.id !==
@@ -13454,10 +13784,15 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (patch) {
+            const sandboxPolicy = externalSandbox ?? result.sandbox;
+            if (!sandboxPolicy) {
+              fail("Codex did not return the patch thread's sandbox policy.");
+              continue;
+            }
             sendRequest(5, "command/exec", {
               command: [process.execPath, "-e", ""],
               cwd: appServer.directory!,
-              sandboxPolicy: externalSandbox ?? result.sandbox,
+              sandboxPolicy,
             });
             continue;
           }
@@ -13491,45 +13826,49 @@ export async function readSkillCommandOutput(
           }
           startTurn();
         } else if (value["id"] === 3) {
-          turnId = (value["result"] as { turn: { id: string } }).turn.id;
+          const id = appServerTurnId(value["result"], turnId);
+          if (!threadId || !id) {
+            fail("Codex returned an invalid turn reply.");
+            continue;
+          }
+          turnId = id;
+          if (recovery) recovery.turnId = turnId;
+          const complete = provisional?.complete;
+          provisional = undefined;
+          complete?.();
+        }
+      } else if (value["method"] === "turn/started" && ownThread) {
+        const id = appServerTurnId(params);
+        if (turnId === undefined && id !== undefined) {
+          provisional = {};
+          turnId = id;
           if (recovery) recovery.turnId = turnId;
         }
-      } else if (value["method"] === "turn/started") {
-        const params = value["params"] as {
-          threadId: string;
-          turn: { id: string };
+      } else if (value["method"] === "turn/completed" && ownThread) {
+        const turn = asRecord(params?.["turn"]);
+        if (!turnId || turn?.["id"] !== turnId) continue;
+        const complete = () => {
+          if (patchSchema) notify(() => appServer.onEvent?.(value));
+          completed = turn["status"] === "completed";
+          if (!completed) {
+            const detail = asRecord(turn["error"])?.["message"];
+            error =
+              typeof detail === "string"
+                ? detail
+                : "Codex did not complete the patch.";
+          }
+          finishTurn();
         };
-        if (params.threadId === threadId && turnId === undefined) {
-          turnId = params.turn.id;
-          if (recovery) recovery.turnId = turnId;
-        }
-      } else if (value["method"] === "turn/completed") {
-        const params = value["params"] as {
-          threadId: string;
-          turn: { id: string; status: string; error?: { message: string } };
-        };
-        if (params.threadId !== threadId || params.turn.id !== turnId) continue;
-        if (patchSchema) notify(() => appServer.onEvent?.(value));
-        completed = params.turn.status === "completed";
-        if (!completed) {
-          error =
-            params.turn.error?.message ?? "Codex did not complete the patch.";
-        }
-        finishTurn();
-      } else if (value["method"] === "item/completed") {
-        const params = value["params"] as {
-          threadId: string;
-          turnId: string;
-          item: { type: string; text?: string; phase?: string | null };
-        };
-        if (
-          params.threadId === threadId &&
-          params.turnId === turnId &&
-          params.item.type === "agentMessage" &&
-          params.item.phase !== "commentary"
-        ) {
-          message = params.item.text;
-        }
+        if (provisional) provisional.complete ??= complete;
+        else complete();
+      } else if (
+        value["method"] === "item/completed" &&
+        ownTurn &&
+        !provisional?.complete
+      ) {
+        const item = asRecord(params?.["item"]);
+        if (item?.["type"] === "agentMessage" && item["phase"] !== "commentary")
+          message = typeof item["text"] === "string" ? item["text"] : undefined;
       }
       continue;
     }
@@ -13558,6 +13897,7 @@ export async function readSkillCommandOutput(
     }
   }
   connectionClosed = true;
+  if (provisional) message = undefined;
   coordinator?.close();
   await settling;
   if (callbackFailure) throw callbackFailure.cause;
@@ -16309,10 +16649,10 @@ export class Progress {
       prefix =
         rewind +
         "\u001B[J" +
-        rows.map((row) => fitProgressLine(row, width) + "\n").join("");
+        rows.map((row) => fitLine(row, width) + "\n").join("");
       this.#detailRows = rows.length;
     }
-    this.#stream.write(prefix + fitProgressLine(this.#line(message), width));
+    this.#stream.write(prefix + fitLine(this.#line(message), width));
     this.#timerLineActive = true;
   }
 }

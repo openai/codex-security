@@ -314,15 +314,15 @@ test("saved patch and verification tasks receive complete sealed evidence and li
         return 0;
       },
     });
-    if (command === "patch") {
-      const closed = await expectCliExit(
-        2,
-        ["patch", fixture.canonical.findings[1]!.occurrenceId],
-        current,
-      );
-      expect(closed.stderr).toContain("requested open finding was not found");
-      expect(received).toHaveLength(0);
-    }
+    const closedId = fixture.canonical.findings[1]!.occurrenceId;
+    const closed = await expectCliExit(
+      2,
+      [command, full.occurrenceId, closedId],
+      current,
+    );
+    expect(closed.stderr).toContain(closedId);
+    expect(closed.stderr).not.toContain(full.occurrenceId);
+    expect(received).toHaveLength(0);
     const selection =
       command === "patch" ? [full.occurrenceId] : ["--scan", scanId];
     await expectCliExit(0, [command, ...selection, "--json"], current);
@@ -420,7 +420,7 @@ test("patch limits the global lookup to the requested finding", async () => {
   await patchAfterClose(false);
 });
 
-test("patch reads both pages before rechecking which findings are still open", async () => {
+test("patch reads both pages and rejects the whole request if one selected finding closes", async () => {
   await patchAfterClose(true);
 });
 
@@ -428,7 +428,7 @@ async function runSavedPatch(
   fixture: Awaited<ReturnType<typeof savedEvidence>>,
   ids: string[],
   onWorkbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
-  expectedExitCode = 0,
+  rejectedId?: string,
 ) {
   const received: string[] = [];
   const current = fixture.saved({
@@ -442,7 +442,17 @@ async function runSavedPatch(
       return 0;
     },
   });
-  await expectCliExit(expectedExitCode, ["patch", ...ids, "--json"], current);
+  const { stderr } = await expectCliExit(
+    rejectedId ? 2 : 0,
+    ["patch", ...ids, "--json"],
+    current,
+  );
+  if (rejectedId) {
+    expect(stderr).toContain(rejectedId);
+    for (const id of ids) {
+      if (id !== rejectedId) expect(stderr).not.toContain(id);
+    }
+  }
   return received;
 }
 
@@ -483,9 +493,10 @@ async function patchAfterClose(requestBoth: boolean) {
       }
       return result;
     },
+    requestBoth ? first!.occurrenceId : undefined,
   );
   expect(globalCalls).toBe(1);
-  expect(received).toEqual([second!.occurrenceId]);
+  expect(received).toEqual(requestBoth ? [] : [second!.occurrenceId]);
 }
 
 test("patch finds a saved ID on the second page of an older external workbench", async () => {
@@ -617,7 +628,7 @@ test("patch skips a recurring finding dismissed on an older occurrence after sel
       }
       return result;
     },
-    2, // No open findings to patch.
+    older.findingId,
   );
   expect(dismissed).toBe(true);
   expect(received).toEqual([]);

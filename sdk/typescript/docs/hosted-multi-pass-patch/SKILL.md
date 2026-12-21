@@ -11,6 +11,8 @@ commit and private state directory.
 ## Prepare once
 
 Set `STATE` to a new or empty private directory outside the clean checkout.
+Keep populated submodules at their pinned commits and free of local edits,
+untracked files and ignored files. The exported diff cannot include those files.
 Save `input.json` with the actual checkout root, full commit ID and run details.
 
 ```json

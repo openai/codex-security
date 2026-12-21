@@ -13,7 +13,7 @@ import type {
   AnalyzerBatch,
 } from "../../check-output.js";
 import type { InvestigationAgent } from "../../cli.js";
-import { executeInvestigationRun, isHostedReport } from "../../hosted.js";
+import { executeInvestigationRun } from "../../hosted.js";
 import { investigationSkill } from "../../instructions.js";
 import { prepareStackInput, type StackPacket } from "./packet.js";
 
@@ -121,8 +121,6 @@ export async function prepareStackAnalyzer(options: {
         });
         signal.throwIfAborted();
         const draft = await executeInvestigationRun("draft", { state, signal });
-        if (!isHostedReport(draft))
-          throw new CodexSecurityError("Missing investigation draft.");
         const issue = draft.report.vulnerabilities[0]!;
         const rows = [
           ...issue.findings,
@@ -172,8 +170,6 @@ export async function prepareStackAnalyzer(options: {
             signal,
             reviewedDraft: draft.report,
           });
-          if (!isHostedReport(final))
-            throw new CodexSecurityError("Missing investigation report.");
           const { target, status, vulnerabilities } = final.report;
           const finalIssue = vulnerabilities[0]!;
           finalIssue.analyses[0]!.audit!.reviews = Array.from(
