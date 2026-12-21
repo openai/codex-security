@@ -42,7 +42,7 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile } from "./artifacts.js";
+import { writePrivateFile, writeWorkerProfile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
@@ -101,6 +101,7 @@ interface CodexSdkWorkerRuntimeSettings {
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
+  profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
   profileWriterSettings?: ReturnType<typeof writerSettings>;
   completeToolCatalog?: boolean;
@@ -265,6 +266,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       !discovery || this.modelSettings.deepScanConfig === undefined
         ? undefined
         : resolve(dirname(discovery.promptPath), `limits-${randomUUID()}.toml`);
+    let overlayPath: string | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -545,17 +547,30 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides: launch.configOverrides,
       };
+      let nativeProfile = runtimeSettings.nativeProfile;
+      if (runtimeSettings.profileOverlay) {
+        nativeProfile = `codex_security_worker_${randomUUID()}`;
+        const path = join(
+          workerCodexHome(childEnv),
+          nativeProfile + ".config.toml",
+        );
+        await writeWorkerProfile(
+          path,
+          stringifyToml(runtimeSettings.profileOverlay),
+        );
+        overlayPath = path;
+      }
       const codex =
-        runtimeSettings.nativeProfile === undefined
+        nativeProfile === undefined
           ? new Codex(codexOptions)
           : createCodexProfileClient<ThreadEvent>({
               ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
+              profileName: nativeProfile,
             });
       // The pinned SDK defaults missing cache writes to zero; native profiles
       // preserve field presence before defaulting in our profile adapter.
       const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+        workerTokenUsage(value, nativeProfile === undefined);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -641,6 +656,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               }
             }
             if (event.type === "thread.started") {
+              // Codex has loaded the profile. Discard the copy before a long
+              // turn so a coordinator crash cannot strand it during inference.
+              if (overlayPath !== undefined) {
+                await fs.rm(overlayPath, { force: true });
+                overlayPath = undefined;
+              }
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
               appendItemDiagnostic(diagnostics, event.item);
@@ -701,6 +722,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
+      if (overlayPath !== undefined) await fs.rm(overlayPath, { force: true });
       if (includePathsFile !== undefined)
         await fs.rm(includePathsFile, { force: true });
       if (deepConfigFile !== undefined)
@@ -1100,6 +1122,53 @@ function isStringEnvironment(value: unknown): value is Record<string, string> {
   );
 }
 
+function workerCodexHome(environment: Record<string, string>) {
+  return (
+    environmentVariable(environment, "CODEX_HOME", process.platform) ||
+    join(homedir(), ".codex")
+  );
+}
+
+// All app-server and exec arguments come from config. Move private overrides
+// into the pinned profile before building any command line.
+function takeWorkerProfile(
+  config: Record<string, unknown>,
+  pinned: Record<string, unknown>,
+) {
+  let overlay: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(config)) {
+    // Codex trims the override key and splits dotted paths at each dot.
+    const [root, ...fields] = key
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+      .split(".");
+    if (root === "model_providers" || root === "mcp_servers") {
+      // Providers come from the pinned file. Workers register their own tools.
+      delete config[key];
+      continue;
+    }
+    if (root === "shell_environment_policy" || root === "otel") {
+      // Tables can contain shell assignments or exporter headers. Keep plain
+      // choices such as exporter = "none" available to the preflights.
+      const table =
+        isRecord(value) &&
+        Object.entries(value).some(
+          ([name, item]) =>
+            name.includes(".") || (isRecord(item) && !Array.isArray(item)),
+        );
+      if (!table && !fields.length) continue;
+    } else if (root === "openai_base_url" || root === "chatgpt_base_url") {
+      if (typeof value !== "string" || !/[?@#]/u.test(value)) continue;
+    } else continue;
+    const setting = fields.reduceRight<unknown>(
+      (child, field) => ({ [field]: child }),
+      value,
+    );
+    overlay = mergeConfigTables(overlay ?? pinned, { [root]: setting });
+    delete config[key];
+  }
+  return overlay;
+}
+
 export async function workerRuntimeSettings(
   environment: Record<string, string>,
 ): Promise<CodexSdkWorkerRuntimeSettings> {
@@ -1151,6 +1220,7 @@ export async function workerRuntimeSettings(
       );
     settings.environment = workerEnvironment;
   }
+  let nativeProfileConfig: Record<string, unknown> = {};
   if (typeof nativeProfile === "string") {
     // Match Codex's plain profile-v2 names before constructing a private file path.
     if (nativeProfile.length === 0 || /[^A-Za-z0-9_-]/.test(nativeProfile)) {
@@ -1159,12 +1229,9 @@ export async function workerRuntimeSettings(
       );
     }
     settings.nativeProfile = nativeProfile;
-    const codexHome =
-      environmentVariable(environment, "CODEX_HOME", process.platform) ||
-      join(homedir(), ".codex");
-    const nativeProfileConfig = parseToml(
+    nativeProfileConfig = parseToml(
       await fs.readFile(
-        join(codexHome, `${nativeProfile}.config.toml`),
+        join(workerCodexHome(environment), `${nativeProfile}.config.toml`),
         "utf8",
       ),
     );
@@ -1233,9 +1300,7 @@ export async function workerRuntimeSettings(
     "profile",
     "profiles",
     "projects",
-    "model_providers",
     "codex_security",
-    "mcp_servers",
     "plugins",
     "marketplaces",
     "permissions",
@@ -1244,6 +1309,10 @@ export async function workerRuntimeSettings(
   ]) {
     delete settings.config[key];
   }
+  settings.profileOverlay = takeWorkerProfile(
+    settings.config,
+    nativeProfileConfig,
+  );
   const parentScanDirectory = environmentVariable(
     environment,
     "CODEX_SECURITY_SCAN_DIR",
