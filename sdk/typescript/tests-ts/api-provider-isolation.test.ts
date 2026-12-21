@@ -1373,6 +1373,13 @@ test.each([
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
+              expect(worker).toHaveProperty(
+                "profileOverlay.shell_environment_policy.set.EXPLICIT",
+                "synthetic-assignment",
+              );
+              expect(options.config).toMatchObject({
+                "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
+              });
               expect(keys).not.toContain("OpenAI_Api_Key");
               expect(options.apiKey).toBe(
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
@@ -1444,6 +1451,9 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(provider === "openai" && {
+          "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
+        }),
         ...(selection === "root"
           ? routing
           : {
@@ -1456,16 +1466,12 @@ test.each([
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(
-      "SYNTHETIC_PRIVATE_*",
-    );
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(
-      "log_user_prompt",
-    );
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(
-      "synthetic-workspace",
-    );
+    const recipe = JSON.stringify(registration!["recipe"]);
+    expect(recipe).not.toContain(endpoint);
+    expect(recipe).not.toContain("SYNTHETIC_PRIVATE_*");
+    expect(recipe).not.toContain("synthetic-assignment");
+    expect(recipe).not.toContain("log_user_prompt");
+    expect(recipe).not.toContain("synthetic-workspace");
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],

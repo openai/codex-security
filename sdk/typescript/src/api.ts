@@ -2817,14 +2817,18 @@ export class CodexSecurity {
         const controls = codexAuthConfig(explicit);
         for (const [key, value] of Object.entries(explicit)) {
           const root = key.trim().split(".", 1)[0];
-          if (root === "features" || root === "otel") controls[key] = value;
+          if (
+            root === "features" ||
+            root === "otel" ||
+            root === "shell_environment_policy"
+          )
+            controls[key] = value;
         }
         replayOverrides = privateReplayOverrides(controls, recipeConfig);
         for (const key of [
           "openai_base_url",
           "chatgpt_base_url",
           "model_providers",
-          "shell_environment_policy",
         ]) {
           const value = workerRuntimeConfig[key];
           if (
