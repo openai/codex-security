@@ -93,7 +93,9 @@ function unambiguous<T>(
   const groups = Map.groupBy(rows, (row: unknown) => asRecord(row)?.[id]);
   const valid: T[] = [];
   for (const group of groups.values()) {
-    if (group.length === 1 && schema.validate(group[0])) valid.push(group[0]);
+    if (group.length !== 1) continue;
+    const result = schema.safeParse(group[0]);
+    if (result.success) valid.push(result.data);
   }
   return valid;
 }
