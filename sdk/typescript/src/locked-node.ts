@@ -65,11 +65,12 @@ export function pnpmPackages(text: string, shard = false, warn?: Warn) {
 }
 
 function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
-  // Only packages contains resolved releases. Importers and snapshots can
-  // dwarf that section and repeat a version for every peer configuration.
-  const start = shard ? -1 : text.search(/^packages:/mu);
-  if (start !== -1) {
-    text = text.slice(start);
+  // Avoid parsing large importer and snapshot sections in ordinary locks.
+  // If the packages key repeats, keep both sections so we can reject them.
+  const header = /^(?:packages|"packages"|'packages')[ \t]*:(?=[ \t]|$)/gmu;
+  const section = !shard && header.exec(text);
+  if (section && section[0] === "packages:" && !header.test(text)) {
+    text = text.slice(section.index);
     const end = text.search(/\n[^\s#]/u);
     if (end !== -1) text = text.slice(0, end + 1);
   }
@@ -86,8 +87,14 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   const packages = shard ? lock : lock["packages"];
   if (packages === undefined) return [];
   if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  // Never match pairs from one packages map to records from another.
+  const roots =
+    !shard && isMap(document.contents)
+      ? document.contents.items.filter(({ key }) => String(key) === "packages")
+      : [];
+  if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
   const entries = Object.entries(packages);
-  const map = shard ? document.contents : document.get("packages", true);
+  const map = shard ? document.contents : roots[0]?.value;
   // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
   const duplicates = isMap(map) && map.items.length !== entries.length;
   if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
@@ -136,6 +143,18 @@ function registryResolution(source: Record<string, unknown> | undefined) {
   );
 }
 
+// Compare URL origins and registry directory spellings. Preserve the exact
+// tarball path, including its case and escapes, and compare other values as-is.
+function normalizedSourceValue(key: string, value: string) {
+  if (key === "integrity") return value;
+  const parts = /^(https?:\/\/[^/?#@\\\s]+)(\/[^?#]*)?$/u.exec(value);
+  if (!parts) return value;
+  const origin = URL.parse(parts[1]!)?.origin;
+  if (!origin) return value;
+  const path = parts[2] ?? "";
+  return origin + path + (key === "registry" && !path.endsWith("/") ? "/" : "");
+}
+
 // Peer and development flags do not identify a release. pnpm can omit the
 // tarball URL, but two explicit values for the same field must agree.
 function sameRegistrySource(records: unknown[]) {
@@ -148,12 +167,10 @@ function sameRegistrySource(records: unknown[]) {
     for (const key of ["integrity", "tarball", "registry"]) {
       const value = source[key];
       if (value === undefined) continue;
-      if (
-        typeof value !== "string" ||
-        (known.has(key) && known.get(key) !== value)
-      )
-        return false;
-      known.set(key, value);
+      if (typeof value !== "string") return false;
+      const normalized = normalizedSourceValue(key, value);
+      if (known.has(key) && known.get(key) !== normalized) return false;
+      known.set(key, normalized);
     }
   }
   return true;

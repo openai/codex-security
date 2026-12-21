@@ -109,6 +109,35 @@ test("pnpm retains unambiguous releases when IDs repeat in a package map or shar
   }
 });
 
+test("pnpm compares registry origins while preserving distinct tarball paths", () => {
+  const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
+  const text = `packages:
+  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec.tgz}}
+  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec.tgz}}`;
+  expect(parse(text).map((pin) => pin.name)).toEqual(["codec"]);
+  for (const different of [
+    "mirror.example.org:443",
+    "example.org:8443",
+    "example.org/mirror",
+  ])
+    expect(parse(text.replace("EXAMPLE.org:443", different))).toEqual([]);
+  expect(parse(text.replace("codec.tgz", "Codec.tgz"))).toEqual([]);
+});
+
+test("pnpm refuses to mix records from multiple package maps", () => {
+  const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
+  for (const root of ["packages", "'packages'", '"packages"']) {
+    const text = `${root}:
+  codec@1.0.0: {}
+  codec@1.0.0: {}
+packages:
+  codec@1.0.0: {resolution: {directory: ../local}}`;
+    expect(() => parse(text)).toThrow(/multiple pnpm package maps/i);
+  }
+  const lastHasDuplicates = `{packages: {codec@1.0.0: {}}, packages: {codec@1.0.0: {resolution: {directory: ../local}}, codec@1.0.0: {}}}`;
+  expect(() => lockfileParser("pnpm-lock.yaml")!(lastHasDuplicates)).toThrow();
+});
+
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
   for (const [path, text] of [
     ["package-lock.json", "{invalid"],
