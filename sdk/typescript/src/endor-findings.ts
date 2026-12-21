@@ -203,7 +203,6 @@ export function normalizeEndorObjects(
           }))
         : [];
       const context = record(finding["context"] ?? {}, "Endor context");
-      const updated = text(meta["update_time"]);
       // Native uploads require all enrichment fields the worker will derive.
       const requiredIds = nativeUpload ? [...advisories] : vulnerabilityIds;
       const requiredPackages = nativeUpload || bareName ? packages : [];
@@ -235,7 +234,7 @@ export function normalizeEndorObjects(
               "Endor source code version",
             )["sha"],
           ),
-          source_updated_at: scannerUpdatedAt(updated),
+          source_updated_at: scannerUpdatedAt(text(meta["update_time"])),
           advisory_ids: requiredIds,
           packages: requiredPackages,
           locations,

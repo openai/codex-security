@@ -374,7 +374,6 @@ export function normalizeSonarFindings(
       const rule = requiredText(issue["rule"], "Sonar issue rule");
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
-      const updated = text(issue["updateDate"]);
       const severity = securitySeverity(issue);
       return {
         title: name ?? rule,
@@ -391,7 +390,7 @@ export function normalizeSonarFindings(
           : null,
         locations: path ? [{ path, line }] : [],
         branch: scope.branch ?? null,
-        source_updated_at: scannerUpdatedAt(updated),
+        source_updated_at: scannerUpdatedAt(text(issue["updateDate"])),
         details: {
           kind: "sast",
           scanner_origin: "SonarQube",

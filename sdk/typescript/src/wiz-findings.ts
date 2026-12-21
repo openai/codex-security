@@ -120,7 +120,7 @@ function wizFinding(
     code_revision: null,
     source_scan_id: null,
     image_digests: digest ? [digest] : [],
-    source_updated_at: updatedAt(record["updatedAt"], "updatedAt"),
+    source_updated_at: updatedAt(record),
     source_data: record,
   };
   return {
@@ -185,9 +185,9 @@ function sourceRepository(
   };
 }
 
-function updatedAt(value: unknown, field: string): number | null {
+function updatedAt(record: Record<string, unknown>, field = "updatedAt") {
   return scannerUpdatedAt(
-    text(value),
+    text(record[field]),
     `Wiz ${field} is not a valid timestamp.`,
   );
 }
@@ -297,9 +297,9 @@ function repositoryFinding(
         source_scan_id: null,
         source_updated_at:
           kind === "secret"
-            ? updatedAt(record["lastUpdatedAt"], "lastUpdatedAt")
+            ? updatedAt(record, "lastUpdatedAt")
             : kind === "iac"
-              ? updatedAt(record["updatedAt"], "updatedAt")
+              ? updatedAt(record)
               : null,
         source_data: record,
         details,
