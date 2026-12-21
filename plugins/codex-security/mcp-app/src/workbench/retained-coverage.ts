@@ -461,7 +461,12 @@ export function observeDrafts(
         const value = parseContractJson(head.data);
         if (
           !isRecord(value) ||
-          (previous && Object.keys(value).length !== 1) ||
+          (previous &&
+            Object.keys(value).some(
+              (key) =>
+                key !== "checkpoint" &&
+                (location !== "" || key !== "inputCheckpoint"),
+            )) ||
           !validHead(value, (name) => names.includes(name))
         )
           throw new Error("Saved checkpoint head is invalid.");

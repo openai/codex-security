@@ -144,10 +144,12 @@ test("paged relations follow recurring identities and confirmed links in both di
     "INSERT INTO scan_comparison_matches VALUES ('d','c','a','x','wrong owner')",
   );
   assert.equal(findingRelations(db, "d", times.d, ["d"]), undefined);
-  const { confirmedAliases } = await importSource(
+  const { confirmedOccurrences } = await importSource(
     "src/workbench/comparison-history.ts",
   );
-  assert.deepEqual(confirmedAliases(db, ["a", "x"]).groups(), [["a", "b"]]);
+  assert.deepEqual(confirmedOccurrences(db, ["a", "x"]).groups(), [
+    ["a", "b", "d"],
+  ]);
   db.exec(
     "UPDATE scans SET repository_generation='g', updated_at=started_at; UPDATE finding_occurrences SET created_at='2026-01-01T00:00:00Z'",
   );

@@ -1443,7 +1443,7 @@ export async function scanArtifactWriter(
          const [operation, entry, path, device, inode, name] = process.argv.slice(1);
          const {default: helper} = await import(pathToFileURL(entry).href);
          if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
-         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(device === undefined ? path : [path, device, inode]));
          else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
         "--",
         operation,
@@ -1461,8 +1461,16 @@ export async function scanArtifactWriter(
   return {
     scanRestorationIdentity: async (path: string) =>
       JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
-    projectSavedModel: (path: string, signal?: AbortSignal) =>
-      invoke("project", [path], undefined, signal),
+    projectSavedModel: (
+      path: string | readonly string[],
+      signal?: AbortSignal,
+    ) =>
+      invoke(
+        "project",
+        typeof path === "string" ? [path] : path,
+        undefined,
+        signal,
+      ),
     restoreScanArtifact: (
       identity: readonly string[],
       name: string,

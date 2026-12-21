@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { exportArtifact } from "../src/index.js";
+import { gitText } from "./support/shell.js";
 import {
   resolveArtifactExportOutput,
   readThreatModelPath,
@@ -567,6 +568,34 @@ describe("offline artifact export", () => {
       }
     },
   );
+
+  test("uses the same export paths throughout a Git checkout", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const repository = join(root, "repository");
+    gitText(["init", "-q", repository]);
+    const src = join(repository, "src");
+    const reports = join(repository, "reports");
+    const alias = join(repository, "alias");
+    await mkdir(src);
+    await mkdir(reports);
+    await symlink(reports, alias, "junction");
+    const options = {
+      scanDir: join(root, "scan"),
+      format: "sarif" as const,
+      output: join(reports, "result.sarif"),
+    };
+    for (const directory of [repository, src]) {
+      expect(
+        (await resolveArtifactExportOutput(options, directory)).output,
+      ).toBe(join(await realpath(reports), "result.sarif"));
+      await expect(
+        resolveArtifactExportOutput(
+          { ...options, output: join(alias, "result.sarif") },
+          directory,
+        ),
+      ).rejects.toThrow("cannot traverse a repository symlink");
+    }
+  });
 
   test("preserves trusted output aliases outside the repository", async () => {
     const root = await fixtures.temporaryDirectory();

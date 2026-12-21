@@ -11,7 +11,7 @@ type ScanFileReader<T> = (
   context: string,
   signal?: AbortSignal,
 ) => Promise<T>;
-type RestorationIdentity = readonly [
+export type RestorationIdentity = readonly [
   path: string,
   device: string,
   inode: string,
@@ -54,7 +54,10 @@ export interface ContractHelpers {
     expectedManifestDigest?: string,
     pluginRoot?: string,
   ): Promise<{ path: string | null }>;
-  projectSavedModel(directory: string, signal?: AbortSignal): Promise<string>;
+  projectSavedModel(
+    directory: string | RestorationIdentity,
+    signal?: AbortSignal,
+  ): Promise<string>;
   exportScanArtifact(
     request: ArtifactExportArguments,
   ): Promise<ArtifactProjection>;

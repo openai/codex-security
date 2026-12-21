@@ -812,12 +812,13 @@ export async function writePreparedScanFinalization(
 }
 
 export async function projectSavedModel(
-  scanDir: string,
+  source: string | readonly [string, string, string],
   signal?: AbortSignal,
   schemaDirectory?: string,
 ): Promise<string> {
   try {
     signal?.throwIfAborted();
+    const scanDir = typeof source === "string" ? source : source[0];
     const model = await readThreatModelExport(
       scanDir,
       signal,
@@ -825,6 +826,19 @@ export async function projectSavedModel(
       undefined,
       schemaDirectory,
     );
+    // A policy draft is bound before the model turn. A valid manifest in a
+    // replacement directory must never authorize publication there.
+    const { dev, ino } = model.scanIdentity;
+    const identity = [
+      resolve(scanDir),
+      String(BigInt.asUintN(64, dev)),
+      String(BigInt.asUintN(64, ino)),
+    ] as const;
+    if (
+      typeof source !== "string" &&
+      (source[1] !== identity[1] || source[2] !== identity[2])
+    )
+      throw new Error("Policy output directory changed during generation.");
     const name = "threatmodel.md";
     const output = lstatSync(join(scanDir, name), {
       bigint: true,
@@ -833,17 +847,7 @@ export async function projectSavedModel(
     if (await isSealedExport(scanDir, name, output, signal, model.unsealed))
       return "";
     signal?.throwIfAborted();
-    const { dev, ino } = model.scanIdentity;
-    await restoreScanArtifact(
-      [
-        resolve(scanDir),
-        String(BigInt.asUintN(64, dev)),
-        String(BigInt.asUintN(64, ino)),
-      ],
-      name,
-      model.contents,
-      true,
-    );
+    await restoreScanArtifact(identity, name, model.contents, true);
     return "";
   } catch (error) {
     signal?.throwIfAborted();

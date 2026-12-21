@@ -1649,6 +1649,20 @@ severity classification, and owner suggestions work from text. They disable
 `view_image` for those turns. Fresh and resumed Deep Scan discovery workers
 keep the scan's own tool settings.
 
+When a worker needs shell assignments, telemetry exporter tables or endpoint
+URLs with user information, a query or a fragment, Deep Scan combines them
+with the selected provider profile in a temporary file in `CODEX_HOME`
+(default `~/.codex`). This keeps those settings out of worker and preflight
+arguments. The file has mode `0600` on Unix. On Windows, Deep Scan uses
+Windows PowerShell to restrict access to the owner, SYSTEM and administrators
+and verifies the permissions before writing.
+
+Deep Scan removes the file when Codex reports that the thread has started, or
+when the worker exits or fails to launch. If the coordinator stops abruptly
+during startup, a `codex_security_worker_<UUID>.config.toml` file containing
+credentials can remain. Once all scans using that home have stopped, delete
+any leftover files with that exact naming pattern. Keep other profile files.
+
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
 findings service instead. Local mode uses an [embedding provider](findings-service.md#choose-an-embedding-provider)
@@ -3293,6 +3307,13 @@ matching, the save fails unless you used `--force`.
 a model or saving new decisions. Omit `--force`, `--model`, and `--effort`.
 Without a saved match, a changed ID can make one issue appear as both `new` and
 `not_observed`. A reused ID can make distinct issues look `persisting`.
+When a lead or a confirmed match to a lead shares an ID with another caller,
+matching also considers the reported root controls, or all source locations
+if none are labeled as controls. This also applies to the original ID a lead
+retains before any confirmed match. Separate confirmed matches take precedence
+when callers exchange lines. The reviewer can see more prior
+locations, and a moved caller or changed ID may need another model comparison.
+To revisit previously saved matches, use `--force`.
 
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
