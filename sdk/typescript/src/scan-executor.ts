@@ -53,7 +53,7 @@ const executionReceipt = z.strictObject({
   message: z.string().optional(),
   error: z
     .strictObject({
-      code: z.int(),
+      code: z.number().int(),
       message: z.string(),
       data: z.unknown().optional(),
     })
@@ -90,7 +90,7 @@ export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
       status: z.enum(["running", "completed", "failed"]),
       description: z.string(),
       paths: z.array(z.string()),
-      worker: z.int().optional(),
+      worker: z.number().int().optional(),
     }),
   }),
 ]);

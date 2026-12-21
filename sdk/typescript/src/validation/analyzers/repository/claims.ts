@@ -178,7 +178,7 @@ export const reviewSchema = z.strictObject({
   decisions: z.array(
     z.strictObject({
       id: text,
-      revision: z.int().positive(),
+      revision: z.number().int().positive(),
       hash: text,
       approved: z.boolean(),
       evidenceKeys: z
