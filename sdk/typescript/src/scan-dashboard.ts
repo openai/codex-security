@@ -650,16 +650,17 @@ export class ScanDashboard {
   }
 
   public record(activity: ScanActivity): void {
+    // Capture input before looking up the row. A callback can update history.
+    const entry = { ...activity, recordedAt: this.#options.clock.now() };
     const existing = this.#activities.findIndex(
-      (entry) =>
-        entry.id === activity.id ||
-        (entry.worker === activity.worker &&
-          isFileInventory(entry) &&
-          isFileInventory(activity)),
+      (row) =>
+        row.id === entry.id ||
+        (row.worker === entry.worker &&
+          isFileInventory(row) &&
+          isFileInventory(entry)),
     );
     const previous = this.#activities[existing];
-    const recordedAt = previous?.recordedAt ?? this.#options.clock.now();
-    const entry = { ...activity, recordedAt };
+    if (previous) entry.recordedAt = previous.recordedAt;
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
       const rows = (entries: TimedScanActivity[]) =>
@@ -690,9 +691,6 @@ export class ScanDashboard {
   }
 
   public recordDetails(session: ScanSessionEvent): void {
-    const scrolled = this.#view === "details" && this.#scrollOffset !== 0;
-    const detailRows = () => this.#activityLines(this.#width()).length;
-    const previousRows = scrolled ? detailRows() : 0;
     const timestamp = session.event["timestamp"];
     const recordedAt =
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
@@ -702,6 +700,11 @@ export class ScanDashboard {
         ? this.#options.clock.now()
         : recordedAt,
     };
+    const detailRows = () => this.#activityLines(this.#width()).length;
+    const previousRows =
+      this.#view === "details" && this.#scrollOffset !== 0
+        ? detailRows()
+        : undefined;
     const index = this.#details.findLastIndex(
       (event) => event.recordedAt <= entry.recordedAt,
     );
@@ -709,8 +712,12 @@ export class ScanDashboard {
     if (index + 1 < (this.#detailsCache?.count ?? 0)) {
       this.#detailsCache = null;
     }
-    if (scrolled)
-      this.#scrollOffset += Math.max(0, detailRows() - previousRows);
+    if (previousRows !== undefined) {
+      const change = detailRows() - previousRows;
+      // Formatting an event can switch the view or return it to live.
+      if (this.#view === "details" && this.#scrollOffset !== 0)
+        this.#scrollOffset += Math.max(0, change);
+    }
     if (this.#view === "details") this.#scheduleRefresh();
   }
 
@@ -1181,10 +1188,9 @@ export class ScanDashboard {
           summaries: new Map(),
         };
       }
-      if (cache.count === this.#details.length) return cache.lines;
-      const events = this.#details.slice(cache.count);
-      cache.count = this.#details.length;
-      for (const { threadId, worker, event, recordedAt } of events) {
+      while (cache.count < this.#details.length) {
+        const { threadId, worker, event, recordedAt } =
+          this.#details[cache.count++]!;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
@@ -1383,13 +1389,17 @@ function detailsDescription(
     const name =
       typeof payload["name"] === "string" ? payload["name"] : "shell";
     const arguments_ = payload["arguments"] ?? payload["input"];
-    const text =
-      typeof arguments_ === "string"
-        ? arguments_
-        : arguments_ === undefined
-          ? ""
+    if (arguments_ === undefined || arguments_ === "") return `tool ${name}`;
+    try {
+      const text =
+        typeof arguments_ === "string"
+          ? arguments_
           : JSON.stringify(arguments_);
-    return `tool ${name}${text === "" ? "" : `: ${text}`}`;
+      return `tool ${name}: ${text}`;
+    } catch {
+      // Parsed session JSON can nest more deeply than JSON.stringify accepts.
+      return `tool ${name}: arguments unavailable`;
+    }
   }
   return itemType.replaceAll("_", " ");
 }
