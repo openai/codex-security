@@ -9391,6 +9391,10 @@ export async function main(
     }
     let lastPositionalIndex = -1;
     let packageSeen = false;
+    const publicationValues =
+      command === "publish" || commandPath === "import sonar"
+        ? new Map<string, string>()
+        : undefined;
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -9409,22 +9413,38 @@ export async function main(
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
         packageSeen = true;
       }
+      const positiveOption = canonicalOption.replace(/^--no-/, "--");
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
-        const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
           command === "login" &&
           ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
           return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
-        const name = option
-          .slice(2)
-          .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+        const name = cliOptionName(option);
         if (
           optionFields &&
           Object.hasOwn(optionFields, name) &&
-          isBooleanOption(optionFields[name])
+          unwrapOption(optionFields[name]) instanceof z.ZodBoolean
         ) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
+        }
+      }
+      if (publicationValues) {
+        const field = unwrapOption(
+          optionFields?.[cliOptionName(positiveOption)],
+        );
+        if (field && !(field instanceof z.ZodArray)) {
+          const supplied =
+            equals >= 0
+              ? value.slice(equals + 1)
+              : field instanceof z.ZodBoolean
+                ? String(positiveOption === canonicalOption)
+                : argv[index + 1];
+          const previous = publicationValues.get(positiveOption);
+          if (previous !== undefined && previous !== supplied)
+            return `Conflicting values for ${positiveOption}.`;
+          if (supplied !== undefined)
+            publicationValues.set(positiveOption, supplied);
         }
       }
       if (
@@ -10120,6 +10140,12 @@ function parseFrameworkArguments(
   };
 }
 
+function cliOptionName(flag: string): string {
+  return flag
+    .slice(2)
+    .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+}
+
 function cliOptionFlag(key: string): string {
   return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
@@ -10142,11 +10168,11 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
   return tokens;
 }
 
-function isBooleanOption(field: unknown): boolean {
+function unwrapOption(field: unknown): unknown {
   while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
     field = field.unwrap();
   }
-  return field instanceof z.ZodBoolean;
+  return field;
 }
 
 function prepareCliCommands(
@@ -10178,7 +10204,7 @@ function prepareCliCommands(
       command.options = options.meta({ required: input.required ?? [] });
     }
     for (const [name, field] of Object.entries(options.shape)) {
-      if (isBooleanOption(field)) continue;
+      if (unwrapOption(field) instanceof z.ZodBoolean) continue;
       valueOptions.add(cliOptionFlag(name));
       const alias = command.alias?.[name];
       if (alias !== undefined) valueOptions.add(`-${alias}`);
