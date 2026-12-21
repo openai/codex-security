@@ -30,6 +30,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { regexes } from "zod/v4/core";
 import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
@@ -55,7 +56,6 @@ import {
 import {
   collectPublicationEvents,
   directPublicationClaims,
-  isCanonicalUuid,
   publicationClaimFields,
   MISSING_PUBLICATION_IDENTIFIER_ERROR,
   publicationClaimAliases,
@@ -77,15 +77,18 @@ import {
   type CodexCommand,
 } from "./runtime.js";
 
-export interface PublishScanOptions extends Pick<
+export type CheckScanPublicationOptions = Pick<
   PrepareScanPublicationOptions,
   "destination" | "teamId" | "projectId" | "signal"
-> {
+> & {
   findingIds?: PrepareScanPublicationOptions["findingIds"];
   classification?: PrepareScanPublicationOptions["classification"];
-  expectedScanId?: string;
   linearApiKey?: string;
   assigneeId?: string;
+};
+
+export interface PublishScanOptions extends CheckScanPublicationOptions {
+  expectedScanId?: string;
   dryRun?: boolean;
   skipExisting?: boolean;
   onProgress?: (event: PublishScanProgress) => void;
@@ -144,18 +147,6 @@ export interface PublishScanResult {
   telemetry?: PublicationTelemetry;
 }
 
-export type CheckScanPublicationOptions = Pick<
-  PublishScanOptions,
-  | "destination"
-  | "teamId"
-  | "projectId"
-  | "linearApiKey"
-  | "assigneeId"
-  | "signal"
-  | "findingIds"
-  | "classification"
->;
-
 export interface CheckScanPublicationResult {
   scanId: string;
   destination: LinearPublicationDestination;
@@ -193,25 +184,12 @@ export interface PublishScanDependencies {
   linearClient?: LinearClientFactory<"users" | "createIssue" | "issue">;
   prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
-  runCodex?: (
-    command: CodexCommand,
-    args: readonly string[],
-    input: string,
-    environment: NodeJS.ProcessEnv,
-    onEvent?: (event: unknown) => void,
-    signal?: AbortSignal,
-  ) => Promise<PublicationCodexResult>;
+  runCodex?: typeof runPublicationCodex;
   inspectPublicationStore?: typeof inspectPublicationStore;
   preparePublicationStore?: typeof preparePublicationStore;
   recordPublishedIssues?: typeof recordPublishedIssues;
-  writeEvents?: (
-    directory: string,
-    events: readonly string[],
-  ) => Promise<string>;
-  writeReceipt?: (
-    result: PublishScanResult,
-    environment: NodeJS.ProcessEnv,
-  ) => Promise<void>;
+  writeEvents?: typeof writePublicationEvents;
+  writeReceipt?: typeof writePublicationReceipt;
 }
 
 type PublicationHandoffEvidence = {
@@ -549,7 +527,7 @@ async function publishScanAttempt(
     `The publication handoff remains at ${handoff.file}; recover it before retrying to avoid creating duplicate issues.` +
     (unresolved.some((item) => !item.saved)
       ? " A pending acknowledgment could not be saved. Reconcile the affected findings with Linear manually before retrying."
-      : unresolved.some((item) => item.id && isCanonicalUuid(item.id))
+      : unresolved.some((item) => item.id && regexes.guid.test(item.id))
         ? " With the same destination and API key, --skip-existing resumes verification for saved issue IDs."
         : "");
   if (handoffResults.indeterminate) {
@@ -874,7 +852,7 @@ async function linearAcknowledgments(
       .digest("hex");
     const file = join(directory, `${key}.pending`);
     const id = await readRegularInputFile(file, []).catch(nullIfMissingFile);
-    if (id !== null && !isCanonicalUuid(id))
+    if (id !== null && !regexes.guid.test(id))
       throw new CodexSecurityError(
         `Linear acknowledged finding ${findingId} without a usable issue ID. Reconcile ${file} with Linear before retrying.`,
       );
@@ -950,7 +928,7 @@ async function publishLinearApiIssues(
                 "create",
               );
               acknowledgment.saved = true;
-              if (!isCanonicalUuid(acknowledgment.id))
+              if (!regexes.guid.test(acknowledgment.id))
                 throw new CodexSecurityError(
                   "Linear returned an invalid issue ID.",
                 );

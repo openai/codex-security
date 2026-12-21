@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { regexes } from "zod/v4/core";
 import { parseJson } from "./value.js";
 import { isLinearIssueIdentifier, linearIssuePath } from "./linear.js";
 import { asRecord, isRecord } from "./record.js";
@@ -213,7 +214,7 @@ export function directPublicationClaims(
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    const uuid = isCanonicalUuid(trimmed);
+    const uuid = regexes.guid.test(trimmed);
     const value = uuid ? trimmed.toLowerCase() : trimmed;
     if (field === "url") claims.push({ kind: "url", value });
     else if (uuid) claims.push({ kind: "entityId", value });
@@ -226,12 +227,6 @@ export function directPublicationClaims(
     else if (field === "id") claims.push({ kind: "entityId", value });
   }
   return claims;
-}
-
-export function isCanonicalUuid(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
-    value,
-  );
 }
 
 export function linearIssueReferenceFromUrl(value: string) {

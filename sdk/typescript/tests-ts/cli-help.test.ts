@@ -150,6 +150,7 @@ describe("CLI help", () => {
       "Integrations:",
       "bulk-scan",
       "install-hook",
+      "optimize-container",
       "--llms",
       "--llms-full",
     ])
@@ -216,6 +217,7 @@ describe("CLI help", () => {
     expect(option(text, "--codex")).toContain("<key=value>");
     expect(option(text, "--codex")).toMatch(/repeat/iu);
     expect(option(text, "--max-cost")).toContain("<usd>");
+    expect(option(text, "--chaining")).toContain("--no-chaining");
     expect(option(text, "--owner-suggestions")).toContain(
       "owner-suggestions.json",
     );
@@ -254,6 +256,15 @@ describe("CLI help", () => {
       );
     }
   });
+
+  test.each(["scan", "patch"])(
+    "%s explains the TOML restrictions on --codex",
+    async (command) => {
+      const description = option(await help([command, "--help"]), "--codex");
+      expect(description).toContain("JSON-compatible TOML");
+      expect(description).toMatch(/quote.*dates/iu);
+    },
+  );
 
   test("keeps TOML string quotes when a help example is copied into a shell", async () => {
     const text = await help(["scan", "--help"]);

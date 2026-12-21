@@ -122,6 +122,7 @@ export function snapshotEvaluator(directory = import.meta.dirname) {
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
   ]);
