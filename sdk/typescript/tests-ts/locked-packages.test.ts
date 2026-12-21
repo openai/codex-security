@@ -20,7 +20,7 @@ source = { registry = "https://${host}/simple/" }
 [[package]]
 name = "codec"
 version = "3.0"
-source = { registry = "https://packages.example/simple" }
+source = { registry = "https://${host}.example/simple" }
 `;
   expect(lockfileParser("tools/uv.lock")!(lock)).toEqual([
     { ecosystem: "PyPI", name: "codec", version: "1.0rc1" },
