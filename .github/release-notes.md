@@ -107,6 +107,8 @@
 - require verified fixes and sealed coverage for resolved findings ([#3965](https://github.com/openai/codex-security/pull/3965))
 - publish verified CrowdStrike findings to Cloud ([#2719](https://github.com/openai/codex-security/pull/2719))
 - validate cached assessment timestamps before replay ([#4179](https://github.com/openai/codex-security/pull/4179))
+- share patch file checks with hosted remediation ([#4160](https://github.com/openai/codex-security/pull/4160))
+- share Deep Scan comparison retries ([#3988](https://github.com/openai/codex-security/pull/3988))
 
 </details>
 
