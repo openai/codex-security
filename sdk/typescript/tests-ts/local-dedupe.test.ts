@@ -688,6 +688,35 @@ test("preparation retries with current evidence in the selected repository and r
   expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
 });
 
+test.each(["cache key", "vector"])(
+  "does not checkpoint a batch with a missing %s",
+  async (missing) => {
+    const f = await fixture();
+    const { findingId } = f.anchor;
+    const workbench = mock<typeof runWorkbench>(async () => ({
+      cacheKeys: missing === "cache key" ? {} : { [findingId]: "key" },
+      findingsToEmbed: [{ findingId }],
+    }));
+    if (missing === "vector") {
+      const sparse = await f.embed([f.anchor]);
+      delete sparse[0];
+      f.embed.mockResolvedValueOnce(sparse);
+    }
+    const local = new LocalDeduplication(
+      f.environment,
+      { repositoryId: f.targetId },
+      f.repository,
+      undefined,
+      workbench,
+      f.embedding,
+    );
+    await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+      `no ${missing}`,
+    );
+    expect(workbench).toHaveBeenCalledTimes(1);
+  },
+);
+
 test("overlapping preparations cannot store stale embeddings under a newer cache key", async () => {
   const f = await fixture();
   const newer = { ...f.anchor, title: "Updated while embedding" };

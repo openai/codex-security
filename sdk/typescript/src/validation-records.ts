@@ -40,8 +40,16 @@ export interface ValidateRecordsOptions {
 }
 
 /** Source-only validation; the host owns source access, execution, and persistence. */
-export async function validateRecords(
+export function validateRecords(
   input: ValidateRecordsInput,
+  options: ValidateRecordsOptions,
+): Promise<unknown> {
+  return validateRecordsInternal(input, options);
+}
+
+/** @internal */
+export async function validateRecordsInternal(
+  input: unknown,
   options: ValidateRecordsOptions,
 ): Promise<unknown> {
   options.signal?.throwIfAborted();

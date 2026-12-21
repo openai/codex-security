@@ -1,4 +1,9 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import {
+  VALIDATION_DISPOSITIONS,
+  type WorkflowSource,
+  type WorkflowReviewBinding,
+} from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
@@ -188,8 +193,7 @@ import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   assessFinding,
   type ValidationProvider,
-  type ValidationItemRecord,
-  type ValidationProvenance,
+  type ValidationProviderAssessment,
 } from "./validation-provider.js";
 export { SCAN_AUTH_MODES } from "./scan-settings.js";
 export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
@@ -577,29 +581,30 @@ export interface ValidationOptions extends Pick<
 }
 
 const validationResponseSchema = z.strictObject({
-  disposition: z.enum([
-    "reportable",
-    "suppressed",
-    "not_applicable",
-    "deferred",
-  ]),
+  disposition: z.enum(VALIDATION_DISPOSITIONS),
   report: z.string().trim().min(1),
 });
-
-export interface ValidationResult extends z.infer<
-  typeof validationResponseSchema
-> {
-  outputDir: string;
-  threadId: string | null;
-  provenance?: ValidationProvenance;
-  unavailable?: string;
-  record?: ValidationItemRecord;
-}
 
 const validationResultSchema = validationResponseSchema.extend({
   outputDir: z.string(),
   threadId: z.string().nullable(),
 });
+
+export interface ValidationResult
+  extends
+    z.infer<typeof validationResultSchema>,
+    Partial<
+      Pick<
+        ValidationProviderAssessment,
+        "provenance" | "unavailable" | "record"
+      >
+    > {}
+
+function isValidationProvider(
+  configured: ValidationProviderSettings | ValidationProvider,
+): configured is ValidationProvider {
+  return "validate" in configured && typeof configured.validate === "function";
+}
 
 const cachedValidationSchema = z.object({
   assessment: validationResultSchema,
@@ -1084,6 +1089,7 @@ export class CodexSecurity {
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
+      validationDisposition: (assessment) => assessment.disposition,
       repository: options.repositoryPath,
       options,
     });
@@ -1094,12 +1100,9 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider =
-        "validate" in configured && typeof configured.validate === "function"
-          ? configured
-          : validationProviderFromConfiguration(
-              configured as ValidationProviderSettings,
-            );
+      const provider = isValidationProvider(configured)
+        ? configured
+        : validationProviderFromConfiguration(configured);
       const assessment = await assessFinding(provider, options.finding, {
         repositoryPath: options.repositoryPath,
         signal,
@@ -1209,7 +1212,7 @@ export class CodexSecurity {
       let checkpoint:
         | {
             workflow: FindingWorkflow;
-            binding: JsonObject;
+            binding: WorkflowReviewBinding;
             key: string;
             replace: boolean;
           }
@@ -1288,7 +1291,7 @@ export class CodexSecurity {
             configuration,
           ),
         );
-        let source: JsonObject | null = null;
+        let source: WorkflowSource | null = null;
         // Caching is optional when private storage would exclude the entire target.
         if (!isWithin(sqliteHome, inputs.repository)) {
           if (isWithin(inputs.repository, sqliteHome)) {
@@ -1540,7 +1543,7 @@ export class CodexSecurity {
           privateStatePaths,
         });
         if (current !== null) {
-          if (workflowDigest(current) !== workflowDigest(binding["source"])) {
+          if (workflowDigest(current) !== workflowDigest(binding.source)) {
             throw new CodexSecurityError(
               "Repository changed during validation.",
             );
@@ -4390,10 +4393,10 @@ export class CodexSecurity {
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
-          result.repositoryFindings = (await listRepositoryFindings(
+          result.repositoryFindings = await openRepositoryFindings(
             runWorkbench,
             targetId,
-          )) as RepositoryFinding[] | undefined;
+          );
         }
       } catch (error) {
         warnFailure("update repository findings", error);
@@ -4894,6 +4897,7 @@ export class CodexSecurity {
   async #trackOperation<T>(
     operation: () => Promise<T>,
     telemetry?: {
+      validationDisposition?: (result: T) => ValidationResult["disposition"];
       command: OperationTelemetryEvent["command"];
       repository: string;
       options: Omit<ScanOptions, "validationProvider">;
@@ -4980,9 +4984,9 @@ export class CodexSecurity {
               ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
-          : telemetry?.command === "validate"
+          : telemetry?.validationDisposition
             ? {
-                validationDisposition: (result as ValidationResult).disposition,
+                validationDisposition: telemetry.validationDisposition(result),
               }
             : {},
       );
@@ -5904,10 +5908,10 @@ export class CodexSecurity {
         },
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      result.repositoryFindings = (await listRepositoryFindings(
+      result.repositoryFindings = await openRepositoryFindings(
         (args) => workbench(workbenchOptions, args),
         targetId,
-      )) as RepositoryFinding[] | undefined;
+      );
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6190,9 +6194,11 @@ export class CodexSecurity {
   }
 }
 
+type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
+
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
 export async function* findingPages(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   args: readonly string[],
 ): AsyncGenerator<JsonObject[] | undefined> {
   let offset = 0;
@@ -6222,7 +6228,7 @@ export async function* findingPages(
 }
 
 export async function listRepositoryFindings(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
@@ -6238,6 +6244,17 @@ export async function listRepositoryFindings(
     findings.push(...page);
   }
   return findings;
+}
+
+// History can contain partial rows. Only expose a complete projection on ScanResult.
+async function openRepositoryFindings(
+  workbench: FindingReader,
+  targetId: string,
+): Promise<readonly RepositoryFinding[] | undefined> {
+  const rows = await listRepositoryFindings(workbench, targetId);
+  return scanMetadataSchema.shape.repositoryFindings.validate(rows)
+    ? rows
+    : undefined;
 }
 
 export function createSecurity(

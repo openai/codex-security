@@ -1,8 +1,40 @@
+import { z } from "zod";
 import type { Finding } from "./models.js";
+
+export const VALIDATION_DISPOSITIONS = [
+  "reportable",
+  "suppressed",
+  "not_applicable",
+  "deferred",
+] as const;
+export type ValidationDisposition = (typeof VALIDATION_DISPOSITIONS)[number];
 
 export type FindingSearchScope =
   | { repositoryId: string; allRepositories?: never }
   | { allRepositories: true; repositoryId?: never };
+
+export const workflowSourceSchema = z.looseObject({
+  repository: z.string(),
+  revision: z.string(),
+  refsDigest: z.string(),
+  content: z.string(),
+  privateStatePaths: z.array(z.string()).optional(),
+});
+export type WorkflowSource = z.infer<typeof workflowSourceSchema>;
+
+export interface WorkflowReviewBinding {
+  version: number;
+  codexVersion: string;
+  source: WorkflowSource;
+  scope: Partial<FindingSearchScope>;
+  scanId?: string | null;
+  stage?: string;
+  model: string;
+  effort: string;
+  settingsDigest?: string;
+  promptDigest: string;
+  contractDigest: string;
+}
 
 export interface FindingSourceSnapshot {
   repositoryId: string | null;

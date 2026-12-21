@@ -1,3 +1,4 @@
+import type { ValidationDisposition } from "./finding-store.js";
 import { randomUUID } from "node:crypto";
 import {
   lstat,
@@ -36,7 +37,6 @@ type Finding = Pick<
   | "extensions"
 > &
   Record<string, unknown>;
-type Disposition = "reportable" | "suppressed" | "not_applicable" | "deferred";
 
 export interface CustomValidationResult {
   status: "complete" | "incomplete";
@@ -44,7 +44,7 @@ export interface CustomValidationResult {
   validations: Array<{
     candidateId: string;
     validation: {
-      disposition: Disposition;
+      disposition: ValidationDisposition;
       method: string;
       confidence: "high" | "medium" | "low";
       confidence_rationale: string;
