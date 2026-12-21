@@ -18,7 +18,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import {
   resolveTrustedExecutable,
@@ -83,22 +83,30 @@ describe("multiscan", () => {
     { path, revision }: Awaited<ReturnType<typeof repository>>,
   ) {
     expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
+    const host = dirname(path);
     await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
+    await executable(join(host, "git"), "#!/bin/sh\nexit 0\n");
     const roots = await localFetchProtectionRoots(source);
     await withProtectedExecutableRoots(roots, async () => {
-      expect(
-        await resolveTrustedExecutable("git", { PATH: path }, []),
-      ).toBeNull();
+      const env = { PATH: [path, host].join(delimiter) };
+      expect(await resolveTrustedExecutable("git", env, [])).toMatchObject({
+        executable: join(host, "git"),
+      });
     });
   }
 
-  testPosix(
-    "skips a FIFO when Git selects the suffixed repository",
-    async () => {
+  testPosix.each(["FIFO", "stale commondir alias"])(
+    "protects only the selected suffixed repository after a %s",
+    async (kind) => {
       const root = await temporaryDirectory();
       const source = join(root, "source");
       const selected = await repository(root, "source.git");
-      expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      if (kind === "FIFO") {
+        expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      } else {
+        await repository(root, "source");
+        await writeFile(join(source, ".git", "commondir"), root + "/.\n");
+      }
       await expectProtectedSource(source, selected);
     },
   );

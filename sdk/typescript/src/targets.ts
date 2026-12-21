@@ -10,6 +10,7 @@ import { constants, realpathSync, type Stats } from "node:fs";
 import {
   lstat,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -404,14 +405,24 @@ export async function readGitPointer(
 
 /** @internal Git checks HEAD before consulting a common directory pointer. */
 export async function isGitHead(
-  directory: string,
+  path: string | Buffer,
   head: Stats,
   signal?: AbortSignal,
 ) {
-  const path = join(directory, "HEAD");
-  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
-  const contents = await readGitPointer(path, signal);
-  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+  if (head.isSymbolicLink()) {
+    const target = await readlink(path);
+    return target.startsWith("refs/") || target.startsWith(`refs${sep}`);
+  }
+  // Git's validate_headref inspects at most 255 bytes.
+  const header = Buffer.alloc(255);
+  const file = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NONBLOCK ?? 0) |
+      (constants.O_NOFOLLOW ?? 0),
+  );
+  await abortable(() => file.read(header), signal).finally(() => file.close());
+  return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
 }
 
 export async function isGitMetadataDirectory(
@@ -475,7 +486,8 @@ export async function isGitMetadataDirectory(
   if (!head.isFile() && !head.isSymbolicLink()) return false;
   const common = await metadata("commondir");
   if (common && !common.isFile()) {
-    if (!(await isGitHead(repository, head, signal))) return false;
+    if (!(await isGitHead(join(repository, "HEAD"), head, signal)))
+      return false;
     requireGitPointer(join(repository, "commondir"), common);
   }
   try {

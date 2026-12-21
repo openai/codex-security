@@ -1,12 +1,5 @@
 import { constants } from "node:fs";
-import {
-  access,
-  lstat,
-  open,
-  readlink,
-  realpath,
-  stat,
-} from "node:fs/promises";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { throwIfAborted } from "./errors.js";
@@ -42,7 +35,7 @@ async function bareMetadataRoots(
     if (
       common &&
       !common.isFile() &&
-      !(await isGitHead(directory, head, signal))
+      !(await isGitHead(join(directory, "HEAD"), head, signal))
     )
       continue;
     if (common || ((await entry("objects")) && (await entry("refs"))))
@@ -106,8 +99,10 @@ async function metadataStorage(
   context: MetadataContext,
 ): Promise<string | null> {
   const { signal, fetchSources } = context;
-  if (!(await readIfPresent(() => hasHead(directory, !!fetchSources), signal)))
-    return null;
+  const path = pathBytes(`${directory}${sep}HEAD`);
+  const head = await readIfPresent(() => lstat(path), signal);
+  if (!head?.isFile() && !head?.isSymbolicLink()) return null;
+  if (fetchSources && !(await isGitHead(path, head, signal))) return null;
   const commonMarker = `${directory}${sep}commondir`;
   const hasCommon = await readIfPresent(
     () => lstat(pathBytes(commonMarker)),
@@ -132,39 +127,13 @@ async function metadataStorage(
   return storage;
 }
 
-async function hasHead(directory: string, validate: boolean) {
-  const head = pathBytes(`${directory}${sep}HEAD`);
-  const entry = await lstat(head);
-  if (!entry.isFile() && !entry.isSymbolicLink()) return false;
-  if (!validate) return true;
-  // Local fetch validates HEAD before following the commondir pointer.
-  if (entry.isSymbolicLink()) {
-    const target = await readlink(head);
-    return target.startsWith("refs/") || target.startsWith(`refs${sep}`);
-  }
-  // Git's validate_headref inspects the first 255 bytes.
-  const header = Buffer.alloc(255);
-  const file = await open(
-    head,
-    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
-  );
-  await file.read(header).finally(() => file.close());
-  return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
-}
-
 /** Find the worktrees a local fetch can select before choosing a host Git. */
 export async function localFetchProtectionRoots(
   repository: string,
   signal?: AbortSignal,
 ) {
   const requested = gitPath(repository);
-  const sources = new Set([requested]);
-  const context = {
-    directory: process.cwd(),
-    environment: process.env,
-    signal,
-    fetchSources: sources,
-  };
+  let sources = new Set([requested]);
   // Git's enter_repo tries each spelling with and without a worktree marker.
   const candidates = [requested, `${requested}.git`].flatMap((source) => [
     { source, path: `${source}${sep}.git` },
@@ -177,6 +146,14 @@ export async function localFetchProtectionRoots(
       if (path !== source) sources.add(source);
       // Match Git's gitfile size bound, including for a local bundle source.
       if (entry.isFile() && entry.size > 1024 * 1024) break;
+      // Discard aliases from rejected candidates. A stale commondir may point
+      // to an unrelated host directory containing the real Git executable.
+      const context = {
+        directory: process.cwd(),
+        environment: process.env,
+        signal,
+        fetchSources: new Set([requested, source]),
+      };
       const directory = entry.isDirectory()
         ? path
         : await metadataPointer(path, "gitdir: ", context);
@@ -188,7 +165,7 @@ export async function localFetchProtectionRoots(
       }
       // Bare repositories can have an alias and no enclosing .git marker.
       const admin = await abortable(() => realGitPath(directory), signal);
-      sources.add(source).add(directory).add(admin).add(storage);
+      sources = context.fetchSources.add(directory).add(admin).add(storage);
       if (storage !== directory) {
         const marker = await metadataPointer(
           join(admin, "gitdir"),
