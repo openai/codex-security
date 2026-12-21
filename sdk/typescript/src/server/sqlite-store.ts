@@ -14,6 +14,7 @@ import {
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "../runtime.js";
+import { checkEmittedJsonNumber } from "../external-import-contract.js";
 import { FindingsError } from "./errors.js";
 import type {
   EmbeddedFinding,
@@ -86,6 +87,19 @@ const replies: {
   },
 };
 
+function storedField(_key: string, value: unknown) {
+  if (isNumberObject(value)) value = +value;
+  checkEmittedJsonNumber(value, checkStoredNumber);
+  return value;
+}
+
+function checkStoredNumber(value: number) {
+  if (!Number.isFinite(value))
+    throw new TypeError(
+      "Stored finding JSON cannot contain non-finite numbers.",
+    );
+}
+
 export class SqliteFindingsStore implements FindingsStore {
   private options?: Promise<WorkbenchCommandOptions>;
 
@@ -129,16 +143,7 @@ export class SqliteFindingsStore implements FindingsStore {
   ): Promise<FindingStoreCommands[K]["output"]> {
     const input = JSON.stringify(
       payload,
-      command === "store-findings"
-        ? (_key, value: unknown) => {
-            if (isNumberObject(value)) value = +value;
-            if (typeof value === "number" && !Number.isFinite(value))
-              throw new TypeError(
-                "Stored finding JSON cannot contain non-finite numbers.",
-              );
-            return value;
-          }
-        : undefined,
+      command === "store-findings" ? storedField : undefined,
     );
     const options = await (this.options ??= this.resolveOptions().catch(
       (error: unknown) => {
@@ -149,8 +154,7 @@ export class SqliteFindingsStore implements FindingsStore {
     const result = await runWorkbench(options, [command], input);
     const error = result["error"];
     if (error === undefined) {
-      // Bind the reply to what SQLite received, even if the caller changed its
-      // input during the request or supplied getters and JSON hooks.
+      // Reading the caller's object again can rerun getters or observe later edits.
       const request: unknown =
         input === undefined ? undefined : JSON.parse(input);
       const reply = replies[command](result, request);

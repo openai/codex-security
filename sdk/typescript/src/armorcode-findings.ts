@@ -32,7 +32,8 @@ export function isArmorCodeFinding(row: ArmorCodeFinding): boolean {
   );
 }
 
-function armorCodeId(finding: ArmorCodeFinding): string {
+function armorCodeId(row: unknown): string {
+  const finding = record(row, "ArmorCode finding");
   for (const key of idFields) {
     const value = finding[key];
     if (value == null) continue;
@@ -206,7 +207,7 @@ export function normalizeArmorCodeFindings(
         { advisory_ids },
       );
     },
-    (value) => armorCodeId(record(value, "ArmorCode finding")),
+    armorCodeId,
     target,
     { report },
   );

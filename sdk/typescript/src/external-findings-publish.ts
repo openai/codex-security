@@ -2271,11 +2271,7 @@ async function preparePublicationInput(
           !current.approvedRepositoryPlatform;
         if (adoptStrictRepository) current.approvedRepositoryPlatform = "other";
         // Validate the entire saved envelope before resuming any uploads.
-        const cached = (current.receipts ?? []).map(validateImportReceipt);
-        if (cached.length > requests.length)
-          throw new CodexSecurityError(
-            "Saved publication has more receipts than requests.",
-          );
+        const cached = acknowledgedReceipts(requests, current.receipts);
         if (importScope && cached.length < requests.length)
           await confirmDestination();
         const acknowledged: AcknowledgedBatch[] = [];
@@ -2288,13 +2284,14 @@ async function preparePublicationInput(
           progress("uploading", 0, ready);
           let acknowledgedCount = 0;
           for (const [batchIndex, batch] of requests.entries()) {
-            const checked = matchPublicationReceipt(
+            const checked =
               cached[batchIndex] ??
+              matchPublicationReceipt(
                 validateImportReceipt(
                   await request(`${importPrefix}/finding_imports`, batch),
                 ),
-              batch,
-            );
+                batch,
+              );
             acknowledged.push(checked);
             acknowledgedCount += checked.receipt.item_count;
             progress("uploading", acknowledgedCount, ready);

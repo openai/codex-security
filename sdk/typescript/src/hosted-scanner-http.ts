@@ -5,7 +5,7 @@ import {
 } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { sortedJsonMembers, wireJson } from "./record.js";
+import { stringifySortedJson, wireJson } from "./record.js";
 import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
@@ -15,7 +15,7 @@ export interface HostedScannerHttpOptions {
   signal?: AbortSignal;
 }
 
-export { wireJson };
+export { stringifySortedJson as stringifyHostedResponse, wireJson };
 
 export function hostedNumberToken(value: unknown): string | undefined {
   return wireJson.isRawJSON(value) ? value.rawJSON : undefined;
@@ -43,23 +43,9 @@ export function parseHostedScannerJson(
   );
 }
 
-/** Order members on capture so replay ignores differences in vendor member order. */
-export function stringifyHostedResponse(
-  value: unknown,
-  formatNumber?: (token: string) => string,
-): string {
-  return JSON.stringify(value, (_key, field: unknown) => {
-    if (wireJson.isRawJSON(field))
-      return formatNumber
-        ? wireJson.rawJSON(formatNumber(field.rawJSON))
-        : field;
-    return sortedJsonMembers(field);
-  });
-}
-
 /** Store native evidence by exact numeric value, independently of its wire spelling. */
 export function stringifyHostedEvidence(value: unknown): string {
-  return stringifyHostedResponse(value, canonicalNumber);
+  return stringifySortedJson(value, canonicalNumber);
 }
 
 export function hostedRepositoryUrl(value: unknown, label: string): string {

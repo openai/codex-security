@@ -13,19 +13,27 @@ export const wireJson = JSON as JSON & {
   isRawJSON(value: unknown): value is RawJson;
 };
 
-export function sortedJsonMembers(value: unknown): unknown {
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, value[key]]),
-  );
+/** Preserve raw tokens as JSON scalars when sorting object members for replay. */
+export function stringifySortedJson(
+  value: unknown,
+  formatNumber?: (token: string) => string,
+): string {
+  return JSON.stringify(value, (_key, field: unknown) => {
+    if (!isRecord(field)) return field;
+    if (wireJson.isRawJSON?.(field))
+      return formatNumber
+        ? wireJson.rawJSON(formatNumber(field.rawJSON))
+        : field;
+    return Object.fromEntries(
+      Object.keys(field)
+        .sort()
+        .map((key) => [key, field[key]]),
+    );
+  });
 }
 
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, child: unknown) =>
-    sortedJsonMembers(child),
-  );
+  return stringifySortedJson(value);
 }
 
 export function nodeErrorCode(error: unknown): string | undefined {

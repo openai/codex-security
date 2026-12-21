@@ -6,6 +6,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { Finding } from "../src/models.js";
 import { z } from "zod";
 import * as runtime from "../src/runtime.js";
+import { wireJson } from "../src/record.js";
 import { LocalDeduplication } from "../src/deduplication/local.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
@@ -99,18 +100,6 @@ test("SQLite validates replies against the dispatched IDs and pagination", async
     ...page,
     findings: [{ findingId: id }],
   });
-});
-
-test("acknowledgments use the serialized identity without evaluating it twice", async () => {
-  const { store } = await fixture();
-  const entry = embedded(1);
-  const id = entry.finding.findingId;
-  let reads = 0;
-  Object.defineProperty(entry.finding, "findingId", {
-    get: () => (++reads === 1 ? id : "changed"),
-  });
-  expect(await store.insert([entry])).toEqual([id]);
-  expect(reads).toBe(1);
 });
 
 function group(groupId: string, ...findingIds: string[]) {
@@ -394,7 +383,7 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
 const nonfinite = new TypeError(
   "Stored finding JSON cannot contain non-finite numbers.",
 );
-test("nonfinite vectors and nested numbers invalidate the entire batch before storage", async () => {
+test("nonfinite or lossy numbers invalidate the entire batch before storage", async () => {
   const { store, environment } = await fixture();
   const original = embedded(1);
   await store.insert([original], "repository-a");
@@ -407,11 +396,15 @@ test("nonfinite vectors and nested numbers invalidate the entire batch before st
     embedded(3, [1, NaN]),
     nested(-Infinity),
     nested(new Number(Infinity)),
+    nested(wireJson.rawJSON("1e400")),
   ]) {
     await expect(
       store.insert([embedded(2), invalid], "repository-a"),
     ).rejects.toThrow(nonfinite);
   }
+  await expect(
+    store.insert([embedded(2), nested(wireJson.rawJSON("1.0000000000000001"))]),
+  ).rejects.toThrow(/loses precision/);
   const reopened = new SqliteFindingsStore(environment);
   expect((await reopened.list(page)).findings).toEqual([original.finding]);
   using db = new Database(databaseFile(environment));
@@ -425,6 +418,9 @@ test("serializes getters and toJSON once and preserves their emitted values in S
   const { store, environment } = await fixture();
   const entry = embedded(1);
   const events: string[] = [];
+  const id = entry.finding.findingId;
+  const readId = mock(() => id);
+  Object.defineProperty(entry.finding, "findingId", { get: readId });
   const convertedNumber = new Number(Infinity);
   convertedNumber.valueOf = () => {
     events.push("number valueOf");
@@ -469,7 +465,8 @@ test("serializes getters and toJSON once and preserves their emitted values in S
       },
     },
   };
-  await store.insert([entry], "repository-a");
+  expect(await store.insert([entry], "repository-a")).toEqual([id]);
+  expect(readId).toHaveBeenCalledTimes(1);
   expect(events).toEqual([
     "getter",
     "toJSON",

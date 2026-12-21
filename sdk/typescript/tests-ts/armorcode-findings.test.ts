@@ -231,22 +231,15 @@ test.each(["local", "cloud"] as const)(
 
 test("ArmorCode excludes non-object rows without losing neighboring evidence", () => {
   const row = { id: 42, title: "Retained", extra: { metric: 1 } };
-  const { read, excluded, findings } = normalizeArmorCodeFindings([
-    null,
-    row,
-    [],
-  ]);
-  expect(read).toBe(3);
-  expect(excluded).toEqual(
-    [1, 3].map((position) => ({
+  expect(normalizeArmorCodeFindings([null, row, []])).toMatchObject({
+    read: 3,
+    excluded: [1, 3].map((position) => ({
       position,
       source_finding_id: null,
       reason: "ArmorCode finding must be an object.",
     })),
-  );
-  expect(findings).toMatchObject([
-    { source_finding_id: "42", evidence: { source_data: row } },
-  ]);
+    findings: [{ source_finding_id: "42", evidence: { source_data: row } }],
+  });
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
