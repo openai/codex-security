@@ -4,7 +4,16 @@ import {
   type FrozenDependencyAdvisory,
 } from "../../advisory.js";
 import { pythonName, type DependencyPackage } from "../../package.js";
-import type { Scope } from "./claims.js";
+import { z } from "zod";
+
+export const scopeSchema = z.strictObject({
+  id: z.string(),
+  component: z.string(),
+  ecosystem: z.string(),
+  revision: z.string(),
+  gitRepository: z.string().optional(),
+});
+export type Scope = z.infer<typeof scopeSchema>;
 
 type PackageLead =
   | { kind: "package"; pkg: DependencyPackage }

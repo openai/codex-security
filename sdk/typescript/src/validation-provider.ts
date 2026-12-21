@@ -1,5 +1,18 @@
+import { z } from "zod";
+import { continuumObservations } from "./continuum-validation-evidence.js";
+import {
+  VALIDATION_DISPOSITIONS,
+  type ValidationDisposition,
+} from "./finding-store.js";
 import { errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
+import { isRecord } from "./record.js";
+
+const nonblank = z.string().trim().min(1);
+export const validationResponseSchema = z.strictObject({
+  disposition: z.enum(VALIDATION_DISPOSITIONS),
+  report: nonblank,
+});
 
 export interface ValidationProvenance {
   provider: string;
@@ -12,9 +25,15 @@ export interface ValidationProvenance {
 /** Known provenance categories, or a future category preserved as reported. */
 export type ValidationBasis =
   "GRAPH" | "CODE" | "FINDING" | "INFERRED" | (string & {});
-export type ValidationResultScope = "finding" | "issue";
-export type ValidationClaimMatch =
-  "on_target" | "on_target_escalated" | "different_flaw" | "unknown";
+const resultScope = z.enum(["finding", "issue"]);
+const claimMatch = z.enum([
+  "on_target",
+  "on_target_escalated",
+  "different_flaw",
+  "unknown",
+]);
+export type ValidationResultScope = z.infer<typeof resultScope>;
+export type ValidationClaimMatch = z.infer<typeof claimMatch>;
 
 /** Conclusions only. Proof bodies and console output are not report fields. */
 export interface ValidationItemRecord {
@@ -36,7 +55,7 @@ export interface ValidationItemRecord {
   restartRequired?: true;
   /** The local serializer rejected the input before any upload. */
   invalidInput?: boolean;
-  disposition?: ValidationProviderAssessment["disposition"];
+  disposition?: ValidationDisposition;
   submittedAt?: string;
   provider: string;
   verdict: string;
@@ -72,13 +91,71 @@ export interface ValidationItemRecord {
   unavailable?: string;
 }
 
-export interface ValidationProviderAssessment {
-  disposition: "reportable" | "suppressed" | "not_applicable" | "deferred";
-  report: string;
+export interface ValidationProviderAssessment extends z.output<
+  typeof validationResponseSchema
+> {
   provenance: ValidationProvenance;
   unavailable?: string;
   record?: ValidationItemRecord;
 }
+
+// Check every documented field, including optional fields when present.
+type SchemaFields<T> = { [K in keyof T]-?: z.ZodType<T[K]> };
+const text = z.string();
+const optionalText = text.optional();
+const flag = z.literal(true).optional();
+const itemRecord = z.object({
+  itemId: nonblank,
+  findingId: optionalText,
+  findingArn: optionalText,
+  issueId: optionalText,
+  issueArn: optionalText,
+  issueUnlinked: flag,
+  admissionConflict: flag,
+  validationArtifactId: optionalText,
+  scoringArtifactId: optionalText,
+  scoringPending: z.boolean().optional(),
+  restartRequired: flag,
+  invalidInput: z.boolean().optional(),
+  disposition: validationResponseSchema.shape.disposition.optional(),
+  submittedAt: optionalText,
+  provider: nonblank,
+  verdict: text,
+  terminalStatus: optionalText,
+  statusMessage: optionalText,
+  severityBefore: text,
+  severityAfter: text,
+  providerSeverity: optionalText,
+  issueVerdict: optionalText,
+  resultScope: resultScope.optional(),
+  issueFindingCount: z.int().nonnegative().optional(),
+  reachableFromAttacker: z.boolean().optional(),
+  joinedValidatedIssue: z.boolean().optional(),
+  reasons: z.array(z.object({ basis: text, reason: text })),
+  claimMatch,
+  issueUrl: optionalText,
+  freshness: z.object({
+    evidenceCreatedAt: optionalText,
+    validatedAt: optionalText,
+    scoredAt: optionalText,
+    stale: z.boolean(),
+    reasons: z.array(text),
+  } satisfies SchemaFields<ValidationItemRecord["freshness"]>),
+  unavailable: optionalText,
+} satisfies SchemaFields<ValidationItemRecord>);
+
+const providerAssessment = z.object({
+  ...validationResponseSchema.shape,
+  provenance: z.object({
+    provider: nonblank,
+    providerVersion: text,
+    referenceId: optionalText,
+    referenceUrl: optionalText,
+    validatedAt: optionalText,
+  } satisfies SchemaFields<ValidationProvenance>),
+  unavailable: optionalText,
+  record: itemRecord.optional(),
+} satisfies SchemaFields<ValidationProviderAssessment>);
 
 export interface ValidationProviderContext {
   repositoryPath: string;
@@ -101,7 +178,7 @@ export function validationText(input: unknown, limit?: number) {
   return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
-type ValidationInput = Finding | Record<string, unknown> | string;
+export type ValidationInput = Finding | Record<string, unknown> | string;
 
 /** Host-side extension point for supplemental finding validation. */
 export interface ValidationProvider {
@@ -145,16 +222,77 @@ export function supplementalValidationStatus(
     : "complete";
 }
 
-export async function assessFinding(
+function snapshotInput(finding: string | object) {
+  try {
+    const input = structuredClone(finding);
+    if (typeof input === "string") return { input };
+    if (isRecord(input))
+      return { input, occurrenceId: validationText(input["occurrenceId"]) };
+  } catch {
+    // A clone error can include the submitted value in its message.
+  }
+}
+
+const invalidInput = "Cannot copy finding for the validation provider.";
+
+function checkedAssessment(
+  provider: ValidationProvider,
+  occurrenceId: string | undefined,
+  original: ValidationProviderAssessment | undefined,
+): ValidationProviderAssessment {
+  const invalid = "Invalid validation provider assessment.";
+  try {
+    const reply: unknown = structuredClone(original);
+    if (!providerAssessment.validate(reply))
+      return unavailableAssessment(provider, invalid);
+    if (reply.record && occurrenceId && reply.record.itemId !== occurrenceId)
+      return unavailableAssessment(
+        provider,
+        "Validation provider returned a different occurrence.",
+      );
+    if (
+      reply.record?.disposition &&
+      reply.record.disposition !== reply.disposition
+    )
+      return unavailableAssessment(
+        provider,
+        "Inconsistent validation provider dispositions.",
+      );
+    // Keep private Continuum retry evidence associated with the detached record.
+    if (reply.record && original?.record) {
+      const observation = continuumObservations.get(original.record);
+      if (observation)
+        continuumObservations.set(reply.record, structuredClone(observation));
+    }
+    return reply;
+  } catch {
+    return unavailableAssessment(provider, invalid);
+  }
+}
+
+async function assessOne(
+  provider: ValidationProvider,
+  request: ReturnType<typeof snapshotInput>,
+  context: ValidationProviderContext,
+) {
+  if (!request) return unavailableAssessment(provider, invalidInput);
+  try {
+    return checkedAssessment(
+      provider,
+      request.occurrenceId,
+      await provider.validate(request.input, { ...context }),
+    );
+  } catch (error) {
+    return unavailableAssessment(provider, error);
+  }
+}
+
+export function assessFinding(
   provider: ValidationProvider,
   finding: string | object,
   context: ValidationProviderContext,
 ) {
-  try {
-    return await provider.validate(finding as ValidationInput, context);
-  } catch (error) {
-    return unavailableAssessment(provider, error);
-  }
+  return assessOne(provider, snapshotInput(finding), context);
 }
 
 /** Keep failures local to the failed call, including single-item providers. */
@@ -163,14 +301,28 @@ export async function assessBatch(
   findings: readonly ValidationInput[],
   context: ValidationProviderContext,
 ) {
+  // Capture the complete order and identities before the first callback.
+  const requests = findings.map(snapshotInput);
   if (!provider.validateBatch)
     return Promise.all(
-      findings.map((item) => assessFinding(provider, item, context)),
+      requests.map((request) => assessOne(provider, request, context)),
     );
   try {
-    return await provider.validateBatch(findings, context);
+    if (!requests.every((request) => request !== undefined))
+      throw new Error(invalidInput);
+    const replies = await provider.validateBatch(
+      requests.map(({ input }) => input),
+      { ...context },
+    );
+    if (!Array.isArray(replies) || replies.length !== requests.length)
+      throw new Error(
+        "Validation provider must return one assessment per finding.",
+      );
+    return requests.map(({ occurrenceId }, index) =>
+      checkedAssessment(provider, occurrenceId, replies[index]),
+    );
   } catch (error) {
-    return findings.map(() => unavailableAssessment(provider, error));
+    return requests.map(() => unavailableAssessment(provider, error));
   }
 }
 

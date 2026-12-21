@@ -1,11 +1,31 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readCodexSessionTurn } from "../../scripts/codex_session.mjs";
 import { importSource } from "./import-module.ts";
 
 const { workerTokenUsage } = await importSource(
   "src/deep-scan/usage-receipt.ts",
 );
 const usage = { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 };
+
+test("session callbacks can receive a completion without token usage", async () => {
+  async function* events(): AsyncGenerator<{
+    type: "turn.completed";
+    usage: typeof usage;
+  }> {
+    throw new TypeError("Cannot read cache_write_input_tokens of null");
+  }
+  const result = await readCodexSessionTurn({
+    thread: { id: "test" },
+    events: events(),
+    onEvent(event) {
+      const expected: typeof event = { type: "turn.completed", usage: null };
+      assert.deepEqual(event, expected);
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.usage, null);
+});
 
 test("worker receipts distinguish defaulted, measured and legacy cache writes", () => {
   const zero = { cache_write_input_tokens: 0 };

@@ -42,6 +42,7 @@ import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
 import { regexes } from "zod/v4/core";
 import {
   array,
+  isGuid,
   normalizeRecords,
   hostedRepositoryPath,
   repositoryFilePath,
@@ -153,15 +154,8 @@ export interface SnykIssuesExport extends SnykScope {
   pages: { startingAfter: string | null; responseJson: string }[];
 }
 
-function isUuid(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value)
-  );
-}
-
 function uuid(value: unknown, label: string): string {
-  if (!isUuid(value)) throw new Error(`${label} must be a UUID.`);
+  if (!isGuid(value)) throw new Error(`${label} must be a UUID.`);
   return value.toLowerCase();
 }
 
@@ -788,7 +782,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   if (
     !isRecord(issue) ||
     issue["type"] !== "issue" ||
-    (!hosted && !isUuid(issue["id"]))
+    (!hosted && !isGuid(issue["id"]))
   )
     return false;
   const attributes = issue["attributes"];
@@ -796,7 +790,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   const relationType = (name: string) => {
     const link = isRecord(links) ? links[name] : undefined;
     const resource = isRecord(link) ? link["data"] : undefined;
-    return isRecord(resource) && (hosted || isUuid(resource["id"]))
+    return isRecord(resource) && (hosted || isGuid(resource["id"]))
       ? resource["type"]
       : undefined;
   };
@@ -819,13 +813,13 @@ function linkedSnykResources(data: Resource, json: boolean, hosted = false) {
   const attributes = project?.["attributes"];
   const nativeProject =
     project?.["type"] === "project" &&
-    isUuid(project["id"]) &&
+    isGuid(project["id"]) &&
     isRecord(attributes) &&
     "origin" in attributes &&
     "type" in attributes;
   if (!nativeProject) {
     const target = originalSnykResource(data, "target", json);
-    if (target?.["type"] !== "target" || !isUuid(target["id"])) return false;
+    if (target?.["type"] !== "target" || !isGuid(target["id"])) return false;
   }
   if (!hosted) {
     // A project or target alone only identifies an unmarked row with the complete monitor scope.
@@ -1120,7 +1114,7 @@ export function normalizeSnykIssues(
       const product = asRecord(issue["attributes"])?.["type"];
       // A missing product cannot establish that this resource belongs to another selection.
       if (
-        isUuid(identifier) &&
+        isGuid(identifier) &&
         (!text(product) || product === issueTypes[source.product])
       ) {
         const id = identifier.toLowerCase();
