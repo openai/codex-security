@@ -243,6 +243,13 @@ function workbenchDatabasePath(environment: ProcessEnvironment): string {
 export async function savedCheckoutBoundaries(
   environment: ProcessEnvironment,
 ): Promise<SavedBoundaries | undefined> {
+  return readExistingSnapshot(environment, savedCheckouts);
+}
+
+async function readExistingSnapshot<T>(
+  environment: ProcessEnvironment,
+  select: (database: SnapshotDatabase) => T,
+): Promise<T | undefined> {
   const path = workbenchDatabasePath(environment);
   try {
     await access(path);
@@ -250,7 +257,7 @@ export async function savedCheckoutBoundaries(
     if (nodeErrorCode(error) === "ENOENT") return undefined;
     throw error;
   }
-  return readSnapshot(path, savedCheckouts);
+  return readSnapshot(path, select);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
@@ -264,6 +271,52 @@ export async function savedDiscoveryRoots(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
   return [...new Set([...targets, ...currentRoots.flat()])];
+}
+
+export interface RegisteredScanAuthority {
+  id: string;
+  target_path: string;
+  target_revision: string;
+  status: string;
+  seal_manifest_digest: string | null;
+  recipe: Record<string, unknown>;
+}
+
+/** Read the original registration before recovery can start another worker. */
+export async function readRegisteredScanAuthority(
+  scanDirectory: string,
+  environment: ProcessEnvironment,
+  signal?: AbortSignal,
+): Promise<RegisteredScanAuthority | undefined> {
+  signal?.throwIfAborted();
+  return readExistingSnapshot(environment, (database) => {
+    const fields = [
+      "id",
+      "target_path",
+      "target_revision",
+      "status",
+      "seal_manifest_digest",
+      "recipe_json",
+    ];
+    const columns = tableColumns(database, "scans");
+    if (!columns.has("scan_dir") || fields.some((field) => !columns.has(field)))
+      return undefined;
+    // JSON quoting keeps embedded NULs from truncating identity fields on Node 22.
+    const entries = fields.map((field) => `'${field}', ${field}`).join(", ");
+    const [row] = readRows<{ registration: string }>(
+      database,
+      `SELECT json_object(${entries}) AS registration FROM scans WHERE scan_dir = ?`,
+      scanDirectory,
+    );
+    if (!row) return undefined;
+    const { recipe_json, ...scan } = JSON.parse(row.registration) as Omit<
+      RegisteredScanAuthority,
+      "recipe"
+    > & { recipe_json: string | null };
+    if (!recipe_json) return undefined;
+    const recipe: unknown = JSON.parse(recipe_json);
+    return isRecord(recipe) ? { ...scan, recipe } : undefined;
+  });
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };
