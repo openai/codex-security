@@ -275,6 +275,9 @@ export function requireJsonNumber(value: number, label: string): void {
   requireSafeJsonInteger(value, label);
 }
 
+export const cloudImportProviders: readonly string[] =
+  schema.$defs.ImportSource.properties.provider.enum;
+
 /** Report metadata is retained in previews and receipts without Cloud evidence size limits. */
 export function validateExternalReport(
   report: Record<string, unknown> | undefined,

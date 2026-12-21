@@ -1,4 +1,5 @@
 import { readScannerJson } from "./scanner-import.js";
+import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
   withPublicationLock as withImportLock,
@@ -115,6 +116,7 @@ import {
 } from "./external-findings.js";
 import {
   canonicalNumber,
+  cloudImportProviders,
   cloudRepositoryUrlKey,
   validateImportRequest,
   validateExternalEvidence,
@@ -201,12 +203,14 @@ export class ExternalPublicationError extends CodexSecurityError {
   }
 }
 
+const savedSeverities = z.array(z.string()).optional();
+
 interface SavedSubmission {
   accountId: string;
   trivyRepositoryUrl?: string;
   requests: FindingImportRequest[];
   receipts?: FindingImportReceipt[];
-  repositorySeverities?: string[];
+  repositorySeverities?: z.infer<typeof savedSeverities>;
   semgrepPartialScopeDigest?: string;
   /** Catalog URL when this source selection was approved, before any repository rename. */
   approvedRepositoryUrl?: string;
@@ -749,6 +753,8 @@ export async function prepareNormalizedPublication(
 ): Promise<PreparedExternalPublication> {
   const settings = snapshotImportOptions(options);
   requireCloudReader(settings);
+  if (!cloudImportProviders.includes(settings.provider))
+    throw new CodexSecurityError("Unsupported Cloud import provider.");
   return preparePublicationInput(
     normalizedPublicationInput(input, settings.provider),
     settings,
@@ -937,6 +943,7 @@ function normalizedPublicationInput(
     "cloud",
     provider,
   );
+  validateSourceRecords(current, "reader");
   if (current.snykRestContext !== undefined) {
     if (provider !== "snyk")
       throw new CodexSecurityError(
@@ -956,7 +963,6 @@ function normalizedPublicationInput(
   if (markedSemgrep || "semgrepPlatformScope" in current)
     semgrepPlatformReportScope(current, provider);
   validatePublicationFindings(current);
-  validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
   return {
     current,
@@ -1375,6 +1381,10 @@ async function preparePublicationInput(
     )
       throw new Error("Saved import destination does not match.");
     checkFindingProvider({ ...parsed, findings: actual }, provider);
+    if (!savedSeverities.validate(content.repositorySeverities))
+      throw new CodexSecurityError(
+        "Saved repository severities must be an array of strings.",
+      );
     const expected = repositoryFindings(parsed, content.repositorySeverities);
     if (canonicalJson(actual) !== canonicalJson(expected.map(wireFinding)))
       throw new CodexSecurityError(

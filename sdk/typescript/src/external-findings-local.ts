@@ -853,10 +853,8 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
-  validateLocalFindings(current);
-  if (current.report !== undefined && !isRecord(current.report))
-    throw new CodexSecurityError("Report metadata must be an object.");
   validateSourceRecords(current, "custom");
+  validateLocalFindings(current);
 
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
@@ -955,6 +953,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
+  if (parsedInput === undefined) validateSourceRecords(current, "reader");
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -977,7 +976,6 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
-  if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(
     options.repository,
     dependencies,
