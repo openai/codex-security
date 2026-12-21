@@ -29,6 +29,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
+  validateSourceEnvelope,
   validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
@@ -853,8 +854,9 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
-  validateSourceRecords(current, "custom");
+  validateSourceEnvelope(current);
   validateLocalFindings(current);
+  validateSourceRecords(current, "custom");
 
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
@@ -953,7 +955,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  if (parsedInput === undefined) validateSourceRecords(current, "reader");
+  if (parsedInput === undefined) validateSourceEnvelope(current);
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -976,6 +978,7 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
+  if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(
     options.repository,
     dependencies,

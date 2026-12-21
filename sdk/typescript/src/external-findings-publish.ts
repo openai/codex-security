@@ -109,6 +109,7 @@ import {
   snapshotSourceRepositories,
   type ExternalSourceRepository,
   snapshotImportOptions,
+  validateSourceEnvelope,
   validateSourceRecords,
   cloneImportPreview,
   snapshotNormalizedFindings,
@@ -943,7 +944,7 @@ function normalizedPublicationInput(
     "cloud",
     provider,
   );
-  validateSourceRecords(current, "reader");
+  validateSourceEnvelope(current);
   if (current.snykRestContext !== undefined) {
     if (provider !== "snyk")
       throw new CodexSecurityError(
@@ -963,6 +964,7 @@ function normalizedPublicationInput(
   if (markedSemgrep || "semgrepPlatformScope" in current)
     semgrepPlatformReportScope(current, provider);
   validatePublicationFindings(current);
+  validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
   return {
     current,

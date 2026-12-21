@@ -69,16 +69,18 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
-export function validateSourceRecords(
-  input: ExternalFindings,
-  mode: "reader" | "custom",
-) {
+export function validateSourceEnvelope(input: ExternalFindings) {
   // Check the snapshot in place. Keep reader metadata and native diagnostics,
   // and let the import contract validate each finding's evidence.
   const checked = sourceRecords.safeParse(input);
   if (!checked.success)
     throw new CodexSecurityError(z.prettifyError(checked.error));
-  const { read, findings, excluded } = input;
+}
+
+export function validateSourceRecords(
+  { read, findings, excluded }: ExternalFindings,
+  mode: "reader" | "custom",
+) {
   // A reader can group traces or return a subset of the records it read.
   const selected = findings.length + excluded.length;
   if (mode === "reader" ? read < selected : read !== selected)
