@@ -30,6 +30,8 @@
     "noUnusedParameters": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false,
     "strict": true,
     "strictNullChecks": true,
     "target": "ESNext",
