@@ -25,7 +25,7 @@ const COMMAND_GROUPS = {
 const SCAN_GROUPS = {
   "Scope (at most one: --path, --diff, --working-tree)":
     "path diff head working-tree base",
-  Configuration: "config mode knowledge-base dry-run",
+  Configuration: "config mode chaining knowledge-base dry-run",
   "Dependencies and leads (local scans)":
     "include-dependencies dependency-source dependency-workers leads lead-workers on-lead-resolution-failure",
   "Model and authentication": "auth model effort provider",

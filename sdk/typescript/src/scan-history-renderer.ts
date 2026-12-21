@@ -45,6 +45,7 @@ const historyViews = {
     scans: z.array(z.looseObject({ progress, targetPath: z.string() })),
   }),
   findings: z.looseObject({ findings: historyFindings }),
+  finding: z.object({ finding: findingView }),
   compare: z.looseObject({
     findings: historyFindings,
     repository: z.string().nullish(),
@@ -166,7 +167,11 @@ export function renderScanHistory(
   const labels: Record<HistoryCommand, string> = {
     list: "SCAN HISTORY",
     show: "SCAN DETAILS",
-    findings: "REPOSITORY FINDINGS",
+    findings:
+      typeof asRecord(reply)?.["scanId"] === "string"
+        ? "SCAN FINDINGS"
+        : "REPOSITORY FINDINGS",
+    finding: "FINDING DETAILS",
     compare: "SCAN COMPARISON",
     "match-all": "MATCH RESULTS",
   };
@@ -370,21 +375,49 @@ export function renderScanHistory(
         }
       }
     }
+  } else if (command === "finding") {
+    const { finding: entry } = historyViews[command].parse(reply);
+    field("SCAN", clean(entry["scanId"]));
+    field("REPOSITORY", clean(entry["targetPath"]));
+    field("OCCURRENCE", clean(entry["occurrenceId"]));
+    finding(entry);
+    const triage = asRecord(entry["triage"]);
+    field(
+      "STATUS",
+      [triage?.["status"], triage?.["closeReason"]]
+        .filter(Boolean)
+        .map(clean)
+        .join(separator),
+    );
+    for (const [label, value] of [
+      ["DECISION", triage?.["note"]],
+      ["SUMMARY", entry["summary"]],
+      ["REMEDIATION", entry["remediation"]],
+    ] as const)
+      if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
   } else if (command === "findings") {
     const result = historyViews[command].parse(reply);
     const findings = result.findings;
-    const repository = clean(result["repository"]);
+    const repository = result["repository"] ? clean(result["repository"]) : "";
+    const scan = result["scanId"];
+    const paged = typeof result["limit"] === "number";
     if (options.missingRepositoryHistory) {
       lines.push(`  No saved scan for ${repository}`);
     } else {
       lines.push(
-        `  ${strong(basename(repository))}${separator}${quantity(findings.length, "open finding")}`,
+        `  ${strong(scan ? clean(scan) : repository ? basename(repository) : "All repositories")}${separator}${quantity(findings.length, paged ? "finding" : "open finding")}`,
       );
     }
     for (const entry of findings) {
+      const status = asRecord(entry["triage"])?.["status"] ?? entry["status"];
+      const group = scan
+        ? ""
+        : entry["confirmedInLatestScan"]
+          ? "Seen this scan"
+          : "Not confirmed in latest scan";
       lines.push(
         "",
-        `  ${strong(entry["confirmedInLatestScan"] ? "Seen this scan" : "Not confirmed in latest scan")}`,
+        `  ${strong([group, paged && status, !scan && !repository && entry["targetPath"]].filter(Boolean).map(clean).join(separator))}`,
       );
       finding(entry);
       if (typeof entry["occurrenceId"] === "string")
@@ -392,6 +425,11 @@ export function renderScanHistory(
           `              ${dim("Occurrence")} ${clean(entry["occurrenceId"])}`,
         );
     }
+    if (typeof result["nextOffset"] === "number")
+      lines.push(
+        "",
+        `  For more findings, repeat with --offset ${result["nextOffset"]}.`,
+      );
   } else if (command === "show") {
     const result = historyViews[command].parse(reply);
     const status = clean(result.progress.status);

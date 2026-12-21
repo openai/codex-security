@@ -50,6 +50,8 @@ interface GitHubRepositoriesResponse {
   } | null;
 }
 
+type PromptOption<Value> = { label: string; value: Value; short?: string };
+
 export interface BulkScanPrompt {
   isInteractive(): boolean;
   write(value: string): void;
@@ -65,18 +67,13 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly {
-      label: string;
-      value: Value;
-      short?: string;
-      searchText?: string;
-    }[],
+    options: readonly (PromptOption<Value> & { searchText?: string })[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly PromptOption<Value>[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -343,6 +340,10 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   }
 }
 
+function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
+  return { name: label, value, short };
+}
+
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
   const context = (signal?: AbortSignal) => {
     const stream = new Writable({
@@ -381,11 +382,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(({ label, value, short }) => ({
-              name: label,
-              value,
-              ...(short === undefined ? {} : { short }),
-            })),
+            ...options.map(promptChoice),
           ],
           required: presentation?.required,
         },
@@ -394,19 +391,18 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
     },
     async select(message, options, presentation, signal) {
       const { default: search } = await import("@inquirer/search");
+      const header = presentation?.header;
       return search(
         {
           message,
-          ...(presentation?.header === undefined
-            ? {}
-            : {
-                theme: {
+          theme:
+            header === undefined
+              ? undefined
+              : {
                   style: {
-                    searchTerm: (term: string) =>
-                      `${term}\n  ${presentation.header}`,
+                    searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-              }),
           source: (term) => {
             const query = term?.toLowerCase() ?? "";
             return options
@@ -415,11 +411,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                   label.toLowerCase().includes(query) ||
                   searchText?.toLowerCase().includes(query),
               )
-              .map(({ label, value, short }) => ({
-                name: label,
-                value,
-                ...(short === undefined ? {} : { short }),
-              }));
+              .map(promptChoice);
           },
         },
         context(signal),

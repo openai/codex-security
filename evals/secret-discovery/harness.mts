@@ -147,6 +147,7 @@ export async function prepareEval(
   const siblings = new Set(await readdir(referenceDir));
   const auditBriefs = [
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
     "validate-scan-findings.md",
   ].filter((name) => core.includes(name));

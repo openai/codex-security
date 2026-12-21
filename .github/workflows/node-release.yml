@@ -33,19 +33,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - &setup-release-firewall
-        name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
-        with:
-          mode: firewall-free
-          firewall-version: "1.15.4"
-
       - &setup-release-node
         name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.22.2"
           package-manager-cache: false
+
+      - &setup-release-firewall
+        name: Set up Socket Firewall
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
 
       - &activate-release-firewall
         name: Activate Socket Firewall
@@ -143,7 +142,6 @@ jobs:
       version: ${{ needs.eligibility.outputs.version }}
     steps:
       - *checkout-release
-      - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
       - &setup-release-bun
@@ -158,6 +156,7 @@ jobs:
         shell: bash
         run: corepack enable && corepack prepare "$(node -p 'require("./package.json").packageManager')" --activate
 
+      - *setup-release-firewall
       - &install-release-dependencies
         name: Install dependencies
         run: |
@@ -258,6 +257,13 @@ jobs:
           "$consumer/node_modules/.bin/cs" --version
           "$consumer/node_modules/.bin/cs" --help
 
+      - name: Set up Action Node.js runtime
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # The new Node installation changes PATH. Refresh the package manager shims.
+      - *setup-release-firewall
       - name: Check Action against the release candidate
         uses: ./.github/actions/check-action-candidate
 
@@ -305,11 +311,11 @@ jobs:
         suite: [1, 2, 3, mcp]
     steps:
       - *checkout-release
-      - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
       - *setup-release-bun
       - *setup-release-pnpm
+      - *setup-release-firewall
       - *install-release-dependencies
       - *install-release-ripgrep
       - name: Build the plugin for TypeScript tests

@@ -408,30 +408,32 @@ test(async function testMalformedAndUnsupportedResponsesFailClosed() {
       },
     );
 
-  await withFakeCodex(
-    {
-      configResult: configReadResult(expectedProfile),
-      methodErrors: {
-        "permissionProfile/list": { code: -32601, message: "Method not found" },
+  for (const method of ["permissionProfile/list", "configRequirements/read"])
+    await withFakeCodex(
+      {
+        configResult: configReadResult(expectedProfile),
+        catalogResults: [catalogResult(true)],
+        methodErrors: {
+          [method]: { code: -32601, message: "Method not found" },
+        },
       },
-    },
-    async ({ codexPath, cwd }) => {
-      await assert.rejects(
-        preflight(codexPath, cwd),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          error?.name === "DeepScanNonRetryableError" &&
-          error.message.includes(JSON.stringify(codexPath)) &&
-          error.message.includes("permissionProfile/list") &&
-          error.message.includes("does not support") &&
-          error.message.includes(
-            "Update the Codex installation at that path",
-          ) &&
-          error.message.includes("desktop app if it is bundled") &&
-          error.message.includes("otherwise the selected CLI") &&
-          !error.message.includes("host/CLI"),
-      );
-    },
-  );
+      async ({ codexPath, cwd }) => {
+        await assert.rejects(
+          preflight(codexPath, cwd),
+          (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
+            error?.name === "DeepScanNonRetryableError" &&
+            error.message.includes(JSON.stringify(codexPath)) &&
+            error.message.includes(method) &&
+            error.message.includes("does not support") &&
+            error.message.includes(
+              "Update the Codex installation at that path",
+            ) &&
+            error.message.includes("desktop app if it is bundled") &&
+            error.message.includes("otherwise the selected CLI") &&
+            !error.message.includes("host/CLI"),
+        );
+      },
+    );
 });
 
 test(async function testEarlyExecutableExitIsNotVersionError() {
@@ -982,6 +984,7 @@ function preflight(codexPath: string, cwd: string) {
     cwd,
     configOverrides: rawOverrides,
     expectedProfile,
+    worker: {},
     signal: new AbortController().signal,
   });
 }

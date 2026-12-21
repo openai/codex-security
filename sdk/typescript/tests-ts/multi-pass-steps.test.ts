@@ -8,7 +8,11 @@ import { main } from "../src/cli.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { remediationInput } from "./support/hosted-remediation.mjs";
-import { PatchScript, patchContext } from "./support/multi-pass.js";
+import {
+  addSubmodule,
+  PatchScript,
+  patchContext,
+} from "./support/multi-pass.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const fixtures = createApiTestFixtures("patch steps ");
@@ -16,8 +20,10 @@ afterEach(fixtures.cleanup);
 
 async function fixture({
   files = { value: "base\n" },
+  prepare,
   ...settings
 }: {
+  prepare?: (repository: string) => Promise<void>;
   files?: Record<string, string>;
   candidates?: number;
   maxRounds?: number;
@@ -26,6 +32,7 @@ async function fixture({
   const root = await fixtures.temporaryDirectory();
   const repository = join(root, "repo");
   initGitFixture(repository, files);
+  await prepare?.(repository);
   const state = join(root, "state");
   const revision = git(repository, "rev-parse", "HEAD");
   const input = join(root, "input.json");
@@ -223,6 +230,29 @@ test("a missing completed workspace is disposable, a pending workspace is requir
   expect(git(review.directory, "show", ":value")).toBe("fix 1");
   await rm(review.workspace, { recursive: true });
   await expect(cli("next")).rejects.toThrow("Invalid patch workspace");
+});
+
+test("exported patches exclude local files hidden by a submodule ignore rule", async () => {
+  const run = (dirty: boolean) =>
+    fixture({
+      async prepare(repository) {
+        await addSubmodule(repository);
+        if (dirty)
+          await writeFile(join(repository, "dependency", "override"), "deny");
+        expect(git(repository, "status", "--porcelain")).toBe("");
+      },
+    });
+
+  await expect(run(true)).rejects.toThrow(/submodule/i);
+  const { cli, judge, submit, repository } = await run(false);
+  const { request, decision } = await judge();
+  await submit(request, decision);
+  const dependency = join(repository, "dependency");
+  // Same files and fingerprint, but a different commit from the pinned gitlink.
+  git(dependency, "commit", "--allow-empty", "-qm", "moved");
+  await expect(cli("finalize")).rejects.toThrow(/submodule/i);
+  git(dependency, "checkout", "--detach", "HEAD^");
+  expect(await cli("finalize")).toMatchObject({ status: "accepted" });
 });
 
 test("a changed pin blocks both replay and submission", async () => {
