@@ -4390,10 +4390,10 @@ export class CodexSecurity {
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
-          result.repositoryFindings = (await listRepositoryFindings(
+          result.repositoryFindings = await openRepositoryFindings(
             runWorkbench,
             targetId,
-          )) as RepositoryFinding[] | undefined;
+          );
         }
       } catch (error) {
         warnFailure("update repository findings", error);
@@ -5904,10 +5904,10 @@ export class CodexSecurity {
         },
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      result.repositoryFindings = (await listRepositoryFindings(
+      result.repositoryFindings = await openRepositoryFindings(
         (args) => workbench(workbenchOptions, args),
         targetId,
-      )) as RepositoryFinding[] | undefined;
+      );
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6190,9 +6190,11 @@ export class CodexSecurity {
   }
 }
 
+type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
+
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
 export async function* findingPages(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   args: readonly string[],
 ): AsyncGenerator<JsonObject[] | undefined> {
   let offset = 0;
@@ -6222,7 +6224,7 @@ export async function* findingPages(
 }
 
 export async function listRepositoryFindings(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: FindingReader,
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
@@ -6238,6 +6240,18 @@ export async function listRepositoryFindings(
     findings.push(...page);
   }
   return findings;
+}
+
+// History can contain partial rows. Only expose a complete projection on ScanResult.
+async function openRepositoryFindings(
+  workbench: FindingReader,
+  targetId: string,
+): Promise<readonly RepositoryFinding[] | undefined> {
+  const rows: unknown = await listRepositoryFindings(workbench, targetId);
+  return scanMetadataSchema.shape.repositoryFindings.validate(rows) &&
+    rows?.every((row) => row.status === "open")
+    ? rows
+    : undefined;
 }
 
 export function createSecurity(

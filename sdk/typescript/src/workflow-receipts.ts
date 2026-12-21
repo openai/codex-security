@@ -5,6 +5,39 @@ import type { CustomPublicationResult } from "./custom-publish.js";
 
 const ids = z.array(z.string());
 const text = z.string().optional();
+const findingState = z.object({
+  scanId: z.string(),
+  targetId: z.string(),
+  status: z.enum(["open", "closed"]),
+  confirmedInLatestScan: z.boolean(),
+});
+const findingHistory = z.object({
+  knownSince: z.string(),
+  knownScanIds: ids,
+  matchedFindingIds: ids,
+});
+
+// Preserve exact optional properties in the public type while accepting undefined in JS.
+export type RepositoryFindingMetadata = z.infer<typeof findingState> &
+  Partial<z.infer<typeof findingHistory>>;
+
+const repositoryFindingSchema = z.looseObject({
+  findingId: z.string(),
+  occurrenceId: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  severity: z.looseObject({
+    level: z.enum(SCAN_SEVERITIES),
+    score: z.number().optional(),
+    scoringSystem: text,
+    vector: text,
+    rationale: text,
+    changeConditions: text,
+  }),
+  ...findingState.shape,
+  ...findingHistory.partial().shape,
+});
+
 export const scanMetadataSchema = z.object({
   threadId: z.string(),
   turnResult: z.looseObject({
@@ -31,32 +64,7 @@ export const scanMetadataSchema = z.object({
   sarifPath: z.string().nullable().optional(),
   ownerSuggestionsPath: text,
   ownerSuggestionsError: text,
-  repositoryFindings: z
-    .array(
-      z.looseObject({
-        findingId: z.string(),
-        occurrenceId: z.string(),
-        title: z.string(),
-        summary: z.string(),
-        severity: z.looseObject({
-          level: z.enum(SCAN_SEVERITIES),
-          score: z.number().optional(),
-          scoringSystem: text,
-          vector: text,
-          rationale: text,
-          changeConditions: text,
-        }),
-        scanId: z.string(),
-        targetId: z.string(),
-        status: z.enum(["open", "closed"]),
-        confirmedInLatestScan: z.boolean(),
-        knownSince: text,
-        knownScanIds: ids.optional(),
-        matchedFindingIds: ids.optional(),
-      }),
-    )
-    .readonly()
-    .optional(),
+  repositoryFindings: z.array(repositoryFindingSchema).readonly().optional(),
 });
 export type ScanMetadata = z.infer<typeof scanMetadataSchema>;
 
