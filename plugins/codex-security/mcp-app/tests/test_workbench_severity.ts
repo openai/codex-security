@@ -128,15 +128,53 @@ test("severity checkpoints retain external findings and each scan's cached asses
   ]);
 });
 
+test("malformed checkpoints cannot overwrite or invalidate another finding", (t) => {
+  const database = open(t);
+  const settings = {
+    ...begin("scan", ["saved", "new"]),
+    classificationRuns: 3,
+  };
+  severityCheckpoint(database, settings, "started");
+  const first = save("saved");
+  first.assessment.classificationRuns = 3;
+  delete first.assessment.assessedAt;
+  severityCheckpoint(database, first, "first");
+  const before = assessments(database, ["saved"]);
+  for (const id of ["saved", "missing"]) {
+    const mixed = save("new");
+    mixed.assessment.classificationRuns = 3;
+    mixed.assessment.findingId = id;
+    assert.throws(
+      () => severityCheckpoint(database, mixed, "second"),
+      /IDs must match/,
+    );
+  }
+  assert.throws(
+    () =>
+      severityCheckpoint(
+        database,
+        { ...settings, reprocess: "false" },
+        "retry",
+      ),
+    /Invalid severity checkpoint/,
+  );
+  assert.equal(
+    database.prepare("SELECT 1 FROM findings WHERE id = 'new'").get(),
+    undefined,
+  );
+  assert.deepEqual(assessments(database, ["saved"]), before);
+  assert.deepEqual(assessments(database, ["saved"], "scan"), before);
+});
+
 test("failed assessment writes roll back external finding insertion and preserve the cache", (t) => {
   const database = open(t);
   severityCheckpoint(database, begin("scan", ["saved", "new"]), "started");
   severityCheckpoint(database, save("saved"), "first");
   const invalid = save("new");
-  invalid.assessment.findingId = "missing";
+  invalid.assessment.level = null;
   assert.throws(
     () => severityCheckpoint(database, invalid, "second"),
-    /FOREIGN KEY/,
+    /CHECK constraint/,
   );
   assert.equal(
     database.prepare("SELECT 1 FROM findings WHERE id = 'new'").get(),
