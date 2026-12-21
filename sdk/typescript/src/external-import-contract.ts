@@ -1,7 +1,8 @@
 import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
 import { isNumberObject } from "node:util/types";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
   Provider,

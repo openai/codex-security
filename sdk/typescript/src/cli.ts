@@ -121,7 +121,8 @@ import {
   OUTPUT_SWITCHES,
 } from "./cli-integrations.js";
 import stringWidth from "string-width";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import {
   escapeReportOutput,
@@ -408,7 +409,7 @@ import {
 } from "./linear.js";
 import type { Finding, SeverityLevel } from "./models.js";
 import { runMultiscan } from "./multiscan.js";
-import { componentPlanSchema, planComponents } from "./component-plan.js";
+import { componentPlanSchema, type planComponents } from "./component-plan.js";
 import {
   runComponentScans,
   type ComponentScanEvent,
@@ -416,7 +417,7 @@ import {
 import {
   checkScanPublication,
   forceTerminatePublicationProcesses as terminatePublishers,
-  publishScan,
+  type publishScan,
   publishScanInternal,
   type CheckScanPublicationOptions,
   type PublishScanProgress,

@@ -9,6 +9,7 @@
     "skipLibCheck": true,
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
+    "verbatimModuleSyntax": true,
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,

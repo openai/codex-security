@@ -6,6 +6,7 @@
     "exactOptionalPropertyTypes": true,
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
+    "verbatimModuleSyntax": true,
     "strict": true,
     "noEmit": true,
     "noFallthroughCasesInSwitch": true,

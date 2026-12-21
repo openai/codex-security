@@ -32,6 +32,7 @@
     "skipLibCheck": true,
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
+    "verbatimModuleSyntax": true,
     "strict": true,
     "strictNullChecks": true,
     "target": "ESNext",
