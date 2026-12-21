@@ -126,9 +126,10 @@ export function normalizeArmorCodeFindings(
     sourceRepositoryUrl === undefined
       ? undefined
       : declaredScannerRepositoryUrl(sourceRepositoryUrl, "ArmorCode", target);
-  return normalizeRecords(
-    raw as ArmorCodeFinding[],
-    (finding) => {
+  return normalizeRecords<unknown>(
+    raw,
+    (value) => {
+      const finding = record(value, "ArmorCode finding");
       const description = text(
         finding["description"] ??
           finding["details"] ??
@@ -205,7 +206,7 @@ export function normalizeArmorCodeFindings(
         { advisory_ids },
       );
     },
-    armorCodeId,
+    (value) => armorCodeId(record(value, "ArmorCode finding")),
     target,
     { report },
   );
