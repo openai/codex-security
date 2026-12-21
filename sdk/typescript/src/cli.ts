@@ -13708,8 +13708,7 @@ export async function readSkillCommandOutput(
   };
 }
 
-const PATCH_SIGN_IN_RECOVERY =
-  `Run ${CLI_NAME} login, then retry the same patch command from the selected checkout.`;
+const PATCH_SIGN_IN_RECOVERY = `Run ${CLI_NAME} login, then retry the same patch command from the selected checkout.`;
 const NATIVE_REFRESH_RECOVERY =
   /\b(?:your access token could not be refreshed because you have since logged out or signed in to another account\. Please sign in again\.|your authentication session could not be refreshed automatically\. Please log out and sign in again\.)/iu;
 const NATIVE_REFRESH_FAILURE =

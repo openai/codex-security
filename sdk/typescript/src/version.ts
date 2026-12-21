@@ -19,13 +19,11 @@ export const BUNDLED_PLUGIN_VERSION = "0.1.95" as const;
 
 // The two npm packages share a build. Always update the package that owns
 // this module, even when both commands are installed or invoked via npx.
-export const PACKAGE_NAME = PACKAGE_VERSIONS.daybreak
-  ? "@openai/daybreak"
-  : "@openai/codex-security";
 export const CLI_NAME = PACKAGE_VERSIONS.daybreak
   ? "daybreak"
   : "codex-security";
-export const SHORT_CLI_NAME = PACKAGE_VERSIONS.daybreak ? "daybreak" : "cs";
+export const PACKAGE_NAME = `@openai/${CLI_NAME}` as const;
+export const SHORT_CLI_NAME = PACKAGE_VERSIONS.daybreak ? CLI_NAME : "cs";
 const productName = PACKAGE_VERSIONS.daybreak ? "Daybreak" : "Codex Security";
 const LATEST_PACKAGE = `${PACKAGE_NAME}@latest`;
 const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
