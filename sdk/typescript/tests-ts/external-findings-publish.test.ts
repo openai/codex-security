@@ -268,12 +268,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   );
   const parsed = await readVendorFindings(f.file);
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
@@ -925,6 +922,53 @@ test("normalized imports reject inconsistent counts and exclusion positions befo
       prepareNormalizedExternalPublication(selection, options, deps),
     ).rejects.toThrow(error);
   }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized imports check the serialized report and exclusions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const valid = selectedRows(localFinding());
+  const exclusion = {
+    position: 2,
+    source_finding_id: null,
+    reason: "Excluded",
+  };
+  for (const [fields, message] of [
+    [{ report: 42 }, "Report metadata"],
+    [{ excluded: [{ ...exclusion, reason: 42 }] }, "reason"],
+    [
+      { excluded: [{ ...exclusion, source_finding_id: false }] },
+      "source_finding_id",
+    ],
+    [{ excluded: "" }, "excluded"],
+  ] as const) {
+    const selection = {
+      ...valid,
+      toJSON: () => ({ ...valid, read: 2, ...fields }),
+    };
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(message);
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(message);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized Cloud publication requires a Cloud provider before authentication", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      {
+        ...options,
+        // @ts-expect-error A JavaScript caller can supply an unsupported provider.
+        provider: "invalid",
+      },
+      deps,
+    ),
+  ).rejects.toThrow("Unsupported Cloud import provider");
   expect(deps.credentials).not.toHaveBeenCalled();
 });
 
@@ -3796,6 +3840,20 @@ test("canceling before acquiring a new publication lock reports no saved work", 
       await readdir(join(f.root, "state", "external-finding-publications"))
     ).filter((name) => name.endsWith(".pending.json")),
   ).toEqual([]);
+});
+
+test("a saved severity string cannot admit findings by substring", async () => {
+  const f = await fixture();
+  await f.loseResponse(await f.prepareFile());
+  const path = await f.pendingPath();
+  const bytes = JSON.stringify({
+    ...JSON.parse(await readFile(path, "utf8")),
+    repositorySeverities: "not-high",
+  });
+  await writeFile(path, bytes);
+  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
+  expect(await readFile(path, "utf8")).toBe(bytes);
+  expect(f.posts).toHaveLength(1);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {
