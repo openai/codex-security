@@ -190,8 +190,8 @@ export async function prepareKnowledgeBase(
     );
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
-        signal?.throwIfAborted();
         checkKnowledgeDocumentName(filename);
+        signal?.throwIfAborted();
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
           flag: "wx",
