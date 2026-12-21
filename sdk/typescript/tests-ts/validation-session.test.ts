@@ -1067,7 +1067,17 @@ test("empty searches stay in coverage and require current evidence at export", a
         },
       ],
     });
-  await assess(0, await premise(0, "The search returned no frames."));
+  const initial = await premise(0, "The search returned no frames.");
+  await assess(0, initial);
+  {
+    using ledger = spyOn(DependencyAttemptStore.prototype, "claims");
+    using individual = spyOn(DependencyAttemptStore.prototype, "claim");
+    const draft = await run(["draft"]);
+    const { coverage } = draft.report.vulnerabilities[0].analyses[0];
+    expect(coverage.dispositions[0].supportingClaims).toEqual(initial);
+    expect(ledger).toHaveBeenCalledTimes(1);
+    expect(individual).not.toHaveBeenCalled();
+  }
   const revised = await premise(1, reason);
   await expect(run(["draft"])).rejects.toThrow(/stale supporting premise/);
   await assess(1, revised);
