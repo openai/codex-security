@@ -3,7 +3,7 @@ import {
   normalizedScanRelativePath,
 } from "./contract-values.js";
 import { validateParsedJson } from "./validate-json.js";
-import type { JsonObject } from "./types.js";
+import type { CanonicalDraft } from "./artifact-scan-draft.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 function coveragePath(value: string, label: string, allowDot: boolean) {
@@ -35,12 +35,27 @@ export function recordReceiptPath(paths: Map<string, string>, name: string) {
   paths.set(key, name);
 }
 
-export function validateWorkerReport(report: JsonObject): void {
+export function receiptChecker(root: { hasFile(name: string): boolean }) {
+  const paths = new Map<string, string>();
+  return (ref: unknown) => {
+    if (typeof ref !== "string") throw new Error("expected a string");
+    const name = coverageReceiptComponents(ref).join("/");
+    if (!name.startsWith("artifacts/"))
+      throw new Error("expected a file under artifacts/");
+    if (!root.hasFile(name)) throw new Error("missing scan artifact");
+    recordReceiptPath(paths, name);
+    return name;
+  };
+}
+
+export function validateWorkerReport(report: CanonicalDraft): void {
   for (const field of ["findings", "scope", "threatModel"] as const)
     validateParsedJson(report[field], field);
 }
 
-export function validateRetainedCoverage(coverage: JsonObject): void {
+export function validateRetainedCoverage(
+  coverage: CanonicalDraft["reviewState"],
+): void {
   for (const field of [
     "surfaces",
     "explicitExclusions",
@@ -49,9 +64,9 @@ export function validateRetainedCoverage(coverage: JsonObject): void {
     "openQuestions",
   ] as const)
     validateParsedJson(coverage[field], `coverage.${field}`);
-  for (const [index, row] of (coverage.deferred as JsonObject[]).entries()) {
+  for (const [index, row] of coverage.deferred.entries()) {
     if (Array.isArray(row.paths))
-      for (const value of row.paths as string[])
+      for (const value of row.paths)
         coveragePath(value, `coverage.deferred[${index}].paths`, true);
   }
 }

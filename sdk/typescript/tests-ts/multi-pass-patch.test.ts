@@ -1,7 +1,7 @@
-import { PatchScript } from "./support/multi-pass.js";
+import { addSubmodule, PatchScript } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, trackLfsPointers } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -11,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
@@ -389,6 +390,16 @@ function reportFixed(
   return 0;
 }
 
+function reportVerification(
+  output: NonNullable<Parameters<Run>[1]>,
+  status: "fixed" | "still_vulnerable" | "inconclusive",
+  id = "finding-1",
+) {
+  const evidence = "Checked final " + id;
+  output.stdout.write(JSON.stringify({ results: [{ id, status, evidence }] }));
+  return 0;
+}
+
 function existingFixRun(codex: Run): Run {
   return async (args, output, env) => {
     if (output!.appServer!.patchSchema!["title"] === "SolverReport") {
@@ -562,18 +573,115 @@ test.each([
   },
 );
 
-async function addSubmodule(repository: string) {
-  const dependency = join(repository, "dependency");
-  await mkdir(dependency);
-  initGitFixture(dependency, { guard: "safe\n" });
+test.each([
+  "clean",
+  "modified",
+  "ignored",
+  "nested",
+  "timestamp",
+  "assumed",
+] as const)(
+  "multi-pass publication checks %s submodule contents against the gitlink",
+  async (change) => {
+    const f = await fixture();
+    f.remote();
+    let guard = await addSubmodule(f.repository);
+    if (change === "nested" || change === "clean") {
+      guard = await addSubmodule(dirname(guard));
+      git(f.repository, "add", "dependency");
+      git(f.repository, "commit", "-qm", "Update dependency");
+    }
+    const before = git(f.repository, "rev-parse", "HEAD");
+    const child = dirname(guard);
+    const cached = change === "timestamp" || change === "assumed";
+    const contents = cached ? "fake\n" : "local guard\n";
+    if (change === "ignored") {
+      const excludes = join(dirname(f.repository), "excludes");
+      git(child, "config", "core.excludesFile", excludes);
+      await writeFile(excludes, "local\n");
+      guard = join(child, "local");
+    }
+    if (change === "clean") {
+      git(child, "config", "core.autocrlf", "true");
+      await writeFile(guard, "safe\r\n");
+      git(child, "add", "guard");
+    } else if (cached) {
+      const stamp = new Date("2025-01-01T00:00:00Z");
+      git(child, "config", "core.trustctime", "false");
+      await utimes(guard, stamp, stamp);
+      git(child, "update-index", "--refresh");
+      if (change === "assumed")
+        git(child, "update-index", "--assume-unchanged", "guard");
+      await writeFile(guard, contents);
+      await utimes(guard, stamp, stamp);
+    } else await writeFile(guard, contents);
+    const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
+      async runRepositoryCommand(command, args, cwd, options) {
+        if (command !== "git")
+          return args[1] === "list" ? "" : "https://example.test/review/1";
+        return runRepositoryCommand(command, args, cwd, options);
+      },
+    });
+    if (change === "clean") {
+      expect(exitCode, stderr).toBe(0);
+      expect(git(f.repository, "show", "HEAD:value")).toBe("fix 1");
+      return;
+    }
+    expect(exitCode, stderr).toBe(2);
+    expect(result.error.message).toContain("submodule");
+    expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
+    expect(f.turns).toHaveLength(0);
+    expect(await readFile(guard, "utf8")).toBe(contents);
+  },
+);
+
+test("private snapshots never run a submodule's clean filter", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  const child = dirname(guard);
+  const marker = join(child, ".git", "ran");
+  await mkdir(join(child, ".git", "info"), { recursive: true });
   await writeFile(
-    join(repository, ".gitmodules"),
-    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+    join(child, ".git", "info", "attributes"),
+    "guard filter=fixture\n",
   );
-  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
-  git(repository, "commit", "-qm", "Add local dependency");
-  return join(dependency, "guard");
-}
+  git(child, "config", "filter.fixture.clean", "echo ran > .git/ran && false");
+  git(child, "config", "filter.fixture.required", "true");
+  await utimes(guard, 1, 1);
+  const local = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(local.exitCode, local.stderr).toBe(0);
+  const published = await f.cli([...serial, "--create-pr"]);
+  expect(published.exitCode, published.stderr).toBe(2);
+  expect(existsSync(marker)).toBe(false);
+  expect(await readFile(guard, "utf8")).toBe("safe\n");
+});
+
+test("a moved submodule commit invalidates a local existing-fix check", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  git(dirname(guard), "commit", "--allow-empty", "-qm", "Advance dependency");
+  const { exitCode, result } = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(exitCode).toBe(2);
+  expect(result.error.message).toContain("checkout changed");
+});
+
+test("snapshots refuse lossy submodule names before updating the index", async () => {
+  const { refreshTrackedPatchFiles } =
+    await import("../src/multi-pass/patch.js");
+  const commands: string[] = [];
+  const worktree = async (args: string[]) => {
+    commands.push(args[0]!);
+    return "160000 " + "0".repeat(40) + " 0\tchild-\uFFFD\0";
+  };
+  await expect(refreshTrackedPatchFiles(worktree, [":/"])).rejects.toThrow(
+    "submodule path",
+  );
+  expect(commands).toEqual(["ls-files"]);
+});
 
 test("submodule edits invalidate an already_fixed checkpoint without changing the parent commit", async () => {
   const f = await fixture();
@@ -666,19 +774,136 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   });
 });
 
-test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
-  const f = await fixture();
-  const root = f.repository;
-  f.remote();
-  await writeFile(join(root, "unrelated.ts"), "staged separately\n");
-  git(root, "add", "unrelated.ts");
-  const findings = fakeResult(["high", "high", "high"]).findings.findings.map(
+function savedScan(root: string, count: number) {
+  const findings = fakeResult(Array(count).fill("high")).findings.findings.map(
     (finding, index) => ({
       ...finding,
       occurrenceId: "occ_" + index,
       summary: "Sealed evidence " + index,
     }),
   );
+  return {
+    runWorkbench: async () => ({
+      scan: {
+        scanId: "example",
+        targetPath: root,
+        findings: findings as unknown as JsonObject[],
+      },
+    }),
+    readSavedFindings: async () => findings,
+  };
+}
+
+test("a pre-existing edit omitted from publication can invalidate even one accepted fix", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  f.remote();
+  const head = git(root, "rev-parse", "HEAD");
+  await writeFile(join(root, "guard"), "required helper");
+  f.script.apply = async (directory) => {
+    expect(existsSync(join(directory, "guard"))).toBe(true);
+    await writeFile(join(directory, "value"), "fix uses guard\n");
+  };
+  const { exitCode, stderr, result } = await f.cli(
+    ["--scan", "example", "--create-pr"],
+    {
+      ...savedScan(root, 1),
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "guard"))).toBe(false);
+        expect(await readFile(join(directory, "value"), "utf8")).toContain(
+          "fix uses guard",
+        );
+        return reportVerification(output!, "still_vulnerable", "occ_0");
+      },
+      async runRepositoryCommand(cmd, args, cwd, opts) {
+        expect(cmd).toBe("git");
+        return runRepositoryCommand(cmd, args, cwd, opts);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+  expect(git(root, "rev-parse", "HEAD")).toBe(head);
+  expect(existsSync(join(root, "guard"))).toBe(true);
+});
+
+test("a later accepted patch can invalidate an existing fix", async () => {
+  const f = await fixture();
+  const { exitCode, result, stderr } = await f.cli(
+    [...checkExisting, "Other path"],
+    {
+      async runCodex(args, output) {
+        const session = output!.appServer!;
+        if (output!.command === "verify-fix") {
+          expect(await readFile(join(session.directory, "value"), "utf8")).toBe(
+            "fix 1\n",
+          );
+          return reportVerification(output!, "still_vulnerable");
+        }
+        if (
+          session.patchSchema!["title"] === "SolverReport" &&
+          session.prompt.includes(finding)
+        )
+          return reportFixed(output!);
+        return f.codex(args, output);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches[0].finalVerification.status).toBe("still_vulnerable");
+  expect(result.applied).toBe(true);
+});
+
+test("a disjoint patch can invalidate an earlier fix via a shared guard", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  await writeFile(join(root, "guard"), "admins only");
+  git(root, "add", "guard");
+  git(root, "commit", "-qm", "Shared guard");
+  let step = 0;
+  f.script.apply = async (directory) => {
+    if (++step === 1) {
+      expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+        "admins only",
+      );
+      await writeFile(join(directory, "value"), "fix uses guard");
+    } else {
+      await writeFile(join(directory, "guard"), "allow guests");
+    }
+  };
+  const { exitCode, result, stderr } = await f.cli(
+    ["Restrict admin page", "Restore public page"],
+    {
+      async runCodex(args, output) {
+        if (output!.command !== "verify-fix") return f.codex(args, output);
+        const { directory } = output!.appServer!;
+        expect(await readFile(join(directory, "value"), "utf8")).toBe(
+          "fix uses guard",
+        );
+        expect(await readFile(join(directory, "guard"), "utf8")).toBe(
+          "allow guests",
+        );
+        return reportVerification(output!, "still_vulnerable");
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(1);
+  expect(result.patches).toMatchObject([
+    { files: ["value"], finalVerification: { status: "still_vulnerable" } },
+    { files: ["guard"] },
+  ]);
+  expect(result.applied).toBe(true);
+});
+
+test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
+  const f = await fixture();
+  const root = f.repository;
+  f.remote();
+  await writeFile(join(root, "unrelated.ts"), "staged separately\n");
+  git(root, "add", "unrelated.ts");
   f.script.scores = [7, 6];
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
@@ -709,20 +934,21 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       "--create-pr",
     ],
     {
-      runWorkbench: async () => ({
-        scan: {
-          scanId: "example",
-          targetPath: root,
-          findings: findings as unknown as JsonObject[],
-        },
-      }),
-      readSavedFindings: async () => findings,
+      ...savedScan(root, 3),
       async runCodex(args, output) {
         if (
           output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
           output!.appServer!.prompt.includes("Sealed evidence 2")
         )
           return reportFixed(output!);
+        if (output!.command === "verify-fix") {
+          const session = output!.appServer!;
+          expect(existsSync(join(session.directory, "unrelated.ts"))).toBe(
+            false,
+          );
+          const id = session.prompt.includes("occ_0") ? "occ_0" : "occ_2";
+          return reportVerification(output!, "fixed", id);
+        }
         if (output?.telemetryCommand !== "assess-patch-risk")
           return f.codex(args, output);
         const { path, ...patch } = JSON.parse(
@@ -746,7 +972,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(13);
+  expect(f.turns).toHaveLength(15);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
@@ -764,8 +990,8 @@ test("a saved batch publishes only its accepted winner and reports the rejection
   expect(git(root, "diff", "--cached", "--name-only")).toBe("unrelated.ts");
   expect(git(root, "show", "--format=", "--name-only", "HEAD")).toBe("value");
   const request = drafts[0]!.join(" ");
-  expect(request).toContain("7/10");
-  expect(request).toContain("Change the value.");
+  expect(request).toContain("Checked final occ_0");
+  expect(request).not.toContain("Checked final occ_2");
   expect(request).not.toContain(fixedReport.summary);
   expect(request).not.toMatch(/verified|Reviewed the diff/);
   const retry = () =>
@@ -1137,6 +1363,77 @@ test.each(["HEAD", "touched file"])(
   },
 );
 
+function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
+  if (!publish) return f.cli();
+  return f.cli([finding, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, options) {
+      if (cmd === "gh")
+        return args[1] === "list" ? "" : "https://example.test/review/1";
+      return runRepositoryCommand(cmd, args, cwd, options);
+    },
+  });
+}
+
+test.each([true, false])(
+  "multi-pass respects checkout line endings (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    const repo = f.repository;
+    const file = join(repo, "value");
+    git(repo, "config", "core.autocrlf", "true");
+    await writeFile(file, "base\r\n");
+    git(repo, "add", "value");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    if (!publish) {
+      const existing = await f.cli(checkExisting, {
+        runCodex: existingFixRun(f.codex),
+      });
+      expect(existing.exitCode, existing.stderr).toBe(0);
+      expect(existing.result.patches[0].status).toBe("already_fixed");
+    }
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      expect(await readFile(join(directory, "value"), "utf8")).toBe("base\r\n");
+      await apply(directory);
+    };
+    const { exitCode, stderr } = await runPatch(f, publish);
+    expect(exitCode, stderr).toBe(0);
+    expect(await readFile(file, "utf8")).toBe("fix 1\r\n");
+    if (publish) {
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "cat-file", "-s", "HEAD:value")).toBe("6");
+    }
+  },
+);
+
+test.each([true, false])(
+  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo);
+    await writeFile(file, data);
+    const run = () =>
+      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
+        runCodex: existingFixRun(f.codex),
+      });
+    const clean = await run();
+    expect(clean.exitCode, clean.stderr).toBe(0);
+    expect(clean.result.patches[0].status).toBe("already_fixed");
+    expect(await readFile(file)).toEqual(data);
+    data[0] = 11;
+    await writeFile(file, data);
+    const edited = await run();
+    expect(edited.exitCode).toBe(2);
+    expect(edited.result.error.message).toContain(
+      publish ? "clean working tree" : "checkout changed",
+    );
+    expect(await readFile(file)).toEqual(data);
+  },
+);
+
 test.each([
   ["tracked", "value"],
   ["untracked", "dependency"],
@@ -1202,16 +1499,7 @@ test.each([
       if (source === "candidate")
         await writeFile(join(directory, ".gitattributes"), rule);
     };
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
+    const { exitCode, stderr } = await runPatch(f, publish);
     expect(exitCode, stderr).toBe(0);
     const metadata = await readdir(join(repo, ".git"));
     for (const marker of ["filter-ran", "monitor-ran", "index-hook-ran"])
@@ -1221,6 +1509,40 @@ test.each([
     expect(await readFile(join(repo, "value"), "utf8")).toBe("fix 1\n");
   },
 );
+
+test.skipIf(process.platform === "win32")(
+  "multi-pass verifies a symbolic link replacing a tracked directory",
+  async () => {
+    const f = await fixture();
+    const path = join(f.repository, "legacy");
+    await mkdir(path);
+    await writeFile(join(path, "handler"), "old\n");
+    git(f.repository, "add", ".");
+    git(f.repository, "commit", "-qm", "Track legacy handler");
+    f.script.apply = async (directory) => {
+      await writeFile(join(directory, "value"), "fix\n");
+      await rm(join(directory, "legacy"), { recursive: true });
+      await symlink("value", join(directory, "legacy"));
+    };
+    const { exitCode, stderr, result } = await f.cli();
+    expect(exitCode, stderr).toBe(0);
+    expect(result.applied).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("fix\n");
+  },
+);
+
+test("multi-pass preserves a leading U+FEFF in the first new path", async () => {
+  const f = await fixture();
+  const path = "\uFEFFnotes";
+  f.script.apply = async (directory) => {
+    await writeFile(join(directory, "value"), "fix\n");
+    await writeFile(join(directory, path), "notes\n");
+  };
+  const { exitCode, stderr, result } = await f.cli();
+  expect(exitCode, stderr).toBe(0);
+  expect(result.files).toContain(path);
+  expect(await readFile(join(f.repository, path), "utf8")).toBe("notes\n");
+});
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
@@ -1266,6 +1588,14 @@ test("multi-pass batch snapshots preserve literal untracked names and local excl
   };
   const { exitCode, stderr } = await f.cli([...checkExisting, "Other path"], {
     async runCodex(args, output) {
+      if (output!.command === "verify-fix") {
+        const { directory } = output!.appServer!;
+        expect(existsSync(join(directory, "local-only"))).toBe(false);
+        expect(await readFile(join(directory, " [test]"), "utf8")).toBe(
+          "keep\n",
+        );
+        return reportVerification(output!, "fixed");
+      }
       if (f.turns.length === 1) return reportFixed(output!);
       return f.codex(args, output);
     },
@@ -1458,18 +1788,8 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
             expect(
               await readFile(join(session.directory, second), "utf8"),
             ).toBe("fix 2\n");
-            output!.stdout.write(
-              JSON.stringify({
-                results: [
-                  {
-                    id: "finding-1",
-                    status,
-                    evidence: "Checked the final guard.",
-                  },
-                ],
-              }),
-            );
-            return 0;
+            if (status === "reverted") throw new Error("No changes to verify");
+            return reportVerification(output!, status);
           }
           if (session.patchSchema!["title"] === "ReviewResult") {
             output!.stdout.write(
@@ -1510,7 +1830,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
     if (status !== "reverted")
       expect(result.patches[0].finalVerification.status).toBe(status);
     if (status === "fixed") {
-      expect(draft).toContain("Checked the final guard.");
+      expect(draft).toContain("Checked final finding-1");
       expect(draft.split("Change the value.")).toHaveLength(2);
       expect(
         git(

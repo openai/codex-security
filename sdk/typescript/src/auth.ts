@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -101,7 +102,7 @@ export async function readCodexHomeConfig(
     ) as JsonObject;
   } catch (error) {
     signal?.throwIfAborted();
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new CodexSecurityError(
       `Could not read the configured Codex provider from ${path}: ${errorMessage(error)}`,
       { cause: error },
@@ -385,11 +386,14 @@ export async function prepareLoginConfig(
 }
 
 /** @internal Shared login recovery guidance for model commands. */
-export const NO_CREDENTIALS_MESSAGE =
-  "No credentials were found. Run 'codex-security login'. On a remote or headless " +
-  "machine, use 'codex-security login --device-auth' if your workspace allows it. " +
-  "If device auth is disabled, see 'codex-security login --help' for browser login over SSH. " +
-  "For CI, set OPENAI_API_KEY or CODEX_API_KEY.";
+export function noCredentialsMessage(cliName: string) {
+  return (
+    `No credentials were found. Run '${cliName} login'. On a remote or headless ` +
+    `machine, use '${cliName} login --device-auth' if your workspace allows it. ` +
+    `If device auth is disabled, see '${cliName} login --help' for browser login over SSH. ` +
+    "For CI, set OPENAI_API_KEY or CODEX_API_KEY."
+  );
+}
 
 function preferredAuthUrl(value: string): string | null {
   for (const match of plainTerminalText(value).matchAll(

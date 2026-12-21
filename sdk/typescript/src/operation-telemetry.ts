@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -184,8 +185,7 @@ export class OperationTelemetry {
           if (!hasOperation || !hasScope)
             throw new Error("Invalid scan telemetry binding.");
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-            this.#error(error);
+          if (nodeErrorCode(error) !== "ENOENT") this.#error(error);
         }
       }
     } catch (error) {
