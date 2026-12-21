@@ -235,16 +235,13 @@ import {
   deepModelFileInputs,
   validateDeepModelFileInputs,
 } from "./scan-inputs.js";
+import { scanRequestDigest } from "./finding-workflow.js";
 import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
 import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
-import {
-  FindingWorkflow,
-  workflowDigest,
-  scanRequestDigest,
-} from "./finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
