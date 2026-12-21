@@ -175,6 +175,7 @@ const distModules = [
   "responses-compat-proxy",
   "scan-modes",
   "scan-settings",
+  "scan-cost-schema",
   "scan-cyber-access",
   "scan-owner-suggestions",
   "scan-recipe",
