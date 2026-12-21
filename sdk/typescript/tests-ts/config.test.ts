@@ -316,18 +316,6 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("an invalid byte in a comment prevents login but preserves the forced scan workspace", async () => {
-    const home = await temporaryDirectory();
-    await writeFile(
-      join(home, "config.toml"),
-      Buffer.from('forced_chatgpt_workspace_id = "example"\n# café', "latin1"),
-    );
-    await expect(mergedCodexConfig({}, home, "login")).rejects.toThrow("UTF-8");
-    expect(await mergedCodexConfig({}, home, "scan")).toMatchObject({
-      forced_chatgpt_workspace_id: "example",
-    });
-  });
-
   test("native rewrites preserve dates and all integer digits outside sign-in settings", async () => {
     const home = await temporaryDirectory();
     const path = join(home, "config.toml");
@@ -355,34 +343,36 @@ describe("Codex configuration", () => {
     await expect(readCodexAuthConfig(home)).rejects.toThrow(/JSON-compatible/);
   });
 
-  test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
+  test("native sign-in settings respect overrides and require UTF-8 only at login", async () => {
     const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
     expect(
       (await mergedCodexConfig({}, home))["cli_auth_credentials_store"],
     ).toBe("auto");
     await writeFile(
-      join(home, "config.toml"),
+      path,
       [
         'cli_auth_credentials_store = "file"',
         'forced_login_method = "chatgpt"',
+        'forced_chatgpt_workspace_id = "example"',
         'model = "ambient-model"',
       ].join("\n"),
     );
 
-    const config = await mergedCodexConfig({}, home);
+    const config = await mergedCodexConfig({}, home, "scan");
     expect(config).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_login_method: "chatgpt",
+      forced_chatgpt_workspace_id: "example",
+      model: DEFAULT_CODEX_CONFIG["model"],
     });
-    expect(config["model"]).toBe(DEFAULT_CODEX_CONFIG["model"]);
-    expect(
-      (
-        await mergedCodexConfig(
-          { codexOverrides: { cli_auth_credentials_store: "keyring" } },
-          home,
-        )
-      )["cli_auth_credentials_store"],
-    ).toBe("keyring");
+    const codexOverrides = { cli_auth_credentials_store: "keyring" };
+    const overridden = await mergedCodexConfig({ codexOverrides }, home);
+    expect(overridden["cli_auth_credentials_store"]).toBe("keyring");
+
+    await writeFile(path, "\n# café", { encoding: "latin1", flag: "a" });
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toThrow("UTF-8");
+    expect(await mergedCodexConfig({}, home, "scan")).toEqual(config);
   });
 
   test("anchors inherited file paths to the native profile and preserves explicit path origins", async () => {

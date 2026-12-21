@@ -136,8 +136,8 @@ export function parseCodexSettings(contents: string): TomlTable {
 }
 
 /**
- * @internal Read only the native sign-in preferences. Scans with independently
- * supplied credentials may not have access to the ambient home.
+ * @internal Login requires UTF-8. Scans may lack access to the ambient home,
+ * but a bad byte in a comment must not discard readable sign-in restrictions.
  */
 export async function readCodexAuthConfig(
   home: string,
@@ -146,10 +146,8 @@ export async function readCodexAuthConfig(
   const path = join(home, "config.toml");
   let config: TomlTable;
   try {
-    // Login requires UTF-8. A bad byte in a comment must not drop scan restrictions.
-    config = parseCodexSettings(
-      required ? await readUtf8File(path) : await readFile(path, "utf8"),
-    );
+    const source = required ? readUtf8File(path) : readFile(path, "utf8");
+    config = parseCodexSettings(await source);
   } catch (error) {
     if (!required || nodeErrorCode(error) === "ENOENT") return {};
     throw new ConfigurationError(
