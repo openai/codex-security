@@ -135,6 +135,11 @@ async function executeWorkbench(
   const env = {
     ...process.env,
     CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
+    // The coordinator can outlive a plugin update. Use its compiled template.
+    _CODEX_SECURITY_DISCOVERY_DIGEST:
+      command === "upsert-deep-scan-worker"
+        ? (await import("./deep-scan/templates.js")).deepRoleDigests.discovery
+        : undefined,
   };
   preserveProfilePaths(env);
   const execution = execFileAsync(

@@ -9,11 +9,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "../dependency-reachability/cli.mjs";
+import { invokeCli, writeCliLogs } from "../dependency-validation/cli.mjs";
 import {
   commitFixture,
   jsonFile,
-} from "../dependency-reachability/fixtures.mjs";
+} from "../dependency-validation/fixtures.mjs";
 import { cases, catalogServer, catalogTool } from "./cases.mts";
 import { gradeMapping, mappingEvidence } from "./grade.mts";
 
