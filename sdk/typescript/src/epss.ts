@@ -9,7 +9,7 @@ const fraction = z
   .string()
   .trim()
   .regex(/^[\d.eE+-]+$/u)
-  .pipe(z.coerce.number().min(0).max(1));
+  .pipe(z.coerce.number<string>().min(0).max(1));
 const epss = z.object({
   date: z.iso.date(),
   score: fraction,
