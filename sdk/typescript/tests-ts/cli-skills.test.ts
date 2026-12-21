@@ -1674,6 +1674,23 @@ process.stdout.write(JSON.stringify({
     });
   });
 
+  test("an early turn notification must agree with the start reply", async () => {
+    const started = {
+      method: "turn/started",
+      params: { threadId, turn: { id: turnId } },
+    };
+    const early = [threadReply, started, item("Early answer")];
+    expect(await readTurn([...early, turnReply, completed()])).toEqual({
+      completed: true,
+      message: "Early answer",
+    });
+    const other = { id: 3, result: { turn: { id: "other" } } };
+    expect(await readTurn([...early, other])).toMatchObject({
+      completed: false,
+      error: expect.stringContaining("turn"),
+    });
+  });
+
   test("only string agent messages can be final answers", async () => {
     const result = await readTurn([
       threadReply,
