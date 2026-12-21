@@ -1,5 +1,7 @@
-import { z } from "zod";
-import { isServiceFinding } from "./deduplication/finding-schema.js";
+import {
+  requireNeighborhood,
+  serviceNeighborhood,
+} from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
@@ -26,40 +28,6 @@ export function matchesPublishedFindings(
   for (const id of ids)
     if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
   return true;
-}
-
-const serviceFinding = z.custom<Finding>(isServiceFinding);
-const neighborhoodSchema = z.object({
-  finding: serviceFinding,
-  potentialDuplicates: z.array(serviceFinding),
-  repositoryIds: z.record(z.string(), z.array(z.string())).optional(),
-  sourceSnapshots: z
-    .record(
-      z.string(),
-      z.looseObject({
-        repositoryId: z.string().nullable(),
-        revision: z.string(),
-        snapshotDigest: z.string().nullable(),
-      }),
-    )
-    .optional(),
-});
-
-// Check the response in place to preserve the source evidence and its serialized order.
-function requireNeighborhood(
-  body: unknown,
-  findingId: string,
-): asserts body is FindingNeighborhood {
-  const neighborhood = neighborhoodSchema.safeParse(body);
-  if (!neighborhood.success)
-    throw new CodexSecurityError(
-      `Potential-duplicates lookup for ${findingId} returned an invalid neighborhood.`,
-      { cause: neighborhood.error },
-    );
-  if (neighborhood.data.finding.findingId !== findingId)
-    throw new CodexSecurityError(
-      `Potential-duplicates lookup for ${findingId} returned a different finding.`,
-    );
 }
 
 export type FindingsRequest = (
@@ -161,7 +129,7 @@ export class FindingsClient {
       }
       const body: unknown = await response.json();
       this.signal?.throwIfAborted();
-      requireNeighborhood(body, findingId);
+      requireNeighborhood(body, findingId, serviceNeighborhood);
       return body;
     });
   }

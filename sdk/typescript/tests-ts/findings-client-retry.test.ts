@@ -293,6 +293,14 @@ test.each([
     body: { ...neighborhood, repositoryIds: { a: "repo" } },
     reason: "invalid neighborhood",
   },
+  {
+    body: { ...neighborhood, repositoryIds: { ["__proto__"]: 123 } },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, sourceSnapshots: { ["__proto__"]: false } },
+    reason: "invalid neighborhood",
+  },
 ])(
   "lookup rejects $reason without retrying (case %#)",
   async ({ body, reason }) => {

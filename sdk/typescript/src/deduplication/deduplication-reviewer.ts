@@ -3,6 +3,7 @@ import {
   requireFinding,
   requireImportedFinding,
   type ImportedFinding,
+  type StoredFinding,
 } from "./finding-schema.js";
 import type { Finding } from "../models.js";
 import type { CodexReviewRunner } from "./codex-review.js";
@@ -171,10 +172,12 @@ export class CodexDeduplicationReviewer
 
 /** Saved-scan grouping stores original records and needs only a pair decision. */
 export class CodexGroupingReviewer
-  extends CodexReviewer
-  implements DeduplicationReviewer
+  extends CodexReviewer<StoredFinding>
+  implements DeduplicationReviewer<StoredFinding>
 {
-  async reviewPair(findings: readonly Finding[]): Promise<GroupingDecision> {
+  async reviewPair(
+    findings: readonly StoredFinding[],
+  ): Promise<GroupingDecision> {
     return await this.runner.run({
       stage: "pair-review",
       findingIds: findings.map((finding) => finding.findingId),
