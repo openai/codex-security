@@ -99,6 +99,9 @@
 - decode scan matching plans and pairwise comparison inputs ([#4174](https://github.com/openai/codex-security/pull/4174))
 - validate workbench workspace replies before reporting success ([#4159](https://github.com/openai/codex-security/pull/4159))
 - preserve native TOML types until settings cross a JSON boundary ([#4178](https://github.com/openai/codex-security/pull/4178))
+- infer finding actions and workflow stages from checked keys ([#4177](https://github.com/openai/codex-security/pull/4177))
+- share remediation actions and states across MCP and workbench commands ([#4181](https://github.com/openai/codex-security/pull/4181))
+- validate recovered scan prices and workflow bindings ([#4172](https://github.com/openai/codex-security/pull/4172))
 
 </details>
 

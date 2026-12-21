@@ -329,6 +329,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import {
   formatScanCost,
@@ -352,7 +353,10 @@ import {
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
-import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
+import {
+  DeduplicateScanResultSchema,
+  recoveredUsage,
+} from "./workflow-receipts.js";
 import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
 import type { MultiPassProgress } from "./multi-pass/controller.js";
 import type { MultiPassPatchInput } from "./multi-pass/patch.js";
@@ -7516,8 +7520,10 @@ export async function main(
                         manifest: contract.manifest,
                         review: contract.review,
                         findings: contract.findings,
-                        cost: (scan["cost"] as ScanCost | undefined) ?? null,
-                        usage: scan["usage"] as JsonObject | undefined,
+                        cost:
+                          recoveredScanCost.safeParse(scan["cost"]).data ??
+                          null,
+                        usage: recoveredUsage.parse(scan["usage"]) ?? undefined,
                       };
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
