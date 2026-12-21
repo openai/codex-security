@@ -99,13 +99,11 @@ function installsPackage(command: string[], packageName: string) {
   const leadingOptions = apt
     ? ["-y", "--yes", "--assume-yes", "--no-install-recommends"]
     : ["--no-cache"];
-  const action = command.findIndex(
-    (word, position) => position > 0 && !leadingOptions.includes(word),
-  );
-  if (command[action] !== (apt ? "install" : "add")) return false;
-  let index = action + 1;
-  while (index < command.length && leadingOptions.includes(command[index]))
-    index++;
+  let index = 1;
+  while (leadingOptions.includes(command[index])) index++;
+  if (command[index] !== (apt ? "install" : "add")) return false;
+  index++;
+  while (leadingOptions.includes(command[index])) index++;
 
   const literal = apt ? aptName : apkName;
   let found = false;

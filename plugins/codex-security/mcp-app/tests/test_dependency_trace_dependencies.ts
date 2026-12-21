@@ -92,14 +92,14 @@ function installLines(recipe: string, name = "ffmpeg") {
   return dependencyEvidence(recipe, "Dockerfile", name).map(({ line }) => line);
 }
 
-test("a build declares one package per explicit installing stage and consuming file", () => {
+test("a build cites the first install of a package in each stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
     "FROM debian:stable AS build",
-    "RUN apt-get install -y xz-utils g++ libstdc++6 ffmpeg",
-    "RUN apt-get install ffmpeg",
+    "RUN apt-get -y install xz-utils g++ libstdc++6 ffmpeg",
+    "RUN apt-get install -y ffmpeg",
     "FROM alpine",
-    "RUN apk add --no-cache R libstdc++ ffmpeg",
+    "RUN apk --no-cache add R libstdc++ ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -142,10 +142,8 @@ test("leading install options and version pins keep the package name and RUN cit
     "apt-get install -y curl=7.88.1-10 ffmpeg",
     "apt-get install ffmpeg=7:5.1.*",
     "apk add --no-cache ffmpeg=6.1.1-r0",
-    "apt-get -y install ffmpeg",
     "apt-get --yes --no-install-recommends install ffmpeg",
     "apt-get --assume-yes install --no-install-recommends curl ffmpeg=7:5.1.*",
-    "apk --no-cache add ffmpeg",
   ]) {
     assert.deepEqual(installLines(`FROM base\nRUN ${command}`), [2], command);
   }
