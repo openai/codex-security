@@ -19,6 +19,10 @@ plugins keep their own requirements.
 
 ### Install the CLI
 
+This package continues to provide `cs` and `codex-security`. For releases
+published under both names, [Daybreak](docs/cli.md#daybreak-cli) is an
+optional second installation. Existing projects need no changes.
+
 ```sh
 npm install --global @openai/codex-security
 ```

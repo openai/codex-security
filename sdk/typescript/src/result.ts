@@ -1,3 +1,4 @@
+import type { RepositoryFindingMetadata } from "./workflow-receipts.js";
 import { ContractValidationError } from "./errors.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
@@ -27,17 +28,13 @@ export interface TurnResultMetadata {
   [key: string]: unknown;
 }
 
-export interface RepositoryFinding extends Pick<
-  Finding,
-  "findingId" | "occurrenceId" | "title" | "summary" | "severity"
-> {
-  scanId: string;
-  targetId: string;
-  status: "open" | "closed";
-  confirmedInLatestScan: boolean;
-  knownSince?: string;
-  knownScanIds?: string[];
-  matchedFindingIds?: string[];
+export interface RepositoryFinding
+  extends
+    Pick<
+      Finding,
+      "findingId" | "occurrenceId" | "title" | "summary" | "severity"
+    >,
+    RepositoryFindingMetadata {
   [key: string]: unknown;
 }
 
