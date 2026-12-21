@@ -252,7 +252,12 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   mkdirSync(join(dir, "invoice-desk-scan"));
   const json = (name: string, value: unknown) =>
     writeFileSync(join(dir, name), JSON.stringify(value));
-  const tokenUsage = { input_tokens: 23, output_tokens: 5 };
+  const tokenUsage = {
+    input_tokens: 23,
+    output_tokens: 5,
+    cached_input_tokens: 21,
+    cache_write_input_tokens: 3,
+  };
   const estimatedUsdRange = { min: 0.01, max: 0.02 };
   const scope = {
     includePaths: ["app/résumé/"],
@@ -284,7 +289,11 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     findings: 3,
     findingsBySeverity: { high: 2, low: 1 },
     scope,
-    tokenUsage,
+    tokenUsage: {
+      ...tokenUsage,
+      cached_input_tokens: null,
+      cache_write_input_tokens: null,
+    },
     estimatedUsdRange,
     seedRecall: null,
   });

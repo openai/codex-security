@@ -25,7 +25,8 @@ function record(value: unknown) {
 
 const root = env("RUNNER_TEMP");
 const scan = join(root, "invoice-desk-scan");
-const completed = env("SCAN_EXIT_CODE") === "0";
+const exitCode = integer("SCAN_EXIT_CODE");
+const completed = exitCode === 0;
 
 function readJson(file: string) {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -51,22 +52,21 @@ function readResult() {
 
 function tokenUsage(usage: unknown) {
   if (!isRecord(usage)) return null;
-  const count = (key: string) => {
-    const value = usage[key];
-    return typeof value === "number" &&
-      Number.isSafeInteger(value) &&
-      value >= 0
-      ? value
-      : null;
-  };
+  const count = (n: unknown) =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const input = count(usage["input_tokens"]);
+  const cached = count(usage["cached_input_tokens"]);
+  const written = count(usage["cache_write_input_tokens"]);
   const reported = usage["cache_write_input_tokens_reported"];
+  // Both cache counters are subsets of input. Keep independent measurements.
+  const inconsistent = input !== null && (cached ?? 0) + (written ?? 0) > input;
   return {
-    input_tokens: count("input_tokens"),
-    cached_input_tokens: count("cached_input_tokens"),
-    cache_write_input_tokens: count("cache_write_input_tokens"),
+    input_tokens: input,
+    cached_input_tokens: inconsistent ? null : cached,
+    cache_write_input_tokens: inconsistent ? null : written,
     cache_write_input_tokens_reported:
       typeof reported === "boolean" ? reported : null,
-    output_tokens: count("output_tokens"),
+    output_tokens: count(usage["output_tokens"]),
   };
 }
 
@@ -126,7 +126,7 @@ const metrics = {
   model: env("INVOICE_DESK_MODEL"),
   mode: env("INVOICE_DESK_MODE"),
   effort: env("INVOICE_DESK_EFFORT"),
-  exitCode: integer("SCAN_EXIT_CODE"),
+  exitCode,
   completed,
   elapsedSeconds: integer("SCAN_ELAPSED_SECONDS"),
   packageCacheReusedFromPreviousRun: env("PREVIOUS_CACHE_HIT") === "true",

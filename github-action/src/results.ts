@@ -144,12 +144,6 @@ export function readFinding(value: unknown): Finding {
   return {...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine};
 }
 
-export function countFindings(findings: Finding[]) {
-  const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
-  for (const finding of findings) counts[finding.severity] += 1;
-  return counts;
-}
-
 // Consume only the fields needed for GitHub reporting. The CLI owns the report contract.
 export async function analyzeResults(options: ResultOptions): Promise<ScanResults> {
   const result: ScanResults = { scanStatus: 'failed', policyStatus: 'not-evaluated', reportStatus: 'failed', findings: [],
@@ -189,7 +183,8 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   else if (Array.isArray(coverage?.deferred)) result.deferredCount = coverage.deferred.length;
   const limitations = asRecord(scope)?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter(item => typeof item === 'string');
-  result.counts = countFindings(result.findings);
+  result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
+  for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = asRecord(value.turn)?.usage;
   const {input_tokens, cached_input_tokens, output_tokens} = asRecord(usage) ?? {};
   if (isCount(input_tokens) && isCount(cached_input_tokens) && isCount(output_tokens) && cached_input_tokens <= input_tokens)
