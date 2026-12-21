@@ -91,11 +91,11 @@ function unambiguous<T>(
   if (!Array.isArray(rows))
     throw new Error("Invalid Deep Scan comparison rows");
   const groups = Map.groupBy(rows, (row: unknown) => asRecord(row)?.[id]);
-  return [...groups.values()].flatMap((group) => {
-    if (group.length !== 1) return [];
-    const result = schema.safeParse(group[0]);
-    return result.success ? [result.data] : [];
-  });
+  const valid: T[] = [];
+  for (const group of groups.values()) {
+    if (group.length === 1 && schema.validate(group[0])) valid.push(group[0]);
+  }
+  return valid;
 }
 
 // Keep the normal streaming batch size. A smaller retry still carries every
@@ -245,7 +245,7 @@ async function confirmSources(
       const sources = asRecord(JSON.parse(response))?.sources;
       return new Set(
         unambiguous(sources, "id", source)
-          .filter((s) => s.same === true && !s.survivingPaths.length)
+          .filter((s) => s.same && !s.survivingPaths.length)
           .map((s) => s.id),
       );
     }

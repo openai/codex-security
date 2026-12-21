@@ -20,8 +20,7 @@ const escapeCodes: Record<string, string> = {
 };
 
 function decode(name: string) {
-  const tab = name.indexOf("\t");
-  const value = tab < 0 ? name : name.slice(0, tab);
+  const [value = ""] = name.split("\t", 1);
   return value.startsWith('"') && value.endsWith('"')
     ? value
         .slice(1, -1)
@@ -64,16 +63,16 @@ function mailStart(lines: string[]) {
   if (first === -1) return 0;
   // A message can itself quote a header. Locate the diffstat before the
   // first hunk, where a deleted line can also resemble its separator.
-  for (let i = 0; ; i++) {
-    const line = lines[i];
-    if (line === undefined || line.startsWith("@@ -")) break;
+  for (const [i, line] of lines.entries()) {
+    if (line.startsWith("@@ -")) break;
     if (line !== "---" || !lines[i + 1]?.startsWith(" ")) continue;
-    while (lines[i + 1]?.startsWith(" ")) i++;
+    let end = i + 2;
+    while (lines[end]?.startsWith(" ")) end++;
     if (
-      lines[i + 1] === "" &&
-      /^(diff --git |Submodule )/.test(lines[i + 2] ?? "")
+      lines[end] === "" &&
+      /^(diff --git |Submodule )/.test(lines[end + 1] ?? "")
     )
-      return i + 2;
+      return end + 1;
   }
   const file = lines.findIndex(
     (line, i) =>
@@ -107,8 +106,7 @@ function verifyIndex(
     index ??= /^index ([^\s.]+)\.\.([^\s.]+)(?: [0-7]+[ \t]*)?$/.exec(line);
     line = lines[++i];
   }
-  const before = index?.[1],
-    after = index?.[2];
+  const [, before, after] = index ?? [];
   if (!before || !after) {
     if (line === "GIT binary patch")
       throw new Error(
@@ -169,9 +167,9 @@ export function checkPatchSections(bytes: Buffer, objectWidth: () => number) {
     header = "",
     summary = false,
     expectHunk = false;
-  for (let i = mail ? mailStart(lines) : 0; ; i++) {
-    const line = lines[i];
-    if (line === undefined) break;
+  const start = mail ? mailStart(lines) : 0;
+  for (const [i, line] of lines.entries()) {
+    if (i < start) continue;
     if (old || next) {
       if (line.startsWith("\\ ")) continue;
       if (line === "" || line[0] === " " || line[0] === "-") old--;

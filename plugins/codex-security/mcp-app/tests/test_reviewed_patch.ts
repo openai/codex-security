@@ -27,25 +27,8 @@ async function fixture(t: TestContext, format = "sha1") {
 }
 const mail = "From " + "a".repeat(40) + " Mon Sep 17 00:00:00 2001\n";
 const header = "diff --git a/file b/file\n";
-const message = mail + "Subject: sample\n\n" + header + "example\n\n";
 const edit = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
 const incomplete = /omits file content|Could not parse/;
-
-test("a mail patch truncated at any line before the edit is complete is rejected", async (t) => {
-  const { validate } = await fixture(t);
-  const patch =
-    message +
-    "---\n file | 2 +-\n\n" +
-    header +
-    "index 6a69f92..3e75765 100644\n" +
-    edit;
-  let prefix = "";
-  for (const line of patch.trimEnd().split("\n")) {
-    assert.throws(() => validate(prefix), incomplete, prefix);
-    prefix += line + "\n";
-  }
-  assert.deepEqual(validate(patch), ["file"]);
-});
 
 test("every Git file section and both sides of each hunk must be present", async (t) => {
   const { validate } = await fixture(t);
@@ -82,14 +65,17 @@ test("every Git file section and both sides of each hunk must be present", async
 
 test("mail headers and quoted prose cannot hide omitted binary sections or gitlinks", async (t) => {
   const { validate } = await fixture(t);
-  validate(message + header + "index 6a69f92..3e75765 100644\n" + edit);
-  validate(
-    message +
-      "---\n file | 2 +-\n\n" +
-      header +
-      edit +
-      "-- \nOnly in dir: missing\n",
-  );
+  const message = mail + "Subject: sample\n\n" + header + "example\n\n";
+  const indexed = header + "index 6a69f92..3e75765 100644\n" + edit;
+  const diffstat = message + "---\n file | 2 +-\n\n";
+  validate(message + indexed);
+  validate(diffstat + header + edit + "-- \nOnly in dir: missing\n");
+  let prefix = "";
+  for (const line of (diffstat + indexed).trimEnd().split("\n")) {
+    assert.throws(() => validate(prefix), incomplete, prefix);
+    prefix += line + "\n";
+  }
+  assert.deepEqual(validate(prefix), ["file"]);
   for (const mode of [
     "new file mode 160000",
     "deleted file mode 160000",

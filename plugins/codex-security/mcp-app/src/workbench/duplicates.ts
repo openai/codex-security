@@ -31,12 +31,13 @@ function normalizedVector(components: unknown[], local: boolean): number[] {
   });
   // Binary scaling keeps ratios exact; 1023 is the largest finite Number exponent.
   const scale = 2 ** Math.min(Math.floor(Math.log2(maximum)), 1023);
-  const norm =
-    scale *
-    Math.sqrt(vector.reduce((sum, value) => sum + (value / scale) ** 2, 0));
-  if (norm === 0 || !Number.isFinite(norm))
+  // Keep the norm scaled. Rounding it back to subnormal units can change the ranking.
+  const norm = Math.sqrt(
+    vector.reduce((sum, value) => sum + (value / scale) ** 2, 0),
+  );
+  if (!scale || !Number.isFinite(scale * norm))
     throw new RangeError("A stored embedding cannot be compared.");
-  for (let i = 0; i < vector.length; i++) vector[i] /= norm;
+  for (let i = 0; i < vector.length; i++) vector[i] = vector[i] / scale / norm;
   return vector;
 }
 
@@ -94,11 +95,7 @@ export function findPotentialDuplicates(
           (total, value, index) => total + value * other[index],
           0,
         );
-        if (similarity >= 0.55)
-          ranked.push({
-            id,
-            similarity,
-          });
+        if (similarity >= 0.55) ranked.push({ id, similarity });
       }
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof RangeError)
