@@ -268,12 +268,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   );
   const parsed = await readVendorFindings(f.file);
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
