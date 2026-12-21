@@ -4,6 +4,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  stat,
   rename,
   symlink,
   unlink,
@@ -627,7 +628,7 @@ test(
 );
 
 test(
-  "archive and restore preserve nested scans and completion locks",
+  "archive and restore preserve nested scans and live workbench locks",
   linux,
   async (t) => {
     const fixture = await archiveFixture(t, "standard");
@@ -654,10 +655,15 @@ test(
     );
 
     const locks = join(state, "completion-locks");
-    await mkdir(locks, { recursive: true, mode: 0o700 });
-    await writeFile(join(locks, "marker"), "saved");
-    await assert.rejects(register(locks), /workbench state/);
-    assert.equal(await readFile(join(locks, "marker"), "utf8"), "saved");
+    const { withScanDraftLock } = await importSource(
+      "src/workbench/completion-lock.ts",
+    );
+    await withScanDraftLock(state, scanId, async () => {
+      const draft = join(locks, scanId + ".draft.lock.sqlite");
+      const held = await stat(draft);
+      await assert.rejects(register(locks), /workbench state/);
+      assert.equal((await stat(draft)).ino, held.ino);
+    });
     assert.deepEqual(await readdir(scanDir), []);
     assert.equal(await readFile(join(child, "marker"), "utf8"), "saved");
     assert.equal(
