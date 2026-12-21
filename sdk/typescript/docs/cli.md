@@ -499,9 +499,13 @@ If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Kee
 Hub token on the gateway.
 
 Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits `namespace`, which Codex uses for its scan-completion tool. Support can
-vary by route. A dry run checks configuration only. Verify a full Standard scan
-with code you can share with Hugging Face and the selected inference provider.
+omits `namespace` and `web_search`. Codex uses a namespaced tool to finish the
+scan and may request web search. If your route rejects these tools, use a
+gateway that translates namespaced calls and handles web search, or disable
+web search if that is the only unsupported tool.
+
+A dry run checks configuration only. Verify a full Standard scan with code you
+can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
