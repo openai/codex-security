@@ -266,13 +266,15 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
-  const sourceRoots = await Promise.all(
-    localSources.map((source) =>
-      localFetchProtectionRoots(source, options.signal),
-    ),
-  );
+  const sourceRoots = (
+    await Promise.all(
+      localSources.map((source) =>
+        localFetchProtectionRoots(source, options.signal),
+      ),
+    )
+  ).flat();
   const executableRoots = (output: string) => [
-    ...sourceRoots.flat(),
+    ...sourceRoots,
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];

@@ -186,10 +186,10 @@ export async function localFetchProtectionRoots(
         if (entry.isFile()) break;
         continue;
       }
-      sources.add(source).add(directory).add(storage);
+      // Bare repositories can have an alias and no enclosing .git marker.
+      const admin = await abortable(() => realGitPath(directory), signal);
+      sources.add(source).add(directory).add(admin).add(storage);
       if (storage !== directory) {
-        // Git enters the selected directory before reading worktree metadata.
-        const admin = await abortable(() => realGitPath(directory), signal);
         const marker = await metadataPointer(
           join(admin, "gitdir"),
           "",
