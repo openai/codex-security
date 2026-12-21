@@ -1301,7 +1301,7 @@ describe("semantic scan comparison", () => {
         signal: controller.signal,
         workingDirectory: "/tmp/comparison",
       }),
-    ).toEqual(result);
+    ).toStrictEqual(result);
     const { thread, turn, prompt } = calls[0]!;
     expect(thread).toEqual({
       threadSource: "security_scan_comparison",
@@ -1978,6 +1978,7 @@ describe("semantic scan comparison", () => {
       "missing arrays": {},
       "unexpected result fields": { ...noMatches, unexpected: true },
       "blank match reasons": withMatches({ ...match(), reason: " " }),
+      "null related pairs": { ...noMatches, related: null },
       "malformed related pairs": withRelated({
         ...uncertain(),
         beforeOccurrenceId: 1,

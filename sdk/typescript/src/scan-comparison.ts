@@ -217,14 +217,9 @@ export interface ScanComparisonProgress {
   pages?: number;
 }
 
-type ScanComparisonPair = z.infer<typeof findingPairSchema>;
-
-export interface ScanComparisonResult extends Omit<
-  z.infer<typeof comparisonSchema>,
-  "related"
-> {
-  related?: ScanComparisonPair[];
-}
+export interface ScanComparisonResult extends z.infer<
+  typeof comparisonSchema
+> {}
 
 /** @internal */
 interface ReadOnlyCodex {
@@ -314,7 +309,7 @@ const comparisonSchema = z.strictObject({
     }),
   ),
   uncertain: z.array(findingPairSchema),
-  related: z.array(findingPairSchema).optional(),
+  related: z.array(findingPairSchema).exactOptional(),
 });
 
 const evidenceRequestSchema = z.strictObject({
@@ -1073,7 +1068,7 @@ function reconcileComparison(
       },
     ];
   });
-  const expandPairs = (pairs: ScanComparisonPair[]) =>
+  const expandPairs = (pairs: ScanComparisonResult["uncertain"]) =>
     pairs.flatMap((pair) => {
       if (key(pair.beforeOccurrenceId) === key(pair.afterOccurrenceId))
         return [];
