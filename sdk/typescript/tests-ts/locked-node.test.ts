@@ -88,3 +88,31 @@ test("malformed npm and pnpm lockfiles throw instead of silently dropping pins",
     expect(() => parse!(text)).toThrow();
   }
 });
+
+test("pnpm environment and project documents contribute distinct releases", () => {
+  const lock = `---
+lockfileVersion: '9.0'
+packages:
+  config@1.0.0: {}
+snapshots:
+  config@1.0.0: {}
+---
+lockfileVersion: '9.0'
+packages:
+  config@1.0.0: {}
+  codec@2.0.0: {}
+snapshots:
+  codec@2.0.0: {}
+`;
+  const parse = lockfileParser("pnpm-lock.yaml")!;
+  for (const text of [lock, lock.replaceAll("\n", "\r\n")])
+    expect(parse(text)).toEqual([
+      { ecosystem: "npm", name: "config", version: "1.0.0" },
+      { ecosystem: "npm", name: "codec", version: "2.0.0" },
+    ]);
+  const extra = "---\npackages:\n  extra@9.9.9: {}\n";
+  expect(() => parse(lock + extra)).toThrow();
+  const environment = "---\npackages:\n  config@1.0.0: {}\n---\n";
+  expect(parse(environment)).toHaveLength(1);
+  expect(() => parse(environment + extra)).toThrow();
+});

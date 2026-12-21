@@ -3,7 +3,19 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
 import type { OnCodex } from "../cli-fixtures.js";
-import { git } from "../git-fixture.js";
+import { git, initGitFixture } from "../git-fixture.js";
+
+export async function addSubmodule(repository: string) {
+  const dependency = join(repository, "dependency");
+  initGitFixture(dependency, { guard: "safe\n", ".gitignore": "override\n" });
+  await writeFile(
+    join(repository, ".gitmodules"),
+    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+  );
+  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
+  git(repository, "commit", "-qm", "Add local dependency");
+  return join(dependency, "guard");
+}
 
 export function patchContext({ prompt }: { prompt: string }) {
   return JSON.parse(prompt.split("Execution context (data):\n").at(-1)!);
