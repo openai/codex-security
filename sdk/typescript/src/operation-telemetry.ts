@@ -14,10 +14,8 @@ import {
   resolveParentTraversal,
 } from "./runtime.js";
 import { gitProtectionRoots, nullIfMissingFile } from "./targets.js";
-import {
-  isSafeNonNegativeInteger,
-  normalizeTokenUsage,
-} from "./token-usage.js";
+import { normalizeTokenUsage } from "./token-usage.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
 import { isNonEmptyString } from "./value.js";
 import { VALIDATION_DISPOSITIONS } from "./finding-store.js";
 import {
@@ -104,6 +102,7 @@ export class OperationTelemetry {
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
   readonly #options: OperationTelemetryOptions;
+  readonly #parentAttemptId: string | undefined;
   readonly #directory: string;
   readonly #collection = { persisted: 0, writeFailures: 0 };
   #ready = false;
@@ -116,6 +115,7 @@ export class OperationTelemetry {
   constructor(options: OperationTelemetryOptions) {
     this.#options = options;
     this.operationId = options.context?.operationId ?? randomUUID();
+    this.#parentAttemptId = options.context?.parentAttemptId;
     this.#directory = join(options.directory, "telemetry");
   }
 
@@ -123,9 +123,9 @@ export class OperationTelemetry {
     return {
       operationId: this.operationId,
       attemptId: this.attemptId,
-      ...(this.#options.context?.parentAttemptId === undefined
-        ? {}
-        : { parentAttemptId: this.#options.context.parentAttemptId }),
+      ...(this.#parentAttemptId !== undefined && {
+        parentAttemptId: this.#parentAttemptId,
+      }),
     };
   }
 
@@ -170,13 +170,12 @@ export class OperationTelemetry {
         if (physical !== path)
           protectedRoots.push(await canonicalConfigPath(physical));
       };
+      const sources =
+        inputs?.sources?.map((path) => expandHomeForLookup(path)) ?? [];
       for (const output of [this.#options.protectedOutput, inputs?.output]) {
         if (output !== undefined) await protect(output, true);
       }
-      for (const source of [
-        this.#options.protectedRepository,
-        ...(inputs?.sources?.map((path) => expandHomeForLookup(path)) ?? []),
-      ]) {
+      for (const source of [this.#options.protectedRepository, ...sources]) {
         if (source === undefined) continue;
         await protect(source);
         protectedRoots.push(...(await gitProtectionRoots(source)));
@@ -214,9 +213,10 @@ export class OperationTelemetry {
         data = await readFile(path, "utf8");
       }
     }
+    const binding = JSON.parse(data);
     // Native resume can still use either half of an incomplete binding.
     if (this.#options.resumeScanId !== undefined) {
-      const { operationId, usageScopeId } = JSON.parse(data);
+      const { operationId, usageScopeId } = binding;
       const hasOperation = typeof operationId === "string";
       const hasScope = isNonEmptyString(usageScopeId);
       if (hasOperation) this.operationId = operationId;
@@ -226,7 +226,7 @@ export class OperationTelemetry {
       return;
     }
     const schema = review ? reviewBinding : scanBinding;
-    const saved = schema.safeParse(JSON.parse(data)).data;
+    const saved = schema.safeParse(binding).data;
     if (!saved) throw new Error("Invalid operation telemetry binding.");
     this.operationId = saved.operationId;
   }
@@ -487,6 +487,34 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
   return { events, parseFailures };
 }
 
+// An incomplete binding can assign several operation IDs to one cumulative
+// scope. Resolve these links before counting retries under any of those IDs.
+function countOperations(scopes: Map<string, OperationTelemetryEvent[]>) {
+  const aliases = new Map<string, string>();
+  function root(id: string): string {
+    let current = id;
+    while (aliases.has(current)) current = aliases.get(current)!;
+    if (id !== current) aliases.set(id, current);
+    return current;
+  }
+  for (const scope of scopes.values()) {
+    if (scope.length === 1) continue;
+    const first = root(scope[0]!.operationId);
+    for (const event of scope) {
+      const id = root(event.operationId);
+      if (id !== first) aliases.set(id, first);
+    }
+  }
+  const operations = new Set<string>();
+  const completed = new Set<string>();
+  for (const scope of scopes.values()) {
+    const id = root(scope[0]!.operationId);
+    operations.add(id);
+    if (scope.some((event) => event.outcome === "completed")) completed.add(id);
+  }
+  return { operations: operations.size, successfulOperations: completed.size };
+}
+
 /** Attempts without a terminal receipt remain unresolved, including process loss. */
 export function summarizeOperationTelemetry(
   events: readonly OperationTelemetryEvent[],
@@ -506,90 +534,51 @@ export function summarizeOperationTelemetry(
     if (attempts.get(event.attemptId)?.type !== "attempt_finished")
       attempts.set(event.attemptId, event);
   }
-  // A damaged binding can assign multiple operation IDs to the same scope.
-  // Join them before counting, including retries under any of those IDs.
-  const aliases = new Map<string, string>();
-  function root(id: string): string {
-    let current = id;
-    while (aliases.has(current)) current = aliases.get(current)!;
-    if (id !== current) aliases.set(id, current);
-    return current;
-  }
-  const origins = new Map<string, OperationTelemetryEvent>();
-  for (const event of attempts.values()) {
-    if (event.reusedResult === true) continue;
-    const origin = origins.get(event.usageScopeId);
-    if (origin) {
-      const from = root(event.operationId);
-      const to = root(origin.operationId);
-      if (from !== to) aliases.set(from, to);
-    }
-    if (!origin || event.resumed !== true)
-      origins.set(event.usageScopeId, event);
-  }
-  const operations = new Map<string, boolean>();
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
-  const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
   const durationMs: number[] = [];
-  let observedCostUsd = 0;
-  let pricedAttempts = 0;
-  let reusedAttempts = 0;
-  let measuredAttempts = 0;
-  const tokensByScope = new Map<string, number>();
-  const costsByScope = new Map<string, number>();
+  const work: OperationTelemetryEvent[] = [];
   for (const event of attempts.values()) {
     outcomes[event.outcome ?? "unresolved"]++;
     if (event.durationMs !== undefined) durationMs.push(event.durationMs);
-    if (event.reusedResult === true) {
-      reusedAttempts++;
-      continue;
-    }
-    const origin = origins.get(event.usageScopeId)!;
-    const operationId = root(event.operationId);
-    operations.set(
-      operationId,
-      operations.get(operationId) === true || event.outcome === "completed",
-    );
-    usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
-    const estimate = event.measurement?.cost?.estimatedUsd;
-    const priced = amount.validate(estimate);
-    if (priced) pricedAttempts++;
-    // Without the initial attempt, resumed usage may overlap another scope.
-    if (origin.resumed === true) continue;
-    const usage = event.measurement?.usage;
-    if (
-      usage &&
-      isSafeNonNegativeInteger(usage.total_tokens) &&
-      normalizeTokenUsage({ ...usage })?.total_tokens === usage.total_tokens
-    ) {
-      tokensByScope.set(
-        event.usageScopeId,
-        Math.max(
-          tokensByScope.get(event.usageScopeId) ?? 0,
-          usage.total_tokens,
-        ),
-      );
-      measuredAttempts++;
-    }
-    if (priced) {
-      costsByScope.set(
-        event.usageScopeId,
-        Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
-      );
-    }
+    if (!event.reusedResult) work.push(event);
   }
+  const scopes = Map.groupBy(work, (event) => event.usageScopeId);
+  const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
+  let pricedAttempts = 0;
+  let measuredAttempts = 0;
   let tokenSum = 0;
-  for (const tokens of tokensByScope.values()) tokenSum += tokens;
+  let costUnits = 0n;
+  for (const scope of scopes.values()) {
+    // Without the initial attempt, resumed usage may overlap another scope.
+    const hasInitial = scope.some((event) => !event.resumed);
+    let tokens = 0;
+    let usd = 0;
+    for (const { measurement } of scope) {
+      usageCoverage[measurement?.coverage ?? "unavailable"]++;
+      const estimate = measurement?.cost?.estimatedUsd;
+      if (estimate !== undefined) pricedAttempts++;
+      if (!hasInitial) continue;
+      usd = Math.max(usd, estimate ?? 0);
+      const usage = measurement?.usage;
+      if (
+        usage &&
+        normalizeTokenUsage({ ...usage })?.total_tokens === usage.total_tokens
+      ) {
+        tokens = Math.max(tokens, usage.total_tokens);
+        measuredAttempts++;
+      }
+    }
+    tokenSum += tokens;
+    costUnits += usdUnits(usd);
+  }
+  const observedCostUsd = unitsToUsd(costUnits);
   const observedTokens = Number.isSafeInteger(tokenSum) ? tokenSum : null;
-  const newAttempts = attempts.size - reusedAttempts;
   const complete =
-    newAttempts > 0 &&
-    usageCoverage.complete === newAttempts &&
-    measuredAttempts === newAttempts;
-  for (const cost of costsByScope.values()) observedCostUsd += cost;
+    work.length > 0 &&
+    usageCoverage.complete === work.length &&
+    measuredAttempts === work.length;
   return {
-    operations: operations.size,
-    successfulOperations: [...operations.values()].filter(Boolean).length,
+    ...countOperations(scopes),
     attempts: attempts.size,
     outcomes,
     usageCoverage,
@@ -598,13 +587,9 @@ export function summarizeOperationTelemetry(
     totalTokens: complete ? observedTokens : null,
     observedCostUsd,
     totalEstimatedCostUsd:
-      complete &&
-      pricedAttempts === newAttempts &&
-      costsByScope.size === origins.size
-        ? observedCostUsd
-        : null,
+      complete && pricedAttempts === work.length ? observedCostUsd : null,
     pricedAttempts,
-    reusedAttempts,
+    reusedAttempts: attempts.size - work.length,
     duplicates,
   };
 }

@@ -69,9 +69,9 @@ local state. Finding workflows also wait until explicit and saved artifact paths
 are protected. Their journal cannot write into either artifact tree, including
 when the selected artifact directory occupies the journal path.
 
-Standalone external validation providers skip native preparation. The SDK checks
-knowledge input paths before saving their receipts. External providers with a
-workflow ID remain observer-only because prior evidence paths are unknown.
+External providers receive the submitted finding while the SDK checks knowledge
+paths. If a workflow skips review lookup, its receipts go only to the observer
+because the journal could otherwise add files to a saved evidence directory.
 
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
@@ -101,21 +101,12 @@ deferred, the terminal receipt includes `deferredCount`, including zero. A
 missing count means the number is unknown. Older receipts can also contain
 model-reported reviewed surface and deferred counts.
 
-After a workflow registers a scan, retries and cached returns look up its
-operation ID from the saved scan binding. Each call gets a new attempt ID.
-The start observer waits for this lookup so it sees the same identity as the
-journal. A fresh retry has its own usage scope. Only a native scan resume
-continues the saved usage scope. Missing or corrupt bindings cannot establish
-continuity. Earlier workflow receipts may count multiple operations for one
-scan and cannot be merged from the receipts alone.
-
-Native validation retries within a workflow share an operation ID for the
-same review and evidence destination. A different finding, changed source or
-settings, or a different explicit destination starts a separate operation.
-Each call keeps its own attempt ID and usage scope. The start observer waits
-for review lookup. Calls rejected before lookup have no confirmed review
-identity. Earlier versions could count a cached return as another successful
-operation. Local bindings contain opaque IDs and are removed with the journal.
+Workflow retries and cached returns reuse the operation ID saved at scan
+registration, including caller-supplied IDs. Native validation retries share
+an operation ID for the same review and evidence destination. Changing the
+finding, source, settings or explicit destination starts a separate operation.
+Observers wait for the binding lookup. Each retry gets a new attempt ID and
+usage scope. Missing or damaged bindings can leave earlier attempts unlinked.
 
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
@@ -164,8 +155,8 @@ without a usable terminal remains unresolved. The summary skips invalid
 records before deduplicating event IDs and counts attempts and operations
 separately. The first valid terminal receipt settles an attempt, so late
 cancellation cannot replace a completed result. It reports usage coverage and
-priced-attempt counts alongside observed cost. Duration samples can be pooled into histograms or
-percentiles; do not average percentiles from separate groups.
+priced-attempt counts alongside observed cost. Pool duration samples to compute
+percentiles for multiple groups.
 
 `onTelemetry` is an optional SDK observer for these same receipts. An observer
 cannot delay or fail a scan. It is not an acknowledgement from a remote collector.
