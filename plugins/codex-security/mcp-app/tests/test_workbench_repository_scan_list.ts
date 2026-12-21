@@ -39,6 +39,14 @@ test(
       );
     }
     await compare(targetPath, {}, [other, main]);
+    const invalidFilters: Filters[] = [
+      { status: "completed" },
+      { mode: "unknown" },
+      { preferWorktree: "false" },
+    ];
+    for (const invalid of invalidFilters)
+      assert.throws(() => list(invalid), /Invalid scan filters/);
+    await compare(targetPath, { limit: 100 }, [other, main]);
     await compare(alias, { preferWorktree: true, limit: 1 }, [main]);
     await compare(linked, { preferWorktree: true }, [other, main]);
     await compare(subdir, { preferWorktree: true }, [main, other]);

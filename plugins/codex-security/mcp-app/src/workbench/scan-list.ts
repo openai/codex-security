@@ -1,4 +1,5 @@
 import * as lists from "./collection-filters";
+import { z } from "zod";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
@@ -15,13 +16,21 @@ import {
   scanSummaryColumns,
 } from "./scan-summary";
 
-export type ScanList = lists.Fields<typeof lists.scans> & {
-  scanId?: string;
-  scanRoot?: string;
-  repository?: string;
-  skipUnverifiedRepository?: boolean;
-  preferWorktree?: boolean;
-};
+// The CLI and SDK also accept filesystem selectors and larger pages than MCP.
+const absolutePath = z.string().refine(isAbsolute).optional();
+const scanFilters = z.object({
+  sort: lists.scans.sort,
+  mode: lists.scans.mode,
+  status: lists.scans.status,
+  query: z.string().optional(),
+  targetId: z.string().optional(),
+  scanId: z.string().optional(),
+  scanRoot: absolutePath,
+  repository: absolutePath,
+  skipUnverifiedRepository: z.boolean().optional(),
+  preferWorktree: z.boolean().optional(),
+});
+export type ScanList = z.infer<typeof scanFilters> & lists.Page;
 
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const filters: string[] = [];
@@ -179,11 +188,7 @@ function page(
 }
 
 export async function listScans(path: string, request: ScanList) {
-  if (
-    (request.repository !== undefined && !isAbsolute(request.repository)) ||
-    (request.sort && !lists.scanChoices.sort.includes(request.sort)) ||
-    (request.scanRoot && !isAbsolute(request.scanRoot))
-  )
+  if (!scanFilters.validate(request))
     throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
   if (!validPage({ limit, offset }))
