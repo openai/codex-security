@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -25,10 +25,11 @@ import {
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
+  sourcePositionCounter,
   validateSourceEnvelope,
   validateSourceRecords,
   NoPublishableFindingsError,
@@ -64,6 +65,11 @@ import {
   isLocalOnly,
   type LocalFindingProvider,
 } from "./external-findings-read.js";
+import {
+  crowdstrikeCheckout,
+  crowdstrikeReportFormat,
+  projectCrowdStrikeFinding,
+} from "./crowdstrike-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -277,7 +283,7 @@ function validateLocalFindings(current: ExternalFindings, selected?: string) {
       );
     formats.add(finding.evidence.source_data?.["format"]);
   }
-  for (const { provider, name, format } of localOnlyReaders)
+  for (const { provider, name, format } of checkoutReaders)
     if (selected !== provider && formats.has(format))
       throw new CodexSecurityError(
         provider === "modelscan"
@@ -524,7 +530,7 @@ export function sonarRepositoryForRemote(origin: string): string | undefined {
 }
 
 /** Use the same executable and configuration boundaries for every Git query proving a binding. */
-export function boundSonarWorktree(
+export function boundGitWorktree(
   repository: string,
   protectedRoots: string | readonly string[],
   environment: NodeJS.ProcessEnv | undefined,
@@ -615,7 +621,7 @@ export async function configuredFetchRemotes(
     gitProtectedRoots.push(await canonicalCallerDirectory(signal));
   if (
     provider === "sonar" &&
-    !(await boundSonarWorktree(
+    !(await boundGitWorktree(
       repository,
       gitProtectedRoots,
       environment,
@@ -947,6 +953,99 @@ export function distinctSourceRepositories(
   });
 }
 
+const crowdstrike = {
+  provider: "crowdstrike",
+  name: "CrowdStrike",
+  format: crowdstrikeReportFormat,
+  checkout: crowdstrikeCheckout,
+} as const;
+const checkoutReaders = [...localOnlyReaders, crowdstrike];
+
+async function bindScannerCheckout(
+  source: ExternalSourceRepository,
+  name: string,
+  { repository, options }: Awaited<ReturnType<typeof localContext>>,
+  allowPlainDirectory = false,
+) {
+  const { hasMetadata, remotes } = await inspectHostedCheckout(
+    repository,
+    options,
+  );
+  // Local FCS verifies individual file hashes and can scan a plain directory.
+  if (!hasMetadata && allowPlainDirectory) return false;
+  if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
+    throw new CodexSecurityError(
+      `${name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
+    );
+  return true;
+}
+
+/** Verify the native FCS paths, then project Cloud locations and IDs from the Git root. */
+export async function prepareCrowdStrikeCloudReport(
+  input: ExternalFindings,
+  declared: string | undefined,
+  references: readonly ExternalSourceRepository[],
+  checkout: string,
+  dependencies: Pick<LocalExternalImportDependencies, "environment" | "signal">,
+  localSourceIds = new Map<string, string>(),
+) {
+  const context = await localContext(checkout, dependencies, "import");
+  const root = await boundGitWorktree(
+    context.repository,
+    context.options.protectedRoot,
+    context.options.environment,
+    dependencies.signal,
+  );
+  if (!root)
+    throw new CodexSecurityError(
+      "CrowdStrike Cloud imports require a Git worktree for the selected checkout.",
+    );
+  const prefix = relative(root, context.repository).split(sep).join("/");
+  const source = await crowdstrikeCheckout(
+    input,
+    declared,
+    references,
+    context.repository,
+    dependencies.signal,
+    prefix,
+  );
+  if (!source)
+    throw new CodexSecurityError(
+      "CrowdStrike Cloud imports require a verified source repository URL.",
+    );
+  await bindScannerCheckout(source, crowdstrike.name, context);
+  const report: ExternalFindings = {
+    ...input,
+    findings: [],
+    excluded: [...input.excluded],
+  };
+  const nextPosition = sourcePositionCounter(input.excluded);
+  for (const finding of input.findings) {
+    const position = nextPosition();
+    const projected = projectCrowdStrikeFinding(finding, prefix);
+    const id = projected.source_finding_id;
+    if (localSourceIds.has(id))
+      throw new CodexSecurityError(
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
+      );
+    localSourceIds.set(id, finding.source_finding_id);
+    // The Git prefix can push a previously valid path or row over a Cloud limit.
+    try {
+      validateExternalEvidence(projected.evidence);
+      report.findings.push(projected);
+    } catch (error) {
+      report.excluded.push({
+        position,
+        source_finding_id: finding.source_finding_id,
+        reason: errorMessage(error),
+      });
+    }
+  }
+  report.excluded.sort((a, b) => a.position - b.position);
+  if (!report.findings.length) throw new NoPublishableFindingsError(report);
+  return { source, report, localSourceIds };
+}
+
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
@@ -1004,8 +1103,9 @@ export async function prepareLocalImport(
     "import",
   );
   const references = [...readerSources, ...parsedSources];
-  if (isLocalOnly(provider)) {
-    const local = LOCAL_ONLY_PROVIDERS[provider];
+  if (provider === "crowdstrike" || isLocalOnly(provider)) {
+    const local =
+      provider === "crowdstrike" ? crowdstrike : LOCAL_ONLY_PROVIDERS[provider];
     const source = await local.checkout(
       current,
       options.sourceRepositoryUrl,
@@ -1013,21 +1113,14 @@ export async function prepareLocalImport(
       context.repository,
       dependencies.signal,
     );
-    let bound = false;
-    if (source) {
-      const { hasMetadata, remotes } = await inspectHostedCheckout(
-        context.repository,
-        context.options,
-      );
-      bound =
-        remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
-        false;
-      // FCS verifies individual file hashes and can scan a plain directory.
-      if (!bound && (hasMetadata || provider !== "crowdstrike"))
-        throw new CodexSecurityError(
-          `${local.name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
-        );
-    }
+    const bound = source
+      ? await bindScannerCheckout(
+          source,
+          local.name,
+          context,
+          provider === "crowdstrike",
+        )
+      : false;
     return preparedLocalStorage(
       current,
       options,

@@ -1,3 +1,7 @@
+import {
+  crowdstrikeReportFormat,
+  crowdstrikeGitScan,
+} from "./crowdstrike-findings.js";
 import { isDeepStrictEqual } from "node:util";
 import { isCloudImportProvider } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
@@ -23,6 +27,7 @@ import {
 import {
   NoPublishableFindingsError,
   externalImportDisposition,
+  sourcePositionCounter,
   type ExternalFindings,
   type ExternalSourceRepository,
 } from "./external-findings.js";
@@ -69,10 +74,13 @@ function cloudSelection(
     read: metadata?.excluded.length ?? 0,
     findings: [],
     excluded: [...(metadata?.excluded ?? [])],
-    report: metadata?.report,
+    report:
+      metadata?.report ??
+      (rows[0]?.provider === "crowdstrike"
+        ? { format: crowdstrikeReportFormat }
+        : undefined),
   };
-  const skipped = new Set(selected.excluded.map((item) => item.position));
-  let position = 0;
+  const nextPosition = sourcePositionCounter(selected.excluded);
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -81,12 +89,7 @@ function cloudSelection(
     );
     selected.findings.push(...projection.findings);
     selected.read += projection.read;
-    const positions = Array.from({ length: projection.read }, () => {
-      do {
-        position++;
-      } while (skipped.has(position));
-      return position;
-    });
+    const positions = Array.from({ length: projection.read }, nextPosition);
     for (const item of projection.excluded)
       selected.excluded.push({
         ...item,
@@ -107,6 +110,7 @@ function cloudSelection(
 function receiptRecorder(
   rows: StoredExternalFinding[],
   dependencies: Dependencies,
+  localId: (cloudId: string) => string,
 ): WorkbenchPublication["record"] {
   const repository = rows[0]!.repository;
   const pins = new Map(
@@ -124,7 +128,7 @@ function receiptRecorder(
     if (privateJobId) {
       for (const finding of findings)
         entries.push({
-          ...pins.get(finding.source_finding_id)!,
+          ...pins.get(localId(finding.source_finding_id))!,
           receiptId: privateJobId,
           outcome: "private_job",
         });
@@ -132,7 +136,7 @@ function receiptRecorder(
     for (const { receipt, saved } of receipts)
       for (const item of saved)
         entries.push({
-          ...pins.get(item.expected.source_finding_id)!,
+          ...pins.get(localId(item.expected.source_finding_id))!,
           receiptId: receipt.id,
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,
@@ -161,7 +165,19 @@ function prepareSource(
   const references = [...(dependencies.sourceRepositories ?? [])];
   let inspectorProjectMap: Map<string, string> | undefined;
   for (const row of rows) {
-    references.push(...(row.provenance?.sourceRepositories ?? []));
+    const sources = row.provenance?.sourceRepositories;
+    // Separate imports can share a source key. Verify each before pooling their URLs.
+    if (
+      row.provider === "crowdstrike" &&
+      !dependencies.sourceRepositories?.length &&
+      !sources?.length &&
+      !crowdstrikeGitScan(row.evidence.source_data?.["git_scan"]) &&
+      !crowdstrikeGitScan(metadata?.report?.["git_scan"])
+    )
+      throw new CodexSecurityError(
+        "CrowdStrike Cloud imports require a verified source repository URL for each saved finding.",
+      );
+    references.push(...(sources ?? []));
     for (const [arn, url] of row.provenance?.inspectorProjectMap ?? []) {
       inspectorProjectMap ??= new Map();
       const existing = inspectorProjectMap.get(arn);
@@ -202,6 +218,8 @@ export async function prepareStoredFindingsPublication(
       continue;
     }
     const findings = rows.map(({ id, version }) => ({ id, version }));
+    const localSourceIds = new Map<string, string>();
+    const localId = (id: string) => localSourceIds.get(id) ?? id;
     let prepared: PreparedExternalPublication;
     try {
       prepared = await prepareSource(
@@ -211,7 +229,8 @@ export async function prepareStoredFindingsPublication(
         {
           checkout: repository,
           findings,
-          record: receiptRecorder(rows, dependencies),
+          localSourceIds,
+          record: receiptRecorder(rows, dependencies, localId),
         },
         importId === undefined ? undefined : stored,
       );
@@ -221,11 +240,11 @@ export async function prepareStoredFindingsPublication(
         externalImportDisposition(error.selection) === "failed"
       )
         throw error;
-      appendExclusions(rows, error.selection);
+      appendExclusions(rows, error.selection, localId);
       continue;
     }
     const { preview } = prepared;
-    appendExclusions(rows, preview);
+    appendExclusions(rows, preview, localId);
     const first = groups[0]?.preview;
     if (
       first &&
@@ -257,9 +276,10 @@ export async function prepareStoredFindingsPublication(
   function appendExclusions(
     rows: StoredExternalFinding[],
     projected: ExternalFindings,
+    localId: (cloudId: string) => string,
   ) {
     const accepted = new Set(
-      projected.findings.map((f) => f.source_finding_id),
+      projected.findings.map((f) => localId(f.source_finding_id)),
     );
     const reasons = new Map(
       projected.excluded.map((f) => [f.source_finding_id, f.reason]),
