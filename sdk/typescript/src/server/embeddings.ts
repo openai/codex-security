@@ -93,7 +93,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         : undefined;
   }
 
-  async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
+  async embed<T extends Pick<Finding, "findingId">>(
+    findings: readonly T[],
+  ): Promise<FindingEmbedding[]> {
     if (findings.length === 0) return [];
     // null explicitly selects an endpoint without bearer authentication.
     if (this.apiKey !== null && !this.apiKey) {
