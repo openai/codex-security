@@ -2405,6 +2405,12 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
+The `publish` commands and `import sonar` reject conflicting values for
+single-value options. For example, combining `--dry-run` with `--no-dry-run`
+stops the command before publication. You can still repeat selectors such as
+`--finding-id` when publishing a scan to Linear. Only boolean flags accept
+a `--no-` prefix.
+
 `publish findings` requires `--to`. With `--to local`, `--repository`
 takes a checkout path. Supply a stable `--source-key` on every run. Choose a
 different key when you use the same export path for another asset. The CLI
