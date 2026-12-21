@@ -535,4 +535,7 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
+  expect(affected("2.0", ">=1.0, <2,")).toBe(false);
+  expect(affected("1.5", ">=1.0,,")).toBeUndefined();
 });

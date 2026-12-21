@@ -129,7 +129,7 @@ export function pythonRangeMatches(version: string, range: string) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
-  // A PEP 440 specifier set permits one trailing comma.
+  // Python dependency specifiers permit one trailing comma.
   for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);

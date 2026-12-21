@@ -28,14 +28,6 @@ test("frozen Python intervals use release ordering and normalized package names"
   expect(check("invalid")).toMatchObject({ affected: null });
 });
 
-test("honors a trailing comma on a PEP 440 range", () => {
-  const check = (version: string, range: string) =>
-    tool("version-in-range")({ scheme: "pep440", version, range });
-  expect(check("1.5", ">=1.0, <2, ")).toEqual({ inRange: true });
-  expect(check("2.0", ">=1.0, <2,")).toEqual({ inRange: false });
-  expect(check("1.5", ">=1.0,,")).toEqual({ inRange: null });
-});
-
 test("range and ordering queries distinguish an unsupported comparison from exclusion", () => {
   const inRange = tool("version-in-range");
   expect(
