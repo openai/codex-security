@@ -6,6 +6,8 @@ import modelscan from "../../../examples/modelscan/report.json";
 import tenzai from "../../../examples/tenzai/findings.json";
 import type { ExternalFindingsReader } from "../src/external-findings-read.js";
 import { detectScannerProvider } from "../src/scanner-detection.js";
+import { withScannerInput } from "../src/scanner-import.js";
+import { expectLookupCancellation } from "./external-findings-local-helpers.js";
 import { blackDuckBomReport } from "./support/blackduck-import-fixtures.js";
 import {
   continuumDetail,
@@ -147,4 +149,15 @@ test("ambiguous, mixed and unknown reports ask for a reader before any import", 
   await expect(
     detectScannerProvider(join(root.path, "missing"), AbortSignal.abort()),
   ).rejects.toThrow(/abort/i);
+});
+
+test("cancelling automatic detection stops waiting for the scanner snapshot", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-detection-");
+  const path = join(root.path, "report.json");
+  await writeFile(path, JSON.stringify(snykJson()));
+  const controller = new AbortController();
+  const { signal } = controller;
+  await expectLookupCancellation("readFile", path, controller, () =>
+    withScannerInput(path, () => detectScannerProvider(path, signal), signal),
+  );
 });

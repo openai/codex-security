@@ -5159,8 +5159,11 @@ export async function main(
             };
             const selected =
               options.provider === undefined
-                ? await withScannerInput(report, async () =>
-                    prepare(await detectScannerProvider(report, signal)),
+                ? await withScannerInput(
+                    report,
+                    async () =>
+                      prepare(await detectScannerProvider(report, signal)),
+                    signal,
                   )
                 : await prepare(options.provider);
             if (selected.to === "local") {
