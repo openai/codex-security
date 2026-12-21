@@ -1014,3 +1014,26 @@ test("a pending linked score survives transport failures until a move is observe
     validationArtifactId: undefined,
   });
 });
+
+test("snapshot timestamps can be absent but must be numbers when present", async () => {
+  await saveCli([conclusion]);
+  const dir = await cliDirectory();
+  const name = (await fs.readdir(dir)).find((name) => name.endsWith(".json"))!;
+  const file = join(dir, name);
+  const saved = JSON.parse(await fs.readFile(file, "utf8"));
+  const entry = saved.entries[0];
+  async function rewrite() {
+    saved.checksum = hash("sha256", JSON.stringify(saved.entries));
+    await fs.writeFile(file, JSON.stringify(saved));
+  }
+  delete entry.requestedAt;
+  delete entry.completedAt;
+  await rewrite();
+  expect(await selected()).toEqual(expected);
+  for (const field of ["requestedAt", "completedAt"]) {
+    entry[field] = "yesterday";
+    await rewrite();
+    expect(await selected()).toBeUndefined();
+    delete entry[field];
+  }
+});
