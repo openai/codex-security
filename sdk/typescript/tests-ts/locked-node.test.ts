@@ -22,12 +22,22 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
       },
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
       "node_modules/range": { version: "^1.2.3" },
+      "node_modules/a/node_modules/packed": {
+        version: "1.0.0",
+        inBundle: true,
+      },
+      "node_modules/pinned": {
+        version: "1.0.0",
+        inBundle: true,
+        resolved: "https://registry.npmjs.org/pinned/-/pinned-1.0.0.tgz",
+      },
     },
     dependencies: { alias: { version: "1.2.3" } },
   });
   expect(lockfileParser("web/package-lock.json")!(lock)).toEqual([
     { ecosystem: "npm", name: "codec", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
+    { ecosystem: "npm", name: "pinned", version: "1.0.0" },
   ]);
 });
 
@@ -38,7 +48,13 @@ test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", (
       app: {
         version: "1.0.0",
         requires: { other: "3.0.0" },
-        dependencies: { alias: { version: "npm:@lib/codec@2.0.0" } },
+        dependencies: {
+          packed: {
+            version: "1.0.0",
+            bundled: true,
+            dependencies: { alias: { version: "npm:@lib/codec@2.0.0" } },
+          },
+        },
       },
     },
   });
@@ -46,33 +62,6 @@ test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", (
     { ecosystem: "npm", name: "app", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
   ]);
-});
-
-test("npm lockfiles do not infer registry releases from bundled dependencies", () => {
-  const modern = {
-    lockfileVersion: 3,
-    packages: {
-      "node_modules/parent": { version: "2.0.0" },
-      "node_modules/parent/node_modules/packaged": {
-        version: "1.0.0",
-        inBundle: true,
-      },
-    },
-  };
-  const legacy = {
-    lockfileVersion: 1,
-    dependencies: {
-      parent: {
-        version: "2.0.0",
-        dependencies: { packaged: { version: "1.0.0", bundled: true } },
-      },
-    },
-  };
-  for (const lock of [modern, legacy]) {
-    expect(lockfileParser("package-lock.json")!(JSON.stringify(lock))).toEqual([
-      { ecosystem: "npm", name: "parent", version: "2.0.0" },
-    ]);
-  }
 });
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {

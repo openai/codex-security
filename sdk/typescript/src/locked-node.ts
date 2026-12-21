@@ -26,8 +26,11 @@ export function npmPackages(text: string) {
       const name = legacy
         ? path
         : /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
-      const bundled = pkg[legacy ? "bundled" : "inBundle"] === true;
-      if (name && !bundled && registryTarball(pkg["resolved"])) {
+      // Bundles can include registry pins, but a version alone gives no source.
+      const unresolvedBundle =
+        pkg[legacy ? "bundled" : "inBundle"] === true &&
+        pkg["resolved"] === undefined;
+      if (name && !unresolvedBundle && registryTarball(pkg["resolved"])) {
         const version = pkg["version"];
         const alias =
           typeof version === "string"
