@@ -24,12 +24,16 @@ const versions = { continuum: continuumAssessmentVersion, tenzai: 1 };
 type Provider = keyof typeof versions;
 export type AssessmentStore = Awaited<ReturnType<typeof assessmentStore>>;
 
+// Older entries omit host times and preserve file order.
+const hostTime = z
+  .number()
+  .refine((ms) => Number.isFinite(new Date(ms).getTime()))
+  .optional();
 const entry = z.object({
   environmentId: z.string(),
   record: z.object({ itemId: z.string() }),
-  // Older entries omit host times and preserve file order.
-  requestedAt: z.number().optional(),
-  completedAt: z.number().optional(),
+  requestedAt: hostTime,
+  completedAt: hostTime,
 });
 type Entry = z.infer<typeof entry>;
 const snapshot = z.object({

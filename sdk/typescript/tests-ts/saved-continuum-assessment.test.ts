@@ -13,6 +13,7 @@ import {
 import {
   saveValidationAssessments,
   savedValidationAssessments,
+  validationHistory,
 } from "../src/saved-validation-assessments.js";
 
 import { assessPluginFindings } from "../src/plugin-validation.js";
@@ -1015,7 +1016,7 @@ test("a pending linked score survives transport failures until a move is observe
   });
 });
 
-test("snapshot timestamps can be absent but must be numbers when present", async () => {
+test("snapshot timestamps are optional and must fit the JavaScript Date range", async () => {
   await saveCli([conclusion]);
   const dir = await cliDirectory();
   const name = (await fs.readdir(dir)).find((name) => name.endsWith(".json"))!;
@@ -1026,14 +1027,23 @@ test("snapshot timestamps can be absent but must be numbers when present", async
     saved.checksum = hash("sha256", JSON.stringify(saved.entries));
     await fs.writeFile(file, JSON.stringify(saved));
   }
-  delete entry.requestedAt;
-  delete entry.completedAt;
-  await rewrite();
-  expect(await selected()).toEqual(expected);
-  for (const field of ["requestedAt", "completedAt"]) {
-    entry[field] = "yesterday";
+  const environment = { CODEX_SECURITY_STATE_DIR: root };
+  const limit = 8_640_000_000_000_000;
+  for (const time of [undefined, 0.5, -limit, limit]) {
+    entry.requestedAt = time;
+    entry.completedAt = time;
     await rewrite();
-    expect(await selected()).toBeUndefined();
+    expect(await selected()).toEqual(expected);
+  }
+  for (const field of ["requestedAt", "completedAt"]) {
+    for (const invalid of [limit + 1, -limit - 1, "yesterday"]) {
+      entry[field] = invalid;
+      await rewrite();
+      await expect(
+        validationHistory(environment, "scan", repo, ["occ_a"]),
+      ).rejects.toThrow("Cannot verify the saved validation history.");
+      expect(await selected()).toBeUndefined();
+    }
     delete entry[field];
   }
 });
