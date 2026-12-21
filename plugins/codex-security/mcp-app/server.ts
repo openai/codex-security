@@ -587,7 +587,7 @@ export function createCodexSecurityServer(): McpServer {
       inputSchema: z.strictObject({}),
       annotations: readingAnnotations,
       _meta: {
-        ...modelTools.meta,
+        ...modelTools.meta(),
         "openai/requestedEntitlements": ["cyber_trusted_access"],
       },
     },
@@ -709,7 +709,7 @@ export function createCodexSecurityServer(): McpServer {
         "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
       inputSchema: requestUserInputSchema,
       annotations: { ...readingAnnotations, idempotentHint: false },
-      _meta: modelTools.meta,
+      _meta: modelTools.meta(),
     },
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
@@ -865,7 +865,7 @@ export function createCodexSecurityServer(): McpServer {
         idempotentHint: false,
         openWorldHint: !!prepareDependencyReview,
       },
-      _meta: appTools.meta,
+      _meta: appTools.meta(),
     },
     async (
       {
@@ -1788,8 +1788,8 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerFindingIssueTools(toolsFor(server, "model"), runWorkbench);
-  registerCompactArtifactTools(toolsFor(server, "model", "per-tool"), {
+  registerFindingIssueTools(modelTools, runWorkbench);
+  registerCompactArtifactTools(modelTools, {
     runWorkbench,
     threadIdFromExtra,
     isSubagent: (extra) =>

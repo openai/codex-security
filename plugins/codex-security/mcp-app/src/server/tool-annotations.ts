@@ -19,14 +19,9 @@ export const writingAnnotations = {
 type Audience = "model" | "app";
 export type ToolRegistry<A extends Audience> = ReturnType<typeof toolsFor<A>>;
 
-export function toolsFor<A extends Audience>(
-  server: McpServer,
-  audience: A,
-  metadata: "group" | "per-tool" = "group",
-) {
+export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
   // The in-memory MCP transport can return nested UI metadata by reference.
-  const createMeta = () => ({ ui: { visibility: [audience] } });
-  const meta = createMeta();
+  const meta = () => ({ ui: { visibility: [audience] } });
   function register(annotations: typeof readingAnnotations) {
     return <S extends z.ZodRawShape | z.ZodType>(
       name: string,
@@ -34,14 +29,12 @@ export function toolsFor<A extends Audience>(
       title: string,
       description: string,
       handler: ToolCallback<S>,
-    ) => {
-      const _meta = metadata === "group" ? meta : createMeta();
-      return server.registerTool(
+    ) =>
+      server.registerTool(
         name,
-        { title, description, inputSchema, annotations, _meta },
+        { title, description, inputSchema, annotations, _meta: meta() },
         handler,
       );
-    };
   }
   return {
     meta,

@@ -254,7 +254,7 @@ export function registerCompactWorkerArtifactTools(
   server: McpServer,
   context: WorkerArtifactContext,
 ): void {
-  const tools = toolsFor(server, "model", "per-tool");
+  const tools = toolsFor(server, "model");
   const board = context.discoveryBoard;
   if (board) {
     tools.write(
