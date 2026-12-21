@@ -86,6 +86,13 @@
 - share verification of investigation assessments ([#4180](https://github.com/openai/codex-security/pull/4180))
 - derive results and refusals from the saved schema ([#4175](https://github.com/openai/codex-security/pull/4175))
 - serialize overlapping draft saves for the same scan ([#4182](https://github.com/openai/codex-security/pull/4182))
+- validate persisted operation telemetry before counting events ([#4161](https://github.com/openai/codex-security/pull/4161))
+- validate local import replies and bind them to the selected repository ([#4167](https://github.com/openai/codex-security/pull/4167))
+- carry reportable finding types into interactive patch review ([#4168](https://github.com/openai/codex-security/pull/4168))
+- keep artifact metadata structured until text output ([#4173](https://github.com/openai/codex-security/pull/4173))
+- bind review decisions to the confirmed ephemeral Codex turn ([#4170](https://github.com/openai/codex-security/pull/4170))
+- validate severity checkpoints and bind saved assessments to the requested scan ([#4169](https://github.com/openai/codex-security/pull/4169))
+- reject findings from another scan when a Standard scan stops ([#4183](https://github.com/openai/codex-security/pull/4183))
 
 </details>
 

@@ -665,6 +665,8 @@ test("packaged exports validate the seal, respect custom schemas and preserve ex
     "--export-metadata",
   );
   assert.equal(JSON.parse(info.stdout).path, target);
+  assert.ok(info.stdout.includes("Protect caf\\u00e9 \\u2603"));
+  assert.ok(info.stdout.endsWith("\n"));
   assert.match(await readFile(target, "utf8"), /Protect café/);
   assert.deepEqual(await snapshot(directory), sealed);
   await writeFile(join(directory, "findings.json"), json.stdout + " ");
