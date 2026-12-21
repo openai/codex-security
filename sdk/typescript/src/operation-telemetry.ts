@@ -1,14 +1,6 @@
 import { nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  appendFile,
-  link,
-  mkdir,
-  readFile,
-  readdir,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { SCAN_MODES } from "./scan-modes.js";
@@ -171,18 +163,15 @@ export class OperationTelemetry {
   ): Promise<void> {
     try {
       const protectedRoots = [...additionalRoots];
-      const protect = async (
-        path: string,
-        options?: { allowMissing: boolean },
-      ) => {
+      const protect = async (path: string, allowMissing = false) => {
         protectedRoots.push(await canonicalConfigPath(path));
         // A symlink followed by ".." may select a different physical directory.
-        const physical = await resolveParentTraversal(path, options);
+        const physical = await resolveParentTraversal(path, { allowMissing });
         if (physical !== path)
           protectedRoots.push(await canonicalConfigPath(physical));
       };
       for (const output of [this.#options.protectedOutput, inputs?.output]) {
-        if (output !== undefined) await protect(output, { allowMissing: true });
+        if (output !== undefined) await protect(output, true);
       }
       for (const source of [
         this.#options.protectedRepository,
@@ -213,8 +202,17 @@ export class OperationTelemetry {
     const path = this.#bindingPath(bindingId);
     const review = this.#options.command === "validate";
     let data = await readFile(path, "utf8").catch(nullIfMissingFile);
-    if (data === null && review) data = await this.#claimReview(path);
-    if (data === null) return;
+    if (data === null) {
+      if (!review) return;
+      // Concurrent clients must agree on the first completely published ID.
+      try {
+        await writeAtomicJson(path, this.#bindingContents(), "exclusive");
+        return;
+      } catch (error) {
+        if (nodeErrorCode(error) !== "EEXIST") throw error;
+        data = await readFile(path, "utf8");
+      }
+    }
     // Native resume can still use either half of an incomplete binding.
     if (this.#options.resumeScanId !== undefined) {
       const { operationId, usageScopeId } = JSON.parse(data);
@@ -230,24 +228,6 @@ export class OperationTelemetry {
     const saved = schema.safeParse(JSON.parse(data)).data;
     if (!saved) throw new Error("Invalid operation telemetry binding.");
     this.operationId = saved.operationId;
-  }
-
-  // Publish the complete review ID once, even when two clients arrive together.
-  async #claimReview(path: string): Promise<string | null> {
-    const temporary = join(this.#directory, `${this.attemptId}.tmp`);
-    await writeFile(temporary, JSON.stringify(this.#bindingContents()), {
-      mode: 0o600,
-      flag: "wx",
-    });
-    try {
-      await link(temporary, path);
-      return null;
-    } catch (error) {
-      if (nodeErrorCode(error) !== "EEXIST") throw error;
-      return await readFile(path, "utf8");
-    } finally {
-      await unlink(temporary);
-    }
   }
 
   #bindingContents() {
@@ -270,9 +250,13 @@ export class OperationTelemetry {
   }
 
   describe(metadata: Readonly<Record<string, string>>): void {
+    // Keep observer events as valid as their JSON copies when the host
+    // leaves provider selection to native configuration.
+    const pluginVersion = metadata["codex_security_plugin_version"];
+    const providerFamily = metadata["codex_security_provider"];
     this.#runtime = {
-      pluginVersion: metadata["codex_security_plugin_version"],
-      providerFamily: metadata["codex_security_provider"],
+      ...(pluginVersion !== undefined && { pluginVersion }),
+      ...(providerFamily !== undefined && { providerFamily }),
     };
   }
 

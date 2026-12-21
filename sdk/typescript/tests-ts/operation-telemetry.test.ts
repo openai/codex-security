@@ -689,6 +689,7 @@ test("deferred journals persist the original start once after path validation", 
   expect(existsSync(state)).toBe(false);
   await journal.activatePersistence([repository]);
   await journal.activatePersistence([repository]);
+  journal.describe({ codex_security_plugin_version: "1" });
   await journal.finish("completed");
   const saved = await readOperationTelemetry(state);
   expect(saved.events).toHaveLength(2);
@@ -701,17 +702,16 @@ test("deferred journals persist the original start once after path validation", 
     collection: { persisted: 1, writeFailures: 0 },
   });
   expect(saved.events[1]!.collection.persisted).toBe(2);
+  expect(summarizeOperationTelemetry(observed)).toEqual(
+    summarizeOperationTelemetry(saved.events),
+  );
 });
 
 const measurement = (tokens: number) => ({
-  usage: {
-    input_tokens: tokens,
-    cached_input_tokens: 0,
-    cache_write_input_tokens: 0,
-    output_tokens: 0,
-    reasoning_output_tokens: 0,
-    total_tokens: tokens,
-  },
+  ...measurementFromUsage(
+    { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
+    "unpriced",
+  ),
   cost: {
     model: "gpt-5.6-sol",
     inputTokens: tokens,
@@ -720,10 +720,6 @@ const measurement = (tokens: number) => ({
     outputTokens: 0,
     estimatedUsd: tokens,
   },
-  coverage: "complete" as const,
-  observedAt: new Date().toISOString(),
-  threadCount: 1,
-  missingThreadCount: 0,
 });
 
 test("a canceled scan, cumulative resume and fresh retry charge each usage scope once", async () => {
@@ -848,7 +844,6 @@ async function checkAttemptSummary(deferred: boolean) {
     ...complete,
     eventId: "late",
     outcome: "canceled" as const,
-    measurement: undefined,
   };
   expect(summarizeOperationTelemetry([...events, lateCancel])).toEqual(
     summarizeOperationTelemetry(events),
@@ -912,7 +907,7 @@ async function checkAttemptSummary(deferred: boolean) {
       { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER) },
     ]),
   ).toMatchObject({ observedTokens: null, totalTokens: null });
-  for (const usage of [null, { ...measurement(3).usage, total_tokens: 4 }]) {
+  for (const usage of [null, { ...measurement(3).usage!, total_tokens: 4 }]) {
     expect(
       summarizeOperationTelemetry([
         { ...terminal, measurement: { ...measurement(3), usage } },
