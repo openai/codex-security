@@ -4,7 +4,11 @@ import { lfsSnapshot } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
-import { patchAccessProgram } from "./scan-cyber-access.js";
+import {
+  configuredDaybreakFeatures,
+  resolveScanCyberAccessProgram,
+  skillAccessProgram,
+} from "./scan-cyber-access.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
@@ -637,8 +641,9 @@ const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
+type SkillAccessProgram = "auto" | ScanOptions["cyberAccessProgram"];
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
-  patchAccess?: "auto" | ScanOptions["cyberAccessProgram"];
+  patchAccess?: SkillAccessProgram;
 };
 const VALIDATION_INPUT_EXAMPLES =
   'Use cs validate CVE-2019-10744 or cs validate --package npm:lodash "Untrusted input reaches defaultsDeep".';
@@ -1774,7 +1779,7 @@ interface SkillAppServer {
   readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
   readonly sandbox?: "read-only" | "workspace-write";
   readonly externalSandbox?: boolean;
-  readonly cyberAccessProgram?: SkillConfiguration["patchAccess"];
+  readonly cyberAccessProgram?: SkillAccessProgram;
   readonly onAccessWarning?: (message: string) => void;
   readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
 }
@@ -1786,6 +1791,7 @@ interface SkillCommandOutput {
   readonly directory?: string;
   readonly auth?: ScanAuthMode;
   readonly modelProvider?: string;
+  readonly autoValidationModel?: string;
   readonly codexOverrides?: JsonObject;
   readonly stackTarget?: string;
   readonly readOnly?: boolean;
@@ -1830,7 +1836,7 @@ interface SkillRunOptions {
   readonly auth?: ScanAuthMode;
   scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
-  cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  cyberAccessProgram?: SkillAccessProgram;
   safetyIdentifier?: string;
   directory?: string;
   findings?: readonly (Finding | string)[];
@@ -2597,6 +2603,65 @@ async function runCodexSkillProcess(
               : ["--config", `${key}=${inlineToml(authConfig[key])}`],
           ),
         ];
+      }
+      // Validation may switch homes or ignore user config. Use the same
+      // operator-selected catalog for discovery, investigation, and review.
+      const openAi = (provider ?? "openai") === "openai";
+      const file = ambientConfig["model_catalog_json"];
+      const catalog =
+        openAi &&
+        (output.autoValidationModel || output.appServer?.linkedEvidence) &&
+        typeof file === "string"
+          ? resolve(
+              configuredCodexHome(processEnvironment),
+              expandHome(file, processEnvironment),
+            )
+          : null;
+      if (catalog)
+        args = [
+          ...args,
+          "--config",
+          `model_catalog_json=${inlineToml(catalog)}`,
+        ];
+      // Ephemeral validation uses exec, so discover the program before launch,
+      // with the selected identity and without loading checkout settings.
+      if (output.autoValidationModel && openAi) {
+        const config = resolved.config;
+        const features = configuredDaybreakFeatures(config["features"]);
+        const program = await resolveScanCyberAccessProgram({
+          command,
+          cwd: NEUTRAL_CODEX_CWD,
+          environment: definedEnvironment(selected),
+          config: {
+            model_provider: "openai",
+            analytics: config["analytics"] ?? null,
+            responses_api_metadata: output.requestMetadata ?? {},
+            daybreak: config["daybreak"] ?? null,
+            features,
+            model_catalog_json: catalog,
+          },
+          model: output.autoValidationModel,
+          workflow: "skill",
+          signal: output.signal ?? new AbortController().signal,
+          onWarning: (message) =>
+            writeOptionalDiagnostic(output.stderr, message + "\n"),
+        });
+        if (program)
+          args = ["exec", "--cyber-access-program", program, ...args.slice(1)];
+        // Investigations already forward these gates. Plain exec ignores the user file.
+        if (!output.investigationServers)
+          args = [
+            ...args,
+            ...Object.entries(features).flatMap(([key, value]) => [
+              "--config",
+              `features.${key}=${inlineToml(value)}`,
+            ]),
+          ];
+        if (
+          config["daybreak"] === true &&
+          resolved.overrides["daybreak"] === undefined
+        )
+          args = [...args, "--config", "daybreak=true"];
       }
       if (
         output.appServer === undefined &&
@@ -8142,7 +8207,9 @@ export async function main(
         ),
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
-        ...MODEL_OPTIONS.shape,
+        ...modelOptions(
+          `Model to use (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}). On OpenAI, prefer Daybreak Blue when available. Use --codex daybreak=false for Standard.`,
+        ).shape,
         ...remediationInputOptions("Verify").shape,
         codex: SKILL_CONFIG_OPTIONS.shape.codex,
       }),
@@ -8274,6 +8341,7 @@ export async function main(
                     directory: repository,
                     findings,
                     auth: options.auth,
+                    cyberAccessProgram: "auto",
                     verificationIds: batchIds,
                     signal: controller?.signal,
                     verificationMode: options.verificationMode,
@@ -12232,6 +12300,9 @@ async function executeDependencyAgent(
   // Pass only the selected provider to host authentication. Its credentials
   // belong in the private Codex home, never in a child process argument.
   const { model_providers: definitions, ...publicSettings } = overrides;
+  const accessFeatures = configuredDaybreakFeatures(nativeFeatures);
+  if (request.cyberAccessProgram)
+    accessFeatures["api_key_cyber_access_programs"] ??= true;
   const selectedDefinition =
     provider &&
     isJsonObject(definitions) &&
@@ -12267,12 +12338,7 @@ async function executeDependencyAgent(
       multi_agent: false,
       multi_agent_v2: request.coordinator === true,
       ...(request.coordinator && { multi_agent_v2_dynamic_tools: true }),
-      ...(request.cyberAccessProgram && {
-        api_key_cyber_access_programs:
-          (isJsonObject(nativeFeatures)
-            ? nativeFeatures["api_key_cyber_access_programs"]
-            : undefined) ?? true,
-      }),
+      ...accessFeatures,
     },
     ...(request.coordinator && {
       agents: {
@@ -12322,11 +12388,16 @@ async function executeDependencyAgent(
     {
       command,
       directory: request.directory,
+      autoValidationModel:
+        !linkedEvidence && !request.cyberAccessProgram
+          ? model.model
+          : undefined,
       signal: request.signal,
       auth,
       modelProvider: provider,
       codexOverrides: {
         ...publicSettings,
+        features: accessFeatures,
         ...(provider &&
           selectedDefinition !== undefined && {
             model_providers: { [provider]: selectedDefinition },
@@ -12341,7 +12412,9 @@ async function executeDependencyAgent(
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          cyberAccessProgram: request.cyberAccessProgram,
+          cyberAccessProgram: request.cyberAccessProgram ?? "auto",
+          onAccessWarning: (message) =>
+            writeOptionalDiagnostic(stderr, message + "\n"),
         },
       }),
       ...(request.stackTarget && { stackTarget: request.stackTarget }),
@@ -13130,6 +13203,7 @@ async function runSkill(
       {
         onFailure: options.onFailure,
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
+        autoValidationModel: validate ? model : undefined,
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         telemetryMode: patchMode,
         requestMetadata: requestContext.metadata,
@@ -13188,7 +13262,7 @@ async function runSkill(
 
 // Validate effective routes before account or catalog requests, even when
 // a project disables Daybreak.
-function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
+function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
   const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
   const routes = {
     "model_providers.openai.model_catalog_url": provider?.["model_catalog_url"],
@@ -13293,9 +13367,9 @@ export async function readSkillCommandOutput(
   const patch =
     appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
   const requested = appServer?.cyberAccessProgram;
-  const patchCatalog = patch || requested === "auto";
+  const checkCatalog = patch || requested === "auto";
   const login = (apiKey: string) =>
-    sendRequest(patchCatalog ? "patch-login" : "login", "account/login/start", {
+    sendRequest(checkCatalog ? "patch-login" : "login", "account/login/start", {
       type: "apiKey",
       apiKey,
     });
@@ -13443,10 +13517,10 @@ export async function readSkillCommandOutput(
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
       layers = result?.["layers"];
-      if (patchCatalog) {
-        if (!hasConfig || !trustedPatchCatalog(config, result?.["origins"]))
+      if (checkCatalog) {
+        if (!hasConfig || !trustedSkillCatalog(config, result?.["origins"]))
           return fail(
-            "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
+            `Codex could not verify a trusted ${patch || appServer.patchSchema ? "patch" : "model"} catalog route. Remove repository endpoint overrides and retry.`,
           );
         if (appServer.checkPatchAccount)
           return sendRequest("patch-account", "account/read", {
@@ -13473,7 +13547,7 @@ export async function readSkillCommandOutput(
           : appServer.apiKey !== undefined
             ? "apiKey"
             : await daybreakAccountType(request);
-      selected = await patchAccessProgram(
+      selected = await skillAccessProgram(
         config,
         account,
         request,
@@ -13571,7 +13645,7 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (!patchCatalog && appServer.apiKey !== undefined) {
+            if (!checkCatalog && appServer.apiKey !== undefined) {
               login(appServer.apiKey);
               continue;
             }

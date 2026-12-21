@@ -41,6 +41,7 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
+import { initGitFixture } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
@@ -1321,6 +1322,67 @@ describe("skill authentication", () => {
     expect(result.launch).toBeUndefined();
   });
 
+  test.each([
+    ["validate", [], "daybreak_blue"],
+    ["validate", ["--json"], "daybreak_blue"],
+    ["verify-fix", [], "daybreak_blue"],
+    ["validate", ["--codex", "daybreak=false"], "standard"],
+    ["verify-fix", ["--codex", "daybreak=false"], "standard"],
+  ] as const)("%s with %p requests %s", async (command, flags, program) => {
+    // Inspect the native inference request from both exec and app-server.
+    const programs: unknown[] = [];
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (request.method === "POST" && request.url.endsWith("/responses")) {
+          const body = (await request.json()) as {
+            access_programs?: { cyber?: string };
+          };
+          programs.push(body.access_programs?.cyber);
+        }
+        return new Response(null, {
+          status: request.method === "POST" ? 400 : 426,
+        });
+      },
+    });
+    const environment = nativeSkillEnvironment(stateDirectory);
+    const config = [
+      `openai_base_url="${server.url.origin}/v1"`,
+      `chatgpt_base_url="${server.url.origin}/backend-api"`,
+    ];
+    await mkdir(environment.CODEX_HOME);
+    await writeFile(
+      join(environment.CODEX_HOME, "catalog.json"),
+      await readFile(modelCatalog),
+    );
+    await writeFile(
+      join(environment.CODEX_HOME, "config.toml"),
+      'model_catalog_json="catalog.json"',
+    );
+    if (flags[0] === "--json")
+      initGitFixture(skillDirectory, {
+        "example.ts": "export const value = 1;\n",
+      });
+    const { runCli, stderr } = createCliTest(main);
+    await runCli(
+      [command, "Synthetic issue", "--model", "gpt-test", ...flags],
+      dependencies({
+        currentDirectory: skillDirectory,
+        environment: { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" },
+        onCodex: (args, output, env, input) =>
+          runCodexSkillCommand(
+            [...args, ...config.flatMap((value) => ["--config", value])],
+            output,
+            undefined,
+            env,
+            input,
+          ),
+      }),
+    );
+    expect(programs, stderr.text()).toEqual([program]);
+  });
+
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
@@ -1702,9 +1764,9 @@ describe("skill authentication", () => {
         },
       });
       expect(result.status, result.stderr).toBe(0);
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      const methods = result.requests.map((request) => request.method);
+      expect(methods).not.toContain("account/login/start");
+      expect(methods).not.toContain("model/list");
       expect(result.launch.environment[envKey]).toBe(
         envKey === "OPENAI_API_KEY"
           ? "SYNTHETIC_OPENAI_KEY"

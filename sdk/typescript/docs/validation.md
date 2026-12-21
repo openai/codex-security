@@ -147,7 +147,9 @@ You can keep scope and analyzer settings in the checkout. Store project files th
 
 The CLI reads the project once per investigation. An explicit `--auth` overrides the project’s `auth` setting, which defaults to `auto`.
 
-Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings. To select a [cyber access program](cli.md#select-a-cyber-access-program), pass `--cyber-access-program` with a value available to your account and model.
+Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings.
+
+With bundled Codex and the built-in OpenAI provider, local validation requests Daybreak Blue when the configured model's catalog offers it. It requests Standard when Blue is unavailable or cannot be verified. A Red-only model requires explicit opt-in. This default also applies to custom-schema validation. Use `--codex daybreak=false` for Standard. For an investigation, an explicit [Cyber access program](cli.md#select-a-cyber-access-program) passed with `--cyber-access-program` takes precedence. Provider submissions through `validate --scan` use the selected provider's settings.
 
 ### Trace an input to a function
 

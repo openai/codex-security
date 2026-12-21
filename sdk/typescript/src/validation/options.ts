@@ -42,7 +42,7 @@ export const analyzerInputOptions = z.object({
 export const investigationOptions = z.object({
   ...analyzerInputOptions.shape,
   cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram.describe(
-    "Cyber access program for the investigator and reviewer turns.",
+    "Cyber access program for the investigator and reviewer turns. Local OpenAI validation prefers Daybreak Blue when available. Use --codex daybreak=false for Standard.",
   ),
   progressEvents: filePath
     .optional()
