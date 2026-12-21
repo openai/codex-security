@@ -1,3 +1,5 @@
+import { asRecord, isRecord } from "./record.js";
+
 export type ComparisonFinding = { occurrenceId: string } & Record<
   string,
   unknown
@@ -21,7 +23,7 @@ export function findingHistory(
   const leads = new Set(leadIds.map(root));
   const originalIds = new Set<string>();
   const identityKey = (finding: ComparisonFinding, identity: unknown) => {
-    const { anchor, instance } = record(identity) ?? {};
+    const { anchor, instance } = asRecord(identity) ?? {};
     if (anchor)
       return JSON.stringify([finding["ruleId"], anchor, instance ?? ""]);
   };
@@ -39,11 +41,11 @@ export function findingHistory(
       if (id === undefined) continue;
       const issue = root(id);
       byId.set(finding.occurrenceId, { issue, id, finding });
-      const provenance = record(finding["provenance"]);
+      const provenance = asRecord(finding["provenance"]);
       const corroborating = provenance?.["corroboratingLeads"];
       if (Array.isArray(corroborating) && corroborating.length)
         leads.add(issue);
-      if (record(provenance?.["lead"])) {
+      if (isRecord(provenance?.["lead"])) {
         leads.add(issue);
         const key = identityKey(finding, provenance?.["preservedIdentity"]);
         if (key) originalIds.add(key);
@@ -116,11 +118,11 @@ function sourceSites(finding: ComparisonFinding) {
   const locations = finding["locations"];
   if (!Array.isArray(locations)) return;
   const controls = locations.filter(
-    (row) => record(row)?.["role"] === "root_control",
+    (row) => asRecord(row)?.["role"] === "root_control",
   );
   return (controls.length ? controls : locations)
     .map((value) => {
-      const row = record(value);
+      const row = asRecord(value);
       return JSON.stringify([
         row?.["path"],
         row?.["startLine"],
@@ -161,16 +163,13 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
 
 export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const rootCause = finding["rootCause"] ?? finding["root_cause"];
-  const attackPath = record(finding["attackPath"]);
+  const attackPath = asRecord(finding["attackPath"]);
   const dataFlow =
     attackPath?.["dataFlow"] ??
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((value) => {
-        const location = record(value);
-        return location === undefined ? [] : [location];
-      })
+    ? finding["locations"].filter(isRecord)
     : [];
   let controls = locations.filter(
     (location) => location["role"] === "root_control",
@@ -195,7 +194,7 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
       rootCause:
         (typeof rootCause === "string"
           ? rootCause
-          : record(rootCause)?.["summary"]) ?? finding["summary"],
+          : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
       locations: controls.map((location) =>
         pick(location, ["path", "startLine", "endLine", "role"]),
@@ -213,15 +212,9 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   };
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 function pick(value: unknown, fields: readonly string[]): unknown {
   if (typeof value === "string") return value;
-  const object = record(value);
+  const object = asRecord(value);
   return object === undefined
     ? undefined
     : present(
@@ -237,7 +230,7 @@ function present(value: Record<string, unknown>): Record<string, unknown> {
         item !== null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
-        (record(item) === undefined || Object.keys(item as object).length > 0),
+        (!isRecord(item) || Object.keys(item).length > 0),
     ),
   );
 }
