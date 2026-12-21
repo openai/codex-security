@@ -264,15 +264,16 @@ test("an interrupted HTML report preserves deferred IDs and deduplicates general
 });
 
 async function run(
-  fields: Fields = {},
+  fields: Fields | Fields[] = {},
   context: Fields = {},
   mode = "repository",
   deferredReasons: string[] = [],
 ) {
+  const rows = Array.isArray(fields) ? fields : [fields];
   const output = await findingsSarif({
     contract: {
       manifest: { scan: { ...scan, ...context } },
-      findings: { findings: [{ ...issue, ...fields }] },
+      findings: { findings: rows.map((row) => ({ ...issue, ...row })) },
       mode,
     },
     coverage: { deferred: deferredReasons.map((reason) => ({ reason })) },
@@ -301,6 +302,39 @@ test("SARIF keeps JSON source rules on results without changing alert identity",
     extensions: { import: { sourceRuleId: "import.csv" } },
   });
   assert.equal(csv.results[0].properties.sourceRuleId, undefined);
+});
+
+test("SARIF keeps each source rule with its occurrence when JSON imports share a stored rule", async () => {
+  const sourceRules: Record<string, string> = {
+    occ_1: "vendor/path",
+    occ_2: "vendor/query",
+    occ_3: "vendor/path",
+    occ_4: "vendor/redirect",
+  };
+  const rows = Object.keys(sourceRules).map((occurrenceId) => ({
+    occurrenceId,
+    findingId: `finding_${occurrenceId}`,
+    fingerprints: { primary: `fingerprint_${occurrenceId}` },
+    ruleId: "import.json",
+    provenance: { source: "json_import" },
+  }));
+  const control = await run(rows);
+  const imported = rows.map((row) => ({
+    ...row,
+    extensions: { import: { sourceRuleId: sourceRules[row.occurrenceId] } },
+  }));
+  for (const input of [imported, imported.toReversed()]) {
+    const output = await run(input);
+    assert.equal(output.results.length, rows.length);
+    for (const { properties } of output.results) {
+      assert.equal(
+        properties.sourceRuleId,
+        sourceRules[properties.occurrenceId],
+      );
+      delete properties.sourceRuleId;
+    }
+    assert.deepEqual(output, control);
+  }
 });
 
 test("SARIF normalizes CWE tags without coercing digits or changing the recorded spelling", async () => {
