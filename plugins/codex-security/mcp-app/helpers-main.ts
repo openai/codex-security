@@ -207,7 +207,7 @@ async function runHelper(): Promise<void> {
       inventoryCommand(command, args),
     );
   } else if (command === "resolve-security-md") {
-    process.exitCode = resolveSecurityMdCommand(args, posixHome);
+    process.exitCode = await resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {
