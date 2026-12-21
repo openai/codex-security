@@ -2814,7 +2814,8 @@ export class CodexSecurity {
         // Keep explicit controls without freezing ambient login settings or
         // SDK defaults. Resolve the selected inline profile before projecting.
         const explicit = resolveCodexProfile(overrides);
-        const controls = codexAuthConfig(explicit);
+        // TOML resolution omits nulls that explicitly clear inherited login settings.
+        const controls = codexAuthConfig({ ...overrides, ...explicit });
         for (const [key, value] of Object.entries(explicit)) {
           const root = key.trim().split(".", 1)[0];
           if (

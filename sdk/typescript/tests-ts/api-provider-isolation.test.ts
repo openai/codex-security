@@ -1342,7 +1342,7 @@ test.each([
     if (auth === "chatgpt")
       await writeFile(
         join(environment.CODEX_HOME, "config.toml"),
-        'cli_auth_credentials_store = "file"',
+        'cli_auth_credentials_store = "file"\nforced_chatgpt_workspace_id = "synthetic-ambient"',
       );
     await writeFile(
       join(environment.CODEX_HOME, "auth.json"),
@@ -1411,8 +1411,12 @@ test.each([
               expect(launched["chatgpt_base_url"]).toBe(
                 auth === "chatgpt" ? chatgpt_base_url : undefined,
               );
-              if (auth === "chatgpt")
+              if (auth === "chatgpt") {
                 expect(launched["cli_auth_credentials_store"]).toBe("file");
+                expect(launched).not.toHaveProperty(
+                  "forced_chatgpt_workspace_id",
+                );
+              }
             }
             if (probe) {
               const flags = [
@@ -1451,6 +1455,7 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(auth === "chatgpt" && { forced_chatgpt_workspace_id: null }),
         ...(provider === "openai" && {
           "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
         }),
