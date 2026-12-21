@@ -67,7 +67,7 @@ replace (
   example.org/a => ../local
   example.org/b v1.0.0 => "C:/my packages/other"
   example.org/windows => "C:\\\\local packages\\\\lib"
-  example.org/shared => "//server/share/lib" // comment with a stray "
+  example.org/shared => "//server/share/lib[abc,def]/{fork}" // comment with a stray "
   "example.org/copy" => "../copy \\" => mirror"
 )`;
   expect(lockfileParser("server/go.mod")!(mod)).toEqual([
@@ -116,5 +116,19 @@ source = {registry = "https://pypi.org/simple"}`,
     const parse = lockfileParser(path);
     expect(parse).toBeDefined();
     expect(() => parse!(text)).toThrow();
+  }
+});
+
+test("quoted retract intervals do not invalidate requirements", () => {
+  for (const directive of [
+    'retract ["v1.0.0","v1.0.1"]',
+    'retract (\n[v1.0.0,"v1.0.1"]\n)',
+  ]) {
+    const mod = `module example.org/app
+require example.org/lib v1.0.0
+${directive}`;
+    expect(lockfileParser("go.mod")!(mod)).toEqual([
+      { ecosystem: "Go", name: "example.org/lib", version: "v1.0.0" },
+    ]);
   }
 });

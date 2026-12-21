@@ -59,6 +59,7 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
 // Only a quote at the start of a token opens a string. Keep the quotes
 // until we distinguish literal text from comments, parentheses and arrows.
 function goWords(line: string) {
+  const punctuation = "()[]{},";
   const words: string[] = [];
   for (let i = 0; i < line.length;) {
     if (line.startsWith("//", i)) break;
@@ -69,10 +70,11 @@ function goWords(line: string) {
       while (i < line.length && line[i] !== '"') i += line[i] === "\\" ? 2 : 1;
       if (i >= line.length) throw new Error("Unclosed quote in go.mod.");
       i++;
-    } else if (first !== "(" && first !== ")") {
+    } else if (!punctuation.includes(first)) {
       while (
         i < line.length &&
-        !/[\s()]/u.test(line[i]!) &&
+        !punctuation.includes(line[i]!) &&
+        !/\s/u.test(line[i]!) &&
         !line.startsWith("//", i)
       ) {
         if (line[i] === '"') throw new Error("Invalid quote in go.mod.");
