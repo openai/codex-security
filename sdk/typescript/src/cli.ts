@@ -278,6 +278,7 @@ import {
 } from "./classify-scan-severity.js";
 import {
   latestCompletedScanId,
+  requireSelectedScan,
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScanDependencies,
@@ -486,6 +487,7 @@ import {
   findScanSession,
   readSavedScanLogs,
   scanLogSource,
+  savedScanSource,
   type ScanLogSource,
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
@@ -3429,12 +3431,15 @@ export async function main(
   };
   const getHistoryScan = async (
     scanId: string,
+    lookup: boolean,
     includeCoverageDetails = false,
   ) => {
     const { scan, recipe, parentScanId } = await dependencies.runWorkbench(
       workbenchArgs("get-scan", { scanId, includeCoverageDetails }),
     );
-    return { scan: scanLogSource.parse(scan), recipe, parentScanId };
+    const selected = scanLogSource.parse(scan);
+    requireSelectedScan(scanId, selected.scanId, lookup);
+    return { scan: selected, recipe, parentScanId };
   };
   const historySelectionHint =
     "Without an ID, show selects the latest completed scan and logs selects the most recently started scan of any status. Pass the same ID to inspect one run.";
@@ -3965,6 +3970,7 @@ export async function main(
           await history(async () => {
             const { scan, recipe, parentScanId } = await getHistoryScan(
               scanId,
+              requestedId !== "latest",
               useInteractiveHistory(format),
             );
             if (fullOutput && scan["findingsTruncated"]) {
@@ -4015,7 +4021,10 @@ export async function main(
       async run({ args: { scanId: requestedId = "latest" }, format }) {
         const scanId = await resolveHistoryId(requestedId, "any");
         const result = await history(async () => {
-          const { scan } = await getHistoryScan(scanId);
+          const { scan } = await getHistoryScan(
+            scanId,
+            requestedId !== "latest",
+          );
           await showHistoryNavigation(
             scan,
             format,
@@ -9063,7 +9072,9 @@ export async function main(
                 compareTimestamps(a.startedAt, b.startedAt) < 0 ? b : a,
               ).scanId;
           }
-          return id === undefined ? undefined : (await getHistoryScan(id)).scan;
+          return id === undefined
+            ? undefined
+            : (await getHistoryScan(id, args.scanId !== undefined)).scan;
         });
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
@@ -10531,10 +10542,8 @@ type HistoryQuery = {
   protectedRoots?: readonly string[];
 };
 const feedbackScans = z.array(scanRef.extend({ startedAt: z.string() }));
-const selectionScan = scanRef.extend({
+const selectionScan = savedScanSource.extend({
   targetPath: z.string(),
-  progress: scanLogSource.shape.progress,
-  sealManifestDigest: z.string().nullish(),
   findingsTruncated: z.boolean().optional(),
 });
 const savedOccurrences = z.array(
@@ -10592,6 +10601,7 @@ async function selectSavedOccurrences(
     );
   }
 
+  const lookup = scanId !== "latest" && scanId !== undefined;
   if (scanId === "latest")
     scanId = await latestCompletedScanId(
       dependencies,
@@ -10637,6 +10647,7 @@ async function selectSavedOccurrences(
     throw new CodexSecurityError(
       "Could not read the selected scan and repository.",
     );
+  requireSelectedScan(scanId, scan.scanId, lookup);
 
   if (
     purpose &&
