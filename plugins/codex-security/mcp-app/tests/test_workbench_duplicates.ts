@@ -297,6 +297,29 @@ test("duplicate retrieval filters before scoring and loads only the stable top 5
   });
 });
 
+test("malformed vectors fail duplicate lookup for either the anchor or a neighbor", (t) => {
+  const database = open(t);
+  const anchor = finding(database, 1);
+  const neighbor = finding(database, 2);
+  const update = database.prepare(
+    "UPDATE finding_embeddings SET vector_json = ? WHERE finding_id = ?",
+  );
+  for (const id of [anchor.findingId, neighbor.findingId]) {
+    for (const vector of [null, {}, "10", [true, 0], ["1", 0], [null, 0]]) {
+      update.run(JSON.stringify(vector), id);
+      assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
+        error: "embedding_failed",
+      });
+    }
+    update.run("[1,0]", id);
+  }
+  update.run("[1,0,0]", neighbor.findingId);
+  assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
+    finding: anchor,
+    potentialDuplicates: [],
+  });
+});
+
 test("cosine scoring handles large and scaled vectors without argument spreading", (t) => {
   const database = open(t);
   const vector = Array<number>(150_000).fill(0);
