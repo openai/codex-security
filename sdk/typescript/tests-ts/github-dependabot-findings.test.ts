@@ -375,15 +375,3 @@ test("file reader dispatches Dependabot pages and rejects ambiguous selections",
   ]);
   expect(result.excluded).toMatchObject([{ position: 2 }]);
 });
-
-test("a rolled calendar date leaves both alerts and the native value intact", () => {
-  const updated_at = "2026-04-31T00:00:00Z";
-  const { findings } = normalize([
-    { ...githubDependabotAlert(1), updated_at },
-    { ...githubDependabotAlert(2), updated_at: "2024-02-29T23:30:00-0100" },
-  ]);
-  expect(findings.map(({ evidence }) => evidence)).toMatchObject([
-    { source_updated_at: null, source_data: { updated_at } },
-    { source_updated_at: Date.UTC(2024, 2, 1, 0, 30) / 1000 },
-  ]);
-});

@@ -9,7 +9,6 @@ import {
   parseJsonOrJsonl,
   readScannerText,
   scannerPrimaryUrl,
-  scannerUpdatedAt,
   text,
 } from "./scanner-import.js";
 import { isGitHubCloudHost } from "./git-remote.js";
@@ -120,7 +119,7 @@ function wizFinding(
     code_revision: null,
     source_scan_id: null,
     image_digests: digest ? [digest] : [],
-    source_updated_at: updatedAt(record),
+    source_updated_at: updatedAt(record["updatedAt"], "updatedAt"),
     source_data: record,
   };
   return {
@@ -185,11 +184,13 @@ function sourceRepository(
   };
 }
 
-function updatedAt(record: Record<string, unknown>, field = "updatedAt") {
-  return scannerUpdatedAt(
-    text(record[field]),
-    `Wiz ${field} is not a valid timestamp.`,
-  );
+function updatedAt(value: unknown, field: string): number | null {
+  const timestamp = text(value);
+  if (!timestamp) return null;
+  const seconds = Date.parse(timestamp) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0)
+    throw new Error(`Wiz ${field} is not a valid timestamp.`);
+  return Math.floor(seconds);
 }
 
 // Empty code and configuration strings are meaningful vendor evidence.
@@ -297,9 +298,9 @@ function repositoryFinding(
         source_scan_id: null,
         source_updated_at:
           kind === "secret"
-            ? updatedAt(record, "lastUpdatedAt")
+            ? updatedAt(record["lastUpdatedAt"], "lastUpdatedAt")
             : kind === "iac"
-              ? updatedAt(record)
+              ? updatedAt(record["updatedAt"], "updatedAt")
               : null,
         source_data: record,
         details,

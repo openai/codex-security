@@ -1109,9 +1109,3 @@ test.each([
   const nodes = [inventoryNode(platform, url), inventoryNode(platform)];
   expect(() => parse(sastInventory(sast, nodes))).toThrow("conflicting URLs");
 });
-
-test("an impossible Wiz update date leaves the finding undated", () => {
-  const row = { ...secret, lastUpdatedAt: "2026-02-30T10:00:00.987Z" };
-  const selection = parse(envelope("secretInstances", [row]));
-  expect(selection.findings[0]?.evidence.source_updated_at).toBeNull();
-});

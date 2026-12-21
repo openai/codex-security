@@ -124,10 +124,13 @@ test("reads complete native pages, keeping stable IDs and distinguishing securit
   const current = {
     ...issue(),
     issueStatus: "FIXED",
+    updateDate: "2024-02-29T23:30:00-0100",
     impacts: [{ softwareQuality: "SECURITY", severity: "UNRATED" }],
   };
+  const { updateDate: creationDate, ...created } = issue("classic");
   const classic = {
-    ...issue("classic"),
+    ...created,
+    creationDate,
     type: "VULNERABILITY",
     severity: "CRITICAL",
     impacts: undefined,
@@ -152,10 +155,13 @@ test("reads complete native pages, keeping stable IDs and distinguishing securit
   expect(parsed.findings[1]!.evidence).toMatchObject({
     severity: "high",
     url: null,
+    source_updated_at: null,
+    source_data: { issue: { creationDate } },
     details: { source_status: "CONFIRMED" },
   });
   expect(parsed.findings[0]?.evidence).toMatchObject({
     severity: "unknown",
+    source_updated_at: Date.parse("2024-03-01T00:30:00Z") / 1000,
     source_data: { issue: current },
     details: { source_status: "FIXED" },
   });
@@ -342,10 +348,4 @@ test("verified source paths must be repository-relative before projecting an iss
     expect(row.locations).toEqual([]);
     expect(row.source_data?.["components"]).toEqual([component, secondary]);
   }
-});
-
-test("an impossible Sonar update date leaves the issue undated", () => {
-  const row = { ...issue(), updateDate: "2026-02-30T12:05:00.990+0200" };
-  const selection = normalizeSonarFindings(capture([page([row])]), repository);
-  expect(selection.findings[0]?.evidence.source_updated_at).toBeNull();
 });

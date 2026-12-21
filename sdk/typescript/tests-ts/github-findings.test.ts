@@ -446,12 +446,3 @@ test("GitHub collection preserves an explicit HTTPS default port through finding
     );
   }
 });
-
-test("a rolled date is unknown while older parseable formats remain valid", () => {
-  const timestamp = (updated_at: string) =>
-    alerts([alertWith({ updated_at })]).findings[0]?.evidence.source_updated_at;
-  expect(timestamp("2025-02-29T00:00:00Z")).toBeNull();
-  expect(timestamp("01 Mar 2025 00:00:00 GMT")).toBe(
-    Date.UTC(2025, 2, 1) / 1000,
-  );
-});

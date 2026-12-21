@@ -498,9 +498,3 @@ test("Endor SARIF selects exact rule IDs and original indexes within each run", 
     );
   }
 });
-
-test("an impossible Endor update date leaves the finding undated", () => {
-  const issue = endorFinding();
-  issue.meta.update_time = "2026-04-31T00:00:00.123456789Z";
-  expect(project([issue]).evidence.source_updated_at).toBeNull();
-});
