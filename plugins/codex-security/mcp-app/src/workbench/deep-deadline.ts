@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import type { FindingsDocument, ScanManifest } from "../models";
+import type { FindingsDocument } from "../models";
 import { recoverUnsealedFindings } from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -98,8 +98,8 @@ export async function prepareDeepDeadline(
         scanId: id,
         mode: "deep",
         layout: "scan",
-        includePaths: binding.scope.includePaths as string[],
-        excludePaths: binding.scope.excludePaths as string[],
+        includePaths: binding.scope.includePaths,
+        excludePaths: binding.scope.excludePaths,
       },
       plan.warnings,
     );
@@ -129,7 +129,7 @@ export async function prepareDeepDeadline(
       return typeof id === "string" ? id : undefined;
     };
     const discarded = await recoverUnsealedFindings(
-      { id, target: binding.target } as ScanManifest["scan"],
+      { id, target: binding.target, scope: binding.scope },
       worker,
       dir,
       plan.warnings,

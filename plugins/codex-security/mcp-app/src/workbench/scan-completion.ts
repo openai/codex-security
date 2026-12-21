@@ -24,6 +24,7 @@ import {
   verifyManifestBinding,
   workbenchCompletionBinding,
   type CompletionScan,
+  type CompletionBinding,
 } from "./completion-binding";
 import { budgetDraft } from "./completion-budget";
 import {
@@ -274,7 +275,7 @@ export async function completeLocked(
     throw new SealedContractError(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
-  const binding = {
+  const binding: CompletionBinding = {
     ...workbenchCompletionBinding(scan, time, pending?.manifest ?? manifest),
     ...(stop && { status: "failed" }),
   };

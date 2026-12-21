@@ -25,8 +25,8 @@ import type { Observations } from "./worker-observation";
 type Document = Record<string, unknown>;
 // Preserve the canonical document order expected by scan finalization.
 export type ScanDocuments = [
-  manifest: Document,
-  findings: Document,
+  manifest: Document & { scan: Document },
+  findings: Document & { findings: unknown },
   coverage: Document,
 ];
 

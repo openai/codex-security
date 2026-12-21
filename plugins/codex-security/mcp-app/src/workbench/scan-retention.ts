@@ -28,6 +28,7 @@ import {
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
+  type CompletionBinding,
   type CompletionScan,
 } from "./completion-binding";
 import {
@@ -79,7 +80,7 @@ type Parent = Pick<
 // not let mutable file-authored drafts outrank that selection on retry.
 function frozenDraft(
   scan: CompletionScan,
-  binding: ReturnType<typeof workbenchCompletionBinding>,
+  binding: CompletionBinding,
 ): Parent | undefined {
   const frozen = frozenParent(scan);
   if (!frozen) return;
@@ -138,15 +139,15 @@ function pendingSnapshots(
 }
 
 function sourceState(
-  body: Fields,
+  sources: Fields,
+  threatModel: unknown,
   workerModel?: string,
   sealedAggregate?: boolean,
 ) {
-  const sources = body.preservedSources as Fields;
-  if (!isRecord(body.threatModel) && !sealedAggregate)
+  if (!isRecord(threatModel) && !sealedAggregate)
     return JSON.stringify(sources);
   const state: Fields = { sources };
-  if (isRecord(body.threatModel))
+  if (isRecord(threatModel))
     state.threatModelSource =
       workerModel ??
       Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
@@ -349,7 +350,7 @@ export async function prepareRetention(
       .get(id)
       ? "interrupted"
       : options.outcome;
-  const binding = {
+  const binding: CompletionBinding = {
     ...workbenchCompletionBinding(
       scan,
       completedAt,
@@ -389,7 +390,9 @@ export async function prepareRetention(
     if (!completed && (sealed.status !== outcome || !retained)) return;
     const existing = await prepareScanFinalization(dir, {
       expectedCoverageMode: binding.coverageMode,
-      completionBinding: { ...binding, status: sealed.status },
+      completionBinding: completed
+        ? { ...binding, status: "completed" }
+        : binding,
       findingScope,
     });
     if (!existing?.wasSealed) return;
@@ -535,7 +538,7 @@ export async function prepareRetention(
           preservedSources: retained.frozenSourceDigests,
           preservedCheckpointHeads: retained.checkpointHeads,
         }
-      : (prepared.manifest.scan as unknown as Fields);
+      : prepared.manifest.scan;
   if (
     !isRecord(body.preservedSources) ||
     !isRecord(body.preservedCheckpointHeads)
@@ -543,9 +546,14 @@ export async function prepareRetention(
     return;
   const sources =
     parent && (hasSeal || retained?.pendingOrder)
-      ? sourceState(body, parent.modelSource)
+      ? sourceState(body.preservedSources, body.threatModel, parent.modelSource)
       : (scan.retained_source_digests_json ??
-        sourceState(body, parent?.modelSource, externalAggregate));
+        sourceState(
+          body.preservedSources,
+          body.threatModel,
+          parent?.modelSource,
+          externalAggregate,
+        ));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
   const warnings = stored.filter(

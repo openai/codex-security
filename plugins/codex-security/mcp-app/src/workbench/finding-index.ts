@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -20,26 +21,12 @@ import {
 } from "./scan-summary";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 
-type Filters = {
-  limit?: number;
-  offset?: number;
-  query?: string;
-  status?: string;
-  targetId?: string;
-};
-export type GlobalFindings = Filters & {
-  severity?: string;
+export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
   repository?: string;
 };
-export type RepositoryList = Filters & { sort?: string };
+export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "informational",
-];
+export const severityOrder: readonly string[] = lists.findingChoices.severity;
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
@@ -53,7 +40,7 @@ function readIndex<T>(
   });
 }
 
-export function validPage({ limit = 20, offset = 0 }: Filters) {
+export function validPage({ limit = 20, offset = 0 }: lists.Page) {
   return (
     Number.isSafeInteger(limit) &&
     limit > 0 &&
@@ -103,7 +90,7 @@ export async function listGlobalFindings(
     (request.severity !== undefined &&
       !severityOrder.includes(request.severity)) ||
     (request.status !== undefined &&
-      !["closed", "open"].includes(request.status)) ||
+      !lists.findingChoices.status.includes(request.status)) ||
     (request.repository !== undefined &&
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
@@ -307,12 +294,8 @@ export async function listRepositories(path: string, request: RepositoryList) {
   const { sort, offset = 0, limit = offset ? 20 : undefined, status } = request;
   if (
     !validPage(request) ||
-    (sort !== undefined &&
-      !["updated_asc", "updated_desc", "name_asc", "name_desc"].includes(
-        sort,
-      )) ||
-    (status !== undefined &&
-      !["scanned", "not_scanned", "open_findings"].includes(status))
+    (sort !== undefined && !lists.repositoryChoices.sort.includes(sort)) ||
+    (status !== undefined && !lists.repositoryChoices.status.includes(status))
   )
     throw new Error("Invalid repository filters or pagination.");
   function page(all: Repository[]) {
