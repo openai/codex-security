@@ -428,17 +428,11 @@ export async function directoryContentDigest(
         let info;
         try {
           if (observed) {
-            const stat = lstatSync(fsPath(child), { bigint: true });
+            info = lstatSync(fsPath(child), { bigint: true });
             observed.observe(
               subtree ? join(subtree, relative) : relative,
-              stat,
+              info,
             );
-            info = {
-              mode: Number(stat.mode),
-              isDirectory: () => stat.isDirectory(),
-              isFile: () => stat.isFile(),
-              isSymbolicLink: () => stat.isSymbolicLink(),
-            };
           } else info = lstatSync(fsPath(child));
         } catch (error) {
           unreadable(error);
@@ -455,7 +449,7 @@ export async function directoryContentDigest(
           "mode",
           snapshotMode(
             name,
-            info.mode,
+            Number(info.mode),
             replay?.modes.get(join(target, relative)),
             link,
           ),
