@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 
 // Keep arities aligned with the pinned Bun's TEST_PARAMS.
-// https://github.com/oven-sh/bun/blob/bun-v1.4.4/src/runtime/cli/Arguments.rs
+// https://github.com/oven-sh/bun/blob/bun-v1.4.5/src/runtime/cli/Arguments.rs
 const optionalBunOptions = {
   bail: { type: "string" },
   changed: { type: "string" },
