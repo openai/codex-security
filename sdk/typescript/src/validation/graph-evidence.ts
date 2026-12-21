@@ -1,4 +1,4 @@
-import type { SearchSummary } from "./investigation-session.js";
+import type { SearchSummary, SearchTool } from "./investigation-session.js";
 import { z } from "zod";
 import { safeRelativePath } from "../contract-values.js";
 import { type DependencyEvidenceRecord } from "./evidence-sources.js";
@@ -173,13 +173,7 @@ export const graphChangeSchema = z.union([
 export type GraphChange = z.infer<typeof graphChangeSchema>;
 
 export interface DependencyEvidenceGraph {
-  tools: {
-    name: string;
-    description: string;
-    inputSchema: object;
-    search(response: Record<string, unknown>, input: unknown): SearchSummary;
-    bound?(result: Record<string, unknown>): Record<string, unknown>;
-  }[];
+  tools: Omit<SearchTool, "run">[];
   call(
     name: string,
     args: unknown,

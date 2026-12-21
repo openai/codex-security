@@ -76,6 +76,11 @@ test("rejects malformed stored records on both single and bulk reads without rew
     );
     expect(store.get("approved-use", "claim")).toBe(1);
 
+    db.query("INSERT INTO records VALUES ('approved-use', X'41', '1')").run();
+    expect(() => store.values("approved-use")).toThrow(
+      "Invalid investigation record ID for approved-use",
+    );
+
     const sha256 = dependencyRecordHash("original");
     const receipt = {
       server: "fixture",

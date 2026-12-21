@@ -387,7 +387,7 @@ export type SearchSummary = {
   completeness?: DependencySearch["completeness"];
 };
 
-type SearchTool = Definition & {
+export type SearchTool = Definition & {
   run(
     input: unknown,
   ): Record<string, unknown> | Promise<Record<string, unknown>>;

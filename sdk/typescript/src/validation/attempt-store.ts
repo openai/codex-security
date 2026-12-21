@@ -37,23 +37,19 @@ type RecordWrite =
       [K in Kind]: [kind: K, id: RecordId<K>, value: z.output<Records[K]>];
     }[Kind];
 
-function recordSchema([kind, id]: RecordKey | RecordWrite) {
-  if (kind === "investigation") {
-    if (Object.hasOwn(investigationSchemas, id))
-      return investigationSchemas[id];
-  } else if (Object.hasOwn(recordSchemas, kind)) {
-    return recordSchemas[kind];
-  }
-  throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
-}
-
 function decode(
-  schema: ReturnType<typeof recordSchema>,
-  kind: string,
-  id: string,
+  [kind, id]: RecordKey | RecordWrite | [Kind, unknown],
   json: string,
 ) {
-  if (typeof id !== "string" || (kind === "plan" && id !== "active"))
+  if (typeof id !== "string")
+    throw new CodexSecurityError(
+      `Invalid investigation record ID for ${kind}.`,
+    );
+  const schema =
+    kind === "investigation"
+      ? Object.hasOwn(investigationSchemas, id) && investigationSchemas[id]
+      : Object.hasOwn(recordSchemas, kind) && recordSchemas[kind];
+  if (!schema || (kind === "plan" && id !== "active"))
     throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
   let raw: unknown;
   try {
@@ -230,14 +226,14 @@ export class DependencyAttemptStore {
       id,
     )[0];
     if (!row) return undefined;
-    return decode(recordSchema(key), kind, id, String(row["value"]));
+    return decode(key, String(row["value"]));
   }
 
   set(...entry: RecordWrite): void {
     const [kind, id, value] = entry;
     // Validate the serialized shape, but persist the original canonical bytes.
     const json = encode(value);
-    decode(recordSchema(entry), kind, id, json);
+    decode(entry, json);
     this.rows(
       "INSERT INTO records (kind, id, value) VALUES (?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value",
       kind,
@@ -259,14 +255,7 @@ export class DependencyAttemptStore {
     return this.rows(
       "SELECT id, value FROM records WHERE kind = ? ORDER BY rowid",
       kind,
-    ).map((row) =>
-      decode(
-        recordSchemas[kind],
-        kind,
-        String(row["id"]),
-        String(row["value"]),
-      ),
-    );
+    ).map((row) => decode([kind, row["id"]], String(row["value"])));
   }
 
   claim<T>(id: string, revision?: number): StoredClaim<T> | undefined {
