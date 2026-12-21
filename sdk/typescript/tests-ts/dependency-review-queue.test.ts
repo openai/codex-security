@@ -1,9 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
-import {
-  approveDependencyClaims,
-  type Claim,
-} from "../src/validation/analyzers/repository/claims.js";
+import { approveDependencyClaims } from "../src/validation/analyzers/repository/claims.js";
 import {
   createPremiseQueue,
   currentApproval,
@@ -11,7 +8,7 @@ import {
 } from "../src/validation/analyzers/repository/review-queue.js";
 
 function premise(store: DependencyAttemptStore, id: string, previous = 0) {
-  return store.recordClaim<Claim["value"]>(
+  return store.recordClaim(
     "premise:" + id,
     {
       kind: "premise",
@@ -28,6 +25,7 @@ function premise(store: DependencyAttemptStore, id: string, previous = 0) {
 test("independent claims finish while a correction waits for its own reviewer", async () => {
   const store = new DependencyAttemptStore(":memory:");
   const first = premise(store, "first");
+  expectTypeOf<"note">().not.toExtend<typeof first.value.kind>();
   const second = premise(store, "second");
   const gate = Promise.withResolvers<void>();
   const batches: string[][] = [];

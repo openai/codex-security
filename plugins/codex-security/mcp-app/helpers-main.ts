@@ -17,6 +17,7 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { exportScanArtifact } from "./src/artifact-export.js";
+export { sourceReferenceWarnings } from "./src/finding-source.js";
 export { chainReferences } from "./src/lead-citations.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
@@ -205,7 +206,7 @@ async function runHelper(): Promise<void> {
       inventoryCommand(command, args),
     );
   } else if (command === "resolve-security-md") {
-    process.exitCode = resolveSecurityMdCommand(args, posixHome);
+    process.exitCode = await resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {

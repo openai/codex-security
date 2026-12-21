@@ -79,7 +79,11 @@ export function blockedVulnerability(
 
 export function completedVulnerability(
   identity: VulnerabilityIdentity,
-  analysis: import("zod").z.input<typeof schema.exploitabilityAnalysisSchema>,
+  analysis: import("zod").z.input<
+    typeof schema.exploitabilityAnalysisSchema
+  > & {
+    status: "complete";
+  },
   findings: reachability.ReviewedDependencyUse[],
 ): VulnerabilityDraft {
   return {
