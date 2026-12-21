@@ -37,6 +37,9 @@ const repository = "https://github.com/example/project";
 const reports = {
   armorcode: [
     { data: { findings: [{ id: 1, title: "Example", scanType: ["SAST"] }] } },
+    { findings: [{ findingId: "AC-42", name: "Example", scanType: ["SAST"] }] },
+    [{ finding_id: 42, findingName: "Example", scanType: ["SAST"] }],
+    [{ source_finding_id: "AC-42", title: "Example", scanType: ["SAST"] }],
   ],
   blackduck: [blackDuckBomReport(), blackDuckBomReport([])],
   checkmarx: [{ scanID: "example", totalCount: 0, results: null }],
@@ -98,6 +101,18 @@ test("XML, CSV and JSONL use the same reader names as their JSON equivalents", a
       .join("\n"),
   );
   expect(await detectScannerProvider(report)).toBe("github");
+});
+
+test("Checkmarx detection uses the XML root after comments and processing instructions", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-detection-");
+  const report = join(root.path, "export.xml");
+  const prolog = `<?xml version="1.0"?>
+<?xml-stylesheet type="text/xsl" href="report.xsl"?>
+<!-- <CxXMLResults ProjectId="1" ScanId="2"/> -->`;
+  await writeFile(report, prolog + '<CxXMLResults ProjectId="1" ScanId="2"/>');
+  expect(await detectScannerProvider(report)).toBe("checkmarx");
+  await writeFile(report, prolog + "<other/>");
+  await expect(detectScannerProvider(report)).rejects.toThrow("--provider");
 });
 
 test("ambiguous, mixed and unknown reports ask for a reader before any import", async () => {

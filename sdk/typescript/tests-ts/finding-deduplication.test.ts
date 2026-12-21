@@ -240,8 +240,11 @@ test("only selected anchors are screened, including one selected twice and an is
   const screen = mock(async (values: readonly Finding[]) => screening(values));
   const service = new FindingDeduplicator(
     {
-      potentialDuplicates: (id: string) =>
-        candidates(id === "d" ? [alone] : connected).potentialDuplicates(id),
+      // A service can include the requested finding in its search results.
+      potentialDuplicates: async (id: string) => ({
+        finding: id === "d" ? alone : connected[1]!,
+        potentialDuplicates: id === "d" ? [alone] : connected,
+      }),
     },
     { screen, reviewPair: async () => recommend },
   );

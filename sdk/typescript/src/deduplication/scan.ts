@@ -281,11 +281,17 @@ async function deduplicateResolvedScan(
     const representatives = new Map(
       Array.from(selectedFindingIds, (id) => [id, id]),
     );
+    // One review partitions findings, even though separate reviews can overlap.
+    const grouped = new Set<string>();
     for (const group of result.duplicateGroups) {
       const representative = group.find((id) => selectedFindingIds.has(id));
       const [canonical] = group;
       if (!canonical || !representative) throw invalid();
-      for (const id of group) representatives.delete(id);
+      for (const id of group) {
+        if (!id || grouped.has(id)) throw invalid();
+        grouped.add(id);
+        representatives.delete(id);
+      }
       representatives.set(canonical, representative);
     }
     const localIds = result.uniqueFindingIds.map((id) => {

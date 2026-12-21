@@ -238,7 +238,12 @@ export class FindingDeduplicator<
       ids.map((id, index) => async () => {
         const result = await this.candidates.potentialDuplicates(id);
         this.signal?.throwIfAborted();
-        neighborhoods[index] = [result.finding, ...result.potentialDuplicates];
+        neighborhoods[index] = [
+          result.finding,
+          ...result.potentialDuplicates.filter(
+            (other) => other.findingId !== id,
+          ),
+        ];
       }),
       [],
       concurrency,
