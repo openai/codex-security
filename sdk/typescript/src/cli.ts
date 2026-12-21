@@ -10808,7 +10808,7 @@ function patchInventory(files: string[]) {
 
 const PATCH_PUBLICATION = {
   verified: {
-    title: "fix: patch verified security findings",
+    title: "fix: apply security patch",
     decision: "verification",
     key: "codexSecurityPatchCommit",
   },
@@ -10819,7 +10819,8 @@ const PATCH_PUBLICATION = {
   },
 } as const;
 type PatchApproval = keyof typeof PATCH_PUBLICATION;
-const PATCH_PR_BODY = "Applies verified security fixes from a completed scan.";
+const PATCH_PR_BODY =
+  "Applies verified code changes for findings from a completed scan.";
 const PATCH_RISK_SUMMARY_START =
   "<!-- codex-security:patch-risk-summary:start -->";
 const PATCH_RISK_SUMMARY_END = "<!-- codex-security:patch-risk-summary:end -->";
@@ -10860,12 +10861,13 @@ function directPatchDetails(
   if (identifier !== undefined)
     return {
       patchId: identifier,
-      introduction: `Applies a security fix generated for ${identifier}.`,
+      introduction: `Applies the repository changes generated for ${identifier}.`,
     };
   const issues = [...positionals, ...imports.map(({ id }) => id)];
   return {
     patchId: `issues-${sha256Text(JSON.stringify(issues)).slice(0, 12)}`,
-    introduction: "Applies a security fix generated from supplied issue data.",
+    introduction:
+      "Applies the repository changes generated from supplied issue data.",
   };
 }
 
