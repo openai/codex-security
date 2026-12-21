@@ -2223,13 +2223,15 @@ fetching. Use `--recover` to scan in a fresh checkout, or inspect and move the
 existing checkout before an ordinary retry.
 If checkout cleanup previously failed, the next invocation removes it only when
 its marker still identifies the same directory and scan attempt. Older or
-replacement checkouts without a matching marker are preserved. Fresh retries use
-`recovery-checkouts/<id>/attempt-<n>/<id>` to keep each checkout distinct in scan history
-while preserving its basename.
+replacement checkouts without a matching marker are preserved. Fresh attempts
+keep the checkout name but use a separate directory for each retry. Scoped
+checkouts remain until the campaign records their resolved paths in the ledger.
 
-Completed results are skipped only when their saved contract and seal are valid
-and the manifest records a completed scan. Damaged or unsuccessful results get a
-new attempt, including with `--recover`, while the old artifacts remain available.
+To reuse a completed result, the CLI verifies the saved contract, original
+request and manifest seal against the private scan registration. If the original
+request cannot be verified, restore the registration and receipt or use
+`--recover` to authorize a new attempt that may incur charges. New attempts use
+the original revision and scope and leave earlier artifacts available.
 When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
@@ -2241,14 +2243,6 @@ SARIF files against the campaign. Use a new directory for an older campaign
 that did not record their hashes. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
-
-Reusing a sealed result also requires its original private scan registration,
-complete request identity, and recorded manifest seal. Older artifacts remain
-readable. If the CLI cannot verify the original request for a completed scan,
-it stops before scanning again. Restore the original registration and receipt
-or use `--recover` to authorize a new attempt that may incur charges. The new
-attempt uses the original revision and scope. Scoped checkouts remain until
-the campaign records their resolved paths in the ledger.
 
 On POSIX, local repository paths retain `..` components in the campaign manifest
 so distinct symlink traversals remain distinct sources. Older campaigns may have
@@ -2267,9 +2261,7 @@ codex-security bulk-scan repositories.csv \
 
 Stop a stalled supervisor before retrying. After a crash, its lease can take
 up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
-they respect the same lock. If an old `.lock` contains unrecognized files,
-inspect it and move it aside only after confirming no supervisor is active.
-Keep `.supervisor/lock.sqlite3` on a filesystem
+they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
 that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
 If recovery reports an unrecognized `.lock`, stop all supervisors that share

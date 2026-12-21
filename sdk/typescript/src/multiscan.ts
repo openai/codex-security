@@ -566,18 +566,6 @@ async function runCampaign(
       options.onProgress?.({ repository, status, attempt, ...details }),
     );
   }
-  async function recoveryCheckoutPath(
-    id: string,
-    attempt: number,
-    create: boolean,
-  ) {
-    const root = await ensureOutputDirectory(
-      join(output, "recovery-checkouts"),
-      create,
-    );
-    const directory = await ensureOutputDirectory(join(root, id), create);
-    return join(directory, `attempt-${attempt}`);
-  }
   for (const task of tasks) {
     const history = receipts.get(task.id);
     const root = join(output, "artifacts", task.id);
@@ -625,7 +613,7 @@ async function runCampaign(
       selectAttempt(task, artifactOutput, receipt),
       (warning) => emitWarnings([warning]),
     );
-    if (!saved || saved instanceof Error || !saved.review) {
+    if (!saved?.review) {
       rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;
@@ -924,11 +912,13 @@ async function runCampaign(
                 );
             }
             if (checkout === undefined) {
-              const destination = await recoveryCheckoutPath(
-                task.id,
-                attempt,
-                true,
+              const root = await ensureOutputDirectory(
+                join(output, "recovery-checkouts"),
               );
+              const directory = await ensureOutputDirectory(
+                join(root, task.id),
+              );
+              const destination = join(directory, basename(scanDir));
               // Reserve both paths before starting work. An interrupted attempt is never replaced.
               options.signal?.throwIfAborted();
               await mkdir(scanDir, {
@@ -1638,7 +1628,13 @@ function historyEntry(
   const scoped =
     task.scope !== undefined ||
     Array.isArray(options.scanOptionsByMode?.[task.mode]?.target);
-  const { targetId, resolvedScope, resolvedPaths, snapshotDigest } = saved;
+  const { targetId, resolvedScope, snapshotDigest } = saved;
+  const resolvedPaths =
+    scoped &&
+    Array.isArray(saved["resolvedPaths"]) &&
+    saved["resolvedPaths"].every(isNonEmptyString)
+      ? saved["resolvedPaths"]
+      : undefined;
   const matches =
     saved["repository"] === task.repository &&
     saved["revision"] === task.revision &&
@@ -1649,8 +1645,8 @@ function historyEntry(
       (value) => value === undefined || typeof value === "string",
     ) &&
     (!scoped ||
-      resolvedPaths === undefined ||
-      (Array.isArray(resolvedPaths) && resolvedPaths.every(isNonEmptyString)));
+      saved["resolvedPaths"] === undefined ||
+      resolvedPaths !== undefined);
   return {
     kind: "scan",
     completed:
@@ -1676,12 +1672,7 @@ function historyEntry(
       typeof snapshotDigest === "string" ? snapshotDigest : undefined,
     resolvedScope:
       typeof resolvedScope === "string" ? resolvedScope : undefined,
-    resolvedPaths:
-      scoped &&
-      Array.isArray(resolvedPaths) &&
-      resolvedPaths.every(isNonEmptyString)
-        ? resolvedPaths
-        : undefined,
+    resolvedPaths,
   };
 }
 
@@ -1990,9 +1981,9 @@ async function loadResumableScan(
         null
     )
       throw accepted;
-    return accepted;
+    return undefined;
   }
-  if (!accepted || !receipt || !receipt.completed) return undefined;
+  if (!accepted || !receipt?.completed) return undefined;
   const matchedRoot = await verifiedCampaignCheckout(accepted, attempt);
   if (matchedRoot === undefined) return undefined;
   if (!(await hasCampaignReport(scanDir))) return undefined;
@@ -2000,16 +1991,15 @@ async function loadResumableScan(
   // The ledger can request cleanup only of the checkout bound to this scan.
   const cleanupKind =
     matchedRoot === checkout ? "checkout" : "recovery-checkout";
-  if (receipt.completed && receipt.cleanupPending === cleanupKind) {
-    const selected = matchedRoot;
+  if (receipt.cleanupPending === cleanupKind) {
     try {
-      if (await lstat(selected).catch(nullIfMissingFile)) {
+      if (await lstat(matchedRoot).catch(nullIfMissingFile)) {
         if (cleanupKind === "recovery-checkout")
-          await ensureOutputDirectory(dirname(dirname(selected)));
-        const parent = await ensureOutputDirectory(dirname(selected));
+          await ensureOutputDirectory(dirname(dirname(matchedRoot)));
+        const parent = await ensureOutputDirectory(dirname(matchedRoot));
         if (relative(parent, dirname(matchedRoot)) !== "")
           throw new Error("The registered checkout directory has moved.");
-        const warning = await removeCheckout(selected, scanDir, signal);
+        const warning = await removeCheckout(matchedRoot, scanDir, signal);
         if (warning !== undefined) onWarning(warning);
       }
     } catch (error) {
