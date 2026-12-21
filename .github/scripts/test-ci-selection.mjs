@@ -78,7 +78,6 @@ test("the Docker context excludes the test modules skipped by container CI", () 
 test("only edits to existing native contract tests skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-native-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const files = join(cwd, "plugins/codex-security/mcp-app/tests");
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
@@ -92,32 +91,41 @@ test("only edits to existing native contract tests skip independent jobs", (t) =
     if (/^GIT_/iu.test(name)) delete env[name];
   env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (...args) => execFileSync("git", args, { cwd, env });
-  git("init", "-q");
-  git("config", "user.name", "CI Fixture");
-  git("config", "user.email", "fixture@example.com");
-  fs.mkdirSync(files, { recursive: true });
+  const git = (args, input) =>
+    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
+  git(["init", "-q"]);
+  git(["config", "user.name", "CI Fixture"]);
+  git(["config", "user.email", "fixture@example.com"]);
   let revision = 0;
-  function commit(...names) {
-    for (const name of names)
-      fs.writeFileSync(join(files, name), String(revision++));
-    git("add", "--force", "plugins");
-    git("commit", "-qm", "fixture");
+  // Build the large diff directly in the index without creating thousands of files.
+  function commit(names) {
+    const blob = git(["hash-object", "-w", "--stdin"], String(revision++));
+    const entries = names.map(
+      (name) =>
+        `100644 ${blob}\tplugins/codex-security/mcp-app/tests/${name}\n`,
+    );
+    git(["update-index", "--index-info"], entries.join(""));
+    git(["commit", "-qm", "fixture"]);
   }
-  const native = "test_workbench_allowance_native.ts";
-  commit(native, "fixture.ts");
+  // Over 1 MiB of modified names sort before the added test.
+  const prefix = "test_0_" + "case_".repeat(40);
+  const modules = Array.from(
+    { length: 5_000 },
+    (_, i) => `${prefix}${i}_native.ts`,
+  );
+  commit([...modules, "fixture.ts"]);
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
-    [[native], reduced],
+    [modules, reduced],
     [["test_added_native.ts"], fullQualification],
-    [[native, "test_extra_native.ts"], fullQualification],
-    [[native, "fixture.ts"], fullQualification],
+    [[...modules, "test_extra_native.ts"], fullQualification],
+    [[modules[0], "fixture.ts"], fullQualification],
   ]) {
-    commit(...names);
+    commit(names);
     fs.writeFileSync(output, "");
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
@@ -180,6 +188,7 @@ test("Action inputs require integration against the built package", () => {
   assert.deepEqual(select(paths), expected);
   for (const shared of [
     ["sdk/typescript/src/git-remote.ts"],
+    ["sdk/typescript/src/models.ts"],
     ["sdk/typescript/src/cost.ts", "github-action/README.md"],
   ])
     assert.deepEqual(select(shared), {
