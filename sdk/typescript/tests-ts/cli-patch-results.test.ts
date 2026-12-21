@@ -144,6 +144,34 @@ async function sandboxPatch(flags: string[], response?: unknown) {
 }
 
 describe("patch outcomes", () => {
+  test.each(["direct", "saved"])(
+    "retains the worker diagnostic and changed files on a failed %s patch",
+    async (mode) => {
+      await using fixture = await repositoryFixture();
+      const detail = "Worker could not start.\nSign in again and retry.";
+      const result = resultWithFindings(["high"]);
+      result.findings.findings[0]!.locations[0]!.path = "app.ts";
+      const outcome = await fixture.patch(
+        mode === "saved" ? ["--scan", "scan-1"] : ["text:Example issue."],
+        {
+          result,
+          onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+          onCodex: async (_args, output) => {
+            await fixture.write("app.ts");
+            output?.onFailure?.(detail);
+            return 1;
+          },
+        },
+      );
+      if (mode === "saved")
+        expect(outcome.result.patches).toMatchObject([
+          { status: "failed", reason: detail },
+        ]);
+      else expect(outcome.result.error.message).toBe(detail);
+      expect(outcome.result.files).toContain("app.ts");
+      expect(outcome.stderr.split("Sign in again and retry.")).toHaveLength(2);
+    },
+  );
   test("explicit external sandbox applies to the preflight and model turn and prints a warning", async () => {
     const result = await sandboxPatch(["--external-sandbox"]);
     expect(result.status, result.stderr).toBe(0);
@@ -197,9 +225,10 @@ describe("patch outcomes", () => {
     async (mode, status) => {
       await using f = await repositoryFixture();
       f.git("config", "core.autocrlf", "false");
-      await f.write("app.ts", "staged");
-      f.git("add", "app.ts");
-      await f.write("app.ts", "unstaged");
+      const edited = mode === "standard" ? "app.ts" : "unrelated.ts";
+      await f.write(edited, "staged");
+      f.git("add", edited);
+      await f.write(edited, "unstaged");
       await f.write("local.txt", "untracked");
       const index = await readFile(f.path(".git/index"));
       const objects = f.git("count-objects", "-v");
@@ -217,13 +246,23 @@ describe("patch outcomes", () => {
             codex_security_patch_mode: mode,
           });
           const { directory, patchSchema } = output!.appServer!;
-          if (mode === "standard" || patchSchema!["title"] === "SolverReport") {
+          if (mode === "standard") {
             expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
               "unstaged",
             );
             expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
               "untracked",
             );
+          } else if (patchSchema!["title"] === "SolverReport") {
+            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+              "original\n",
+            );
+            for (const name of [edited, "local.txt"])
+              await expect(
+                readFile(join(directory, name)),
+              ).rejects.toMatchObject({
+                code: "ENOENT",
+              });
           }
           if (mode === "multi-pass") return script.reply(output!);
           if (applied) await script.apply(directory);
@@ -238,8 +277,10 @@ describe("patch outcomes", () => {
       });
       if (!applied) expect(outcome.result.error.code).toBe("NO_PATCH_APPLIED");
       expect(await readFile(f.path("app.ts"), "utf8")).toBe(
-        applied ? "fix 1\n" : "unstaged",
+        applied ? "fix 1\n" : mode === "standard" ? "unstaged" : "original\n",
       );
+      if (mode === "multi-pass")
+        expect(await readFile(f.path(edited), "utf8")).toBe("unstaged");
       expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
       expect(await readFile(f.path(".git/index"))).toEqual(index);
       expect(f.git("count-objects", "-v")).toBe(objects);

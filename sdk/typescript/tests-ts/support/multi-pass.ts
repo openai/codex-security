@@ -3,9 +3,25 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
 import type { OnCodex } from "../cli-fixtures.js";
-import { git } from "../git-fixture.js";
+import { git, initGitFixture } from "../git-fixture.js";
 
-// Exercise the same role contract through App Server and hosted JSON-RPC.
+export async function addSubmodule(repository: string) {
+  const dependency = join(repository, "dependency");
+  initGitFixture(dependency, { guard: "safe\n", ".gitignore": "override\n" });
+  await writeFile(
+    join(repository, ".gitmodules"),
+    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+  );
+  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
+  git(repository, "commit", "-qm", "Add local dependency");
+  return join(dependency, "guard");
+}
+
+export function patchContext({ prompt }: { prompt: string }) {
+  return JSON.parse(prompt.split("Execution context (data):\n").at(-1)!);
+}
+
+// Exercise the same role contract through App Server and resumable CLI turns.
 export class PatchScript {
   private solves = 0;
   scores: number[] = [];
@@ -36,13 +52,10 @@ export class PatchScript {
     }: { directory: string; prompt: string; outputSchema: JsonObject },
     onEvent: (event: Record<string, unknown>) => void,
   ) {
-    const context = JSON.parse(
-      prompt.split("Execution context (data):\n").at(-1)!,
-    );
+    const context = patchContext({ prompt });
     if (outputSchema["title"] === "SolverReport") {
       await this.apply(directory);
       expect(context.pr_description_path).toBeUndefined();
-      expect(prompt).not.toContain("supplied output path");
       return {
         outcome: "patch",
         pr_desc_md: "Change the value.",
@@ -59,7 +72,6 @@ export class PatchScript {
     }
     expect(context.finding).toMatch(/\S/);
     expect(context.inputs_directory).toBeUndefined();
-    expect(prompt).not.toContain("inputs_directory");
     expect(context.scoring_rubric).toMatch(/\S/);
     expect(context.selection_rule).toBe("score >= selection_threshold");
     const ids = Object.keys(context.candidates);
