@@ -1359,6 +1359,19 @@ async function acquireLease(path: string): Promise<() => Promise<void>> {
   };
 }
 
+// JSON.parse collapses duplicate keys, including escaped spellings. In either
+// flat lease format each unquoted colon must represent a distinct field.
+function leaseFieldCount(owner: string): number {
+  let fields = 0;
+  let quoted = false;
+  for (let i = 0; i < owner.length; i++) {
+    if (owner[i] === "\\") i++;
+    else if (owner[i] === '"') quoted = !quoted;
+    else if (!quoted && owner[i] === ":") fields++;
+  }
+  return fields;
+}
+
 async function inspectLease(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
@@ -1396,6 +1409,7 @@ async function inspectLease(
   const { pid, ownerId, hostname: host, processStartedAt } = identity;
   if (!isSafeNonNegativeInteger(pid) || pid === 0) throw invalid();
   const fields = Object.keys(identity).length;
+  if (leaseFieldCount(owner) !== fields) throw invalid();
   if (
     fields === 4 &&
     typeof ownerId === "string" &&
