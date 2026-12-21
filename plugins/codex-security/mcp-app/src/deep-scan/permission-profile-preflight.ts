@@ -297,6 +297,8 @@ async function readParentRollout(
   await outcome;
   const program = context?.cyber_access_program;
   return {
+    // Only a matching turn can tell us the host left selection to the server.
+    useServerDefault: context !== undefined && program == null,
     cyberAccessProgram:
       typeof program === "string" ? (program as CyberAccessProgram) : undefined,
     readRefusal: watchRefusal ? () => (outcome ??= refresh()) : undefined,
@@ -388,6 +390,7 @@ export async function preflightDeepScanWorkerPermissionProfile(
   options: DeepScanPermissionProfilePreflightOptions,
 ): Promise<{
   useOpenAiApiKey: boolean;
+  hasDaybreakSetting: boolean;
   mcpServerNames: string[];
   writerUnavailable?: WriterUnavailable;
   approvals?: WorkerApprovals;
@@ -432,6 +435,9 @@ export async function preflightDeepScanWorkerPermissionProfile(
         : undefined;
     return {
       approvals,
+      hasDaybreakSetting:
+        config.daybreak != null ||
+        record(config.features)?.cli_daybreak != null,
       mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
       writerUnavailable,
       useOpenAiApiKey:
