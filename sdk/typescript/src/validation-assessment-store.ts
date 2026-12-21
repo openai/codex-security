@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import { readRegularInputFile } from "./prompt-files.js";
 import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
@@ -23,13 +24,25 @@ const versions = { continuum: continuumAssessmentVersion, tenzai: 1 };
 type Provider = keyof typeof versions;
 export type AssessmentStore = Awaited<ReturnType<typeof assessmentStore>>;
 
-type Entry = {
-  environmentId: string;
-  record: { itemId: string };
-  /** Host time when validation began. Older entries preserve file order. */
-  requestedAt?: number;
-  completedAt?: number;
-};
+// Older entries omit host times and preserve file order.
+const hostTime = z
+  .number()
+  .refine((ms) => Number.isFinite(new Date(ms).getTime()))
+  .optional();
+const entry = z.object({
+  environmentId: z.string(),
+  record: z.object({ itemId: z.string() }),
+  requestedAt: hostTime,
+  completedAt: hostTime,
+});
+type Entry = z.infer<typeof entry>;
+const snapshot = z.object({
+  schemaVersion: z.number(),
+  repositoryPath: z.string(),
+  scanId: z.string(),
+  entries: z.array(entry).min(1),
+  checksum: z.string(),
+});
 const digest = (value: string) => hash("sha256", value);
 
 function snapshotName(itemId: string, environmentId: string) {
@@ -105,24 +118,22 @@ export async function assessmentStore(
     name: string,
     itemId: string,
   ) {
-    const { entries, checksum, ...saved } = JSON.parse(
-      await read(join(dir, name)),
-    );
+    const saved: unknown = JSON.parse(await read(join(dir, name)));
+    // Check the original in place to preserve provider fields and checksum order.
     if (
+      !snapshot.validate(saved) ||
       saved.schemaVersion !== versions[provider] ||
       saved.repositoryPath !== repositoryPath ||
       saved.scanId !== scanId ||
-      !Array.isArray(entries) ||
-      !entries.length ||
-      digest(JSON.stringify(entries)) !== checksum ||
-      entries.some(
-        (entry: Entry) =>
+      digest(JSON.stringify(saved.entries)) !== saved.checksum ||
+      saved.entries.some(
+        (entry) =>
           entry.record.itemId !== itemId ||
           snapshotName(itemId, entry.environmentId) !== name,
       )
     )
       throw new Error("Invalid assessment snapshot.");
-    return entries as Entry[];
+    return saved.entries;
   }
 
   return {
