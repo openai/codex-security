@@ -632,8 +632,8 @@ function appendSummaryGaps(
     row.trace &&= trace;
     reasons.set(detail, row);
   }
+  // Sessions with captures store checkout searches under the stacks analyzer.
   for (const analysis of analyses) {
-    if (analysis.analyzer !== "repository") continue;
     for (const search of analysis.coverage?.searches ?? []) {
       if (search.completeness !== "partial") continue;
       const trace =

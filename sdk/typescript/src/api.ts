@@ -468,6 +468,8 @@ export interface ScanOptions extends ScanSettings, ScanObservers {
   rubricPath?: string;
   /** @internal Reuse captured knowledge inputs for related operations or resume. */
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
+  /** @internal Verify supplied SARIF against the inputs of a bulk campaign. */
+  expectedLeadsSha256?: string;
   /** @internal Resume a CLI Deep Scan with its saved launch recipe. */
   resumeScanId?: string;
   /** Save synthetic Standard scan results without calling Codex or a model. */
@@ -2741,7 +2743,7 @@ export class CodexSecurity {
               ? ("validation" as const)
               : latestPhase,
           filesTotal,
-          ...(reviewItems && { reviewItems: { ...reviewItems } }),
+          ...(reviewItems === undefined ? {} : { reviewItems }),
         };
         const key = progressKey(update);
         if (lastProgress === key) return;
@@ -5590,7 +5592,7 @@ export class CodexSecurity {
           "safetyIdentifier requires API-key authentication.",
         );
       }
-      notifyObserver(options, "onAuthentication")({ ...authentication });
+      notifyObserver(options, "onAuthentication")(authentication);
       const helperEnvironment = withoutProviderKeys(
         scanEnvironment,
         providerEnvKey,
@@ -6061,6 +6063,13 @@ export class CodexSecurity {
       if (leads?.dependencySources.length)
         protectedRoots = [...protectedRoots, ...leads.dependencySources];
     }
+    if (
+      options.expectedLeadsSha256 !== undefined &&
+      leads?.recipe.leadsSha256 !== options.expectedLeadsSha256
+    )
+      throw new ConfigurationError(
+        "The SARIF inputs changed during this bulk scan. Restore the reports or start a new campaign.",
+      );
     const requestedOutput = await prepareScanOutputDir(
       options,
       protectedRoots,
@@ -7378,8 +7387,10 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
-  // Accounting objects are also retained for limits, results and the journal.
+  // The scan retains these values for later decisions, reports and results.
   const snapshot =
+    observerName === "onAuthentication" ||
+    observerName === "onProgress" ||
     observerName === "onDependencySources" ||
     observerName === "onMeasurement" ||
     observerName === "onCost" ||
