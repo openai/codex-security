@@ -144,6 +144,8 @@ New scans publish `scan-manifest.json` and `findings.json`. The manifest owns sc
 
 A Deep parent retains the configured paths and notes from accepted reviews. Worker IDs distinguish each review's surfaces and deferred items. Receipt references point to the original evidence. Merging duplicate findings preserves pending review work. If the discovery deadline arrives before a review finishes, the host preserves valid checkpoint findings and pending work with the deadline reason. See [stopped-result recovery](#stopped-result-recovery).
 
+When a Deep Scan worker retries on the same thread after saving a draft, the host archives the draft and its local receipts together. The worker can reuse a filename without changing the evidence for an earlier review. The host copies readable regular working files back for the retry and leaves links and special files in the archive.
+
 For file-authored drafts, put `reviewState` inside `scan` in the unsealed manifest. Finalization preserves recovery details in checkpoints and replaces the draft state with the small `scan.review` summary. For tool-authored drafts, pass `reviewState` to `record_codex_security_scan_draft`.
 
 Comparison uses the later scan's execution status, configured scope and additional exclusions before classifying an absent finding as resolved.

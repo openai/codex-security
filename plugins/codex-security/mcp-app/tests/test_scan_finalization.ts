@@ -383,6 +383,7 @@ test("draft repair errors identify the original finding and nested location", as
   for (const [invalid, message] of [
     [null, /findings\[1\]: expected an object/],
     [first, /findings\[1\]: Duplicate occurrence identity/],
+    [{ ...second, identity: undefined }, /findings\[1\]\.identity/],
     [
       { ...second, remediation: undefined },
       /"path":\s*\[\s*1,\s*"remediation"\s*\]/,
