@@ -298,6 +298,33 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   expect(read(dir, "invoice-desk-metrics.json")).toContain('"app/résumé/"');
 });
 
+test("Invoice Desk rejects misleading scope and severity but keeps scans with unavailable measurements", () => {
+  const dir = fixture();
+  const scan = join(dir, "invoice-desk-scan");
+  mkdirSync(scan);
+  const manifest = join(scan, "scan-manifest.json");
+  const findings = join(scan, "findings.json");
+  writeFileSync(manifest, '{"scan":{"scope":{"includePaths":true}}}');
+  writeFileSync(findings, '{"findings":[]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(manifest, '{"scan":{"scope":{}}}');
+  writeFileSync(findings, '{"findings":[{"severity":{"level":null}}]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(findings, '{"findings":[]}');
+  writeFileSync(
+    join(dir, "invoice-desk-result.json"),
+    JSON.stringify({
+      turn: { usage: { input_tokens: "lost", output_tokens: 17 } },
+      cost: { estimatedUsdRange: { min: -1, max: false } },
+    }),
+  );
+  expect(measure(dir, "0").status).toBe(0);
+  expect(saved(dir)).toMatchObject({
+    tokenUsage: { input_tokens: null, output_tokens: 17 },
+    estimatedUsdRange: null,
+  });
+});
+
 test("missing artifacts prevent success metrics and produce explicit unknowns on failure", () => {
   const dir = fixture();
   writeFileSync(join(dir, "invoice-desk-result.json"), "{}");
