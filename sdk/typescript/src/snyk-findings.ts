@@ -3,6 +3,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import type { ImportedPackage } from "./external-import-models.js";
 import type { SnykIssuesFindings } from "./snyk-rest-findings.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
@@ -22,6 +23,10 @@ import {
   resolveSarifResult,
   text,
 } from "./scanner-import.js";
+
+function advisoryIds(id: string, aliases: unknown) {
+  return [...new Set([id, ...strings(aliases)])];
+}
 
 function snykIdentity(value: unknown, project: string | null): string {
   const result = record(value, "SARIF result");
@@ -109,12 +114,10 @@ export function normalizeSnykFindingsExport(
         severity: reportableScannerSeverity(
           record(finding["severity"], "Snyk severity")["value"],
         ),
-        advisory_ids: [
-          ...new Set([
-            requiredText(rule["id"], "Snyk advisory ID"),
-            ...strings(aliases["cve"]),
-          ]),
-        ],
+        advisory_ids: advisoryIds(
+          requiredText(rule["id"], "Snyk advisory ID"),
+          aliases["cve"],
+        ),
         packages: [
           {
             name: requiredText(pkg["name"], "Snyk package name"),
@@ -208,7 +211,7 @@ export function emptySnykReportRepositories(input: unknown): { url: string }[] {
 
 /** @internal Repository claims retained in original Snyk evidence. */
 export function snykRepositoryUrls(
-  sourceData: unknown,
+  source: unknown,
   {
     normalizeGitRemote = true,
     cloudRepositoryUrl,
@@ -218,13 +221,7 @@ export function snykRepositoryUrls(
     cloudRepositoryUrl?: string;
   } = {},
 ): string[] {
-  if (
-    !sourceData ||
-    typeof sourceData !== "object" ||
-    Array.isArray(sourceData)
-  )
-    return [];
-  const source = sourceData as Record<string, unknown>;
+  if (!isRecord(source)) return [];
   if (source["format"] === "snyk-findings-export/v1") {
     const collection = record(source["collection"], "Snyk collection");
     const target = record(collection["target"], "Snyk target");
@@ -309,13 +306,7 @@ export function normalizeSnykSarif(
         result["locations"] ?? [],
         "Result locations",
       ).map((v) => record(v, "Location"));
-      const packages: {
-        name: string;
-        ecosystem: string;
-        installed_version: string | null;
-        manifest_path: string | null;
-        fixed_versions: string[];
-      }[] = [];
+      const packages: ImportedPackage[] = [];
       for (const location of locations) {
         for (const logical of array(
           location["logicalLocations"] ?? [],
@@ -342,16 +333,12 @@ export function normalizeSnykSarif(
         title,
         description,
         severity,
-        advisory_ids: [
-          ...new Set([
-            ruleId,
-            ...(text(
-              record(rule?.["fullDescription"] ?? {}, "Full description")[
-                "text"
-              ],
-            )?.match(/\bCVE-\d{4}-\d+\b/gu) ?? []),
-          ]),
-        ],
+        advisory_ids: advisoryIds(
+          ruleId,
+          text(
+            record(rule?.["fullDescription"] ?? {}, "Full description")["text"],
+          )?.match(/\bCVE-\d{4}-\d+\b/gu),
+        ),
         packages,
         // Snyk emits target-relative paths without a Git-root offset and may
         // synthesize startLine=1. Keep both only in the original evidence.
@@ -374,8 +361,15 @@ export function normalizeSnykJson(
     throw new Error("The Snyk report contains no scanned projects.");
   const entries = projects.flatMap((value) => {
     const project = record(value, "Snyk Open Source project");
-    if (project["error"])
-      throw new Error(`Snyk scan failed: ${String(project["error"])}`);
+    const error = project["error"];
+    if (error) {
+      const message = text(isRecord(error) ? error["message"] : error);
+      throw new Error(
+        message
+          ? `Snyk scan failed: ${message}`
+          : "Snyk scan failed without an error message.",
+      );
+    }
     if (project["docker"] || project["applications"])
       throw new Error(
         "Snyk Container JSON is unsupported; use Open Source SCA results.",
@@ -420,12 +414,10 @@ export function normalizeSnykJson(
         title: requiredText(vulnerability["title"], "Snyk vulnerability title"),
         description: text(vulnerability["description"]),
         severity: reportableScannerSeverity(vulnerability["severity"]),
-        advisory_ids: [
-          ...new Set([
-            requiredText(vulnerability["id"], "Snyk advisory ID"),
-            ...strings(identifiers["CVE"]),
-          ]),
-        ],
+        advisory_ids: advisoryIds(
+          requiredText(vulnerability["id"], "Snyk advisory ID"),
+          identifiers["CVE"],
+        ),
         packages: [
           {
             name: requiredText(

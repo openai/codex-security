@@ -27,6 +27,130 @@ const { completionCommand } = (await importPluginSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
+for (const candidate of [false, true])
+  test(`an empty legacy coverage file keeps the registered inventory and ${candidate ? "candidate" : "finding"}`, async (t) => {
+    const { registerDraft, openDatabase, state } =
+      await createWorkbenchFixture(t);
+    const { manifest, scanDir, scanId } = await registerDraft("legacy-empty");
+    const draft = await readJson(manifest);
+    delete draft.scan.reviewState;
+    draft.scan.coverageRef = "coverage.json";
+    await writeJson(manifest, draft);
+    const db = openDatabase();
+    const coverage = join(scanDir, "coverage.json");
+    const finish = () =>
+      completionCommand(db, state, "complete-scan", { scanId });
+    await writeJson(coverage, { inventoryStrategy: null });
+    await assert.rejects(finish(), /inventoryStrategy/);
+    if (candidate) {
+      const path = join(scanDir, "findings.json");
+      const document = await readJson(path);
+      document.findings[0].provenance.candidateId = "route";
+      await writeJson(path, document);
+    }
+    await writeJson(coverage, {});
+    for (const fields of [
+      {
+        reviewState: {
+          deferred: [{ id: "later", reason: "Review is pending." }],
+        },
+      },
+      { review: { deferredCount: 1, excludedPaths: ["internal.py"] } },
+      { coverageRef: "other.json" },
+    ]) {
+      const mixed = { ...draft, scan: { ...draft.scan, ...fields } };
+      await writeJson(manifest, mixed);
+      await assert.rejects(finish(), /coverage/i);
+      assert.deepEqual(await readJson(manifest), mixed);
+    }
+    await writeJson(manifest, draft);
+    await finish();
+    const saved = (await readJson(manifest)).scan;
+    assert.equal(saved.mode, "scoped_path");
+    assert.deepEqual(saved.scope.includePaths, ["fixture.py"]);
+    assert.equal(
+      (await readJson(join(scanDir, "findings.json"))).findings.length,
+      1,
+    );
+  });
+
+test("resuming a dependency scan requires a chain verdict before sealing and preserves it on retry", async (t) => {
+  const { registerDraft, openDatabase, state } =
+    await createWorkbenchFixture(t);
+  const { manifest, scanDir, scanId } =
+    await registerDraft("dependency-review");
+  const db = openDatabase();
+  db.prepare("UPDATE scans SET include_dependencies=1 WHERE id=?").run(scanId);
+  const finish = () =>
+    completionCommand(db, state, "complete-scan", { scanId });
+  await assert.rejects(finish(), /dependency-chain-review/);
+
+  const draft = await readJson(manifest);
+  const notes = "The queue rejects unsigned jobs.";
+  draft.scan.reviewState.surfaces.push({
+    id: "dependency-chain-review",
+    label: "Dependency chaining",
+    disposition: "rejected",
+    notes,
+    receiptRefs: [],
+  });
+  const tasks = [
+    {
+      id: "route",
+      surfaceIds: ["dependency-chain-review"],
+      candidateId: "upload-chain",
+      paths: ["src/routes.ts"],
+      reason: "The route policy is external.",
+      unverifiedStep: "A guest can upload an archive.",
+      evidenceNeeded: "Production access rules.",
+    },
+    {
+      id: "dependency-chain-review",
+      reason: "The importer loads a native extension.",
+      unverifiedStep: "The importer passes filenames to the shell.",
+      evidenceNeeded: "Deployed extension source.",
+    },
+  ];
+  draft.scan.reviewState.explicitExclusions = [];
+  draft.scan.reviewState.deferred = tasks;
+  const index = join(scanDir, "dependency-review/index.json");
+  await writePrivateFile(
+    index,
+    JSON.stringify({
+      index: [{ key: "PyPI:codec" }],
+      warnings: ["npm: Could not load OSV advisories (HTTP 503)."],
+    }),
+  );
+  await writeJson(manifest, draft);
+  await finish();
+  const sealed = await readFile(manifest);
+  const reportPath = join(scanDir, "report.md");
+  await unlink(index);
+  await unlink(reportPath);
+  await finish();
+  assert.deepEqual(await readFile(manifest), sealed);
+  const { extensions, warnings } = (await readJson(manifest)).scan;
+  assert.equal(extensions.dependencyChainReview.disposition, "needs_follow_up");
+  const report = await readFile(reportPath, "utf8");
+  const gap = warnings.find((s: string) =>
+    s.includes("dependency-review/index.json"),
+  );
+  assert.ok(gap);
+  for (const detail of [
+    gap,
+    "rejected",
+    notes,
+    "upload-chain",
+    "src/routes.ts",
+    ...tasks.flatMap((task) => [
+      task.reason,
+      task.unverifiedStep,
+      task.evidenceNeeded,
+    ]),
+  ])
+    assert.ok(report.includes(detail), detail);
+});
+
 for (const [replacement, name] of [
   [
     "directory",

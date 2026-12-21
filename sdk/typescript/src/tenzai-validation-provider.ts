@@ -144,7 +144,7 @@ function consoleOrigin(apiOrigin: string): string | undefined {
 type Api = ReturnType<typeof tenzaiConnection>;
 
 const page = z.object({
-  total: z.number().int(),
+  total: z.int(),
   items: z.array(z.record(z.string(), z.unknown())),
   page: z.literal(1).optional(),
   pages: z.literal([0, 1]).optional(),

@@ -141,11 +141,12 @@ function scopePath(
 
 function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
   const flags =
-    mode === "scoped"
-      ? ["--hidden", "--no-require-git", "--null"]
-      : ["--null", "--hidden", "--path-separator", "/"];
+    mode === "scoped" ? ["--no-require-git"] : ["--path-separator", "/"];
   const globs = ["--glob", "!**/{.git,.svn}", "--glob", "!**/{.git,.svn}/**"];
-  return runRipgrep(["--files", ...flags, ...globs, "--", scope], repo);
+  return runRipgrep(
+    ["--files", "--hidden", "--null", ...flags, ...globs, "--", scope],
+    repo,
+  );
 }
 
 async function scopeCandidates(

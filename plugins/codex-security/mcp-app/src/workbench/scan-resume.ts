@@ -1,3 +1,4 @@
+import { workerDigests } from "./instruction-digest";
 import { pendingBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { join } from "node:path";
@@ -224,7 +225,10 @@ export async function resumeCliScan(
   // Active coordinators can still be partway through a draft write.
   if (scan.run_status === "succeeded") {
     try {
-      publication = await resumePublication(scan);
+      publication = await resumePublication({
+        ...scan,
+        worker_digests: workerDigests(db, id),
+      });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return unavailable("Cannot resume sealed scan: " + detail);
