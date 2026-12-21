@@ -17,6 +17,11 @@ When there is no patch to identify the relevant files, the CLI checks all
 tracked files against `HEAD` before reporting `already_fixed`. Batch patches
 and `--create-pr` retain their working-tree snapshots.
 
+Role checkouts include local submodule files. With `--create-pr`, each
+initialized submodule must match the commit pinned by its parent, including
+nested submodules. Extra files, even ignored ones, can affect the review.
+Keep them outside the submodule or omit `--create-pr` for a local patch.
+
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
 the search early. The default limit is three rounds per finding.
@@ -68,9 +73,12 @@ using a private Git index. Three independent read-only reviewer sessions
 share that candidate's verified files. The judge uses the same checkouts.
 Later rounds reuse a checkout and retain earlier proposals as diffs.
 
-Snapshots and application bypass checkout filters. If a later patch touches
-an earlier fix, the CLI rechecks
-it on the final tree with `verify-fix`. An inconclusive or failed check
+Snapshots and application bypass checkout filters. After the last accepted
+patch in a batch, the CLI rechecks all earlier accepted and existing fixes.
+An edit to a shared helper can undo a fix in a different file. If a saved-scan
+PR excludes local edits present during review, the CLI rechecks every
+accepted and existing fix on the tree it plans to publish. Each rechecked
+finding uses one additional `verify-fix` turn. An inconclusive or failed check
 leaves the edits for review and stops publication.
 
 If your own agents will perform the turns, run `cs patch run skill` for the
