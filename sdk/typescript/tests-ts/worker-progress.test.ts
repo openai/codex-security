@@ -125,7 +125,7 @@ test("reports valid progress in order through mixed command output, ignoring dis
   const event = command(
     [
       progress(0),
-      "--- server.py ---",
+      "<!-- A search result can include just the opening comment line.",
       progress(3),
       dispatch(1),
       `50%\r   \r${progress(2)}`,
@@ -182,7 +182,6 @@ test("reports only the live progress and dispatch after fenced and inline exampl
     [
       "~~~text",
       "```",
-      "    ~~~",
       progress(1),
       dispatch(1),
       "~~~",
@@ -200,41 +199,6 @@ test("reports only the live progress and dispatch after fenced and inline exampl
     planned: 2,
     started: 2,
   });
-});
-
-test.each([
-  ["<!--", "-->"],
-  ['  <PRE class="example">', "</pre>"],
-])("ignores markers and fences inside %s", (open, close) => {
-  const block = [open, progress(0), dispatch(0), "~~~", "    ~~~"];
-  expect(scanProgressUpdatesFromEvent(command(block.join("\n")))).toEqual([]);
-  const fenced = ["~~~", open, progress(1), dispatch(1), "~~~"];
-  const text = [
-    ...block,
-    close,
-    open + close,
-    ...fenced,
-    progress(2),
-    dispatch(2),
-  ].join("\r\n");
-  for (const event of [message(text), command(text)])
-    expect(scanProgressUpdatesFromEvent(event)).toEqual([
-      { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-    ]);
-  expect(workerStatusFromEvent(message(text))?.started).toBe(2);
-});
-
-test("keeps live and quoted markers distinct after a wrapped list item", () => {
-  const list =
-    "- Run a command that\nprints paths:\n\n  ```sh\n    git ls-files\n    ```\n\n";
-  const markers = [progress(1), dispatch(1)].join("\n");
-  const live = message(list + markers);
-  expect(scanProgressUpdatesFromEvent(live)).toHaveLength(1);
-  expect(workerStatusFromEvent(live)?.started).toBe(1);
-
-  const quoted = message(list + "```\n" + markers + "\n```");
-  expect(scanProgressUpdatesFromEvent(quoted)).toEqual([]);
-  expect(workerStatusFromEvent(quoted)).toBeNull();
 });
 
 test("requires a single live dispatch marker", () => {

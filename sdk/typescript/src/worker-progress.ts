@@ -125,49 +125,38 @@ export function scanProgressUpdatesFromEvent(
 
 export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
   const updates: ScanProgress[] = [];
-  for (const line of linesOutsideExamples(output)) {
-    if (!line.startsWith(SCAN_PROGRESS_PREFIX)) continue;
+  for (const line of markerLines(output, SCAN_PROGRESS_PREFIX)) {
     const progress = scanProgressFromMarker(line);
     if (progress !== null) updates.push(progress);
   }
   return updates;
 }
 
-/** Markdown fences and HTML examples cannot open or close each other. */
-function linesOutsideExamples(text: string): string[] {
-  const lines: string[] = [];
-  let fence: { run: string; atMargin: boolean } | null = null;
-  let htmlEnd: RegExp | undefined;
+/** Read standalone markers outside Markdown fences. */
+function markerLines(text: string, prefix: string): string[] {
+  if (!text.includes(prefix)) return [];
+  const markers: string[] = [];
+  let fence: { marker: string; length: number } | null = null;
   for (const line of text.split(/\r\n?|\n/u)) {
-    if (!fence && !htmlEnd) {
-      if (/^ {0,3}<!--/u.test(line)) htmlEnd = /-->/u;
-      else if (/^ {0,3}<pre(?:[ \t>]|$)/iu.test(line)) htmlEnd = /<\/pre>/iu;
-    }
-    if (htmlEnd) {
-      if (htmlEnd.test(line)) htmlEnd = undefined;
-      continue;
-    }
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
         // A backtick fence cannot contain backticks in its info string.
         if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
-        fence = { run, atMargin: line[0] === run[0] };
+        fence = { marker: run[0]!, length: run.length };
       } else if (
-        run.startsWith(fence.run) &&
-        // A column-zero fence cannot close inside indented code. For
-        // indented openers, the closing indent can be relative to a list.
-        (!fence.atMargin || /^ {0,3}[`~]/u.test(line)) &&
+        run[0] === fence.marker &&
+        run.length >= fence.length &&
         delimiter[2]!.trim() === ""
       ) {
         fence = null;
       }
       continue;
     }
-    if (fence === null) lines.push(line);
+    if (fence === null && line.startsWith(prefix)) markers.push(line);
   }
-  return lines;
+  return markers;
 }
 
 function scanProgressFromMarker(marker: string): ScanProgress | null {
@@ -181,9 +170,7 @@ function dispatchStatus(
   item: Readonly<Record<string, unknown>>,
 ): ScanWorkerStatus | null {
   if (typeof item["text"] !== "string") return null;
-  const markers = linesOutsideExamples(item["text"]).filter((line) =>
-    line.startsWith(WORKER_STATUS_PREFIX),
-  );
+  const markers = markerLines(item["text"], WORKER_STATUS_PREFIX);
   const marker = markers[0];
   if (markers.length !== 1 || marker === undefined) return null;
   const parsed = dispatchSchema.safeParse(
