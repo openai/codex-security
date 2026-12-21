@@ -572,9 +572,7 @@ async function readSealedContract(
           ...(hasCoverage && Array.isArray(coverage.deferred)
             ? { deferredCount: coverage.deferred.length }
             : {}),
-          excludedPaths: (coverage.explicitExclusions ?? []).map(
-            (entry) => entry.pattern,
-          ),
+          ...reviewSummary(coverage),
         }
       : manifest.scan.review!;
     if (
@@ -667,6 +665,16 @@ const reviewInput = z.object({
   review: z.object({ excludedPaths: paths }).optional(),
   reviewState: z.custom<NonNullable<Scan["reviewState"]>>(isRecord).optional(),
 });
+
+export function reviewSummary(
+  coverage: Pick<CoverageDocument, "explicitExclusions">,
+) {
+  return {
+    excludedPaths: (coverage.explicitExclusions ?? []).map(
+      (row) => row.pattern,
+    ),
+  };
+}
 
 export function draftReviewState(scan: unknown) {
   if (!reviewInput.validate(scan))

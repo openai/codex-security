@@ -161,6 +161,16 @@ for (const separate of [false, true]) {
         const prepared = await prepareScanFinalization(directory);
         assert.equal(prepared?.wasSealed, sealed);
         await writePreparedScanFinalization(prepared);
+        if (!sealed) {
+          const summary = { excludedPaths: ["docs/"], deferredCount: 1 };
+          if (!separate)
+            assert.deepEqual(prepared.manifest.scan.review, summary);
+          const { contract } = await prepared.readSealed(directory, {});
+          assert.deepEqual(
+            contract.review,
+            separate ? summary : { excludedPaths: ["docs/"] },
+          );
+        }
         execFileSync(
           process.execPath,
           [helpersPath, "finalize-scan-contract", "--scan-dir", cli],

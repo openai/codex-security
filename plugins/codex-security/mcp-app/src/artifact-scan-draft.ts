@@ -55,7 +55,11 @@ import coverageDocument from "../../schemas/coverage.schema.json" with { type: "
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
-import { emptyLegacyCoverage, loadSealedContract } from "./sealed-contract.js";
+import {
+  draftReviewState,
+  emptyLegacyCoverage,
+  loadSealedContract,
+} from "./sealed-contract.js";
 import {
   type Checkpoint,
   containsSavedFinding,
@@ -4100,13 +4104,7 @@ function semanticIdentifier(value: string, fallback: string): string {
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {
   const review = requireObject(scan.review, "scan review summary");
-  return {
-    scanId: scan.id,
-    surfaces: [],
-    deferred: [],
-    explicitExclusions: (review.excludedPaths as string[]).map((pattern) => ({
-      pattern,
-      reason: "Excluded from review",
-    })),
-  };
+  if (review.excludedPaths === undefined)
+    throw new Error("scan review summary: missing excludedPaths.");
+  return draftReviewState({ id: scan.id, scope: {}, review });
 }
