@@ -142,9 +142,10 @@ test.each(["model interruption", "lost receipt"] as const)(
       });
     }
 
+    const telemetryContext = { operationId: "customer-batch:42" };
     let original;
     if (lostReceipt) {
-      await expect(run("scan")).rejects.toBe(lostReply);
+      await expect(run("scan", { telemetryContext })).rejects.toBe(lostReply);
       const interrupted = await new FindingWorkflow(
         workflowId,
         environment,
@@ -193,6 +194,8 @@ test.each(["model interruption", "lost receipt"] as const)(
     const reused = finished.find((event) => event.reusedResult);
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
+    if (lostReceipt)
+      expect(reused?.operationId).toBe(telemetryContext.operationId);
     expect(new Set(started.map((event) => event.operationId)).size).toBe(1);
     const attempts = lostReceipt ? 2 : 3;
     expect(summarizeOperationTelemetry(events)).toMatchObject({

@@ -979,18 +979,21 @@ export class CodexSecurity {
       archiveExisting: undefined,
     };
     const { pythonPath, ...config } = this.config;
+    const { telemetryContext, ...scanInputs } = request;
     // Existing immutable bindings still require the exact original request.
     const previous =
-      pythonPath === undefined
+      pythonPath === undefined && telemetryContext === undefined
         ? undefined
         : (await workflow.get())?.scanRequestDigest;
     const state = await workflow.bind({
       repositoryPath: local.repository,
       scanRequestDigest:
         previous &&
-        previous === workflowDigest({ config: this.config, options: request })
+        [this.config, config].some(
+          (config) => previous === workflowDigest({ config, options: request }),
+        )
           ? previous
-          : workflowDigest({ config, options: request }),
+          : workflowDigest({ config, options: scanInputs }),
     });
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
     await this.#operationTelemetry?.activatePersistence(toolRoots, {
