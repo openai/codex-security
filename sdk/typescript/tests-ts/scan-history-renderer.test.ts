@@ -49,28 +49,22 @@ describe("scan history renderer", () => {
     expect(show({ progress })).not.toContain("undefined");
   });
 
-  test.each([
-    ["20260615T010000+010000.5", "Jun 14, 2026"],
-    // Workbench ordering truncates compact fractions to microseconds.
-    ["20260615T010000.0000001+010000.0000002", "Jun 15, 2026"],
-    ["2026-06-15T00:00:00.000Z", "Jun 15, 2026"],
-  ])("displays the UTC date of %s", (knownSince, date) => {
+  test("displays microsecond timestamps from Python scan history without rounding to the next UTC day", () => {
+    const timestamp = "2026-06-14T23:59:59.999999Z";
     const finding = {
       severity: "low",
       matches: [{ scanId: "historic" }],
-      knownSince,
+      knownSince: timestamp,
     };
-    expect(show({ findings: [finding] })).toContain(`Known since ${date}`);
-  });
+    expect(show({ findings: [finding] })).toContain("Known since Jun 14, 2026");
 
-  test("compact scan activity becomes stale after exactly one day", () => {
-    const updatedAt = "20260614T020000.123+0200";
-    const scans = [{ ...scan, updatedAt, progress: { status: "running" } }];
-    const list = (now: number) =>
-      renderScanHistory({ scans }, "list", { ...plain, now });
-    const cutoff = Date.parse("2026-06-15T00:00:00.123Z");
-    expect(list(cutoff - 1)).not.toContain("Last activity");
-    expect(list(cutoff)).toContain(`Last activity: ${updatedAt}`);
+    const scans = [
+      { ...scan, updatedAt: timestamp, progress: { status: "running" } },
+    ];
+    const now = Date.parse("2026-06-16T00:00:00Z");
+    expect(renderScanHistory({ scans }, "list", { ...plain, now })).toContain(
+      `Last activity: ${timestamp}`,
+    );
   });
 
   test("unrecognized comparison outcomes do not hide findings", () => {

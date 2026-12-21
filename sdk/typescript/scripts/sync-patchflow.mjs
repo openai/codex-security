@@ -20,7 +20,6 @@ for (const module of [
   "multi-pass/turn",
   "multi-pass/workers",
   "multi-pass/workspace",
-  "workbench/completion-time",
 ]) {
   const file = module + ".ts";
   const destination = join(sdk, "src", file);

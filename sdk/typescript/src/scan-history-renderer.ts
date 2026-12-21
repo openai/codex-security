@@ -5,7 +5,6 @@ import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
-import { historicalTime } from "./workbench/completion-time.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -134,15 +133,6 @@ function quantity(count: unknown, noun: string, suffix = "s") {
 
 const shortId = (value: unknown) => clean(value).slice(0, 8);
 
-function savedTimestamp(value: string) {
-  const parsed = Date.parse(value);
-  if (Number.isFinite(parsed)) return parsed;
-  // Use the workbench's ordering precision for compact dates and offsets.
-  const time = historicalTime(value);
-  if (!time) return NaN;
-  return time.second * 1000 + Number(time.fraction.slice(0, 3).padEnd(3, "0"));
-}
-
 export function savedScanTimestamps(scan: Record<string, unknown>) {
   const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
   const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
@@ -258,7 +248,7 @@ export function renderScanHistory(
       matches?.length &&
       typeof entry["knownSince"] === "string"
     ) {
-      const since = savedTimestamp(entry["knownSince"]);
+      const since = Date.parse(entry["knownSince"]);
       if (Number.isFinite(since)) {
         const ids = scans?.length
           ? ` in ${shortId(scans[0])}${scans.length > 1 ? ` … ${shortId(scans.at(-1))}` : ""}`
@@ -367,7 +357,7 @@ export function renderScanHistory(
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        (options.now ?? Date.now()) - savedTimestamp(updatedAt) >=
+        (options.now ?? Date.now()) - Date.parse(updatedAt) >=
           STALE_SCAN_MILLISECONDS
       ) {
         lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
