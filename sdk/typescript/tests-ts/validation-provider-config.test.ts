@@ -78,10 +78,12 @@ test("latest permits a sibling scan for history but requires an ID for submissio
   await using dir = await scopedTemporaryDirectory("validation-");
   const { deps, file, scan } = await savedValidation(dir.path, "continuum");
   using provider = mockContinuum();
-  deps.runWorkbench = async (args): Promise<JsonObject> =>
-    args[0] === "list-scans"
-      ? { scans: [{ scanId: scan.scanId, inCurrentWorktree: false }] }
-      : { scan };
+  const preferWorktree: boolean[] = [];
+  deps.runWorkbench = async (args): Promise<JsonObject> => {
+    if (args[0] !== "list-scans") return { scan };
+    preferWorktree.push(args.includes("--prefer-worktree"));
+    return { scans: [{ scanId: scan.scanId, inCurrentWorktree: false }] };
+  };
 
   const latest = ["validate", "--scan", "latest"];
   const rejected = await expectCliExit(2, [...latest, "-c", file], deps);
@@ -91,6 +93,7 @@ test("latest permits a sibling scan for history but requires an ID for submissio
 
   await expectCliExit(0, ["validate", "--scan", scan.scanId, "-c", file], deps);
   expect(provider).toHaveBeenCalledTimes(1);
+  expect(preferWorktree).toEqual([true, false]);
 });
 
 test("paid validation requires an explicit file and unambiguous occurrences", async () => {
