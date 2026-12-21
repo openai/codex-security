@@ -19,7 +19,7 @@ test("gateway selects only fixed worker paths", async () => {
     ["/acl-blocked", "acl-worker"],
   ]);
   const requests: string[] = [];
-  const request: typeof fetch = async (url, opts) => {
+  const request: Parameters<typeof gateway>[3] = async (url, opts) => {
     requests.push(String(url));
     assert.ok(opts?.signal);
     return Response.json({ output: "sample" });

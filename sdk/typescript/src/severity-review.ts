@@ -3,7 +3,7 @@ import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 
 export const DEFAULT_REVIEW_RUNS = 3;
-export const classificationRunsSchema = z.number().int().min(1).max(10);
+export const classificationRunsSchema = z.int().min(1).max(10);
 export const reviewRunsOption =
   classificationRunsSchema.default(DEFAULT_REVIEW_RUNS);
 
@@ -11,7 +11,10 @@ const levelSchema = z.enum(SCAN_SEVERITIES);
 const textSchema = z
   .string()
   .min(1)
-  .refine((value) => value.trim().length > 0);
+  .refine(
+    (value) => value.trim().length > 0,
+    "Severity assessment text must not be blank.",
+  );
 export const severityDecisionSchema = z.strictObject({
   findingId: textSchema,
   decision: z.enum(["assessed", "excluded"]),

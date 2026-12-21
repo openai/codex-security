@@ -558,6 +558,11 @@ describe("CLI workbench", () => {
   };
   const invalidInputs: [string, JsonObject][] = [
     ["scanCount", { ...plan, scanCount: "2" }],
+    ["knownLeadIds", { matchingInputs: { before, after, knownLeadIds: [1] } }],
+    [
+      "knownLeadIds",
+      { ...plan, batches: [{ ...plan.batches[0], knownLeadIds: [1] }] },
+    ],
     [
       "knownFindingGroups",
       { matchingInputs: { before, after, knownFindingGroups: [[1]] } },
