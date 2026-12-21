@@ -33,6 +33,7 @@ export class FindingAliases {
 type ScanFilter = {
   clause: string;
   values: string[];
+  targetId?: string;
   generation?: string;
   aliases?: Set<string>;
 };
@@ -48,12 +49,15 @@ export function indexedScans(scope?: ScanFilter) {
   const generation = aliases.length
     ? "CASE WHEN repository_generation IN (SELECT value FROM json_each(?)) THEN ? ELSE repository_generation END"
     : "repository_generation";
-  // COALESCE only needs to derive per-target generations for unbound scans.
+  // Only the requested target can contribute unbound scans. Check all of
+  // its generations for uniqueness, even those outside the selected scope.
+  const target = scope?.targetId === undefined ? [] : [scope.targetId];
   const sql = `WITH recorded AS NOT MATERIALIZED (
     SELECT scans.*, ${generation} AS bound_generation FROM scans
   ), generations AS (
     SELECT target_id, min(bound_generation) AS generation FROM recorded
-    WHERE bound_generation IS NOT NULL GROUP BY target_id
+    WHERE bound_generation IS NOT NULL ${target.length ? "AND target_id = ?" : ""}
+    GROUP BY target_id
     HAVING count(DISTINCT bound_generation) = 1
   ), selected AS (
     SELECT scans.*, coalesce(scans.bound_generation,
@@ -62,7 +66,7 @@ export function indexedScans(scope?: ScanFilter) {
     FROM recorded scans
     WHERE ${scope?.clause ?? "1"}
   )`;
-  return { sql, values: [...aliases, ...(scope?.values ?? [])] };
+  return { sql, values: [...aliases, ...target, ...(scope?.values ?? [])] };
 }
 
 export const matchedOccurrences = `FROM scan_comparison_matches m
