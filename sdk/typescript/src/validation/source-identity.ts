@@ -248,11 +248,7 @@ export function createFindingSourceCheck(
   };
 }
 
-export function containsLine(
-  range: { path: string; startLine: number; endLine: number },
-  path: string,
-  line: number,
-) {
+export function containsLine(range: SourceRange, path: string, line: number) {
   return (
     range.path === path && range.startLine <= line && line <= range.endLine
   );

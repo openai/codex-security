@@ -20,3 +20,8 @@ export function canonicalJson(value: unknown): string {
     sortedJsonMembers(child),
   );
 }
+
+export function nodeErrorCode(error: unknown): string | undefined {
+  const code = asRecord(error)?.["code"];
+  return typeof code === "string" ? code : undefined;
+}

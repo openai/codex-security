@@ -13,7 +13,7 @@ const paths = z.array(nonempty);
 const gapSchema = z.strictObject({ id: label, description: label });
 const resolutionSchema = z.strictObject({ id: label, sourceRef: label });
 
-const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
+export const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
   z.strictObject({
     operation: z.literal("append_roster_page"),
     id: label,
@@ -39,6 +39,8 @@ const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
     paths: paths.min(1),
   }),
 ]);
+
+type SourceWorkMutation = z.infer<typeof sourceWorkMutationSchema>;
 
 const pageSchema = z.strictObject({
   limit: z.number().int().positive(),
@@ -195,8 +197,8 @@ function partitionSummary(partition: Partition) {
  */
 export function createDependencySourceWorkTools(
   journal?: (
-    apply: (args: unknown) => JsonObject,
-    input?: unknown,
+    apply: (args: SourceWorkMutation) => JsonObject,
+    input?: SourceWorkMutation,
   ) => JsonObject | undefined,
 ) {
   const rosters = new Map<string, Roster>();
@@ -214,8 +216,7 @@ export function createDependencySourceWorkTools(
     return partition;
   }
 
-  function update(args: unknown): JsonObject {
-    const input = sourceWorkMutationSchema.parse(args);
+  function update(input: SourceWorkMutation): JsonObject {
     if (input.operation === "append_roster_page") {
       const old = rosters.get(input.id);
       if (
@@ -431,7 +432,10 @@ export function createDependencySourceWorkTools(
 
   const sourceWork = {
     query,
-    update: (args: unknown) => (journal ? journal(update, args) : update(args)),
+    update(args: unknown) {
+      const input = sourceWorkMutationSchema.parse(args);
+      return journal ? journal(update, input) : update(input);
+    },
   };
   function withGraphTools(
     tools: Tool[],
