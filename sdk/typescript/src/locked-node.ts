@@ -65,12 +65,12 @@ export function pnpmPackages(text: string, shard = false, warn?: Warn) {
 }
 
 function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
-  // Avoid parsing large importer and snapshot sections in ordinary locks.
-  // If the packages key repeats, keep both sections so we can reject them.
-  const header = /^(?:packages|"packages"|'packages')[ \t]*:(?=[ \t]|$)/gmu;
+  // Skip large importers and snapshots only for a single plain packages key.
+  // Let YAML decode quoted, tagged or otherwise nonstandard top-level keys.
+  const header = /(?:^|\n)(packages[ \t]*:|[^\w# \t\r\n-])/gu;
   const section = !shard && header.exec(text);
-  if (section && section[0] === "packages:" && !header.test(text)) {
-    text = text.slice(section.index);
+  if (section && section[1] === "packages:" && !header.test(text)) {
+    text = text.slice(section.index).trimStart();
     const end = text.search(/\n[^\s#]/u);
     if (end !== -1) text = text.slice(0, end + 1);
   }
@@ -81,22 +81,21 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
     uniqueKeys: false,
   });
   if (document.errors.length) throw document.errors[0];
+  let map = document.contents;
+  if (!isMap(map)) throw new Error("Expected a pnpm lockfile.");
   const noAliases = { maxAliasCount: 0 };
-  const lock = asRecord(document.toJS(noAliases));
-  if (!lock) throw new Error("Expected a pnpm lockfile.");
-  const packages = shard ? lock : lock["packages"];
-  if (packages === undefined) return [];
-  if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
-  // Never match pairs from one packages map to records from another.
-  const roots =
-    !shard && isMap(document.contents)
-      ? document.contents.items.filter(({ key }) => String(key) === "packages")
-      : [];
-  if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
-  const entries = Object.entries(packages);
-  const map = shard ? document.contents : roots[0]?.value;
+  const lock = document.toJS(noAliases);
+  if (!shard) {
+    const roots = map.items.filter(({ key }) => String(key) === "packages");
+    if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
+    if (!roots.length) return [];
+    map = roots[0]!.value;
+    if (!isMap(map)) throw new Error("Expected a pnpm package map.");
+  }
+
   // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
-  const duplicates = isMap(map) && map.items.length !== entries.length;
+  const entries = Object.entries(shard ? lock : lock.packages);
+  const duplicates = map.items.length !== entries.length;
   if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
   const groups = duplicates
     ? Map.groupBy(map.items, ({ key }) => String(key))
@@ -110,7 +109,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map(({ value }) =>
-        isMap(value) ? value.toJS(document, noAliases) : undefined,
+        value?.toJS(document, noAliases),
       );
       if (!sameRegistrySource(records)) {
         skipped++;

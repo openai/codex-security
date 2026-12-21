@@ -126,16 +126,33 @@ test("pnpm compares registry origins while preserving distinct tarball paths", (
 
 test("pnpm refuses to mix records from multiple package maps", () => {
   const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
-  for (const root of ["packages", "'packages'", '"packages"']) {
-    const text = `${root}:
-  codec@1.0.0: {}
-  codec@1.0.0: {}
-packages:
-  codec@1.0.0: {resolution: {directory: ../local}}`;
-    expect(() => parse(text)).toThrow(/multiple pnpm package maps/i);
+  const strict = lockfileParser("pnpm-lock.yaml")!;
+  const escaped = '"packag\\u0065s"';
+  const local = "packages:\n  codec@1.0.0: {resolution: {directory: ../local}}";
+  const ambiguous = /multiple pnpm package maps/i;
+  for (const key of [
+    "packages",
+    "'packages'",
+    '"packages"',
+    "\uFEFFpackages",
+    escaped,
+  ]) {
+    const single = `${key}:\n  codec@1.0.0: {}`;
+    expect(parse(single)).toHaveLength(1);
+    const repeated = `${single}\n  codec@1.0.0: {}\n${local}`;
+    expect(() => parse(repeated)).toThrow(ambiguous);
+    expect(() => strict(`${single}\n${local}`)).toThrow(ambiguous);
   }
+  expect(() => parse(`${local}\n${escaped}: {}`)).toThrow(ambiguous);
   const lastHasDuplicates = `{packages: {codec@1.0.0: {}}, packages: {codec@1.0.0: {resolution: {directory: ../local}}, codec@1.0.0: {}}}`;
-  expect(() => lockfileParser("pnpm-lock.yaml")!(lastHasDuplicates)).toThrow();
+  expect(() => strict(lastHasDuplicates)).toThrow();
+});
+
+test("pnpm ignores package text inside a YAML block scalar", () => {
+  const parse = lockfileParser("pnpm-lock.yaml")!;
+  expect(
+    parse("description: |\n  note\u2028packages:\n  fake@1.0.0: {}"),
+  ).toEqual([]);
 });
 
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
