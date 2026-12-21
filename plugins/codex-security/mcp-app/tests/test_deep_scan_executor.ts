@@ -33,6 +33,7 @@ import {
 import { importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import {
   assertConfigOverrides,
   assertFlagPair,
@@ -51,6 +52,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   realpath,
   symlink,
   utimes,
@@ -1433,7 +1435,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       exporter: {
         "otlp-http": {
           endpoint: "http://localhost:4317",
-          headers: { "X-Scan": "root" },
+          headers: { "X-Scan": "private-input-trace" },
         },
       },
     },
@@ -1458,7 +1460,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const sdk = {
     model_provider: provider,
     openai_base_url:
-      "https://user:password@worker.example.test/v1?token=sample",
+      "https://user:password@worker.example.test/v1?token=private-input-url",
     cli_auth_credentials_store: "ephemeral",
     forced_login_method: "chatgpt",
     forced_chatgpt_workspace_id: "workspace",
@@ -1481,7 +1483,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: mode },
+      set: { SHELL_MARKER: `private-input-shell-${mode}` },
     },
     features: {
       goals: true,
@@ -1546,6 +1548,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     config,
     stringifyToml({
       ...parent,
+      ...(!explicit && {
+        "shell_environment_policy.set.SHELL_MARKER": `private-input-shell-${mode}`,
+      }),
       ...forbidden,
       profile: "selected",
       profiles: {
@@ -1606,6 +1611,13 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     return executor.run(
       workerRequest(prompt, dir, {
         attemptId: mode + (resumed ? "-retry" : "-start"),
+        onThreadStarted: async () => {
+          assert.ok(
+            !(await readdir(home)).some((file) =>
+              file.startsWith("codex_security_worker_"),
+            ),
+          );
+        },
         workerUsageDirectory,
         subagents: 3,
         ...(resumed && {
@@ -1737,6 +1749,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       serverName: "cs_artifacts",
       detail: "toolsAndAuthOnly",
     });
+    const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
+    assert.match(overlay, /^codex_security_worker_/);
+    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
+      code: "ENOENT",
+    });
+    Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
         [provider]: {
@@ -1745,7 +1763,6 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
           requires_openai_auth: false,
         },
       });
-      assertFlagPair(worker.argv, "--profile", mode);
       assert.deepEqual(plainToml(worker.profileContents).model_providers, {
         [provider]: providerConfig,
       });
@@ -1761,13 +1778,16 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       ...parent,
       ...selected,
       analytics: parent.analytics,
+      shell_environment_policy: {
+        set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      },
       otel: {
         ...parent.otel,
         environment: "profile",
         exporter: {
           "otlp-http": {
             endpoint: "http://localhost:4318",
-            headers: { "X-Scan": "root" },
+            headers: { "X-Scan": "private-input-trace" },
           },
         },
       },
@@ -1828,6 +1848,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       assert.deepEqual(worker.scopeInput.filePaths, files);
       await assert.rejects(readFile(file), { code: "ENOENT" });
     } else assert.equal(file, undefined);
+    return overlay;
   }
   return {
     ambient,
@@ -1845,10 +1866,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       );
       const launch = launches.find((l) => l.args[0] === "exec");
       assert.ok(launch);
-      const overrides = nativeConfigOverrides(
-        (await readJson(launch.markerPath)).argv,
-      );
-      const selected = plainToml(overrides.join("\n"));
+      const invocation = await readJson(launch.markerPath);
+      const overrides = nativeConfigOverrides(invocation.argv);
+      const selected = {
+        ...plainToml(invocation.profileContents),
+        ...plainToml(overrides.join("\n")),
+      };
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",
@@ -1870,7 +1893,32 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   };
 }
 
+async function testWindowsWorkerProfilePermissions() {
+  const { writeWorkerProfile } = await importSource(
+    "src/deep-scan/artifacts.ts",
+  );
+  const home = await temporaryDirectories.create("worker-profile-");
+  const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
+  childProcess.execFileSync(icacls, [home, "/grant", "*S-1-1-0:(OI)(CI)R"]);
+  async function dacl(file: string) {
+    const saved = path.join(home, "acl.txt");
+    childProcess.execFileSync(icacls, [file, "/save", saved, "/q"]);
+    return (await readFile(saved, "utf16le")).trim().split("\n").at(-1)!;
+  }
+  const control = path.join(home, "control");
+  await writeFile(control, "public", { mode: 0o600 });
+  assert.match(await dacl(control), /;;;WD\)/);
+  const profile = path.join(home, "worker.config.toml");
+  const content = 'marker = "synthetic-café"\n';
+  await writeWorkerProfile(profile, content);
+  const permissions = await dacl(profile);
+  assert.match(permissions, /^D:P/);
+  assert.doesNotMatch(permissions, /;;;WD\)/);
+  assert.equal(await readFile(profile, "utf8"), content);
+}
+
 async function testWorkerRuntimeSettings() {
+  if (process.platform === "win32") await testWindowsWorkerProfilePermissions();
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
     requiresOpenaiAuth: false,
@@ -1879,6 +1927,8 @@ async function testWorkerRuntimeSettings() {
     await configureScan(fixture.root, "inherited"),
     await configureScan(fixture.root, "snapshot"),
   ];
+  const pinned = path.join(scans[1].ambient.CODEX_HOME, "snapshot.config.toml");
+  const originalProfile = await readFile(pinned, "utf8");
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(
     original,
@@ -1887,6 +1937,7 @@ async function testWorkerRuntimeSettings() {
   );
   const restore = replaceEnvironment(scans[0].ambient);
   try {
+    const profiles = new Set<string>();
     for (const resumed of [false, true]) {
       launches.length = 0;
       await Promise.all(
@@ -1897,13 +1948,49 @@ async function testWorkerRuntimeSettings() {
           return scan.run(resumed);
         }),
       );
-      for (const scan of scans) await scan.checkLaunch(launches, resumed);
+      for (const scan of scans)
+        profiles.add(await scan.checkLaunch(launches, resumed));
       for (const [name, value] of Object.entries(scans[1].ambient))
         assert.equal(process.env[name], value, name);
       if (!resumed) await Promise.all(scans.map((scan) => scan.changeConfig()));
     }
+    assert.equal(profiles.size, 4);
     launches.length = 0;
     await scans[1].compare(launches);
+    for (const launch of launches)
+      assert.doesNotMatch(JSON.stringify(launch.args), /private-input-/);
+
+    const spawn = childProcess.spawn;
+    for (const crash of [false, true]) {
+      let temporaryProfile: string | undefined;
+      childProcess.spawn = ((
+        command: string,
+        args: readonly string[],
+        options: SpawnOptions,
+      ) => {
+        if (args[0] !== "exec") return spawn(command, args, options);
+        const name = args[args.indexOf("--profile") + 1];
+        assert.match(name, /^codex_security_worker_/);
+        temporaryProfile = path.join(
+          options.env!.CODEX_HOME!,
+          name + ".config.toml",
+        );
+        if (process.platform !== "win32")
+          assert.equal(statSync(temporaryProfile).mode & 0o777, 0o600);
+        if (!crash) throw new Error("synthetic worker launch failure");
+        const child = spawn(command, args, options);
+        child.kill("SIGKILL");
+        return child;
+      }) as typeof childProcess.spawn;
+      syncBuiltinESMExports();
+      await assert.rejects(
+        scans[1].run(true),
+        crash ? /Codex Exec exited with/ : /synthetic worker launch failure/,
+      );
+      assert.ok(temporaryProfile);
+      await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
+      assert.equal(await readFile(pinned, "utf8"), originalProfile);
+    }
   } finally {
     childProcess.spawn = original;
     syncBuiltinESMExports();
