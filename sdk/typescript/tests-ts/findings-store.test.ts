@@ -81,6 +81,38 @@ test("command replies must match the request and contain complete findings", asy
   );
 });
 
+test("SQLite validates replies against the dispatched IDs and pagination", async () => {
+  const { store } = await fixture();
+  const entry = embedded(1);
+  const id = entry.finding.findingId;
+  const submitted = [entry];
+  const inserted = store.insert(submitted);
+  entry.finding.findingId = "different";
+  submitted.length = 0;
+  expect(await inserted).toEqual([id]);
+
+  const request = { ...page };
+  const listed = store.list(request);
+  request.offset++;
+  request.limit--;
+  expect(await listed).toMatchObject({
+    ...page,
+    findings: [{ findingId: id }],
+  });
+});
+
+test("acknowledgments use the serialized identity without evaluating it twice", async () => {
+  const { store } = await fixture();
+  const entry = embedded(1);
+  const id = entry.finding.findingId;
+  let reads = 0;
+  Object.defineProperty(entry.finding, "findingId", {
+    get: () => (++reads === 1 ? id : "changed"),
+  });
+  expect(await store.insert([entry])).toEqual([id]);
+  expect(reads).toBe(1);
+});
+
 function group(groupId: string, ...findingIds: string[]) {
   return { groupId, findingIds, createdAt: "now" };
 }
