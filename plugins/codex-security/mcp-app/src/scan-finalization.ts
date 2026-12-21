@@ -953,8 +953,7 @@ export async function finalizeScanCommand(args: string[]) {
     });
     if (stderr) process.stderr.write(stderr);
     if (contents) process.stdout.write(contents);
-    if (metadata)
-      process.stdout.write(canonicalManifestBytes(JSON.parse(metadata)));
+    if (metadata) process.stdout.write(canonicalManifestBytes(metadata));
     return;
   }
   const prepared = await prepareScanFinalization(scanDir, { schemaDirectory });

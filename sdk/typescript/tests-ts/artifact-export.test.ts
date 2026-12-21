@@ -742,6 +742,15 @@ describe("offline artifact export", () => {
         output: reference,
       });
       const bytes = await readFile(reference);
+      if (kind === "draft") {
+        const metadata = await runArtifactExport({
+          ...args,
+          output: reference,
+          includeMetadata: true,
+        });
+        expect(metadata).toBe(JSON.stringify({ ...expected, threatModel }));
+        expect(await readFile(reference)).toEqual(bytes);
+      }
       expect(await runArtifactExport(args)).toBe(bytes.toString("utf8"));
       if (process.platform === "linux") {
         const output = join(scanDir, "exports", "threatmodel.md");

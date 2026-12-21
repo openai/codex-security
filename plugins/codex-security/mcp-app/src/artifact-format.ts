@@ -1,3 +1,5 @@
+import type { JSONType } from "zod/v4";
+
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
   html: "findings.html",
@@ -12,7 +14,11 @@ export type ExportArtifactKind = "findings" | "threat-model";
 export interface ArtifactProjection {
   contents?: Buffer;
   stderr: string;
-  metadata?: string;
+  metadata?: {
+    path: string;
+    provenance: Record<string, JSONType>;
+    threatModel: Record<string, unknown>;
+  };
 }
 
 export interface ArtifactExportArguments {
