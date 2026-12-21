@@ -1,21 +1,12 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  realpath,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
-import { editJsonServer, editMcpConfig } from "./cli-mcp-config.js";
-import { assertUniqueJsonKeys } from "./json-keys.js";
+import { editMcpConfig } from "./cli-mcp-config.js";
 import { readUtf8File } from "./utf8.js";
-import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -82,38 +73,11 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
-function readSettings(path: string) {
-  return readUtf8File(path).catch(nullIfMissingFile);
-}
-
-async function ampSettings(
-  path: string,
-  cliName: string,
-  config: McpServerConfig,
-) {
-  const text = (await readSettings(path)) ?? "{}";
-  const settings: unknown = JSON.parse(text);
-  assertUniqueJsonKeys(text);
-  if (
-    !isRecord(settings) ||
-    (Object.hasOwn(settings, "amp.mcpServers") &&
-      !isRecord(settings["amp.mcpServers"]))
-  )
-    throw new Error(`Invalid Amp settings in ${path}.`);
-  return editJsonServer(
-    text,
-    ["amp.mcpServers", cliName],
-    config.url ? { url: config.url } : config,
-  );
-}
-
 async function checkProjectConfig(root: string, file: string) {
   if (!isWithin(root, file))
     throw new Error(`Project configuration must stay inside ${root}: ${file}`);
   for (let path = file; path !== root; path = dirname(path)) {
-    let entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    let entry = await lstat(path).catch(nullIfMissingFile);
     if (entry?.isSymbolicLink()) {
       const target = await realpath(path);
       if (!isWithin(root, target))
@@ -154,21 +118,17 @@ export async function registerMcp(
   const all = getAgentTypes();
   const targets = new Set<AgentType>();
   const ampDir = join(homedir(), ".config", "amp");
-  let amp = false;
   if (requested.length) {
     for (const target of requested) {
       const key = target.toLowerCase();
-      if (key === "amp") {
-        if (local) throw new Error("Amp supports only --scope user.");
-        amp = true;
-        continue;
-      }
+      if (local && key === "amp")
+        throw new Error("Amp supports only --scope user.");
       const type =
         all.find((type) => type === key) ??
         (Object.hasOwn(agentAliases, key) ? agentAliases[key] : undefined);
       if (!type)
         throw new Error(
-          `Unknown MCP agent: ${target}. Available agents: ${[...all, "amp"].join(", ")}.`,
+          `Unknown MCP agent: ${target}. Available agents: ${all.join(", ")}.`,
         );
       targets.add(type);
     }
@@ -185,6 +145,9 @@ export async function registerMcp(
       if (existsSync(dirname(agents.codex.configPath))) candidates.add("codex");
       else candidates.delete("codex");
     }
+    // Keep Amp user-only and detect it at the same path we write.
+    candidates.delete("amp");
+    if (!local && (options.all || existsSync(ampDir))) candidates.add("amp");
     for (const type of candidates) {
       if (
         (!local || agents[type].localConfigPath) &&
@@ -192,18 +155,15 @@ export async function registerMcp(
       )
         targets.add(type);
     }
-    amp = !local && (options.all === true || existsSync(ampDir));
-    if (!targets.size && !amp)
+    if (!targets.size)
       throw new Error(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
   }
-  // Prepare existing files before writing, including clients that share a file.
-  const staged = new Map<string, string>();
-  const edits = new Map<
-    AgentType,
-    { path: string; text: string; original: string | null }
-  >();
+  if (targets.delete("amp")) targets.add("amp");
+  // Validate existing files before writing. Clients may alias one path.
+  const edits = new Map<string, { original: string | null; text: string }>();
+  const delegated: AgentType[] = [];
   for (const type of targets) {
     const agent = agents[type];
     if (!agent.supportedTransports.includes(config.type ?? "stdio"))
@@ -215,60 +175,37 @@ export async function registerMcp(
         `${agent.displayName} does not support project registration.`,
       );
     const path =
-      agent.resolveConfigPath?.(agent, { local, cwd }) ??
-      (local ? join(cwd, agent.localConfigPath!) : agent.configPath);
+      type === "amp"
+        ? join(ampDir, "settings.json")
+        : (agent.resolveConfigPath?.(agent, { local, cwd }) ??
+          (local ? join(cwd, agent.localConfigPath!) : agent.configPath));
     if (local) await checkProjectConfig(cwd, path);
-    const resolved = await realpath(path).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return path;
-      },
+    const resolved = (await realpath(path).catch(nullIfMissingFile)) ?? path;
+    const pending = edits.get(resolved);
+    const original = pending
+      ? pending.original
+      : await readUtf8File(path).catch(nullIfMissingFile);
+    const text = editMcpConfig(
+      pending?.text ?? original,
+      agent,
+      cliName,
+      config,
+      local,
+      path,
     );
-    const original = staged.get(resolved) ?? (await readSettings(path));
-    if (type === "codex" || original !== null) {
-      const text = editMcpConfig(
-        original ?? "",
-        agent,
-        cliName,
-        config,
-        local,
-        path,
-      );
-      if (text !== undefined) {
-        staged.set(resolved, text);
-        edits.set(type, { path, text, original });
-      }
-    }
+    if (text === undefined) delegated.push(type);
+    else edits.set(resolved, { original, text });
   }
-  const ampPath = join(ampDir, "settings.json");
-  const settings = amp
-    ? await ampSettings(ampPath, cliName, config)
-    : undefined;
-  const installed = [];
-  for (const type of targets) {
-    const edit = edits.get(type);
-    if (edit) {
-      if (type === "fx") {
-        await chmod(dirname(edit.path), 0o700);
-        await chmod(edit.path, 0o600);
-      }
-      if (edit.original === null)
-        await mkdir(dirname(edit.path), { recursive: true });
-      if (edit.text !== edit.original)
-        await writeFile(edit.path, edit.text, { mode: 0o600 });
-      installed.push(agents[type].displayName);
-      continue;
-    }
+  for (const [path, { original, text }] of edits) {
+    if (original === null) await mkdir(dirname(path), { recursive: true });
+    if (original !== text) await writeFile(path, text, { mode: 0o600 });
+  }
+  for (const type of delegated) {
     const result = upsertServer(type, cliName, config, { local, cwd });
     if (!result.success)
       throw new Error(`${agents[type].displayName}: ${result.error}`);
-    installed.push(agents[type].displayName);
   }
-  if (settings !== undefined) {
-    await mkdir(ampDir, { recursive: true });
-    await writeFile(ampPath, settings, { mode: 0o600 });
-    installed.push("Amp");
-  }
+  const installed = [...targets].map((type) => agents[type].displayName);
   const command =
     options.command ??
     (config.url ||

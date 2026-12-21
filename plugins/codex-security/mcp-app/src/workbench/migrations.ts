@@ -28,7 +28,13 @@ export interface Migration {
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
-    version <= 72 || (version >= 81 && version <= 87) || version === 91,
+    version <= 72 ||
+    (version >= 81 && version <= 87) ||
+    version === 89 ||
+    version === 90 ||
+    version === 91 ||
+    version === 92 ||
+    version === 93,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -274,11 +280,19 @@ export function applyMigrations(
           (item.version === 84 && process.platform === "darwin"))
       ) {
         upgradeRepositoryGenerations(database);
+      } else if (item.version === 89 || item.version === 90) {
+        // Restore missing columns before the one-time backfill. Older
+        // clients also need the trigger to invalidate superseded evidence.
+        if (item.version === 89 || !applied.has(90))
+          repairSchema(database, item.version);
+        else applyRepairStatement(database, item.statements[1]);
       } else if (item.version === 91) {
         repairSchema(database, item.version);
         if (!applied.has(91) && process.platform === "darwin")
           upgradeMacVolumes(database);
-      } else if ([69, 70, 71, 81, 82, 83, 85, 86, 87].includes(item.version)) {
+      } else if (
+        [69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93].includes(item.version)
+      ) {
         // These migrations are additive. Keep partially recorded previews.
         repairSchema(database, item.version);
       } else if (applied.has(item.version)) {

@@ -8,7 +8,7 @@ import {
 } from "jsonc-parser";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as toml } from "smol-toml";
-import { isConfigTable, parseCodexSettings } from "./config.js";
+import { isTomlTable, parseCodexSettings } from "./config.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
 import { isRecord } from "./record.js";
 
@@ -23,13 +23,13 @@ function editToml(
   const read = (s: string) => parseToml(s, { integersAsBigInt: true });
   const expected = read(text);
   const bucket = expected[key];
-  if (bucket !== undefined && !isRecord(bucket))
+  if (bucket !== undefined && !isTomlTable(bucket))
     throw new Error(`Invalid ${key} table.`);
   const block = toml({ [key]: { [name]: entry } });
-  const table = read(block)[key] as Record<string, unknown>;
+  const table = read(block)[key]!;
   const exists = bucket !== undefined && Object.hasOwn(bucket, name);
-  if (isRecord(bucket)) Object.assign(bucket, table);
-  else expected[key] = read(block)[key]!;
+  if (bucket) Object.assign(bucket, table);
+  else expected[key] = table;
   const matches = (source: string) => {
     try {
       return isDeepStrictEqual(read(source), expected);
@@ -39,9 +39,12 @@ function editToml(
   };
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const append = (prefix: string) =>
-    (prefix ? prefix + eol : "") + block.replaceAll("\n", eol) + eol;
-  if (!exists && matches(append(text))) return append(text);
-  if (exists) {
+    (prefix && !prefix.endsWith("\n") ? prefix + eol : prefix) +
+    block.replaceAll("\n", eol);
+  if (!exists) {
+    const edited = append(text);
+    if (matches(edited)) return edited;
+  } else {
     // Recognize ordinary and quoted table headers with the TOML parser.
     // A header-like line inside a multiline value must never change other data.
     let drop = false;
@@ -89,10 +92,10 @@ function editCodexServer(
 ) {
   const settings = parseCodexSettings(text);
   const servers = settings["mcp_servers"] ?? {};
-  if (!isConfigTable(servers))
+  if (!isTomlTable(servers))
     throw new Error(`Invalid Codex MCP settings in ${path}.`);
   const previous = servers[name] ?? {};
-  if (!isConfigTable(previous) || !isRecord(launcher))
+  if (!isTomlTable(previous) || !isRecord(launcher))
     throw new Error(`Invalid Codex MCP server in ${path}.`);
   // Codex infers the transport and allows an empty argument list to be omitted.
   const transport = (server: Record<string, unknown>) => ({
@@ -119,7 +122,7 @@ function editCodexServer(
   return editToml(text, "mcp_servers", name, { ...retained, ...launcher });
 }
 
-export function editJsonServer(text: string, path: string[], entry: unknown) {
+function editJsonServer(text: string, path: string[], entry: unknown) {
   const edits = modify(text, path, entry, {
     formattingOptions: {
       insertSpaces: true,
@@ -130,69 +133,71 @@ export function editJsonServer(text: string, path: string[], entry: unknown) {
   return applyEdits(text, edits);
 }
 
+/** Return the staged contents, or defer clients with specialized writers to add-mcp. */
 export function editMcpConfig(
-  text: string,
+  text: string | null,
   agent: AgentConfig,
   name: string,
   config: McpServerConfig,
   local: boolean,
   path: string = agent.configPath,
 ): string | undefined {
+  if (text === null) {
+    if (agent.name !== "codex" && agent.name !== "amp") return;
+    text = agent.name === "amp" ? "{}" : "";
+  }
   const key = (local ? agent.localConfigKey : undefined) ?? agent.configKey;
-  const value = (configKey: string) =>
-    agent.transformConfig(name, config, { local, configKey });
-  if (agent.name === "codex")
-    return editCodexServer(text, path, name, value(key));
-  if (agent.format === "toml") return editToml(text, key, name, value(key));
+  const value = () =>
+    agent.transformConfig(name, config, { local, configKey: key });
+  if (agent.name === "codex") return editCodexServer(text, path, name, value());
+  if (agent.format === "toml") return editToml(text, key, name, value());
   if (agent.format !== "json") return;
-  if (agent.name === "opencode" && !stripComments(text).trim()) text += "\n{}";
+  const strict = agent.name === "amp" || agent.name === "github-copilot-cli";
+  const bom =
+    !strict && agent.name !== "opencode" && text.startsWith("\uFEFF")
+      ? "\uFEFF"
+      : "";
+  text = text.slice(bom.length);
   const errors: ParseError[] = [];
-  const settings: unknown = parse(text, errors, { allowTrailingComma: true });
+  const settings: unknown = parse(text, errors, {
+    allowEmptyContent: !strict,
+    disallowComments: strict,
+    allowTrailingComma: !strict,
+  });
+  const invalid = () =>
+    new Error(`Invalid ${agent.displayName} settings in ${path}.`);
+  if (!errors.length && settings === undefined) return;
+  if (errors.length || !isRecord(settings)) throw invalid();
+  assertUniqueJsonKeys(stripComments(text, " "));
+  const keys = key
+    .split(/(?<!\\)\./u)
+    .map((part) => part.replaceAll("\\.", "."));
+  let map = settings;
+  for (const part of keys) {
+    if (!Object.hasOwn(map, part)) break;
+    const next = map[part];
+    if (!isRecord(next)) throw invalid();
+    map = next;
+  }
+  // add-mcp enforces fx permissions and distinguishes native and legacy OpenCode layouts.
+  if (agent.name === "fx") return;
+  if (agent.name === "opencode") {
+    if (
+      isRecord(settings["mcp"]) &&
+      Object.hasOwn(settings["mcp"], "servers") &&
+      !isRecord(settings["mcp"]["servers"])
+    )
+      throw invalid();
+    return;
+  }
   if (
-    errors.length ||
-    !isRecord(settings) ||
-    (Object.hasOwn(settings, key) && !isRecord(settings[key]))
+    local &&
+    agent.name === "github-copilot-cli" &&
+    Object.hasOwn(settings, "servers")
   )
     throw new Error(
-      `Invalid ${agent.displayName} configuration. Expected an object with a valid ${key} map.`,
+      `Move VS Code servers to mcpServers before updating ${path}.`,
     );
-  assertUniqueJsonKeys(stripComments(text, " "));
-  if (agent.name === "github-copilot-cli") {
-    JSON.parse(text); // Copilot CLI requires strict JSON.
-    if (local && Object.hasOwn(settings, "servers"))
-      throw new Error(
-        `Move VS Code servers to mcpServers before updating ${path}.`,
-      );
-  }
-  // OpenCode distinguishes native and legacy server maps.
-  if (
-    agent.name === "opencode" &&
-    isRecord(settings["mcp"]) &&
-    "servers" in settings["mcp"]
-  ) {
-    if (!isRecord(settings["mcp"]["servers"]))
-      throw new Error(`Invalid OpenCode MCP servers in ${path}.`);
-    const mcp = settings["mcp"];
-    const servers = mcp["servers"] as Record<string, unknown>;
-    // A legacy server can itself be named "servers".
-    const isServer = (v: unknown) =>
-      isRecord(v) &&
-      (typeof v["type"] === "string" ||
-        typeof v["url"] === "string" ||
-        typeof v["command"] === "string" ||
-        Array.isArray(v["command"]) ||
-        typeof v["enabled"] === "boolean" ||
-        typeof v["disabled"] === "boolean");
-    if (
-      !isServer(servers) &&
-      (Object.hasOwn(servers, name) || !Object.values(mcp).some(isServer))
-    )
-      return editJsonServer(
-        text,
-        ["mcp", "servers", name],
-        value("mcp.servers"),
-      );
-  }
   if (
     local &&
     (agent.name === "github-copilot-cli" || agent.name === "claude-code") &&
@@ -209,5 +214,5 @@ export function editMcpConfig(
     throw new Error(
       `Move the existing server map under mcpServers before updating ${path}.`,
     );
-  return editJsonServer(text, [key, name], value(key));
+  return bom + editJsonServer(text, [...keys, name], value());
 }

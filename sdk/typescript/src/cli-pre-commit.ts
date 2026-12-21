@@ -2,6 +2,7 @@ import { runCli } from "./cli.js";
 import { errorMessage } from "./errors.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import { gitOutput } from "./targets.js";
+import { CLI_NAME } from "./version.js";
 
 // Working-tree inventories read files from disk. A scan of the checkout
 // cannot vouch for a different version staged at the same path.
@@ -43,7 +44,7 @@ try {
   process.exitCode = await runCli();
 } catch (error) {
   process.stderr.write(
-    `codex-security: ${escapeTerminalText(errorMessage(error), true)}\n`,
+    `${CLI_NAME}: ${escapeTerminalText(errorMessage(error), true)}\n`,
   );
   process.exitCode = 2;
 }

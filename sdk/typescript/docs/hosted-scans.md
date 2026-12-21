@@ -248,6 +248,21 @@ Preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls.
 A subagent can write only to a scan already assigned to it. Have the parent
 save the final draft for its own scan.
 
+For Standard repository and path scans, the draft tool returns `complete`
+for the draft saved by that call after merging prior work. A `draft_written`
+receipt can describe a progress save. The MCP server processes draft writes
+for the same scan in arrival order. Use one writer per scan. Servers
+sharing a workbench serialize Standard parent saves after authorization.
+Across servers a final save can still reach validation first. Wait for a
+checkpoint's receipt before resolving a task it introduces.
+
+Before ending the turn, wait for all calls to finish and check both
+`scan-manifest.json` and `findings.json`. A later save can reopen the
+draft. If `scan.complete` is explicitly false, finish the
+outstanding review and save an updated final draft in the same turn. A final
+manifest can omit the flag. Leave blocked reviews incomplete. The CLI cannot
+request another turn after the executor returns.
+
 Before using the bundled diff review tools, the host must bind `scanId` to
 the executor's thread. On Linux, run
 `scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`

@@ -1,3 +1,4 @@
+import { parse as parseJsonc } from "jsonc-parser";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   link,
@@ -260,6 +261,7 @@ describe("integration command dispatch", () => {
     await using temp = await scopedTemporaryDirectory("cli-project-clients-");
     const { home, project, run } = await isolatedCli(temp.path, {
       PATH: join(temp.path, "no-executables"),
+      XDG_CONFIG_HOME: join(temp.path, "home", ".config"),
       npm_config_user_agent: "pnpm/11",
       npm_execpath: join(temp.path, "unavailable-pnpm.cjs"),
     });
@@ -306,6 +308,8 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+    const detected = await run("mcp", "add", "--json");
+    expect(JSON.parse(detected.stdout).agents).toEqual(["Amp"]);
   });
 
   test("refreshes a user registration and starts the same CLI in another directory", async () => {
@@ -361,8 +365,10 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
       "--json",
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).agents).toContain("Cursor");
-    expect(JSON.parse(result.stdout).agents.length).toBeGreaterThan(1);
+    const { agents } = JSON.parse(result.stdout);
+    expect(agents).toContain("Cursor");
+    expect(agents).not.toContain("Amp");
+    expect(agents.length).toBeGreaterThan(1);
     expect(await readdir(home)).toEqual([]);
   });
 
@@ -684,7 +690,7 @@ test("OpenCode keeps JSONC comments and exact neighboring numbers", async () => 
     expect(result.status, result.stderr).toBe(0);
     const text = await readFile(path, "utf8");
     expect(text).toContain("// keep");
-    const mcp = JSON.parse(text.slice(text.indexOf("{"))).mcp;
+    const mcp = parseJsonc(text).mcp;
     expect((body ? mcp.servers : mcp)["codex-security"]).toBeDefined();
     if (body) expect(text).toContain("9007199254740993");
   }
@@ -717,22 +723,17 @@ test("registration rejects malformed project config before updating any client",
 test("registration preserves unrelated TOML and JSONC entries on first install and refresh", async () => {
   const { agents } = await import("add-mcp");
   const { editMcpConfig } = await import("../src/cli-mcp-config.js");
-  const edited = editMcpConfig(
-    '{"theme":{"type":"dark"}}',
-    agents.cursor,
-    "test",
-    { command: "test", args: [] },
-    true,
-  );
-  expect(JSON.parse(edited!)).toHaveProperty("theme.type", "dark");
+  const edit = (agent: typeof agents.cursor, text: string, command = "test") =>
+    editMcpConfig(text, agent, "codex-security", { command, args: [] }, true)!;
+  const edited = edit(agents.cursor, '\uFEFF{"theme":{"type":"dark"}}');
+  expect(edited.startsWith("\uFEFF")).toBe(true);
+  expect(JSON.parse(edited.slice(1))).toHaveProperty("theme.type", "dark");
+  expect(() => edit(agents.opencode, "/* incomplete")).toThrow();
+  const nested = edit(agents.openclaw, '{"mcp":{"servers":{}}}');
+  expect(JSON.parse(nested)).toHaveProperty("mcp.servers.codex-security");
+  expect(() => edit(agents.openclaw, '{"mcp":{"servers":null}}')).toThrow();
   expect(() =>
-    editMcpConfig(
-      '{"legacy":{"command":"keep"}}',
-      agents["claude-code"],
-      "test",
-      { command: "test", args: [] },
-      true,
-    ),
+    edit(agents["claude-code"], '{"legacy":{"command":"keep"}}'),
   ).toThrow("Move the existing server map under mcpServers");
   const number = "9007199254740993";
   for (const [agent, original] of [
@@ -749,9 +750,11 @@ test("registration preserves unrelated TOML and JSONC entries on first install a
       `{"mcpServers":{ // keep me\n "other":{"command":"safe","big":${number}}}}`,
     ],
   ] as const) {
-    const edit = (s: string, command: string) =>
-      editMcpConfig(s, agent, "codex-security", { command, args: [] }, true)!;
-    const updated = edit(edit(original, "first-launcher"), "second-launcher");
+    const updated = edit(
+      agent,
+      edit(agent, original, "first-launcher"),
+      "second-launcher",
+    );
     expect(updated).toContain(number);
     expect(updated).toContain("keep me");
     expect(updated).toContain("safe");
