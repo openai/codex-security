@@ -500,7 +500,7 @@ describe("multiscan", () => {
     pid: process.pid,
     hostname: hostname(),
     processStartedAt: performance.timeOrigin,
-    ownerId: "previous",
+    ownerId: 'previous: "owner"',
   };
   test.each([
     ["incomplete", undefined],
@@ -532,6 +532,32 @@ describe("multiscan", () => {
       ).toEqual([]);
     },
   );
+
+  test.each([
+    ["legacy", `{"pid":${process.pid},"pid":${deadPid}}`],
+    [
+      "legacy with escaped PID",
+      `{"pid":${process.pid},"p\\u0069d":${deadPid}}`,
+    ],
+    [
+      "modern",
+      JSON.stringify({ ...oldOwner, pid: deadPid }).replace(
+        "{",
+        '{"ownerId":"first",',
+      ),
+    ],
+  ] as const)("preserves duplicate owner keys (%s)", async (kind, owner) => {
+    const { paths } = await repositoryFixture("ambiguous");
+    const lock = join(paths.output, ".lock");
+    await mkdir(lock, { recursive: true, mode: 0o700 });
+    const path = join(lock, "owner.json");
+    await writeFile(path, owner);
+    if (kind === "modern") await expire(path);
+    await expect(
+      runMultiscan(options(paths, client(completeRun))),
+    ).rejects.toThrow("unrecognized multiscan lock");
+    expect(await readFile(path)).toEqual(Buffer.from(owner));
+  });
 
   test("never reclaims a linked lock or unrelated lock contents", async () => {
     const { paths } = await repositoryFixture("unrelated");
