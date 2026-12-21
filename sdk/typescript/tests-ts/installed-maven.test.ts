@@ -31,20 +31,12 @@ async function readArchive(name: string, bytes: Uint8Array) {
   return pins;
 }
 
-test("reads continued Maven properties without treating their contents as new keys", async () => {
+test("reads continued coordinates without treating wrapped values as new keys", async () => {
   const bytes = Buffer.from(
-    "groupId=org.example\r\nartifactId=co\\\r\n  dec\r\nversion=1.2.3.Final\r\nnote=continued\\\r\n  version=9.0\r\n",
-  );
-  expect(await mavenPackages(descriptor, bytes, signal)).toEqual([codec]);
-  const separate = Buffer.from(
-    "# comment\\\ngroupId=org.example\nnote=two\\\\\nartifactId=codec\nversion=1.2.3.Final",
-  );
-  expect(await mavenPackages(descriptor, separate, signal)).toEqual([codec]);
-});
-
-test("finishes continued Maven coordinates at end of file", async () => {
-  const bytes = Buffer.from(
-    "groupId=org.example\nartifactId=codec\nversion=1.\\\n  2.\\\n  3.Final\\",
+    "# comment\\\ngroupId=org.example\n" +
+      "note=two\\\\\nartifactId=co\\\r\n  dec\n" +
+      "note=continued\\\n  artifactId=wrong\n" +
+      "version=1.2.\\\n  3.Final\\",
   );
   expect(await mavenPackages(descriptor, bytes, signal)).toEqual([codec]);
 });
