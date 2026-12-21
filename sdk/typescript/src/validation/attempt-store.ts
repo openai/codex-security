@@ -2,8 +2,7 @@ import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodexSecurityError } from "../errors.js";
-import { encode } from "./record-hash.js";
-export { dependencyRecordHash } from "./record-hash.js";
+import { dependencyRecordHash as recordHash, encode } from "./record-hash.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite.js";
 import type { z } from "zod";
@@ -79,6 +78,10 @@ function decode(
 
 type SyncCallback<T> = (() => T) &
   ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
+
+export function dependencyRecordHash(value: unknown): string {
+  return recordHash(value);
+}
 
 export interface StoredClaim<T> {
   id: string;

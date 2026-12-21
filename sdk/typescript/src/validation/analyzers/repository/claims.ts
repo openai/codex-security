@@ -29,11 +29,11 @@ import {
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import { isMap, isScalar, parseDocument, visit } from "yaml";
-import type {
+import {
   DependencyAttemptStore,
-  StoredClaim,
+  dependencyRecordHash,
+  type StoredClaim,
 } from "../../attempt-store.js";
-import { dependencyRecordHash } from "../../record-hash.js";
 import {
   dependencyFindingDetailsShape,
   repositoryUseProofSchema,
