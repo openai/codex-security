@@ -1896,7 +1896,7 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   const { semgrepPlatformScope, ...normalized } =
     normalizeSemgrepPlatformFindings(report, {}, "cloud");
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!, {
+  Object.assign(sarif.runs[0], {
     versionControlProvenance: [{ repositoryUri: url, branch: "other" }],
   });
   const findings = normalized.findings.concat(
@@ -1977,7 +1977,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   ).toBeUndefined();
   const other = "https://scm.example.test/Other/Project";
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, { versionControlProvenance: [{ repositoryUri: other }] });
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
@@ -6220,8 +6220,7 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
-  const input = opengrepJson();
-  input.results = [];
+  const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
   await expect(
     f.prepareFile({
@@ -6229,7 +6228,7 @@ test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading"
       provider: "opengrep",
       sourceRepositoryUrl: "https://github.com/example/project",
     }),
-  ).rejects.toThrow(input.errors[0]!.message);
+  ).rejects.toThrow(input.errors[0].message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6293,11 +6292,12 @@ test("Semgrep native percent paths retain CE records through JSON-to-SARIF publi
 });
 
 test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input: any = semgrepSarif();
-  const run = input.runs[0];
+  const input = semgrepSarif();
+  const run = Object.assign(input.runs[0], {
+    originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
+  });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  run.originalUriBaseIds = { ROOT: { uri: "file:///outside/" } };
   const f = await fixture(input);
   const settings = {
     ...options,

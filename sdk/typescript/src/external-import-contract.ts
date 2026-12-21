@@ -4,12 +4,10 @@ import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
   ExternalFindingEvidence,
+  ExternalFindingContracts,
   FindingImportRequest,
-  FindingImportReceipt,
-  ImportRepositoryPage,
-  SourceReportPage,
-  SourceReport,
 } from "./external-import-models.js";
+import { isRecord } from "./record.js";
 
 const ajv = new Ajv2020({
   strict: false,
@@ -128,8 +126,7 @@ function materializeDetailDefaults(
   fieldSchema: ModelSchema,
   target: ExternalImportTarget,
 ): void {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    return;
+  if (!isRecord(value)) return;
   const reference =
     fieldSchema.$ref ?? fieldSchema.anyOf?.find((branch) => branch.$ref)?.$ref;
   if (!reference) return;
@@ -148,90 +145,77 @@ function materializeDetailDefaults(
   for (const [field, childSchema] of Object.entries(
     definition.properties ?? {},
   ))
-    materializeDetailDefaults(
-      (value as Record<string, unknown>)[field],
-      childSchema,
-      target,
-    );
+    materializeDetailDefaults(value[field], childSchema, target);
 }
 
 function normalizeEvidenceDetails(
-  value: unknown,
+  fields: unknown,
   target: ExternalImportTarget,
 ): void {
-  if (value !== null && typeof value === "object") {
-    const fields = value as Record<string, unknown>;
-    // Cloud omits these optional fields when null.
-    if (Array.isArray(fields["packages"]))
-      for (const value of fields["packages"]) {
-        if (
-          value &&
-          typeof value === "object" &&
-          value["vulnerable_version_range"] === null
-        )
-          delete value["vulnerable_version_range"];
-      }
-    if (fields["details"] === null) delete fields["details"];
-    else {
-      const details = fields["details"];
-      if (details && typeof details === "object" && !Array.isArray(details))
-        for (const field of ["repository", "advisory"])
-          if ((details as Record<string, unknown>)[field] === null)
-            delete (details as Record<string, unknown>)[field];
-      materializeDetailDefaults(
-        fields["details"],
-        schema.$defs.ImportedFindingEvidence.properties.details,
-        target,
-      );
+  if (!isRecord(fields)) return;
+  // Cloud omits these optional fields when null.
+  if (Array.isArray(fields["packages"]))
+    for (const value of fields["packages"]) {
+      if (isRecord(value) && value["vulnerable_version_range"] === null)
+        delete value["vulnerable_version_range"];
     }
-  }
+  const details = fields["details"];
+  if (details === null) delete fields["details"];
+  if (!isRecord(details)) return;
+  for (const field of ["repository", "advisory"])
+    if (details[field] === null) delete details[field];
+  materializeDetailDefaults(
+    details,
+    schema.$defs.ImportedFindingEvidence.properties.details,
+    target,
+  );
 }
 
-function validator<T>(
-  name: keyof typeof schema.$defs,
+// The generated contract keys select both the schema reference and its return type.
+type ImportModels = ExternalFindingContracts & {
+  evidence: ExternalFindingEvidence;
+};
+const importModels = {
+  ...schema.properties,
+  evidence: schema.$defs.FindingImportItem.properties.evidence,
+};
+
+function validator<K extends keyof ImportModels>(
+  model: K,
   target: ExternalImportTarget = "cloud",
 ) {
+  type T = ImportModels[K];
+  const { $ref } = importModels[model];
   let check: ValidateFunction<T> | undefined;
   return (input: unknown): T => {
     check ??= ajv.compile<T>({
       $defs: (target === "local" ? localSchema : schema).$defs,
-      $ref: `#/$defs/${name}`,
+      $ref,
     });
-    if (name === "ImportedFindingEvidence")
-      normalizeEvidenceDetails(input, target);
+    if (model === "evidence") normalizeEvidenceDetails(input, target);
     else if (input && typeof input === "object") {
-      if (name === "SourceReport" && "evidence" in input)
+      if (model === "source_report" && "evidence" in input)
         normalizeEvidenceDetails(input.evidence, target);
-      if (
-        name === "FindingImportRequest" &&
-        "items" in input &&
-        Array.isArray(input.items)
-      )
+      if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
           normalizeEvidenceDetails(item?.evidence, target);
     }
     if (!check(input))
-      throw new Error(`${name}: ${ajv.errorsText(check.errors)}`);
+      throw new Error(
+        `${$ref.split("/").at(-1)}: ${ajv.errorsText(check.errors)}`,
+      );
     validateModelStrings(input, target);
     return input;
   };
 }
 
-const evidence = validator<ExternalFindingEvidence>("ImportedFindingEvidence");
-const localEvidence = validator<ExternalFindingEvidence>(
-  "ImportedFindingEvidence",
-  "local",
-);
-const request = validator<FindingImportRequest>("FindingImportRequest");
-export const validateImportReceipt = validator<FindingImportReceipt>(
-  "FindingImportReceipt",
-);
-export const validateRepositories = validator<ImportRepositoryPage>(
-  "ImportRepositoryPage",
-);
-export const validateSourceReports =
-  validator<SourceReportPage>("SourceReportPage");
-export const validateSourceReport = validator<SourceReport>("SourceReport");
+const evidence = validator("evidence");
+const localEvidence = validator("evidence", "local");
+const request = validator("request");
+export const validateImportReceipt = validator("receipt");
+export const validateRepositories = validator("repositories");
+export const validateSourceReports = validator("source_reports");
+export const validateSourceReport = validator("source_report");
 
 // Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
 export function canonicalNumber(token: string, fixedDigits = 21): string {

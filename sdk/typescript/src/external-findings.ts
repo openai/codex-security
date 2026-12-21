@@ -40,6 +40,15 @@ export interface ExternalFindings {
   }[];
 }
 
+/** Reader totals retained by both local import and Cloud publication results. */
+export interface ExternalImportSummary extends Pick<
+  ExternalFindings,
+  "read" | "excluded"
+> {
+  ready: number;
+  report?: ExternalFindings["report"];
+}
+
 export function requireIdentity(
   value: unknown,
   field: string,

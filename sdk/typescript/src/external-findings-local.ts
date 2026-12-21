@@ -38,6 +38,7 @@ import {
   snapshotNormalizedFindings,
   snapshotSourceRepositories,
   type ExternalFindings,
+  type ExternalImportSummary,
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import {
@@ -213,14 +214,10 @@ export interface LocalExternalImportPreview extends ExternalFindings {
   };
 }
 
-export interface LocalExternalImportResult {
+export interface LocalExternalImportResult extends ExternalImportSummary {
   /** Present when the import saved a nonempty selection, including unchanged rows. */
   importId?: string;
   repository: string;
-  read: number;
-  report?: ExternalFindings["report"];
-  ready: number;
-  excluded: ExternalFindings["excluded"];
   findings: StoredExternalFinding[];
   counts: { created: number; updated: number; unchanged: number };
 }

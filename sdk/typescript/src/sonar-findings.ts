@@ -356,7 +356,7 @@ export function normalizeSonarFindings(
     ...scope,
     repositoryUrl: repository,
   };
-  return normalizeScannerFindings(
+  const result = normalizeScannerFindings(
     rows,
     ({ issue, page }, id) => {
       const component = requiredText(
@@ -419,8 +419,8 @@ export function normalizeSonarFindings(
     },
     ({ issue }) => requiredText(issue["key"], "Sonar issue key"),
     target,
-    { report: context },
-  ) as ExternalFindings & { report: typeof context };
+  );
+  return Object.assign(result, { report: context });
 }
 
 export const readSonarFindings = scannerJsonReader(normalizeSonarFindings);
