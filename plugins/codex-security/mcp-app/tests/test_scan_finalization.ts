@@ -508,13 +508,14 @@ test("stopped scans retain valid evidence and remove ambiguous or unsafe referen
   const { directory } = await fixture(t);
   const legacy = { id: "legacy", code: "read_legacy()" };
   const duplicate = { ...sourceEvidence, id: "ambiguous" };
-  const refs = ["outside", "legacy", {}, "ambiguous", "source"];
+  const refs = ["malformed", "outside", "legacy", {}, "ambiguous", "source"];
   await draftFindings(directory, [
     {
       ...finding("example", "src/request.ts"),
       codeEvidence: [
         sourceEvidence,
         { id: "legacy" },
+        { ...sourceEvidence, id: "malformed", path: 42 },
         { ...sourceEvidence, id: "outside", path: "../escape" },
         duplicate,
         { ...duplicate, startLine: 99 },
