@@ -4936,6 +4936,79 @@ test("publication requires an affirmative confirmation to write findings", async
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
 });
 
+test.each(["repository", "private"])(
+  "a prepared %s publication keeps its account and selection through a retry",
+  async (transport) => {
+    const { f, deps, inbox } = await privateUploadFixture([], "wiz");
+    if (transport === "repository") {
+      delete f.state.catalogHeaders[privateProvidersHeader];
+      f.state.brokenReadback = true;
+    }
+    const input = {
+      read: 2,
+      findings: [localFinding()],
+      excluded: [
+        { position: 2, source_finding_id: null, reason: "Unsupported row" },
+      ],
+      report: { scanner: "example" },
+    };
+    const credentials = {
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    };
+    const prepared = await prepareNormalizedExternalPublication(
+      input,
+      options,
+      {
+        ...deps,
+        credentials: async () => credentials,
+        onProgress({ phase }) {
+          if (phase === "uploading") {
+            credentials.account_id = "another-account";
+            credentials.access_token = "another-token";
+          }
+        },
+      },
+    );
+    expect(prepared.preview.accountId).toBe(f.state.accountId);
+    const failure = await publicationFailure(prepared);
+    expect(failure.message).toContain(
+      transport === "repository"
+        ? "Readback unavailable"
+        : "Interrupted private upload",
+    );
+    failure.result.excluded.length = 0;
+    failure.result.report!["scanner"] = "changed";
+    f.state.brokenReadback = false;
+    inbox.recoverUpload = true;
+    expect(await prepared.publish()).toMatchObject({
+      status: "partial",
+      excluded: input.excluded,
+      report: input.report,
+    });
+  },
+);
+
+test("invalid supplied credentials fail before discovery without reflecting their contents", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        ...deps,
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: " ",
+        }),
+      },
+    ),
+  ).rejects.toMatchObject({
+    message: "Cloud publication requires an access token and account ID.",
+  });
+  expect(deps.fetch).not.toHaveBeenCalled();
+});
+
 test("normalized SDK publication preserves caller evidence and exclusion accounting", async () => {
   const f = await fixture();
   const input = {
