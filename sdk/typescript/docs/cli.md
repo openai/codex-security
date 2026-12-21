@@ -48,6 +48,7 @@ including file names that begin with a dash.
 - [Scan with leads](lead-scans.md) (advanced).
 - [Draft a security policy](#generate-a-security-policy) or
   [export a saved threat model](#export-a-threat-model).
+- [Optimize a container image](#optimize-a-container-image) and test a replacement with Docker.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
 
@@ -4214,11 +4215,11 @@ namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
 
-## Experimental container migration
+## Optimize a container image
 
-Run `codex-security optimize-container --experimental --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
+Run `codex-security optimize-container --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
 
-To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --experimental --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --experimental --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running. The opt-in is per invocation and provides no access control.
+To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running.
 
 The service and dev shell must run with matching non-root numeric user and primary group IDs.
 
