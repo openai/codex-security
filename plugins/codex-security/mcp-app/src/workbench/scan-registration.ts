@@ -283,7 +283,6 @@ function register(
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
-  const standard = kind === "scan" && mode === "standard";
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
