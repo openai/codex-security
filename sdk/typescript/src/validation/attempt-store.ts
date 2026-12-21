@@ -1,14 +1,13 @@
 import {
   storedClaimSchema,
+  type Claim,
   type LedgerEntry,
 } from "./analyzers/repository/claim-schemas.js";
-import type { Claim } from "./analyzers/repository/claims.js";
 import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodexSecurityError } from "../errors.js";
-import { encode } from "./record-hash.js";
-export { dependencyRecordHash } from "./record-hash.js";
+import { dependencyRecordHash as recordHash, encode } from "./record-hash.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite.js";
 
@@ -19,11 +18,8 @@ type Row = Record<string, string | number>;
 type SyncCallback<T> = (() => T) &
   ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
-export interface StoredClaim<T> {
-  id: string;
-  revision: number;
-  hash: string;
-  value: T;
+export function dependencyRecordHash(value: unknown): string {
+  return recordHash(value);
 }
 
 function readClaim(row: Row): LedgerEntry {

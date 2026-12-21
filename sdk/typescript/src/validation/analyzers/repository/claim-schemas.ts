@@ -195,5 +195,8 @@ export const storedClaimSchema = dependencyPremiseRefSchema
     return id.startsWith("premise:") === (value.kind === "premise");
   });
 export type LedgerEntry = z.infer<typeof storedClaimSchema>;
+export type Claim = LedgerEntry & {
+  value: Exclude<LedgerEntry["value"], { kind: "note" }>;
+};
 export type VerifiedUse = z.infer<typeof verifiedUse>;
 export type VerifiedDisposition = z.infer<typeof verifiedDisposition>;

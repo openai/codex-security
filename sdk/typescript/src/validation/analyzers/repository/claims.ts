@@ -28,17 +28,14 @@ import {
   proposedDisposition,
   type VerifiedUse,
   type VerifiedDisposition,
-  type LedgerEntry,
+  type Claim,
 } from "./claim-schemas.js";
-export type { VerifiedUse, VerifiedDisposition } from "./claim-schemas.js";
+export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import { isMap, isScalar, parseDocument, visit } from "yaml";
-import {
-  DependencyAttemptStore,
-  dependencyRecordHash,
-  type StoredClaim,
-} from "../../attempt-store.js";
+import type { DependencyAttemptStore } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import {
   type DependencyReviewReference,
   assertDependencyUseProofCitations,
@@ -796,9 +793,6 @@ export async function validateDraftFinding(
   };
 }
 
-export type Claim = StoredClaim<
-  Exclude<LedgerEntry["value"], { kind: "note" }>
->;
 export class DependencyReviewRejection extends CodexSecurityError {}
 
 function findingSelectionProblem({ id, value }: Claim, decision: Decision) {
