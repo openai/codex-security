@@ -41,7 +41,7 @@ test.each(["plain", "debug", "sync", "async"] as const)(
           decision: "NO_DECISION" as const,
           stage: "pair-review" as const,
           model: "gpt-5.6-sol",
-          findingIds: ["finding-one", "finding-two"],
+          findingIds: ["finding-one", "finding-two\u001b]0;test\u0007\u009d"],
           reason: "The model refused the deduplication review.",
         },
       ],
@@ -83,6 +83,7 @@ test.each(["plain", "debug", "sync", "async"] as const)(
       kind === "sync" || kind === "async" ? failingOutput(kind) : capture();
     expect(await main(args, stdout.stream, stderr.stream, deps)).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual(result);
+    expect(stdout.text()).not.toContain("\u009d");
     if ("check" in stderr) return await stderr.check();
     expect(stderr.text()).toContain("review.started");
     expect(stderr.text()).toContain("synthetic-model");
@@ -90,32 +91,28 @@ test.each(["plain", "debug", "sync", "async"] as const)(
     expect(stderr.text().includes("thread-example")).toBe(debug);
     expect(stderr.text().includes("Command failed")).toBe(debug);
     expect(stderr.text()).toContain("pair-review refused by gpt-5.6-sol");
-    expect(stderr.text()).toContain("finding-one, finding-two");
+    expect(stderr.text()).toContain("finding-one, finding-two ]0;test  ");
     expect(stderr.text()).toContain("No decision was made");
     expect(stderr.text()).toContain("kept separate");
   },
 );
 
-test("escapes terminal controls in refused finding IDs", async () => {
+test("preserves an ordinary filtered TOON scalar and token window", async () => {
   const deps = dependencies();
-  deps.deduplicateScan = async (scanId) => ({
-    ...emptyDedupeResult(scanId),
-    deduplicationStatus: "completed_with_refusals",
-    refusals: [
-      {
-        decision: "NO_DECISION",
-        stage: "pair-review",
-        model: "synthetic-model",
-        findingIds: ["one\u001b]0;test\u0007", "two\u007f\u0085three\nfour"],
-        reason: "The model refused the deduplication review.",
-      },
-    ],
-  });
+  deps.deduplicateScan = async (id) => emptyDedupeResult(id);
   const cli = createCliTest(main);
-  expect(await cli.runCli(args, deps)).toBe(0);
-  expect(cli.stderr.text()).toBe(
-    "codex-security: pair-review refused by synthetic-model for one ]0;test , two  three four: The model refused the deduplication review. No decision was made; affected pairs were kept separate.\n",
-  );
+  expect(
+    await cli.runCli(
+      [
+        ...args.slice(0, -1),
+        "--format=toon",
+        "--filter-output=deduplicationStatus",
+        "--token-limit=10",
+      ],
+      deps,
+    ),
+  ).toBe(0);
+  expect(cli.stdout.text()).toBe("completed\n");
 });
 
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {

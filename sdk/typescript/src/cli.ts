@@ -6898,7 +6898,9 @@ export async function main(
             for (const refusal of result.refusals ?? []) {
               try {
                 errorOutput.write(
-                  `codex-security: ${refusal.stage} refused by ${refusal.model} for ${diagnosticValue(refusal.findingIds.join(", "))}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
+                  diagnosticValue(
+                    `codex-security: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.`,
+                  ) + "\n",
                 );
               } catch {
                 // Optional diagnostics must not discard the completed result.
@@ -9497,9 +9499,6 @@ export async function main(
         "findings imported",
         "findings false-positive",
         "publish scan",
-        "suggest-owners",
-        "classify-severity",
-        "dedupe",
       ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
@@ -9864,6 +9863,12 @@ export async function main(
           !!reportFormat,
         );
     }
+    // Keep Incur's existing filters and token windows for these commands.
+    if (
+      !inspection &&
+      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
+    )
+      response = escapeReportOutput(response, formats.at(-1));
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {

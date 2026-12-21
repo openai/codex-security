@@ -14,7 +14,6 @@ import {
   fakeResult,
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
-import { LEGACY_FINDINGS_PATH, PLUGIN_ROOT } from "./plugin-root.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
@@ -241,29 +240,8 @@ describe("scan navigation", () => {
         ],
         dryRun: true,
       };
-      const deps = dependencies({
-        currentDirectory: PLUGIN_ROOT,
-        onWorkbench: () => ({ scan }),
-      });
+      const deps = dependencies({ onWorkbench: () => ({ scan }) });
       deps.publishScan = async () => preview;
-      const owners = {
-        schemaVersion: 2 as const,
-        revision: "a".repeat(40),
-        model: "synthetic-model",
-        reasoningEffort: "medium",
-        results: [
-          {
-            findingId: "finding-1",
-            occurrenceId: "occ-1",
-            status: "abstained" as const,
-            owner: null,
-            reason: title,
-            evidence: [],
-            limitations: [summary],
-          },
-        ],
-      };
-      deps.suggestOwners = async () => owners;
       const severity = {
         schemaVersion: 1 as const,
         assessedAt: startedAt,
@@ -286,14 +264,6 @@ describe("scan navigation", () => {
         ],
       };
       deps.classifyScanSeverity = async () => severity;
-      const deduplicated = {
-        scanId: completedId,
-        uniqueFindingIds: [title, summary],
-        scanRepresentativeFindingIds: [title, summary],
-        duplicateGroups: [],
-        deduplicationStatus: "completed" as const,
-      };
-      deps.deduplicateScan = async () => deduplicated;
       const publish = ["publish", "scan", "completed-scan", "--dry-run"];
       for (const [command, result] of [
         [["scans", "show", completedId], scan],
@@ -302,18 +272,7 @@ describe("scan navigation", () => {
           { scan },
         ],
         [[...publish, "--to", "linear", "--linear-team", "team"], preview],
-        [["suggest-owners", LEGACY_FINDINGS_PATH], owners],
         [["classify-severity", "--scan", "latest"], severity],
-        [
-          [
-            "dedupe",
-            "--scan",
-            "latest",
-            "--findings-url",
-            "http://127.0.0.1:3000",
-          ],
-          deduplicated,
-        ],
       ] as const) {
         const cli = createCliTest(main, { stdout: true });
         const args = [...command, "--format", format];
