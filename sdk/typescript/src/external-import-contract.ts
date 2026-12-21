@@ -15,7 +15,7 @@ const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
 
 export function scannerImportMediaType(provider: Provider) {
-  return provider === "crowdstrike"
+  return provider === "crowdstrike" || provider === "tenable"
     ? SCANNER_IMPORT_MEDIA_TYPE
     : "application/json";
 }
