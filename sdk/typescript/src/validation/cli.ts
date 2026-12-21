@@ -328,6 +328,15 @@ export async function runInvestigation(
             runAgent,
           });
         }
+        // Analyzers run in configured order, so check evidence servers before any launch.
+        if (enabled.includes("repository") && check?.evidence_sources?.length) {
+          const { selectDependencyEvidenceServers } =
+            await import("./evidence-sources.js");
+          selectDependencyEvidenceServers(
+            check.evidence_sources,
+            project?.input.codex?.["mcp_servers"],
+          );
+        }
         const endpoints = endpointScope(options);
         const plans: PreparedAnalyzer[] = [];
         const skipped: AnalyzerName[] = [];
