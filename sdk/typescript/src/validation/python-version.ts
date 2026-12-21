@@ -53,19 +53,14 @@ function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compareRelease(a: Version, b: Version) {
+function compare(a: Version, b: Version) {
   if (a.epoch !== b.epoch) return order(a.epoch, b.epoch);
   for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
     const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
     if (diff) return diff;
   }
-  return 0;
-}
-
-function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
-    compareRelease(a, b) ||
     phase(a) - phase(b) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
@@ -110,21 +105,16 @@ function matches(candidate: Version, operator: string, bound: Version) {
     case ">=":
       return compare(candidate, bound) >= 0;
     case "<":
-      if (
-        bound.pre === undefined &&
-        bound.dev === undefined &&
-        (candidate.pre !== undefined || candidate.dev !== undefined) &&
-        compareRelease(candidate, bound) === 0
-      )
-        return false;
+      // <1.0 excludes 1.0rc1, and <1.0.post1 excludes 1.0.post1.dev1.
+      if (bound.pre === undefined && bound.dev === undefined)
+        return compare(candidate, { ...bound, dev: 0n }) < 0;
       return compare(candidate, bound) < 0;
     case ">":
-      if (
-        (candidate.local !== undefined ||
-          (candidate.post !== undefined && bound.post === undefined)) &&
-        compareRelease(candidate, bound) === 0
-      )
-        return false;
+      // >1.0 excludes post-releases of 1.0.
+      if (candidate.post !== undefined && bound.post === undefined) {
+        const base = { ...candidate, post: undefined, dev: undefined };
+        if (compare(base, bound) === 0) return false;
+      }
       return compare(candidate, bound) > 0;
   }
 }

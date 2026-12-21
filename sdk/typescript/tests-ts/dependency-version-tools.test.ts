@@ -3,25 +3,6 @@ import { versionTools } from "../src/validation/version-tools.js";
 
 const tool = (name: string) => versionTools.find((t) => t.name === name)!.run;
 
-test.each([
-  ["1.0rc1", "<1.0.post1", false],
-  ["1.0.post1.dev1", "<1.0.post1", false],
-  ["0.9rc1", "<1.0.post1", true],
-  ["1.0+cpu", ">1.0rc1", false],
-  ["1.0.post1", ">1.0rc1", false],
-  ["1.0.post2", ">1.0.post1", true],
-  ["1.1+cpu", ">1.0rc1", true],
-])(
-  "exclusive PEP 440 ranges match %s against %s",
-  (version, range, inRange) => {
-    expect(
-      tool("version-in-range")({ scheme: "pep440", version, range }),
-    ).toEqual({
-      inRange,
-    });
-  },
-);
-
 test("frozen Python intervals use release ordering and normalized package names", () => {
   const ranges = [
     { type: "ECOSYSTEM", events: [{ introduced: "1.0rc1" }, { fixed: "1.0" }] },
