@@ -276,6 +276,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "CODEX_SECURITY_CONFIG_PATH",
       "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
       "CODEX_SECURITY_SCAN_DIR",
+      "CODEX_SECURITY_POLICY_BASE",
       "CODEX_SECURITY_PLUGIN_ROOT",
       "CODEX_SECURITY_REPOSITORY",
       "CODEX_SECURITY_SCAN_ROOT",
@@ -401,8 +402,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const field of ["query", "limit", "offset"])
       assert.ok(fields(name)[field], name + "." + field);
   }
-  for (const name of [listGlobalFindings, listFindings])
+  for (const name of [listGlobalFindings, listFindings, triage])
     assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
+  assert.deepEqual(fields(triage).closeReason.enum, [
+    "already_fixed",
+    "wont_fix",
+    "false_positive",
+  ]);
   assert.deepEqual(fields(listScans).status.enum, [
     "running",
     "complete",
@@ -427,6 +433,15 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     "standard",
     "deep",
   ]);
+  const requestAction = "request_codex_security_finding_remediation_action";
+  assert.deepEqual(fields(requestAction).action.enum, ["apply", "verify"]);
+  for (const name of [requestAction, setRemediation]) {
+    for (const key of ["occurrenceId", "requestId", "actionToken"]) {
+      assert.deepEqual(fields(name)[key], fields(requestRemediation)[key]);
+      assert.ok(tool(name).inputSchema.required.includes(key));
+    }
+    assert.ok(tool(name).inputSchema.required.includes("expectedVersion"));
+  }
   assert.deepEqual(fields(setRemediation).state.enum, [
     "generated",
     "applied",

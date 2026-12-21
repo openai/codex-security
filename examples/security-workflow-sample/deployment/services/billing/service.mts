@@ -9,5 +9,5 @@ export function balanceForAccount(tenantId: string) {
   return { tenant_id: tenantId, balance_cents: balance };
 }
 export function handler(_event: unknown) {
-  return balanceForAccount(process.env.AUTHORIZED_TENANT_ID ?? "acme");
+  return balanceForAccount(process.env["AUTHORIZED_TENANT_ID"] ?? "acme");
 }
