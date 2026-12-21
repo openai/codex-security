@@ -190,11 +190,11 @@ function exportFailure(cause: unknown, scanDir: string): never {
   throw new CodexSecurityError(message, { cause });
 }
 
-export async function runArtifactExport(
+async function projectArtifact(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
-): Promise<string | undefined> {
+): Promise<ArtifactProjection> {
   const { signal, sourceRoot } = arguments_;
   signal?.throwIfAborted();
   let result: ArtifactProjection;
@@ -215,12 +215,26 @@ export async function runArtifactExport(
   if (result.contents) signal?.throwIfAborted();
   if (result.stderr) writeOptionalDiagnostic(diagnostics, result.stderr);
   const bytes = result.contents;
-  if (!bytes) return result.metadata;
-  if (output === undefined) return bytes.toString("utf8");
-  await abortable(
-    () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
-    signal,
+  if (bytes && output)
+    await abortable(
+      () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
+      signal,
+    );
+  return result;
+}
+
+export async function runArtifactExport(
+  arguments_: ArtifactExportArguments,
+  output?: ArtifactOutput,
+  diagnostics?: ArtifactOutput,
+): Promise<string | undefined> {
+  const { metadata, contents } = await projectArtifact(
+    arguments_,
+    output,
+    diagnostics,
   );
+  if (metadata) return JSON.stringify(metadata);
+  if (!output) return contents?.toString("utf8");
 }
 
 // Reject lossy replacement-character spellings of undecodable POSIX paths.
@@ -417,17 +431,13 @@ export async function exportArtifact(
     },
     process.cwd(),
   );
-  const metadata = await runArtifactExport(
+  const { metadata } = await projectArtifact(
     arguments_,
     options.output === "-" ? process.stdout : undefined,
   );
-  const description =
-    metadata === undefined
-      ? null
-      : (JSON.parse(metadata) as ArtifactExportResult);
   return {
     path: arguments_.output === "-" ? null : arguments_.output,
-    provenance: description?.provenance ?? null,
+    provenance: metadata?.provenance ?? null,
   };
 }
 
