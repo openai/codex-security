@@ -2,13 +2,12 @@ import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { promisify } from "node:util";
 
 import { localProvider as createProvider } from "../src/dependency-trace/provider.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
@@ -766,15 +765,23 @@ test("a replaced checkout cannot supply graph evidence, cached results, or servi
   await checkReplacement();
 });
 
-for (const [kind, replacement] of [
-  ["catalog", "symlink"],
-  ["search", "symlink"],
-  ["search", "directory"],
+for (const [kind, path, replacement] of [
+  ["catalog", "app/catalog-info.yaml", "symlink"],
+  ["search", "app", "symlink"],
+  ["search", "app", "directory"],
+  ["search", ".", "symlink"],
 ] as const) {
-  test(`a directory swapped after scope validation cannot supply ${kind} results via a ${replacement}`, async (t) => {
+  test(`a directory swapped for a ${replacement} during ${kind} cannot supply results for ${path}`, async (t) => {
     if (kind === "search" && !rg) return t.skip("rg required");
     const { root, other, moved } = await checkoutPair(t);
-    const path = kind === "catalog" ? "app/catalog-info.yaml" : "app";
+    const target = path === "." ? "app/original.js" : path;
+    if (path === ".") {
+      if (!(await available("git"))) return t.skip("git required");
+      await writeFile(join(root, ".gitignore"), "app/\n");
+      await writeFile(join(other, target), "codec");
+      execFileSync("git", ["-C", root, "init", "-q"]);
+      execFileSync("git", ["-C", root, "add", "-f", target]);
+    }
     const provider = localProvider(root);
     const run = () => provider.run({ kind, path, package: "codec" }, signal);
     assert.match(JSON.stringify(await run()), /original/);
@@ -783,7 +790,7 @@ for (const [kind, replacement] of [
     let swapped = false;
     async function swap(...args: Parameters<typeof realpath>) {
       const result = await realpath(...args);
-      if (!swapped && args[0] === join(root, path)) {
+      if (!swapped && args[0] === join(root, target)) {
         const app = join(root, "app");
         await rename(app, moved);
         if (replacement === "symlink")
@@ -794,17 +801,14 @@ for (const [kind, replacement] of [
       return result;
     }
     t.mock.method(fs, "realpath", swap);
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+    syncBuiltinMocks(t);
 
     const result = await run();
     assert.ok(swapped);
     assert.equal(result.complete, false);
     assert.deepEqual(result.evidence, []);
     assert.deepEqual(result.next, []);
+    assert.deepEqual(result.textMatches ?? [], []);
     assert.doesNotMatch(JSON.stringify(result), /outside-marker/);
   });
 }

@@ -217,11 +217,14 @@ function heldFile(descriptor: number) {
         modifiedMs: fstatSync(fd).mtimeMs,
       };
     },
-    async readAndClose() {
-      const stream = createReadStream("", { fd: this.descriptor });
+    takeReadStream(start?: number) {
+      const stream = createReadStream("", { fd: this.descriptor, start });
       fd = undefined; // The stream owns the descriptor until EOF or failure.
+      return stream;
+    },
+    async readAndClose() {
       const chunks: Buffer[] = [];
-      for await (const chunk of stream) chunks.push(chunk);
+      for await (const chunk of this.takeReadStream()) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
   };

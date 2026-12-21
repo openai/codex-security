@@ -46,6 +46,7 @@ export async function createDiscoveryScope(
       file.close();
     }
   }
+  const policyOptions = { requireResolvedLinks: true, readResolvedFile };
   const paths = [
     ...new Set(
       excludedPaths.map((path) =>
@@ -60,10 +61,7 @@ export async function createDiscoveryScope(
         const info = await lstat(target);
         if (relative(target, await realpath(target)) !== "") return;
         if (!info.isFile() && !info.isDirectory()) return;
-        const policy = resolveSecurityMd(root, path, undefined, {
-          requireResolvedLinks: true,
-          readResolvedFile,
-        });
+        const policy = resolveSecurityMd(root, path, undefined, policyOptions);
         return { path, directory: info.isDirectory(), policy };
       } catch {
         // An unavailable or unsafe path or policy cannot narrow discovery.
@@ -89,10 +87,12 @@ export async function createDiscoveryScope(
         if (!policies.has(directory)) {
           let value: string | undefined;
           try {
-            value = resolveSecurityMd(root, directory, undefined, {
-              requireResolvedLinks: true,
-              readResolvedFile,
-            });
+            value = resolveSecurityMd(
+              root,
+              directory,
+              undefined,
+              policyOptions,
+            );
           } catch {
             // An unresolved policy cannot narrow discovery.
           }
