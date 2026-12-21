@@ -3739,9 +3739,10 @@ If the session expires, run `codex-security login` and retry the same patch
 command from that checkout. Failed patches include the worker's diagnostic
 when available.
 
-`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
-completed scan across linked worktrees. `scans show latest` prefers the current
-worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+`patch --scan latest` and `verify-fix --scan latest` select the most recent
+completed scan in the current worktree. If only another worktree has a
+completed scan, `scans show latest` can display it, but patch and verification
+stop. Pass `--scan SCAN_ID` to use that scan's saved checkout.
 
 Use `--json` with saved findings, text or files. Standard mode saves a Codex
 desktop task per finding. Saved-scan patching and verification use the sealed
