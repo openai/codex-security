@@ -20,7 +20,7 @@ import {
   directSarifLocation,
   readSarifResults,
   resolveSarifResult,
-  calendarTimestampSeconds,
+  scannerUpdatedAt,
   text,
 } from "./scanner-import.js";
 
@@ -235,10 +235,7 @@ export function normalizeEndorObjects(
               "Endor source code version",
             )["sha"],
           ),
-          source_updated_at:
-            updated === null
-              ? null
-              : Math.floor(calendarTimestampSeconds(updated)),
+          source_updated_at: scannerUpdatedAt(updated),
           advisory_ids: requiredIds,
           packages: requiredPackages,
           locations,

@@ -447,20 +447,11 @@ test("GitHub collection preserves an explicit HTTPS default port through finding
   }
 });
 
-test("impossible calendar dates exclude the row and a leap day keeps its instant", () => {
-  for (const updated_at of ["2026-02-30T00:00:00Z", "2025-02-29T00:00:00Z"]) {
-    const advisory = importedAdvisory();
-    Object.assign(advisory.advisory, { updated_at });
-    for (const { excluded } of [
-      alerts([alertWith({ updated_at })]),
-      advisories([advisory]),
-    ])
-      expect(excluded[0]?.reason).toBe(
-        "GitHub updated_at is not a valid timestamp.",
-      );
-  }
-  expect(
-    alerts([alertWith({ updated_at: "2024-02-29T23:30:00-01:00" })]).findings[0]
-      ?.evidence.source_updated_at,
-  ).toBe(Date.parse("2024-03-01T00:30:00Z") / 1000);
+test("a rolled date is unknown while older parseable formats remain valid", () => {
+  const timestamp = (updated_at: string) =>
+    alerts([alertWith({ updated_at })]).findings[0]?.evidence.source_updated_at;
+  expect(timestamp("2025-02-29T00:00:00Z")).toBeNull();
+  expect(timestamp("01 Mar 2025 00:00:00 GMT")).toBe(
+    Date.UTC(2025, 2, 1) / 1000,
+  );
 });

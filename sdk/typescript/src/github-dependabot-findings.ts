@@ -14,7 +14,7 @@ import {
   record,
   relativePath,
   requiredText,
-  calendarTimestampSeconds,
+  scannerUpdatedAt,
   text,
 } from "./scanner-import.js";
 
@@ -279,11 +279,10 @@ function evidence(alert: Record<string, unknown>, url: string) {
     throw new Error(
       "Dependabot alert state must be open, dismissed, auto_dismissed or fixed.",
     );
-  const updated = calendarTimestampSeconds(
+  const updated = scannerUpdatedAt(
     requiredText(alert["updated_at"], "Dependabot updated_at"),
+    "Dependabot updated_at must be a valid timestamp.",
   );
-  if (!Number.isFinite(updated) || updated < 0)
-    throw new Error("Dependabot updated_at must be a valid timestamp.");
   const advisoryIds = new Set([ghsa]);
   const cve = text(advisory["cve_id"]);
   if (cve) advisoryIds.add(cve);
@@ -318,7 +317,7 @@ function evidence(alert: Record<string, unknown>, url: string) {
       },
     ],
     locations: path ? [{ path }] : [],
-    source_updated_at: Math.floor(updated),
+    source_updated_at: updated,
     source_data: structuredClone(alert),
   };
 }

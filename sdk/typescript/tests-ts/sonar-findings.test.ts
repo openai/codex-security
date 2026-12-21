@@ -344,22 +344,8 @@ test("verified source paths must be repository-relative before projecting an iss
   }
 });
 
-test("impossible calendar dates exclude the issue in either offset form", () => {
-  for (const updateDate of [
-    "2026-02-30T12:05:00.990+0200",
-    "2026-04-31T12:05:00+02:00",
-  ])
-    expect(
-      normalizeSonarFindings(
-        capture([page([{ ...issue(), updateDate }])]),
-        repository,
-      ).excluded[0]?.reason,
-    ).toContain("source_updated_at");
-  const leapDay = normalizeSonarFindings(
-    capture([page([{ ...issue(), updateDate: "2024-02-29T23:30:00-0100" }])]),
-    repository,
-  );
-  expect(leapDay.findings[0]?.evidence.source_updated_at).toBe(
-    Date.parse("2024-03-01T00:30:00Z") / 1000,
-  );
+test("an impossible Sonar update date leaves the issue undated", () => {
+  const row = { ...issue(), updateDate: "2026-02-30T12:05:00.990+0200" };
+  const selection = normalizeSonarFindings(capture([page([row])]), repository);
+  expect(selection.findings[0]?.evidence.source_updated_at).toBeNull();
 });

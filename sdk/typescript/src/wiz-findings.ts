@@ -9,7 +9,7 @@ import {
   parseJsonOrJsonl,
   readScannerText,
   scannerPrimaryUrl,
-  calendarTimestampSeconds,
+  scannerUpdatedAt,
   text,
 } from "./scanner-import.js";
 import { isGitHubCloudHost } from "./git-remote.js";
@@ -186,12 +186,10 @@ function sourceRepository(
 }
 
 function updatedAt(value: unknown, field: string): number | null {
-  const timestamp = text(value);
-  if (!timestamp) return null;
-  const seconds = calendarTimestampSeconds(timestamp);
-  if (!Number.isFinite(seconds) || seconds < 0)
-    throw new Error(`Wiz ${field} is not a valid timestamp.`);
-  return Math.floor(seconds);
+  return scannerUpdatedAt(
+    text(value),
+    `Wiz ${field} is not a valid timestamp.`,
+  );
 }
 
 // Empty code and configuration strings are meaningful vendor evidence.

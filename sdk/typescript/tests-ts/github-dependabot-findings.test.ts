@@ -308,7 +308,6 @@ test("rejects incomplete alerts before admitting a page", () => {
       "identifier",
     ],
     [{ updated_at: "invalid" }, "valid timestamp"],
-    [{ updated_at: "2026-04-31T00:00:00Z" }, "valid timestamp"],
     [{ state: "closed" }, "alert state"],
   ] as const)
     expect(() => normalize({ ...raw, ...change })).toThrow(error);
@@ -375,4 +374,19 @@ test("file reader dispatches Dependabot pages and rejects ambiguous selections",
     expect.stringContaining("/security/dependabot/code-scanning/12/"),
   ]);
   expect(result.excluded).toMatchObject([{ position: 2 }]);
+});
+
+test("a rolled calendar date leaves both alerts and the native value intact", () => {
+  const updated_at = "2026-04-31T00:00:00Z";
+  const { findings } = normalize([
+    { ...githubDependabotAlert(1), updated_at },
+    { ...githubDependabotAlert(2), updated_at: "2024-02-29T23:30:00-0100" },
+  ]);
+  expect(findings[0]?.evidence).toMatchObject({
+    source_updated_at: null,
+    source_data: { updated_at },
+  });
+  expect(findings[1]?.evidence.source_updated_at).toBe(
+    Date.UTC(2024, 2, 1, 0, 30) / 1000,
+  );
 });

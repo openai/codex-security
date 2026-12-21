@@ -198,12 +198,18 @@ export function awsTimestampSeconds(value: unknown): number {
   return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
 }
 
-const calendarDate = z.iso.date();
-
-export function calendarTimestampSeconds(value: string): number {
-  return calendarDate.safeParse(value.slice(0, 10)).success
-    ? Date.parse(value) / 1000
-    : NaN;
+// Date.parse rolls dates such as April 31 into the next month. Retain
+// the native timestamp in source_data without inventing an update time.
+export function scannerUpdatedAt(value: unknown, invalid?: string) {
+  if (value == null) return null;
+  const raw = typeof value === "string" ? value : "";
+  const seconds = Math.floor(Date.parse(raw) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    if (invalid) throw new Error(invalid);
+    return seconds;
+  }
+  const date = /^\d{4}-\d\d-\d\d/u.exec(raw.trimStart())?.[0];
+  return date && !z.regexes.date.test(date) ? null : seconds;
 }
 
 export function concreteVersion(
