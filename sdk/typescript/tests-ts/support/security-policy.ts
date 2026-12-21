@@ -124,7 +124,6 @@ export function createPolicyTestFixtures() {
             snapshot,
             policyPaths: sources.policyPaths,
             gitMetadataPaths: sources.gitMetadataPaths,
-            outputDir,
             pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
             guidance: "Synthetic inherited guidance",
             revision: null,

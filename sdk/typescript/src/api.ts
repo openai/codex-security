@@ -2220,7 +2220,6 @@ export class CodexSecurity {
         snapshot,
         policyPaths: inputs.policyPaths,
         gitMetadataPaths: inputs.gitMetadataPaths,
-        outputDir,
         guidance,
         pluginRoot: runtime.plugin.pluginRoot,
         ...(this.config.pluginPath === undefined

@@ -746,7 +746,6 @@ export async function runSecurityPolicyStages(options: {
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
   gitMetadataPaths: readonly string[];
-  outputDir: string;
   pluginRoot: string;
   pluginPath?: string;
   guidance: string;
@@ -765,7 +764,8 @@ export async function runSecurityPolicyStages(options: {
   ): Promise<SecurityPolicyStageResult>;
   cost(): Readonly<ScanCost> | null;
 }): Promise<SecurityPolicyDraft> {
-  const { target, outputDir, signal, output } = options;
+  const { target, signal, output } = options;
+  const [outputDir] = output.identity;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
   const reader = policyReader(target, signal, options.gitMetadataPaths);
   const readGuidance = async () => {
