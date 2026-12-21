@@ -5,7 +5,7 @@ import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
-import { historicalTime } from "./completion-time.js";
+import { historicalTime } from "./workbench/completion-time.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.

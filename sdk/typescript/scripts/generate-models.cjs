@@ -1,5 +1,5 @@
 const { readFileSync, writeFileSync, existsSync } = require("node:fs");
-const { basename, join, resolve } = require("node:path");
+const { join, resolve } = require("node:path");
 const { compile } = require("json-schema-to-typescript");
 const { format } = require("prettier");
 
@@ -102,9 +102,8 @@ generate().then((models) => {
     "token-usage",
     "sqlite",
     "windows-path",
-    "workbench/completion-time",
   ].map((name) => [
-    `src/${basename(name)}.ts`,
+    `src/${name}.ts`,
     `/* Generated from plugin ${name}.ts. Run \`pnpm generate:models\`. */\n` +
       readFileSync(join(packageRoot, pluginSource, `${name}.ts`), "utf8"),
   ]);

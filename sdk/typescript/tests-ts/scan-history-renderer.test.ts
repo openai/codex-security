@@ -1,7 +1,7 @@
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
-import { historicalTime } from "../src/completion-time.js";
+import { historicalTime } from "../src/workbench/completion-time.js";
 import type { JsonObject } from "../src/config.js";
 import { renderScanHistory } from "../src/scan-history-renderer.js";
 
