@@ -3,11 +3,6 @@ description: Exercise the Action adapter against the packed CLI without model ca
 runs:
   using: composite
   steps:
-    - name: Set up Action Node.js runtime
-      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-      with:
-        node-version: "24"
-        package-manager-cache: false
     - name: Set up the Ubuntu sandbox
       shell: bash
       run: bash github-action/scripts/setup-ubuntu-sandbox.sh
