@@ -389,10 +389,9 @@ for (const [timing, stage, lost] of [
         assert.equal(scan.calls.includes("cancel-scan"), false);
       } else rejected(await cancel, "Only a running scan can be canceled");
       assert.equal((await scan.coordinator.settled()).status, "succeeded");
-      assert.equal(
-        ok(await scan.started).completion.scan.reportAvailable,
-        true,
-      );
+      assert.partialDeepStrictEqual(ok(await scan.started), {
+        completion: { scan: { reportAvailable: true } },
+      });
       assert.equal((await scan.saved()).progress.status, "complete");
     },
   );
