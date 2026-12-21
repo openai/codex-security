@@ -1,3 +1,5 @@
+import type { prepareClaimReview } from "./analyzers/repository/claims.js";
+import type { ExploitabilityVulnerabilityDraft } from "./report/schema.js";
 import { nonempty as text } from "./schemas.js";
 import { z } from "zod";
 import { dependencyScopeChanged } from "./source-identity.js";
@@ -33,6 +35,7 @@ import {
   type GraphChange,
 } from "./graph-evidence.js";
 import {
+  claimFinding,
   queryClaimsSchema,
   submitPremisesSchema,
   type createPremiseQueue,
@@ -169,9 +172,17 @@ function localReceipt(
 // turn/start accepts at most 1 Mi characters of user text. Page a snapshot
 // scoped to that request so concurrent claim revisions cannot change its input.
 const maxPromptChars = 1_048_576;
+type PromptInput = Record<string, unknown> & {
+  approvedClaims?: ReturnType<typeof prepareClaimReview>["approvedClaims"];
+  analyses?: Pick<
+    ExploitabilityVulnerabilityDraft["analyses"][number],
+    "coverage"
+  >[];
+};
+
 export function dependencyAgentPrompt(
   instructions: string[],
-  input: Record<string, unknown>,
+  input: PromptInput,
 ): { prompt: string; packet?: DependencyEvidenceRecord } {
   const prefix = instructions.join("\n\n") + "\n\n";
   return pagedDependencyPrompt(
@@ -186,7 +197,7 @@ export function dependencyAgentPrompt(
 
 // Measure the rendered request, including the output schema and any review proposal.
 export function pagedDependencyPrompt(
-  input: Record<string, unknown>,
+  input: PromptInput,
   format: (data: Record<string, unknown>, guidance: string) => string,
 ): { prompt: string; packet?: DependencyEvidenceRecord } {
   const original = format(input, "");
@@ -201,22 +212,25 @@ export function pagedDependencyPrompt(
   const preview = { ...packet.result };
   // A coverage reviewer needs each prior conclusion and its location up
   // front. Its full proof, entire source excerpts and decisions are pageable.
-  const approved = preview["approvedClaims"];
-  if (Array.isArray(approved)) {
+  const approved = input.approvedClaims;
+  if (approved) {
     preview["approvedClaims"] = approved.map(
       ({ payload, decision, ...ref }) => {
-        const finding = payload.use ?? payload.disposition ?? payload;
+        const finding = claimFinding(payload);
+        const disposition =
+          payload.kind === "disposition" ? payload.disposition : undefined;
+        const premise = payload.kind === "premise" ? payload : undefined;
         return {
           ...ref,
           kind: payload.kind,
-          dispositionKind: payload.disposition?.kind,
-          scope: finding.scope,
-          location: finding.location,
-          locations: finding.locations,
-          verdict: finding.verdict,
-          conclusion: finding.statement ?? finding.reason,
-          sources: (finding.sources ?? finding.evidence ?? []).map(
-            ({ path, startLine, endLine }: Record<string, unknown>) => ({
+          dispositionKind: disposition?.kind,
+          scope: premise?.scope ?? finding?.scope,
+          location: finding?.location,
+          locations: disposition?.locations,
+          verdict: payload.kind === "use" ? payload.use.verdict : undefined,
+          conclusion: premise?.statement ?? finding?.reason,
+          sources: (premise?.sources ?? finding?.evidence ?? []).map(
+            ({ path, startLine, endLine }) => ({
               path,
               startLine,
               endLine,
@@ -234,11 +248,11 @@ export function pagedDependencyPrompt(
   const render = () => format(preview, guidance);
   let prompt = render();
   // Keep the unresolved count and the path to the callers in the reviewer's index.
-  const analyses = preview["analyses"];
-  if (prompt.length > maxPromptChars && Array.isArray(analyses)) {
+  const analyses = input.analyses;
+  if (prompt.length > maxPromptChars && analyses) {
     preview["analyses"] = analyses.map((analysis) => {
       const dispositions = analysis.coverage?.dispositions;
-      if (!Array.isArray(dispositions) || !dispositions.length) return analysis;
+      if (!dispositions?.length) return analysis;
       return {
         ...analysis,
         coverage: {
