@@ -614,7 +614,7 @@ async function readSealedContract(
       ...(exporting ? { scanIdentity: scanRoot.reader.verify() } : {}),
       fileDigests,
       findingsBytes,
-      coverage: exporting ? coverage : undefined,
+      coverage: exporting || (comparison && hasCoverage) ? coverage : undefined,
     };
   }
 }

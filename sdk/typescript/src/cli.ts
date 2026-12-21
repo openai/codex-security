@@ -258,6 +258,7 @@ import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
+  parsePatchEntries,
   patchEvidenceError,
   remediationPrompt,
   safePatchText,
@@ -329,6 +330,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import {
   formatScanCost,
@@ -352,7 +354,10 @@ import {
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
-import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
+import {
+  DeduplicateScanResultSchema,
+  recoveredUsage,
+} from "./workflow-receipts.js";
 import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
 import type { MultiPassProgress } from "./multi-pass/controller.js";
 import type { MultiPassPatchInput } from "./multi-pass/patch.js";
@@ -5067,7 +5072,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -5227,6 +5232,7 @@ export async function main(
                 report,
                 publicationOptions,
                 {
+                  sourceCheckout: directory,
                   environment: dependencies.environment,
                   fetch: dependencies.cloudFetch,
                   signal,
@@ -7516,8 +7522,10 @@ export async function main(
                         manifest: contract.manifest,
                         review: contract.review,
                         findings: contract.findings,
-                        cost: (scan["cost"] as ScanCost | undefined) ?? null,
-                        usage: scan["usage"] as JsonObject | undefined,
+                        cost:
+                          recoveredScanCost.safeParse(scan["cost"]).data ??
+                          null,
+                        usage: recoveredUsage.parse(scan["usage"]) ?? undefined,
                       };
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
@@ -10802,7 +10810,7 @@ function patchInventory(files: string[]) {
 
 const PATCH_PUBLICATION = {
   verified: {
-    title: "fix: patch verified security findings",
+    title: "fix: apply security patch",
     decision: "verification",
     key: "codexSecurityPatchCommit",
   },
@@ -10813,7 +10821,8 @@ const PATCH_PUBLICATION = {
   },
 } as const;
 type PatchApproval = keyof typeof PATCH_PUBLICATION;
-const PATCH_PR_BODY = "Applies verified security fixes from a completed scan.";
+const PATCH_PR_BODY =
+  "Applies verified code changes for findings from a completed scan.";
 const PATCH_RISK_SUMMARY_START =
   "<!-- codex-security:patch-risk-summary:start -->";
 const PATCH_RISK_SUMMARY_END = "<!-- codex-security:patch-risk-summary:end -->";
@@ -10854,12 +10863,13 @@ function directPatchDetails(
   if (identifier !== undefined)
     return {
       patchId: identifier,
-      introduction: `Applies a security fix generated for ${identifier}.`,
+      introduction: `Applies the repository changes generated for ${identifier}.`,
     };
   const issues = [...positionals, ...imports.map(({ id }) => id)];
   return {
     patchId: `issues-${sha256Text(JSON.stringify(issues)).slice(0, 12)}`,
-    introduction: "Applies a security fix generated from supplied issue data.",
+    introduction:
+      "Applies the repository changes generated from supplied issue data.",
   };
 }
 
@@ -11873,15 +11883,8 @@ async function runFindingPatches(
       );
     } else {
       try {
-        const reported = JSON.parse(response.text()) as { patches?: unknown };
-        const entries = Array.isArray(reported?.patches)
-          ? reported.patches
-          : [];
-        const matches = entries.filter(
-          (entry) =>
-            isJsonObject(entry) &&
-            "occurrenceId" in entry &&
-            entry["occurrenceId"] === finding.occurrenceId,
+        const matches = parsePatchEntries(response.text()).filter(
+          (entry) => asRecord(entry)?.["occurrenceId"] === finding.occurrenceId,
         );
         const parsed = FindingPatchSchema.safeParse(matches[0]);
         if (matches.length !== 1 || !parsed.success) {
