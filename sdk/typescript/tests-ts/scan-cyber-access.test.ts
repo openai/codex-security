@@ -186,6 +186,20 @@ test("native catalog routing follows the scan's selected identity", async () => 
   );
 });
 
+test("stored login keeps private endpoints off catalog probe arguments", async () => {
+  using spawn = spyOn(await import("node:child_process"), "spawn");
+  const route = { openai_base_url: endpoint + "/v1?token=synthetic-secret" };
+  const options = { ...stored, onWarning: mock() };
+  expect(
+    await select("gpt-test", { ...route, model_catalog_json: null }, options),
+  ).toBe("standard");
+  expect(options.onWarning).toHaveBeenCalledTimes(1);
+  expect(await select("gpt-test", route, options)).toBe("daybreak_blue");
+  const args = JSON.stringify(spawn.mock.calls.map((call) => call[1]));
+  expect(args).toContain("app-server");
+  expect(args).not.toContain("synthetic-secret");
+});
+
 test.each([false, true])(
   "keeps the project catalog private (inherited: %p)",
   async (inherited) => {

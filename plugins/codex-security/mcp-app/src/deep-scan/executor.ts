@@ -42,7 +42,12 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile, writeWorkerProfile } from "./artifacts.js";
+import { writePrivateFile } from "./artifacts.js";
+import {
+  mergeConfigTables,
+  takePrivateProfile,
+  createTemporaryProfile,
+} from "./private-profile.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
@@ -549,16 +554,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       };
       let nativeProfile = runtimeSettings.nativeProfile;
       if (runtimeSettings.profileOverlay) {
-        nativeProfile = `codex_security_worker_${randomUUID()}`;
-        const path = join(
+        const profile = await createTemporaryProfile(
           workerCodexHome(childEnv),
-          nativeProfile + ".config.toml",
+          runtimeSettings.profileOverlay,
+          "worker",
         );
-        await writeWorkerProfile(
-          path,
-          stringifyToml(runtimeSettings.profileOverlay),
-        );
-        overlayPath = path;
+        nativeProfile = profile.name;
+        overlayPath = profile.path;
       }
       const codex =
         nativeProfile === undefined
@@ -1092,27 +1094,6 @@ function codexExecutableChangedError(path: string, cause?: unknown): Error {
   );
 }
 
-function mergeConfigTables(
-  base: Record<string, unknown>,
-  override: Record<string, unknown>,
-): Record<string, unknown> {
-  return Object.fromEntries([
-    ...Object.entries(base),
-    ...Object.entries(override).map(([key, value]) => {
-      const inherited = base[key];
-      return [
-        key,
-        isRecord(inherited) &&
-        !Array.isArray(inherited) &&
-        isRecord(value) &&
-        !Array.isArray(value)
-          ? mergeConfigTables(inherited, value)
-          : value,
-      ];
-    }),
-  ]);
-}
-
 function isStringEnvironment(value: unknown): value is Record<string, string> {
   return (
     isRecord(value) &&
@@ -1127,46 +1108,6 @@ function workerCodexHome(environment: Record<string, string>) {
     environmentVariable(environment, "CODEX_HOME", process.platform) ||
     join(homedir(), ".codex")
   );
-}
-
-// All app-server and exec arguments come from config. Move private overrides
-// into the pinned profile before building any command line.
-function takeWorkerProfile(
-  config: Record<string, unknown>,
-  pinned: Record<string, unknown>,
-) {
-  let overlay: Record<string, unknown> | undefined;
-  for (const [key, value] of Object.entries(config)) {
-    // Codex trims the override key and splits dotted paths at each dot.
-    const [root, ...fields] = key
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-      .split(".");
-    if (root === "model_providers" || root === "mcp_servers") {
-      // Providers come from the pinned file. Workers register their own tools.
-      delete config[key];
-      continue;
-    }
-    if (root === "shell_environment_policy" || root === "otel") {
-      // Tables can contain shell assignments or exporter headers. Keep plain
-      // choices such as exporter = "none" available to the preflights.
-      const table =
-        isRecord(value) &&
-        Object.entries(value).some(
-          ([name, item]) =>
-            name.includes(".") || (isRecord(item) && !Array.isArray(item)),
-        );
-      if (!table && !fields.length) continue;
-    } else if (root === "openai_base_url" || root === "chatgpt_base_url") {
-      if (typeof value !== "string" || !/[?@#]/u.test(value)) continue;
-    } else continue;
-    const setting = fields.reduceRight<unknown>(
-      (child, field) => ({ [field]: child }),
-      value,
-    );
-    overlay = mergeConfigTables(overlay ?? pinned, { [root]: setting });
-    delete config[key];
-  }
-  return overlay;
 }
 
 export async function workerRuntimeSettings(
@@ -1309,7 +1250,7 @@ export async function workerRuntimeSettings(
   ]) {
     delete settings.config[key];
   }
-  settings.profileOverlay = takeWorkerProfile(
+  settings.profileOverlay = takePrivateProfile(
     settings.config,
     nativeProfileConfig,
   );
