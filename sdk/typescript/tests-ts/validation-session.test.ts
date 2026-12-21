@@ -905,6 +905,13 @@ test("draft exports stay editable and finalization seals the reviewed revision",
     /finalized/,
   );
   await expect(submit(handler.reason, 2)).rejects.toThrow(/finalized/);
+  using db = openSqliteDatabase(state);
+  db.prepare(
+    "UPDATE records SET value = ? WHERE kind = 'investigation' AND id = 'final'",
+  ).run(JSON.stringify({ report: null }));
+  await expect(run(["finalize", "--json"])).rejects.toThrow(
+    /Invalid investigation record investigation\/final/u,
+  );
 });
 
 test("profiler receipts preserve page coverage and convert root-first frames once", async () => {

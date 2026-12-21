@@ -485,11 +485,8 @@ function finalize(
   return { report: exploitabilityReportSchema.parse(draft) };
 }
 
-export function isHostedReport(
-  value: unknown,
-): value is ReturnType<typeof finalize> {
-  return isRecord(value) && "report" in value;
-}
+type ReportCommand = "draft" | "finalize";
+type HostedReport = z.output<typeof investigationSchemas.final>;
 
 async function executeHosted(
   command: string,
@@ -670,7 +667,8 @@ async function executeHosted(
         "Record the advisory conditions with record-trigger-analysis first.",
       );
   }
-  const handlers: Record<string, () => unknown> = {
+  const handlers: Record<ReportCommand, () => HostedReport> &
+    Record<string, () => unknown> = {
     init: next,
     next,
     draft: exportReport,
@@ -862,6 +860,14 @@ async function executeHosted(
   }
 }
 
+export function executeInvestigationRun(
+  command: ReportCommand,
+  options: Options,
+): Promise<HostedReport>;
+export function executeInvestigationRun(
+  command: string,
+  options: Options,
+): Promise<unknown>;
 export async function executeInvestigationRun(
   command: string,
   options: Options,
