@@ -10,7 +10,7 @@ export const patchGitCommand: typeof runRepositoryCommand = async (
   const value = await runRepositoryCommand(command, args, cwd, options);
   if (
     args[0] === "remote" &&
-    args.includes("--push") &&
+    args[1] === "get-url" &&
     /^[^\r\n]+[\\/]remote\.git(?:\r?\n)?$/u.test(value)
   )
     return "git@github.example.test:example/repository.git";

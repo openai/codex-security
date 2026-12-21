@@ -2104,6 +2104,47 @@ describe("scan and patch workflow", () => {
     expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
   });
 
+  test.each([
+    ["other.example.test:8443", undefined],
+    ["forge.example.test:9443", "team/project"],
+  ] as const)(
+    "stops before lookup or push when only the push URL selects %s",
+    async (host, override) => {
+      const f = await publicationFixtures(initialPatchFiles);
+      f.git(
+        "remote",
+        "set-url",
+        "origin",
+        "https://forge.example.test:8443/team/project.git",
+      );
+      f.git(
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        `https://${host}/team/project.git`,
+      );
+      const contacts: string[] = [];
+      const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...f,
+        environment: {
+          ...f.environment,
+          GH_ENTERPRISE_TOKEN: "synthetic",
+          GH_REPO: override,
+        },
+        onRepositoryCommand: (cmd, args, cwd, options) => {
+          if (cmd === "git" && args[0] !== "push")
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          contacts.push(cmd);
+          return "";
+        },
+      });
+      expect(contacts).toEqual([]);
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain("GitHub API host");
+    },
+  );
+
   test("refuses multiple push URLs before contacting the provider", async () => {
     const f = await publicationFixtures(initialPatchFiles);
     f.git("remote", "set-url", "--push", "origin", f.remote);

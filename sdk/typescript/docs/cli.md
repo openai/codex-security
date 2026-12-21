@@ -4098,7 +4098,9 @@ their existing model settings.
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
 Use a single push URL for `origin`. GitHub lookup and draft creation both
-use its host and repository. To send a draft from a fork to an upstream
+use its host and repository. The GitHub API host, including any custom HTTPS
+port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
+host-qualified `GH_REPO`. To send a draft from a fork to an upstream
 repository, configure `origin` to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source

@@ -178,6 +178,7 @@ test.each([
         calls.push(args);
         return args[1] === "create" ? url : "";
       },
+      origin,
     );
     expect(
       await publishPatchReview({
@@ -207,8 +208,9 @@ test.each([
   async (provider, state, open) => {
     const pushBranch = mock(async (_branch: string) => {});
     const url = "https://forge.example.test/new-review";
+    const origin = `https://${provider}.com/example/project`;
     const publisher = resolvePatchReviewPublisher(
-      `https://${provider}.com/example/project`,
+      origin,
       {},
       async (_command, args) => {
         if (args[1] === "create") return url;
@@ -250,6 +252,7 @@ test.each([
               ],
         );
       },
+      origin,
     );
     const publication = publishPatchReview({
       ...request,
@@ -263,6 +266,31 @@ test.each([
       expect(await publication).toBe(url);
       expect(pushBranch).toHaveBeenCalledWith(request.branch);
     }
+  },
+);
+
+test.each([
+  { GH_HOST: "forge.example.test:8443" },
+  { GH_REPO: "forge.example.test:8443/team/project" },
+])(
+  "allows an explicitly selected Enterprise host with %j",
+  async (environment) => {
+    const calls: string[] = [];
+    const publisher = resolvePatchReviewPublisher(
+      "https://forge.example.test:8443/team/project.git",
+      environment,
+      async (_command, args) => {
+        calls.push(args[args.indexOf("--repo") + 1]!);
+        return "";
+      },
+      "git@mirror.example.test:team/project.git",
+    );
+    await publisher.findExisting(request.branch, request.commit);
+    await publisher.createDraft(request);
+    expect(calls).toEqual([
+      "forge.example.test:8443/team/project",
+      "forge.example.test:8443/team/project",
+    ]);
   },
 );
 

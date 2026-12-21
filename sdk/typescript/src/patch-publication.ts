@@ -68,8 +68,18 @@ export function resolvePatchReviewPublisher(
   const matches = (repo: ReturnType<typeof githubRepository>) =>
     override === repo.qualified.toLowerCase() ||
     override === repo.project.toLowerCase();
-  if (!override || matches(push))
+  if (!override || matches(push)) {
+    // gh authenticates during lookup. A push URL alone cannot select its API host.
+    if (
+      environment["GH_HOST"]?.toLowerCase() !== push.host &&
+      override !== push.qualified.toLowerCase() &&
+      (!fetchRemote || githubRepository(fetchRemote).host !== push.host)
+    )
+      throw new Error(
+        "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
+      );
     return createGitHubPatchPublisher(run, push.qualified);
+  }
 
   // An explicit upstream must match the selected fetch URL. A changed gh
   // default or an unrelated GH_REPO must never redirect the review.
