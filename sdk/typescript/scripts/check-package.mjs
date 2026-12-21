@@ -319,6 +319,11 @@ function checkExtractedArchive(remaining) {
     if (remaining.size !== 0) invalidTarEntry();
     assertPublicPackageContents(archiveFiles);
     if (packDirectory !== undefined) {
+      // pnpm checks execute bits even for files outside the manifest's bin map.
+      for (const path of fileNames) {
+        if (storedArchive.modes.get(path) & 0o100)
+          chmodSync(join(extractionRoot, path), 0o700);
+      }
       packDaybreak(
         extractionRoot,
         archiveFiles,
