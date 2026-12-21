@@ -409,6 +409,20 @@ test("native project errors stop import, including partial all-projects output",
   expect(() => normalizeSnykJson([])).toThrow("no scanned projects");
 });
 
+test("native Snyk errors display the message without unrelated fields", () => {
+  const message = "No manifest found.\nCheck the selected project.";
+  const failed = {
+    ok: false,
+    error: { message, request: { id: "synthetic-request" } },
+  };
+  expect(() => normalizeSnykJson([snykJson(), failed])).toThrow(
+    new Error(`Snyk scan failed: ${message}`),
+  );
+  expect(() =>
+    normalizeSnykJson({ ok: false, error: { message: {} } }),
+  ).toThrow(new Error("Snyk scan failed without an error message."));
+});
+
 test("native grouped JSON cannot silently collapse package occurrences", () => {
   const input = snykJson();
   const row = input.vulnerabilities[0]!;

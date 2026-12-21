@@ -361,8 +361,15 @@ export function normalizeSnykJson(
     throw new Error("The Snyk report contains no scanned projects.");
   const entries = projects.flatMap((value) => {
     const project = record(value, "Snyk Open Source project");
-    if (project["error"])
-      throw new Error(`Snyk scan failed: ${String(project["error"])}`);
+    const error = project["error"];
+    if (error) {
+      const message = text(isRecord(error) ? error["message"] : error);
+      throw new Error(
+        message
+          ? `Snyk scan failed: ${message}`
+          : "Snyk scan failed without an error message.",
+      );
+    }
     if (project["docker"] || project["applications"])
       throw new Error(
         "Snyk Container JSON is unsupported; use Open Source SCA results.",
