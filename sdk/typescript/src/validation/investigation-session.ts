@@ -20,6 +20,7 @@ import { errorMessage } from "../errors.js";
 import {
   investigationServer,
   isCommandEvidence,
+  dependencyEvidenceRecordSchema,
   type DependencyEvidenceRecord,
   evidencePageSize,
 } from "./evidence-sources.js";
@@ -152,6 +153,19 @@ const readEvidence = pageRequest
     "Use server or tool to filter the receipt list. Supply an id to use selection or path.",
   );
 
+const receiptData = dependencyEvidenceRecordSchema.omit({ sha256: true });
+
+// Snapshot the same JSON an MCP client can receive before validating and hashing.
+function localReceipt(
+  tool: string,
+  args: unknown,
+  result: Record<string, unknown>,
+): DependencyEvidenceRecord {
+  const raw = { server: investigationServer, tool, arguments: args, result };
+  const data = receiptData.parse(JSON.parse(JSON.stringify(raw)));
+  return { ...data, sha256: dependencyRecordHash(data) };
+}
+
 // turn/start accepts at most 1 Mi characters of user text. Page a snapshot
 // scoped to that request so concurrent claim revisions cannot change its input.
 const maxPromptChars = 1_048_576;
@@ -177,20 +191,14 @@ export function pagedDependencyPrompt(
 ): { prompt: string; packet?: DependencyEvidenceRecord } {
   const original = format(input, "");
   if (original.length <= maxPromptChars) return { prompt: original };
-  const data = {
-    server: investigationServer,
-    tool: "agent_input",
-    arguments: {},
-    result: JSON.parse(JSON.stringify(input)) as Record<string, unknown>,
-  };
-  const packet = { ...data, sha256: dependencyRecordHash(data) };
+  const packet = localReceipt("agent_input", {}, input);
   const guidance =
     "The JSON below indexes a larger input. Use read-evidence with id " +
     packet.sha256 +
     " and path to inspect full entries by field name and zero-based array index. " +
     "Follow next as offset for further pages. Read the original entries for the decision under review. " +
     "The index preserves array order.\n\n";
-  const preview = { ...data.result };
+  const preview = { ...packet.result };
   // A coverage reviewer needs each prior conclusion and its location up
   // front. Its full proof, entire source excerpts and decisions are pageable.
   const approved = preview["approvedClaims"];
@@ -395,14 +403,12 @@ export type SearchTool = Definition & {
   bound?(result: Record<string, unknown>): Record<string, unknown>;
 };
 
+type RememberReceipt = (...args: Parameters<typeof localReceipt>) => string;
+
 export function auditTools(
   tools: SearchTool[],
   onSearch: (search: DependencySearch) => void,
-  remember?: (
-    tool: string,
-    args: unknown,
-    result: Record<string, unknown>,
-  ) => string,
+  remember?: RememberReceipt,
 ): Tool[] {
   return tools.map((tool) => ({
     ...tool,
@@ -472,22 +478,8 @@ export function createInvestigationSession(options: {
     }));
   }
   const sourceNotes = createInvestigationNotes(options);
-  const remember = (
-    tool: string,
-    args: unknown,
-    result: Record<string, unknown>,
-  ) => {
-    // Bundled tools return JS objects in process. Capture the same JSON an MCP
-    // client can receive, before hashing or exposing the response to the ledger.
-    const data: Omit<DependencyEvidenceRecord, "sha256"> = JSON.parse(
-      JSON.stringify({
-        server: investigationServer,
-        tool,
-        arguments: args,
-        result,
-      }),
-    );
-    const record = { ...data, sha256: dependencyRecordHash(data) };
+  const remember: RememberReceipt = (tool, args, result) => {
+    const record = localReceipt(tool, args, result);
     options.record(record);
     return record.sha256;
   };

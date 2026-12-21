@@ -103,12 +103,6 @@ export function structuredRuntimeResult(raw: unknown) {
     : { structuredContent: raw };
 }
 
-function structuredResult(result: unknown) {
-  if (!isRecord(result)) return result;
-  const payload = readReceiptPayload(result, null);
-  return payload === undefined ? result : payload;
-}
-
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
@@ -283,12 +277,9 @@ export function readRuntimeStackCaptures(
   const receipt = store.get("evidence", receiptId);
   if (!receipt) fail("Unknown receipt " + receiptId);
   const original = receipt.result;
-  const value = structuredResult(original);
-  if (
-    isRecord(original) &&
-    isRecord(value) &&
-    value["format"] === dependencyGraphEvidenceFormat
-  )
+  const payload = readReceiptPayload(original, null);
+  const value = payload === undefined ? original : payload;
+  if (isRecord(value) && value["format"] === dependencyGraphEvidenceFormat)
     return [graphCapture(value, original)];
   return stacksSchema.parse(value).captures;
 }
