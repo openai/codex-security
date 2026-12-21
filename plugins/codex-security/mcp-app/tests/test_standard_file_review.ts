@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
+  readdir,
   rename,
   symlink,
   unlink,
@@ -263,43 +264,39 @@ async function draftFixture(
     ...workerDraft([]).reviewState,
     deferred: mode === "partial" ? deferred : [],
   };
-  const draftPath = join(scanDir, "drafts/abc.json");
-  const checkpointPath = join(scanDir, "drafts/def.checkpoint.json");
+  const paths = {
+    scanId,
+    draftPath: join(scanDir, "drafts/abc.json"),
+    checkpointPath: join(scanDir, "drafts/def.checkpoint.json"),
+  };
+  const scan = {
+    mode: "repository",
+    target: { kind: "git_revision" },
+    scope: { includePaths: ["."], excludePaths: [] },
+    threatModel:
+      mode === "model"
+        ? {
+            format: "markdown",
+            content: "# Service boundaries\n\nReview the repository.\n",
+            scope: { includePaths: ["."] },
+            origin: "generated",
+          }
+        : undefined,
+  };
   await mkdir(join(scanDir, "drafts"), { recursive: true });
   async function submit(reviewedFiles?: unknown, complete = false) {
-    await writeJson(draftPath, {
-      manifest: {
-        scan: {
-          mode: "repository",
-          target: { kind: "git_revision" },
-          scope: { includePaths: ["."], excludePaths: [] },
-          complete,
-          ...(mode === "model"
-            ? {
-                threatModel: {
-                  format: "markdown",
-                  content: "# Service boundaries\n\nReview the repository.\n",
-                  scope: { includePaths: ["."] },
-                  origin: "generated",
-                },
-              }
-            : {}),
-        },
-      },
+    await writeJson(paths.draftPath, {
+      manifest: { scan: { ...scan, complete } },
       findings: { findings },
       reviewState,
     });
-    await writeJson(checkpointPath, {
+    await writeJson(paths.checkpointPath, {
       scanId,
       complete,
       findings,
       reviewState: { ...reviewState, reviewedFiles },
     });
-    return scanWriteCommand(f.state, "write-scan-draft", {
-      scanId,
-      draftPath,
-      checkpointPath,
-    });
+    return scanWriteCommand(f.state, "write-scan-draft", paths);
   }
   async function checkpoint() {
     const head = await readJson(scanDir, "checkpoint-head.json");
@@ -338,6 +335,13 @@ test("only a verified file advances a threat-model-only checkpoint", async (t) =
   assert.equal((await f.progress()).phase, "threat_model");
   await f.submit(["missing.py"]);
   assert.equal((await f.progress()).phase, "threat_model");
+  const db = f.openDatabase();
+  db.exec(`CREATE TRIGGER reject_review BEFORE INSERT ON standard_reviewed_files
+    BEGIN SELECT RAISE(ABORT,'fixture could not write receipt'); END`);
+  const result = await f.submit([reviewed]);
+  assert.match(result.warnings[0], /fixture could not write receipt/);
+  assert.equal((await f.progress()).phase, "threat_model");
+  db.exec("DROP TRIGGER reject_review");
   await f.submit([reviewed]);
   const progress = await f.progress(true);
   assert.equal(progress.phase, "discovery");
@@ -415,6 +419,12 @@ for (const failure of ["changed file", "database write"])
     );
     await f.command("cancel-scan", { scanId: f.scanId });
     assert.deepEqual(f.receipts(), []);
+    const checkpoints = join(f.scanDir, "checkpoints");
+    for (const name of await readdir(checkpoints))
+      assert.equal(
+        (await readJson(checkpoints, name)).reviewState.reviewedFiles,
+        undefined,
+      );
     assert.equal(
       Object.hasOwn((await f.progress()).coverage, "filesReviewed"),
       false,

@@ -54,8 +54,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { phaseSchema } from "./progress-phases";
-import { scanRecipe } from "./scan-contract";
-import { recordFileReviews, reviewFileDigests } from "./standard-file-review";
+import { recordFileReviews } from "./standard-file-review";
 import { resumeCliScan } from "./scan-resume";
 import { transaction } from "./transaction";
 
@@ -429,28 +428,14 @@ async function writeDraft(
     throw new Error(
       "scan_draft_conflict: canonical scan results changed; reconcile the saved checkpoint again.",
     );
-  const warnings: string[] = [];
-  const skipped = (error: unknown) =>
-    warnings.push(
-      "Skipped this batch of file review receipts: " +
-        (error instanceof Error ? error.message : String(error)),
-    );
-  // Only an explicit declaration in this submission can close a file.
-  const review = asRecord(input?.reviewState);
-  let digests: Map<string, string> | undefined;
-  if (
-    scan.mode === "standard" &&
-    review &&
-    "reviewedFiles" in review &&
-    scanRecipe(scan)?.mock !== true
-  ) {
-    try {
-      digests = await reviewFileDigests(db, scan, review.reviewedFiles);
-    } catch (error) {
-      skipped(error);
-      delete review.reviewedFiles;
-      bytes = encode(input);
-    }
+  // File declarations belong to this submission only. Never replay them
+  // from a saved checkpoint, even if the receipt transaction fails.
+  const review =
+    scan.mode === "standard" ? asRecord(input?.reviewState) : undefined;
+  const reviewedFiles = review?.reviewedFiles;
+  if (review && reviewedFiles !== undefined) {
+    delete review.reviewedFiles;
+    bytes = encode(input);
   }
   if (deep && input)
     bytes = await admitDeepInput(root, id, input, projectedName);
@@ -481,11 +466,16 @@ async function writeDraft(
     db.prepare(
       "UPDATE deep_scan_runs SET manifest_path=? WHERE scan_id=? AND status='running'",
     ).run(join(dir, manifestName), id);
-  if (digests?.size) {
+  const warnings: string[] = [];
+  let recorded = false;
+  if (reviewedFiles !== undefined) {
     try {
-      recordFileReviews(db, id, digests, now);
+      recorded = await recordFileReviews(db, scan, reviewedFiles, now);
     } catch (error) {
-      skipped(error);
+      warnings.push(
+        "Skipped this batch of file review receipts: " +
+          (error instanceof Error ? error.message : String(error)),
+      );
     }
   }
   publishScanModel(root, manifest, warnings);
@@ -511,7 +501,7 @@ async function writeDraft(
     !findings.findings.length &&
     !coverage.surfaces?.length &&
     !coverage.deferred?.length &&
-    !digests?.size;
+    !recorded;
   if (!modelOnly && (!deep || complete !== false))
     recordCheckpointUpdates(db, scan, bound);
   if (scan.mode === "standard" && !modelOnly)

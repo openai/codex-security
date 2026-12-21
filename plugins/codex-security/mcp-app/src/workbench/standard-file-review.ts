@@ -7,7 +7,7 @@ import { openScanReadRoot, sameVersion } from "../scan-read-root";
 import { checkoutGit, directoryContentDigest } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
 import { scanCheckoutScope, setupTools } from "./repository-scope";
-import { scanContract } from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 import { checkoutFailure, savedVolume } from "./scan-target";
 import {
   directoryScopeResolver,
@@ -26,10 +26,7 @@ function permitsCrlf(git: string, target: string, path: string) {
     path,
   ]);
   if (result.status !== 0) return false;
-  const [indexed, working, attr] = result.stdout
-    .toString()
-    .split("\t", 1)[0]
-    .split(/\s+/u);
+  const [indexed, working, attr] = result.stdout.toString().split(/\s+/u, 3);
   if (attr === "attr/text") return true;
   if (
     indexed === "i/crlf" ||
@@ -37,8 +34,7 @@ function permitsCrlf(git: string, target: string, path: string) {
     (working !== "w/crlf" && working !== "w/mixed")
   )
     return false;
-  if (attr === "attr/text=auto") return true;
-  if (attr !== "attr/") return false;
+  if (attr !== "attr/") return attr === "attr/text=auto";
   const config = checkoutGit(git, target, [
     "config",
     "--type=bool-or-str",
@@ -99,15 +95,11 @@ function requireScope(
   const included = new Set(includes);
   const excluded = new Set(excludes);
   for (const path of files.keys()) {
-    let allowed = false;
-    for (const prefix of ancestors(path)) {
-      if (excluded.has(prefix)) {
-        allowed = false;
-        break;
-      }
-      if (included.has(prefix)) allowed = true;
-    }
-    if (!allowed)
+    const prefixes = [...ancestors(path)];
+    if (
+      prefixes.some((prefix) => excluded.has(prefix)) ||
+      !prefixes.some((prefix) => included.has(prefix))
+    )
       throw new Error("Reviewed file is outside the registered scope: " + path);
   }
 }
@@ -236,13 +228,17 @@ export async function reviewFileDigests(
   return files;
 }
 
-export function recordFileReviews(
+export async function recordFileReviews(
   database: DatabaseSync,
-  scanId: string,
-  files: Map<string, string>,
+  scan: CompletionScan,
+  paths: unknown,
   timestamp: string,
 ) {
-  transaction(database, "BEGIN IMMEDIATE", () => {
+  if (scanRecipe(scan)?.mock === true) return false;
+  const files = await reviewFileDigests(database, scan, paths);
+  if (!files.size) return false;
+  const scanId = String(scan.id);
+  return transaction(database, "BEGIN IMMEDIATE", () => {
     const insert = database.prepare(`INSERT INTO standard_reviewed_files
       (scan_id, relative_path, content_sha256, closed_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(scan_id, relative_path) DO NOTHING`);
@@ -253,5 +249,6 @@ export function recordFileReviews(
       database
         .prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?")
         .run(timestamp, scanId);
+    return added;
   });
 }

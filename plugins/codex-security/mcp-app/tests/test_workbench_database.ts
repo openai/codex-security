@@ -1711,7 +1711,7 @@ test("database-info upgrades a linked repository's stored43 history without losi
 });
 
 for (const preview of ["original", "reopened", "missing table"]) {
-  test(`imports explicit Standard reviews from the ${preview} preview`, async () => {
+  test(`imports explicit Standard reviews from the ${preview} preview`, async (t) => {
     const directory = await temporary.create("standard-review-upgrade-");
     const path = join(directory, "workbench.sqlite3");
     const old = new DatabaseSync(path);
@@ -1740,37 +1740,27 @@ for (const preview of ["original", "reopened", "missing table"]) {
     }
     old.close();
 
-    for (let open = 0; open < 2; open++) await databaseInfo(directory);
-    const current = new DatabaseSync(path);
-    try {
-      const reviewed = current
-        .prepare(
-          "SELECT relative_path, content_sha256, closed_at FROM standard_reviewed_files WHERE scan_id = 'scan'",
-        )
-        .all();
-      assert.deepEqual(
-        reviewed.map(Object.values),
-        preview === "missing table"
-          ? []
-          : [["reviewed", digest, "first review"]],
-      );
-      const receipt = migrationRecord(current, 42);
-      assert.equal(receipt?.name, previewName);
-      assert.equal(receipt?.applied_at, "original");
-      assert.equal(
-        storedValue(current, "scans", "name"),
-        preview === "reopened" ? "Saved title" : null,
-      );
-      if (preview !== "missing table")
-        assert.equal(
-          current
-            .prepare("SELECT count(*) AS n FROM standard_review_receipts")
-            .get()?.n,
-          2,
-        );
-      assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
-    } finally {
-      current.close();
-    }
+    await databaseInfo(directory);
+    await databaseInfo(directory);
+    const current = openRaw(t, path);
+    const reviewed = current
+      .prepare(
+        "SELECT relative_path, content_sha256, closed_at FROM standard_reviewed_files WHERE scan_id = 'scan'",
+      )
+      .all();
+    assert.deepEqual(
+      reviewed.map(Object.values),
+      preview === "missing table" ? [] : [["reviewed", digest, "first review"]],
+    );
+    const receipt = migrationRecord(current, 42);
+    assert.equal(receipt?.name, previewName);
+    assert.equal(receipt?.applied_at, "original");
+    assert.equal(
+      storedValue(current, "scans", "name"),
+      preview === "reopened" ? "Saved title" : null,
+    );
+    if (preview !== "missing table")
+      assert.equal(rowCount(current, "standard_review_receipts"), 2);
+    assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
   });
 }

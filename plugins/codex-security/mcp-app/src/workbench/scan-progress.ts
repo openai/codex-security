@@ -6,6 +6,7 @@ import {
 } from "./scan-owner";
 import { sqliteBusy } from "../sqlite";
 import { reviewedFileCount } from "./scan-summary";
+import { tableColumns } from "./sqlite-rows";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
@@ -47,7 +48,9 @@ function current(database: DatabaseSync, id: string) {
   return row;
 }
 
-const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
+const progressSnapshot = (
+  fileCount: string,
+) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
        coalesce(run.updated_at, '') AS review_updated_at,
        json_patch(
            json_object(
@@ -56,7 +59,7 @@ const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS 
                    json_object('closedRows', p.review_items_completed,
                                'filesTotal', p.scope_file_count,
                                'worklistRows', p.review_items_total),
-                   json_object('filesReviewed', nullif(${reviewedFileCount}, 0))
+                   json_object('filesReviewed', nullif(${fileCount}, 0))
                ),
                'phase', scans.phase,
                'phaseProgress', json_object('completed', p.phase_items_completed,
@@ -92,19 +95,11 @@ LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.i
 WHERE scans.id = ?`;
 
 export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  let select;
-  try {
-    select = database.prepare(progressSnapshot);
-  } catch (error) {
-    // Direct progress polling is read-only, including while an older host
-    // is running a scan that predates the optional file receipts table.
-    if (
-      !(error instanceof Error) ||
-      error.message !== "no such table: standard_reviewed_files"
-    )
-      throw error;
-    select = database.prepare(progressSnapshot.replace(reviewedFileCount, "0"));
-  }
+  // Read-only polling cannot migrate a database owned by an older host.
+  const receipts = tableColumns(database, "standard_reviewed_files");
+  const select = database.prepare(
+    progressSnapshot(receipts.size ? reviewedFileCount : "0"),
+  );
   select.setReadBigInts(true);
   const row = select.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
