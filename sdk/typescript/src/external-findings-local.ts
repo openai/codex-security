@@ -30,14 +30,17 @@ import {
   externalImportDisposition,
   requireIdentity,
   sourcePositionCounter,
+  validateSourceEnvelope,
   validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
+  importSummary,
   reportForJson,
   snapshotImportOptions,
   snapshotNormalizedFindings,
   snapshotSourceRepositories,
   type ExternalFindings,
+  type ExternalImportSummary,
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import {
@@ -218,14 +221,10 @@ export interface LocalExternalImportPreview extends ExternalFindings {
   };
 }
 
-export interface LocalExternalImportResult {
+export interface LocalExternalImportResult extends ExternalImportSummary {
   /** Present when the import saved a nonempty selection, including unchanged rows. */
   importId?: string;
   repository: string;
-  read: number;
-  report?: ExternalFindings["report"];
-  ready: number;
-  excluded: ExternalFindings["excluded"];
   findings: StoredExternalFinding[];
   counts: { created: number; updated: number; unchanged: number };
 }
@@ -859,9 +858,8 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
+  validateSourceEnvelope(current);
   validateLocalFindings(current);
-  if (current.report !== undefined && !isRecord(current.report))
-    throw new CodexSecurityError("Report metadata must be an object.");
   validateSourceRecords(current, "custom");
 
   const platform = references.find((ref) => ref.platform)?.platform;
@@ -1012,10 +1010,8 @@ export async function prepareCrowdStrikeCloudReport(
     localSourceIds.set(id, finding.source_finding_id);
     // The Git prefix can push a previously valid path or row over a Cloud limit.
     try {
-      report.findings.push({
-        source_finding_id: id,
-        evidence: validateExternalEvidence(projected.evidence),
-      });
+      validateExternalEvidence(projected.evidence);
+      report.findings.push(projected);
     } catch (error) {
       report.excluded.push({
         position,
@@ -1056,6 +1052,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
+  if (parsedInput === undefined) validateSourceEnvelope(current);
   validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
@@ -1694,15 +1691,8 @@ function preparedLocalStorage(
       const disposition = externalImportDisposition(current);
       if (disposition === "failed")
         throw new NoPublishableFindingsError(cloneImportPreview(current));
-      const summary = {
-        repository,
-        read: current.read,
-        ...(current.report === undefined
-          ? {}
-          : snapshotNormalizedFindings({ report: current.report })),
-        ready: current.findings.length,
-        excluded: structuredClone(current.excluded),
-      };
+      const { excluded, ...metadata } = importSummary(current);
+      const summary = { repository, ...metadata, excluded };
       if (disposition !== "ready") {
         return {
           ...summary,

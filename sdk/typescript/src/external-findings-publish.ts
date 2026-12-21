@@ -1,6 +1,7 @@
 import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
 import { prepareCrowdStrikeCloudReport } from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
+import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
   withPublicationLock as withImportLock,
@@ -24,7 +25,11 @@ import {
   unsuccessfulJob,
   type PrivateImportJob,
 } from "./private-finding-import.js";
-import { readCloudCredentials } from "./cloud-publish.js";
+import {
+  readCloudCredentials,
+  snapshotCloudCredentials,
+  type CloudCredentials,
+} from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
@@ -111,13 +116,18 @@ import {
   type ExternalSourceRepository,
   snapshotImportOptions,
   sourcePositionCounter,
+  validateSourceEnvelope,
   validateSourceRecords,
   cloneImportPreview,
+  importSummary,
   snapshotNormalizedFindings,
+  type ExternalFinding,
   type ExternalFindings,
+  type ExternalImportSummary,
 } from "./external-findings.js";
 import {
   canonicalNumber,
+  isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,
   scannerImportMediaType,
@@ -141,7 +151,7 @@ const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 /** Source and destination for evidence already normalized to the Cloud contract. */
 export interface NormalizedExternalPublicationOptions {
   repository: string;
-  provider: FindingImportRequest["source"]["provider"];
+  provider: Provider;
   sourceKey: string;
   /** Verified source repository URL for a CrowdStrike report. */
   sourceRepositoryUrl?: string;
@@ -162,7 +172,7 @@ export interface ExternalPublicationDependencies {
   sourceRepositories?: readonly ExternalSourceRepository[];
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
-  credentials?: () => Promise<{ access_token: string; account_id: string }>;
+  credentials?: () => Promise<CloudCredentials>;
   signal?: AbortSignal;
   onProgress?: (event: ExternalPublicationProgress) => void;
 }
@@ -180,14 +190,10 @@ export interface ExternalPublicationProgress {
 }
 
 /** Counts describe acknowledged receipts, even when later transport or readback fails. */
-export interface ExternalPublicationResult {
+export interface ExternalPublicationResult extends ExternalImportSummary {
   cloudApiUrl: string;
   cloudUrl?: string;
   status: "complete" | "partial" | "interrupted";
-  read: number;
-  report?: ExternalFindings["report"];
-  ready: number;
-  excluded: ExternalFindings["excluded"];
   receipts: FindingImportReceipt[];
   counts: Required<FindingImportReceipt["counts"]>;
   failures: { source_finding_id: string; code: string; message: string }[];
@@ -210,12 +216,14 @@ export class ExternalPublicationError extends CodexSecurityError {
   }
 }
 
+const savedSeverities = z.array(z.string()).optional();
+
 interface SavedSubmission {
   accountId: string;
   trivyRepositoryUrl?: string;
   requests: FindingImportRequest[];
   receipts?: FindingImportReceipt[];
-  repositorySeverities?: string[];
+  repositorySeverities?: z.infer<typeof savedSeverities>;
   semgrepPartialScopeDigest?: string;
   /** Catalog URL when this source selection was approved, before any repository rename. */
   approvedRepositoryUrl?: string;
@@ -364,8 +372,8 @@ async function readInBatches<T, U>(
 }
 
 function matchesRepositoryEvidence(
-  expected: ExternalFindings["findings"][number]["evidence"],
-  stored: ExternalFindings["findings"][number]["evidence"],
+  expected: ExternalFinding["evidence"],
+  stored: ExternalFinding["evidence"],
 ): boolean {
   const storedWire = canonicalJson(stored);
   if (canonicalJson(expected) === storedWire) return true;
@@ -469,16 +477,13 @@ function sameSubmission(
   );
 }
 
-function wireFinding({
-  source_finding_id,
-  evidence,
-}: ExternalFindings["findings"][number]) {
+function wireFinding({ source_finding_id, evidence }: ExternalFinding) {
   return { source_finding_id, evidence };
 }
 
 function submissionFindings(
   requests: readonly FindingImportRequest[],
-): ExternalFindings["findings"] {
+): ExternalFinding[] {
   return requests.flatMap((batch) => batch.items.map(wireFinding));
 }
 
@@ -762,6 +767,8 @@ export async function prepareNormalizedPublication(
 ): Promise<PreparedExternalPublication> {
   const settings = snapshotImportOptions(options);
   requireCloudReader(settings);
+  if (!isCloudImportProvider(settings.provider))
+    throw new CodexSecurityError("Unsupported Cloud import provider.");
   return preparePublicationInput(
     normalizedPublicationInput(input, settings.provider),
     settings,
@@ -953,6 +960,7 @@ function normalizedPublicationInput(
     "cloud",
     provider,
   );
+  validateSourceEnvelope(current);
   if (current.snykRestContext !== undefined) {
     if (provider !== "snyk")
       throw new CodexSecurityError(
@@ -1186,10 +1194,11 @@ async function preparePublicationInput(
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
   cloudFindingsUrl(environment, repository);
-  const credentials = await (
-    dependencies.credentials ??
-    (() => readCloudCredentials(environment, dependencies.signal))
-  )();
+  const getCredentials = dependencies.credentials;
+  const credentials =
+    getCredentials == null
+      ? await readCloudCredentials(environment, dependencies.signal)
+      : snapshotCloudCredentials(await getCredentials());
   const mediaType = scannerImportMediaType(provider);
   let importScope: "personal" | "workspace" | undefined;
   let canStartJob = false;
@@ -1425,6 +1434,10 @@ async function preparePublicationInput(
     )
       throw new Error("Saved import destination does not match.");
     checkFindingProvider({ ...parsed, findings: actual }, provider);
+    if (!savedSeverities.validate(content.repositorySeverities))
+      throw new CodexSecurityError(
+        "Saved repository severities must be an array of strings.",
+      );
     const expected = repositoryFindings(parsed, content.repositorySeverities);
     if (canonicalJson(actual) !== canonicalJson(expected.map(wireFinding)))
       throw new CodexSecurityError(
@@ -1927,10 +1940,7 @@ async function preparePublicationInput(
           const result: ExternalPublicationResult = {
             cloudApiUrl: preview.cloudApiUrl,
             status: "interrupted",
-            read: parsed.read,
-            ready: parsed.findings.length,
-            report: parsed.report,
-            excluded: parsed.excluded,
+            ...importSummary(parsed),
             receipts: [],
             counts: { created: 0, updated: 0, unchanged: 0, error: 0 },
             failures: [],
@@ -2186,12 +2196,7 @@ async function preparePublicationInput(
           cloudUrl: preview.cloudUrl,
           status:
             direct.excluded.length || counts.error ? "partial" : "complete",
-          read: parsed.read,
-          ...(parsed.report === undefined
-            ? {}
-            : snapshotNormalizedFindings({ report: parsed.report })),
-          ready,
-          excluded: direct.excluded,
+          ...importSummary(direct),
           receipts: acknowledged.map(({ receipt }) => receipt),
           counts,
           failures,

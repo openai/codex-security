@@ -3,6 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type {
+  ExternalFinding,
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
@@ -113,14 +114,13 @@ function detectionId(
 
 /** Project the single location checked by crowdstrikeCheckout into the Cloud namespace. */
 export function projectCrowdStrikeFinding(
-  { evidence, ...finding }: ExternalFindings["findings"][number],
+  { evidence }: ExternalFinding,
   prefix: string,
 ) {
   const data = evidence.source_data!;
   const location = evidence.locations![0]!;
   const path = prefix ? `${prefix}/${location.path}` : location.path;
   return {
-    ...finding,
     source_finding_id: detectionId(
       record(data["rule"], "CrowdStrike rule"),
       record(data["detection"], "CrowdStrike detection"),

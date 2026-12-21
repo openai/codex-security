@@ -4,8 +4,10 @@ import {
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
+import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
+  exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
   scannerPrimaryUrl,
@@ -135,11 +137,7 @@ type InputRecord = {
   kind?: "sca" | "sca_csv" | RepositoryFindingKind | "cloud_configuration";
 };
 
-type RepositoryMetadata = {
-  id: string | null;
-  name: string | null;
-  url: string;
-};
+type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
 type FindingInput = {
   records: InputRecord[];
@@ -638,7 +636,7 @@ function normalizeFindings(
           item.kind === "sca_csv"
             ? text(record?.["ID"])
             : (text(record?.["source_finding_id"]) ?? text(record?.["id"])),
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }
