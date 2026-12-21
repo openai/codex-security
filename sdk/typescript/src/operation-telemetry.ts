@@ -1,5 +1,3 @@
-import type { ScanMode } from "./scan-modes.js";
-import type { ValidationDisposition } from "./finding-store.js";
 import { nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
@@ -52,7 +50,7 @@ export interface OperationTelemetryEvent {
     | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
-  mode?: ScanMode | "multi-pass";
+  mode?: "standard" | "deep" | "multi-pass";
   resumed: boolean;
   /** True when this call returned a saved result without starting new work. */
   reusedResult?: boolean;
@@ -65,7 +63,8 @@ export interface OperationTelemetryEvent {
   deferredCount?: number;
   pluginVersion?: string;
   providerFamily?: string;
-  validationDisposition?: ValidationDisposition;
+  validationDisposition?:
+    "reportable" | "suppressed" | "not_applicable" | "deferred";
   artifactComplete?: boolean;
   collection: { persisted: number; writeFailures: number };
 }
