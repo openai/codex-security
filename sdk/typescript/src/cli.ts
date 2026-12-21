@@ -13497,7 +13497,7 @@ export async function readSkillCommandOutput(
   }
 
   for await (const line of createInterface({ input: Readable.from(stream) })) {
-    if (line.trim().length === 0) continue;
+    if (connectionClosed || line.trim().length === 0) continue;
     const value = asRecord(parseJson(() => line));
     if (!value) continue;
     if (appServer !== undefined) {
@@ -13564,6 +13564,13 @@ export async function readSkillCommandOutput(
         ) {
           configureThread(value);
         } else if (value["id"] === 2) {
+          if (threadId !== undefined) {
+            connectionClosed = true;
+            completed = false;
+            message = undefined;
+            fail("Codex returned a duplicate thread reply.");
+            continue;
+          }
           await appServer.onThreadStarted?.();
           const parsed = appServerThreadReply.safeParse(value["result"]);
           if (!parsed.success) {

@@ -1674,6 +1674,23 @@ process.stdout.write(JSON.stringify({
     });
   });
 
+  test.each([threadId, "replacement"])(
+    "a duplicate thread reply cannot reuse a pending answer (%s)",
+    async (nextThread) => {
+      const result = await readTurn([
+        threadReply,
+        turnReply,
+        item("Pending answer"),
+        { id: 2, result: { thread: { id: nextThread } } },
+        completed(nextThread),
+      ]);
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned a duplicate thread reply.",
+      });
+    },
+  );
+
   test("an early turn notification must agree with the start reply", async () => {
     const started = {
       method: "turn/started",
