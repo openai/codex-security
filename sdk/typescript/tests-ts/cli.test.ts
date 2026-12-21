@@ -474,6 +474,7 @@ describe("CLI", () => {
         properties: {
           path: { type: "array" },
           mode: { enum: ["standard", "deep"] },
+          chaining: { type: "boolean", default: true },
           leads: { type: "array" },
           dependencyWorkers: { type: "integer" },
           leadWorkers: { type: "integer" },
@@ -740,6 +741,7 @@ describe("CLI", () => {
     for (const args of [
       ["scan", ".", "--working-tree=1", "--dry-run"],
       ["scan", ".", "--workingTree=treu", "--dry-run"],
+      ["scan", ".", "--chaining=off", "--dry-run"],
       ["scan", "--mock", "--dry-run=1"],
       ["scan", "--working-tree=1", "--schema"],
       ["scan", "import", "--csv", "unread.csv", "--dry-run=TRUE"],
@@ -2537,6 +2539,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
       expect(parseCodexOverrides([`model=\"${value}\"`])["model"]).toBe(value);
     }
   });
+
+  test("preserves quoted dates and safe integers in --codex values", () => {
+    expect(
+      parseCodexOverrides(["profile='2026-04-05'", "limit=9007199254740991"]),
+    ).toEqual({ profile: "2026-04-05", limit: Number.MAX_SAFE_INTEGER });
+  });
+
+  test.each([
+    "2026-04-05",
+    "9007199254740992",
+    "[9223372036854775807]",
+    "{ __proto__ = 9223372036854775807 }",
+    "{ x = inf }",
+  ])(
+    "rejects a TOML value that cannot be represented in a JSON override (%s)",
+    (value) => {
+      expect(() => parseCodexOverrides([`custom=${value}`])).toThrow(
+        /JSON-compatible/,
+      );
+    },
+  );
 
   test("rejects prototype-bearing override paths", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {

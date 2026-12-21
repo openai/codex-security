@@ -7,6 +7,7 @@ import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
 import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import { isReportableFinding } from "../src/scan-settings.js";
 import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -35,7 +36,7 @@ function renderSelection(
   const app = render(
     createElement(PatchTui, {
       repository,
-      findings: inputFindings,
+      findings: inputFindings.filter(isReportableFinding),
       ...options,
       onComplete: (value) => selected.push(value),
     }),
@@ -77,6 +78,16 @@ async function readDetails(app: App) {
   }
   return frames.join("\n");
 }
+
+test("informational findings are excluded from the patch selection", async () => {
+  const { app, selected } = renderSelection(
+    findings(["high", "informational", "low"]),
+  );
+  await press(app, enter);
+  expect(selected).toEqual([
+    { severity: "low", occurrenceIds: ["occ_1", "occ_3"] },
+  ]);
+});
 
 test("orders findings by severity while keeping navigation and selection aligned", async () => {
   const inputFindings = findings(["low", "high", "medium", "critical", "high"]);

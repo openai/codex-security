@@ -3,11 +3,15 @@ import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
-import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
 import {
+  emptyLegacyCoverage,
+  manifestIsSealed,
+  draftReviewState,
+} from "../sealed-contract";
+import {
+  expectedCoverageMode,
   readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
@@ -20,8 +24,8 @@ import type { Observations } from "./worker-observation";
 type Document = Record<string, unknown>;
 // Preserve the canonical document order expected by scan finalization.
 export type ScanDocuments = [
-  manifest: Document,
-  findings: Document,
+  manifest: Document & { scan: Document },
+  findings: Document & { findings: unknown },
   coverage: Document,
 ];
 
@@ -258,22 +262,28 @@ export function captureParent(
   const document = read("findings.json");
   const findings = document?.findings;
   if (!Array.isArray(findings)) return;
-  const scope = isRecord(body.scope) ? body.scope : {};
-  const coverage: Document | undefined = legacy
-    ? read(input)
-    : trackingReviewState({
-        ...body,
-        id: body.id ?? null,
-        scope: { includePaths: [], excludePaths: [], ...scope },
-      } as unknown as ScanManifest["scan"]);
-  if (!coverage) return;
+  const scope = body.scope ?? {};
+  const external = legacy ? read(input) : undefined;
+  if (legacy && !external) return;
+  // An empty legacy document has no recorded reviews. Derive its inventory
+  // from registration without replacing a supplied strategy or any evidence.
+  const coverage: Document =
+    external && !emptyLegacyCoverage(body, external)
+      ? external
+      : draftReviewState({
+          ...(legacy ? { mode: expectedCoverageMode(scan) } : body),
+          id: body.id ?? null,
+          scope: isRecord(scope)
+            ? { includePaths: [], excludePaths: [], ...scope }
+            : scope,
+        });
   if (
-    scan.mode === "diff" &&
+    (scan.mode === "diff" || scan.mode === "standard") &&
     scan.status === "failed" &&
     [
       body.id,
       document?.scanId,
-      legacy ? coverage.scanId : asRecord(body.reviewState)?.scanId,
+      external ? external.scanId : asRecord(body.reviewState)?.scanId,
     ].some((id) => id !== undefined && id !== scan.id)
   )
     return;
@@ -453,7 +463,7 @@ export function simpleParent(
   coverage: Document,
   importSource?: string,
 ) {
-  const identities = new Set<string>();
+  const identities = new Map<string, Document>();
   for (const finding of findings) {
     if (
       !isRecord(finding) ||
@@ -479,8 +489,20 @@ export function simpleParent(
       finding.ruleId ?? null,
       finding.identity ?? finding,
     ]);
-    if (identities.has(key)) return false;
-    identities.add(key);
+    const previous = identities.get(key);
+    // Standard recovery validates siblings separately. Its scope filter runs
+    // after reconciliation, so require duplicate observations at the same site.
+    if (
+      previous &&
+      !(
+        scan.status === "failed" &&
+        scan.mode === "standard" &&
+        isRecord(finding.identity) &&
+        isDeepStrictEqual(finding.locations, previous.locations)
+      )
+    )
+      return false;
+    identities.set(key, finding);
   }
   for (const key of ["surfaces", "deferred"]) {
     const rows = coverage[key] ?? [];

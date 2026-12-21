@@ -1,3 +1,4 @@
+import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
@@ -268,12 +269,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   );
   const parsed = await readVendorFindings(f.file);
   expect(parsed.read).toBe(3);
-  expect(parsed.excluded).toMatchObject([
-    {
-      source_finding_id: "network",
-      reason: expect.stringContaining("external network"),
-    },
-  ]);
+  expect(parsed.excluded).toHaveLength(1);
+  expect(parsed.excluded[0]?.source_finding_id).toBe("network");
+  expect(parsed.excluded[0]?.reason).toContain("external network");
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: report.id,
     evidence: {
@@ -829,10 +827,16 @@ test("an empty monitored Snyk capture finishes without an upload after catalog l
   const report = snykRestFixture("open-source");
   report.pages = [{ startingAfter: null, responseJson: '{"data":[]}' }];
   const f = await fixture(report, report.sourceRepositoryUrl);
-  expect(await runJson(f.commandFor("snyk"), f.cliDeps)).toMatchObject({
-    status: "empty",
-    published: false,
-  });
+  const explicit = f.commandFor("snyk");
+  const detected = [...explicit];
+  detected.splice(detected.indexOf("--provider"), 2);
+  for (const command of [explicit, detected]) {
+    expect(await runJson(command, f.cliDeps)).toMatchObject({
+      status: "empty",
+      published: false,
+      source: { provider: "snyk", source_key: options.sourceKey },
+    });
+  }
   expect(f.posts).toHaveLength(0);
 });
 
@@ -919,6 +923,53 @@ test("normalized imports reject inconsistent counts and exclusion positions befo
       prepareNormalizedExternalPublication(selection, options, deps),
     ).rejects.toThrow(error);
   }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized imports check the serialized report and exclusions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const valid = selectedRows(localFinding());
+  const exclusion = {
+    position: 2,
+    source_finding_id: null,
+    reason: "Excluded",
+  };
+  for (const [fields, message] of [
+    [{ report: 42 }, "Report metadata"],
+    [{ excluded: [{ ...exclusion, reason: 42 }] }, "reason"],
+    [
+      { excluded: [{ ...exclusion, source_finding_id: false }] },
+      "source_finding_id",
+    ],
+    [{ excluded: "" }, "excluded"],
+  ] as const) {
+    const selection = {
+      ...valid,
+      toJSON: () => ({ ...valid, read: 2, ...fields }),
+    };
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(message);
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(message);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
+test("normalized Cloud publication requires a Cloud provider before authentication", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      {
+        ...options,
+        // @ts-expect-error A JavaScript caller can supply an unsupported provider.
+        provider: "invalid",
+      },
+      deps,
+    ),
+  ).rejects.toThrow("Unsupported Cloud import provider");
   expect(deps.credentials).not.toHaveBeenCalled();
 });
 
@@ -1176,6 +1227,7 @@ async function privateUploadFixture<
       headers: {
         Date: "Sat, 01 Jan 2000 00:00:00 GMT",
         "Retry-After": inbox.retryAfter,
+        "Content-Type": f.state.mediaType,
       },
     });
   const fileId = "aifile_" + "a".repeat(32);
@@ -1212,7 +1264,10 @@ async function privateUploadFixture<
           ? Response.json(privateFileMetadata(fileId, prior.bytes))
           : new Response(null, { status: 404 });
       }
+      if (path.startsWith(jobsPath))
+        expect(headers.get("Accept")).toBe(f.state.mediaType);
       if (path === jobsPath) {
+        expect(headers.get("Content-Type")).toBe(f.state.mediaType);
         expect(init.method).toBe("POST");
         jobs.push(JSON.parse(String(init.body)));
         if (inbox.status === "interrupted")
@@ -1890,7 +1945,7 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   const { semgrepPlatformScope, ...normalized } =
     normalizeSemgrepPlatformFindings(report, {}, "cloud");
   const sarif = semgrepSarif();
-  Object.assign(sarif.runs[0]!, {
+  Object.assign(sarif.runs[0], {
     versionControlProvenance: [{ repositoryUri: url, branch: "other" }],
   });
   const findings = normalized.findings.concat(
@@ -1971,7 +2026,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   ).toBeUndefined();
   const other = "https://scm.example.test/Other/Project";
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
+  const run = sarif.runs[0];
   Object.assign(run, { versionControlProvenance: [{ repositoryUri: other }] });
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
@@ -3792,6 +3847,20 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
+test("a saved severity string cannot admit findings by substring", async () => {
+  const f = await fixture();
+  await f.loseResponse(await f.prepareFile());
+  const path = await f.pendingPath();
+  const bytes = JSON.stringify({
+    ...JSON.parse(await readFile(path, "utf8")),
+    repositorySeverities: "not-high",
+  });
+  await writeFile(path, bytes);
+  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
+  expect(await readFile(path, "utf8")).toBe(bytes);
+  expect(f.posts).toHaveLength(1);
+});
+
 test("lock cancellation does not report a saved receipt for another request", async () => {
   const f = await fixture();
   await f.failReadback(await f.prepareFile());
@@ -4940,6 +5009,79 @@ test("publication requires an affirmative confirmation to write findings", async
   expect(headless.stderr.text()).toContain("needs confirmation");
   expect(f.posts).toHaveLength(0);
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
+});
+
+test.each(["repository", "private"])(
+  "a prepared %s publication keeps its account and selection through a retry",
+  async (transport) => {
+    const { f, deps, inbox } = await privateUploadFixture([], "wiz");
+    if (transport === "repository") {
+      delete f.state.catalogHeaders[privateProvidersHeader];
+      f.state.brokenReadback = true;
+    }
+    const input = {
+      read: 2,
+      findings: [localFinding()],
+      excluded: [
+        { position: 2, source_finding_id: null, reason: "Unsupported row" },
+      ],
+      report: { scanner: "example" },
+    };
+    const credentials = {
+      account_id: f.state.accountId,
+      access_token: "synthetic-token",
+    };
+    const prepared = await prepareNormalizedExternalPublication(
+      input,
+      options,
+      {
+        ...deps,
+        credentials: async () => credentials,
+        onProgress({ phase }) {
+          if (phase === "uploading") {
+            credentials.account_id = "another-account";
+            credentials.access_token = "another-token";
+          }
+        },
+      },
+    );
+    expect(prepared.preview.accountId).toBe(f.state.accountId);
+    const failure = await publicationFailure(prepared);
+    expect(failure.message).toContain(
+      transport === "repository"
+        ? "Readback unavailable"
+        : "Interrupted private upload",
+    );
+    failure.result.excluded.length = 0;
+    failure.result.report!["scanner"] = "changed";
+    f.state.brokenReadback = false;
+    inbox.recoverUpload = true;
+    expect(await prepared.publish()).toMatchObject({
+      status: "partial",
+      excluded: input.excluded,
+      report: input.report,
+    });
+  },
+);
+
+test("invalid supplied credentials fail before discovery without reflecting their contents", async () => {
+  const deps = rejectCloudAccess();
+  await expect(
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        ...deps,
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: " ",
+        }),
+      },
+    ),
+  ).rejects.toMatchObject({
+    message: "Cloud publication requires an access token and account ID.",
+  });
+  expect(deps.fetch).not.toHaveBeenCalled();
 });
 
 test("normalized SDK publication preserves caller evidence and exclusion accounting", async () => {
@@ -6153,8 +6295,7 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
-  const input = opengrepJson();
-  input.results = [];
+  const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);
   await expect(
     f.prepareFile({
@@ -6162,7 +6303,7 @@ test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading"
       provider: "opengrep",
       sourceRepositoryUrl: "https://github.com/example/project",
     }),
-  ).rejects.toThrow(input.errors[0]!.message);
+  ).rejects.toThrow(input.errors[0].message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6226,11 +6367,12 @@ test("Semgrep native percent paths retain CE records through JSON-to-SARIF publi
 });
 
 test("Semgrep publication retains unsupported SARIF bases without repository locations", async () => {
-  const input: any = semgrepSarif();
-  const run = input.runs[0];
+  const input = semgrepSarif();
+  const run = Object.assign(input.runs[0], {
+    originalUriBaseIds: { ROOT: { uri: "file:///outside/" } },
+  });
   run.results[0].locations[0].physicalLocation.artifactLocation.uriBaseId =
     "ROOT";
-  run.originalUriBaseIds = { ROOT: { uri: "file:///outside/" } };
   const f = await fixture(input);
   const settings = {
     ...options,
@@ -7079,4 +7221,388 @@ test("stored publication reports unsupported providers and Cloud-only exclusions
   cloud.state.repositoryUrl = "https://github.com/example/another";
   await expect(local.prepare(selection)).rejects.toThrow(/does not match/);
   expect(cloud.posts).toHaveLength(1);
+});
+
+const scannerMedia =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+const scopeHeader = "Codex-Security-Import-Scope";
+function crowdstrikeReport(file: string) {
+  return {
+    fcs_version: "4.2.3",
+    rule_detections: [
+      {
+        rule_uuid: "10000000-0000-4000-8000-000000000001",
+        rule_name: "Public port",
+        severity: "High",
+        detections: [{ file, file_sha256: hash("sha256", ""), line: 7 }],
+      },
+    ],
+  };
+}
+
+test("CrowdStrike Cloud locations and identities use the Git root across entrypoints", async () => {
+  const {
+    f: cloud,
+    deps: privateDeps,
+    inbox,
+    uploads,
+  } = await privateUploadFixture(
+    crowdstrikeReport("main.tf"),
+    "crowdstrike",
+    exampleRepository,
+  );
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  const checkout = join(local.repository, "infra", "network files");
+  await mkdir(checkout, { recursive: true });
+  await writeFile(join(checkout, "main.tf"), "");
+  await writeFile(join(local.repository, "main.tf"), "different root file");
+  const settings = {
+    ...options,
+    provider: "crowdstrike",
+    sourceRepositoryUrl: exampleRepository,
+  } as const;
+  const deps = { ...local.deps, sourceCheckout: checkout };
+  const command = cloud.commandFor("crowdstrike");
+  command.splice(command.indexOf("--provider"), 2);
+  const detected = await runJson(
+    [...command, "--source-repository-url", exampleRepository, "--dry-run"],
+    {
+      ...cloud.cliDeps,
+      environment: local.deps.environment,
+      currentDirectory: () => checkout,
+    },
+  );
+  const input = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  const raw = await prepareExternalPublication(cloud.file, settings, deps);
+  expect(detected.findings).toEqual(raw.preview.findings);
+  const normalized = await prepareNormalizedExternalPublication(
+    input,
+    settings,
+    deps,
+  );
+  const imported = await prepareLocalExternalImport(
+    cloud.file,
+    { ...settings, repository: checkout },
+    deps,
+  );
+  await imported.import();
+  const [row] = await listLocalExternalFindings({ repository: checkout }, deps);
+  const selection = {
+    repository: checkout,
+    findings: [{ id: row!.id, version: row!.version }],
+  };
+  await rm(cloud.file);
+  cloud.state.repositoryUrl = "https://github.com/example/other";
+  await expect(local.prepare(selection)).rejects.toThrow(
+    /selected Cloud repository/,
+  );
+  cloud.state.repositoryUrl = exampleRepository;
+  const { groups, excluded } = await local.prepare(selection);
+  expect(excluded).toEqual([]);
+  const path = "infra/network files/main.tf";
+  const rootReport = join(cloud.root, "root.json");
+  await writeFile(rootReport, JSON.stringify(crowdstrikeReport(path)));
+  const root = await readCrowdStrikeFindings(rootReport, exampleRepository);
+  const publishedId = root.findings[0]!.source_finding_id;
+  expect(row!.sourceFindingId).toBe(input.findings[0]!.source_finding_id);
+  expect(row!.sourceFindingId).not.toBe(publishedId);
+  for (const preview of [raw.preview, normalized.preview, groups[0]!.preview]) {
+    expect(preview.findings[0]!.source_finding_id).toBe(publishedId);
+    const evidence = preview.findings[0]!.evidence;
+    expect(evidence.locations).toEqual([{ path, line: 7 }]);
+    expect(evidence.source_data).toEqual(
+      input.findings[0]!.evidence.source_data,
+    );
+  }
+  expect(input.findings[0]!.evidence.locations?.[0]?.path).toBe("main.tf");
+  expect(row!.evidence.locations?.[0]?.path).toBe("main.tf");
+  expect(cloud.posts).toHaveLength(0);
+  expect((await groups[0]!.publish(groups[0]!.reviewId)).verified).toBe(1);
+  const sibling = join(local.repository, "sibling");
+  await mkdir(sibling);
+  await writeFile(join(sibling, "main.tf"), "");
+  const other = await prepareNormalizedExternalPublication(input, settings, {
+    ...deps,
+    sourceCheckout: sibling,
+  });
+  expect((await other.publish()).counts.created).toBe(1);
+  expect(cloud.reports.size).toBe(2);
+  expect(cloud.reports.get(publishedId)?.evidence).toMatchObject({
+    locations: [{ path }],
+    source_data: row!.evidence.source_data,
+  });
+  const fromRoot = await prepareExternalPublication(rootReport, settings, {
+    ...deps,
+    sourceCheckout: local.repository,
+  });
+  expect(fromRoot.preview.requests[0]!.items[0]).toMatchObject({
+    source_finding_id: publishedId,
+    expected_version: 1,
+  });
+  // FCS has no detection ID. A line move changes identity even at the same path.
+  const moved = crowdstrikeReport(path);
+  moved.rule_detections[0]!.detections[0]!.line++;
+  await writeFile(rootReport, JSON.stringify(moved));
+  const movedPreview = await prepareExternalPublication(rootReport, settings, {
+    ...deps,
+    sourceCheckout: local.repository,
+  });
+  expect(movedPreview.preview.findings[0]!.source_finding_id).not.toBe(
+    publishedId,
+  );
+
+  const renamed = structuredClone(root);
+  renamed.findings[0]!.source_finding_id = "caller-supplied-id";
+  const normalizedFromRoot = await prepareNormalizedExternalPublication(
+    renamed,
+    settings,
+    { ...deps, sourceCheckout: local.repository },
+  );
+  expect(normalizedFromRoot.preview.requests[0]!.items[0]).toMatchObject({
+    source_finding_id: publishedId,
+    expected_version: 1,
+  });
+
+  cloud.state.catalogHeaders = {
+    [scopeHeader]: "workspace",
+    [privateProvidersHeader]: "crowdstrike",
+  };
+  inbox.interruptUpload = false;
+  const {
+    groups: [workspace],
+  } = await prepareStoredFindingsPublication(selection, options, {
+    ...deps,
+    fetch: privateDeps.fetch,
+  });
+  expect(
+    (await workspace!.publish(workspace!.reviewId)).privateJob?.status,
+  ).toBe("completed");
+  expect(JSON.parse(uploads[0]!.bytes).findings[0]).toMatchObject({
+    source_finding_id: publishedId,
+    evidence: {
+      locations: [{ path, start_line: 7 }],
+      source_data: input.findings[0]!.evidence.source_data,
+    },
+  });
+  const receipts = await listLocalFindingPublications(
+    { repository: checkout },
+    deps,
+  );
+  for (const outcome of ["created", "private_job"])
+    expect(receipts).toContainEqual(
+      expect.objectContaining({
+        ...selection.findings[0],
+        outcome,
+      }),
+    );
+});
+
+async function crowdstrikePublicationFixture() {
+  const cloud = await privateUploadFixture(
+    crowdstrikeReport("main.tf"),
+    "crowdstrike",
+    exampleRepository,
+  );
+  const { f, deps } = cloud;
+  const local = await storedPublicationFixture(f);
+  cleanups.push(() => local[Symbol.asyncDispose]());
+  await writeFile(join(local.repository, "main.tf"), "");
+  const prepare = (fetch = deps.fetch) =>
+    prepareExternalPublication(
+      f.file,
+      {
+        ...options,
+        provider: "crowdstrike",
+        sourceRepositoryUrl: exampleRepository,
+      },
+      { ...local.deps, fetch, sourceCheckout: local.repository },
+    );
+  return { ...cloud, prepare };
+}
+
+test("CrowdStrike rejects conflicting provider enrollment across catalog pages", async () => {
+  const { f, prepare, deps } = await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  await expect(
+    prepare(async (input, init) => {
+      const url = new URL(input);
+      if (
+        !url.pathname.endsWith("/repositories") ||
+        url.searchParams.has("page")
+      )
+        return deps.fetch(input, init);
+      return Response.json(
+        { object: "page", data: [], has_more: true, next: "second" },
+        {
+          headers: {
+            "Content-Type": scannerMedia,
+            [scopeHeader]: "workspace",
+            [privateProvidersHeader]: "semgrep",
+          },
+        },
+      );
+    }),
+  ).rejects.toThrow(/provider/i);
+});
+
+test.each([
+  ["personal", "scope"],
+  ["personal", "environment"],
+  ["workspace", "provider"],
+  ["workspace", "repository"],
+] as const)(
+  "CrowdStrike rechecks the %s destination after preview if the %s changes",
+  async (scope, change) => {
+    const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+    f.state.mediaType = scannerMedia;
+    f.state.catalogHeaders[scopeHeader] = scope;
+    const prepared = await prepare();
+    if (change === "scope") f.state.catalogHeaders[scopeHeader] = "workspace";
+    if (change === "provider")
+      delete f.state.catalogHeaders[privateProvidersHeader];
+    if (change === "environment") f.state.environmentId = "different";
+    if (change === "repository")
+      f.state.repositoryUrl = "https://github.com/other/project";
+    await expect(prepared.publish()).rejects.toThrow(
+      /scope|provider|repository changed/i,
+    );
+    expect(uploads).toHaveLength(0);
+    expect(jobs).toHaveLength(0);
+    expect(f.posts).toHaveLength(0);
+  },
+);
+
+test("CrowdStrike checks the Cloud representation, scope and private provider before uploading", async () => {
+  const { f, uploads, prepare, inbox, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await expect(prepare()).rejects.toThrow(/representation/);
+  f.state.mediaType = scannerMedia;
+  delete f.state.catalogHeaders[scopeHeader];
+  await expect(prepare()).rejects.toThrow(/invalid import scope/);
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  f.state.catalogHeaders[privateProvidersHeader] = "semgrep";
+  await expect(prepare()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Interrupted private upload",
+  );
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(prepare()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(0);
+
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  inbox.recoverUpload = true;
+  const accepted = await (await prepare()).publish();
+  expect(accepted.privateJob?.status).toBe("completed");
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  expect((await (await prepare()).publish()).privateJob?.id).toBe(
+    accepted.privateJob?.id,
+  );
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+});
+
+test("CrowdStrike excludes only rows that exceed Cloud limits after Git-root projection", async () => {
+  const cloud = await fixture(crowdstrikeReport("main.tf"), exampleRepository);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  const checkout = join(local.repository, "infra");
+  await mkdir(checkout);
+  await writeFile(join(checkout, "main.tf"), "");
+  await writeFile(join(checkout, "other.tf"), "");
+  const settings = {
+    ...options,
+    provider: "crowdstrike",
+    sourceRepositoryUrl: exampleRepository,
+  } as const;
+  const deps = { ...local.deps, sourceCheckout: checkout };
+  const input = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  // Exactly at the Cloud limit until the checkout prefix is added.
+  const { evidence } = input.findings[0]!;
+  const data = evidence.source_data!;
+  data["padding"] = "";
+  data["padding"] = "x".repeat(
+    256 * 1024 - Buffer.byteLength(JSON.stringify(evidence)),
+  );
+  const prepare = () =>
+    prepareNormalizedExternalPublication(input, settings, deps);
+  await expect(prepare()).rejects.toBeInstanceOf(NoPublishableFindingsError);
+  expect(cloud.state.catalogReads).toBe(0);
+  await writeFile(cloud.file, JSON.stringify(crowdstrikeReport("other.tf")));
+  const other = await readCrowdStrikeFindings(cloud.file, exampleRepository);
+  input.findings.push(...other.findings);
+  input.read = 3;
+  input.excluded.push({
+    position: 1,
+    source_finding_id: null,
+    reason: "Previous exclusion",
+  });
+  const { preview } = await prepare();
+  expect(preview.excluded).toMatchObject([
+    { position: 1 },
+    {
+      position: 2,
+      source_finding_id: input.findings[0]!.source_finding_id,
+      reason: expect.stringContaining("256 KiB"),
+    },
+  ]);
+  expect(preview.findings).toMatchObject([
+    { evidence: { locations: [{ path: "infra/other.tf" }] } },
+  ]);
+});
+
+test("a stored CrowdStrike finding cannot borrow another import's verified repository", async () => {
+  const cloud = await fixture(crowdstrikeReport("first.tf"), exampleRepository);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders = { [scopeHeader]: "personal" };
+  await using local = await storedPublicationFixture(cloud);
+  await writeFile(join(local.repository, "first.tf"), "");
+  await writeFile(join(local.repository, "second.tf"), "");
+  const first = await local.store(
+    "crowdstrike",
+    await readCrowdStrikeFindings(cloud.file),
+  );
+  await writeFile(cloud.file, JSON.stringify(crowdstrikeReport("second.tf")));
+  const second = await local.store(
+    "crowdstrike",
+    await readCrowdStrikeFindings(cloud.file, exampleRepository),
+    exampleRepository,
+  );
+  const findings = [...first.findings, ...second.findings].map(
+    ({ id, version }) => ({ id, version }),
+  );
+  await expect(
+    local.prepare({ repository: local.repository, findings }),
+  ).rejects.toThrow(/verified source repository/);
+  expect(cloud.state.catalogReads).toBe(0);
+});
+
+test("a CrowdStrike readback cannot resume an interrupted replacement upload after access is revoked", async () => {
+  const { f, prepare, inbox, uploads, jobs } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  inbox.interruptUpload = false;
+  inbox.status = "failed";
+  expect((await (await prepare()).publish()).privateJob?.status).toBe("failed");
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  const readback = await prepare();
+  f.state.catalogHeaders[privateProvidersHeader] = "crowdstrike";
+  inbox.interruptUpload = true;
+  await expect((await prepare()).publish()).rejects.toThrow(
+    "Interrupted private upload",
+  );
+  delete f.state.catalogHeaders[privateProvidersHeader];
+  await expect(readback.publish()).rejects.toThrow(/unavailable/);
+  expect(uploads).toHaveLength(2);
+  expect(jobs).toHaveLength(1);
 });
