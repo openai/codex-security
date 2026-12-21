@@ -20,7 +20,7 @@ jobs:
       - name: Install ShellCheck and zizmor
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: shellcheck@0.11.0,zizmor@1.30.1
+          tool: shellcheck@0.12.0,zizmor@1.33.1
       - name: Install actionlint
         shell: bash
         run: |
