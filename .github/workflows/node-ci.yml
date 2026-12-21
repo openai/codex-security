@@ -140,13 +140,17 @@ jobs:
         run: pnpm pack --pack-destination ../../dist
       - name: Inspect archive contents
         working-directory: sdk/typescript
-        run: node scripts/check-package.mjs ../../dist/*.tgz ../../plugins/codex-security/plugin-files.json
+        run: |
+          node scripts/check-package.mjs --pack-daybreak ../../dist/daybreak ../../dist/*.tgz ../../plugins/codex-security/plugin-files.json
+          node scripts/check-package.mjs --daybreak ../../dist/daybreak/*.tgz ../../plugins/codex-security/plugin-files.json
       - name: Upload package for this commit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}
           overwrite: true
-          path: dist/*.tgz
+          path: |
+            dist/*.tgz
+            dist/daybreak/*.tgz
           if-no-files-found: error
           retention-days: 7
 
@@ -262,6 +266,10 @@ jobs:
           # A successful main push can be tagged for release. Only PRs sample retries by runtime.
           PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.22.2' || strategy.job-total == 1 }}
         run: node scripts/check-package.mjs ../../dist/*.tgz
+
+      - name: Check Daybreak alone and alongside Codex Security
+        shell: bash
+        run: node sdk/typescript/scripts/smoke-daybreak.mjs dist/*.tgz dist/daybreak/*.tgz
 
       - name: Check Action against the release candidate
         if: &check-action-candidate matrix.os == 'ubuntu-latest' && matrix.node == '24'
@@ -552,10 +560,11 @@ jobs:
         env: *windows-shard-env
         shell: pwsh
         run: |
-          $ripgrep = 'ripgrep-15.2.0-x86_64-pc-windows-msvc'
+          $version = '16.0.0'
+          $ripgrep = "ripgrep-$version-x86_64-pc-windows-msvc"
           $zip = Join-Path $env:RUNNER_TEMP "$ripgrep.zip"
-          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$ripgrep.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5') {
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/$version/$ripgrep.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931') {
             throw 'Unexpected ripgrep archive checksum'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP

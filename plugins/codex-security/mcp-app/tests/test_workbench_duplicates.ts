@@ -89,6 +89,25 @@ test("local neighborhoods keep repository associations separate from finding bod
   );
 });
 
+test("lookup rejects an anchor or neighbor with a different stored finding ID", (t) => {
+  const database = open(t);
+  const first = finding(database, 1);
+  const second = finding(database, 2);
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
+    .run(stringifyJson(first), second.findingId);
+  // Updating the body invalidates the embedding. Restore the stale index.
+  database
+    .prepare(
+      "INSERT OR REPLACE INTO finding_embeddings (finding_id, model, vector_json) VALUES (?, 'synthetic-model', '[1,0]')",
+    )
+    .run(second.findingId);
+  for (const { findingId } of [first, second])
+    assert.deepEqual(findPotentialDuplicates(database, findingId), {
+      error: "finding_not_indexed",
+    });
+});
+
 test("cache-bound searches and group writes reject a stale or unknown member", (t) => {
   const database = open(t);
   const anchor = finding(database, 1);

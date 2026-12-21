@@ -1,7 +1,8 @@
+import * as lists from "./collection-filters";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
-import { isFindingAction } from "./cli-options";
+import { isFindingAction, type FindingActionCommand } from "./cli-options";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -29,20 +30,33 @@ import { optionalText, stripScanText } from "./scan-text";
 
 const triage = z.strictObject({
   occurrenceId: credential.shape.occurrenceId,
-  status: z.enum(["open", "closed"]),
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
+  status: lists.findingStatus,
+  closeReason: lists.findingCloseReason.optional(),
+  fixedRevision: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u,
+      "The fixed revision must be a full Git commit ID (40 or 64 hex digits).",
+    )
     .optional(),
   note: z.string().optional(),
 });
 type Triage = z.infer<typeof triage>;
 
-function closeNote({ status, closeReason, note }: Triage) {
+function closeNote({ status, closeReason, fixedRevision, note }: Triage) {
   if (status === "open" && closeReason)
     throw new Error("An open finding cannot keep a close reason.");
   if (status === "closed" && !closeReason)
     throw new Error("Choose why this finding is being closed.");
   const value = optionalText(note, 2400);
+  if (fixedRevision && closeReason !== "already_fixed")
+    throw new Error(
+      "A fixed revision requires the already_fixed close reason.",
+    );
+  if (fixedRevision && !value)
+    throw new Error("Explain how the fix was verified at this revision.");
   if (!value && closeReason === "false_positive")
     throw new Error("Explain why this finding is a false positive.");
   if (!value && closeReason === "wont_fix")
@@ -59,6 +73,7 @@ async function setTriage(
 ) {
   const { occurrenceId: id, status } = request;
   const reason = request.closeReason ?? null;
+  const revision = request.fixedRevision ?? null;
   if (status === "closed") {
     const current = latestAttempt(database, id);
     if (current && current.pending_action !== null) {
@@ -68,24 +83,37 @@ async function setTriage(
           "Wait for the pending remediation operation to finish before closing this finding.",
         );
     }
-    if (reason === "already_fixed" && current?.state === "verified") {
-      const proof = await remediationCheckoutSnapshot(
-        database,
-        scanId,
-        current.base_revision,
-        current.applied_content_digest,
-        current.replay_paths_json,
-      );
-      if (!proof) throw new Error("Could not verify the remediation checkout.");
+    // Older callers retry a closure without the revision or its note.
+    // Keep the verification until the decision actually changes.
+    if (reason === "already_fixed" && !revision) {
+      const retry = database
+        .prepare(
+          `UPDATE finding_triage SET updated_at=? WHERE occurrence_id=? AND status='closed'
+          AND close_reason='already_fixed' AND fixed_revision IS NOT NULL AND (? IS NULL OR note=?)`,
+        )
+        .run(time, id, note, note);
+      if (retry.changes) return;
+      if (current?.state === "verified") {
+        const proof = await remediationCheckoutSnapshot(
+          database,
+          scanId,
+          current.base_revision,
+          current.applied_content_digest,
+          current.replay_paths_json,
+        );
+        if (!proof)
+          throw new Error("Could not verify the remediation checkout.");
+      }
     }
   }
-  const decision = { id, status, reason, note, time };
+  const decision = { id, status, reason, note, revision, time };
   database
     .prepare(
       `
-    INSERT INTO finding_decisions(id,occurrence_id,status,close_reason,note,created_at)
-    SELECT :decisionId,:id,:status,:reason,:note,:time WHERE NOT EXISTS (
-      SELECT 1 FROM finding_triage WHERE occurrence_id=:id AND status=:status AND close_reason IS :reason AND note IS :note
+    INSERT INTO finding_decisions(id,occurrence_id,status,close_reason,note,fixed_revision,created_at)
+    SELECT :decisionId,:id,:status,:reason,:note,:revision,:time WHERE NOT EXISTS (
+      SELECT 1 FROM finding_triage WHERE occurrence_id=:id AND status=:status
+        AND close_reason IS :reason AND note IS :note AND fixed_revision IS :revision
     )
   `,
     )
@@ -93,13 +121,24 @@ async function setTriage(
   database
     .prepare(
       `
-    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-    VALUES (:id,:status,:reason,:note,:time) ON CONFLICT(occurrence_id) DO UPDATE SET status=excluded.status,
-      close_reason=excluded.close_reason,note=excluded.note,updated_at=excluded.updated_at
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,fixed_revision,updated_at)
+    VALUES (:id,:status,:reason,:note,:revision,:time) ON CONFLICT(occurrence_id) DO UPDATE SET status=excluded.status,
+      close_reason=excluded.close_reason,note=excluded.note,fixed_revision=excluded.fixed_revision,updated_at=excluded.updated_at
   `,
     )
     .run(decision);
 }
+
+const actionSchemas = {
+  "set-finding-triage": triage,
+  "request-finding-remediation": credential,
+  "request-finding-remediation-action": action,
+  "claim-finding-remediation-resend": credential,
+  "mark-finding-remediation-delivered": credential,
+  "release-finding-remediation-claim": credential,
+  "cancel-finding-remediation-request": credential,
+  "set-finding-remediation": workerUpdate,
+} satisfies Record<FindingActionCommand, z.ZodType>;
 
 export async function findingAction(
   path: string,
@@ -107,17 +146,7 @@ export async function findingAction(
   payload: unknown,
 ) {
   if (!isFindingAction(command)) throw new Error("Unknown finding action.");
-  const schema =
-    command === "set-finding-remediation"
-      ? workerUpdate
-      : command === "set-finding-triage"
-        ? triage
-        : command === "request-finding-remediation-action"
-          ? action
-          : credential;
-  const request = schema.parse(payload) as z.infer<
-    typeof triage | typeof credential | typeof action | typeof workerUpdate
-  >;
+  const request = z.parse(actionSchemas[command], payload);
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
   requireSqliteText([id, note]);
