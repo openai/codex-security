@@ -93,6 +93,12 @@
 - bind review decisions to the confirmed ephemeral Codex turn ([#4170](https://github.com/openai/codex-security/pull/4170))
 - validate severity checkpoints and bind saved assessments to the requested scan ([#4169](https://github.com/openai/codex-security/pull/4169))
 - reject findings from another scan when a Standard scan stops ([#4183](https://github.com/openai/codex-security/pull/4183))
+- check app-server RPC errors and sandbox preflight replies ([#4165](https://github.com/openai/codex-security/pull/4165))
+- narrow the scan coverage projection to its draft inputs ([#4166](https://github.com/openai/codex-security/pull/4166))
+- type retained code evidence with the generated finding model ([#4171](https://github.com/openai/codex-security/pull/4171))
+- decode scan matching plans and pairwise comparison inputs ([#4174](https://github.com/openai/codex-security/pull/4174))
+- validate workbench workspace replies before reporting success ([#4159](https://github.com/openai/codex-security/pull/4159))
+- preserve native TOML types until settings cross a JSON boundary ([#4178](https://github.com/openai/codex-security/pull/4178))
 
 </details>
 

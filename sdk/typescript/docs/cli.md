@@ -1731,6 +1731,13 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+Use JSON-compatible TOML values, including inside arrays and inline tables.
+Quote dates and times as strings. For example, `--codex "profile='2026-04-05'"`
+passes the profile name as text. Without the inner quotes, TOML parses it as a
+date and the CLI rejects it. Floats must be finite (`inf`, `-inf`, and `nan` are
+rejected). Integers must be in JavaScript's safe range, from
+`-9007199254740991` through `9007199254740991`.
+
 `info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
 Use `--codex "approval_policy='never'"` to deny permission requests.
 

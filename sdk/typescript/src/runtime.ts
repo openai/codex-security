@@ -94,7 +94,7 @@ import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { fromFdPromise, type ZipFile } from "yauzl";
-import { parse } from "smol-toml";
+import { parse, type TomlTable } from "smol-toml";
 import {
   CodexSecurityError,
   InvalidTargetError,
@@ -112,6 +112,8 @@ import {
 import {
   writeCodexConfig,
   writePrivateConfig,
+  parseCodexSettings,
+  type NativeCodexConfig,
   type JsonObject,
 } from "./config.js";
 import { asRecord, isRecord, nodeErrorCode } from "./record.js";
@@ -644,11 +646,11 @@ async function hasSeparateAmbientLink(
   }
 }
 
-async function credentialHomeConfig(home: string): Promise<JsonObject> {
+async function credentialHomeConfig(home: string): Promise<TomlTable> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
     nullIfMissingFile,
   );
-  return parse(contents ?? "", { integersAsBigInt: "asNeeded" }) as JsonObject;
+  return parseCodexSettings(contents ?? "");
 }
 
 /** Native Codex defaults to file storage when the managed home has no setting. */
@@ -723,7 +725,7 @@ export async function credentialHomeUsesFileStorage(
 /** Preserve credential provenance before a scan or sign-in replaces the shared config. */
 export async function writeCredentialHomeConfig(
   home: string,
-  config: JsonObject,
+  config: NativeCodexConfig,
 ): Promise<void> {
   const old = await credentialStore(home);
   if (
@@ -867,7 +869,7 @@ export async function preserveCredentialHomeSettings(
   codexHome: string,
   config: JsonObject,
 ): Promise<JsonObject> {
-  let existing: JsonObject;
+  let existing: TomlTable;
   try {
     existing = await credentialHomeConfig(codexHome);
   } catch (error) {
@@ -879,7 +881,7 @@ export async function preserveCredentialHomeSettings(
 
   // Workspace policy follows the login in this home. A scan's endpoint
   // overrides belong to that scan and must stay out of the shared file.
-  const workspaceUrl = existing["chatgpt_base_url"];
+  const workspaceUrl = workspaceRoute(existing);
   if (workspaceUrl !== undefined)
     config = { ...config, chatgpt_base_url: workspaceUrl };
 
@@ -1890,12 +1892,19 @@ export async function createIsolatedHome(
   }
 }
 
+function workspaceRoute(config: TomlTable) {
+  const url = config["chatgpt_base_url"];
+  if (url !== undefined && typeof url !== "string")
+    throw new PluginBootstrapError("Codex chatgpt_base_url must be a string.");
+  return url;
+}
+
 async function importWorkspaceRoute(source: string, destination: string) {
   const [ambient, managed] = await Promise.all([
     credentialHomeConfig(source),
     credentialHomeConfig(destination),
   ]);
-  const url = ambient["chatgpt_base_url"];
+  const url = workspaceRoute(ambient);
   if (managed["chatgpt_base_url"] === url) return;
   if (url === undefined) delete managed["chatgpt_base_url"];
   else managed["chatgpt_base_url"] = url;
