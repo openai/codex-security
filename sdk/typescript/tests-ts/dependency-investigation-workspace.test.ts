@@ -1,11 +1,33 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { canonicalJson } from "../src/record.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+test("graph replay preserves the serialized order used for receipt selections", () => {
+  const store = new DependencyAttemptStore(":memory:");
+  const answer = {
+    path: "app/package.json",
+    services: [],
+    complete: true,
+    receiptSelections: [
+      { receiptId: "receipt", textBlock: null, record: ["services"] },
+    ],
+    source: "catalog",
+  };
+  try {
+    store.set("graph-change", "0", { answer });
+    expect(JSON.stringify(store.get("graph-change", "0"))).toBe(
+      canonicalJson({ answer }),
+    );
+  } finally {
+    store.close();
+  }
+});
 
 const sharedWorkspace =
   "independent workspace connections retain source work and the original graph inputs";

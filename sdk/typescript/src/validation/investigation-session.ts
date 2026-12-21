@@ -2,10 +2,8 @@ import { nonempty as text } from "./schemas.js";
 import { z } from "zod";
 import { dependencyScopeChanged } from "./source-identity.js";
 import { contractHelper } from "../bundled-plugin.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "./attempt-store.js";
+import type { DependencyAttemptStore } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import {
   dependencyReceiptSelectionSchema,
   selectedReceiptValue,
@@ -31,6 +29,7 @@ import { createDependencySourceTools } from "./analyzers/repository/source-evide
 import {
   createDependencyGraphEvidenceTools,
   type DependencyEvidenceGraph,
+  type GraphChange,
 } from "./graph-evidence.js";
 import {
   queryClaimsSchema,
@@ -62,7 +61,10 @@ export interface InvestigationHelpers {
         signal?: AbortSignal,
       ) => Promise<boolean>;
       excludedSourcePaths?: readonly string[];
-      journal?: <E, R>(apply: (entry: E) => R, entry?: E) => R | undefined;
+      journal?: <R>(
+        apply: (entry: GraphChange) => R,
+        entry?: GraphChange,
+      ) => R | undefined;
     },
   ): Promise<Graph>;
   startDependencyToolServer(

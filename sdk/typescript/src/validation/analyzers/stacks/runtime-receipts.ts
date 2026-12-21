@@ -2,12 +2,9 @@ import { text, filePath, fail, digest } from "../../schemas.js";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { z } from "zod";
-import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
 import type { JsonValue } from "../../../config.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "../../attempt-store.js";
+import type { DependencyAttemptStore } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import {
   dependencyGraphEvidenceFormat,
   sampledGraphMetadata,
@@ -283,7 +280,7 @@ export function readRuntimeStackCaptures(
   store: DependencyAttemptStore,
   receiptId: string,
 ): StackCapture[] {
-  const receipt = store.get<DependencyEvidenceRecord>("evidence", receiptId);
+  const receipt = store.get("evidence", receiptId);
   if (!receipt) fail("Unknown receipt " + receiptId);
   const original = receipt.result;
   const value = structuredResult(original);

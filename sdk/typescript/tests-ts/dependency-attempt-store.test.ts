@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { Database } from "bun:sqlite";
 import { readFile } from "node:fs/promises";
@@ -15,12 +15,19 @@ test("an attempt reopens with its original evidence and only accepts the same re
   const file = join(directory.path, "attempt.sqlite");
   const identity = { repo: directory.path, sha: "a".repeat(40) };
   const input = { version: "1.0.0", path: "package.json" };
+  const receipt = {
+    server: "package",
+    tool: "inspect",
+    arguments: {},
+    result: { ...input, ["__proto__"]: { retained: true } },
+    sha256: dependencyRecordHash(input),
+  };
   const store = new DependencyAttemptStore(file);
   try {
     store.bindIdentity(identity);
     expect(() =>
       store.transaction(() => {
-        store.set("evidence", "package", input);
+        store.set("evidence", "package", receipt);
         store.recordClaim("version", input);
         throw new Error("interrupted");
       }),
@@ -28,7 +35,7 @@ test("an attempt reopens with its original evidence and only accepts the same re
     expect(store.get("evidence", "package")).toBeUndefined();
     expect(store.claim("version")).toBeUndefined();
     store.transaction(() => {
-      store.set("evidence", "package", input);
+      store.set("evidence", "package", receipt);
       return store.recordClaim("version", input, 0);
     });
   } finally {
@@ -49,10 +56,78 @@ test("an attempt reopens with its original evidence and only accepts the same re
       hash: dependencyRecordHash(input),
       value: input,
     });
-    expect(reopened.get("evidence", "package")).toEqual(input);
+    expect(reopened.get("evidence", "package")).toEqual(receipt);
+    expect(reopened.values("evidence")).toEqual([receipt]);
   } finally {
     reopened.close();
   }
+});
+
+test("rejects malformed stored records on both single and bulk reads without rewriting them", async () => {
+  await using directory = await scopedTemporaryDirectory("invalid-record-");
+  const file = join(directory.path, "attempt.sqlite");
+  const store = new DependencyAttemptStore(file);
+  const db = new Database(file);
+  try {
+    // Rejected writes must not replace a previously valid row.
+    store.set("approved-use", "claim", 1);
+    expect(() => store.set("approved-use", "claim", 0)).toThrow(
+      "approved-use/claim",
+    );
+    expect(store.get("approved-use", "claim")).toBe(1);
+
+    db.query("INSERT INTO records VALUES ('graph-change', '0', ?)").run(
+      JSON.stringify({ trace: [{ scopes: [{ evidence: [{}] }] }, false] }),
+    );
+    expect(() => store.get("graph-change", "0")).toThrow("graph-change/0");
+
+    const json = '{"observationIds":[42]}';
+    db.query(
+      "INSERT INTO records VALUES ('observation-batch', 'capture', ?)",
+    ).run(json);
+    expect(store.has("observation-batch", "capture")).toBeTrue();
+    expect(() => store.get("observation-batch", "capture")).toThrow(
+      "observation-batch/capture",
+    );
+    expect(() => store.values("observation-batch")).toThrow(
+      "observation-batch/capture",
+    );
+    expect(
+      db
+        .query("SELECT value FROM records WHERE kind = 'observation-batch'")
+        .get(),
+    ).toEqual({ value: json });
+    db.query(
+      "UPDATE records SET value = ? WHERE kind = 'observation-batch'",
+    ).run("private malformed input");
+    expect(() => store.get("observation-batch", "capture")).toThrow(
+      /^Invalid JSON in investigation record observation-batch\/capture\.$/,
+    );
+  } finally {
+    db.close();
+    store.close();
+  }
+});
+
+test("store keys determine read and write types", () => {
+  expectTypeOf((store: DependencyAttemptStore) => {
+    // @ts-expect-error Plan IDs cannot address investigation records.
+    store.get("investigation", "active");
+    // @ts-expect-error Callers cannot select the result type.
+    store.get<string>("approved-use", "claim");
+    // @ts-expect-error Approved revisions are numbers.
+    store.set("approved-use", "claim", "1");
+    const packet = store.get("investigation", "packet");
+    if (packet) {
+      // @ts-expect-error A packet cannot replace the attempt context.
+      store.set("investigation", "context", packet);
+    }
+    return store.get("approved-use", "claim");
+  }).returns.toEqualTypeOf<number | undefined>();
+  type Write = Parameters<DependencyAttemptStore["set"]>;
+  expectTypeOf<
+    ["approved-use" | "source-request", string, number]
+  >().not.toExtend<Write>();
 });
 
 test("two processes replacing the same claim revision leave one winner and preserve history", async () => {

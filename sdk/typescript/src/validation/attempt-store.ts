@@ -1,10 +1,15 @@
 import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
-import { CodexSecurityError } from "../errors.js";
-import { canonicalJson, nodeErrorCode } from "../record.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { z } from "zod";
+import { CodexSecurityError } from "../errors.js";
+import { nodeErrorCode } from "../record.js";
 import { openSqliteDatabase } from "../sqlite.js";
+import { investigationSchemas } from "./investigation-schemas.js";
+import { encode } from "./record-hash.js";
+import { recordSchemas } from "./record-schemas.js";
+export { dependencyRecordHash } from "./record-hash.js";
 
 const applicationId = 0x43534941; // CSIA (Codex Security Investigation Attempt)
 // Version 2 stores source notes as revisioned claims and final reports as v4.
@@ -13,15 +18,59 @@ type Row = ReturnType<StatementSync["all"]>[number];
 type SyncCallback<T> = (() => T) &
   ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
-function encode(value: unknown): string {
-  const json = canonicalJson(value);
-  if (json === undefined)
-    throw new CodexSecurityError("Investigation records must be JSON values.");
-  return json;
+type Records = typeof recordSchemas;
+type Kind = keyof Records;
+type Investigation = typeof investigationSchemas;
+type InvestigationId = keyof Investigation;
+type RecordId<K extends Kind> = K extends "plan" ? "active" : string;
+
+type RecordKey =
+  | [kind: "investigation", id: InvestigationId]
+  | { [K in Kind]: [kind: K, id: RecordId<K>] }[Kind];
+
+// Each write must match a whole key/value pair, even for union-typed keys.
+type RecordWrite =
+  | {
+      [I in InvestigationId]: [
+        kind: "investigation",
+        id: I,
+        value: z.output<Investigation[I]>,
+      ];
+    }[InvestigationId]
+  | {
+      [K in Kind]: [kind: K, id: RecordId<K>, value: z.output<Records[K]>];
+    }[Kind];
+
+function recordSchema([kind, id]: RecordKey | RecordWrite) {
+  if (kind === "investigation") {
+    if (Object.hasOwn(investigationSchemas, id))
+      return investigationSchemas[id];
+  } else if (Object.hasOwn(recordSchemas, kind)) {
+    return recordSchemas[kind];
+  }
+  throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
 }
 
-export function dependencyRecordHash(value: unknown): string {
-  return hash("sha256", encode(value));
+function decode(
+  schema: ReturnType<typeof recordSchema>,
+  kind: string,
+  id: string,
+  json: string,
+) {
+  if (typeof id !== "string" || (kind === "plan" && id !== "active"))
+    throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    throw new CodexSecurityError(
+      `Invalid JSON in investigation record ${kind}/${id}.`,
+    );
+  }
+  const result = schema.safeParse(raw);
+  if (!result.success)
+    throw new CodexSecurityError(`Invalid investigation record ${kind}/${id}.`);
+  return result.data;
 }
 
 export interface StoredClaim<T> {
@@ -149,25 +198,45 @@ export class DependencyAttemptStore {
     });
   }
 
-  get<T>(kind: string, id: string): T | undefined {
+  has(...[kind, id]: RecordKey): boolean {
+    return (
+      this.rows("SELECT 1 FROM records WHERE kind = ? AND id = ?", kind, id)
+        .length > 0
+    );
+  }
+
+  get<I extends InvestigationId>(
+    kind: "investigation",
+    id: I,
+  ): z.output<Investigation[I]> | undefined;
+  get<K extends Kind>(
+    ...key: RecordKey & [kind: K, id: string]
+  ): z.output<Records[K]> | undefined;
+  get(...key: RecordKey) {
+    const [kind, id] = key;
     const row = this.rows(
       "SELECT value FROM records WHERE kind = ? AND id = ?",
       kind,
       id,
     )[0];
-    return row && JSON.parse(String(row["value"]));
+    if (!row) return undefined;
+    return decode(recordSchema(key), kind, id, String(row["value"]));
   }
 
-  set(kind: string, id: string, value: unknown): void {
+  set(...entry: RecordWrite): void {
+    const [kind, id, value] = entry;
+    // Validate the serialized shape, but persist the original canonical bytes.
+    const json = encode(value);
+    decode(recordSchema(entry), kind, id, json);
     this.rows(
       "INSERT INTO records (kind, id, value) VALUES (?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value",
       kind,
       id,
-      encode(value),
+      json,
     );
   }
 
-  size(kind: string): number {
+  size(kind: Kind | "investigation"): number {
     return Number(
       this.rows("SELECT COUNT(*) AS n FROM records WHERE kind = ?", kind)[0]![
         "n"
@@ -175,11 +244,19 @@ export class DependencyAttemptStore {
     );
   }
 
-  values<T>(kind: string): T[] {
+  values<K extends Kind>(kind: K): z.output<Records[K]>[];
+  values(kind: Kind) {
     return this.rows(
-      "SELECT value FROM records WHERE kind = ? ORDER BY rowid",
+      "SELECT id, value FROM records WHERE kind = ? ORDER BY rowid",
       kind,
-    ).map((row) => JSON.parse(String(row["value"])));
+    ).map((row) =>
+      decode(
+        recordSchemas[kind],
+        kind,
+        String(row["id"]),
+        String(row["value"]),
+      ),
+    );
   }
 
   claim<T>(id: string, revision?: number): StoredClaim<T> | undefined {

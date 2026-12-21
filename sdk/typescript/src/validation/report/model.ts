@@ -22,7 +22,7 @@ import {
 import type { DependencyTarget } from "../source-identity.js";
 import { compareTimestamps } from "../../timestamps.js";
 import { canonicalJson, isRecord } from "../../record.js";
-import { dependencyRecordHash } from "../attempt-store.js";
+import { dependencyRecordHash } from "../record-hash.js";
 import { dependencyVerdictLabels } from "../reachability.js";
 
 export type { DependencyReviewReference, DependencyVerdict };

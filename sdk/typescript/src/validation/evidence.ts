@@ -1,9 +1,7 @@
 import { z } from "zod";
 import { filePath } from "./schemas.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "./attempt-store.js";
+import type { DependencyAttemptStore } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import {
   dependencyGitCommitSchema,
