@@ -707,15 +707,12 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   );
   db.exec("DELETE FROM finding_occurrences");
   const [before, after, third] = ids;
-  for (const [id, scan, level] of [
-    ["a1", before, "low"],
-    ["a2", before, "critical"],
-    ["b1", after, "low"],
-    ["b2", after, "high"],
-    ["c1", third, "low"],
-    ["c2", third, "high"],
-  ])
-    occurrence(scan, id, id, level);
+  occurrence(before, "a1", "a1", "low");
+  occurrence(before, "a2", "a2", "critical");
+  occurrence(after, "b1", "b1", "low");
+  occurrence(after, "b2", "b2", "high");
+  occurrence(third, "c1", "c1", "low");
+  occurrence(third, "c2", "c2", "high");
   db.exec(
     "UPDATE finding_locations SET relative_path='src/excluded.ts' WHERE occurrence_id='a1'",
   );
