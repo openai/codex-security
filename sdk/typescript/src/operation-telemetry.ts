@@ -16,6 +16,13 @@ import {
   normalizeTokenUsage,
 } from "./token-usage.js";
 import { isNonEmptyString } from "./value.js";
+import { VALIDATION_DISPOSITIONS } from "./finding-store.js";
+import {
+  costRange,
+  pricingFields,
+  scanCostEstimate,
+  tokenRates,
+} from "./scan-cost-schema.js";
 import { VERSION } from "./version.js";
 
 const commands = [
@@ -41,37 +48,16 @@ export type OperationOutcome = (typeof outcomes)[number];
 export type OperationFailureCategory = (typeof failureCategories)[number];
 
 /** Content-free operational receipts. IDs are for joins, never metric labels. */
-export interface OperationTelemetryEvent {
-  schemaVersion: 1;
-  eventId: string;
-  operationId: string;
-  attemptId: string;
-  parentAttemptId?: string;
+export interface OperationTelemetryEvent extends z.output<
+  typeof receiptFields
+> {
   /** Resumed scans share a cumulative measurement scope; never sum those receipts. */
   usageScopeId: string;
-  occurredAt: string;
-  observedAt: string;
-  type: "attempt_started" | "attempt_finished";
-  command: (typeof commands)[number];
-  surface: "cli" | "sdk";
-  packageVersion: string;
-  mode?: "standard" | "deep" | "multi-pass";
-  resumed: boolean;
   /** True when this call returned a saved result without starting new work. */
   reusedResult?: boolean;
+  type: "attempt_started" | "attempt_finished";
   outcome?: OperationOutcome;
-  failureCategory?: OperationFailureCategory;
-  durationMs?: number;
   measurement?: Readonly<ScanUsageMeasurement>;
-  findingCount?: number;
-  reviewedSurfaceCount?: number;
-  deferredCount?: number;
-  pluginVersion?: string;
-  providerFamily?: string;
-  validationDisposition?:
-    "reportable" | "suppressed" | "not_applicable" | "deferred";
-  artifactComplete?: boolean;
-  collection: { persisted: number; writeFailures: number };
 }
 
 interface OperationTelemetryOptions {
@@ -320,33 +306,14 @@ export class OperationTelemetry {
 const count = z.int().nonnegative();
 const amount = z.number().nonnegative();
 const timestamp = z.iso.datetime({ offset: true });
-const rates = z.looseObject({
-  input: amount,
-  cacheRead: amount,
-  cacheWrite: amount,
-  output: amount,
-});
-const cost = z.looseObject({
-  model: z.string(),
-  inputTokens: count,
-  cachedInputTokens: count,
-  cacheWriteInputTokens: count,
+// Preserve journal extensions. Invalid pricing leaves the event unpriced.
+const rates = tokenRates.loose();
+const cost = scanCostEstimate.safeExtend({
   cacheWriteInputTokensReported: z.boolean().exactOptional(),
-  outputTokens: count,
-  estimatedUsd: amount,
-  estimatedUsdRange: z
-    .looseObject({
-      min: amount,
-      max: amount.nullable(),
-      context: z.literal("unknown"),
-    })
-    .exactOptional(),
+  estimatedUsdRange: costRange.loose().exactOptional(),
   pricing: z
     .looseObject({
-      source: z.string(),
-      asOf: z.string(),
-      serviceTier: z.literal("standard"),
-      context: z.literal("short"),
+      ...pricingFields,
       usdPerMillionTokens: rates,
       longContextUsdPerMillionTokens: rates.exactOptional(),
     })
@@ -380,7 +347,7 @@ const emptyMeasurement = measurement
   .transform(() => undefined);
 
 const id = z.string().min(1);
-const receipt = z.looseObject({
+const receiptFields = z.object({
   schemaVersion: z.literal(1),
   eventId: id,
   operationId: z.string(), // Caller-provided IDs may be empty.
@@ -398,17 +365,19 @@ const receipt = z.looseObject({
   reusedResult: z.boolean().exactOptional(),
   failureCategory: z.enum(failureCategories).exactOptional(),
   durationMs: amount.exactOptional(),
-  measurement: measurement.or(emptyMeasurement).exactOptional(),
   findingCount: count.exactOptional(),
   reviewedSurfaceCount: count.exactOptional(),
   deferredCount: count.exactOptional(),
   pluginVersion: z.string().exactOptional(),
   providerFamily: z.string().exactOptional(),
-  validationDisposition: z
-    .enum(["reportable", "suppressed", "not_applicable", "deferred"])
-    .exactOptional(),
+  validationDisposition: z.enum(VALIDATION_DISPOSITIONS).exactOptional(),
   artifactComplete: z.boolean().exactOptional(),
-  collection: z.looseObject({ persisted: count, writeFailures: count }),
+  collection: z.object({ persisted: count, writeFailures: count }),
+});
+const receipt = z.looseObject({
+  ...receiptFields.shape,
+  collection: receiptFields.shape.collection.loose(),
+  measurement: measurement.or(emptyMeasurement).exactOptional(),
 });
 const savedEvent = z.discriminatedUnion("type", [
   receipt.extend({

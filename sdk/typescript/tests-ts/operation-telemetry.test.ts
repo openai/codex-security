@@ -349,6 +349,8 @@ test("reads older and extended receipts around malformed events without losing p
     command: "exploitability check" as const,
     resumed: undefined,
     extension: { retained: true },
+    collection: { ...events[0]!.collection, extension: 3 },
+    validationDisposition: "deferred" as const,
   };
   const measurement = {
     ...measurementFromUsage({ input_tokens: 3, output_tokens: 1 }, "unpriced"),

@@ -1,6 +1,14 @@
 /* Generated from plugin finding-store.ts. Run `pnpm generate:models`. */
 import type { Finding } from "./models.js";
 
+export const VALIDATION_DISPOSITIONS = [
+  "reportable",
+  "suppressed",
+  "not_applicable",
+  "deferred",
+] as const;
+export type ValidationDisposition = (typeof VALIDATION_DISPOSITIONS)[number];
+
 export type FindingSearchScope =
   | { repositoryId: string; allRepositories?: never }
   | { allRepositories: true; repositoryId?: never };
