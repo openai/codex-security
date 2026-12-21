@@ -14,7 +14,7 @@ Your agent runs the model and traces dependency callers in a checkout. The CLI c
 
 To [resume a session](#inspect-the-evidence-and-plan-the-checks) with an existing version 2 SQLite file, use `cs validate session next --state run.sqlite` with the same file path.
 
-Give the agent the [investigation skill](validation-session/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
+Give the agent the [investigation skill](validation-session/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. The resolved checkout path must be valid UTF-8. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
 
 ```sh
 cs validate session skill > SKILL.md

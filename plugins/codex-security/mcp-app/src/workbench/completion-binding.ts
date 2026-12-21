@@ -9,8 +9,9 @@ import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { openScanReadRoot, sameVersion } from "../scan-read-root";
-import { portableRelativePath } from "../contract-values";
+import { portableRelativePath, SealedContractError } from "../contract-values";
 import type {
+  CompletionBinding,
   FindingScope,
   PreparedScanFinalization,
 } from "../scan-finalization";
@@ -62,6 +63,12 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
   return registeredPathSelection(scanContract(scan, recipe).scope);
 }
 
+function bindingText(value: unknown, field: string) {
+  if (typeof value !== "string")
+    throw new SealedContractError(`manifest.scan.${field}: expected a string.`);
+  return value;
+}
+
 export function completionTarget(
   scan: CompletionScan,
   {
@@ -71,13 +78,16 @@ export function completionTarget(
   }: ReturnType<typeof scanContract>["target"],
   sealed?: Record<string, unknown>,
 ) {
-  const target: Record<string, unknown> = { targetId, displayName };
+  const target: CompletionBinding["target"] = {
+    targetId: bindingText(targetId, "target.targetId"),
+    displayName,
+  };
   if (scan.mode === "diff") {
     const kind = scan.diff_target_kind,
       base = scan.diff_base_revision,
       head = scan.diff_head_revision;
-    target.baseRevision = base;
-    target.headRevision = head;
+    target.baseRevision = bindingText(base, "target.baseRevision");
+    target.headRevision = bindingText(head, "target.headRevision");
     const snapshot =
       kind === "working_tree"
         ? scan.diff_content_digest
@@ -88,20 +98,27 @@ export function completionTarget(
               "sha256",
               ["codex-security-diff/v1", kind, base, head].join("\0"),
             );
-    if (snapshot) target.snapshotDigest = snapshot;
+    if (snapshot)
+      target.snapshotDigest = bindingText(snapshot, "target.snapshotDigest");
   } else {
     if (scan.target_revision !== "unversioned")
-      target.revision = scan.target_revision;
-    if (requiredSnapshotDigest) target.snapshotDigest = requiredSnapshotDigest;
+      target.revision = bindingText(scan.target_revision, "target.revision");
+    if (requiredSnapshotDigest)
+      target.snapshotDigest = bindingText(
+        requiredSnapshotDigest,
+        "target.snapshotDigest",
+      );
   }
   return target;
 }
+
+export type { CompletionBinding } from "../scan-finalization";
 
 export function workbenchCompletionBinding(
   scan: CompletionScan,
   completedAt: string,
   manifest?: unknown,
-) {
+): CompletionBinding {
   const contract = scanContract(scan);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
   const saved = asRecord(asRecord(manifest)?.scan);
@@ -109,37 +126,57 @@ export function workbenchCompletionBinding(
     Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
       ? saved
       : undefined;
+  const coverageMode = expectedCoverageMode(scan);
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
   // A pre-existing seal without measurements must remain byte-for-byte intact.
   // A supplied list is checked against these measurements by verifyBinding.
-  const workers = JSON.parse(String(scan.worker_digests ?? "[]")) as string[];
-  const measured =
-    typeof scan.instruction_digest === "string" &&
-    (!sealed ||
-      (isRecord(sealed.producer) && "instructionDigests" in sealed.producer));
+  const digest = scan.instruction_digest;
+  const producer = asRecord(sealed?.producer);
+  let instructionDigests: string[] | undefined;
+  if (
+    typeof digest === "string" &&
+    (!sealed || (producer && "instructionDigests" in producer))
+  ) {
+    const workers: unknown = JSON.parse(String(scan.worker_digests ?? "[]"));
+    if (
+      !Array.isArray(workers) ||
+      !workers.every((value) => typeof value === "string")
+    )
+      throw new SealedContractError(
+        "Expected an array of worker instruction digests.",
+      );
+    instructionDigests = [...new Set([digest, ...workers])];
+  }
   if (!version)
     throw new Error(
       "plugin.json: expected a nonempty Codex Security plugin version.",
     );
   return {
-    scanId: scan.id,
-    startedAt: sealed ? sealed.startedAt : scan.started_at,
-    completedAt: sealed ? sealed.completedAt : completedAt,
+    scanId: bindingText(scan.id, "id"),
+    startedAt: bindingText(
+      sealed ? sealed.startedAt : scan.started_at,
+      "startedAt",
+    ),
+    completedAt: sealed
+      ? bindingText(sealed.completedAt, "completedAt")
+      : completedAt,
     producer: {
       name: "codex-security-plugin",
-      ...(measured && {
-        instructionDigests: [...new Set([scan.instruction_digest, ...workers])],
-      }),
-      version: isRecord(sealed?.producer) ? sealed.producer.version : version,
+      ...(instructionDigests && { instructionDigests }),
+      version: producer
+        ? bindingText(producer.version, "producer.version")
+        : version,
     },
     target,
     allowedTargetKinds: contract.target.allowedKinds,
     scope: {
-      includePaths: requiredIncludePaths ?? [scan.scope],
+      includePaths: requiredIncludePaths ?? [
+        bindingText(scan.scope, "scope.includePaths[0]"),
+      ],
       excludePaths: requiredExcludePaths,
     },
-    coverageMode: expectedCoverageMode(scan),
+    coverageMode,
   };
 }
 
