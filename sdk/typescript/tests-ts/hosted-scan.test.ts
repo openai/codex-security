@@ -805,7 +805,19 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string, parentThreadId?: string) {
+    draft(
+      threadId?: string,
+      {
+        parentThreadId,
+        complete,
+        ...tasks
+      }: {
+        parentThreadId?: string;
+        complete?: boolean;
+        deferred?: { id: string; reason: string }[];
+        resolvedDeferred?: { id: string; reason: string }[];
+      } = {},
+    ) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
         _meta: {
@@ -814,6 +826,7 @@ async function hostedDraftTool(
         },
         arguments: {
           scanId,
+          complete,
           findings: [],
           reviewState: {
             surfaces: [
@@ -824,6 +837,7 @@ async function hostedDraftTool(
             ],
             explicitExclusions: [],
             deferred: [],
+            ...tasks,
           },
         },
       });
@@ -858,9 +872,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
-            expect(await tool.draft("subagent", owner)).toMatchObject({
-              isError: true,
-            });
+            expect(
+              await tool.draft("subagent", { parentThreadId: owner }),
+            ).toMatchObject({ isError: true });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -878,10 +892,9 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(
-            owner,
-            prebound ? "supervisor" : undefined,
-          );
+          const saved = await tool.draft(owner, {
+            parentThreadId: prebound ? "supervisor" : undefined,
+          });
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
@@ -898,6 +911,81 @@ test.each([false, true])(
     expect((await hostedHistory(input, result.scanId!))["scan"]).toMatchObject({
       scanId: result.scanId,
       continuationThreadId: owner,
+    });
+  },
+);
+
+test.each([".", "service-a"])(
+  "a hosted scan of %s finishes reopened work in the original turn",
+  async (path) => {
+    const input = await fixture();
+    input.scope = { paths: [path] };
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      const id = "late-review";
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: false },
+      });
+      expect(await tool.draft(owner, { complete: true })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      // Repeating progress without new work leaves the final draft intact.
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id, reason: "Check an additional caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: false, deferredCount: 1 },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: true,
+          resolvedDeferred: [{ id, reason: "Reviewed the caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: true, deferredCount: 0 },
+      });
+      return receipt(request);
+    });
+    const result = await runHostedScan(input, { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result.status, JSON.stringify(result)).toBe("completed");
+    expect(result.artifacts.filter((a) => a.path === "report.md")).toHaveLength(
+      1,
+    );
+  },
+);
+
+test.each([false, true])(
+  "a blocked hosted review publishes nothing (previous final=%p)",
+  async (previousFinal) => {
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      if (previousFinal)
+        expect(await tool.draft(owner, { complete: true })).toMatchObject({
+          structuredContent: { complete: true },
+        });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id: "blocked", reason: "Source unavailable." }],
+        }),
+      ).toMatchObject({ structuredContent: { complete: false } });
+      return receipt(request);
+    });
+    const result = await runHostedScan(await fixture(), { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      execution: { status: "completed" },
+      error: expect.stringContaining("latest saved scan draft is incomplete"),
+      artifacts: [],
     });
   },
 );
