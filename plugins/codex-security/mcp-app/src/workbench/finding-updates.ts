@@ -103,7 +103,7 @@ function* changes(
   db: DatabaseSync,
   scanId: string,
   findings: Iterable<Finding>,
-  final: boolean,
+  stage: "checkpoint" | "retained" | "final",
   withdraw: (old: Entry) => boolean = () => true,
 ): Generator<Entry> {
   // SQLite selects the row containing MAX(cursor), unique within the scan.
@@ -119,6 +119,9 @@ function* changes(
     const id = finding.findingId;
     const old = previous.get(id);
     previous.delete(id);
+    // Stopping can invalidate a withdrawal. Restore that reviewed ID without
+    // publishing new, potentially unreviewed work or implying a final verdict.
+    if (stage === "retained" && old?.kind !== "withdrawn") continue;
     const fields = fieldHashes(finding);
     const observed = old && old.kind !== "withdrawn";
     const prior = observed ? JSON.parse(old.fields_json) : {};
@@ -128,7 +131,7 @@ function* changes(
           .sort(compareCodePoints)
       : [];
     const kind =
-      final && old?.kind !== "finalized"
+      stage === "final" && old?.kind !== "finalized"
         ? "finalized"
         : !observed
           ? "reviewed"
@@ -149,6 +152,7 @@ function* changes(
       };
     if (kind) yield { ...entry, kind, cursor: ++cursor, changed_json: null };
   }
+  if (stage === "retained") return;
   for (const row of previous.values()) {
     if (row.kind !== "withdrawn" && withdraw(row))
       yield { ...row, kind: "withdrawn", cursor: ++cursor, changed_json: null };
@@ -241,7 +245,7 @@ function checkpoint(
       return { ...row, ...derived } as Finding;
     },
   );
-  if (scan.mode === "deep") return changes(db, scanId, findings, false);
+  if (scan.mode === "deep") return changes(db, scanId, findings, "checkpoint");
 
   // Ordinary omissions are additive. Retire only explicitly rejected candidates
   // or revisions superseded by an in-scope finding, never independent sources.
@@ -270,7 +274,7 @@ function checkpoint(
     db,
     scanId,
     findings,
-    false,
+    "checkpoint",
     (old) =>
       (old.candidate_id !== null && rejected.has(old.candidate_id)) ||
       superseded.has(old.finding_id),
@@ -321,11 +325,12 @@ export function recordDeepIterationUpdates(
   });
 }
 
-export function recordFinalFindingUpdates(
+export function recordSealedFindingUpdates(
   db: DatabaseSync,
   scan: CompletionScan,
   prepared: PreparedScanFinalization,
-  warnings: string[],
+  stage: "retained" | "final",
+  warnings?: string[],
 ) {
   const scanId = String(scan.id);
   append(
@@ -333,10 +338,10 @@ export function recordFinalFindingUpdates(
     scanId,
     () => {
       if (
-        supportsFeed(scan) &&
+        supportsFeed(scan, stage === "retained") &&
         prepared.manifest.scan.scope.validationMode !== "custom_pending"
       )
-        return changes(db, scanId, prepared.findings.findings, true);
+        return changes(db, scanId, prepared.findings.findings, stage);
     },
     warnings,
   );
@@ -482,7 +487,7 @@ export async function listFindingUpdates(db: DatabaseSync, request: unknown) {
       // Failed terminal appends leave the live history untouched. Recreate
       // just the missing suffix, including corrections and withdrawals.
       if (replay)
-        for (const row of changes(db, id, indexedFindings(db, id), true)) {
+        for (const row of changes(db, id, indexedFindings(db, id), "final")) {
           if (row.cursor > after) rows.push(row);
           if (rows.length > limit) break;
         }
