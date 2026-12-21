@@ -359,7 +359,7 @@ describe("Codex configuration", () => {
       ].join("\n"),
     );
 
-    const config = await mergedCodexConfig({}, home, "scan");
+    const config = await mergedCodexConfig({}, home);
     expect(config).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_login_method: "chatgpt",
