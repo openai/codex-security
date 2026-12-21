@@ -82,9 +82,12 @@ or change AppArmor there. See the [sandbox documentation](https://learn.chatgpt.
 ## Supported GitHub hosts and checkout URLs
 
 The Action supports GitHub.com and GitHub Enterprise Cloud on `*.ghe.com`.
-Checkout origins can use HTTPS, SCP-style SSH (`USER@HOST:OWNER/REPO.git`),
-or an `ssh://` URL, including an explicit port 22. Repository names and hostnames
-are compared without regard to case; a `.git` suffix and trailing slash are optional.
+Checkout origins can use `https://` (port 443), SCP-style SSH
+(`USER@HOST:OWNER/REPO.git`), or `ssh://` (port 22). Use a lowercase scheme
+and a literal `OWNER/REPO` path without a query or fragment. Host and repository
+names are case-insensitive. A `.git` suffix and trailing slash are optional.
+When `origin` has several active fetch URLs, each must identify the triggering repository.
+The Action reads the `repository` input as a literal checkout path, including spaces.
 
 On GitHub.com, `ssh://git@ssh.github.com:443/OWNER/REPO.git` is also supported.
 GitHub does not offer this SSH-over-443 endpoint for enterprises on `ghe.com`;
@@ -589,9 +592,9 @@ Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
 
-The development lock pins CLI 0.6.0. Releases with the legacy database helper
-also need Python 3.11 or later outside the checkout. GitHub-hosted Ubuntu 24.04
-includes Python. Use `actions/setup-python` to select another installation.
+Releases with the legacy database helper also need Python 3.11 or later
+outside the checkout. GitHub-hosted Ubuntu 24.04 includes Python. Use
+`actions/setup-python` to select another installation.
 Python helpers preserve the selected virtual environment and library settings.
 The release workflow updates the lock after verifying the published CLI.
 Node-only releases skip interpreter discovery.
@@ -697,10 +700,9 @@ bundles. CI tests the result adapter against the pinned CLI and SARIF exporter
 with synthetic scans; a local inference fixture checks request attribution and
 the analytics opt-out with synthetic credentials. Neither calls an external model.
 
-The `@openai/codex-security` dependency in `runtime/package.json` determines the
-installed CLI version. Main uses an already published CLI baseline so checks can
-run while a release PR prepares the next version; that baseline may lag the
-latest release. To upgrade it, update the dependency, regenerate
+The [runtime manifest](runtime/package.json) pins `@openai/codex-security` to
+a published CLI release so checks can run while a release PR prepares the next
+version. To upgrade the development baseline, update the pin, regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
 See [the release process](../RELEASING.md) for publication, verification, and

@@ -270,7 +270,6 @@ export class CodexReviewRunner {
           expandHome(inheritedSqliteHome, environment),
         );
       }
-      const sqliteHome = reviewSqliteHome(environment, executionConfig);
       if (hasCommandAuth(config)) {
         args.push(
           ...modelProviderConfigOverride(
@@ -282,26 +281,29 @@ export class CodexReviewRunner {
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const privatePaths = new Set(
-        [
-          environmentEntry(environment, "CODEX_HOME") ||
-            join(homedir(), ".codex"),
-          codexSecurityCredentialHome(environment),
-          sqliteHome,
-          join(homedir(), ".ssh"),
-          environmentEntry(environment, "GH_CONFIG_DIR") ||
-            join(homedir(), ".config", "gh"),
-          stateDatabase,
-          `${stateDatabase}-wal`,
-          `${stateDatabase}-shm`,
-          directory,
-        ].map((path) => resolve(expandHome(path, environment))),
-      );
+      const filesystem: JsonObject = {};
+      for (const path of [
+        environmentEntry(environment, "CODEX_HOME") ||
+          join(homedir(), ".codex"),
+        codexSecurityCredentialHome(environment),
+        reviewSqliteHome(environment, executionConfig),
+        join(homedir(), ".ssh"),
+        environmentEntry(environment, "GH_CONFIG_DIR") ||
+          join(homedir(), ".config", "gh"),
+        stateDatabase,
+        `${stateDatabase}-wal`,
+        `${stateDatabase}-shm`,
+        directory,
+      ]) {
+        // A scoped "." keeps paths literal even when they contain glob syntax.
+        filesystem[resolve(expandHome(path, environment))] = { ".": "deny" };
+      }
+      const permissions = { extends: ":read-only", filesystem };
       args.push(
         "--config",
         'default_permissions="codex_security_review"',
         "--config",
-        `permissions.codex_security_review={extends=":read-only",filesystem=${inlineToml(Object.fromEntries([...privatePaths].map((path) => [path, "deny"])))}}`,
+        `permissions.codex_security_review=${inlineToml(permissions)}`,
         "--config",
         `windows=${inlineToml(executionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"]!)}`,
       );

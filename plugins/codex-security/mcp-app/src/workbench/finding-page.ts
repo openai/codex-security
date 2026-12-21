@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { backfillLegacyDetails } from "./legacy-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { hash } from "node:crypto";
@@ -5,7 +6,7 @@ import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
-import { severityOrder, validPage } from "./finding-index";
+import { findingSearch, severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
@@ -145,6 +146,47 @@ export function scanFindings(
   };
 }
 
+// A historical occurrence may be outside the scan preview and no longer
+// represent its group in the repository index.
+export function getFinding(
+  path: string,
+  { occurrenceId }: { occurrenceId: string },
+) {
+  const id = optionalText(occurrenceId, 256);
+  if (!id) throw new Error("occurrence-id is required.");
+  const missing = "Codex Security finding occurrence not found.";
+  if (!lstatSync(path, { throwIfNoEntry: false })) throw new Error(missing);
+  return readHistory(
+    path,
+    (db) => {
+      const row = db
+        .prepare(
+          `
+      SELECT json_array(o.scan_id,s.target_path,s.scan_dir,json_object(${occurrenceColumns})) AS data
+      FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id WHERE o.id=?
+    `,
+        )
+        .get(id);
+      if (!row) throw new Error(missing);
+      const [scanId, targetPath, scanDir, occurrence] = JSON.parse(
+        String(row.data),
+      ) as [string, string, string, FindingOccurrence];
+      const finding = renderFindings(db, scanId, [occurrence])?.[0];
+      if (!finding)
+        throw new Error("Could not read the indexed finding for this scan.");
+      return { finding: { ...finding, scanId, targetPath, scanDir } };
+    },
+    async (db) => {
+      const row = db
+        .prepare(
+          "SELECT json_quote(scan_id) AS scan FROM finding_occurrences WHERE id=? AND details_json='{}'",
+        )
+        .get(id);
+      if (row) await backfillLegacyDetails(db, JSON.parse(String(row.scan)));
+    },
+  );
+}
+
 export function listFindings(path: string, request: FindingPageRequest) {
   const {
     limit = scanFindingLimit,
@@ -192,13 +234,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
     }
     const query = caseFold(stripScanText(request.query ?? ""));
     if (query) {
-      database.function("finding_matches", { deterministic: true }, (value) => {
-        const folded = caseFold(decoder.decode(value as Uint8Array));
-        return Number(folded.includes(query));
-      });
-      filters.push(`(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
-        OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
-          AND finding_matches(CAST(l.relative_path AS BLOB))))`);
+      filters.push(findingSearch(database, decoder, query));
     }
     const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
       WHERE ${filters.join(" AND ")}`;
