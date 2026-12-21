@@ -8,7 +8,7 @@ import {
   type HostedRemediationInput,
   type RemediationExecutor,
 } from "../src/index.js";
-import { parseFindingPatch } from "../src/remediation.js";
+import { parseFindingPatch, type FindingPatch } from "../src/remediation.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -205,6 +205,15 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
 
 test.each([
   { status: "verified", verification: undefined },
+  { status: "verified", verification: "Checked", files: [] },
+  { status: "no_change", verification: "Checked", files: ["guard.ts"] },
+  {
+    status: "verified",
+    verification: "Checked",
+    files: ["src/../../outside.ts"],
+  },
+  { status: "verified", verification: "Checked", files: ["C:outside.ts"] },
+  { status: "failed", reason: "Test failed", files: ["..\\outside.ts"] },
   { status: "no_change", verification: " " },
   { status: "verified", verification: "\x1b[0m" },
   { status: "blocked", reason: undefined },
@@ -218,12 +227,32 @@ test.each([
   expect(() =>
     parseFindingPatch(
       JSON.stringify({
-        patches: [{ occurrenceId: "finding-1", files: [], ...patch }],
+        patches: [
+          {
+            occurrenceId: "finding-1",
+            files: patch.status === "verified" ? ["guard.ts"] : [],
+            ...patch,
+          },
+        ],
       }),
       "finding-1",
     ),
   ).toThrow();
 });
+
+test.each([
+  { status: "no_change", files: [], verification: "Already safe" },
+  { status: "blocked", files: [], reason: "Unavailable source" },
+  { status: "failed", files: ["src/guard.ts"], reason: "Test failed" },
+] satisfies Omit<FindingPatch, "occurrenceId">[])(
+  "accepts the reported files for a $status patch",
+  (patch) => {
+    const result = { occurrenceId: "finding-1", ...patch };
+    expect(
+      parseFindingPatch(JSON.stringify({ patches: [result] }), "finding-1"),
+    ).toEqual(result);
+  },
+);
 
 test("malformed patch and verification results and unsuccessful executions keep their single host receipt", async () => {
   const input = await fixture();

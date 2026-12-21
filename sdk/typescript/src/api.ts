@@ -34,11 +34,9 @@ import {
   isAbsolute,
   join,
   parse as parsePath,
-  posix,
   relative,
   resolve,
   sep,
-  win32,
 } from "node:path";
 import {
   Codex,
@@ -56,6 +54,8 @@ import { asRecord, isRecord } from "./record.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
+  patchChangedFilesSchema,
+  filesMatchPatchStatus,
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
   verificationMethod,
@@ -662,24 +662,6 @@ type PatchOutcome = { readonly changedFiles: readonly string[] } & (
 
 export type PatchResult = PatchResultMetadata & PatchOutcome;
 
-function isRepositoryRelativePatchPath(value: string): boolean {
-  const posixPath = posix.normalize(value);
-  const windowsPath = win32.normalize(value);
-  return (
-    !posix.isAbsolute(value) &&
-    win32.parse(value).root === "" &&
-    posixPath !== "." &&
-    posixPath !== ".." &&
-    !posixPath.startsWith("../") &&
-    windowsPath !== "." &&
-    windowsPath !== ".." &&
-    !windowsPath.startsWith("..\\")
-  );
-}
-
-const patchChangedFilesSchema = z.array(
-  z.string().min(1).refine(isRepositoryRelativePatchPath),
-);
 const patchResponseSchema = z.strictObject({
   status: FindingPatchSchema.shape.status,
   changedFiles: patchChangedFilesSchema,
@@ -696,9 +678,8 @@ function patchOutcomeFromResponse(
   switch (status) {
     case "verified":
     case "no_change": {
-      const changed = changedFiles.length > 0;
       if (
-        changed !== (status === "verified") ||
+        !filesMatchPatchStatus(status, changedFiles) ||
         !hasPatchEvidence(verificationReport) ||
         reason !== null
       )

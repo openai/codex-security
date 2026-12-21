@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
@@ -214,13 +214,45 @@ export function parseFindingVerifications(
   return parsed.data.results;
 }
 
+function isRepositoryRelativePatchPath(value: string): boolean {
+  const posixPath = posix.normalize(value);
+  const windowsPath = win32.normalize(value);
+  return (
+    !posix.isAbsolute(value) &&
+    win32.parse(value).root === "" &&
+    posixPath !== "." &&
+    posixPath !== ".." &&
+    !posixPath.startsWith("../") &&
+    windowsPath !== "." &&
+    windowsPath !== ".." &&
+    !windowsPath.startsWith("..\\")
+  );
+}
+
+export const patchChangedFilesSchema = z.array(
+  z.string().min(1).refine(isRepositoryRelativePatchPath),
+);
+
+export function filesMatchPatchStatus(
+  status: FindingPatch["status"],
+  files: readonly string[],
+): boolean {
+  if (status === "verified") return files.length > 0;
+  if (status === "no_change") return files.length === 0;
+  return true;
+}
+
+const hostedPatchSchema = FindingPatchSchema.extend({
+  files: patchChangedFilesSchema,
+}).refine(({ status, files }) => filesMatchPatchStatus(status, files));
+
 export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
   const reported = parseRemediationResults(response, "Patch");
   const parsed = z
-    .object({ patches: z.tuple([FindingPatchSchema]) })
+    .object({ patches: z.tuple([hostedPatchSchema]) })
     .safeParse(reported);
   if (!parsed.success || parsed.data.patches[0].occurrenceId !== occurrenceId) {
     throw new CodexSecurityError(
