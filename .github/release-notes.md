@@ -109,6 +109,7 @@
 - validate cached assessment timestamps before replay ([#4179](https://github.com/openai/codex-security/pull/4179))
 - share patch file checks with hosted remediation ([#4160](https://github.com/openai/codex-security/pull/4160))
 - share Deep Scan comparison retries ([#3988](https://github.com/openai/codex-security/pull/3988))
+- keep the selected Git checkout and remote when publishing ([#1262](https://github.com/openai/codex-security/pull/1262))
 
 </details>
 
