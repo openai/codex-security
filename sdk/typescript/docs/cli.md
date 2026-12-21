@@ -1201,6 +1201,10 @@ instead. That flow retains unassessed source evidence without creating a scan.
 codex-security scan /path/to/repository --mock
 ```
 
+Use `--mock=false` or `--dry-run=false` to explicitly turn off either mode.
+A separate `true` or `false` after these flags is rejected. Use `./false`
+for a repository named `false`.
+
 The SDK equivalent is `security.run(repository, { mock: true })`. Mock scans
 save synthetic results through the normal reporting and history flow without
 model calls or authentication. Each contains 12 findings: eight stable across
@@ -3876,6 +3880,10 @@ unfinished edits in `files`. If the comparison cannot finish, the result omits
 `applied`, `filesChanged`, and `files`. Inspect the working tree before retrying.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
+
+Pass `--external-sandbox` and `--create-pr` as bare flags or use `=true`
+or `=false`. A separate `true` or `false` after either flag is rejected.
+Use `text:false` for a literal issue or `./false` for a path named `false`.
 
 For a controlled container providing its own isolation:
 
