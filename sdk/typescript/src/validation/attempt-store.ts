@@ -1,23 +1,20 @@
 import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { z } from "zod";
 import { CodexSecurityError } from "../errors.js";
-import { nodeErrorCode } from "../record.js";
-import { openSqliteDatabase } from "../sqlite.js";
-import { investigationSchemas } from "./investigation-schemas.js";
 import { encode } from "./record-hash.js";
-import { recordSchemas } from "./record-schemas.js";
 export { dependencyRecordHash } from "./record-hash.js";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { openSqliteDatabase } from "../sqlite.js";
+import type { z } from "zod";
+import { asRecord, nodeErrorCode } from "../record.js";
+import { investigationSchemas } from "./investigation-schemas.js";
+import { recordSchemas } from "./record-schemas.js";
 
 const applicationId = 0x43534941; // CSIA (Codex Security Investigation Attempt)
 // Version 2 stores source notes as revisioned claims and final reports as v4.
 const schemaVersion = 2;
 type Row = ReturnType<StatementSync["all"]>[number];
-type SyncCallback<T> = (() => T) &
-  ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
-
 type Records = typeof recordSchemas;
 type Kind = keyof Records;
 type Investigation = typeof investigationSchemas;
@@ -70,8 +67,18 @@ function decode(
   const result = schema.safeParse(raw);
   if (!result.success)
     throw new CodexSecurityError(`Invalid investigation record ${kind}/${id}.`);
+  // A hosted receipt may wrap evidence after hashing. Bind its saved ID
+  // to the row key without recomputing the digest of the wrapper.
+  if (
+    (kind === "evidence" && asRecord(result.data)?.["sha256"] !== id) ||
+    (kind === "dependency-review" && asRecord(result.data)?.["id"] !== id)
+  )
+    throw new CodexSecurityError(`Mismatched investigation key ${kind}/${id}.`);
   return result.data;
 }
+
+type SyncCallback<T> = (() => T) &
+  ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
 export interface StoredClaim<T> {
   id: string;

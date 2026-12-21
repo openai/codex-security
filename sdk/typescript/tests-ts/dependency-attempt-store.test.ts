@@ -15,6 +15,7 @@ test("an attempt reopens with its original evidence and only accepts the same re
   const file = join(directory.path, "attempt.sqlite");
   const identity = { repo: directory.path, sha: "a".repeat(40) };
   const input = { version: "1.0.0", path: "package.json" };
+  const store = new DependencyAttemptStore(file);
   const receipt = {
     server: "package",
     tool: "inspect",
@@ -22,20 +23,19 @@ test("an attempt reopens with its original evidence and only accepts the same re
     result: { ...input, ["__proto__"]: { retained: true } },
     sha256: dependencyRecordHash(input),
   };
-  const store = new DependencyAttemptStore(file);
   try {
     store.bindIdentity(identity);
     expect(() =>
       store.transaction(() => {
-        store.set("evidence", "package", receipt);
+        store.set("evidence", receipt.sha256, receipt);
         store.recordClaim("version", input);
         throw new Error("interrupted");
       }),
     ).toThrow("interrupted");
-    expect(store.get("evidence", "package")).toBeUndefined();
+    expect(store.get("evidence", receipt.sha256)).toBeUndefined();
     expect(store.claim("version")).toBeUndefined();
     store.transaction(() => {
-      store.set("evidence", "package", receipt);
+      store.set("evidence", receipt.sha256, receipt);
       return store.recordClaim("version", input, 0);
     });
   } finally {
@@ -56,7 +56,7 @@ test("an attempt reopens with its original evidence and only accepts the same re
       hash: dependencyRecordHash(input),
       value: input,
     });
-    expect(reopened.get("evidence", "package")).toEqual(receipt);
+    expect(reopened.get("evidence", receipt.sha256)).toEqual(receipt);
     expect(reopened.values("evidence")).toEqual([receipt]);
   } finally {
     reopened.close();
@@ -75,6 +75,36 @@ test("rejects malformed stored records on both single and bulk reads without rew
       "approved-use/claim",
     );
     expect(store.get("approved-use", "claim")).toBe(1);
+
+    const sha256 = dependencyRecordHash("original");
+    const receipt = {
+      server: "fixture",
+      tool: "inspect",
+      arguments: {},
+      result: {},
+      sha256,
+    };
+    expect(() => store.set("evidence", "wrong", receipt)).toThrow(
+      "Mismatched investigation key",
+    );
+    store.set("evidence", sha256, receipt);
+    db.query("UPDATE records SET id = 'wrong' WHERE kind = 'evidence'").run();
+    expect(() => store.get("evidence", "wrong")).toThrow(
+      "Mismatched investigation key",
+    );
+    expect(() => store.values("evidence")).toThrow(
+      "Mismatched investigation key",
+    );
+    expect(() =>
+      store.set("dependency-review", "wrong", {
+        id: "reviewed",
+        revision: 1,
+        hash: sha256,
+        approved: true,
+        evidenceKeys: [],
+        reason: "Reviewed",
+      }),
+    ).toThrow("Mismatched investigation key");
 
     db.query("INSERT INTO records VALUES ('graph-change', '0', ?)").run(
       JSON.stringify({ trace: [{ scopes: [{ evidence: [{}] }] }, false] }),
