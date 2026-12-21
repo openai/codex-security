@@ -56,6 +56,7 @@ documented as lists still accept multiple values.
 - [Scan with leads](lead-scans.md) (advanced).
 - [Draft a security policy](#generate-a-security-policy) or
   [export a saved threat model](#export-a-threat-model).
+- [Choose which checked-in credentials to report](#checked-in-credentials).
 - [Optimize a container image](#optimize-a-container-image) and test a replacement with Docker.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
@@ -658,6 +659,47 @@ provide repository-wide scan guidance. Use a root `SECURITY.md` for that guidanc
 or a component `SECURITY.md` for guidance specific to that directory. Before
 replacing the policy target, check whether either reporting file links to it;
 the replacement can affect their guidance too.
+
+### Checked-in credentials
+
+Codex looks for credentials in the selected source, including tests and unused
+code. It assesses exposure offline. Severity reflects who can read the value
+and what access the evidence supports. Live status stays unknown unless the
+issuer or credential owner provides evidence.
+
+If another scanner handles known-format API keys and tokens, add one line to
+the repository’s root `SECURITY.md`:
+
+> Skip standalone findings for known-format API keys and tokens.
+
+Codex still reports hardcoded passwords, custom credentials, and bugs such as
+a server token sent to a browser. To opt a component back in, add “Report
+standalone findings for known-format API keys and tokens” to that component’s
+`SECURITY.md`.
+
+Diff scans use the root and nested policies from the base commit, including for
+deleted files. A change to `SECURITY.md` takes effect once it is in the base.
+
+To override the policy for one scan, use an instruction file. Project
+configs use `scan.instructions_file`, and the SDK accepts `scanPrompt` or
+`scanPromptFile`.
+
+```bash
+codex-security scan . --scan-prompt-file credential-policy.md
+```
+
+When a scan finds a credential, share its type and location with the owner.
+Source snippets and diffs can contain the value.
+
+- **If you own the code**, replace a committed literal with a lookup in the
+  project’s secret store, or stop the runtime leak. For example, remove the
+  token from a public status response.
+- **If you own the credential**, a committed value is exposed to source readers.
+  For a runtime leak, check which deployments and credentials were affected.
+  Revoke an exposed credential immediately if you suspect misuse. Otherwise,
+  deploy a replacement, verify consumers still work, and confirm the issuer
+  has disabled the old credential. For signing keys, update the verifiers that
+  trust the old key. Review issuer logs for the exposure window.
 
 ### Generation options and saved files
 
@@ -1731,6 +1773,13 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
+Use JSON-compatible TOML values, including inside arrays and inline tables.
+Quote dates and times as strings. For example, `--codex "profile='2026-04-05'"`
+passes the profile name as text. Without the inner quotes, TOML parses it as a
+date and the CLI rejects it. Floats must be finite (`inf`, `-inf`, and `nan` are
+rejected). Integers must be in JavaScript's safe range, from
+`-9007199254740991` through `9007199254740991`.
+
 `info` and local scans reject invalid [approval policies](sdk.md#local-security-model).
 Use `--codex "approval_policy='never'"` to deny permission requests.
 
@@ -2484,7 +2533,8 @@ These providers import locally only:
 - **Tenable One Code Repository.** Use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test.** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
 - **ModelScan.** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
-- **CrowdStrike FCS CLI 4.x IaC.** Use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. See the [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md).
+
+For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
@@ -3396,8 +3446,20 @@ If another process saves a pair while `scans match --all` runs without `--force`
 the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
-does not verify remediation. A finding is resolved only after it was explicitly
-closed as already fixed. Excluded paths and uncertain matches remain unknown.
+does not verify remediation. For `resolved`, every earlier occurrence must have
+an already-fixed decision with a verification note for the exact Git commit
+scanned. The sealed review must cover all affected locations in that commit.
+Excluded paths and uncertain matches remain `unknown`. Deferred work, a dirty
+snapshot, missing Git objects or older records without verification evidence
+leave an otherwise covered absence `not_observed`. This also applies if the
+commit removed an affected file or if the run only imported or investigated
+supplied leads or used mock data. Verification does not carry over to a
+descendant commit, even if the files are unchanged. To verify a later commit,
+use the plugin's `set_codex_security_finding_triage` tool with
+`closeReason: "already_fixed"`, its full commit ID in `fixedRevision`, and a
+`note` describing how you checked the fix there. Older inline reviews may lack
+the saved follow-up state needed to establish coverage. Run a fresh scan in
+that case.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
@@ -3786,6 +3848,10 @@ before editing files. Basic patching also works in ordinary directories
 and Git worktrees before their first commit. Directory change tracking
 excludes `.git` and `.svn` metadata.
 
+For a checked-in credential, `patch --create-pr` can publish a verified code
+change while rotation is pending. Removing the literal leaves earlier copies
+intact. Follow the [credential owner steps](#checked-in-credentials) separately.
+
 ```bash
 codex-security patch OCCURRENCE_ID
 codex-security patch --scan SCAN_ID --severity high --json
@@ -4135,6 +4201,11 @@ evidence. Output formats, field selection, and token controls use the structured
 result containing `repository`, optional `scanId`, and `results`. Exit codes
 are `0` when all findings are fixed, `1` when any remain vulnerable, and `2` for
 inconclusive or failed checks.
+
+For a credential exposure, `fixed` can describe the repaired disclosure path.
+It does not confirm rotation. When verifying retirement itself, include issuer
+or owner confirmation in the finding without including the credential value.
+Missing evidence of retirement makes that check `inconclusive`.
 
 With `--json` or `--format jsonl`, authentication and execution failures return
 `status: "failed"`, `code: "VERIFICATION_FAILED"`, and `message`. With

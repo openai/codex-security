@@ -1,4 +1,7 @@
 import { toolsFor, type ToolRegistry } from "./tool-annotations.js";
+import { AsyncLock } from "../async-lock.js";
+import { withScanDraftLock } from "../workbench/completion-lock.js";
+import { statePath } from "../workbench/state-path.js";
 import { readCompletedValidation } from "../validation-provider.js";
 import type {
   McpServer,
@@ -162,21 +165,39 @@ export function registerCompactArtifactTools(
     phaseHandler(recordCodexSecurityCandidateAttackPaths),
   );
 
-  /** Register draft construction and read-only completed scan retrieval. */
+  // A final save can resolve a task introduced by a still-pending progress
+  // call. Order the whole read/merge/write operation, including scan lookup.
+  const draftWrites = new AsyncLock<string>();
   tools.write(
     ...draftTool,
-    "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints; use complete:true for the final result. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
+    "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints. Wait for pending saves before submitting complete:true. A Standard receipt's complete flag describes the saved draft after merging. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
       reviewStateGuidance,
-    compact(async (input, extra) => {
-      const saved = await recordCodexSecurityScanDraftViaWorkbench(
-        await scanContext(input, options, "draft", extra),
-        input,
-        options.runWorkbench,
-        extra.signal,
-      );
-      return scanDraftToolResponse(saved, input);
-    }),
+    compact((input, extra) =>
+      draftWrites.run(async () => {
+        extra.signal.throwIfAborted();
+        const context = await scanContext(input, options, "draft", extra);
+        const save = () =>
+          recordCodexSecurityScanDraftViaWorkbench(
+            context,
+            input,
+            options.runWorkbench,
+            extra.signal,
+          );
+        // Other servers can write this scan too. Serialize Standard drafts
+        // before resolving tasks against the previous checkpoint.
+        const saved =
+          context.mode === "standard"
+            ? await withScanDraftLock(
+                statePath(options.pluginRoot).stateDirectory,
+                context.scanId,
+                save,
+                extra.signal,
+              )
+            : await save();
+        return scanDraftToolResponse(saved, input);
+      }, input.scanId),
+    ),
   );
 
   tools.read(

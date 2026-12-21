@@ -179,6 +179,7 @@ import {
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
+  readNativeCodexHomeConfig,
   OPENAI_KEY_VARIABLES,
   withoutProviderKeys,
 } from "./auth.js";
@@ -257,6 +258,7 @@ import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
+  parsePatchEntries,
   patchEvidenceError,
   remediationPrompt,
   safePatchText,
@@ -299,6 +301,9 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
   isConfigTable,
+  isJsonSetting,
+  type NativeCodexConfig,
+  codexAuthConfig,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -325,6 +330,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./config.js";
+import { recoveredScanCost } from "./scan-cost-schema.js";
 import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import {
   formatScanCost,
@@ -348,7 +354,10 @@ import {
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
-import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
+import {
+  DeduplicateScanResultSchema,
+  recoveredUsage,
+} from "./workflow-receipts.js";
 import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
 import type { MultiPassProgress } from "./multi-pass/controller.js";
 import type { MultiPassPatchInput } from "./multi-pass/patch.js";
@@ -458,10 +467,10 @@ import {
   resolveMatchingBatch,
   saveMatchingBatch,
   matchScanFindingsInternal,
+  parseMatchingInput,
+  parseMatchingPlan,
   type matchScanFindings,
-  type ScanComparisonInput,
   type ScanComparisonOptions,
-  type ScanMatchingPlan,
 } from "./scan-comparison.js";
 import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
 import {
@@ -599,6 +608,8 @@ import {
   ScanSettingsSchema,
   pickScanSettings,
   atOrAboveSeverity,
+  isReportableFinding,
+  type ReportableFinding,
   type FailureSeverity,
   type ResolvedScanSettings,
 } from "./scan-settings.js";
@@ -647,7 +658,9 @@ const MATCHING_OPTIONS = modelOptions(
 ).extend({
   force: optInFlag("Recompute saved finding matches."),
 });
-const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings. Quote strings, e.g. --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
+const CODEX_OVERRIDE_SYNTAX =
+  "Override a Codex setting with JSON-compatible TOML KEY=VALUE. Repeat for more settings. Use finite floats and integers in JavaScript's safe range. Quote strings, including dates and times.";
+const SKILL_CODEX_OVERRIDE_DESCRIPTION = `${CODEX_OVERRIDE_SYNTAX} For example, --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
@@ -656,7 +669,7 @@ type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS> & {
   patchAccess?: SkillAccessProgram;
 };
 const VALIDATION_INPUT_EXAMPLES = `Use ${SHORT_CLI_NAME} validate CVE-2019-10744 or ${SHORT_CLI_NAME} validate --package npm:lodash "Untrusted input reaches defaultsDeep".`;
-const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
+const CODEX_OVERRIDE_DESCRIPTION = `${CODEX_OVERRIDE_SYNTAX} For example, --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
 function runtimeOptions(value: typeof optionValue) {
@@ -2387,7 +2400,7 @@ async function runCodexSkillProcess(
             (authentication.method === "command" ||
               asRecord(ambientConfig["model_providers"])?.[provider] !==
                 undefined)));
-      let credentialConfig: JsonObject | undefined;
+      let credentialConfig: NativeCodexConfig | undefined;
       let selected = resolved.environment;
       if (output.investigationServers === undefined)
         args = [
@@ -2416,7 +2429,7 @@ async function runCodexSkillProcess(
         // trust and unrelated server definitions out of that launch.
         credentialConfig = validationProvider
           ? await preserveCredentialHomeSettings(codexHome, {})
-          : await readCodexHomeConfig({
+          : await readNativeCodexHomeConfig({
               ...selected,
               CODEX_HOME: codexHome,
             });
@@ -2588,7 +2601,9 @@ async function runCodexSkillProcess(
         ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig = credentialConfig ?? ambientAuthConfig;
+        const authConfig = codexAuthConfig(
+          credentialConfig ?? ambientAuthConfig,
+        );
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -3072,7 +3087,8 @@ async function skillStartupConfigOverrides(
   );
   let response: JsonObject;
   try {
-    const preflightConfig = await readCodexHomeConfig(environment);
+    const preflightConfig: NativeCodexConfig =
+      await readNativeCodexHomeConfig(environment);
     for (const key of telemetryKeys) {
       const value = ambientConfig[key];
       if (value === undefined) delete preflightConfig[key];
@@ -3493,7 +3509,7 @@ export async function main(
         );
       if (skipModel || (matchingCached && !force)) return comparison;
       const { saveIfMissing, expectedReverseHash } = comparison;
-      const input = matchingInputs as JsonObject & ScanComparisonInput;
+      const input = parseMatchingInput(matchingInputs);
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
       return await dependencies.runWorkbench(
@@ -5056,7 +5072,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -5216,6 +5232,7 @@ export async function main(
                 report,
                 publicationOptions,
                 {
+                  sourceCheckout: directory,
                   environment: dependencies.environment,
                   fetch: dependencies.cloudFetch,
                   signal,
@@ -7505,8 +7522,10 @@ export async function main(
                         manifest: contract.manifest,
                         review: contract.review,
                         findings: contract.findings,
-                        cost: (scan["cost"] as ScanCost | undefined) ?? null,
-                        usage: scan["usage"] as JsonObject | undefined,
+                        cost:
+                          recoveredScanCost.safeParse(scan["cost"]).data ??
+                          null,
+                        usage: recoveredUsage.parse(scan["usage"]) ?? undefined,
                       };
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
@@ -10292,14 +10311,16 @@ async function matchAllScans(
   force: boolean,
   options: ScanComparisonOptions = {},
 ): Promise<JsonObject> {
-  const result = (await dependencies.runWorkbench(
-    workbenchArgs("list-unmatched-scan-pairs", {
-      repository: dependencies.currentDirectory(),
-      force: Boolean(force),
-    }),
-    undefined,
-    options.signal,
-  )) as ScanMatchingPlan;
+  const result = parseMatchingPlan(
+    await dependencies.runWorkbench(
+      workbenchArgs("list-unmatched-scan-pairs", {
+        repository: dependencies.currentDirectory(),
+        force: Boolean(force),
+      }),
+      undefined,
+      options.signal,
+    ),
+  );
   const { repository, scanCount, unavailableScans, skippedPairs, batches } =
     result;
 
@@ -10789,7 +10810,7 @@ function patchInventory(files: string[]) {
 
 const PATCH_PUBLICATION = {
   verified: {
-    title: "fix: patch verified security findings",
+    title: "fix: apply security patch",
     decision: "verification",
     key: "codexSecurityPatchCommit",
   },
@@ -10800,7 +10821,8 @@ const PATCH_PUBLICATION = {
   },
 } as const;
 type PatchApproval = keyof typeof PATCH_PUBLICATION;
-const PATCH_PR_BODY = "Applies verified security fixes from a completed scan.";
+const PATCH_PR_BODY =
+  "Applies verified code changes for findings from a completed scan.";
 const PATCH_RISK_SUMMARY_START =
   "<!-- codex-security:patch-risk-summary:start -->";
 const PATCH_RISK_SUMMARY_END = "<!-- codex-security:patch-risk-summary:end -->";
@@ -10841,12 +10863,13 @@ function directPatchDetails(
   if (identifier !== undefined)
     return {
       patchId: identifier,
-      introduction: `Applies a security fix generated for ${identifier}.`,
+      introduction: `Applies the repository changes generated for ${identifier}.`,
     };
   const issues = [...positionals, ...imports.map(({ id }) => id)];
   return {
     patchId: `issues-${sha256Text(JSON.stringify(issues)).slice(0, 12)}`,
-    introduction: "Applies a security fix generated from supplied issue data.",
+    introduction:
+      "Applies the repository changes generated from supplied issue data.",
   };
 }
 
@@ -11860,15 +11883,8 @@ async function runFindingPatches(
       );
     } else {
       try {
-        const reported = JSON.parse(response.text()) as { patches?: unknown };
-        const entries = Array.isArray(reported?.patches)
-          ? reported.patches
-          : [];
-        const matches = entries.filter(
-          (entry) =>
-            isJsonObject(entry) &&
-            "occurrenceId" in entry &&
-            entry["occurrenceId"] === finding.occurrenceId,
+        const matches = parsePatchEntries(response.text()).filter(
+          (entry) => asRecord(entry)?.["occurrenceId"] === finding.occurrenceId,
         );
         const parsed = FindingPatchSchema.safeParse(matches[0]);
         if (matches.length !== 1 || !parsed.success) {
@@ -13581,8 +13597,7 @@ export async function readSkillCommandOutput(
           `Codex could not use the stored sign-in. ${PATCH_SIGN_IN_RECOVERY}`,
         );
       // Routing can fail independently of the worker's selected provider.
-      accountDiagnostic = (value["error"] as { message: string } | undefined)
-        ?.message;
+      accountDiagnostic = rpcErrorMessage(value["error"]);
     }
     const openAi =
       (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
@@ -13663,12 +13678,14 @@ export async function readSkillCommandOutput(
       if (ownTurn) notify(() => appServer.onEvent?.(value));
       if (value["id"] !== undefined) {
         const readingAccount = value["id"] === "patch-account";
-        const rpcError = value["error"] as { message: string } | undefined;
+        const rpcError = rpcErrorMessage(value["error"]);
         if (value["id"] === daybreakRequest?.id) {
           const pending = daybreakRequest;
           daybreakRequest = undefined;
-          if (rpcError) pending.reject(new Error(rpcError.message));
-          else pending.resolve(value["result"] as JsonObject);
+          const result = value["result"];
+          if (rpcError || !rpcResult.validate(result))
+            pending.reject(new Error(rpcError ?? "Invalid Codex RPC result."));
+          else pending.resolve(result);
           continue;
         }
         if (typeof value["method"] === "string") {
@@ -13678,10 +13695,10 @@ export async function readSkillCommandOutput(
           });
         } else if (
           rpcError &&
-          (!readingAccount || isStoredSignInFailure(rpcError.message))
+          (!readingAccount || isStoredSignInFailure(rpcError))
         ) {
           sandboxUnavailable = value["id"] === 5;
-          fail(rpcError.message);
+          fail(rpcError);
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
@@ -13783,14 +13800,16 @@ export async function readSkillCommandOutput(
               );
           } else startTurn();
         } else if (value["id"] === 5) {
-          const result = value["result"] as {
-            exitCode: number;
-            stdout: string;
-            stderr: string;
-          };
-          if (result.exitCode !== 0) {
+          const result = sandboxPreflight.safeParse(value["result"]).data;
+          if (!result || result.exitCode !== 0) {
             sandboxUnavailable = true;
-            fail(result.stderr || result.stdout);
+            fail(
+              result
+                ? result.stderr ||
+                    result.stdout ||
+                    "Codex sandbox preflight failed."
+                : "Invalid Codex sandbox preflight result.",
+            );
             continue;
           }
           startTurn();
@@ -13878,6 +13897,19 @@ export async function readSkillCommandOutput(
     ...(sandboxUnavailable ? { sandboxUnavailable } : {}),
     ...(accountDiagnostic === undefined ? {} : { accountDiagnostic }),
   };
+}
+
+const rpcResult = z.record(z.string(), z.json());
+const sandboxPreflight = z.object({
+  exitCode: z.int(),
+  stdout: z.string().optional(),
+  stderr: z.string().optional(),
+});
+
+function rpcErrorMessage(error: unknown) {
+  if (error == null) return undefined;
+  const message = asRecord(error)?.["message"];
+  return isNonEmptyString(message) ? message : "Invalid Codex RPC error.";
 }
 
 const PATCH_SIGN_IN_RECOVERY = `Run ${CLI_NAME} login, then retry the same patch command from the selected checkout.`;
@@ -15224,7 +15256,7 @@ async function executeScan(
   }
   const threshold = arguments_.failureSeverity;
   const findings = result.findings.findings;
-  const actionableFindings = findings.filter(atOrAboveSeverity("low"));
+  const actionableFindings = findings.filter(isReportableFinding);
   const scanData: ScanResultJSON & {
     warnings?: string[];
     validation?: typeof validation;
@@ -15319,7 +15351,7 @@ async function executeScan(
           dependencies.patchEditor ??
           (async (
             target: string,
-            candidates: readonly Finding[],
+            candidates: readonly ReportableFinding[],
             createPullRequest?: boolean,
           ) => {
             const { runPatchTui } = await import("./patch-tui.js");
@@ -16404,14 +16436,18 @@ function parseCodexOverrideValues(
     ) {
       throw new CodexSecurityError("Invalid --codex key");
     }
-    let parsed: JsonValue;
+    let parsed: unknown;
     try {
-      parsed = parseToml(`value = ${literal}`)["value"] as JsonValue;
+      parsed = parseToml(`value = ${literal}`, {
+        integersAsBigInt: "asNeeded",
+      })["value"];
     } catch {
       throw new CodexSecurityError(
         "Invalid --codex TOML value. Preserve string quotes in the shell, for example: --codex \"model_reasoning_effort='high'\".",
       );
     }
+    if (!isJsonSetting(parsed))
+      throw new CodexSecurityError("--codex values must be JSON-compatible.");
     let cursor = result;
     for (const part of parts.slice(0, -1)) {
       const existing = Object.hasOwn(cursor, part) ? cursor[part] : undefined;

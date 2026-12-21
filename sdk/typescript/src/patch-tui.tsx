@@ -17,6 +17,8 @@ import stringWidth from "string-width";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import {
   atOrAboveSeverity,
+  type FailureSeverity,
+  type ReportableFinding,
   REPORTABLE_SEVERITIES,
   SCAN_SEVERITIES,
 } from "./scan-settings.js";
@@ -27,9 +29,7 @@ const SEVERITY_COLORS = {
   high: "red",
   medium: "yellow",
   low: "blueBright",
-} as const;
-
-type PatchSeverity = keyof typeof SEVERITY_COLORS;
+} as const satisfies Record<FailureSeverity, string>;
 
 const SOURCE_LINE = /^([› ]\s*\d* │ )(.*)$/u;
 
@@ -57,7 +57,7 @@ const DETAIL_ORDER = [
 ] as const;
 
 export interface PatchSelection {
-  severity: PatchSeverity;
+  severity: FailureSeverity;
   occurrenceIds: string[];
   instructions?: Record<string, string>;
   createPullRequest?: boolean;
@@ -65,7 +65,7 @@ export interface PatchSelection {
 
 interface PatchTuiProps {
   repository: string;
-  findings: readonly Finding[];
+  findings: readonly ReportableFinding[];
   onComplete(selection: PatchSelection | null): void;
   color?: boolean;
   createPullRequest?: boolean;
@@ -202,8 +202,7 @@ function findingLines(finding: Finding, repository: string): DetailRow[] {
     ...DETAIL_ORDER.map((key) => [key, finding[key]] as const),
     ...Object.entries(finding).filter(
       ([key]) =>
-        key !== "title" &&
-        !DETAIL_ORDER.includes(key as (typeof DETAIL_ORDER)[number]),
+        key !== "title" && !DETAIL_ORDER.some((field) => field === key),
     ),
   ];
 
@@ -219,7 +218,7 @@ function findingLines(finding: Finding, repository: string): DetailRow[] {
     rows.push({ line: fieldLabel(key).toUpperCase() });
     const parts: (string | string[])[] = [];
     if (key === "codeEvidence" && Array.isArray(value)) {
-      for (const evidence of value as FindingCodeEvidence[]) {
+      for (const evidence of finding.codeEvidence ?? []) {
         const { label, path, startLine, endLine, code, explanation, ...other } =
           evidence;
         const location = `${safeLine(path)}:${startLine}${
@@ -233,7 +232,7 @@ function findingLines(finding: Finding, repository: string): DetailRow[] {
         );
       }
     } else if (key === "locations" && Array.isArray(value)) {
-      for (const location of value as Finding["locations"]) {
+      for (const location of finding.locations) {
         const { path, startLine, endLine, role, ...other } = location;
         parts.push(
           `${safeLine(path)}:${startLine}${endLine === undefined ? "" : `–${endLine}`}${
@@ -309,7 +308,7 @@ function FindingDetailLine({
   severity,
   color,
 }: DetailRow & {
-  severity: PatchSeverity;
+  severity: FailureSeverity;
   color: boolean;
 }): React.JSX.Element {
   const accent = color ? "cyan" : undefined;
@@ -400,7 +399,7 @@ export function PatchTui({
     detailsActive: false,
     focused: 0,
     offset: 0,
-    preset: "low" as PatchSeverity,
+    preset: "low" as FailureSeverity,
     instructions: {} as Record<string, string>,
     createPullRequest: initialCreatePullRequest,
     draft: null as string | null,
@@ -499,7 +498,7 @@ export function PatchTui({
   const muted = color ? "gray" : undefined;
   const instructionColor = color ? "magentaBright" : undefined;
   const success = color ? "green" : undefined;
-  const severityColor = (severity: PatchSeverity) =>
+  const severityColor = (severity: FailureSeverity) =>
     color ? SEVERITY_COLORS[severity] : undefined;
   const findingsColor = !detailsActive && draft === null ? accent : muted;
   const detailsColor = detailsActive && draft === null ? accent : muted;
@@ -557,7 +556,7 @@ export function PatchTui({
         selected.has(id),
       );
       complete({
-        severity: last.severity.level as PatchSeverity,
+        severity: last.severity.level,
         occurrenceIds: chosen.map((finding) => finding.occurrenceId),
         ...(notes.length && { instructions: Object.fromEntries(notes) }),
         ...(createPullRequest && { createPullRequest }),
@@ -687,12 +686,7 @@ export function PatchTui({
                     <Text color={checked ? success : muted}>
                       {checked ? "[✓] " : "[ ] "}
                     </Text>
-                    <Text
-                      bold
-                      color={severityColor(
-                        finding.severity.level as PatchSeverity,
-                      )}
-                    >
+                    <Text bold color={severityColor(finding.severity.level)}>
                       {finding.severity.level.toUpperCase()}
                     </Text>{" "}
                     {instructions[finding.occurrenceId] !== undefined ? (
@@ -727,7 +721,7 @@ export function PatchTui({
               <FindingDetailLine
                 key={offset + index}
                 {...row}
-                severity={current.severity.level as PatchSeverity}
+                severity={current.severity.level}
                 color={color}
               />
             ))}
@@ -820,7 +814,7 @@ export function PatchTui({
 
 export async function runPatchTui(
   repository: string,
-  findings: readonly Finding[],
+  findings: readonly ReportableFinding[],
   {
     stdin = process.stdin,
     stdout = process.stderr,
