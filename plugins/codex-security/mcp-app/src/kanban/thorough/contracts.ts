@@ -106,6 +106,11 @@ export interface Coverage {
   boardId: string;
   plan: Plan;
   threatModel?: string;
+  threatModelGap?: {
+    ticketId: string;
+    status: "pending" | "held";
+    reason: string;
+  };
   complete: boolean; // Full source coverage with all required challenges and candidates resolved.
   fileReviewComplete: boolean;
   functionReviewComplete: boolean;

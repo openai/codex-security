@@ -40,7 +40,7 @@ For a list that includes answered questions, use the `challenges` view of `get_c
 
 Call `get_codex_security_thorough_scan` for the board. Reportable instances can share a root cause. Group those instances when describing distinct vulnerabilities. Use the `findings` view for reportable issues and `gaps` for unresolved challenges, unfinished reviews or unknown function counts. Follow `nextOffset` and pass the same cursor in `atCursor` across pages. Restart from the first page if the board changes.
 
-Lead with reportable findings and **reviewed files / files in scope**. When the scan is incomplete, say what prevented completion and name the affected paths. Include the commit and board ID so the next person can pick up where you stopped.
+Lead with reportable findings and **reviewed files / files in scope**. When the scan is incomplete, say what prevented completion and name the affected paths. If file reviews are waiting for the threat model, the first gap identifies its ticket. Include the commit and board ID so the next person can pick up where you stopped.
 
 | If the report says… | What the user can conclude |
 | --- | --- |

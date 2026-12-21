@@ -335,6 +335,10 @@ test(
     );
     const { boardId } = await call("plan", plan);
     const first = await call("get", { boardId, limit: 1 });
+    assert.equal(first.threatModelGap?.status, "pending");
+    assert.deepEqual(first.items, [
+      { kind: "threatModel", ...first.threatModelGap },
+    ]);
     assert.equal(first.nextOffset, 1);
     assert.equal(turns, 0);
     const initial = await call("run", {
@@ -342,6 +346,7 @@ test(
       maxReviews: 2,
       concurrency: 5,
     });
+    assert.equal(initial.threatModelGap, undefined);
     assert.deepEqual(initial.budget, {
       maxReviews: 2,
       attempted: 2,

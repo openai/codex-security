@@ -27,6 +27,10 @@ import {
   stages,
 } from "../../src/kanban/thorough/engine.ts";
 import { Evidence } from "../../src/kanban/thorough/evidence.ts";
+import {
+  page as reportPage,
+  present,
+} from "../../src/kanban/thorough/presentation.ts";
 import { unsafeSourcePath } from "../../src/kanban/thorough/snapshot-path.ts";
 import { resolveTrustedExecutable } from "../../src/trusted-executable.ts";
 import {
@@ -88,6 +92,39 @@ function movedToDone(c: BoardConnection, id: string): BoardConnection {
     },
   };
 }
+
+test("an empty tree reports its pending or held threat-model ticket as the only gap", async (t) => {
+  const f = await fixture(t, {}),
+    inv = await f.snapshot();
+  const { boardId: board_id } = await start(f.c, inv, { runId: "empty" });
+  const claim = await f.c.call("claim", { board_id, worker: "test" });
+  const ticketId = claim.ticket.id;
+  const pending = await reconcile(f.c, inv, board_id);
+  const query = { view: "gaps", offset: 0, limit: 1 } as const;
+  assert.equal(reportPage(pending, query).total, 1);
+  assert.equal(pending.threatModelGap?.ticketId, ticketId);
+
+  await f.c.call("fail", {
+    board_id,
+    ticket_id: ticketId,
+    expected: claim.ticket.revision,
+    claim_id: claim.id,
+    kind: "review",
+    text: "Interrupted review",
+  });
+  f.restart();
+  const held = reportPage(await reconcile(f.c, inv, board_id), query);
+  assert.equal(held.complete, false);
+  assert.equal(held.total, 1);
+  assert.equal(held.threatModelGap?.status, "held");
+  assert.deepEqual(held.items, [
+    { kind: "threatModel", ...held.threatModelGap },
+  ]);
+  const { text } = present(held, f.root).content[0];
+  assert.ok(
+    text.includes("Threat model · Needs attention · Ticket " + ticketId),
+  );
+});
 
 test("a reviewed file and a reportable finding have different completion points", async (t) => {
   const f = await fixture(t);

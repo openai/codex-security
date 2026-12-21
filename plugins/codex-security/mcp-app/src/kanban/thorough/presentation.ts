@@ -15,6 +15,7 @@ export const views = [
   "threatModel",
 ] as const;
 function* gaps(c: Coverage) {
+  if (c.threatModelGap) yield { kind: "threatModel", ...c.threatModelGap };
   for (const item of c.challenges)
     if (!challengeResolved(item)) yield { kind: "challenge", ...item };
   for (const file of c.files)
@@ -116,7 +117,10 @@ const count = (value: number, noun: string) =>
 
 function describe(item: Page["items"][number]) {
   if (typeof item === "string") return item;
-  if (!("path" in item)) return item.reason;
+  if (!("path" in item))
+    return "ticketId" in item
+      ? `Threat model · ${item.reason} · Ticket ${item.ticketId}`
+      : item.reason;
   const id = item.ticketId ? " · Ticket " + item.ticketId : "";
   const path = JSON.stringify(item.path);
   if ("question" in item) {
@@ -237,7 +241,11 @@ export function present(data: ThoroughResult, storePath: string) {
       "Could not verify the board’s current coverage.",
       data.coverageError,
     );
-  else lines.push(...coverageLines(data));
+  else {
+    lines.push(...coverageLines(data));
+    if (!("view" in data) && data.threatModelGap)
+      lines.push(describe({ kind: "threatModel", ...data.threatModelGap }));
+  }
   if ("budget" in data && data.budget) {
     const { attempted, maxReviews, finished, failed, cancelled } = data.budget;
     const outcomes = cancelled

@@ -115,14 +115,14 @@ export async function reconcile(
   let gate: Predecessor | undefined,
     badModel = false,
     threatModel: string | undefined,
+    threatModelGap: Coverage["threatModelGap"],
     inFlight = false;
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
   async function consume(t: Ticket) {
     const task = readTask(inv, t);
     if (!t.closed) {
       inFlight = true;
-      // Files and challenges have their own gap rows with the hold reason.
-      if (t.hold && (task.kind === "model" || task.kind === "candidate"))
+      if (t.hold && task.kind === "candidate")
         issues.push(t.id + ": " + t.hold);
     }
     if (task.kind === "model") {
@@ -133,7 +133,12 @@ export async function reconcile(
         if (receipt) {
           gate = receipt;
           threatModel = receipt.markdown;
-        }
+        } else
+          threatModelGap = {
+            ticketId: t.id,
+            status: t.hold ? "held" : "pending",
+            reason: t.hold || "Awaiting review.",
+          };
       } catch (error) {
         badModel = true;
         throw error;
@@ -364,6 +369,7 @@ export async function reconcile(
     cursor: before,
     plan: inv.plan,
     threatModel: badModel ? undefined : threatModel,
+    threatModelGap: badModel ? undefined : threatModelGap,
     workflowComplete,
     fileReviewComplete,
     functionReviewComplete,
