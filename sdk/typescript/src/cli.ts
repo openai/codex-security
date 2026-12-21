@@ -258,6 +258,7 @@ import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
+  parsePatchEntries,
   patchEvidenceError,
   remediationPrompt,
   safePatchText,
@@ -5071,7 +5072,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -5231,6 +5232,7 @@ export async function main(
                 report,
                 publicationOptions,
                 {
+                  sourceCheckout: directory,
                   environment: dependencies.environment,
                   fetch: dependencies.cloudFetch,
                   signal,
@@ -11881,15 +11883,8 @@ async function runFindingPatches(
       );
     } else {
       try {
-        const reported = JSON.parse(response.text()) as { patches?: unknown };
-        const entries = Array.isArray(reported?.patches)
-          ? reported.patches
-          : [];
-        const matches = entries.filter(
-          (entry) =>
-            isJsonObject(entry) &&
-            "occurrenceId" in entry &&
-            entry["occurrenceId"] === finding.occurrenceId,
+        const matches = parsePatchEntries(response.text()).filter(
+          (entry) => asRecord(entry)?.["occurrenceId"] === finding.occurrenceId,
         );
         const parsed = FindingPatchSchema.safeParse(matches[0]);
         if (matches.length !== 1 || !parsed.success) {

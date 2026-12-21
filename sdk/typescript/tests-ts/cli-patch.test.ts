@@ -2265,6 +2265,10 @@ describe("scan and patch workflow", () => {
   test.each([
     ["not JSON", "Patch results were not valid JSON."],
     [
+      '{"patches":{}}',
+      "No complete patch result was returned for this finding.",
+    ],
+    [
       { status: "failed", reason: "Check did not complete." },
       "Check did not complete.",
     ],
@@ -2292,7 +2296,10 @@ describe("scan and patch workflow", () => {
             typeof report === "string"
               ? report
               : JSON.stringify({
-                  patches: [{ occurrenceId: "occ_1", files, ...report }],
+                  patches: [
+                    { occurrenceId: "other" },
+                    { occurrenceId: "occ_1", files, ...report },
+                  ],
                 }),
           );
           return 0;

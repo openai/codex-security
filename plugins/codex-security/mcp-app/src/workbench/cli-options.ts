@@ -80,7 +80,7 @@ export const isHandoffCommand = inGroup(handoffs);
 const findingActions = {
   "set-finding-triage": longCommand(
     "occurrence-id status",
-    "close-reason note",
+    "close-reason note fixed-revision",
     {
       choices: {
         status: lists.findingChoices.status,
