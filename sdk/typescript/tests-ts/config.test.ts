@@ -312,16 +312,16 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("login reports invalid UTF-8 and scans ignore the unreadable settings", async () => {
+  test("an invalid byte in a comment prevents login but preserves the forced scan workspace", async () => {
     const home = await temporaryDirectory();
     await writeFile(
       join(home, "config.toml"),
       Buffer.from('forced_chatgpt_workspace_id = "example"\n# café', "latin1"),
     );
     await expect(mergedCodexConfig({}, home, "login")).rejects.toThrow("UTF-8");
-    expect(await mergedCodexConfig({}, home)).not.toHaveProperty(
-      "forced_chatgpt_workspace_id",
-    );
+    expect(await mergedCodexConfig({}, home, "scan")).toMatchObject({
+      forced_chatgpt_workspace_id: "example",
+    });
   });
 
   test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {

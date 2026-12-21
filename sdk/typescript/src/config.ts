@@ -1,6 +1,6 @@
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
@@ -125,16 +125,19 @@ export async function readCodexAuthConfig(
   home: string,
   required = false,
 ): Promise<JsonObject> {
+  const path = join(home, "config.toml");
   let config: JsonObject;
   try {
-    config = parse(await readUtf8File(join(home, "config.toml")), {
-      integersAsBigInt: "asNeeded",
-    }) as JsonObject;
+    // Match native login. For scans, bad bytes in comments must not discard auth restrictions.
+    const settings = required
+      ? await readUtf8File(path)
+      : await readFile(path, "utf8");
+    config = parse(settings, { integersAsBigInt: "asNeeded" }) as JsonObject;
   } catch (error) {
     if (!required || (error as NodeJS.ErrnoException).code === "ENOENT")
       return {};
     throw new ConfigurationError(
-      `Could not read Codex sign-in settings from ${join(home, "config.toml")}: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not read Codex sign-in settings from ${path}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     );
   }
