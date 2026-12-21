@@ -1,4 +1,6 @@
 import { isNativeError, isNumberObject } from "node:util/types";
+import { z } from "zod";
+import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import {
@@ -28,6 +30,25 @@ export function snapshotSourceRepositories(
   return references.map(({ url, platform }) => ({ url, platform }));
 }
 
+const invalidCount =
+  "Every source record must be accounted for by a finding or exclusion.";
+const invalidPosition =
+  "An excluded position must be unique and within the reported record count.";
+const excludedRecord = z.object({
+  position: z.int({ error: invalidPosition }),
+  source_finding_id: z.string().nullable(),
+  reason: z.string(),
+});
+const sourceRecords = z.object({
+  read: z.int({ error: invalidCount }),
+  report: z
+    .unknown()
+    .refine(isRecord, "Report metadata must be an object.")
+    .optional(),
+  findings: z.array(z.object({ source_finding_id: z.string() })),
+  excluded: z.array(excludedRecord),
+});
+
 export interface ExternalFindings {
   read: number;
   /** Reader-retained run metadata, including diagnostics for empty reports. */
@@ -53,7 +74,13 @@ export function requireIdentity(
 }
 
 export function validateSourceRecords(
-  { read, findings, excluded }: ExternalFindings,
+  {
+    read,
+    findings,
+    excluded,
+  }: Pick<ExternalFindings, "read" | "excluded"> & {
+    findings: readonly unknown[];
+  },
   mode: "reader" | "custom",
 ) {
   // A reader can group traces or return a subset of the records it read.
@@ -84,6 +111,8 @@ export function validateSourceRecords(
     }
   }
 }
+
+export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;

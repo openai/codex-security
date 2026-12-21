@@ -14,14 +14,19 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "../src/external-findings.js";
+import type { JsonObject } from "../src/config.js";
 import { resolveTrustedExecutable } from "../src/trusted-executable.js";
 import { normalizeSnykIssues } from "../src/snyk-rest-findings.js";
 import { snykRestFixture } from "./support/snyk-rest-fixtures.js";
 import {
   listLocalExternalFindings,
+  listLocalExternalImports,
+  listLocalFindingPublications,
+  selectLocalExternalFindings,
   prepareNormalizedLocalImport,
   requireMatchingRepository,
   type LocalExternalImportDependencies,
+  type StoredExternalFinding,
   type NormalizedLocalImportOptions,
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
@@ -1653,4 +1658,98 @@ describe("local normalized scanner findings", () => {
     }
     expect(existsSync(stateDirectory)).toBe(false);
   });
+});
+
+test("decodes local finding replies and binds the requested repository and versions", async () => {
+  const { repository, environment } = await fixture();
+  const pin = { id: "one", version: 1 };
+  const row = {
+    ...pin,
+    repository,
+    ...source,
+    sourceFindingId: "native",
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+    assessment: { state: "not_assessed" },
+    evidence: { title: "Issue", severity: "high" },
+  } satisfies StoredExternalFinding;
+  const valid = { read: 1, excluded: [], findings: [row] };
+  function reply(value: JsonObject) {
+    return { environment, runWorkbench: async () => value };
+  }
+  const selection = { repository, findings: [pin] };
+  expect(await selectLocalExternalFindings(selection, reply(valid))).toEqual(
+    valid,
+  );
+  expect(Object.keys(row.evidence)).toEqual(["title", "severity"]);
+  const invalidReplies: JsonObject[] = [
+    { ...valid, read: "bad" },
+    { ...valid, report: "bad" },
+    {
+      ...valid,
+      read: 2,
+      excluded: [
+        { position: 3, source_finding_id: null, reason: "unsupported" },
+      ],
+    },
+    { ...valid, findings: [{ ...row, version: 2 }] },
+    { ...valid, findings: [{ ...row, id: "other" }] },
+    { ...valid, findings: [{ ...row, repository: "other" }] },
+    {
+      ...valid,
+      findings: [{ ...row, evidence: { title: 42, severity: "high" } }],
+    },
+    {
+      ...valid,
+      findings: [{ ...row, provenance: { inspectorProjectMap: [["key"]] } }],
+    },
+  ];
+  for (const invalid of invalidReplies)
+    await expect(
+      selectLocalExternalFindings(selection, reply(invalid)),
+    ).rejects.toThrow();
+
+  const empty = { read: 0, excluded: [], findings: [] };
+  expect(
+    await selectLocalExternalFindings(
+      { repository, importId: "stale", ifCurrent: true },
+      reply(empty),
+    ),
+  ).toEqual(empty);
+  await expect(
+    listLocalExternalFindings({ repository, id: "other" }, reply(valid)),
+  ).rejects.toThrow(/selection/);
+  const imports = [
+    { ...source, createdAt: row.createdAt, importId: "batch", count: "many" },
+  ];
+  await expect(
+    listLocalExternalImports({ repository }, reply({ imports })),
+  ).rejects.toThrow(/count/);
+  const publications = [
+    {
+      ...pin,
+      receiptId: "receipt",
+      outcome: "invalid",
+      accountId: "account",
+      destinationId: "destination",
+      cloudApiUrl: "https://example.org",
+      createdAt: row.createdAt,
+    },
+  ];
+  await expect(
+    listLocalFindingPublications({ repository }, reply({ publications })),
+  ).rejects.toThrow(/outcome/);
+});
+
+test("rejects an inconsistent local import acknowledgment", async () => {
+  const { environment, prepare } = await fixture();
+  const prepared = await prepare(input(), {
+    environment,
+    runWorkbench: async () => ({
+      importId: "batch",
+      findings: [],
+      counts: { created: 2, updated: 0, unchanged: 0 },
+    }),
+  });
+  await expect(prepared.import()).rejects.toThrow(/acknowledge/);
 });
