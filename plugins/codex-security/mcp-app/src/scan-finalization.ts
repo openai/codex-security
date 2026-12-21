@@ -44,6 +44,7 @@ import {
   readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
+  reviewSummary,
   trackingReviewState,
 } from "./sealed-contract";
 import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
@@ -213,11 +214,7 @@ export function bindScanDraft(
   populateArtifactEnvelope(scan, findings, coverage, binding);
   verifyBinding(scan, coverage, binding);
   scan.mode = coverage.mode;
-  scan.review = {
-    excludedPaths: (coverage.explicitExclusions ?? []).map(
-      (row) => row.pattern,
-    ),
-  };
+  scan.review = reviewSummary(coverage);
   return {
     scanId: scan.id,
     findings: findings.findings,
@@ -251,9 +248,7 @@ function populateReview(scan: Scan, coverage: CoverageDocument) {
   if (!scan.coverageRef) {
     scan.mode = coverage.mode;
     scan.review = {
-      excludedPaths: (coverage.explicitExclusions ?? []).map(
-        (row) => row.pattern,
-      ),
+      ...reviewSummary(coverage),
       deferredCount: coverage.deferred?.length ?? 0,
     };
   }
@@ -597,9 +592,14 @@ export async function prepareScanFinalization(
   }
 }
 
-export function checkpointReviewState(state: CoverageDocument) {
+export function checkpointReviewState(state: Record<string, unknown>) {
+  const surfaces = state.surfaces ?? [];
+  if (!Array.isArray(surfaces) || !surfaces.every(isRecord))
+    throw new SealedContractError(
+      "coverage.surfaces: expected an array of objects",
+    );
   return {
-    surfaces: (state.surfaces ?? []).map(({ riskArea, ...item }) => item),
+    surfaces: surfaces.map(({ riskArea, ...item }) => item),
     explicitExclusions: state.explicitExclusions ?? [],
     deferred: state.deferred ?? [],
     ...Object.fromEntries(
