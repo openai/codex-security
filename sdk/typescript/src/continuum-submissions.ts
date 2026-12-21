@@ -17,9 +17,9 @@ const receipt = z.object({
   findingId: z.string().min(1),
   findingArn: z.string(),
 });
-const accepted = receipt.extend({ time: z.number().int() });
+const accepted = receipt.extend({ time: z.int() });
 const pending = z.object({
-  ocsfDocument: z.object({ time: z.number().int() }),
+  ocsfDocument: z.object({ time: z.int() }),
 });
 
 export type ContinuumReceipt = z.infer<typeof receipt> & { submittedAt: Date };

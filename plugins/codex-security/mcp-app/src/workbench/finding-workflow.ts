@@ -1,3 +1,4 @@
+import type { WorkflowSource } from "../finding-store";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
@@ -211,7 +212,10 @@ export function registerWorkflowScan(
   save(db, { ...state, scanId, scanDir }, now);
 }
 
-async function source(db: DatabaseSync, args: RecordValue) {
+async function source(
+  db: DatabaseSync,
+  args: RecordValue,
+): Promise<{ source: WorkflowSource | null }> {
   if (typeof args.repository !== "string")
     throw new Error("A workflow source repository is required.");
   const evidence = args.evidence === true;

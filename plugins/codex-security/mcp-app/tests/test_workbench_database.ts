@@ -48,6 +48,23 @@ function memory(t: TestContext, version?: number) {
   return database;
 }
 
+test("adding instruction measurements preserves existing scan and worker previews", (t) => {
+  const db = memory(t, 91);
+  db.exec("ALTER TABLE scans ADD COLUMN instruction_digest TEXT;");
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db, 92);
+  for (const table of ["scans", "deep_scan_workers"])
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM pragma_table_info(?) WHERE name='instruction_digest'",
+        )
+        .get(table)!.n,
+      1,
+    );
+});
+
 function schema(database: DatabaseSync) {
   return database
     .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
@@ -264,6 +281,30 @@ test("log completion migration leaves legacy terminal boundaries unknown", (t) =
     updated_at: "later-edit",
     log_completed_at: null,
   });
+});
+
+for (const version of [74, 79, 92]) {
+  test(`preserves the stopped phase preview receipt from migration ${version}`, (t) => {
+    const db = memory(t, 91);
+    const phase = migrations.find((item) => item.version === 93)!;
+    applyMigrations(db, [{ ...phase, version }]);
+    const preview = migrationRecord(db, version);
+    applyMigrations(db);
+    applyMigrations(db);
+    assert.deepEqual(migrationRecord(db, 93), preview);
+    assert.equal(
+      migrationRecord(db, version)?.name,
+      migrations.find((item) => item.version === version)?.name,
+    );
+  });
+}
+
+test("the stopped phase migration leaves the instruction digest receipt intact", (t) => {
+  const db = memory(t, 92);
+  const digest = migrationRecord(db, 92);
+  applyMigrations(db);
+  assert.deepEqual(migrationRecord(db, 92), digest);
+  assertMigrationNames(db, 86, 93);
 });
 
 for (const version of [48, 50, 63]) {
