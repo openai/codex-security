@@ -54,23 +54,26 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
+import { localFetchProtectionRoots } from "./local-git-metadata.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import { readUtf8File } from "./utf8.js";
 import {
   acquireSqliteExecutionLock,
   requirePrivateOutputDirectory,
+  requireOutputOutsideRepositories,
   requireSecureOutputAncestry,
   resolvePluginPath,
   resolveScanOutputPath,
   validateOutputDir,
 } from "./runtime.js";
 import {
+  abortable,
   DiffTarget,
   gitOutput,
-  gitProtectionRoots,
   normalizeExcludedPaths,
   nullIfMissingFile,
   nullIfMissingPath,
+  unavailableGitMarkerPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
   type ScanMode,
@@ -258,7 +261,6 @@ export async function runMultiscan(
       "Bulk scans do not support diff or working-tree scopes because their checkouts are clean, shallow snapshots. Use repository or path scopes instead.",
     );
   }
-  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -266,15 +268,37 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
-  const worktrees = await Promise.all(
-    localSources.map((source) => gitProtectionRoots(source, options.signal)),
-  );
+  const sourceRoots = (
+    await Promise.all(
+      localSources.map((source) =>
+        localFetchProtectionRoots(source, options.signal),
+      ),
+    )
+  ).flat();
   const executableRoots = (output: string) => [
-    ...localSources,
-    ...worktrees.flat(),
+    ...sourceRoots,
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
+  const protectedSources = await Promise.all(
+    sourceRoots.map(async (root) => {
+      const path = root.toString();
+      // Git may traverse a symlink before ".." in a raw metadata pointer.
+      if (!path.split(sep).includes("..")) return path;
+      try {
+        return await abortable(() => realpath(root), options.signal);
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (!unavailableGitMarkerPath(error, "outermost")) throw error;
+        // Keep the requested path protected. Checkout reports failures per row.
+        return path;
+      }
+    }),
+  );
+  const requestedOutput = await resolveScanOutputPath(
+    options.outputDir,
+    (link) => requireOutputOutsideRepositories(protectedSources, link),
+  );
   const prompts = await resolveScanPrompts(options, () =>
     withProtectedExecutableRoots(
       executableRoots(requestedOutput),
@@ -308,7 +332,27 @@ export async function runMultiscan(
     if (!manifest?.isFile())
       throw new Error("Bulk recovery requires an existing campaign manifest.");
   }
-  const output = await ensureOutputDirectory(requestedOutput);
+  // A campaign can contain local sources alongside its managed files. Check
+  // each path the supervisor creates or cleans up before taking either lock.
+  const existing = await ensureOutputDirectory(requestedOutput, false).catch(
+    nullIfMissingFile,
+  );
+  const destination =
+    existing ?? (await validateOutputDir(requestedOutput, true))!;
+  for (const root of new Set([requestedOutput, destination])) {
+    for (const name of [
+      ".supervisor",
+      ".lock",
+      "manifest.json",
+      "results.jsonl",
+      "artifacts",
+      "checkouts",
+      "recovery-checkouts",
+    ]) {
+      requireOutputOutsideRepositories(protectedSources, join(root, name));
+    }
+  }
+  const output = existing ?? (await ensureOutputDirectory(destination));
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
   const unlock = await acquireLock(output);
   let pluginWorkspace: string | undefined;
@@ -1147,49 +1191,78 @@ async function acquireLease(path: string): Promise<() => Promise<void>> {
     clearInterval(timer);
     await heartbeat;
     const current = await readFile(ownerPath, "utf8").catch(nullIfMissingFile);
-    if (current === owner) await rm(path, { recursive: true });
+    if (current === owner) {
+      await rm(ownerPath);
+      await rmdir(path);
+    }
   };
+}
+
+// JSON.parse collapses duplicate keys, including escaped spellings. In either
+// flat lease format each unquoted colon must represent a distinct field.
+function leaseFieldCount(owner: string): number {
+  let fields = 0;
+  let quoted = false;
+  for (let i = 0; i < owner.length; i++) {
+    if (owner[i] === "\\") i++;
+    else if (owner[i] === '"') quoted = !quoted;
+    else if (!quoted && owner[i] === ":") fields++;
+  }
+  return fields;
 }
 
 async function inspectLease(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
-  const ownerPath = join(path, "owner.json");
-  let owner: string;
-  let modifiedAt: number;
-  try {
-    owner = await readFile(ownerPath, "utf8");
-    modifiedAt = (await lstat(ownerPath)).mtimeMs;
-  } catch (error) {
-    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
+  const invalid = () =>
+    new Error(
+      `Refusing to reclaim unrecognized multiscan lock: ${path}. Inspect it before retrying.`,
+    );
+  const lock = await lstat(path);
+  if (!lock.isDirectory()) throw invalid();
+  let modifiedAt: number | undefined;
+  for (const name of await readdir(path)) {
+    if (name !== "owner.json" && name !== ".recovering") throw invalid();
+    const entry = await lstat(join(path, name));
+    if (
+      !entry.isFile() ||
+      entry.nlink !== 1 ||
+      (name === ".recovering" && entry.size !== 0)
+    )
+      throw invalid();
+    if (name === "owner.json") modifiedAt = entry.mtimeMs;
+  }
+  if (modifiedAt === undefined)
     return {
       owner: undefined,
-      stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
+      stale: Date.now() - lock.mtimeMs > LOCK_LEASE_MS,
     };
-  }
 
-  const {
-    pid,
-    ownerId,
-    hostname: host,
-    processStartedAt,
-  } = asRecord(parseJson(() => owner)) ?? {};
-  const expired = Date.now() - modifiedAt > LOCK_LEASE_MS;
+  const owner = await readUtf8File(join(path, "owner.json"));
+  const identity = parseJson(() => owner);
+  if (!isRecord(identity)) throw invalid();
+  const { pid, ownerId, hostname: host, processStartedAt } = identity;
+  if (!isSafeNonNegativeInteger(pid) || pid === 0) throw invalid();
+  const fields = Object.keys(identity).length;
+  if (leaseFieldCount(owner) !== fields) throw invalid();
   if (
+    fields === 4 &&
     typeof ownerId === "string" &&
     typeof host === "string" &&
-    typeof processStartedAt === "number"
+    Number.isFinite(processStartedAt)
   ) {
     const sameProcess =
       pid === process.pid &&
       host === hostname() &&
       processStartedAt === performance.timeOrigin;
-    return { owner, stale: expired && !sameProcess };
+    return {
+      owner,
+      stale: !sameProcess && Date.now() - modifiedAt > LOCK_LEASE_MS,
+    };
   }
 
-  // Legacy leases only recorded a process ID.
-  if (!isSafeNonNegativeInteger(pid) || pid === 0)
-    return { owner, stale: expired };
+  // Legacy locks recorded only the process ID.
+  if (fields !== 1) throw invalid();
   try {
     process.kill(pid, 0);
   } catch (error) {
@@ -1233,7 +1306,10 @@ async function recoverLease(
     await rm(recoveryPath, { force: true });
     throw error;
   }
-  await rm(stale, { recursive: true, force: true });
+  // Do not recursively delete unrelated files that arrived during recovery.
+  await rm(join(stale, ".recovering"));
+  if (expectedOwner !== undefined) await rm(join(stale, "owner.json"));
+  await rmdir(stale);
 }
 
 async function ensureManifest(
