@@ -148,7 +148,7 @@ try {
   const stale = scan({scope: 'diff', 'dry-run': 'true'}, join(root, 'stale'));
   const {message} = JSON.parse(run(stale, 2));
   assert.ok(message.includes(scannedSha) && message.includes(git('rev-parse', 'HEAD')), message);
-  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']]) {
+  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']] as const) {
     const result = dryRun({provider, mode, model: 'synthetic/model', effort: 'medium'});
     assert.equal(result.mode, mode);
     assert.equal(result.model, 'synthetic/model');
@@ -202,7 +202,8 @@ try {
       }).then(() => assert.fail('The synthetic request must fail'), error => error);
       assert.equal(failure.code, 2, failure.stderr);
       assert.equal(requests.length, 1, failure.stderr);
-      const request = requests[0];
+      const [request] = requests;
+      assert.ok(request);
       assert.equal(request.headers.authorization, 'Bearer synthetic-' + provider);
       assert.ok(isRecord(request.body) && isRecord(request.body.client_metadata));
       for (const raw of [request.headers['x-codex-turn-metadata'], request.body.client_metadata['x-codex-turn-metadata']]) {

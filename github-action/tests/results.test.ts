@@ -58,13 +58,15 @@ test('unusable token counts do not replace an independent estimate', async t => 
 
 test('annotations use the CLI finding and prefer its root control over an earlier entry point', async t => {
   const {value, analyze} = await fixture(t);
-  const finding = value.findings.findings[0];
+  const [finding] = value.findings.findings;
+  assert.ok(finding);
   finding.title = 'Title from the CLI result';
   finding.locations = [
     {role: 'entrypoint', path: 'src/route.ts', startLine: 7},
     {role: 'root_control', path: 'src/validation.ts', startLine: 30, endLine: 32},
   ];
   const {findings: [annotation]} = await analyze();
+  assert.ok(annotation);
   assert.equal(annotation.title, 'Title from the CLI result');
   assert.equal(annotation.path, 'src/validation.ts');
   assert.equal(annotation.startLine, 30);
@@ -112,6 +114,7 @@ test('required reports must match the CLI scan and parse as JSON', async t => {
 test('report collection preserves credential-shaped diagnostic bytes', async t => {
   const {root, value, analyze} = await fixture(t);
   const report = structuredClone(value.findings);
+  assert.ok(report.findings[0]);
   report.findings[0].summary = 'Synthetic diagnostic: sk-test/secret+value';
   const bytes = Buffer.from(JSON.stringify(report));
   await writeFile(join(root, 'findings.json'), bytes);
@@ -121,6 +124,7 @@ test('report collection preserves credential-shaped diagnostic bytes', async t =
 test('termination without a success or policy exit retains findings but blocks publication', async t => {
   const {value, analyze} = await fixture(t);
   const [finding] = value.findings.findings;
+  assert.ok(finding);
   value.findings.findings = ['high', 'low', 'high'].map((level, i) =>
     ({...finding, occurrenceId: `occ-${i}`, severity: {...finding.severity, level}}));
   for (const exitCode of [130, null]) {
@@ -206,8 +210,10 @@ test('a valid SARIF file outside the private report directory cannot be publishe
 
 test('unsafe source locations cannot reach annotations or published results', async t => {
   const {value, analyze} = await fixture(t);
+  const source = value.findings.findings[0]?.locations[0];
+  assert.ok(source);
   for (const path of ['../secret', '/etc/passwd', 'https://example.com/source', 'a\\b', 'C:/source.ts', 'C:source.ts']) {
-    value.findings.findings[0].locations[0].path = path;
+    source.path = path;
     const result = await analyze();
     assert.equal(result.scanStatus, 'failed', path);
     assert.equal(result.sarifUploadReady, false);
@@ -278,8 +284,10 @@ test('invalid SARIF is omitted without changing a completed scan', async t => {
 test('accepted relative path spellings preserve findings and SARIF', async t => {
   const {value, analyze} = await fixture(t);
   const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const source = value.findings.findings[0]?.locations[0];
+  assert.ok(source);
   for (const path of ['./src/extract.py', 'src//extract.py', 'module:handler.ts']) {
-    value.findings.findings[0].locations[0].path = path;
+    source.path = path;
     const locations = [location(path.replaceAll(':', '%3A'))];
     sarif.runs[0].results[0].locations = locations;
     await writeFile(value.sarifPath, JSON.stringify(sarif));

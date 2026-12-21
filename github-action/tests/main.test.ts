@@ -179,6 +179,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
   assert.equal(result.outputs['deferred-count'], '1');
+  assert.ok(result.outputs['sarif-path']);
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
   assertFlag(result.args, '--diff', app.base);
@@ -194,7 +195,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.match(result.summary, /Findings policy.*failed/);
   assert.match(result.summary, /high and above/);
   const annotation = /^::warning ([^\r\n]+)::([^\r\n]+)$/m.exec(result.logs);
-  assert.ok(annotation, 'PR findings must emit a GitHub warning annotation even when the severity policy fails');
+  assert.ok(annotation?.[1] && annotation[2], 'PR findings must emit a GitHub warning annotation even when the severity policy fails');
   const properties = Object.fromEntries(annotation[1].split(',').map(property => property.split('=')));
   assert.equal(properties.file, 'src/extract.py');
   assert.equal(properties.line, '41'); assert.equal(properties.endLine, '44');
@@ -208,6 +209,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   app.setInput('annotations', 'true');
   app.configure({ exitCode: 1, scanResult: value => {
     const [finding] = value.findings.findings;
+    assert.ok(finding);
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
       ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
     }));
@@ -221,6 +223,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.equal(headings.length, 30);
   assert.equal(annotations.length, 50);
   assert.deepEqual(headings.slice(0, 2), ['CRITICAL: Blocking finding', 'LOW: Low finding 1']);
+  assert.ok(annotations[0] && annotations[1]);
   assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
@@ -307,7 +310,7 @@ test('Bedrock findings below the threshold pass with an explicit outcome', async
   assert.match(result.summary, /\*\*Scan completed\. No findings meet the failure threshold\.\*\*/);
 });
 
-for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'standard'], ['fireworks', 'FIREWORKS_API_KEY', 'deep']]) {
+for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'standard'], ['fireworks', 'FIREWORKS_API_KEY', 'deep']] as const) {
   test(`${provider} ${mode} scans use only the captured provider key`, async t => {
     const app = await harness(t);
     app.setInput('provider', provider); app.setInput('model', 'synthetic/model'); app.setInput('mode', mode);
@@ -421,6 +424,7 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
   app.configure({scanResult: value => {
     assert.ok(value.coverage);
     value.coverage.completeness = 'unknown';
+    assert.ok(value.coverage.surfaces[0]);
     value.coverage.surfaces[0].disposition = 'needs_follow_up';
     value.coverage.explicitExclusions = [{pattern: 'assets/', reason: 'Static assets outside review scope.'}];
     value.coverage.deferred = [{id: 'unreviewed-route', reason: 'Dependency <example> unavailable; validation deferred.'}];
@@ -441,6 +445,7 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
   assert.ok(result.summary.includes('**Deferred review items:** 1'));
   assert.match(result.logs, /Deferred review items: 1\./);
   assert.doesNotMatch(result.summary, /Dependency/);
+  assert.ok(result.outputs['coverage-path']);
   const coverage = JSON.parse(await readFile(result.outputs['coverage-path'], 'utf8'));
   assert.equal(coverage.deferred[0].reason, 'Dependency <example> unavailable; validation deferred.');
 });
@@ -741,6 +746,7 @@ test('enterprise artifact service refusal fails reporting while retaining local 
   const result = await app.run();
   assert.equal(requests.length, 1);
   const [request] = requests;
+  assert.ok(request);
   assert.match(request.url ?? '', /ArtifactService\/CreateArtifact$/);
   assert.equal(request.authorization, `Bearer ${process.env.ACTIONS_RUNTIME_TOKEN}`);
   assert.ok(isRecord(request.body));
@@ -773,6 +779,7 @@ test('archive read failure preserves scan reports, summary and cleanup', {
   const uploadArtifact = DefaultArtifactClient.prototype.uploadArtifact;
   t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async function (this: DefaultArtifactClient, ...args: Parameters<typeof uploadArtifact>) {
     staging = args[2];
+    assert.ok(args[1][0]);
     unreadable = args[1][0];
     // Fail the archive's actual file read without altering the saved scan report.
     await chmod(unreadable, 0);
@@ -785,7 +792,9 @@ test('archive read failure preserves scan reports, summary and cleanup', {
   assert.equal(result.outputs['report-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   for (const name of ['json-path', 'coverage-path', 'sarif-path']) {
-    assert.ok((await readFile(result.outputs[name])).length);
+    const path = result.outputs[name];
+    assert.ok(path, name);
+    assert.ok((await readFile(path)).length);
   }
   assert.match(result.summary, /EACCES/);
   const displayedSummary = result.summary.replace(/&#(\d+);/g, (_entity, value: string) => String.fromCodePoint(Number(value)));

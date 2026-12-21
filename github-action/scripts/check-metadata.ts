@@ -31,6 +31,7 @@ for (const group of [metadata.inputs, metadata.outputs]) for (const value of Obj
 const examples = await readFile(new URL('../README.md', import.meta.url), 'utf8');
 let workflowCount = 0;
 for (const match of examples.matchAll(/```yaml\n([\s\S]*?)\n```/g)) {
+  assert.ok(match[1] !== undefined);
   const example = parse(match[1]);
   if (!example?.jobs) continue;
   workflowCount++;

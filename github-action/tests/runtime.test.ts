@@ -202,6 +202,7 @@ exit ${aptExit}
       assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, undefined);
       if (args[1] === '/bin/sh') {
         calls.push(['install']);
+        assert.ok(args[4]);
         const script = args[4].replaceAll('/etc/needrestart/conf.d', conf).replaceAll('/usr/bin/apt-get', apt);
         return runProcess('/bin/sh', [...args.slice(2, 4), script], options);
       }

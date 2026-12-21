@@ -115,7 +115,7 @@ function prepareSarif(root: string, scanId: string): Promise<Buffer> {
       const id = properties.codexSecurityScanId;
       if (id !== undefined && id !== scanId) throw new Error('SARIF scan ID does not match the manifest.');
     }
-    if (changed) return Buffer.from(JSON.stringify(sarif));
+    return changed ? Buffer.from(JSON.stringify(sarif)) : undefined;
   });
 }
 

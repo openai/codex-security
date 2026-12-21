@@ -75,15 +75,17 @@ export async function initGitFixture(cwd: string) {
 
 export function outputValues(text: string): Record<string, string> {
   const values: Record<string, string> = {};
-  const lines = text.split(/\r?\n/u);
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
+  const lines = text.split(/\r?\n/u).values();
+  for (const line of lines) {
     const marker = line.indexOf('<<');
     if (marker < 0) continue;
     const name = line.slice(0, marker);
     const delimiter = line.slice(marker + 2);
     const value: string[] = [];
-    while (++index < lines.length && lines[index] !== delimiter) value.push(lines[index]);
+    for (const part of lines) {
+      if (part === delimiter) break;
+      value.push(part);
+    }
     values[name] = value.join('\n');
   }
   return values;
