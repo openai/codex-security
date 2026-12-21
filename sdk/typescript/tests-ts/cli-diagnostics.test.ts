@@ -23,6 +23,14 @@ describe("CLI diagnostics", () => {
     ["--dry-run", ["scan", ".", "--dry-run", "--no-dry-run"]],
     ["--dry-run", ["scan", ".", "--dryRun=false", "--dry-run"]],
     ["--mock", ["scan", ".", "--mock", "--mock=false"]],
+    [
+      "--external-sandbox",
+      ["patch", "issue", "--no-external-sandbox", "--externalSandbox"],
+    ],
+    [
+      "--create-pr",
+      ["scan", ".", "--patch", "--create-pr=false", "--create-pr"],
+    ],
   ] as const)(
     "rejects conflicting %s before starting work",
     async (flag, args) => {

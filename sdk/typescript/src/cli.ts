@@ -702,6 +702,12 @@ const VERBOSE_OPTION = optInFlag(
 const SHOW_COST_OPTION = optInFlag(
   "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
+const EXECUTION_FLAGS = new Set([
+  "--dry-run",
+  "--mock",
+  "--external-sandbox",
+  "--create-pr",
+]);
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
 );
@@ -9430,7 +9436,8 @@ export async function main(
       if (
         command === "publish" ||
         commandPath === "import sonar" ||
-        ["--scan", "--dry-run", "--mock"].includes(positiveOption)
+        positiveOption === "--scan" ||
+        EXECUTION_FLAGS.has(positiveOption)
       ) {
         if (field && negated && !(field instanceof z.ZodBoolean))
           return `${positiveOption} cannot be negated.`;
