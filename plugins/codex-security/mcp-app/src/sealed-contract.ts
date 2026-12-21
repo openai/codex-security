@@ -621,6 +621,23 @@ async function readSealedContract(
   }
 }
 
+/** An empty external review can be inferred only when it is the sole record. */
+export function emptyLegacyCoverage(
+  scan: Record<string, unknown>,
+  coverage: Record<string, unknown>,
+) {
+  if (Object.keys(coverage).length) return false;
+  if (
+    "reviewState" in scan ||
+    "review" in scan ||
+    (scan.coverageRef !== undefined && scan.coverageRef !== "coverage.json")
+  )
+    throw new ContractValidationError(
+      "Empty coverage.json conflicts with the scan's review metadata.",
+    );
+  return true;
+}
+
 /** Tracking validates this materialized coverage view for current manifests. */
 export function trackingReviewState(scan: ScanManifest["scan"]) {
   const { mode = "repository" } = scan;

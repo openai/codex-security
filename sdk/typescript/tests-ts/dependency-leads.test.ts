@@ -20,6 +20,7 @@ import {
 } from "../src/dependency-tools.js";
 import { prepareDependencyReview } from "../src/native-dependency-review.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { affectedByFrozenVersion } from "../src/validation/advisory.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -102,6 +103,43 @@ test("matches active OSV advisories at every severity for affected releases only
   ]);
 });
 
+test("matches declared PyPI releases in advisories with both Git and release ranges", async () => {
+  const pkg = { ecosystem: "PyPI", name: "example" } as const;
+  const git = {
+    type: "GIT",
+    repo: "https://example.invalid/repo",
+    events: [{ introduced: "0" }, { fixed: "a".repeat(40) }],
+  };
+  const release = {
+    type: "ECOSYSTEM",
+    events: [{ introduced: "1" }, { fixed: "2" }],
+  };
+  const pins = ["1", "2", "3", "2+private"].map((version) => ({
+    ...pkg,
+    version,
+    locations: [version],
+  }));
+  const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
+  for (const [entry, matches, inconclusive] of [
+    [mixed, [pins[0], pins[2]], 1],
+    [{ ...mixed, versions: [] }, [pins[0]], 3],
+    [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
+    [{ ...mixed, ranges: [git] }, [pins[2]], 3],
+  ] as const) {
+    const result = await matchDependencies(
+      pins,
+      new AbortController().signal,
+      async () => osvArchive({ id: "EXAMPLE", affected: [entry] }),
+    );
+    expect(result).toMatchObject({ matches, inconclusive });
+  }
+  // A source verdict still requires evaluating the Git range.
+  const frozen = [
+    { id: "EXAMPLE", url: "https://example.invalid", affected: [mixed] },
+  ];
+  expect(affectedByFrozenVersion(pkg, "2", frozen)).toBeUndefined();
+});
+
 test("an explicit OSV match wins even when Maven range comparisons are inconclusive", async () => {
   const pkg = { ecosystem: "Maven", name: "org.example:codec" } as const;
   const pins = ["15.10.12", "15.10.13", "15.10.14"].map((version) => ({
@@ -115,7 +153,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     ranges: [
       {
         type: "ECOSYSTEM",
-        events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+        events: [{ introduced: "1.9-vendor-2" }, { fixed: "15.10.14" }],
       },
     ],
   };
@@ -136,7 +174,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
     expect(gaps).toEqual(["15.10.13", "15.10.14"]);
     expect(inconclusive).toBe(2);
     expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-    expect(inconclusiveExample).toContain("1.9M1");
+    expect(inconclusiveExample).toContain("1.9-vendor-2");
   }
 });
 
@@ -607,16 +645,21 @@ test("reads exact module cache releases, ignoring external projects and their lo
   }
 });
 
-test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
-  await using target = await scopedTemporaryDirectory("native-checkout-");
-  await using output = await scopedTemporaryDirectory("native-scan-");
+async function nativeReview(root: string) {
+  const targetPath = join(root, "checkout");
+  const scanDir = join(root, "scan");
+  await writeFixture(
+    targetPath,
+    "node_modules/codec/package.json",
+    JSON.stringify({ name: "codec", version: "1.0.0" }),
+  );
   const scan = {
     includeDependencies: true,
     mode: "standard",
     scope: ".",
     progress: { status: "running" },
-    scanDir: output.path,
-    targetPath: target.path,
+    scanDir,
+    targetPath,
     contract: {
       scope: {
         requiredIncludePaths: ["."],
@@ -625,17 +668,28 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
       },
     },
   };
-  for (const [name, prefix] of [
-    ["codec", ""],
-    ["other", "excluded/"],
-  ] as const) {
-    await writeFixture(
-      target.path,
-      prefix + "node_modules/" + name + "/package.json",
-      JSON.stringify({ name, version: "1.0.0" }),
-    );
-  }
-  await writeJson(join(target.path, "package-lock.json"), {
+  const dir = join(scanDir, "dependency-review");
+  const index = join(dir, "index.json");
+  const signal = new AbortController().signal;
+  return { scan, dir, index, signal };
+}
+
+function codecArchive(ecosystem: string) {
+  return osvArchive({
+    id: "CVE-2099-1234",
+    affected: [{ package: { ecosystem, name: "codec" }, versions: ["1.0.0"] }],
+  });
+}
+
+test("native Standard reviews use the saved checkout, honor exclusions, and reuse evidence", async () => {
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, dir, index, signal } = await nativeReview(root.path);
+  await writeFixture(
+    scan.targetPath,
+    "excluded/node_modules/other/package.json",
+    JSON.stringify({ name: "other", version: "1.0.0" }),
+  );
+  await writeJson(join(scan.targetPath, "package-lock.json"), {
     packages: { "node_modules/missing": { version: "1.0.0" } },
   });
   const request = mock(async () =>
@@ -665,7 +719,6 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
       },
     ),
   );
-  const signal = new AbortController().signal;
   for (const patch of [
     { mode: "deep" },
     { scope: "subdir" },
@@ -676,14 +729,15 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     ).rejects.toThrow();
   }
   expect(request).not.toHaveBeenCalled();
-  await prepareDependencyReview(scan, signal, request);
-  await prepareDependencyReview(scan, signal, request);
+  async function start() {
+    await prepareDependencyReview(scan, signal, request);
+    return readFile(index, "utf8");
+  }
+  const [first, joined] = await Promise.all([start(), start()]);
+  expect(joined).toBe(first);
+  expect(await start()).toBe(first);
   expect(request).toHaveBeenCalledTimes(1);
-  const dir = join(output.path, "dependency-review");
-  const saved = await readJson<{
-    index: { file: string; catalog: string }[];
-    inconclusiveFile: string;
-  }>(join(dir, "index.json"));
+  const saved = JSON.parse(first);
   expect(saved).toMatchObject({
     versions: 2,
     matched: 2,
@@ -712,13 +766,73 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   expect(row.entries[0].pins[0].locations).toEqual([
     "node_modules/codec/package.json",
   ]);
-  await using failed = await scopedTemporaryDirectory("native-failed-");
+  const failed = { ...scan, scanDir: join(root.path, "failed") };
   await prepareDependencyReview(
-    { ...scan, scanDir: failed.path },
+    failed,
     signal,
     async () => new Response(null, { status: 503 }),
   );
+  await prepareDependencyReview(failed, signal, request);
+  expect(request).toHaveBeenCalledTimes(1);
   expect(
-    await readJson(join(failed.path, "dependency-review", "index.json")),
+    await readJson(join(failed.scanDir, "dependency-review", "index.json")),
   ).toMatchObject({ error: expect.stringContaining("503") });
 });
+
+test("canceling native dependency preparation leaves the scan ready to retry", async () => {
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, signal, index } = await nativeReview(root.path);
+  const abort = new AbortController();
+  const request = mock(async () => {
+    abort.abort();
+    return new Response(null, { status: 503 });
+  });
+  await expect(
+    prepareDependencyReview(scan, abort.signal, request),
+  ).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(await readdir(scan.scanDir)).not.toContain("dependency-review");
+  await prepareDependencyReview(scan, signal, async () => codecArchive("npm"));
+  expect(await readJson(index)).toMatchObject({ matched: 1 });
+});
+
+test("a native rejoin refuses an incomplete existing review without replacing it", async () => {
+  await using root = await scopedTemporaryDirectory("native-review-");
+  const { scan, index, signal } = await nativeReview(root.path);
+  await writeFixture(scan.scanDir, "dependency-review/index.json", "{");
+  const request = mock(async () => codecArchive("npm"));
+  await expect(prepareDependencyReview(scan, signal, request)).rejects.toThrow(
+    SyntaxError,
+  );
+  expect(request).not.toHaveBeenCalled();
+  expect(await readFile(index, "utf8")).toBe("{");
+});
+
+test.each(["PyPI", "npm"])(
+  "a failed %s lookup keeps Desktop evidence for other ecosystems",
+  async (failed) => {
+    await using root = await scopedTemporaryDirectory("native-review-");
+    const { scan, dir, index, signal } = await nativeReview(root.path);
+    await writeFixture(
+      scan.targetPath,
+      "site-packages/codec-1.0.0.dist-info/METADATA",
+      "Name: codec\nVersion: 1.0.0\n",
+    );
+    const ecosystem = failed === "npm" ? "PyPI" : "npm";
+    await prepareDependencyReview(scan, signal, async (url) =>
+      url.includes(`/${failed}/`)
+        ? new Response(null, { status: 503 })
+        : codecArchive(ecosystem),
+    );
+    const saved = await readJson<{ index: { file: string }[] }>(index);
+    expect(saved).toMatchObject({
+      versions: 2,
+      matched: 1,
+      index: [{ key: ecosystem + ":codec", records: 1 }],
+      warnings: [expect.stringContaining(failed)],
+    });
+    expect(await readFile(join(dir, saved.index[0]!.file), "utf8")).toContain(
+      "CVE-2099-1234",
+    );
+  },
+);

@@ -257,3 +257,13 @@ test("report links must name the finding's own Markdown write-up", () => {
       /invalid reportPath/,
     );
 });
+
+test("a scoped Standard finding with only a provenance candidate keeps the standard table", () => {
+  const standard = {
+    ...base,
+    extensions: undefined,
+    provenance: { source: "local_plugin", candidateId: "candidate" },
+  };
+  assert.equal(usesDeepPresentation("scoped_path", [standard]), false);
+  assert.equal(usesDeepPresentation("deep_repository", [standard]), true);
+});
