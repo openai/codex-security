@@ -1,4 +1,5 @@
 import { replaceableFailureKinds } from "../deep-scan/types.js";
+import { remediationAction, remediationState } from "./remediation-options.ts";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
 
 type Rules = {
@@ -94,7 +95,7 @@ const findingActions = {
   "request-finding-remediation-action": longCommand(
     "occurrence-id request-id expected-version action action-token",
     "",
-    { choices: { action: ["apply", "verify"] } },
+    { choices: { action: remediationAction.options } },
   ),
   "claim-finding-remediation-resend": remediation,
   "mark-finding-remediation-delivered": remediation,
@@ -103,11 +104,7 @@ const findingActions = {
   "set-finding-remediation": longCommand(
     "occurrence-id request-id action-token expected-version state",
     "assigned-finding summary patch-stdin patch-path patch-digest base-revision verification-summary",
-    {
-      choices: {
-        state: ["generated", "applied", "verifying", "verified", "failed"],
-      },
-    },
+    { choices: { state: remediationState.options } },
   ),
 };
 export const isFindingAction = inGroup(findingActions);

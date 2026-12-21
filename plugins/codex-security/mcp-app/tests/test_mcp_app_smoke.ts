@@ -427,6 +427,15 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     "standard",
     "deep",
   ]);
+  const requestAction = "request_codex_security_finding_remediation_action";
+  assert.deepEqual(fields(requestAction).action.enum, ["apply", "verify"]);
+  for (const name of [requestAction, setRemediation]) {
+    for (const key of ["occurrenceId", "requestId", "actionToken"]) {
+      assert.deepEqual(fields(name)[key], fields(requestRemediation)[key]);
+      assert.ok(tool(name).inputSchema.required.includes(key));
+    }
+    assert.ok(tool(name).inputSchema.required.includes("expectedVersion"));
+  }
   assert.deepEqual(fields(setRemediation).state.enum, [
     "generated",
     "applied",

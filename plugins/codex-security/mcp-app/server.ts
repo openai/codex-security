@@ -20,6 +20,10 @@ import {
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
+import {
+  remediationAction,
+  remediationState,
+} from "./src/workbench/remediation-options.js";
 import { scanSchema } from "./src/artifact-contracts.js";
 import {
   readSkillRuntimeInstructions,
@@ -429,11 +433,15 @@ const findingTriageSchema = {
   occurrenceId: occurrenceIdSchema,
   status: z.enum(["open", "closed"]),
 };
-const findingRemediationSchema = {
+const findingRemediationClaimSchema = {
   actionToken: uuid,
+  occurrenceId: occurrenceIdSchema,
+  requestId: uuid,
+};
+const findingRemediationSchema = {
+  ...findingRemediationClaimSchema,
   baseRevision: revision.optional(),
   expectedVersion: positiveInteger,
-  occurrenceId: occurrenceIdSchema,
   patch: z
     .union([
       z
@@ -453,22 +461,14 @@ const findingRemediationSchema = {
     .regex(/^sha256:[a-f0-9]{64}$/)
     .optional(),
   patchPath: optionalPath,
-  requestId: uuid,
-  state: z.enum(["generated", "applied", "verifying", "verified", "failed"]),
+  state: remediationState,
   summary: trimmedText.max(2400).optional(),
   verificationSummary: trimmedText.max(2400).optional(),
 };
 const findingRemediationActionRequestSchema = {
-  action: z.enum(["apply", "verify"]),
-  actionToken: uuid,
+  action: remediationAction,
+  ...findingRemediationClaimSchema,
   expectedVersion: positiveInteger,
-  occurrenceId: occurrenceIdSchema,
-  requestId: uuid,
-};
-const findingRemediationClaimSchema = {
-  actionToken: uuid,
-  occurrenceId: occurrenceIdSchema,
-  requestId: uuid,
 };
 const findingsExportSchema = {
   artifact: z.enum(["findings", "threat-model"]).default("findings"),
