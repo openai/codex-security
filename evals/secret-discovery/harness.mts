@@ -1,6 +1,8 @@
 import type {
   CyberAccessProgram,
+  ThreadEvent,
   ThreadOptions,
+  TurnCompletedEvent,
 } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -23,13 +25,6 @@ export interface EvalSettings {
   configOverrides: string[];
   apiKey?: string;
 }
-interface EvalEvent {
-  type: string;
-  message?: string;
-  item?: { type: string; text?: string; message?: string };
-  usage?: unknown;
-  error?: { message: string };
-}
 export interface EvalCodex {
   startThread(settings: ThreadOptions): {
     runStreamed(
@@ -39,7 +34,7 @@ export interface EvalCodex {
         signal: AbortSignal;
         cyberAccessProgram?: CyberAccessProgram;
       },
-    ): Promise<{ events: AsyncIterable<EvalEvent> }>;
+    ): Promise<{ events: AsyncIterable<ThreadEvent> }>;
   };
 }
 
@@ -342,8 +337,7 @@ export async function runStructuredTurn(
     ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
-  let usage;
-  let completed = false;
+  let completed: TurnCompletedEvent | undefined;
   let failure;
   let streamError;
   try {
@@ -351,8 +345,8 @@ export async function runStructuredTurn(
       const warning =
         event.type === "error"
           ? event.message
-          : event.type === "item.completed" && event.item!.type === "error"
-            ? event.item!.message
+          : event.type === "item.completed" && event.item.type === "error"
+            ? event.item.message
             : undefined;
       const fallback = deepScanPermissionProfileFallbackError(warning);
       if (fallback && !failure) {
@@ -363,14 +357,13 @@ export async function runStructuredTurn(
       if (failure) continue;
       if (
         event.type === "item.completed" &&
-        event.item!.type === "agent_message"
+        event.item.type === "agent_message"
       ) {
-        finalResponse = event.item!.text!;
+        finalResponse = event.item.text;
       } else if (event.type === "turn.completed") {
-        completed = true;
-        usage = event.usage;
+        completed = event;
       } else if (event.type === "turn.failed") {
-        failure = new Error(event.error!.message);
+        failure = new Error(event.error.message);
       } else if (event.type === "error") {
         // Transport retries also emit errors. Retain the diagnostic if the turn never completes.
         streamError = new Error(event.message);
@@ -384,7 +377,7 @@ export async function runStructuredTurn(
   if (!completed)
     throw streamError ?? new Error("Eval stream ended before turn.completed");
   if (!finalResponse) throw new Error("Eval turn completed without an answer");
-  return { finalResponse, usage };
+  return { finalResponse, usage: completed.usage };
 }
 
 export async function runPreparedEval(

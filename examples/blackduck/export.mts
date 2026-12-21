@@ -22,7 +22,10 @@ function rowDigest(row: unknown) {
   return hash("sha256", text);
 }
 
-export async function exportBom(env: NodeJS.ProcessEnv, send = fetch) {
+export async function exportBom(
+  env: NodeJS.ProcessEnv,
+  send: (url: string, options: RequestInit) => Promise<Response> = fetch,
+) {
   const base = env["BLACKDUCK_URL"] ?? "";
   const parsed = URL.parse(base);
   if (

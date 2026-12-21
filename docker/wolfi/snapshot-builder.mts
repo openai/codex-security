@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 const arch = "x86_64";
 export const wolfi = "https://packages.wolfi.dev/os";
+type Download = (url: string, options: RequestInit) => Promise<Response>;
 type Part = { range: string; checksum: string };
 export interface Apk {
   name: string;
@@ -49,7 +50,7 @@ async function downloadPackage(
   url: string,
   filename: string,
   size: number,
-  download: typeof fetch,
+  download: Download,
 ) {
   // No redirects or bytes outside the authenticated ranges, even on a mirror.
   const response = await download(url, {
@@ -74,7 +75,7 @@ async function downloadPackage(
 async function stagePackage(
   pkg: Apk,
   directory: string,
-  source: string | typeof fetch,
+  source: string | Download,
 ) {
   const { url } = pkg;
   const filename = apkFilename(pkg);
@@ -135,7 +136,7 @@ async function stagePackage(
 export async function snapshot(
   lock: { version: string; contents: { packages: Apk[] } },
   output: string,
-  source: string | typeof fetch = fetch,
+  source: string | Download = fetch,
 ) {
   assert(
     lock.version === "v1" && lock.contents.packages.length,

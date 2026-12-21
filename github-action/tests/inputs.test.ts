@@ -29,7 +29,7 @@ test('provider and dry-run select authentication independently', () => {
     ['openrouter', 'false', 'api-key'],
     ['amazon-bedrock', 'false', 'auto'],
     ['fireworks', 'true', 'auto'],
-  ]) {
+  ] as const) {
     const args = argsFor({provider, 'dry-run':dryRun, model:'  '});
     assert.equal(args[args.indexOf('--provider') + 1], provider);
     assert.equal(args[args.indexOf('--auth') + 1], auth);
