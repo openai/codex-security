@@ -90,20 +90,20 @@ function npmDeclaration(
 // Both managers accept literal names such as g++. Alpine also publishes R.
 const aptName = /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/;
 const apkName = new RegExp(aptName, "i");
+const aptFlags = ["-y", "--yes", "--assume-yes", "--no-install-recommends"];
+const apkFlags = ["--no-cache"];
 
 // Only recognize a shell-form RUN with a literal package list. Options with
 // operands, substitutions and shell control flow need a different analysis.
 function installsPackage(command: string[], packageName: string) {
-  const [manager, action] = command;
-  const apt = manager === "apt-get" && action === "install";
-  const apk = manager === "apk" && action === "add";
-  if (!apt && !apk) return false;
-  const leadingOptions = apt
-    ? ["-y", "--yes", "--assume-yes", "--no-install-recommends"]
-    : ["--no-cache"];
-  let index = 2;
-  while (index < command.length && leadingOptions.includes(command[index]))
-    index++;
+  const apt = command[0] === "apt-get";
+  if (!apt && command[0] !== "apk") return false;
+  const flags = apt ? aptFlags : apkFlags;
+  let index = 1;
+  while (flags.includes(command[index])) index++;
+  if (command[index] !== (apt ? "install" : "add")) return false;
+  index++;
+  while (flags.includes(command[index])) index++;
 
   const literal = apt ? aptName : apkName;
   let found = false;
