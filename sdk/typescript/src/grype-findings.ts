@@ -95,18 +95,26 @@ function imageIdentifier(source?: Record<string, unknown>) {
 // in the outer filename, and the drive prefix in Windows paths such as C:lib.
 function archiveSuffix(path: string, raw: string, java: boolean, known = "") {
   if (!path || path === raw) return "";
-  const prefix = /^(?:\.?\/)?(?:[a-z]:)?/iu;
+  const prefix = /^(?:\.?\/)?(?:[a-z]:\/?)?/iu;
   const name = "/" + path.replace(prefix, "");
   // Syft may access the same member through a symlink with a different name.
   if (known && name.endsWith(known)) return known;
   const resolved = "/" + raw.replace(prefix, "");
   let nested = name;
-  if (resolved.includes("!/") || (java && resolved.includes(":"))) {
-    const file = resolved.slice(resolved.lastIndexOf("/"));
-    const index = name.indexOf(file);
-    const outer = name.slice(0, index + file.length);
-    if (index >= 0 && (resolved.endsWith(outer) || outer.endsWith(resolved)))
-      nested = name.slice(outer.length);
+  const separator = java ? /!\/|:/u : /!\//u;
+  if (separator.test(resolved)) {
+    // Either path can include the checkout root. Match the whole outer
+    // pathname, since its basename can also be a directory or a member.
+    const index = name.indexOf(resolved);
+    if (index >= 0) nested = name.slice(index + resolved.length);
+    else {
+      const head = name.slice(0, name.search(separator) + 1);
+      const offsets = [resolved.indexOf(head), resolved.lastIndexOf(head)];
+      const start = offsets.find(
+        (i) => i >= 0 && name.startsWith(resolved.slice(i)),
+      );
+      if (start !== undefined) nested = name.slice(resolved.length - start);
+    }
   }
   const start =
     java && !nested.includes("!/")
@@ -137,6 +145,18 @@ function artifactPaths(
   const components = name.split("-").length;
   const version = text(artifact["version"]);
   const directory = source?.["type"] === "directory";
+  const windowsPath = (path: unknown) =>
+    typeof path === "string" && /^(?:[a-z]:[\\/]|\\\\)/iu.test(path);
+  const target = directory ? text(source["target"]) : null;
+  const root =
+    target && windowsPath(target)
+      ? target.replaceAll("\\", "/")
+      : target?.startsWith("/")
+        ? target
+        : "";
+  const checkout = root && !root.endsWith("/") ? root + "/" : root;
+  const unroot = (path: string) =>
+    checkout && path.startsWith(checkout) ? path.slice(checkout.length) : path;
   const relative = (path: string) =>
     path.includes("\\") ? null : repositoryFilePath(path);
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
@@ -145,10 +165,7 @@ function artifactPaths(
     // them when the scan or resolved path identifies a Windows source.
     const windows =
       directory &&
-      [source["target"], location["path"], location["fullPath"]].some(
-        (value) =>
-          typeof value === "string" && /^(?:[a-z]:[\\/]|\\\\)/iu.test(value),
-      );
+      [target, location["path"], location["fullPath"]].some(windowsPath);
     const native = (value: unknown) => {
       const path = text(value) ?? "";
       return windows ? path.replaceAll("\\", "/") : path;
@@ -156,8 +173,9 @@ function artifactPaths(
     const raw = native(location["path"]);
     const full = native(location["fullPath"]);
     const access = native(location["accessPath"]);
-    const member = archiveSuffix(full, raw, java);
-    const tail = archiveSuffix(access, raw, java, member);
+    const outerPath = unroot(raw);
+    const member = archiveSuffix(unroot(full), outerPath, java);
+    const tail = archiveSuffix(access, outerPath, java, member);
     const file = access.slice(0, access.length - tail.length);
     const path = directory
       ? (relative(file.replace(/^\//u, "")) ?? relative(raw))
@@ -165,7 +183,8 @@ function artifactPaths(
     if (path) paths.add(path);
     const outer =
       path || raw || file || full.slice(0, full.length - member.length);
-    const suffix = member || tail || archiveSuffix(native(virtual), raw, java);
+    const suffix =
+      member || tail || archiveSuffix(unroot(native(virtual)), outerPath, java);
     const entry = suffix.startsWith(":")
       ? suffix.replaceAll(":", "!/")
       : suffix;

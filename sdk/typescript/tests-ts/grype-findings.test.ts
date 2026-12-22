@@ -13,16 +13,19 @@ const source = { provider: "grype", sourceKey: "example/main" } as const;
 const remote = "https://github.com/example/project.git";
 
 const report = (...matches: unknown[]) => ({ ...example, matches });
-function project(fields: object) {
+const match = <T>(artifact: T) => ({ ...first, artifact });
+function project(fields: object, target = ".") {
   const artifact = { ...first.artifact, ...fields };
-  return normalizeGrypeFindings(report({ ...first, artifact })).findings[0]!;
+  const source = { type: "directory", target };
+  return normalizeGrypeFindings({ source, matches: [match(artifact)] })
+    .findings[0]!;
 }
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
   await using fixture = await localReportFixture("grype.json", source, {
     remote,
   });
-  const bundled = { ...first, artifact: { ...first.artifact, id: "bundled" } };
+  const bundled = match({ ...first.artifact, id: "bundled" });
   const upgraded = structuredClone(first);
   upgraded.artifact.version = "2.0.0";
   upgraded.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
@@ -86,13 +89,9 @@ test("separate image keys keep upgrades and replays local to each image", async 
       manifest: "m",
       config: "c",
       layers: [],
-      extra: "future target metadata",
+      extra: 1,
     };
-    const imageSource = {
-      type: "image",
-      target,
-      extra: "future source metadata",
-    };
+    const imageSource = { type: "image", target, extra: 2 };
     const purl = "pkg:npm/%40example/parser@" + version;
     const artifact = { ...first.artifact, version, purl };
     const matches = [{ artifact, vulnerability }];
@@ -144,15 +143,14 @@ test("large report metadata stays outside individual matches", () => {
 test("separate manifests in a versioned source directory survive grouped and separate imports", async () => {
   await using fixture = await localReportFixture("grype.json", source);
   const paths = ["x-1.0.0.src/package-lock.json", "x-1.0.0.src/yarn.lock"];
-  const matches = paths.map((path) => ({
-    ...first,
-    artifact: {
+  const matches = paths.map((path) =>
+    match({
       name: "x",
       version: "1.0.0",
       purl: "pkg:npm/x@1.0.0",
       locations: [{ path }],
-    },
-  }));
+    }),
+  );
   expect(normalizeGrypeFindings(report(...matches)).findings).toHaveLength(2);
   for (const match of matches) {
     await fixture.writeJson(report(match));
@@ -216,6 +214,8 @@ function jar(location: object, virtualPath?: string, purl?: string) {
 test.each([
   ["dist/x:one.jar", "/checkout/dist/x:one.jar"],
   ["dist!/app.jar", "C:\\checkout\\dist!\\app.jar"],
+  ["app.jar-backup!/app.jar", "/checkout/app.jar-backup!/app.jar"],
+  ["app.jar!/app.jar", "/app.jar!/root/app.jar!/app.jar"],
 ] as const)(
   "Syft separators in the outer filename %s stay literal",
   (path, resolved) => {
@@ -240,6 +240,18 @@ test.each([
     }
   },
 );
+
+test("the declared checkout disambiguates an archive named like its member", () => {
+  const target = "/app.jar!";
+  const path = "app.jar!/app.jar";
+  const accessPath = "/" + path + "!/app.jar";
+  const locations = [{ path: target + "/" + path, accessPath }];
+  const row = project({ locations }, target);
+  expect(row.evidence.locations).toEqual([{ path, line: null }]);
+  expect(row.source_finding_id).toBe(
+    project({ locations: [{ path, accessPath }] }).source_finding_id,
+  );
+});
 
 test("Java archive paths keep drive prefixes and members out of checkout locations", () => {
   const path = "C:\\checkout\\app.jar";
@@ -318,62 +330,52 @@ test("nested Java members keep their identity across Syft path formats and point
     expect(other.source_finding_id).not.toBe(modern.source_finding_id);
 });
 
-const installs = {
-  jar: (version: string, root = "") => {
-    const path = `${root}/lib/jackson-databind-${version}.jar`;
-    const pom = "com.fasterxml.jackson.core";
-    return {
-      name: "jackson-databind",
-      version,
-      type: "java-archive",
-      purl: `pkg:maven/${pom}/jackson-databind@${version}`,
-      locations: [{ path, accessPath: path }],
-      metadata: {
-        virtualPath: path,
-        pomArtifactID: "jackson-databind",
-        pomGroupID: pom,
-      },
-    };
-  },
-  member: (version: string, root = "") => {
-    const accessPath = `${root}/app.war:WEB-INF/lib/netty-codec-http-${version}.jar`;
-    return {
-      name: "netty-codec-http",
-      version,
-      type: "java-archive",
-      purl: `pkg:maven/io.netty/netty-codec-http@${version}`,
-      locations: [{ path: root + "/app.war", accessPath }],
-      metadata: { virtualPath: accessPath },
-    };
-  },
-  wheel: (version: string, root = "") => ({
+function file(path: string) {
+  return { path, accessPath: path };
+}
+
+function installedJar(version: string, root = "") {
+  const name = "jackson-databind";
+  const path = `${root}/lib/${name}-${version}.jar`;
+  return { name, version, type: "java-archive", locations: [file(path)] };
+}
+
+function memberJar(version: string, root = "") {
+  const name = "netty-codec-http";
+  const path = root + "/app.war";
+  const accessPath = `${path}:WEB-INF/lib/${name}-${version}.jar`;
+  return {
+    name,
+    version,
+    type: "java-archive",
+    locations: [{ path, accessPath }],
+    metadata: { virtualPath: accessPath },
+  };
+}
+
+function wheel(version: string, root = "") {
+  const dir = `${root}/site-packages/Flask_Cors-${version}.dist-info/`;
+  return {
     name: "flask-cors",
     version,
     type: "python",
-    purl: "pkg:pypi/flask-cors@" + version,
-    locations: ["METADATA", "RECORD", "top_level.txt"].map((file) => {
-      const path = `${root}/site-packages/Flask_Cors-${version}.dist-info/${file}`;
-      return { path, accessPath: path };
-    }),
-  }),
-  gem: (version: string, root = "") => {
-    const path = `${root}/specifications/nokogiri-${version}-aarch64-linux.gemspec`;
-    return {
-      name: "nokogiri",
-      version,
-      type: "gem",
-      purl: "pkg:gem/nokogiri@" + version,
-      locations: [{ path, accessPath: path }],
-    };
-  },
-};
+    locations: ["METADATA", "RECORD", "top_level.txt"].map((f) =>
+      file(dir + f),
+    ),
+  };
+}
+
+function gem(version: string, root = "") {
+  const path = `${root}/specifications/nokogiri-${version}-aarch64-linux.gemspec`;
+  return { name: "nokogiri", version, type: "gem", locations: [file(path)] };
+}
+
 const upgrades = [
-  [installs.jar, "2.9.7", "2.9.10"],
-  [installs.member, "4.1.42.Final", "4.1.86.Final"],
-  [installs.wheel, "3.0.8", "3.0.9"],
-  [installs.gem, "1.13.6", "1.13.9"],
+  [installedJar, "2.9.7", "2.9.10"],
+  [memberJar, "4.1.42.Final", "4.1.86.Final"],
+  [wheel, "3.0.8", "3.0.9"],
+  [gem, "1.13.6", "1.13.9"],
 ] as const;
-const match = (artifact: object) => ({ ...first, artifact });
 
 test("upgrades update the four versioned installations and replays leave them unchanged", async () => {
   await using fixture = await localReportFixture("grype.json", source);
@@ -402,8 +404,8 @@ test("side-by-side versions share a finding only in the same installation", asyn
     const { evidence } = preview.findings[0]!;
     const versions = evidence.packages!.map((pkg) => pkg.installed_version);
     expect(versions.sort()).toEqual([before, after].sort());
-    const paths = [a, b].flatMap((row) =>
-      project(row.artifact).evidence.locations!.map(({ path }) => path),
+    const paths = [a, b].flatMap(({ artifact }) =>
+      artifact.locations.map(({ path }) => path.slice(1)),
     );
     expect(evidence.locations!.map(({ path }) => path)).toEqual(
       [...new Set(paths)].sort(),
@@ -439,63 +441,35 @@ test("versions outside the package's own file or metadata directory keep the ful
     [jar("x-1.0/lib/x.jar", "1.0"), jar("x-2.0/lib/x.jar", "2.0")],
   ])
     expect(a).not.toBe(b);
-  const jars = normalizeGrypeFindings(
-    report(match(installs.jar("2.9.10")), match(installs.jar("2.9.7"))),
-  ).findings[0]!.evidence.locations!.map(({ path }) => path);
-  expect(jars).toEqual([
-    "lib/jackson-databind-2.9.10.jar",
-    "lib/jackson-databind-2.9.7.jar",
-  ]);
   const python = (
     name: string,
     version: string,
     dir: string,
     files = ["METADATA"],
-  ) =>
-    project({
-      name,
-      version,
-      type: "python",
-      locations: files.map((file) => ({
-        path: `site-packages/${dir}/${file}`,
-      })),
-    });
-  const jinja = [
-    python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info", [
-      "METADATA",
-      "RECORD",
-      "top_level.txt",
-    ]),
-    python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", ["METADATA", "RECORD"]),
-  ];
-  expect(jinja[0]!.source_finding_id).toBe(jinja[1]!.source_finding_id);
-  const both = normalizeGrypeFindings(
-    report(...jinja.map(({ evidence }) => evidence.source_data!["match"])),
-  ).findings;
-  expect(both).toHaveLength(1);
-  expect(both[0]!.evidence.locations).toHaveLength(5);
-  expect(
-    python("flask-cors", "3.0.8", "Flask_Cors-3.0.8-py3.8.egg-info")
-      .source_finding_id,
-  ).toBe(
-    python("flask-cors", "3.0.9", "Flask_Cors-3.0.9-py3.8.egg-info")
-      .source_finding_id,
-  );
-  expect(python("x", "1.2", "x-1.2.3.dist-info").source_finding_id).not.toBe(
-    python("x", "1.3", "x-1.3.3.dist-info").source_finding_id,
-  );
-  const member = (root: string, version: string) =>
-    id(installs.member(version, root));
-  expect(member("/a", "4.1.42.Final")).not.toBe(member("/b", "4.1.86.Final"));
-  expect(member("/a", "4.1.42.Final")).toBe(member("/a", "4.1.86.Final"));
-  const root = (entry: string) =>
-    id({
-      name: "x",
-      version: "1.0",
-      type: "java-archive",
-      locations: [
-        { path: "/lib/x-1.0.jar", accessPath: "/lib/x-1.0.jar:" + entry },
-      ],
-    });
+  ) => {
+    const locations = files.map((file) => ({
+      path: `site-packages/${dir}/${file}`,
+    }));
+    return { name, version, type: "python", locations };
+  };
+  const files = ["METADATA", "RECORD"];
+  const older = python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info", [
+    ...files,
+    "top_level.txt",
+  ]);
+  const newer = python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", files);
+  const both = normalizeGrypeFindings(report(match(older), match(newer)));
+  expect(both.findings).toHaveLength(1);
+  expect(both.findings[0]!.evidence.locations).toHaveLength(5);
+  const egg = (v: string) =>
+    id(python("flask-cors", v, `Flask_Cors-${v}-py3.8.egg-info`));
+  expect(egg("3.0.8")).toBe(egg("3.0.9"));
+  const partial = (v: string) => id(python("x", v, `x-${v}.3.dist-info`));
+  expect(partial("1.2")).not.toBe(partial("1.3"));
+  const root = (entry: string) => {
+    const path = "/lib/x-1.0.jar";
+    const locations = [{ path, accessPath: path + ":" + entry }];
+    return id({ name: "x", version: "1.0", type: "java-archive", locations });
+  };
   expect(root("a.jar")).not.toBe(root("b.jar"));
 });
