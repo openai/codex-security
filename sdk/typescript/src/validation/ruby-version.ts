@@ -1,7 +1,9 @@
 const release =
   /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 // Gemfile.lock appends the platform of a native gem, as in 1.16.2-x86_64-linux.
-const platform = /-(?:\w+-)?(?:java|linux|darwin|mingw|mswin|freebsd)[\w.-]*$/u;
+// A Java platform has no CPU prefix except "universal". Keep the rc1 in rc1-java.
+const platform =
+  /-(?:(?:universal-)?java(?:-[\d.]+)?|(?:\w+-)?(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?)$/u;
 
 function parse(version: string) {
   const raw = version.trim();
