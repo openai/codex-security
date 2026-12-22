@@ -4052,8 +4052,9 @@ scan saves the findings and skips the interactive patch offer. Use
 and add instructions. Headless runs use the severity threshold. The interactive finding browser lists critical, high,
 medium, then low findings, preserving scan order within each severity.
 Press Space to toggle a finding, `n` to select none, or `i` to edit instructions.
-While editing, Enter saves and Esc discards the edit. Ctrl+C skips patching,
-including while editing. `--create-pr` starts the draft pull or merge request
+While editing, Enter saves and Esc discards the edit. Press `q` in the browser to skip patching.
+Ctrl+C interrupts review with exit status 130, including while editing, and
+keeps the saved scan results. `--create-pr` starts the draft pull or merge request
 checkbox checked. Press `r` to toggle it. Enter in the browser applies the
 current selection and checkbox state. Selecting none skips patching.
 Patch results are `verified`, `no_change`, `blocked`, or

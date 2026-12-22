@@ -122,6 +122,9 @@
 - check hidden paths in the active Git index ([#3704](https://github.com/openai/codex-security/pull/3704))
 - reject working-tree attribution and normalize owner paths ([#3708](https://github.com/openai/codex-security/pull/3708))
 - count resumed and retried work once per attempt ([#3192](https://github.com/openai/codex-security/pull/3192))
+- show how to preview scanner findings in Codex and the CLI ([#3832](https://github.com/openai/codex-security/pull/3832))
+- keep actions and scan status visible in narrow terminals ([#3710](https://github.com/openai/codex-security/pull/3710))
+- reuse the scan artifact writer for custom validation ([#3794](https://github.com/openai/codex-security/pull/3794))
 
 </details>
 
