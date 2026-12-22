@@ -402,21 +402,6 @@ test("saved resume rejects Markdown before loading state", async () => {
   expect(stdout.text()).toBe("");
 });
 
-test.each([
-  { args: ["classify-severity", "--scan", "--rubric", "rules.md"] },
-  {
-    args: [
-      "dedupe",
-      "--scan",
-      "--findings-url",
-      "https://example.test/findings",
-    ],
-  },
-])("requires values for saved scan selectors in $args", async ({ args }) => {
-  const { stderr } = await expectCliExit(2, args, dependencies());
-  expect(stderr).toContain("Missing value for flag: --scan");
-});
-
 async function dismissPrompt(): Promise<never> {
   throw Object.assign(new Error("User dismissed the prompt"), {
     name: "ExitPromptError",

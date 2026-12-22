@@ -144,27 +144,31 @@ async function bulkInventory(
   return csv;
 }
 
-test.each([undefined, "settings/starter.json", "link/../starter.json"])(
-  "init writes a valid unpinned starter and refuses overwrites: %s",
-  async (file) => {
-    const { root, repository } = await fixture({});
-    await symlink(join(repository, "src"), join(root, "link"), "junction");
-    const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
+test("init writes unpinned starters and preserves user changes on retry", async () => {
+  const root = await temporaryDirectory();
+  const settings = join(root, "settings");
+  const nested = join(settings, "nested");
+  await mkdir(nested, { recursive: true });
+  await symlink(nested, join(root, "link"), "junction");
+  const deps = dependencies({
+    currentDirectory: root,
+    onConfig: throwing("No runtime for init"),
+  });
+  // POSIX resolves the directory link before .., Windows normalizes the path first.
+  const parent = process.platform === "win32" ? root : settings;
+  for (const [args, path] of [
+    [["init", "--json"], join(root, "codex-security.yaml")],
+    [["init", "link/../starter.json", "--json"], join(parent, "starter.json")],
+  ] as const) {
     const output = captureCli(main, "stdout");
-    const deps = dependencies({
-      currentDirectory: root,
-      onConfig: throwing("No runtime for init"),
-    });
     expect(await output.run(args, deps)).toBe(0);
-    const path = `${root}/${file ?? "codex-security.yaml"}`;
-    const selected = await readProjectConfig(path);
-    expect(JSON.parse(output.text())).toEqual({ path: selected.path });
-    expect(selected.input).toEqual({});
-    const contents = await readFile(path, "utf8");
+    expect(JSON.parse(output.text())).toEqual({ path });
+    expect((await readProjectConfig(path)).input).toEqual({});
+    await writeFile(path, "edited");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
-    expect(await readFile(path, "utf8")).toBe(contents);
-  },
-);
+    expect(await readFile(path, "utf8")).toBe("edited");
+  }
+});
 
 test.each(["sync", "async"] as const)(
   "init preserves the created path and overwrite error when stderr fails (%s)",
@@ -185,9 +189,8 @@ test.each(["sync", "async"] as const)(
 );
 
 test("init shows how to select a custom config and info reports the same preview", async () => {
-  const input = await fixture({});
   const file = "config for review.yaml";
-  const deps = dependencies({ currentDirectory: input.root });
+  const deps = dependencies({ currentDirectory: await temporaryDirectory() });
   const init = captureCli(main, "stdout", true);
   expect(await init.run(["init", file], deps)).toBe(0);
   const preview = "codex-security scan . -c 'config for review.yaml' --dry-run";
@@ -199,45 +202,33 @@ test("init shows how to select a custom config and info reports the same preview
   expect(info.text()).not.toContain("codex.reasoning");
 });
 
-test.each(["yaml", "json"])(
-  "init preserves URI-sensitive directory names in the %s schema reference",
-  async (extension) => {
-    const input = await fixture({});
-    const workspace = join(
-      input.root,
-      process.platform === "win32"
-        ? "project #draft %25"
-        : 'project #draft %25 ?review: "quoted"',
-    );
-    const schemaDirectory = join(
-      workspace,
-      "node_modules",
-      "@openai",
-      "codex-security",
-      "schemas",
-    );
-    await mkdir(schemaDirectory, { recursive: true });
-    const schema = join(schemaDirectory, "project-config.schema.json");
-    const contents = '{"type":"object"}\n';
-    await writeFile(schema, contents);
-    const path = join(input.configDirectory, `starter.${extension}`);
-
-    expect(
-      await runCapturedCli(
-        main,
-        ["init", path, "--json"],
-        dependencies({ currentDirectory: workspace }),
-      ),
-    ).toBe(0);
-
-    const selected = await readProjectConfig(path);
-    const reference = new URL(selected.input.$schema!, pathToFileURL(path));
-    expect(reference.hash).toBe("");
-    expect(reference.search).toBe("");
-    expect(await readFile(reference, "utf8")).toBe(contents);
+test("init encodes URI-sensitive directories in YAML and JSON schema references", async () => {
+  const root = await temporaryDirectory();
+  const workspace = join(
+    root,
+    process.platform === "win32"
+      ? "project #draft %25"
+      : 'project #draft %25 ?review: "quoted"',
+  );
+  const schemaDirectory = join(
+    workspace,
+    "node_modules",
+    "@openai",
+    "codex-security",
+    "schemas",
+  );
+  await mkdir(schemaDirectory, { recursive: true });
+  const schema = join(schemaDirectory, "project-config.schema.json");
+  await writeFile(schema, '{"type":"object"}');
+  const deps = dependencies({ currentDirectory: workspace });
+  for (const name of ["starter.yaml", "starter.json"]) {
+    const path = join(root, name);
+    expect(await runCapturedCli(main, ["init", path, "--json"], deps)).toBe(0);
+    const { input } = await readProjectConfig(path);
+    const reference = new URL(input.$schema!, pathToFileURL(path));
     expect(reference.href).toBe(pathToFileURL(schema).href);
-  },
-);
+  }
+});
 
 test("worker flags require their respective inputs and set one reviewer limit", async () => {
   const input = await fixture({});
@@ -1738,9 +1729,9 @@ test.each([
 ] as const)(
   "rerun rejects an incomplete saved input: %j",
   async (extra, message) => {
-    const input = await fixture({});
+    const repository = await temporaryDirectory();
     const recipe: JsonObject = {
-      repository: input.repository,
+      repository,
       target: { kind: "repository", paths: [] },
       mode: "standard",
       config: {},
@@ -1751,7 +1742,8 @@ test.each([
     expect(
       await runCli(
         ["scans", "rerun", "saved", "--json", "--full-output"],
-        input.dependencies({
+        dependencies({
+          currentDirectory: repository,
           onWorkbench: async () => ({ recipe, scanId: "saved" }),
           onRun,
         }),

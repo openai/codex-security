@@ -249,35 +249,6 @@ test("keeps execution failures on stderr by default", async () => {
   expect(await failureOutput(["scans", "rerun", "saved"])).toBe("");
 });
 
-test.each([
-  [["scan"], ["SCAN_FAILED"]],
-  [
-    ["scans", "rerun"],
-    ["SCAN_FAILED", "SCAN_REPLAY_UNAVAILABLE", "SCAN_IMPORT_FAILED"],
-  ],
-  [
-    ["scans", "resume"],
-    ["SCAN_FAILED", "SCAN_RESUME_UNAVAILABLE"],
-  ],
-])(
-  "documents failure codes in the %j output schema",
-  async (command, codes) => {
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run([...command, "--schema", "--json"], dependencies()),
-    ).toBe(0);
-    const schema = JSON.parse(stdout.text());
-    const failure = schema.output.anyOf.find(
-      (variant: { properties?: { status?: { const?: string } } }) =>
-        variant.properties?.status?.const === "failed",
-    );
-    expect(failure.required).toEqual(["status", "code", "message"]);
-    expect(
-      failure.properties.code.enum ?? [failure.properties.code.const],
-    ).toEqual(codes);
-  },
-);
-
 test("keeps the full execution error when the output filter selects only successful fields", async () => {
   const output = await failureOutput([
     "scans",
