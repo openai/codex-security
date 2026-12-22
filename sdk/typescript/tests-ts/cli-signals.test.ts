@@ -9,7 +9,7 @@ import {
   fakeSecurity,
 } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 describe("CLI signals", () => {
   test("maps Ctrl-C and SIGTERM to conventional exits and preserves the output location", async () => {
@@ -17,11 +17,10 @@ describe("CLI signals", () => {
       ["SIGINT", 130, "Scan canceled by Ctrl-C."],
       ["SIGTERM", 143, "Scan terminated by SIGTERM."],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const signals = new FakeSignals();
       const onInterrupt = mock();
-      const exit = await runCli(
+      const { stdout, stderr } = await expectCliExit(
+        expectedExit,
         ["scan", "."],
         dependencies({
           signals,
@@ -29,18 +28,15 @@ describe("CLI signals", () => {
           onInterrupt,
         }),
       );
-      expect(exit).toBe(expectedExit);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(phrase);
-      expect(stderr.text()).toContain("Output directory: /tmp/scan");
+      expect(stdout).toBe("");
+      expect(stderr).toContain(phrase);
+      expect(stderr).toContain("Output directory: /tmp/scan");
       expect(onInterrupt).toHaveBeenCalled();
       expect(signals.listeners.get(signal)?.size).toBe(0);
     }
   });
 
   test("cancels runtime preparation when a signal arrives", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
     deps.createSecurity = () =>
@@ -50,14 +46,13 @@ describe("CLI signals", () => {
         expect(signal?.aborted).toBe(true);
         throw new DOMException("aborted", "AbortError");
       });
-    expect(await runCli(["scan", "."], deps)).toBe(130);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan canceled by Ctrl-C.");
-    expect(stderr.text()).not.toMatch(/output directory|partial output/i);
+    const { stdout, stderr } = await expectCliExit(130, ["scan", "."], deps);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan canceled by Ctrl-C.");
+    expect(stderr).not.toMatch(/output directory|partial output/i);
   });
 
   test("uses the SDK output directory when archive registration is interrupted", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const scanDir = "/tmp/pending-registration";
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
@@ -66,28 +61,27 @@ describe("CLI signals", () => {
         signals.emit("SIGINT");
         throw new ScanInterruptedError("Scan interrupted", scanDir);
       });
-    expect(
-      await runCli(
-        [
-          "scan",
-          ".",
-          "--archive-existing",
-          "--output-dir",
-          "pending-registration",
-        ],
-        deps,
-      ),
-    ).toBe(130);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(`Output directory: ${scanDir}`);
-    expect(stderr.text()).not.toContain("scans show");
+    const { stdout, stderr } = await expectCliExit(
+      130,
+      [
+        "scan",
+        ".",
+        "--archive-existing",
+        "--output-dir",
+        "pending-registration",
+      ],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain(`Output directory: ${scanDir}`);
+    expect(stderr).not.toContain("scans show");
   });
 
   test("retains completed scan output when SIGTERM interrupts validation", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const signals = new FakeSignals();
     const result = fakeResult();
-    const exit = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      143,
       ["scan", ".", "--validate"],
       dependencies({
         currentDirectory: process.cwd(),
@@ -99,34 +93,29 @@ describe("CLI signals", () => {
         },
       }),
     );
-    expect(exit).toBe(143);
-    expect(stderr.text()).toContain("Validation interrupted.");
-    expect(stdout.text()).toContain(
+    expect(stderr).toContain("Validation interrupted.");
+    expect(stdout).toContain(
       "validation:\n  status: failed\n  findings: 0\n  exitCode: 143",
     );
-    expect(stdout.text()).toContain(result.scanDir);
+    expect(stdout).toContain(result.scanDir);
   });
 
   test("preserves signals received during client cleanup", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const signals = new FakeSignals();
-    const exit = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      143,
       ["scan", "."],
       dependencies({
         signals,
         onClose: () => signals.emit("SIGTERM"),
       }),
     );
-    expect(exit).toBe(143);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan terminated by SIGTERM.");
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan terminated by SIGTERM.");
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 
   test("forces exit at 500 ms from the first interrupt and ignores delivery at 499 ms", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
     const signals = new FakeSignals();
     const forced: { signal: string; at: number; listeners: number }[] = [];
     const synchronousWrites: string[] = [];
@@ -152,10 +141,12 @@ describe("CLI signals", () => {
         return fakeResult();
       });
 
-    expect(await runCli(["scan", "."], deps)).toBe(130);
+    const { stderr } = await expectCliExit(130, ["scan", "."], deps, {
+      stderr: true,
+    });
     expect(forced).toEqual([{ signal: "SIGINT", at: 1500, listeners: 0 }]);
     expect(synchronousWrites).toEqual(["\u001B[?25h"]);
-    expect(stderr.text()).toContain("\u001B[?25h");
+    expect(stderr).toContain("\u001B[?25h");
   });
 
   test("forces exit for a different signal within the debounce window even if terminal restoration fails", async () => {

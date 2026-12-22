@@ -9,6 +9,13 @@ const candidates = Array.from({ length: 8 }, (_, i) => ({
   boundaryChanged: i === 0 || i === 2,
   similarToMiss: i === 0 || i === 3,
 }));
+const unlabeled = candidates.map(({ id, lowRisk }) => ({
+  id,
+  lowRisk,
+  deferred: false,
+  boundaryChanged: false,
+  similarToMiss: false,
+}));
 const trial = {
   seed: "pair-1",
   candidates,
@@ -37,13 +44,9 @@ test("charge the shared audit once per arm and replay after input reordering", (
 test("target each first-pass signal without biasing the control", () => {
   const original = planFollowUps(trial);
   for (const signal of ["deferred", "boundaryChanged", "similarToMiss"]) {
-    const changed = candidates.map(({ id, lowRisk }) => ({
-      id,
-      lowRisk,
-      deferred: false,
-      boundaryChanged: false,
-      similarToMiss: false,
-      [signal]: id === "unit-4",
+    const changed = unlabeled.map((unit) => ({
+      ...unit,
+      [signal]: unit.id === "unit-4",
     }));
     const plan = planFollowUps({ ...trial, candidates: changed });
     assert.equal(plan.targeted[1], "unit-4");
@@ -52,31 +55,17 @@ test("target each first-pass signal without biasing the control", () => {
   }
 });
 
-test("vary arm order and audits while respecting equal caps without replacement", () => {
-  const orders = new Set<string>();
-  const audited = new Set<string>();
-  for (let i = 0; i < 64; i++) {
-    const plan = planFollowUps({ ...trial, seed: `pair-${i}` });
-    orders.add(plan.first);
-    const [audit] = plan.audits;
-    audited.add(audit);
-    for (const arm of [plan.targeted, plan.random]) {
-      assert.equal(new Set(arm).size, 3);
-      assert.ok(arm.includes(audit));
-      assert.equal(arm.length * trial.costPerReview, plan.allocated);
-    }
-  }
-  assert.deepEqual(orders, new Set(["random", "targeted"]));
-  assert.deepEqual(audited, new Set(["unit-5", "unit-6", "unit-7"]));
-});
-
 test("leave excess budget unused when the pool or budget runs out", () => {
-  for (const budget of [0, 4, 5, 100]) {
+  for (const [budget, count, unspent] of [
+    [0, 0, 0],
+    [4, 0, 4],
+    [5, 1, 0],
+    [100, 8, 60],
+  ]) {
     const plan = planFollowUps({ ...trial, audits: 0, budget });
-    const count = Math.min(8, Math.floor(budget / 5));
     assert.equal(plan.targeted.length, count);
     assert.equal(plan.random.length, count);
-    assert.equal(plan.unspent, budget - count * 5);
+    assert.equal(plan.unspent, unspent);
   }
 });
 
@@ -99,31 +88,35 @@ test("reject duplicate units, invalid charges and infeasible audit requests", ()
   }
 });
 
-test("isolate selection from priority when comparing delivery by a deadline", () => {
+test("vary audits and arm order while keeping dispatch independent of selection", () => {
+  const first = new Set<string>();
+  const audits = new Set<string>();
   const orders = new Set<string>();
-  for (let i = 0; i < 16; i++) {
-    const pair = { ...trial, seed: `pair-${i}` };
+  // All three audits, both starting arms and a tie break against unit-0.
+  for (const seed of ["pair-1", "pair-8", "pair-12", "pair-15"]) {
+    const pair = { ...trial, seed };
     const original = planFollowUps(pair);
+    const [audit] = original.audits;
+    first.add(original.first);
+    audits.add(audit);
+    assert.equal(original.allocated, 15);
+    assert.equal(original.targeted[1], "unit-0");
+    for (const arm of [original.targeted, original.random]) {
+      assert.equal(arm[0], audit);
+      assert.equal(arm.length, 3);
+      assert.equal(new Set(arm).size, 3);
+    }
+
     const randomized = { ...pair, dispatchOrder: "randomized" as const };
     const full = planFollowUps({ ...randomized, budget: 40 });
+    const control = { ...pair, budget: 40, candidates: unlabeled, audits: 0 };
     assert.deepEqual(full.targeted, full.random);
-    orders.add(full.targeted.join(","));
-    const unlabeled = candidates.map(({ id, lowRisk }) => ({
-      id,
-      lowRisk,
-      deferred: false,
-      boundaryChanged: false,
-      similarToMiss: false,
-    }));
+    assert.notDeepEqual(full.random, planFollowUps(control).random);
     assert.deepEqual(
-      planFollowUps({
-        ...randomized,
-        budget: 40,
-        candidates: unlabeled,
-        audits: 0,
-      }).targeted,
+      planFollowUps({ ...control, dispatchOrder: "randomized" }).targeted,
       full.targeted,
     );
+    orders.add(full.targeted.join(","));
 
     // Each smaller sample follows the same order, even for shared audits.
     const plan = planFollowUps(randomized);
@@ -138,5 +131,7 @@ test("isolate selection from priority when comparing delivery by a deadline", ()
       plan,
     );
   }
+  assert.deepEqual(first, new Set(["random", "targeted"]));
+  assert.deepEqual(audits, new Set(["unit-5", "unit-6", "unit-7"]));
   assert.ok(orders.size > 1);
 });

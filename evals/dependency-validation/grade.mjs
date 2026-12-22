@@ -775,11 +775,18 @@ export function gradeMixed(
         has("Dockerfile", "RUN npm ci"),
       "build consumes selected lock",
     );
-    if (service === "notes")
+    if (service === "notes") {
       assert(
         has("server.mjs", "links.match(await text(request))"),
         "request reaches parser",
       );
+      assert(
+        has("server.mjs", "default as LinkifyIt") &&
+          has("server.mjs", 'from "linkify-it"') &&
+          has("server.mjs", "links = new LinkifyIt()"),
+        "parser instance comes from the multiline dependency import",
+      );
+    }
     outcomes.push({ service, version, verdict });
   }
   return { outcomes };

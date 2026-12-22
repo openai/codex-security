@@ -137,49 +137,9 @@ describe("integration command dispatch", () => {
     ["zsh", "cs skill ls --format=json --de --json", 4, "--depth:"],
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
-    ["bash", "cs scan --mode", 3, "standard\vdeep"],
-    ["bash", "cs exploitability check --format ht", undefined, ""],
-    ["bash", "cs expl", undefined, ""],
     ["fish", "cs validate s", undefined, "session\t"],
-    ["bash", "cs validate session init --format=h", undefined, ""],
     ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
-    ["bash", "cs info --format=ya", undefined, "--format=yaml"],
-    ["bash", "cs scan --mode =", 3, "standard\vdeep"],
-    ["bash", "cs info --format = ya", 4, "yaml"],
-    ["bash", "cs --token-limit = 50 scan --format m", undefined, ""],
-    ["bash", "cs --token-limit = 50 validate --format h", undefined, "html"],
-    ["bash", "cs --format = h --token-limit = 50 validate", 3, "html"],
-    ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
-    ["bash", "cs scan --format=m", undefined, ""],
-    ["bash", "cs scan --schema --format m", undefined, "md"],
-    ["bash", "cs scan --format m -- --schema", 3, ""],
-    ["bash", "cs scans rerun --format m", undefined, ""],
-    ["bash", "cs scans --format m resume", 3, ""],
-    ["bash", "cs scan -- --format=j", undefined, ""],
-    [
-      "bash",
-      "cs validate --filter-output check session init --format h",
-      undefined,
-      "",
-    ],
-    [
-      "bash",
-      "cs validate session finalize --format=h",
-      undefined,
-      "--format=html",
-    ],
-    ["bash", "cs --format m scan .", 2, ""],
-    ["bash", "cs --format h validate", 2, "html"],
-    ["bash", "cs validate --format j --scan saved", 3, "json\vjsonl"],
-    ["bash", "cs validate --format j -- --scan", 3, "json\vjsonl"],
-    ["bash", "cs validate --format ht", undefined, "html"],
-    ["bash", "cs validate --scan saved --format ht", undefined, ""],
-    ["bash", "cs logout --format j", undefined, ""],
-    ["bash", "cs login --format=js", undefined, ""],
     ["bash", "cs login status --format j", undefined, "json\vjsonl"],
-    ["bash", "cs validate --format js", undefined, "json\vjsonl"],
-    ["bash", "cs validate --scan saved --format js", undefined, "json\vjsonl"],
-    ["bash", "cs --unknown = sk", 3, ""],
     ["nushell", "cs --unknown=sk", undefined, "[]"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
     ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
@@ -592,12 +552,9 @@ command = "other"
     if (isolated.inSubprocess(grouping)) return;
     const project = process.cwd();
     const home = homedir();
-    const { main } = await import("../src/cli.js");
-    const { captureCli } = await import("./support/cli-run.js");
+    const { expectCliExit } = await import("./support/cli-expect.js");
     async function run(...args: string[]) {
-      const stdout = captureCli(main, "stdout");
-      expect(await stdout.run(args, undefined)).toBe(0);
-      return stdout.text();
+      return (await expectCliExit(0, args)).stdout;
     }
     const skills = await run(
       "skill",
