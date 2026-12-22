@@ -76,6 +76,19 @@ export function assessmentItems<T extends z.ZodRawShape>(identity: T) {
     .min(1);
 }
 
+export function prepareAssessments<
+  T extends { use: ProposedUse } | { disposition: DispositionInput },
+>(items: T[], contextForScope: (scope: string, item: T) => AssessmentContext) {
+  return Promise.all(
+    items.map(async (item) => {
+      const proposed = "use" in item ? item.use : item.disposition;
+      const context = contextForScope(proposed.scope, item);
+      const value = await verifyAssessment(context, item);
+      return { item, value };
+    }),
+  );
+}
+
 type FindingInput =
   z.infer<typeof proposedUse> | z.infer<typeof proposedDisposition>;
 export const investigationSchema = z.strictObject({
@@ -613,7 +626,7 @@ export function verifyProposedUse(
 }
 
 type DispositionInput = z.infer<typeof proposedDisposition>;
-export async function verifyProposedDisposition(
+async function verifyProposedDisposition(
   options: FindingContext,
   raw: DispositionInput,
 ): Promise<VerifiedDisposition> {

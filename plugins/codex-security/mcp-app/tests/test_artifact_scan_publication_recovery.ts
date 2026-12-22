@@ -161,11 +161,7 @@ for (const layout of ["standard", "deep"] as const) {
     assert.deepEqual(result.recovered.map((row) => row.title).sort(), expected);
     if (layout === "deep")
       for (const row of result.recovered)
-        assert.deepEqual(
-          (row.evidenceProvenance as { previousFindings: unknown[] })
-            .previousFindings,
-          [],
-        );
+        assert.deepEqual(row.evidenceProvenance!.previousFindings, []);
     assert.deepEqual(result.warnings, []);
   });
 }
@@ -198,11 +194,7 @@ for (const [cut, time] of [
     ]);
     assert.deepEqual(result.recovered, result.normal);
     for (const row of result.recovered)
-      assert.deepEqual(
-        (row.evidenceProvenance as { previousFindings: unknown[] })
-          .previousFindings,
-        [],
-      );
+      assert.deepEqual(row.evidenceProvenance!.previousFindings, []);
     assert.deepEqual(result.warnings, []);
   });
 }

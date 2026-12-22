@@ -38,7 +38,7 @@ export async function runCliDeepScan(): Promise<void> {
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);
-    const store = new WorkbenchDeepScanStore(runWorkbench, savedScanCommand);
+    const store = new WorkbenchDeepScanStore(savedScanCommand);
     const parentSandbox = resolveDeepWorkerParentSandbox({
       _meta: {
         "codex/sandbox-state-meta": {

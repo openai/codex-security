@@ -241,6 +241,53 @@ test("scan history exposes recipe availability without private context or full f
   }
 });
 
+test("repository summaries preserve scan text and validate hidden scans", async (t) => {
+  const { db, scans, repositories } = await history(t, true);
+  db.prepare("UPDATE scans SET name=?, target_summary=? WHERE id=?").run(
+    "\ufeffRésumé\0続き",
+    "first\nsecond",
+    ids[1],
+  );
+  db.prepare(
+    "INSERT INTO standard_reviewed_files(scan_id, relative_path, content_sha256, closed_at) VALUES(?,?,?,?)",
+  ).run(ids[1], "src/handler.ts", "a".repeat(64), now);
+  const phase = { phase: "validation", observedAt: now };
+  db.prepare(
+    "UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?",
+  ).run(JSON.stringify(phase), ids[1]);
+  const { latestScan } = (await repositories({ targetId: "target0" }))
+    .repositories[0];
+  assert.equal(latestScan.name, "\ufeffRésumé\0続き");
+  assert.equal(latestScan.progress.coverage.filesReviewed, 1n);
+  assert.deepEqual(latestScan.progress.lastObservedPhase, phase);
+  assert.deepEqual(latestScan, (await scans({ scanId: ids[1] })).scans[0]);
+
+  db.prepare("UPDATE scans SET name=CAST(x'ff' AS TEXT) WHERE id=?").run(
+    ids[0],
+  );
+  await assert.rejects(repositories({ targetId: "target2" }), /encoded data/);
+});
+
+test("repository counts resolve unbound scans only with a unique generation", async (t) => {
+  const { db, targets, repositories } = await history(t, "all");
+  await rm(targets[0], { recursive: true });
+  db.exec("UPDATE finding_occurrences SET finding_id='finding-0'");
+  const bind = db.prepare(
+    "UPDATE scans SET repository_generation=? WHERE id=?",
+  );
+  bind.run("first", ids[0]);
+  const count = async () =>
+    (await repositories({ targetId: "target0" })).repositories[0]
+      .openFindingsCount;
+  assert.equal(await count(), 1);
+  bind.run("second", ids[1]);
+  assert.equal(await count(), 3);
+  db.exec(
+    "UPDATE finding_occurrences SET created_at='invalid' WHERE id='occurrence-2'",
+  );
+  await assert.rejects(count(), /Could not order saved finding decisions/);
+});
+
 test("only scans with progress count, with duplicate names detected even on an unscanned page", async (t) => {
   const { db, target, root, scans, repositories } = await history(t, true);
   target("unscanned", join(root, "other", "needle-first"));
