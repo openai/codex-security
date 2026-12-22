@@ -4122,6 +4122,14 @@ model (default `gpt-5.6-sol`).
   whole run. `--solver-model`, `--reviewer-model` (all three reviewers) and
   `--judge-model` override it by role. Changing a model starts a new checkpoint.
 
+If you have **Daybreak Red** access, we recommend **GPT-6.3 Astra** for
+multi-pass solvers and **GPT-6 Astra** for all three reviewers and the judge.
+
+```bash
+codex-security patch finding.md --mode multi-pass \
+  --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra --judge-model gpt-6-astra
+```
+
 With the built-in OpenAI provider, local `patch` commands use their own
 credentials and Daybreak settings. When Daybreak is unset, they check the
 configured model's catalog for Daybreak Blue before choosing a compatible
@@ -4158,10 +4166,6 @@ codex-security scan . --patch
 
 # Pin the same model for both steps.
 codex-security scan . --patch --model gpt-5.6-sol
-
-# Use GPT-6.3 Astra for solving and GPT-6 Astra for review and judging.
-codex-security patch finding.md --mode multi-pass \
-  --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra --judge-model gpt-6-astra
 
 # Use automatic program selection with saved findings or an issue description.
 codex-security patch --scan SCAN_ID
