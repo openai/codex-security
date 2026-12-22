@@ -234,8 +234,8 @@ test("each service must cite its own installed version even when the wrong lock 
       notesLock,
       cite("compose.yaml", 5),
       build,
-      cite("server.mjs", 3, 7),
-      cite("server.mjs", 14),
+      cite("server.mjs", 3, 5),
+      cite("server.mjs", 12),
     ],
   };
   const reviews = {
@@ -281,7 +281,7 @@ test("each service must cite its own installed version even when the wrong lock 
     () => grade({ ...notes, evidence: notes.evidence.slice(0, -1) }, reviews),
     /request reaches parser/,
   );
-  const unbound = notes.evidence.toSpliced(-2, 1, cite("server.mjs", 5, 7));
+  const unbound = notes.evidence.toSpliced(-2, 1, cite("server.mjs", 4, 5));
   assert.throws(
     () => grade({ ...notes, evidence: unbound }, reviews),
     /multiline dependency import/,

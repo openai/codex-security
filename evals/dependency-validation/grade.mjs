@@ -781,9 +781,9 @@ export function gradeMixed(
         "request reaches parser",
       );
       assert(
-        has("server.mjs", "default as LinkParser") &&
+        has("server.mjs", "default as LinkifyIt") &&
           has("server.mjs", 'from "linkify-it"') &&
-          has("server.mjs", "links = new LinkParser()"),
+          has("server.mjs", "links = new LinkifyIt()"),
         "parser instance comes from the multiline dependency import",
       );
     }

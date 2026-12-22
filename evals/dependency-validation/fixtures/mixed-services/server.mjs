@@ -1,10 +1,8 @@
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
-import {
-  default as LinkParser,
-} from "linkify-it";
-
-const links = new LinkParser();
+import { default as LinkifyIt }
+  from "linkify-it";
+const links = new LinkifyIt();
 
 createServer(async (request, response) => {
   if (request.method !== "POST" || request.url !== "/preview") {
