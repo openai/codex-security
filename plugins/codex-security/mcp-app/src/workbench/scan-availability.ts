@@ -4,8 +4,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutGit } from "./checkout-digest";
 import { isRecord } from "../record";
-import type { ScanManifest } from "../models";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import { readCompletionFile } from "./completion-binding";
 import {
   completionDocument,
@@ -98,7 +97,7 @@ function recoverableParent(dir: string, id: string) {
     if (!isRecord(scan) || !Array.isArray(findings?.findings)) return false;
     const coverage = usesExternalCoverage(scan)
       ? read("coverage.json")
-      : trackingReviewState(scan as unknown as ScanManifest["scan"]);
+      : draftReviewState(scan);
     if (!coverage) return false;
     return (
       !manifestIsSealed(scan) ||

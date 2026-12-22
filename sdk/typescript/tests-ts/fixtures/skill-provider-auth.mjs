@@ -94,6 +94,8 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
         : { config: {}, layers: [] };
       send({ id: request.id, result });
+    } else if (request.method === "model/list") {
+      send({ id: request.id, result: { data: [], nextCursor: null } });
     } else if (request.method === "experimentalFeature/list") {
       send({
         id: request.id,
