@@ -728,24 +728,16 @@ describe("saved scan logs", () => {
       parent: "parent",
     });
     const parse = JSON.parse;
-    const spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
+    using _spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
       const event = parse(line, reviver);
       if (event?.payload?.id === "parent") unlinkSync(parent);
       return event;
     });
-    try {
-      const logs = await readSavedScanLogs(
-        parentScan(),
-        home,
-        allowMissingRoot,
-      );
-      expect(logs.events).toEqual([
-        expect.objectContaining({ threadId: "worker" }),
-        { threadId: "worker", event: legacyMessage("available") },
-      ]);
-    } finally {
-      spy.mockRestore();
-    }
+    const logs = await readSavedScanLogs(parentScan(), home, allowMissingRoot);
+    expect(logs.events).toEqual([
+      expect.objectContaining({ threadId: "worker" }),
+      { threadId: "worker", event: legacyMessage("available") },
+    ]);
   });
 
   test("treats a lone carriage return as a compressed metadata line boundary", async () => {
@@ -801,18 +793,14 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent");
     await writeSession(home, "other", [privateEvent]);
     await writeSession(copy, "other", [privateEvent, privateEvent]);
-    const parse = spyOn(JSON, "parse");
-    try {
-      const result = await readParentLogs([home, copy]);
-      expect(ids(result)).toEqual(["parent"]);
-      expect(
-        parse.mock.calls.some(([line]) =>
-          line.includes("UNRELATED_PRIVATE_EVENT_BODY"),
-        ),
-      ).toBe(false);
-    } finally {
-      parse.mockRestore();
-    }
+    using parse = spyOn(JSON, "parse");
+    const result = await readParentLogs([home, copy]);
+    expect(ids(result)).toEqual(["parent"]);
+    expect(
+      parse.mock.calls.some(([line]) =>
+        line.includes("UNRELATED_PRIVATE_EVENT_BODY"),
+      ),
+    ).toBe(false);
   });
 
   test("preserves large selected events past malformed metadata prefixes", async () => {

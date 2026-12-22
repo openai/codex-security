@@ -19,11 +19,9 @@ import {
   withJudge,
 } from "../src/multi-pass/workspace.js";
 import { gitText } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("multi pass role ");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
 
 function git(cwd: string, ...args: string[]) {
   return gitText(
@@ -235,7 +233,7 @@ async function captureDuringRewrite(
 ) {
   const original = filesystem.utimes;
   let changed = false;
-  const hook = spyOn(filesystem, "utimes").mockImplementationOnce(
+  using _hook = spyOn(filesystem, "utimes").mockImplementationOnce(
     async (...args) => {
       await original(...args);
       await rewrite(String(args[0]));
@@ -245,7 +243,6 @@ async function captureDuringRewrite(
   try {
     return await capturePatch();
   } finally {
-    hook.mockRestore();
     expect(changed).toBe(true);
   }
 }
