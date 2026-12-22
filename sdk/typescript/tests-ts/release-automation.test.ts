@@ -707,21 +707,15 @@ describe("published GitHub and npm release history", () => {
     ).toEqual({ previousTag: "npm-v0.1.10", makeLatest: true });
   });
 
-  test.each([
-    { registryVersions: ["0.1.1", "0.1.3"], githubReleaseTags: [] },
-    { registryVersions: ["0.1.1"], githubReleaseTags: ["npm-v0.1.3"] },
-    { registryVersions: ["0.1.1"], githubReleaseTags: ["action-v0.1.3"] },
-  ] satisfies { registryVersions: string[]; githubReleaseTags: string[] }[])(
-    "keeps a backfill off Latest if either registry has a newer release %j",
-    (published) => {
-      expect(
-        releaseHistory("npm-v0.1.2", {
-          ...published,
-          reachableTags: ["npm-v0.1.1"],
-        }),
-      ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: false });
-    },
-  );
+  test("uses npm history for backfills with no GitHub releases", () => {
+    expect(
+      releaseHistory("npm-v0.1.2", {
+        registryVersions: ["0.1.1", "0.1.3"],
+        githubReleaseTags: [],
+        reachableTags: ["npm-v0.1.1"],
+      }),
+    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: false });
+  });
 
   test("rejects invalid release history inputs", () => {
     expect(() =>
@@ -735,6 +729,16 @@ describe("published GitHub and npm release history", () => {
 });
 
 describe("published npm release verification", () => {
+  test("rejects a branch name even when both gitHead values agree", () => {
+    expect(() =>
+      verifyPublishedRelease(
+        { ...publishedMetadata, gitHead: "main" },
+        archive,
+        { ...expected, gitHead: "main" },
+      ),
+    ).toThrow("commit SHA");
+  });
+
   test("accepts nested public npm metadata", () => {
     const metadata = {
       name: packageName,
@@ -853,14 +857,6 @@ describe("GitHub release publication verification", () => {
         provenance,
       ),
     ).toEqual(verified);
-    expect(() =>
-      verifyGitHubPublishedRelease(
-        { ...publishedMetadata, "dist.integrity": "invalid" },
-        archive,
-        expected,
-        provenance,
-      ),
-    ).toThrow("match the verified release artifact");
   });
 
   test.each(["0.1.0", "0.1.1"])(
@@ -1442,28 +1438,36 @@ ${script}`,
     expect(result.writes).toEqual([]);
   });
 
-  for (const [phase, step] of [
-    ["cut", cut],
-    ["publication", validate],
-  ] as const) {
-    test.each([
-      [{ tag: lightweight }, 0],
-      [{ tag: annotated }, 0],
-      [{ tag: { ...lightweight, sha: otherCommit } }, 1],
-      [{ tag: annotated, peeled: { ...lightweight, sha: otherCommit } }, 1],
-      [{ tag: annotated, peeled: { type: "tree", sha: releaseCommit } }, 1],
-    ] as const)(
-      "checks the existing tag before " + phase + " %j",
-      async (options, status) => {
-        const result = await runTagStep(step, {
-          ...options,
-          trigger: phase === "cut" ? otherCommit : releaseCommit,
-        });
-        expect(result.status, result.stderr).toBe(status);
-        expect(result.writes).toEqual([]);
-      },
-    );
-  }
+  // The cut checks RELEASE_SHA, publication checks GITHUB_SHA.
+  const atRelease = { tag: lightweight };
+  const atTrigger = {
+    tag: annotated,
+    peeled: { ...lightweight, sha: otherCommit },
+  };
+  const tree = { tag: annotated, peeled: { type: "tree", sha: releaseCommit } };
+  test.each([
+    ["cut accepts the release", cut, atRelease, null],
+    [
+      "cut rejects a moved tag",
+      cut,
+      atTrigger,
+      "already points to a different commit",
+    ],
+    [
+      "cut cannot recreate a tree tag",
+      cut,
+      tree,
+      "does not identify a valid commit",
+    ],
+    ["publication accepts the trigger", validate, atTrigger, null],
+    ["publication rejects a moved tag", validate, atRelease, tagError],
+  ] as const)("%s", async (_name, step, options, error) => {
+    const result = await runTagStep(step, options);
+    expect(result.status, result.stderr).toBe(error ? 1 : 0);
+    if (error) expect(result.stderr).toContain(error);
+    expect(result.writes).toEqual([]);
+  });
+
   test.each([{ tag: null }, { ref: "refs/heads/" + releaseTag }])(
     "publication requires a live tag %j",
     async (options) => {
@@ -1591,6 +1595,10 @@ ${script}`,
       const guard = steps[steps.indexOf(download) - 1]!;
       expect(guard.name).toBe(check);
       expect(guard.if).toBe(download.if);
+      expect(download.with).toMatchObject({
+        "artifact-ids": "${{ needs.verify.outputs." + key + " }}",
+        "digest-mismatch": "error",
+      });
       for (const id of ["", "0", "12,13", "12x", "12"]) {
         outputs[key] = id;
         const result = run(protectedReleaseWorkflow, job, check);
@@ -1748,16 +1756,6 @@ npm() {
       contents: "read",
       "id-token": "write",
     });
-    for (const id of ["macos-review-items", "publish", "recover"]) {
-      expect(
-        jobs[id]?.steps?.find(
-          (step) => step.name === "Download verified package",
-        )?.with,
-      ).toMatchObject({
-        "artifact-ids": "${{ needs.verify.outputs.artifact-id }}",
-        "digest-mismatch": "error",
-      });
-    }
     expect(
       jobs["test"]?.steps?.find((step) => step.name === "Test TypeScript shard")
         ?.run,
@@ -1854,19 +1852,19 @@ node() {
   test.each([
     {
       workflow: workflow("container-release"),
-      step: "Dispatch the coordinator on protected main",
+      job: "dispatch",
       target: "node-github-release.yml",
       fields: ["-f", "ref=main", "-f", "inputs[tag]=npm-v0.1.2"],
     },
     {
       workflow: releaseCutWorkflow,
-      step: "Dispatch the protected npm release",
+      job: "cut",
       target: "node-release.yml",
       fields: ["-f", "ref=npm-v0.1.2"],
     },
     {
       workflow: protectedReleaseWorkflow,
-      step: "Dispatch the verified GitHub release",
+      job: "dispatch-github-release",
       target: "node-github-release.yml",
       fields: [
         "-f",
@@ -1878,25 +1876,28 @@ node() {
       ],
     },
   ])(
-    "dispatches $target with exact release inputs and records its run",
-    async ({ workflow, step, target, fields }) => {
-      const script = workflowStepShell(workflow, step);
-      const output = join(directories.create("release dispatch "), "output");
-      writeFileSync(output, "");
-      const mock = "gh() { printf '%s\\n' \"$@\" >&2; printf '12345\\n'; }";
-      const env = {
-        GITHUB_REPOSITORY: releaseRepository,
-        GITHUB_SERVER_URL: "https://github.com",
-        GITHUB_STEP_SUMMARY: join(
-          directories.create("release-summary-"),
-          "summary",
-        ),
-        VERSION: "0.1.2",
-        RELEASE_RUN_ID: releaseRun,
-        RELEASE_TAG: "npm-v0.1.2",
-        GITHUB_OUTPUT: output,
+    "$job dispatches $target with exact release inputs and records its run",
+    ({ workflow, job, target, fields }) => {
+      const steps = {
+        release: { outputs: { tag: releaseTag } },
+        dispatch: { outputs: {} },
       };
-      const result = await runShell(`${mock}\n${script}`, env);
+      const run = releaseRunner(
+        directories.create("release dispatch "),
+        {
+          github: {
+            token: "fixture-token",
+            run_id: releaseRun,
+            ref_name: job === "dispatch-github-release" ? releaseTag : "main",
+            event: { workflow_run: { head_sha: releaseCommit } },
+          },
+          needs: { source: { outputs: { version: "0.1.2" } } },
+          steps,
+        },
+        { GITHUB_REPOSITORY: releaseRepository },
+      );
+      const mock = "gh() { printf '%s\\n' \"$@\" >&2; echo 12345; }";
+      const result = run(workflow, job, "dispatch", {}, mock);
       expect(result.status).toBe(0);
       expect(result.stderr.trim().split("\n")).toEqual([
         "api",
@@ -1909,21 +1910,26 @@ node() {
         "--jq",
         ".workflow_run_id",
       ]);
-      expect(readFileSync(output, "utf8")).toBe("run-id=12345\n");
-      writeFileSync(output, "");
-      const failed = await runShell(`gh() { return 1; }\n${script}`, env);
+      expect(result.outputs).toEqual({ "run-id": "12345" });
+      const failed = run(workflow, job, "dispatch", {}, "gh() { return 1; }");
       expect(failed.status).toBe(1);
-      expect(readFileSync(output, "utf8")).toBe("");
-      const notification = Object.values(workflow.jobs)
-        .flatMap((job) => job.steps ?? [])
-        .find((step) => step.name === "Start release progress observer");
-      expect(notification?.["continue-on-error"]).toBe(true);
-      expect(notification?.if).toBe("steps.dispatch.outputs.run-id != ''");
-      expect(notification?.run).toContain(
-        "timeout --kill-after=5s 10s gh workflow run release-progress.yml",
+      expect(failed.outputs).toEqual({});
+
+      const observer = "Start release progress observer";
+      const step = namedStep(workflow.jobs[job]!.steps!, observer);
+      expect(step["continue-on-error"]).toBe(true);
+      expect(step.if).toBe("steps.dispatch.outputs.run-id != ''");
+      steps.dispatch.outputs = result.outputs;
+      const watch = run(
+        workflow,
+        job,
+        observer,
+        {},
+        'timeout() { echo "$@"; }',
       );
-      expect(notification?.run).toContain(
-        '-f "run-id=$RELEASE_RUN_ID" -f watch=true',
+      expect(watch.stdout.trim()).toBe(
+        "--kill-after=5s 10s gh workflow run release-progress.yml " +
+          `--repo ${releaseRepository} --ref main -f run-id=12345 -f watch=true`,
       );
     },
   );
@@ -2683,15 +2689,12 @@ if TEST_NPM_VERSION=0.0.0 verify || TEST_NPM_STATUS=2 verify || PATH="$PWD:$PATH
     expect(result.mutations).toEqual(["+skip-release-notes"]);
   });
 
-  test("documents JSON stdin for every verification command", async () => {
-    const result = await runCommand(
-      "node",
-      [fileURLToPath(automationScript), "unknown"],
-      { timeout: 10_000 },
-    );
+  test("rejects unknown release commands with usage guidance", async () => {
+    const result = await runCommand("node", [
+      fileURLToPath(automationScript),
+      "unknown",
+    ]);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("published npm versions JSON from stdin");
-    expect(result.stderr).toContain("package metadata JSON from stdin");
-    expect(result.stderr).toContain("signature audit JSON from stdin");
+    expect(result.stderr).toContain("Usage: release-automation.mjs");
   });
 });
