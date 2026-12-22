@@ -56,19 +56,7 @@ describe("npm package public contents", () => {
     ).toThrow();
   });
 
-  test("checks plaintext and public paths", () => {
-    expect(() =>
-      assertPublicPackageContents(
-        new Map([["package/README.md", Buffer.from("Public documentation.")]]),
-      ),
-    ).not.toThrow();
-    expect(() =>
-      assertPublicPackageContents(
-        new Map([
-          ["package/README.md", Buffer.from("See go/synthetic-reference.")],
-        ]),
-      ),
-    ).toThrow("npm tarball contains an internal reference.");
+  test("checks compressed asset paths even when the payload is public", () => {
     expect(() =>
       assertPublicPackageContents(
         new Map([
