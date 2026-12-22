@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
-import LinkifyIt from "linkify-it";
-
+import { default as LinkifyIt }
+  from "linkify-it";
 const links = new LinkifyIt();
 
 createServer(async (request, response) => {
