@@ -28,10 +28,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
   const { WorkbenchDeepScanStore } = await importSource(
     "src/deep-scan/store.ts",
   );
-  const store = new WorkbenchDeepScanStore(
-    fixture.runWorkbench,
-    savedScanCommand,
-  );
+  const store = new WorkbenchDeepScanStore(savedScanCommand);
   const threadId = "owner";
   const { run } = await fixture.beginAndClaim(store, { threadId });
   const { scanId } = run;

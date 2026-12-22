@@ -61,16 +61,15 @@ import {
   completedTurn,
   preparedRuntime,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson as json, writeJson as save } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { readReviewState } from "./support/review-state.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
+const temporaryDirectory = useTestDirectory(afterEach);
 const resultName = "artifacts/custom-validation/results.json";
-afterEach(cleanup);
 
 async function draft(
   scanId: string,
@@ -254,26 +253,24 @@ describe("custom validation", () => {
     const f = await fixture(1, null);
     const path = join(f.scanDir, "findings.json");
     let attempted = false;
-    const opening = observeFile("findings.json", {
-      reading() {
-        if (attempted) return;
-        attempted = true;
-        if (renameOpenPath(path, path + ".original")) {
-          const replacement = structuredClone(f.findings);
-          replacement.findings[0]!.title = "Swapped finding";
-          writeFileSync(path, JSON.stringify(replacement));
-        }
-      },
-    });
-    try {
+    {
+      using opening = observeFile("findings.json", {
+        reading() {
+          if (attempted) return;
+          attempted = true;
+          if (renameOpenPath(path, path + ".original")) {
+            const replacement = structuredClone(f.findings);
+            replacement.findings[0]!.title = "Swapped finding";
+            writeFileSync(path, JSON.stringify(replacement));
+          }
+        },
+      });
       await runCustomValidation({
         ...f,
         run: async () => JSON.stringify(result("reportable")),
       });
       expect(attempted).toBe(true);
       expect(opening.closed).toBe(true);
-    } finally {
-      opening.restore();
     }
     expect((await json<FindingsDocument>(path)).findings[0]?.title).toBe(
       "Fixture 0",

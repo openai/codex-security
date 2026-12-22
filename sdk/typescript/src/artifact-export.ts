@@ -12,7 +12,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
-import { readCompletedThreatModelPath, contractError } from "./contract.js";
+import { contractError, validatedFileDigests } from "./contract.js";
 import { contractHelper } from "./bundled-plugin.js";
 import {
   ARTIFACT_EXPORT_FILENAMES,
@@ -133,25 +133,42 @@ export async function readThreatModelPath(
   try {
     options.signal?.throwIfAborted();
     const { manifest, signal, pluginRoot } = options;
-    if (manifest?.scan.status === "completed") {
-      if (!manifest.scan.threatModel) {
-        // Only indexed Markdown can provide a historical model in a sealed scan.
-        const historical = manifest.scan.artifacts.some(({ path }) =>
-          /(?:^|\/)threat_?model\.md$/iu.test(
-            normalizedScanRelativePath(path) ?? "",
-          ),
-        );
-        if (!historical) return null;
-      }
-      return await readCompletedThreatModelPath(
+    if (manifest?.scan.status !== "completed") {
+      const helper = await contractHelper();
+      return (await helper.readThreatModelExport(directory, signal)).path;
+    }
+    if (!manifest.scan.threatModel) {
+      // Only indexed Markdown can provide a historical model in a sealed scan.
+      const historical = manifest.scan.artifacts.some(({ path }) =>
+        /(?:^|\/)threat_?model\.md$/iu.test(
+          normalizedScanRelativePath(path) ?? "",
+        ),
+      );
+      if (!historical) return null;
+    }
+    // Bind both sealed lookups to the manifest the SDK already validated.
+    const digest = validatedFileDigests
+      .get(manifest)
+      ?.get("scan-manifest.json");
+    if (!digest) return null;
+    const expectedManifestDigest = `sha256:${digest}`;
+    const helper = await contractHelper();
+    if (!manifest.scan.threatModel) {
+      const historical = await helper.readThreatModelExport(
         directory,
-        manifest,
         signal,
+        expectedManifestDigest,
         pluginRoot,
       );
+      return historical.path;
     }
-    const helper = await contractHelper();
-    return (await helper.readThreatModelExport(directory, signal)).path;
+    const { threatModelPath } = await helper.loadSealedContract(directory, {
+      pluginRoot,
+      profile: "threat-model",
+      expectedManifestDigest,
+      signal,
+    });
+    return threatModelPath;
   } catch {
     options.signal?.throwIfAborted();
     return null;

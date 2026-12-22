@@ -1,29 +1,44 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import { validatePreparedOutputDir } from "./runtime.js";
 import { withSqliteLock } from "./sqlite.js";
 import { nullIfMissingFile } from "./targets.js";
 
-export async function writeAtomicJson(
+export function writeAtomicJson(
   path: string,
   value: unknown,
   mode: "replace" | "exclusive" = "replace",
 ): Promise<void> {
-  const temporary = `${path}.${randomUUID()}.tmp`;
+  return writePrivateFile(path, value, "durable-json", mode);
+}
+
+export async function writePrivateFile(
+  file: string,
+  ...[contents, mode, install]:
+    | [string, "create" | "replace"]
+    | [unknown, "durable-json", "replace" | "exclusive"]
+) {
+  let path = file;
+  if (mode === "replace")
+    path = join(dirname(file), `.${randomUUID()}-${basename(file)}.tmp`);
+  if (mode === "durable-json") path = `${file}.${randomUUID()}.tmp`;
+  const handle = await open(path, "wx", 0o600);
   try {
-    const file = await open(temporary, "wx", 0o600);
-    try {
-      await file.writeFile(JSON.stringify(value));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    if (mode === "exclusive") await link(temporary, path);
-    else await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
+    if (mode === "durable-json") {
+      await handle.writeFile(JSON.stringify(contents));
+      await handle.sync();
+    } else await handle.writeFile(contents, "utf8");
+    await handle.close();
+    if (install === "exclusive") {
+      await link(path, file);
+      await rm(path, { force: true });
+    } else if (mode !== "create") await rename(path, file);
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 

@@ -39,14 +39,10 @@ import {
   registerFixtureScans,
   copyRegisteredDraft,
 } from "./support/workbench-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "classify-scan-",
-  false,
-);
+const temporaryDirectory = useTestDirectory(afterEach, "classify-scan-", false);
 const destination = { destination: "linear", teamId: "team-example" } as const;
-afterEach(cleanup);
 
 async function writeRubric(root: string) {
   const path = join(root, "policy.md");

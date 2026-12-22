@@ -15,16 +15,15 @@ import {
   type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
 } from "../src/bulk-scan-discovery.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-bulk-discovery-",
   false,
 );
 const NOW = Date.parse("2026-07-22T12:00:00.000Z");
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
-
-afterEach(cleanup);
 
 function page(names: string[], next: string | null = null) {
   return {
