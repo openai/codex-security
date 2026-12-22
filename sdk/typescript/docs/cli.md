@@ -4159,9 +4159,9 @@ codex-security scan . --patch
 # Pin the same model for both steps.
 codex-security scan . --patch --model gpt-5.6-sol
 
-# Use Astra for solving and review. Keep the default Sol judge.
+# Use GPT-6.3 Astra for solving and GPT-6 Astra for review and judging.
 codex-security patch finding.md --mode multi-pass \
-  --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra
+  --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra --judge-model gpt-6-astra
 
 # Use automatic program selection with saved findings or an issue description.
 codex-security patch --scan SCAN_ID
