@@ -219,11 +219,7 @@ test(
       ],
     ] as const) {
       const provider = await load(
-        {
-          apiKey,
-          working_dir: scripts,
-          cli_config: { default_permissions: "triage_runtime_only" },
-        },
+        { apiKey, working_dir: scripts },
         env,
         providerEnv,
       );
@@ -385,6 +381,9 @@ test(
   async (t) => {
     const { root, codex, load } = await nativeProvider(t);
     const provider = await load({ codex_path_override: "{{pkg}}" });
+    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const platform =
+      process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
     await Promise.all(
       ["first", "second", "vendored"].map(async (name) => {
         const modules = join(root, name, "node_modules/@openai");
@@ -396,9 +395,10 @@ test(
         const bundled = name === "vendored";
         const target = join(
           bundled ? pkg : optional,
-          "vendor/synthetic-target",
+          "vendor",
+          bundled ? `${arch}-${platform}` : "synthetic-target",
         );
-        const native = copy(codex, join(target, "bin/codex"));
+        const native = write(join(target, "bin/codex"), "");
         const tools = join(target, "codex-path");
         fs.mkdirSync(tools);
         json(join(pkg, "package.json"), {
@@ -406,18 +406,9 @@ test(
           bin: { codex: "bin/codex.js" },
         });
         if (!bundled) json(join(optional, "package.json"), {});
-        const launcher = write(
-          join(pkg, "bin/codex.js"),
-          `#!${process.execPath}
-const {status} = require("node:child_process").spawnSync(${JSON.stringify(native)},process.argv.slice(2),{stdio:"inherit"});
-process.exit(status ?? 1);`,
-        );
-        const additional_directories = bundled ? [dirname(native), tools] : [];
-        const row = await launch(
-          provider,
-          context({ pkg: launcher }, { additional_directories }),
-        );
-        assert.equal(row.executable, native);
+        const launcher = copy(codex, join(pkg, "bin/codex.js"));
+        const row = await launch(provider, context({ pkg: launcher }));
+        assert.equal(row.executable, launcher);
         assert.equal(row.searchPath, process.env.PATH);
         directories(
           row,
