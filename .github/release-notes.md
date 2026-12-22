@@ -15,6 +15,8 @@
 - preserve paths from Homebrew and Nix shell commands ([#4235](https://github.com/openai/codex-security/pull/4235))
 - simplify app-server catalog pagination ([#3854](https://github.com/openai/codex-security/pull/3854))
 - keep findings with anchors in other scripts when a scan stops ([#4232](https://github.com/openai/codex-security/pull/4232))
+- preserve precision in scan matching order ([#3606](https://github.com/openai/codex-security/pull/3606))
+- match composed and decomposed text in search ([#4231](https://github.com/openai/codex-security/pull/4231))
 
 </details>
 
