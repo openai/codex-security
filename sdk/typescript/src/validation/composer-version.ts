@@ -2,7 +2,7 @@ import { comparePythonVersions } from "./python-version.js";
 
 // Up to four numbers and an optional stability, such as v1.2 or 1.2.0-RC1.
 const release =
-  /^v?(\d{1,5}(?:\.\d+){0,3})(?:[._-]?(stable|beta|b|rc|alpha|a|patch|pl|p)((?:[.-]?\d+)*))?(?:\+\S+)?$/i;
+  /^v?(\d{1,5}(?:\.\d+){0,3})(?:[._-]?(stable|beta|b|rc|alpha|a|patch|pl|p)((?:[.-]?\d)*))?(?:\+\S+)?$/i;
 // A patch follows its release. Magento ships security fixes as 2.4.6-p1.
 const stabilities = [
   ["alpha", "a"],
