@@ -2,7 +2,7 @@ import { resolveNpmTar } from "./package-smoke-npm.mjs";
 import { assertPublicText } from "./package-public-content.mjs";
 
 const blockSize = 512;
-function invalidTarEntry() {
+export function invalidTarEntry() {
   throw new Error("npm tarball contains an invalid tar entry.");
 }
 
@@ -203,4 +203,27 @@ export function readTarArchive(archiveBytes) {
     metadata: archiveMetadata,
     ...readNpmInventory(archiveBytes, entries, archiveFiles),
   };
+}
+
+// Sizes in the raw archive already fit within the bounded gunzip output.
+export function verifiedTarListing(listing, entries) {
+  const lines = listing.split(/\r?\n/u).filter(Boolean);
+  if (lines.some((line) => !line.startsWith("d") && !line.startsWith("-"))) {
+    throw new Error(
+      "npm tarball contains a non-regular entry (symbolic or hard link, device, or pipe).",
+    );
+  }
+  if (lines.length !== entries.length) invalidTarEntry();
+  for (const [index, line] of lines.entries()) {
+    const { path, size } = entries[index];
+    const directory = path.endsWith("/");
+    if (directory !== line.startsWith("d")) invalidTarEntry();
+    if (directory) continue;
+    // GNU combines numeric owners; BSD lists the link count, UID and GID.
+    const match = /^\S+\s+(?:\d+\/\d+\s+|\d+\s+\d+\s+\d+\s+)(\d+)\s/u.exec(
+      line,
+    );
+    if (Number(match?.[1]) !== size) invalidTarEntry();
+  }
+  return lines;
 }

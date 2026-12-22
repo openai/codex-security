@@ -1,4 +1,4 @@
-import { afterEach, expect } from "bun:test";
+import { afterEach, beforeEach, expect } from "bun:test";
 import { createServer, type ServerResponse } from "node:http";
 import { hash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -46,24 +46,24 @@ export async function publicationFailure(
   throw new Error("Expected publication to fail");
 }
 
-type Cleanup = () => Promise<void>;
-
-export function createPublicationFixture(cleanups: Cleanup[] = []) {
-  afterEach(async () => {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+export function createPublicationFixture() {
+  let cleanup: AsyncDisposableStack;
+  beforeEach(() => {
+    cleanup = new AsyncDisposableStack();
   });
+  afterEach(() => cleanup.disposeAsync());
   return (records?: unknown, repositoryUrl?: string, connector?: string) =>
-    fixture(cleanups, records, repositoryUrl, connector);
+    fixture(cleanup, records, repositoryUrl, connector);
 }
 
 async function fixture(
-  cleanups: Cleanup[],
+  cleanup: AsyncDisposableStack,
   records: unknown = [normalized()],
   repositoryUrl = "https://github.com/example/project",
   repoConnectorId = "github",
 ) {
   const root = await mkdtemp(join(tmpdir(), "external-findings-"));
-  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "selected findings.json");
   await writeFile(file, JSON.stringify(records));
   const environment = {
@@ -98,7 +98,6 @@ async function fixture(
     holdReadback: null as (() => void) | null,
     loseResponse: false,
     brokenReadback: false,
-    throttle: false,
     mediaType: "application/json",
     catalogReads: 0,
     catalogHeaders: {} as Record<string, string>,
@@ -210,7 +209,7 @@ async function fixture(
         for await (const chunk of incoming) body += chunk;
         posts.push(body);
         const request = validateImportRequest(JSON.parse(body));
-        if (state.throttle || state.postBudget === 0) {
+        if (state.postBudget === 0) {
           response.setHeader("Retry-After", "1");
           return json(response, { error: { message: "Slow down" } }, 429);
         }
@@ -325,13 +324,11 @@ async function fixture(
     }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      }),
-  );
+  cleanup.defer(() => {
+    const closed = server[Symbol.asyncDispose]();
+    server.closeAllConnections();
+    return closed;
+  });
   const port = (server.address() as { port: number }).port;
   const transport = (url: string, init: RequestInit) =>
     fetch(
@@ -361,6 +358,7 @@ async function fixture(
     "json",
   ];
   return {
+    cleanup,
     root,
     file,
     reports,

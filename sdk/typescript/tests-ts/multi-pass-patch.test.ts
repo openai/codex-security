@@ -29,10 +29,9 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch test ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
 type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
@@ -42,7 +41,7 @@ const parallel = [finding, "--candidates", "2"];
 const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "source");
   const environment = {
     ...exportEnvironment(),
@@ -615,13 +614,7 @@ test.each([
       await writeFile(guard, contents);
       await utimes(guard, stamp, stamp);
     } else await writeFile(guard, contents);
-    const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
-      async runRepositoryCommand(command, args, cwd, options) {
-        if (command !== "git")
-          return args[1] === "list" ? "" : "https://example.test/review/1";
-        return runRepositoryCommand(command, args, cwd, options);
-      },
-    });
+    const { result, exitCode, stderr } = await runPatch(f, true);
     if (change === "clean") {
       expect(exitCode, stderr).toBe(0);
       expect(git(f.repository, "show", "HEAD:value")).toBe("fix 1");
@@ -1278,19 +1271,38 @@ test.each([
   },
 );
 
-test("automatic solver model selection stays local to one turn", async () => {
-  const f = await fixture({ automaticModel: true });
-  const { exitCode, stderr } = await f.cli([finding], {
-    async runCodex(args, output) {
-      const session = output!.appServer!;
-      if (session.patchSchema!["title"] === "SolverReport")
-        session.onAutomaticPatchModel!("solver-model", "fixture");
-      else expect(args).not.toContain('model="solver-model"');
-      return f.codex(args, output);
-    },
-  });
-  expect(exitCode, stderr).toBe(0);
-});
+test.each([
+  [[], "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
+  [["--model=shared", "--reviewer-model=review"], "shared", "review", "shared"],
+  [
+    ["--solver-model=solve", "--reviewer-model=review", "--judge-model=score"],
+    "solve",
+    "review",
+    "score",
+  ],
+] as const)(
+  "multi-pass selects the expected model for each role with %j",
+  async (flags, solver, reviewer, judge) => {
+    const f = await fixture({ automaticModel: true });
+    const expected = {
+      solver,
+      completeness: reviewer,
+      behavior: reviewer,
+      maintainability: reviewer,
+      judge,
+    };
+    const { exitCode, stderr } = await f.cli([finding, ...flags], {
+      async runCodex(args, output) {
+        const { patchRole, onAutomaticPatchModel } = output!.appServer!;
+        expect(args).toContain(`model="${expected[patchRole!]}"`);
+        expect(onAutomaticPatchModel).toBeUndefined();
+        return f.codex(args, output);
+      },
+    });
+    expect(exitCode, stderr).toBe(0);
+    expect(f.turns).toHaveLength(5);
+  },
+);
 
 test("one local finding reviews three HEAD candidates without scanning the working tree", async () => {
   const f = await fixture();
@@ -1546,7 +1558,7 @@ test("multi-pass preserves a leading U+FEFF in the first new path", async () => 
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
-  const outside = await fixtures.temporaryDirectory();
+  const outside = await temporaryDirectory();
   const ignore = join(repository, ".gitignore");
   await writeFile(ignore, "generated\n");
   git(repository, "add", ".gitignore");

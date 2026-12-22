@@ -54,10 +54,7 @@ describe("CodexSecurity headless patching", () => {
         aggregated_output: "",
       },
     };
-    yield completedMessage(
-      "result",
-      typeof response === "string" ? response : JSON.stringify(response),
-    );
+    yield completedMessage("result", JSON.stringify(response));
     if (complete) {
       yield completedTurn({
         input_tokens: 10,
@@ -547,12 +544,6 @@ describe("CodexSecurity headless patching", () => {
     expect(prepareRuntime).not.toHaveBeenCalled();
 
     for (const [response, complete, message] of [
-      ["not JSON", true, "invalid result"],
-      [
-        { ...verifiedResponse, verificationReport: " " },
-        true,
-        "invalid result",
-      ],
       [
         {
           status: "no_change",

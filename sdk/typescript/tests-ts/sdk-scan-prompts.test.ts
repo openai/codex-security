@@ -1,4 +1,4 @@
-import { captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
@@ -81,25 +81,23 @@ test("rerun compares current instructions and knowledge with the SDK registratio
     scanPrompt: "Original instructions.",
     knowledgeBasePaths: [document],
   });
-  const missing = captureCli(main, "stderr");
-  expect(await missing.run(args, deps)).toBe(2);
-  expect(missing.text()).toContain("additional instructions");
+  const { stderr: missing } = await expectCliExit(2, args, deps);
+  expect(missing).toContain("additional instructions");
   expect(onTurn).not.toHaveBeenCalled();
 
   const flags = [...args, "--scan-prompt-file", prompt];
-  const same = captureCli(main, "stderr");
-  expect(await same.run(flags, deps), same.text()).toBe(0);
-  expect(same.text()).toContain("Starting a new scan");
-  expect(same.text()).not.toContain("Changed inputs:");
+  const { stderr: same } = await expectCliExit(0, flags, deps);
+  expect(same).toContain("Starting a new scan");
+  expect(same).not.toContain("Changed inputs:");
   expect(onTurn).toHaveBeenCalledTimes(1);
 
   await writeFile(selectedDocument, "Current architecture.");
   await writeFile(prompt, "Current instructions.");
-  const changed = captureCli(main, "stderr");
-  expect(
-    await changed.run([...flags, "--validation-prompt-file", prompt], deps),
-    changed.text(),
-  ).toBe(0);
+  const { stderr: changed } = await expectCliExit(
+    0,
+    [...flags, "--validation-prompt-file", prompt],
+    deps,
+  );
   expect(onTurn.mock.calls.at(-1)?.[1]).toMatchObject({
     parentScanId: scanId,
     scanPrompt: "Current instructions.",
@@ -108,7 +106,7 @@ test("rerun compares current instructions and knowledge with the SDK registratio
       documents: { "0-architecture.md.txt": "Current architecture." },
     },
   });
-  expect(changed.text()).toContain(
+  expect(changed).toContain(
     "Changed inputs: scan instructions, knowledge base",
   );
 });

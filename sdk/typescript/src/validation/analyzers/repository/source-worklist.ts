@@ -6,6 +6,8 @@ import type { JsonObject, JsonValue } from "../../../config.js";
 import {
   dependencySourceNoteQuerySchema,
   dependencySourceNoteSchema,
+  queryDependencySourceNotes,
+  recordSourceNote,
 } from "../../evidence.js";
 import { isRecord } from "../../../record.js";
 
@@ -196,6 +198,7 @@ function partitionSummary(partition: Partition) {
  * files. Reviewed call evidence and the coordinator's plan live elsewhere.
  */
 export function createDependencySourceWorkTools(
+  options: Parameters<typeof recordSourceNote>[0],
   journal?: (
     apply: (args: SourceWorkMutation) => JsonObject,
     input?: SourceWorkMutation,
@@ -437,14 +440,11 @@ export function createDependencySourceWorkTools(
       return journal ? journal(update, input) : update(input);
     },
   };
-  function withGraphTools(
-    tools: Tool[],
-    readOnly: boolean,
-    notes: {
-      query(input: unknown): unknown;
-      update(input: unknown): unknown;
-    },
-  ): Tool[] {
+  const notes = {
+    query: (raw: unknown) => queryDependencySourceNotes(options.store, raw),
+    update: (raw: unknown) => recordSourceNote(options, raw),
+  };
+  function withGraphTools(tools: Tool[], readOnly: boolean): Tool[] {
     function graphTool(action: keyof typeof graphActions, base?: Tool): Tool {
       const { name, description, fields } = graphActions[action];
       const { properties } = z.toJSONSchema(z.strictObject(fields).partial());

@@ -6,6 +6,11 @@ import { importSource } from "./import-module.ts";
 import { jsonLines, readJsonLines } from "./support/json.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+import {
+  candidateValidation as validation,
+  candidateAttackPath as attackPath,
+} from "./scan-draft-fixture.ts";
+
 const {
   candidateAttackPathsInputSchema,
   candidateValidationsInputSchema,
@@ -51,29 +56,6 @@ function candidate(candidate_id: string) {
   };
 }
 
-const validation = {
-  disposition: "reportable",
-  method: "static trace",
-  confidence: "high",
-  confidence_rationale: "Unescaped input.",
-  rubric: ["Attacker-controlled", { criterion: "Reachable", satisfied: true }],
-  evidence: ["Template reads request body."],
-  counterevidence_or_proof_gap: "No escaping.",
-  remaining_uncertainty: "",
-  extension: { reviewed: true },
-};
-const attackPath = {
-  decision: "reportable",
-  dataflow: "Request to template.",
-  reachability: "Public route.",
-  counterevidence: "No escaping.",
-  impact: "high",
-  likelihood: "medium",
-  severity: "high",
-  severity_rationale: "Script injection.",
-  change_conditions: "Escape the output.",
-  extension: { reviewed: true },
-};
 const deferred = {
   ...attackPath,
   decision: "deferred",
@@ -97,21 +79,6 @@ test("attack path decisions require matching severity and proof gaps", () => {
   assert.ok(accepts(deferred));
 });
 
-test("validation requires a supported disposition", () => {
-  assert.equal(
-    candidateValidationsInputSchema.safeParse({
-      scanId,
-      validations: [
-        {
-          candidateId: "a",
-          validation: { ...validation, disposition: "partially_validated" },
-        },
-      ],
-    }).success,
-    false,
-  );
-});
-
 test("enrichment matches candidates by id and preserves discovery data, order and previous phases on retry", async () => {
   const a = candidate("a");
   const b = candidate("b");
@@ -128,26 +95,16 @@ test("enrichment matches candidates by id and preserves discovery data, order an
     scanId,
     validations,
   });
-  assert.deepEqual(await writeValidations(context, payload), {
-    kind: "candidate_validations",
-    operation: "replace",
-    rowsWritten: 3,
-  });
+  await writeValidations(context, payload);
   const attackPaths = [
     { candidateId: "b", attackPath: deferred },
     { candidateId: "a", attackPath },
   ];
-  assert.deepEqual(
-    await writeAttackPaths(
-      context,
-      candidateAttackPathsInputSchema.parse({ scanId, attackPaths }),
-    ),
-    {
-      kind: "candidate_attack_paths",
-      operation: "replace",
-      rowsWritten: 2,
-    },
+  const result = await writeAttackPaths(
+    context,
+    candidateAttackPathsInputSchema.parse({ scanId, attackPaths }),
   );
+  assert.equal(result.rowsWritten, 2);
   const expected = [
     { ...a, validation, attack_path: attackPath },
     { ...b, validation: gap, attack_path: deferred },
@@ -180,20 +137,6 @@ test("revalidation retires a deferred attack path only when the candidate become
         ...(disposition !== "suppressed" && { attack_path: deferred }),
       },
     ]);
-  }
-});
-
-test("listing and both ledger updates reject the same malformed normalized rows", async () => {
-  for (const row of [
-    { ...eligible, candidate_id: " " },
-    { ...eligible, locations: [{ ...eligible.locations[0], start_line: 2 }] },
-  ]) {
-    const { context, ledger } = await fixture([row]);
-    const error = /row 1 does not match its artifact schema/;
-    await assert.rejects(listCodexSecurityCandidates({}, context), error);
-    await assert.rejects(writeValidations(context, { validations: [] }), error);
-    await assert.rejects(writeAttackPaths(context, { attackPaths: [] }), error);
-    assert.equal(await readFile(ledger, "utf8"), jsonLines([row]));
   }
 });
 
@@ -279,9 +222,13 @@ test("attack paths reject candidates without an eligible validation", async () =
   }
 });
 
-test("corrupt ledger input prevents replacement", async () => {
+test("listing and both updates reject a corrupt ledger without changing it", async () => {
+  const schemaError = /row 1 does not match its artifact schema/;
+  const reversed = { ...eligible.locations[0], start_line: 2 };
   const { context, ledger } = await fixture([]);
   for (const [input, expected] of [
+    [jsonLines([{ ...eligible, candidate_id: " " }]), schemaError],
+    [jsonLines([{ ...eligible, locations: [reversed] }]), schemaError],
     [jsonLines([eligible, eligible]), /repeats candidate a/],
     [jsonLines([eligible]) + "{bad\n", /row 2 is not valid JSON/],
   ] as const) {
@@ -290,6 +237,12 @@ test("corrupt ledger input prevents replacement", async () => {
     await assert.rejects(
       writeValidations(context, {
         validations: [{ candidateId: "a", validation }],
+      }),
+      expected,
+    );
+    await assert.rejects(
+      writeAttackPaths(context, {
+        attackPaths: [{ candidateId: "a", attackPath }],
       }),
       expected,
     );

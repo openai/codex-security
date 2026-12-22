@@ -9,11 +9,9 @@ import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { answer, preparePackage } from "./support/dependency-cli-fixture.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("validation-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "validation-config-");
 
 test("package lookup requires a commit even when no advisories match", async () => {
   const repo = await temporaryDirectory();

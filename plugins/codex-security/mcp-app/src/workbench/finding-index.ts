@@ -11,10 +11,15 @@ import {
   readHistory,
   requireSupportedHistory,
 } from "./database";
-import { findingGroups, indexedScans } from "./finding-groups";
+import {
+  findingGroups,
+  indexedScans,
+  openFindingCount,
+} from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
 import {
   registerScanTime,
+  repositoryScanColumns,
   scanStartKey,
   scanSummary,
   scanSummaryColumns,
@@ -237,11 +242,14 @@ type Repository = {
 
 function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   registerScanTime(database, decoder);
+  // SQLite converts JSON arguments to UTF-8, replacing malformed UTF-16.
+  // Keep the per-column decoder for databases using either UTF-16 encoding.
+  const packed = decoder.encoding === "utf-8";
   const rows = database.prepare(`
     SELECT CAST(targets.id AS BLOB) AS repository_id,
       CAST(targets.display_name AS BLOB) AS display_name,
       CAST(targets.current_path AS BLOB) AS current_path,
-      scans.completion_sequence, ${scanSummaryColumns}
+      scans.completion_sequence, ${packed ? repositoryScanColumns : scanSummaryColumns}
     FROM security_targets targets
     LEFT JOIN scans ON scans.target_id=targets.id AND scans.id IN (SELECT scan_id FROM scan_progress)
     LEFT JOIN scan_progress progress ON progress.scan_id=scans.id
@@ -268,6 +276,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
       const name = folderName(repository.targetPath);
       names.set(name, (names.get(name) ?? 0) + 1);
     }
+    if (packed) Object.assign(row, JSON.parse(String(row.scan_text)));
     if (row.id === null) continue;
     // Validate stored metadata even when this scan will not be displayed.
     const summary = scanSummary(row);
@@ -336,10 +345,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
       const generation = JSON.stringify(scope.values);
       let count = counts.get(generation);
       if (count === undefined) {
-        const index = findingGroups(database, scope);
-        count = 0;
-        for (const group of index.groups.values())
-          if (index.status(group) === "open") count++;
+        count = openFindingCount(database, scope);
         counts.set(generation, count);
       }
       repository.openFindingsCount = count;

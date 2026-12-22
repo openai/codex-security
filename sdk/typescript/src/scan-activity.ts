@@ -36,102 +36,77 @@ export function scanActivitiesFromEvent(
   repository: string,
   sameDirectory?: SameDirectory,
 ): ScanActivity[] {
-  const activity = scanActivityFromEvent(event, repository, sameDirectory);
-  if (activity === null) return [];
+  const eventType = event["type"];
+  if (
+    eventType !== "item.started" &&
+    eventType !== "item.updated" &&
+    eventType !== "item.completed"
+  )
+    return [];
 
   const item = event["item"];
-  if (
-    activity.kind !== "reasoning" ||
-    !isRecord(item) ||
-    typeof item["text"] !== "string"
-  ) {
-    return [activity];
-  }
-
-  const heading = /\*\*([^*\r\n]+)\*\*/gu;
-  const summaries = Array.from(item["text"].matchAll(heading));
-  if (
-    summaries.length < 2 ||
-    item["text"].replaceAll(heading, "").trim() !== ""
-  ) {
-    return [activity];
-  }
-
-  return summaries.map((summary, index) => ({
-    ...activity,
-    id: index === 0 ? activity.id : `${activity.id}:${index}`,
-    description: summary[1]!.trim(),
-  }));
-}
-
-export function scanActivityFromEvent(
-  event: Readonly<Record<string, unknown>>,
-  repository: string,
-  sameDirectory?: SameDirectory,
-): ScanActivity | null {
-  if (
-    (event["type"] !== "item.started" &&
-      event["type"] !== "item.updated" &&
-      event["type"] !== "item.completed") ||
-    !isRecord(event["item"])
-  ) {
-    return null;
-  }
-
-  const item = event["item"];
-  if (typeof item["id"] !== "string") return null;
+  if (!isRecord(item)) return [];
+  const id = item["id"];
+  if (typeof id !== "string") return [];
 
   const status: ScanActivityStatus =
     item["status"] === "failed"
       ? "failed"
-      : event["type"] === "item.completed"
+      : eventType === "item.completed"
         ? "completed"
         : "running";
 
   const command = item["command"];
-  if (item["type"] === "command_execution" && isCommand(command)) {
-    return {
-      id: item["id"],
-      kind: "command",
-      status,
-      ...commandDetails(command, repository, item["shell"], sameDirectory),
-    };
+  const type = item["type"];
+  if (type === "command_execution" && isCommand(command)) {
+    const details = commandDetails(
+      command,
+      repository,
+      item["shell"],
+      sameDirectory,
+    );
+    return [{ id, kind: "command", status, ...details }];
   }
 
-  if (item["type"] === "mcp_tool_call" && typeof item["tool"] === "string") {
-    const arguments_ = isRecord(item["arguments"]) ? item["arguments"] : {};
+  if (type === "mcp_tool_call") {
+    const tool = item["tool"];
+    if (typeof tool !== "string") return [];
+    const input = item["arguments"];
+    const arguments_ = isRecord(input) ? input : {};
     const value = arguments_["cmd"] ?? arguments_["command"];
     const details =
-      item["tool"] === "exec" && isCommand(value)
+      tool === "exec" && isCommand(value)
         ? commandDetails(
             value,
             repository,
             arguments_["shell"] ?? item["shell"],
             sameDirectory,
           )
-        : toolDetails(
-            item["tool"],
-            arguments_,
-            item["arguments"],
-            repository,
-            sameDirectory,
-          );
-    return { id: item["id"], kind: "tool", status, ...details };
+        : toolDetails(tool, arguments_, input, repository, sameDirectory);
+    return [{ id, kind: "tool", status, ...details }];
   }
 
-  if (
-    (item["type"] === "reasoning" || item["type"] === "agent_message") &&
-    typeof item["text"] === "string"
-  ) {
-    return proseActivity(
-      item["id"],
-      item["type"] === "reasoning" ? "reasoning" : "message",
-      status,
-      item["text"],
-    );
-  }
+  if (type !== "reasoning" && type !== "agent_message") return [];
+  const text = item["text"];
+  if (typeof text !== "string") return [];
+  const activity = proseActivity(
+    id,
+    type === "reasoning" ? "reasoning" : "message",
+    status,
+    text,
+  );
+  if (!activity) return [];
+  if (type !== "reasoning") return [activity];
 
-  return null;
+  const heading = /\*\*([^*\r\n]+)\*\*/gu;
+  const summaries = Array.from(text.matchAll(heading));
+  if (summaries.length < 2 || text.replaceAll(heading, "").trim() !== "")
+    return [activity];
+  return summaries.map((summary, index) => ({
+    ...activity,
+    id: index === 0 ? id : `${id}:${index}`,
+    description: summary[1]!.trim(),
+  }));
 }
 
 function isCommand(value: unknown): value is string | string[] {

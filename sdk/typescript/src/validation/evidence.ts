@@ -274,7 +274,7 @@ export async function recordSourceNote(
     sources: [...sources.values()],
   };
   const id = "note:" + dependencyRecordHash(value);
-  store.recordClaim(id, value);
+  store.write(signal, () => store.recordClaim(id, value));
   return {
     note: {
       id,

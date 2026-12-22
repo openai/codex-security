@@ -2,12 +2,9 @@ import { join } from "node:path";
 import type { CodexOptions, TurnOptions } from "@openai/codex-sdk";
 import { expect } from "bun:test";
 import type { ScanOptions } from "../../src/api.js";
+import { prepareScanDirectories } from "./temporary-directories.js";
 import { TestClient } from "./api-client.js";
-import {
-  completedEvents,
-  prepareScanDirectories,
-  scanRuntimeDependencies,
-} from "./api-events.js";
+import { completedEvents, scanRuntimeDependencies } from "./api-events.js";
 
 export async function prepareScanCaller(root: string) {
   const {
