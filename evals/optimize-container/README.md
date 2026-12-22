@@ -69,6 +69,8 @@ A `stable` result means all tested releases made the same decision. A `changed` 
 
 Each plan runs the real CLI, including baseline checks. Budget for those repeated tests. Compare `updateBytes` for an app or deployment, and `fleet.updateBytes` when using host counts. Optional gzip estimates are separate. These runs model alternative next releases with the previous version cached. They do not simulate consecutive upgrades, apply release weights or change CLI ranking.
 
+A stable choice can still have a narrow margin. Check `savings.pairSavedBytes` in the CLI report for a single service with default placement. If the pair saves 2,186 bytes, adding 2,187 unique bytes to the developer image alone makes it ineligible even if the app saves hundreds of megabytes. To test placement, repeat the full comparison in separate directories with `"hosts": {"shared": 1}` and `"hosts": {"app": 1, "dev": 1}`. Keep the same host counts across all releases within each comparison. Check the fleet savings and migration costs before choosing a layout.
+
 ## One agent proposes a layout
 
 This optional experiment tests an original proposal with the same CLI used for the quick checks. A single Codex session receives the current skill, the source Dockerfile, a file inventory and the program. It chooses which files to copy into app and dev and how to group them into layers. The evaluator supplies the instructions, base, user, entrypoint, probes, update and final plan. No model scores the result.
