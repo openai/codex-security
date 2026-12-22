@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
-test("npm uses resolved packages, including nested installs and aliases", () => {
+test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   const lock = JSON.stringify({
-    lockfileVersion: 2,
+    lockfileVersion: version,
     packages: {
       "": { name: "app", version: "1.0.0" },
       "packages/local": { name: "local", version: "1.0.0" },
@@ -13,6 +13,12 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
         name: "codec",
         version: "1.2.3",
         resolved: "https://registry.npmjs.org/codec/-/codec-1.2.3.tgz",
+        bundleDependencies: ["packed"],
+      },
+      // The parent ships these bytes. The declared version is still an advisory lead.
+      "node_modules/alias/node_modules/packed": {
+        version: "1.0.0",
+        inBundle: true,
       },
       "node_modules/a/node_modules/codec": { version: "1.2.3" },
       "packages/app/node_modules/@lib/codec": { version: "2.0.0-beta.1" },
@@ -23,28 +29,33 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
       "node_modules/range": { version: "^1.2.3" },
     },
-    dependencies: { alias: { version: "1.2.3" } },
+    dependencies: version === 2 ? { alias: { version: "1.2.3" } } : undefined,
   });
   expect(lockfileParser("web/package-lock.json")!(lock)).toEqual([
     { ecosystem: "npm", name: "codec", version: "1.2.3" },
+    { ecosystem: "npm", name: "packed", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
   ]);
 });
 
-test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", () => {
+test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
     dependencies: {
       app: {
-        version: "1.0.0",
+        version: "2.0.0",
         requires: { other: "3.0.0" },
-        dependencies: { alias: { version: "npm:@lib/codec@2.0.0" } },
+        dependencies: {
+          alias: { version: "npm:@lib/codec@2.0.0" },
+          packed: { version: "1.0.0", bundled: true },
+        },
       },
     },
   });
   expect(lockfileParser("npm-shrinkwrap.json")!(lock)).toEqual([
-    { ecosystem: "npm", name: "app", version: "1.0.0" },
+    { ecosystem: "npm", name: "app", version: "2.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
+    { ecosystem: "npm", name: "packed", version: "1.0.0" },
   ]);
 });
 
