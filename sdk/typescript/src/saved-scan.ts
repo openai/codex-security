@@ -1,7 +1,7 @@
-import { workbenchArgs } from "./workbench-arguments.js";
+import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
@@ -64,6 +64,28 @@ export async function latestCompletedScanId(
   return latest["scanId"];
 }
 
+// Only user selectors may be prefixes. IDs returned by a previous lookup are exact.
+export function requireSelectedScan(
+  requested: string,
+  returned: string,
+  allowLookup: boolean,
+) {
+  if (requested && requested === returned) return;
+  if (allowLookup) {
+    const uuid = scanUuid(requested, "lookup");
+    if (
+      uuid
+        ? returned === uuid
+        : [...requested].length >= 8 &&
+          returned.startsWith(requested.toLowerCase())
+    )
+      return;
+  }
+  throw new CodexSecurityError(
+    "The workbench returned a different scan than requested.",
+  );
+}
+
 export async function resolveCompletedScan(
   scanId: string,
   dependencies: SavedScanDependencies,
@@ -96,4 +118,26 @@ export async function resolveCompletedScan(
     );
   }
   return { ...scan, scanId, scanDir };
+}
+
+export function requireResumeContext(
+  saved: JsonObject,
+  requested: string,
+  directory?: string,
+) {
+  const { scanId, scanDir } = saved;
+  if (
+    typeof scanId !== "string" ||
+    typeof scanDir !== "string" ||
+    !isAbsolute(scanDir)
+  )
+    throw new CodexSecurityError(
+      "The workbench returned invalid scan resume context.",
+    );
+  requireSelectedScan(requested, scanId, directory === undefined);
+  if (directory !== undefined && resolve(scanDir) !== directory)
+    throw new CodexSecurityError(
+      "The workbench returned a different scan directory than requested.",
+    );
+  return { scanId, scanDir };
 }

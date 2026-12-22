@@ -159,6 +159,8 @@ import {
   initialCredentialsAvailable,
   scanCodexHome,
   findingPages,
+  readFindingPage,
+  type FindingQuery,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
@@ -281,9 +283,11 @@ import {
 } from "./classify-scan-severity.js";
 import {
   latestCompletedScanId,
+  requireSelectedScan,
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScanDependencies,
+  requireResumeContext,
 } from "./saved-scan.js";
 import {
   publishFindingsCsvToCloud,
@@ -3723,8 +3727,9 @@ export async function main(
           offset !== undefined ||
           limit !== undefined
         ) {
-          const response = await dependencies.runWorkbench(
-            workbenchArgs(scan ? "list-findings" : "list-global-findings", {
+          const result = await readFindingPage(
+            dependencies.runWorkbench,
+            {
               scanId: scan,
               repository: requestedRepository,
               query,
@@ -3732,18 +3737,14 @@ export async function main(
               status: status ?? (scan ? undefined : "open"),
               offset,
               limit,
-            }),
+            },
+            true,
           );
-          const page = scan ? response["findingsPage"] : response;
-          if (
-            !isJsonObject(page) ||
-            !Array.isArray(page["findings"]) ||
-            page["projectionAvailable"] === false
-          )
+          if (!result)
             throw new CodexSecurityError("Saved findings are unavailable.");
           return presentHistory(
             {
-              ...page,
+              ...result.page,
               ...(requestedRepository
                 ? { repository: requestedRepository }
                 : {}),
@@ -3973,10 +3974,10 @@ export async function main(
             if (fullOutput && scan["findingsTruncated"]) {
               scan["findings"] = await Array.fromAsync(
                 workbenchFindings(
-                  workbenchArgs("list-findings", {
+                  {
                     scanId: scan.scanId,
                     limit: z.number().optional().parse(scan["findingCount"]),
-                  }),
+                  },
                   dependencies,
                 ),
               );
@@ -4073,14 +4074,7 @@ export async function main(
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-cli-scan-resume", { scanId: args.scanId }),
           );
-          if (
-            typeof saved["scanId"] !== "string" ||
-            typeof saved["scanDir"] !== "string"
-          ) {
-            throw new CodexSecurityError(
-              "The workbench returned invalid scan resume context.",
-            );
-          }
+          const { scanId, scanDir } = requireResumeContext(saved, args.scanId);
           const directory = dependencies.currentDirectory();
           const { scanInputs, ...replay } =
             await prepareScanArgumentsFromRecipe(
@@ -4090,10 +4084,10 @@ export async function main(
               dependencies.environment,
               options,
             );
-          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          const outputDir = resolveCliPath(directory, scanDir);
           scanArguments = {
             ...replay,
-            resumeScanId: saved["scanId"],
+            resumeScanId: scanId,
             outputDir,
             knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
               ? await restoreScanKnowledge(
@@ -4175,6 +4169,8 @@ export async function main(
             throw new CodexSecurityError(
               "The workbench returned invalid scan rerun context.",
             );
+          if (parentScanId !== undefined)
+            requireSelectedScan(scanId, parentScanId, localScan === undefined);
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -7603,6 +7599,7 @@ export async function main(
                       );
                       return undefined;
                     }
+                    requireResumeContext(saved, scan.scanId, scanDir);
                     const session =
                       typeof saved["threadId"] === "string"
                         ? await findScanSession(
@@ -10619,12 +10616,13 @@ const scoredOccurrence = z
   });
 
 async function* workbenchFindings(
-  arguments_: readonly string[],
+  query: FindingQuery,
   dependencies: CliDependencies,
 ) {
   for await (const page of findingPages(
     dependencies.runWorkbench,
-    arguments_,
+    query,
+    false,
   )) {
     if (!page) throw new CodexSecurityError("Could not read saved findings.");
     yield* page;
@@ -10670,7 +10668,7 @@ async function selectSavedOccurrences(
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
     for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
-      ["list-global-findings", "--status", "open"],
+      { status: "open" },
       dependencies,
     )) {
       for (const id of [occurrenceId, findingId])
@@ -10717,10 +10715,7 @@ async function selectSavedOccurrences(
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
     rows = await Array.fromAsync(
-      workbenchFindings(
-        ["list-findings", "--scan-id", scan.scanId],
-        dependencies,
-      ),
+      workbenchFindings({ scanId: scan.scanId }, dependencies),
     );
     // Recovery can replace a failed scan between pages. An empty selection
     // skips the artifact digest check below, so verify the seal before filtering.

@@ -3,6 +3,7 @@ import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
+import { requireSelectedScan } from "./saved-scan.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
 import {
@@ -6235,34 +6236,68 @@ export class CodexSecurity {
 
 type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
 
+export type FindingQuery = {
+  scanId?: string;
+  repository?: string;
+  targetId?: string;
+  query?: string;
+  severity?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+};
+
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
+export async function readFindingPage(
+  workbench: FindingReader,
+  query: FindingQuery,
+  lookup: boolean,
+) {
+  const { scanId, offset = 0 } = query;
+  const response = await workbench(
+    workbenchArgs(
+      scanId === undefined ? "list-global-findings" : "list-findings",
+      query,
+    ),
+  );
+  const page = scanId === undefined ? response : response["findingsPage"];
+  if (!isRecord(page) || page["projectionAvailable"] === false) return;
+  const { findings, nextOffset: next } = page;
+  if (
+    !Array.isArray(findings) ||
+    !findings.every((row): row is JsonObject => isRecord(row))
+  )
+    return;
+  let selected: string | undefined;
+  if (scanId !== undefined) {
+    if (typeof page["scanId"] !== "string")
+      throw new CodexSecurityError(
+        "Saved findings returned an invalid scan ID.",
+      );
+    selected = page["scanId"];
+    requireSelectedScan(scanId, selected, lookup);
+  }
+  if (
+    (page["offset"] !== undefined && page["offset"] !== offset) ||
+    (next != null && (!safeInteger(next) || next <= offset))
+  )
+    throw new CodexSecurityError(
+      "Saved findings returned an invalid page offset.",
+    );
+  return { page, findings, next, selected };
+}
+
 export async function* findingPages(
   workbench: FindingReader,
-  args: readonly string[],
+  query: FindingQuery,
+  lookup = true,
 ): AsyncGenerator<JsonObject[] | undefined> {
-  let offset = 0;
   while (true) {
-    const response = await workbench(
-      offset ? [...args, "--offset", String(offset)] : args,
-    );
-    const value = response["findingsPage"] ?? response;
-    const page: JsonObject = isRecord(value) ? value : {};
-    const { findings, nextOffset: next, projectionAvailable } = page;
-    if (
-      projectionAvailable === false ||
-      !Array.isArray(findings) ||
-      !findings.every((row): row is JsonObject => isRecord(row))
-    ) {
-      yield undefined;
-      return;
-    }
-    if (next != null && (!safeInteger(next) || next <= offset))
-      throw new CodexSecurityError(
-        "Saved findings returned an invalid page offset.",
-      );
-    yield findings;
-    if (next == null) return;
-    offset = next;
+    const result = await readFindingPage(workbench, query, lookup);
+    yield result?.findings;
+    if (result?.next == null) return;
+    query = { ...query, scanId: result.selected, offset: result.next };
+    lookup = false;
   }
 }
 
@@ -6272,13 +6307,11 @@ export async function listRepositoryFindings(
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
   const findings: JsonObject[] = [];
-  const selector =
-    typeof target === "string"
-      ? ["--target-id", target]
-      : ["--repository", target.repository];
-  const args = ["list-global-findings", ...selector];
-  if (status === "open") args.push("--status", "open");
-  for await (const page of findingPages(workbench, args)) {
+  const selector = typeof target === "string" ? { targetId: target } : target;
+  for await (const page of findingPages(workbench, {
+    ...selector,
+    status: status === "open" ? status : undefined,
+  })) {
     if (!page) return undefined;
     findings.push(...page);
   }

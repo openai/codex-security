@@ -2721,13 +2721,20 @@ describe("scan and patch workflow", () => {
             if (!args.includes("--offset"))
               return {
                 findingsPage: {
+                  scanId: "scan-1",
                   findings: [{ occurrenceId: "occ_1" }],
                   nextOffset: 1,
                 },
               };
             // Recovery removed the first row. The requested row is now at offset zero.
             recovered = true;
-            return { findingsPage: { findings: [], nextOffset: null } };
+            return {
+              findingsPage: {
+                scanId: "scan-1",
+                findings: [],
+                nextOffset: null,
+              },
+            };
           },
         },
       );
@@ -2750,7 +2757,7 @@ describe("scan and patch workflow", () => {
         return runWorkflow(args, {
           onWorkbench: ([name]): JsonObject =>
             name === "list-findings"
-              ? { findingsPage: { findings } }
+              ? { findingsPage: { scanId: "scan-1", findings } }
               : { scan },
         });
       };
@@ -2793,6 +2800,7 @@ describe("scan and patch workflow", () => {
         if (args[0] === "list-findings")
           return {
             findingsPage: {
+              scanId: "scan-1",
               findings: result.findings.findings as unknown as JsonObject[],
               nextOffset: null,
             },
@@ -2941,6 +2949,7 @@ describe("scan and patch workflow", () => {
                 : rows;
               return {
                 findingsPage: {
+                  scanId: "scan-complete",
                   findings: visible.slice(offset, offset + 2),
                   nextOffset: offset + 2 < visible.length ? offset + 2 : null,
                 },
