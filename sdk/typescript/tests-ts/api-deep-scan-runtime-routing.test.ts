@@ -1,4 +1,4 @@
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import type { CodexOptions } from "@openai/codex-sdk";
@@ -8,8 +8,10 @@ import {
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
 } from "../src/deep-scan.js";
+import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
+import { git } from "./git-fixture.js";
 import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -313,20 +315,26 @@ test.skipIf(process.platform === "win32")(
     await Promise.all(
       [source, bin, tools].map((path) => mkdir(path, { recursive: true })),
     );
+    git(source, "init", "-q");
+    const objects = join(home, "objects");
+    const entry = join(source, ".git", "objects");
+    await rename(entry, objects);
+    await symlink(objects, entry);
     const marker = join(home, "source-shell-ran");
     await writeFile(
-      join(source, "sh"),
+      join(objects, "sh"),
       '#!/bin/sh\n: > "$SHELL_MARKER"\nexec /bin/sh "$@"\n',
       { mode: 0o700 },
     );
-    await symlink(join(source, "sh"), join(tools, "sh"));
+    await symlink(join(objects, "sh"), join(tools, "sh"));
     const command = join(bin, "codex");
     await writeFile(
       command,
       '#!/usr/bin/env sh\ncase "$*" in *--help*) printf "  --cd <PATH>\\n" ;; *) exit 43 ;; esac\n',
       { mode: 0o700 },
     );
-    await withProtectedExecutableRoots([source], async () => {
+    const roots = await localFetchProtectionRoots(source);
+    await withProtectedExecutableRoots(roots, async () => {
       await expect(
         readDeepScanParentConfig({
           codexOptions: {

@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
@@ -16,10 +17,69 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("quota pauses show the reason and how to resume in the owning thread", () => {
+    const paused = {
+      ...scan,
+      mode: "deep",
+      progress: {
+        status: "running",
+        resumeAvailable: true,
+        resumeGeneration: 2,
+        pauseReason: "usage_limit",
+      },
+    };
+    const details = show(paused);
+    const history = renderScanHistory({ scans: [paused] }, "list", plain);
+    for (const output of [details, history]) {
+      expect(output).toContain("PAUSED");
+      expect(output).toContain("Usage limit");
+      expect(output).not.toContain("RUNNING");
+    }
+    expect(details).toMatch(/owning\s+thread/);
+    expect(details).toContain("deadline");
+    expect(show({ ...paused, progress: { status: "running" } })).toContain(
+      "RUNNING",
+    );
+  });
+
   test("rejects the wrong history reply before rendering an empty page", () => {
     expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
       "findings",
     );
+  });
+
+  test("uses the UTC day of a compact timestamp for linked findings", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "earlier" }],
+      knownSince: "20260616T015959.999999+0200",
+    };
+    expect(show({ findings: [entry] })).toContain("Known since Jun 15, 2026");
+  });
+
+  test("keeps saved activity timestamps intact at the 24-hour cutoff", () => {
+    const running = {
+      ...scan,
+      progress: { status: "running" },
+      startedAt: "20260720T120000Z",
+      findingCount: 0,
+      recipeAvailable: true,
+      handoffStatus: "delivered",
+      continuationThreadId: "saved",
+    };
+    const list = (updatedAt: string) =>
+      renderScanHistory({ scans: [{ ...running, updatedAt }] }, "list", {
+        ...plain,
+        now: Date.parse("2026-07-24T12:00:00.000Z"),
+      });
+    const older = "20260723T105959.999999-0100";
+    const inactive = list(older);
+    expect(inactive).toContain(`Last activity: ${older}\n`);
+    expect(inactive).toContain(`scans resume ${scan.scanId}`);
+    expect(inactive).toMatch(/20260720\s/);
+    expect(list("20260723T140000.000001+0200")).not.toContain("Last activity:");
+    expect(list("2026-07-23T12:00:00.000001Z")).not.toContain("Last activity:");
   });
 
   test("incomplete historical evidence still shows the finding", () => {
@@ -346,7 +406,12 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       sourceFileCountEstimated: true,
       coverage: {
@@ -399,6 +464,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3 (recorded paths only)",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -427,12 +493,30 @@ describe("scan history renderer", () => {
     expect(text).toContain("COMPLETE");
     expect(text).toContain("WARNING  HEAD changed");
     expect(text).not.toContain("ERROR");
-    expect(
-      show({
-        failureMessage: "Checkout disappeared",
-        progress: { status: "failed" },
-      }),
-    ).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    const failed = show({
+      failureMessage: "Checkout disappeared",
+      progress: {
+        status: "failed",
+        phase: "threat_model",
+        coverage: {
+          filesTotal: 3,
+          filesReviewed: 0,
+          closedRows: 0,
+          worklistRows: 0,
+        },
+        lastObservedPhase: {
+          phase: "discovery",
+          observedAt: "2026-01-02T12:01:00Z",
+        },
+      },
+    });
+    expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).not.toContain("FILES REVIEWED");
+    expect(failed).toContain("3 files");
+    expect(failed).toContain(
+      "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
+    );
   });
 
   test("uses independent counts and singular nouns in match-all output", () => {
@@ -507,4 +591,22 @@ describe("scan history renderer", () => {
       /RELATED SCAN 87654321\s+↳ Reader\s+Independent fixes/,
     );
   });
+});
+
+test("narrow history wraps wide names but keeps scan IDs copyable", () => {
+  const scans = [
+    {
+      ...scan,
+      targetPath: "界".repeat(100),
+      findingCount: 5,
+      startedAt: "2026-07-24",
+    },
+  ];
+  for (const columns of [24, 32, 37, 40]) {
+    const list = renderScanHistory({ scans }, "list", { columns });
+    expect(list).toContain(scan.scanId);
+    for (const line of list.split("\n"))
+      if (line !== scan.scanId)
+        expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+  }
 });

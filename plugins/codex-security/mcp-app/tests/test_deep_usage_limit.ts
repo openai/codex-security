@@ -232,6 +232,46 @@ test("SDK-owned scans remain terminal on quota exhaustion", async (t) => {
   assert.equal(final.resumeAvailable, undefined);
 });
 
+test(
+  "terminal recovery finds the matching inventory behind a newer result",
+  gitTest,
+  async (t) => {
+    const f = await createRepositoryHistory(t);
+    const path = join(f.targetPath, "fixture.py");
+    f.git("update-index", "--assume-unchanged", "fixture.py");
+    const start = () =>
+      deepScanCommand("begin-deep-scan", f.state, {
+        ...f.request,
+        workflowVersion: "deep-scan-mcp/v1",
+      });
+    // Both results are still awaiting acknowledgement and share a Git digest.
+    const finish = async (content: string, completedAt: string) => {
+      await writeFile(path, content);
+      const { deepScan, startDisposition } = await start();
+      assert.equal(startDisposition, "created");
+      const db = f.openDatabase();
+      db.prepare(
+        "UPDATE scans SET status='complete',completed_at=? WHERE id=?",
+      ).run(completedAt, deepScan.scanId);
+      db.prepare(
+        `UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason='capped',
+       manifest_path=?,completed_at=? WHERE scan_id=?`,
+      ).run(
+        join(deepScan.scanDir, "scan-manifest.json"),
+        completedAt,
+        deepScan.scanId,
+      );
+      return deepScan.scanId;
+    };
+    const first = await finish("first", "2026-01-01T00:00:00Z");
+    await finish("second", "2026-01-02T00:00:00Z");
+    await writeFile(path, "first");
+    const recovered = await start();
+    assert.equal(recovered.startDisposition, "joined");
+    assert.equal(recovered.deepScan.scanId, first);
+  },
+);
+
 for (const flag of ["assume-unchanged", "skip-worktree"]) {
   test(
     "quota resume verifies raw bytes hidden by git " + flag,

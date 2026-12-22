@@ -1,0 +1,441 @@
+import assert from "node:assert/strict";
+import { test } from "bun:test";
+import {
+  assessSavings,
+  layerCosts,
+  createLayerMeter,
+  selectPair,
+  parseHosts,
+  scoreSavings,
+} from "../bin/optimize-container/scripts/layers.mjs";
+
+function image(Id: string, Size: number, ...Layers: string[]) {
+  return { Id, Size, RootFS: { Layers } };
+}
+
+function histories(rows: Record<string, string>) {
+  return createLayerMeter(async (...args: string[]) => {
+    assert.ok(args.includes("--human=false"));
+    const row = rows[args.at(-1)!];
+    if (!row) throw new Error("history unavailable");
+    return row;
+  });
+}
+
+test("deduplicates only common parent chains and skips history metadata", async () => {
+  const source = image("source", 100, "base", "tools", "payload");
+  const app = image("app", 75, "base", "runtime", "payload");
+  const dev = image("dev", 80, "base", "runtime", "shell");
+  const measure = histories({
+    source: "0\n5\n45\n0\n50",
+    app: "5\n20\n0\n50",
+    dev: "10\n20\n50",
+  });
+  assert.deepEqual(await layerCosts(measure, source, app, dev), {
+    sourceAppSharedBytes: 50,
+    appIncrementalBytes: 25,
+    appDevSharedBytes: 70,
+    pairBytes: 85,
+    sourceLastNonemptyLayerBytes: 5,
+    appLastNonemptyLayerBytes: 5,
+    warnings: [],
+  });
+});
+
+test("flattening can increase update cost despite reducing gross size", async () => {
+  const source = image("source", 100, "base", "payload");
+  const app = image("flat", 97, "flattened", "empty");
+  const calls: string[] = [];
+  const measureLayers = createLayerMeter(async (...args: string[]) => {
+    calls.push(args.at(-1)!);
+    return args.at(-1) === "source" ? "60\n40" : "0\n0\n97";
+  });
+  const result = await layerCosts(measureLayers, source, app, app);
+  await measureLayers([source, app]);
+  assert.deepEqual(calls, ["source", "flat"]);
+  assert.equal(result.appIncrementalBytes, 97);
+  assert.equal(result.pairBytes, 97);
+  assert.equal(result.sourceLastNonemptyLayerBytes, 60);
+  assert.equal(result.appLastNonemptyLayerBytes, 97);
+  const savings = assessSavings(source.Size, {
+    savedBytes: 3,
+    layerCosts: result,
+  });
+  assert.equal(savings.afterOneUpdateSavedBytes, -34);
+  assert.equal(savings.pairSavedBytes, 3);
+  assert.match(savings.blockers.join(" "), /update/);
+});
+
+test("uses both histories to account for a shared zero-byte WORKDIR layer", async () => {
+  const first = image("first", 105, "runtime", "workdir", "notes");
+  const second = image("second", 107, "runtime", "workdir", "reviews");
+  const measure = histories({
+    first: "0\n5\n0\n0\n100",
+    second: "0\n7\n0\n0\n100",
+  });
+  const result = await layerCosts(measure, first, first, second);
+  assert.equal(result.appDevSharedBytes, 100);
+  assert.equal(result.pairBytes, 112);
+});
+
+test("ambiguous, unavailable or inconsistent history leaves estimates unknown", async () => {
+  const source = image("source", 10, "base", "empty", "a");
+  const app = image("app", 9, "base", "empty", "b");
+  const dev = image("dev", 11, "base", "empty", "c");
+  // The zero-byte filesystem layer could fall before or after the 9.
+  const measure = histories({ app: "0\n9\n0\n0", dev: "4\n0\n5" });
+  const result = await layerCosts(measure, source, app, dev);
+  assert.deepEqual((await measure([app])).warnings, []);
+  assert.equal(result.sourceLastNonemptyLayerBytes, null);
+  assert.equal(result.appLastNonemptyLayerBytes, 9);
+  assert.equal(result.appIncrementalBytes, null);
+  assert.equal(result.pairBytes, null);
+  assert.match(result.warnings.join("\n"), /history unavailable/);
+  assert.match(result.warnings.join("\n"), /inspected size/);
+  const savings = assessSavings(source.Size, {
+    savedBytes: 1,
+    layerCosts: result,
+  });
+  assert.equal(savings.minimumSavedBytes, null);
+  assert.equal(savings.blockers.length, 2);
+});
+
+test("a matching total cannot validate an impossible layer count", async () => {
+  const source = image("source", 100, "base", "payload");
+  const app = image("app", 80, "flat");
+  const measure = histories({ source: "100", app: "30\n50" });
+  const costs = await layerCosts(measure, source, app, app);
+  assert.equal(costs.pairBytes, 80);
+  assert.equal(costs.sourceLastNonemptyLayerBytes, null);
+  assert.equal(costs.appLastNonemptyLayerBytes, null);
+  assert.equal(costs.warnings.length, 2);
+});
+
+// The original is 100 bytes with a 10 byte update.
+function pair(
+  bytes: number,
+  pairBytes: number | null,
+  update: number | null,
+  incremental: number | null = bytes,
+) {
+  const layerCosts = {
+    pairBytes,
+    appIncrementalBytes: incremental,
+    sourceLastNonemptyLayerBytes: 10,
+    appLastNonemptyLayerBytes: update,
+  };
+  const savedBytes = 100 - bytes;
+  return {
+    bytes,
+    devBytes: 80,
+    compatible: true,
+    layerCosts,
+    savedBytes,
+    savings: assessSavings(100, { savedBytes, layerCosts }),
+  };
+}
+
+test("a compatible smaller app can still lose to keeping the original", () => {
+  for (const candidate of [
+    pair(80, 101, 5),
+    pair(80, 95, 31),
+    pair(80, null, 5),
+    pair(80, 95, null),
+    pair(100, 100, 5),
+    { ...pair(80, 90, 5), compatible: false },
+  ])
+    assert.equal(selectPair([candidate]), null);
+  // A smaller app that breaks even on both scenarios is still useful.
+  assert.ok(selectPair([pair(80, 100, 30)]));
+});
+
+function priced(bytes: number, joint: number, update: number) {
+  const savedBytes = 100_000 - bytes;
+  return {
+    compatible: true,
+    bytes,
+    savedBytes,
+    layerCosts: { appIncrementalBytes: bytes },
+    savings: scoreSavings(savedBytes, 100_000, joint, 10_000, update),
+  };
+}
+
+test("break near ties against the best eligible minimum, without drifting across candidates", () => {
+  const shared = priced(90_000, 90_000, 10_000);
+  const lean = priced(30_000, 91_024, 10_000);
+  const beyond = priced(20_000, 91_025, 10_000);
+  const broken = { ...priced(10_000, 10_000, 10_000), compatible: false };
+  for (const options of [
+    [broken, shared, lean, beyond],
+    [beyond, lean, shared, broken],
+    [lean, beyond, shared, broken],
+  ])
+    assert.equal(selectPair(options), lean);
+});
+
+test("both sharing and update size can independently reverse the app size ranking", () => {
+  const balanced = priced(80_000, 90_000, 20_000);
+  assert.equal(balanced.savings.minimumSavedBytes, 10_000);
+  for (const smaller of [
+    priced(70_000, 95_000, 10_000),
+    priced(70_000, 85_000, 35_000),
+  ]) {
+    assert.equal(selectPair([smaller]), smaller);
+    assert.equal(selectPair([smaller, balanced]), balanced);
+    assert.equal(selectPair([balanced, smaller]), balanced);
+  }
+});
+
+test("break ties with the other saving, cached migration cost, then image sizes and plan order", () => {
+  const first = pair(80, 90, 20, 5);
+  const better = pair(80, 90, 15, 10);
+  assert.equal(selectPair([first, better]), better);
+  assert.equal(selectPair([pair(80, 90, 20, 10), first]), first);
+  assert.equal(selectPair([pair(80, 90, 20, null), first]), first);
+  assert.equal(selectPair([first, pair(75, 90, 25, 5)]).bytes, 75);
+  assert.equal(selectPair([first, { ...first, devBytes: 75 }]).devBytes, 75);
+  assert.equal(selectPair([first, { ...first }]), first);
+});
+
+test("a cached toolchain changes the winner without double-counting nested prefixes", async () => {
+  const source = image("source", 100, "old", "code");
+  const app = image("app", 60, "base", "payload");
+  const integrated = image("integrated", 80, "base", "payload", "tools");
+  const independent = image("independent", 80, "base", "tools", "payload");
+  const sibling = image("sibling", 85, "base", "tools", "other");
+  const base = image("base", 50, "base");
+  const measureLayers = histories({
+    source: "10\n90",
+    app: "10\n50",
+    integrated: "20\n10\n50",
+    independent: "10\n20\n50",
+    sibling: "15\n20\n50",
+    base: "50",
+  });
+  async function assess(
+    dev: ReturnType<typeof image>,
+    peers: ReturnType<typeof image>[],
+  ) {
+    const costs = await layerCosts(measureLayers, source, app, dev, peers);
+    return {
+      ...pair(60, costs.pairBytes, 10),
+      layerCosts: costs,
+      savings: assessSavings(100, { savedBytes: 40, layerCosts: costs }),
+    };
+  }
+  const originalChoice = await assess(integrated, []);
+  assert.equal(
+    selectPair([await assess(independent, []), originalChoice]),
+    originalChoice,
+  );
+  const peers = [sibling, base, base];
+  const shared = await assess(independent, peers);
+  assert.equal(shared.savings.pairSavedBytes, 80);
+  assert.equal(shared.savings.afterOneUpdateSavedBytes, 40);
+  assert.equal(shared.layerCosts.appIncrementalBytes, 10);
+  assert.equal(selectPair([await assess(integrated, peers), shared]), shared);
+  // The source may also share a large prefix with an installed image.
+  const retained = await assess(integrated, [image("old", 90, "old")]);
+  assert.equal(retained.savings.pairSavedBytes, -70);
+  assert.equal(selectPair([retained]), null);
+});
+
+test("a tiny notice layer cannot hide the measured cost of replacing the app", async () => {
+  const source = image("source", 100, "base", "v1", "notice");
+  const updatedSource = image("source2", 101, "base", "v2", "notice");
+  const app = image("app", 80, "flat-v1", "notice");
+  const updatedApp = image("app2", 81, "flat-v2", "notice");
+  const measure = histories({
+    source: "1\n9\n90",
+    source2: "1\n10\n90",
+    app: "1\n79",
+    app2: "1\n80",
+  });
+  const costs = await layerCosts(measure, source, app, app, [updatedApp], {
+    updatedSource,
+    updatedApp,
+  });
+  assert.equal(costs.sourceLastNonemptyLayerBytes, 1);
+  assert.equal(costs.appLastNonemptyLayerBytes, 1);
+  // Cold install and refresh are independent of other installed images.
+  assert.ok("update" in costs);
+  assert.deepEqual(costs.update, {
+    source: updatedSource.Id,
+    app: updatedApp.Id,
+    sourceBytes: 11,
+    appBytes: 81,
+  });
+  const savings = assessSavings(100, { savedBytes: 20, layerCosts: costs });
+  assert.equal(savings.afterOneUpdateSavedBytes, -50);
+  assert.match(savings.blockers.join(" "), /measured update/);
+  assert.equal(selectPair([{ ...pair(80, 80, 1), savings }]), null);
+});
+
+test("ambiguous measured refresh cannot fall back to a passing estimate", async () => {
+  const source = image("source", 100, "source");
+  const app = image("app", 81, "base", "v1", "notice");
+  const updatedApp = image("app2", 81, "base", "v2", "notice");
+  const measureLayers = histories({
+    source: "100",
+    base: "80",
+    app: "0\n1\n80\n0",
+    app2: "0\n1\n80\n0",
+  });
+  const costs = await layerCosts(measureLayers, source, app, app, [], {
+    updatedSource: source,
+    updatedApp,
+  });
+  assert.ok("update" in costs);
+  assert.equal(costs.update.sourceBytes, 0);
+  assert.match(costs.warnings.join(" "), /unchanged image ID/);
+  assert.equal(costs.update.appBytes, null);
+  assert.equal(costs.appLastNonemptyLayerBytes, 1);
+  const savings = assessSavings(100, { savedBytes: 19, layerCosts: costs });
+  assert.equal(savings.afterOneUpdateSavedBytes, null);
+  assert.equal(savings.minimumSavedBytes, null);
+  assert.match(savings.blockers.join(" "), /Unknown measured update/);
+
+  // An image with the exact shared chain can resolve the ambiguity.
+  const base = image("base", 80, "base");
+  const { additional } = await measureLayers([app, updatedApp, base]);
+  assert.equal(additional([app, updatedApp]), null);
+  assert.equal(additional([app, updatedApp, base]), 82);
+  assert.equal(additional([base, updatedApp, app]), 82);
+});
+
+test("joint rollout and rollback count each chain once above the actual cache", async () => {
+  const previous = image("previous", 80, "base", "tools", "old");
+  const current = image("current", 82, "base", "tools", "new");
+  const alias = image("alias", 82, "base", "tools", "new");
+  const sibling = image("sibling", 55, "base", "other");
+  const measureLayers = histories({
+    previous: "10\n20\n50",
+    current: "12\n20\n50",
+    alias: "12\n20\n50",
+    sibling: "5\n50",
+  });
+  const { additional } = await measureLayers([
+    previous,
+    current,
+    alias,
+    sibling,
+  ]);
+  const rollout = [current, alias, current, sibling];
+  assert.equal(additional(rollout), 87);
+  assert.equal(additional(rollout, [previous, previous]), 17);
+  assert.equal(additional([previous, ...rollout]), 97);
+  assert.equal(additional([previous], rollout), 10);
+  assert.equal(additional([previous], [previous, ...rollout]), 0);
+  assert.equal(additional([]), 0);
+});
+
+test("unknown aggregate production savings block selection and unknown dev sizes lose ties", () => {
+  const savings = scoreSavings(null, 100, 80, 10, 5);
+  assert.equal(savings.minimumSavedBytes, null);
+  assert.equal(savings.afterOneUpdateSavedBytes, null);
+  assert.match(savings.blockers.join(" "), /Unknown production/);
+  const known = pair(80, 90, 10);
+  const unknown = { ...known, devBytes: null };
+  assert.equal(selectPair([known, unknown]), known);
+  assert.equal(selectPair([unknown, known]), known);
+});
+
+test("host counts name disjoint groups with a positive safe integer total", () => {
+  assert.equal(parseHosts(undefined), undefined);
+  assert.deepEqual(parseHosts({ shared: 3 }), { app: 0, dev: 0, shared: 3 });
+  for (const hosts of [
+    null,
+    1,
+    [],
+    {},
+    { shared: 0 },
+    { app: -1, shared: 2 },
+    { app: 0.5 },
+    { dev: "1" },
+    { dev: null },
+    { app: 1, other: 2 },
+    { app: Number.MAX_SAFE_INTEGER, dev: 1 },
+  ])
+    assert.throws(() => parseHosts(hosts), /hosts/);
+});
+
+test("separate hosts can reuse a stock dev image that would cost too much on a shared host", async () => {
+  const source = image("source", 100, "base", "old");
+  const app = image("app", 30, "base", "app");
+  const shared = image("shared", 80, "base", "both");
+  const peer = image("peer", 10, "base");
+  const update = {
+    updatedSource: image("next", 95, "base", "next"),
+    updatedApp: image("addon", 104, "base", "old", "addon"),
+  };
+  const meter = histories({
+    source: "90\n10",
+    app: "20\n10",
+    shared: "70\n10",
+    peer: "10",
+    next: "85\n10",
+    addon: "4\n90\n10",
+  });
+  async function assess(target: typeof app, dev: typeof app, hosts: object) {
+    const costs = await layerCosts(
+      meter,
+      source,
+      target,
+      dev,
+      [peer],
+      update,
+      parseHosts(hosts),
+    );
+    const savedBytes = source.Size - target.Size;
+    return {
+      compatible: true,
+      bytes: target.Size,
+      layerCosts: costs,
+      savings: assessSavings(source.Size, { savedBytes, layerCosts: costs }),
+    };
+  }
+  const mixed = { app: 2, dev: 1, shared: 1 };
+  const lean = await assess(app, source, mixed);
+  assert.equal(lean.savings.pairSavedBytes, -20);
+  assert.ok("fleet" in lean.layerCosts);
+  assert.deepEqual(lean.layerCosts.fleet, {
+    hosts: mixed,
+    sourceBytes: 360,
+    bytes: 240,
+    migrationBytes: 60,
+    // A shared host already has the "old" layer through the dev image.
+    sourceUpdateBytes: 255,
+    updateBytes: 192,
+    savedBytes: 120,
+    afterOneUpdateSavedBytes: 183,
+  });
+  assert.equal(selectPair([await assess(shared, shared, mixed), lean]), lean);
+  const together = { shared: 1 };
+  const rejected = await assess(app, source, together);
+  assert.match(rejected.savings.blockers.join(" "), /Fleet cost/);
+  const winner = await assess(shared, shared, together);
+  assert.equal(selectPair([rejected, winner]), winner);
+});
+
+test("unknown and unsafe fleet totals block ranking only where the cost matters", async () => {
+  const source = image("source", 100, "original");
+  const app = image("app", 80, "app");
+  const meter = histories({});
+  async function assess(hosts: object) {
+    const costs = await layerCosts(
+      meter,
+      source,
+      app,
+      app,
+      [],
+      undefined,
+      parseHosts(hosts),
+    );
+    return assessSavings(100, { savedBytes: 20, layerCosts: costs });
+  }
+  // Dev-only hosts have no app refresh, even with unavailable history.
+  assert.deepEqual((await assess({ dev: 1 })).blockers, []);
+  for (const hosts of [{ app: 1 }, { dev: Number.MAX_SAFE_INTEGER }]) {
+    assert.match((await assess(hosts)).blockers.join(" "), /Unknown fleet/);
+  }
+});

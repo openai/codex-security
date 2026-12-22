@@ -130,7 +130,7 @@ export function worktreeLocation(inspected: Inspection) {
 
 // Resume must use the original registration rules, including Git exclusions
 // in a worktree that has an index but no commit yet.
-export function checkoutSnapshot(inspected: Inspection) {
+export function checkoutSnapshot(inspected: Inspection, order?: "component") {
   const { targetMetadata: metadata, targetPath } = inspected.target;
   const { git } = inspected.tools;
   const revision = (metadata.isGit && metadata.revision) || "unversioned";
@@ -141,14 +141,28 @@ export function checkoutSnapshot(inspected: Inspection) {
   return {
     revision,
     root: location?.root,
-    inventory: () => directoryContentDigest(targetPath, [], "checkout", git),
+    // Keep the quota baseline in its original component order across upgrades.
+    inventory: () =>
+      directoryContentDigest(targetPath, [], "checkout", git, {
+        order: "component",
+      }),
     current: () =>
       (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") ===
       revision,
     digest: (expected?: string) =>
       location
-        ? worktreeContentDigest(git, location.root, location.prefix, expected)
-        : directoryContentDigest(targetPath, [], "checkout", git, { expected }),
+        ? worktreeContentDigest(
+            git,
+            location.root,
+            location.prefix,
+            expected,
+            undefined,
+            order,
+          )
+        : directoryContentDigest(targetPath, [], "checkout", git, {
+            expected,
+            order,
+          }),
   };
 }
 

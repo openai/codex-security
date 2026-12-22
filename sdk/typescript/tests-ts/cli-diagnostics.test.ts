@@ -17,6 +17,44 @@ import { runCommand } from "./support/shell.js";
 const temporaryDirectory = useTestDirectory(afterEach);
 
 describe("CLI diagnostics", () => {
+  test.each([
+    ["--scan", ["patch", "--scan", "first", "--scan=second"]],
+    ["--scan", ["verify-fix", "--scan=second", "--scan", "first"]],
+    ["--dry-run", ["scan", ".", "--dry-run", "--no-dry-run"]],
+    ["--dry-run", ["scan", ".", "--dryRun=false", "--dry-run"]],
+    ["--mock", ["scan", ".", "--mock", "--mock=false"]],
+    [
+      "--external-sandbox",
+      ["patch", "issue", "--no-external-sandbox", "--externalSandbox"],
+    ],
+    [
+      "--create-pr",
+      ["scan", ".", "--patch", "--create-pr=false", "--create-pr"],
+    ],
+  ] as const)(
+    "rejects conflicting %s before starting work",
+    async (flag, args) => {
+      const start = mock(throwing("unexpected scan or lookup"));
+      const { runCli, stderr } = createCliTest(main);
+      const deps = dependencies({ onWorkbench: start, onConfig: start });
+      expect(await runCli([...args], deps)).toBe(2);
+      expect(start).not.toHaveBeenCalled();
+      expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
+    },
+  );
+
+  test("accepts equivalent dry-run flags without running a scan", async () => {
+    const { runCli } = createCliTest(main);
+    const run = mock(throwing("unexpected scan"));
+    expect(
+      await runCli(
+        ["scan", ".", "--dry-run", "--dry-run=true"],
+        dependencies({ onRun: run }),
+      ),
+    ).toBe(0);
+    expect(run).not.toHaveBeenCalled();
+  });
+
   test.skipIf(process.platform === "win32")(
     "escapes terminal controls from public export errors",
     async () => {
@@ -404,6 +442,7 @@ function scanWithFinding() {
     result: fakeResult(["high"]),
     onWorkbench: () => ({
       ...savedRecipe(),
+      scanId: "saved",
       scanDir: "/synthetic/scan-output",
     }),
   });

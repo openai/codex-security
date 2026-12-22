@@ -120,6 +120,32 @@ test("reads a saved Sonar capture and keeps per-issue primary and cross-file evi
   });
 });
 
+test("excludes impossible Sonar update dates before applying the timezone offset", () => {
+  const { updateDate: creationDate, ...created } = issue("created");
+  const input = page([
+    { ...issue("overflow"), updateDate: "2026-02-30T12:05:00.990+0200" },
+    { ...issue("leap"), updateDate: "2024-02-29T23:30:00-0100" },
+    { ...issue("non-leap"), updateDate: "2026-02-29T00:30:00+01:00" },
+    { ...issue("east"), updateDate: "2024-02-29T00:30:00+01:00" },
+    { ...issue("malformed"), updateDate: "2026/02/30" },
+    { ...created, creationDate },
+  ]);
+  const { excluded, findings } = normalizeSonarFindings(input, repository);
+  expect(excluded).toMatchObject([
+    { position: 1, source_finding_id: "overflow" },
+    { position: 3, source_finding_id: "non-leap" },
+    { position: 5, source_finding_id: "malformed" },
+  ]);
+  expect(findings.map(({ evidence }) => evidence.source_updated_at)).toEqual([
+    Date.parse("2024-03-01T00:30:00Z") / 1000,
+    Date.parse("2024-02-28T23:30:00Z") / 1000,
+    null,
+  ]);
+  expect(findings[2]?.evidence.source_data).toMatchObject({
+    issue: { creationDate },
+  });
+});
+
 test("reads complete native pages, keeping stable IDs and distinguishing security from quality", () => {
   const current = {
     ...issue(),
@@ -330,7 +356,9 @@ test("verified source paths must be repository-relative before projecting an iss
     { path: primary.path, line: 2 },
   ]);
   for (const projectBase of ["../outside", "/absolute", "C:/absolute"])
-    expect(() => evidence({ ...monorepo, projectBase })).toThrow();
+    expect(() => evidence({ ...monorepo, projectBase })).toThrow(
+      "repository-relative projectBase",
+    );
   const outside = { ...primary, path: "../outside/app.ts" };
   const escaped = capture([{ ...raw, components: [outside, secondary] }]);
   for (const [input, component] of [

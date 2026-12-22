@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -29,7 +30,7 @@ const helperSource = new URL(
 );
 const { prepareExplorer } = await import(helperSource.href);
 const quote = "policy denies this caller";
-const raw = (JSON as typeof JSON & { rawJSON(token: string): unknown }).rawJSON;
+const raw = wireJson.rawJSON;
 const assetPath = join("skills", "threat-model-visualize", "assets");
 const node = Bun.which("node")!;
 const roots = createTemporaryDirectoriesSync();

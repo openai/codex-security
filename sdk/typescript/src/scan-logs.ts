@@ -58,6 +58,10 @@ export const scanLogSource = z.looseObject({
 });
 export type ScanLogSource = z.infer<typeof scanLogSource>;
 
+export const savedScanSource = scanLogSource
+  .pick({ scanId: true, progress: true })
+  .extend({ sealManifestDigest: z.string().nullish() });
+
 export function savedScanLogBoundaries(scan: ScanLogSource) {
   const status = scan.progress?.status;
   const terminal =

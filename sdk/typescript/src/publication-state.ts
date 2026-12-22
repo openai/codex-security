@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import { validatePreparedOutputDir } from "./runtime.js";
@@ -9,6 +9,7 @@ import { nullIfMissingFile } from "./targets.js";
 export async function writeAtomicJson(
   path: string,
   value: unknown,
+  mode: "replace" | "exclusive" = "replace",
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
@@ -19,7 +20,8 @@ export async function writeAtomicJson(
     } finally {
       await file.close();
     }
-    await rename(temporary, path);
+    if (mode === "exclusive") await link(temporary, path);
+    else await rename(temporary, path);
   } finally {
     await rm(temporary, { force: true });
   }

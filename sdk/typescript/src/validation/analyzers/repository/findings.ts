@@ -6,8 +6,7 @@ import { addTokenUsage } from "../../../cost.js";
 import type { ScanTokenUsage } from "../../../cost-model.js";
 import { CodexSecurityError } from "../../../errors.js";
 import { prepareFindingPrompt } from "../../../finding-prompt.js";
-import type { ImportedGitHubCodeScanningAlert } from "../../../github.js";
-import { normalizeGitHubCodeScanningAlerts } from "../../../github-findings.js";
+import { normalizeGitHubRecords } from "../../../github-findings.js";
 import { asRecord, isRecord } from "../../../record.js";
 import {
   dependencyExclusions,
@@ -65,9 +64,10 @@ function readFindings(inputs: FindingInput[]) {
     const native = asRecord((retained ?? record)?.["finding"]);
     let fields = row;
     if (record?.["source"] === "github-code-scanning") {
-      const { findings, excluded } = normalizeGitHubCodeScanningAlerts(
-        [row as ImportedGitHubCodeScanningAlert],
+      const { findings, excluded } = normalizeGitHubRecords(
+        [row],
         "local",
+        true,
       );
       const alert = findings[0];
       if (!alert)

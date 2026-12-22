@@ -1,9 +1,17 @@
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
-import type { ScanDraftInput } from "../artifact-scan-draft.js";
+import {
+  scanDraftCheckpointName,
+  type ScanDraftInput,
+} from "../artifact-scan-draft.js";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { validateDiscoveryArtifacts } from "./artifact-validation.js";
-import { archiveDirectory, writePrivateFile } from "./artifacts.js";
+import {
+  archiveDirectory,
+  readJsonObject,
+  writePrivateFile,
+} from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import {
   deepScanErrorMessage,
@@ -82,6 +90,22 @@ type WorkerAttemptOutcome =
   | { status: "failed"; error: Error; kind?: DeepScanReplaceableFailureKind }
   | { status: "canceled"; validated: boolean };
 
+// Another process may have frozen result.json during stopped publication.
+// The head can advance before result.json, so check its own saved draft.
+async function matchesCheckpoint(root: string, dir: string, scanId: string) {
+  const read = (name: string) => readJsonObject(join(dir, name), root);
+  try {
+    const result = await read("result.json");
+    if (result.scanId !== scanId) return false;
+    const checkpoint = await read(
+      "checkpoints/" + scanDraftCheckpointName(result),
+    );
+    return isDeepStrictEqual(result, checkpoint);
+  } catch {
+    return false;
+  }
+}
+
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
   constructor(private readonly options: DeepScanWorkerRunnerOptions) {}
@@ -142,9 +166,15 @@ export class DeepScanWorkerRunner {
     );
     if (outcome.status !== "validated") {
       // Cancellation can arrive after validation. Preserve that completed artifact.
-      if (outcome.status === "failed" || !outcome.validated) {
-        await fs.rm(resultPath, { force: true });
-      }
+      const preserve =
+        outcome.status === "canceled" &&
+        (outcome.validated ||
+          (await matchesCheckpoint(
+            artifacts.workersRoot,
+            artifactDir,
+            run.scanId,
+          )));
+      if (!preserve) await fs.rm(resultPath, { force: true });
       if (outcome.status === "canceled")
         return { status: "canceled", workerId };
       const { kind, error } = outcome;
@@ -457,7 +487,6 @@ export class DeepScanWorkerRunner {
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
-          await this.archiveWorkerAttempt(artifactDir, attempt);
           if (validationStarted) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
@@ -471,6 +500,15 @@ export class DeepScanWorkerRunner {
             });
           }
         }
+        await archiveDirectory(
+          artifactDir,
+          join(
+            dirname(artifactDir),
+            "attempts",
+            `attempt-${String(attempt).padStart(2, "0")}`,
+          ),
+          !!resumableThreadId,
+        );
         await finishAttempt("failed");
         const delayMs = Math.ceil(
           this.options.retryDelaysMs[attempt - 1] *
@@ -493,17 +531,6 @@ export class DeepScanWorkerRunner {
         if (outcome !== "validated") await finishAttempt(outcome);
       }
     }
-  }
-
-  private async archiveWorkerAttempt(artifactDir: string, attempt: number) {
-    await archiveDirectory(
-      artifactDir,
-      join(
-        dirname(artifactDir),
-        "attempts",
-        `attempt-${String(attempt).padStart(2, "0")}`,
-      ),
-    );
   }
 
   private cancelAttempt(

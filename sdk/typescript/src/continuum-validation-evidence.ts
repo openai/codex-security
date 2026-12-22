@@ -8,8 +8,8 @@ export type ContinuumObservation = {
   issueChanged?: boolean;
 };
 
-// CLI and workbench receive the original record. Keep retry metadata out of
-// the public SDK result, including IDs of skipped evidence for other findings.
+// Keep retry metadata out of the public SDK result, including IDs of skipped
+// evidence for other findings.
 export const continuumObservations = new WeakMap<
   ValidationItemRecord,
   ContinuumObservation

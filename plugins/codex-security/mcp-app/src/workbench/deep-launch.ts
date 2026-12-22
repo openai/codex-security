@@ -6,14 +6,14 @@ import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
 import {
   discardEmptyScanDirectory,
-  launchBinding,
-  inspectScanTarget,
+  launchTarget,
   recheckScanTarget,
+  registerDeviceMatch,
   RetryStart,
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import { targetChanged, captureTarget } from "./registration-target";
+import { targetChanged } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
@@ -67,12 +67,9 @@ async function attemptLaunch<T>(
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
   const before = dataVersion(db);
-  const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
-  const {
-    setup: { target, scope },
-    tools,
-    git,
-  } = inspected;
+  const inspect = () => inspectSetup({ ...args, mode: "deep" }, db);
+  const inspected = await inspect();
+  const { scope, target } = inspected.setup;
   const repository = target.targetPath;
   const pending = () =>
     args.joinOnly
@@ -109,15 +106,12 @@ async function attemptLaunch<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = launchBinding(db, inspected, before);
-  const initial = await captureTarget({ target, tools, git }, [scope]);
-  if (!initial)
-    throw new Error("Could not snapshot the selected working-tree changes.");
+  const selected = await launchTarget(db, inspected, before);
+  const { binding } = selected;
+  const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
-  const { identity } = await recheckScanTarget(
-    db,
-    { binding, identity: initial, scope, summary: null },
-    () => inspectScanTarget(db, { ...args, mode: "deep" }, before, true),
+  const { identity } = await recheckScanTarget(db, selected, async () =>
+    launchTarget(db, await inspect(), before, true),
   );
   let scanDir: string | undefined;
   try {
@@ -125,11 +119,16 @@ async function attemptLaunch<T>(
       if (!binding.current()) throw new Error(targetChanged);
       if (existingDeepScan(db, threadId, repository, scope))
         throw new RetryStart(targetChanged);
+      registerDeviceMatch(db);
       const previous = db
         .prepare(
-          `SELECT s.id,s.target_id,w.deep_scan_config_json,json_extract(s.source_scopes_json,'$.deepScanGitInventory') AS inventory ${terminal}
-        AND s.target_revision=? AND s.target_snapshot_digest=? AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
-              (s.target_device=? OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
+          `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
+        AND s.target_revision=?
+        AND s.target_snapshot_digest IN (?,?)
+        AND (json_extract(s.source_scopes_json,'$.deepScanGitInventory') IS NULL
+             OR json_extract(s.source_scopes_json,'$.deepScanGitInventory')=?)
+        AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
+              (same_device(s.target_device,?) OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
           r.completed_at DESC,s.updated_at DESC,s.id LIMIT 1`,
         )
@@ -137,6 +136,8 @@ async function attemptLaunch<T>(
           ...match,
           identity.revision,
           identity.snapshot,
+          previousSnapshot ?? null,
+          identity.scopes.deepScanGitInventory ?? null,
           binding.volume,
           binding.device,
           binding.volume,
@@ -144,11 +145,7 @@ async function attemptLaunch<T>(
           binding.inode,
           threadId,
         );
-      if (
-        previous &&
-        (previous.inventory == null ||
-          previous.inventory === identity.scopes.deepScanGitInventory)
-      ) {
+      if (previous) {
         binding.verify();
         if (previous.target_id !== binding.id)
           throw new Error(

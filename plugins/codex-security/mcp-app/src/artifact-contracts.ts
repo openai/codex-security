@@ -1,3 +1,4 @@
+import { VALIDATION_DISPOSITIONS } from "./finding-store.ts";
 import { threatModelSchemas } from "./threat-model-schema.ts";
 import * as z from "zod/v4";
 import { findingDetailSchemas } from "./finding-detail-schemas.ts";
@@ -6,7 +7,7 @@ import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 // live tools. Keep compatibility-export metadata separate from tools/list.
 export const artifactJsonMetadata = z.registry<Record<string, unknown>>();
 function integer(minimum: number, maximum?: number) {
-  const schema = z.number().int().min(minimum);
+  const schema = z.int().min(minimum);
   return (maximum === undefined ? schema : schema.max(maximum)).register(
     artifactJsonMetadata,
     { maximum },
@@ -77,7 +78,7 @@ const rawDiscoveryLocation = z.strictObject({
 const normalizedDiscoveryLocation = rawDiscoveryLocation
   .extend({ end_line: integer(1) })
   .refine(({ start_line, end_line }) => end_line >= start_line, {
-    message: "end_line must be greater than or equal to start_line",
+    error: "end_line must be greater than or equal to start_line",
     path: ["end_line"],
   });
 
@@ -140,7 +141,7 @@ const attackPathUpdate = z.strictObject({ candidateId, attackPath });
 const evidence = z.union([nonEmptyText, z.array(nonEmptyText).min(1)]);
 const validationRecord = z.looseObject({
   disposition: z
-    .enum(["reportable", "suppressed", "not_applicable", "deferred"])
+    .enum(VALIDATION_DISPOSITIONS)
     .register(artifactJsonMetadata, { type: "string" }),
   method: nonEmptyText,
   confidence: z
@@ -326,6 +327,12 @@ const reviewState = z.looseObject({
   excludePaths: z.never().optional(),
   receiptRefs: z.never().optional(),
   inventoryStrategy: z.never().optional(),
+  reviewedFiles: z
+    .array(z.string().min(1))
+    .describe(
+      "In a Standard parent draft, list the repository-relative paths of in-scope files you finished reviewing in this batch.",
+    )
+    .optional(),
   surfaces: z.array(surface),
   explicitExclusions: z.array(
     z.looseObject({ pattern: nonEmptyText, reason: nonEmptyText }),

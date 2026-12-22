@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import { finding, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createDeepScan,
   createWorkerFixture,
@@ -227,6 +227,59 @@ test(
     await assert.rejects(invoke(list, { limit: 21 }), /cannot exceed 20/);
   },
 );
+
+for (const [diff, command] of [
+  [undefined, "complete-scan"],
+  ["refs", "complete-scan"],
+  [undefined, "fail-scan"],
+  ["working_tree", "cancel-scan"],
+] as const) {
+  test(
+    `${diff ?? "standard"} ${command} retains a finding when its withdrawal loses a receipt`,
+    linux,
+    async (t) => {
+      const { publish, feed, surfaces, scanDir, invoke } = await fixture(
+        t,
+        diff,
+      );
+      const ids = ["lost", "verified"];
+      const rows = ids.map((id) => ({
+        ...finding(id, path),
+        provenance: { source: "local_plugin", candidateId: id },
+      }));
+      await publish(rows);
+      const [first] = (await feed()).updates;
+      for (const candidateId of ids) {
+        const receipt = `artifacts/${candidateId}.txt`;
+        await writePrivateFile(join(scanDir, receipt), "Reviewed the caller.");
+        surfaces.push({
+          ...reviewSurface(candidateId, candidateId, "rejected", [receipt]),
+          candidateId,
+        });
+      }
+      const complete = command === "complete-scan";
+      await publish([], complete);
+      assert.deepEqual(
+        (await feed(2)).updates.map((row: { kind: string }) => row.kind),
+        ["withdrawn", "withdrawn"],
+      );
+      await rm(join(scanDir, "artifacts/lost.txt"));
+      await invoke(
+        command,
+        command === "fail-scan" ? { message: "Cost limit exceeded." } : {},
+      );
+      const { findings } = JSON.parse(
+        await readFile(join(scanDir, "findings.json"), "utf8"),
+      );
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].findingId, first.findingId);
+      const { updates } = await feed(4);
+      assert.equal(updates.length, 1);
+      assert.equal(updates[0].kind, complete ? "finalized" : "reviewed");
+      assert.equal(updates[0].findingId, first.findingId);
+    },
+  );
+}
 
 test(
   "an aborted terminal append replays exactly the missing changes and withdrawals",

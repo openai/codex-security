@@ -151,6 +151,35 @@ test("budget recovery respects current validation and preserves supporting paths
   assert.equal(await readFile(ledger, "utf8"), rows);
 });
 
+test("budget recovery projects partial inline scope and rejects malformed review fields", async (t) => {
+  const { ledger, draft, scanDir } = await fixture(t);
+  await writePrivateFile(ledger, "");
+  await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
+  const scan = {
+    scope: { excludePaths: ["examples"] },
+    review: { excludedPaths: ["generated"] },
+  };
+  const [, , coverage] = draft({ scan }).documents;
+  assert.equal(coverage.includePaths, undefined);
+  assert.deepEqual(coverage.excludePaths, ["examples"]);
+  assert.deepEqual(coverage.explicitExclusions, [
+    { pattern: "generated", reason: "Excluded from review" },
+  ]);
+  for (const invalid of [
+    { id: 42 },
+    { mode: "__proto__" },
+    { scope: "src" },
+    { scope: { includePaths: "src" } },
+    { review: { excludedPaths: [42] } },
+    { reviewState: [] },
+  ]) {
+    assert.throws(
+      () => draft({ scan: { ...scan, ...invalid } }),
+      /Invalid inline review/,
+    );
+  }
+});
+
 test("budget recovery adds a trusted explanation only if no saved reason already covers it", async (t) => {
   const { ledger, draft, scanDir } = await fixture(t);
   await writePrivateFile(ledger, "");

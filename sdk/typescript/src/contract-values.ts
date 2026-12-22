@@ -8,7 +8,7 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.ts";
 
 export type ScanReview = NonNullable<ScanManifest["scan"]["review"]>;
 

@@ -6,7 +6,7 @@ import {
   migrationsThrough,
   open,
 } from "./workbench-database-fixture.ts";
-import { upgradeFiles } from "./support/upgrade.ts";
+import { upgradeFile } from "./support/upgrade.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const temporary = createTemporaryDirectories(true);
@@ -23,7 +23,7 @@ async function history(t: TestContext, version: number, foreignKeys = false) {
   }
   function upgrade(seed: string) {
     // Upgrade a separate connection after the legacy writer commits its changes.
-    upgradeFiles([path], `${pragma}; BEGIN; ${seed}; COMMIT;`);
+    upgradeFile(path, `${pragma}; BEGIN; ${seed}; COMMIT;`);
     assertRows(
       "SELECT version, name FROM schema_migrations WHERE version <= 22 ORDER BY version",
       migrationsThrough(22).map(({ version, name }) => [version, name]),

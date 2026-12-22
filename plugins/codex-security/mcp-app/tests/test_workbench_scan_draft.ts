@@ -110,6 +110,7 @@ test(
       assert.equal(head.checkpoint, hash("sha256", projected) + ".json");
       const text = await read("scan-manifest.json");
       const manifest = JSON.parse(text);
+      assert.deepEqual(manifest.scan.review, { excludedPaths: [] });
       return [
         text.replace(manifest.scan.completedAt, "NOW"),
         projected,

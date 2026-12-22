@@ -6,6 +6,8 @@ import {
 } from "./scan-owner";
 import { pausedProgress, canPause } from "./quota-state";
 import { sqliteBusy } from "../sqlite";
+import { reviewedFileCount } from "./scan-summary";
+import { tableColumns } from "./sqlite-rows";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
@@ -47,15 +49,20 @@ function current(database: DatabaseSync, id: string) {
   return row;
 }
 
-const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
+const progressSnapshot = (
+  fileCount: string,
+) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
        coalesce(run.updated_at, '') AS review_updated_at,
        CASE WHEN ${canPause} AND run.status='interrupted' THEN run.coordinator_generation END AS pause,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
-               'coverage', json_object('closedRows', p.review_items_completed,
-                                       'filesTotal', p.scope_file_count,
-                                       'worklistRows', p.review_items_total),
+               'coverage', json_patch(
+                   json_object('closedRows', p.review_items_completed,
+                               'filesTotal', p.scope_file_count,
+                               'worklistRows', p.review_items_total),
+                   json_object('filesReviewed', nullif(${fileCount}, 0))
+               ),
                'phase', scans.phase,
                'phaseProgress', json_object('completed', p.phase_items_completed,
                                             'total', p.phase_items_total, 'unit', p.phase_progress_unit),
@@ -66,7 +73,10 @@ const progressSnapshot = `SELECT p.scan_id, p.scope_file_count, p.updated_at AS 
                'status', CASE WHEN scans.canceled_at <> '' THEN 'canceled' ELSE scans.status END,
                'updatedAt', p.updated_at
            ),
-           CASE WHEN run.scan_id IS NULL THEN '{}' ELSE (
+           CASE
+               WHEN p.last_observed_phase_json IS NOT NULL
+                   THEN json_object('lastObservedPhase', json(p.last_observed_phase_json))
+               WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
                    'completed', run.completion_sequence,
@@ -87,7 +97,11 @@ LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.i
 WHERE scans.id = ?`;
 
 export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  const select = database.prepare(progressSnapshot);
+  // Read-only polling cannot migrate a database owned by an older host.
+  const receipts = tableColumns(database, "standard_reviewed_files");
+  const select = database.prepare(
+    progressSnapshot(receipts.size ? reviewedFileCount : "0"),
+  );
   select.setReadBigInts(true);
   const row = select.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
@@ -98,7 +112,10 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
       ...(parseJson(String(row.progress_json)) as {
         updatedAt: string;
         status: string;
-        coverage: { filesTotal: number | bigint | null };
+        coverage: {
+          filesTotal: number | bigint | null;
+          filesReviewed?: number | bigint;
+        };
       }),
     },
   };
