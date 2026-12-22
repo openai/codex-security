@@ -25,9 +25,10 @@ import {
   csvRow,
   writeCloudLogin,
 } from "./support/cloud-publication.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cloud-csv-",
   false,
 );
@@ -45,8 +46,6 @@ async function csvFixture(
   await writeFile(path, contents);
   return path;
 }
-
-afterEach(cleanup);
 
 const loginRequired = "ChatGPT login already available to Codex Security";
 

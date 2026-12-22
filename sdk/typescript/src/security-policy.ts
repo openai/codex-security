@@ -206,7 +206,7 @@ export async function resolveSecurityPolicyTarget(
 ): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
   const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
-  const directory = await realpath(join(selectedRoot, normalized.paths[0]!));
+  const directory = await realpath(join(selectedRoot, normalized.paths[0]));
   if (!(await stat(directory)).isDirectory()) {
     throw new InvalidTargetError(
       "A security policy target must be a directory.",
@@ -312,7 +312,7 @@ export async function readSecurityPolicySnapshot(
         [path],
         signal,
       );
-      const canonical = join(target.repository, normalized.paths[0]!);
+      const canonical = join(target.repository, normalized.paths[0]);
       requirePolicyEvidenceScope(path, canonical, target);
       await reader.checkGit(canonical);
       const content = await readPolicyFile(canonical);

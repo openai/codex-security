@@ -18,7 +18,11 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const message = "Synthetic execution failure: token=SYNTHETIC_SAVED_FAILURE";
 const scanError = { code: "SCAN_FAILED", message };
-const savedLaunch = () => ({ ...savedRecipe(), scanDir: "/tmp/saved-scan" });
+const savedLaunch = () => ({
+  ...savedRecipe(),
+  scanId: "saved",
+  scanDir: "/tmp/saved-scan",
+});
 
 async function failureOutput(
   args: string[],
@@ -158,7 +162,8 @@ async function registeredFailure(
     onTurn: (_repository, options) => options.onScanRegistered?.(scan),
     onRun: throwing(message),
   });
-  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  const selected = args.map((arg) => (arg === "saved" ? scan.scanId : arg));
+  const { stdout, stderr } = await expectCliExit(2, selected, deps);
   expect(stderr).toContain(message);
   expect(stderr).toContain(scan.scanId);
   if (invalid === "missing findings")

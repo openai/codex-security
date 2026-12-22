@@ -427,6 +427,7 @@ function scanWithFinding() {
     result: fakeResult(["high"]),
     onWorkbench: () => ({
       ...savedRecipe(),
+      scanId: "saved",
       scanDir: "/synthetic/scan-output",
     }),
   });

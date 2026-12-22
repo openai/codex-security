@@ -3868,6 +3868,27 @@ command="synthetic-auth"`,
     );
   });
 
+  test("includes cache-write tokens in verbose cost diagnostics", async () => {
+    const result = fakeResult([], "complete", {
+      input_tokens: 200,
+      cached_input_tokens: 20,
+      cache_write_input_tokens: 180,
+      output_tokens: 0,
+    });
+
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      dependencies({ result, costUpdates: [result.cost!] }),
+    );
+    expect(JSON.parse(stdout)).toEqual(result.toJSON());
+    expect(stderr).toContain("codex-security: debug: cost.updated");
+    expect(stderr).toContain(
+      "input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=180",
+    );
+    expect(stderr).not.toContain("estimated_usd=");
+    expect(stderr).not.toContain("cost_estimate=");
+  });
+
   test("reports and classifies a scan stopped when its live cost exceeds the limit", async () => {
     const cost = fakeResult([], "complete", sampleUsage()).cost!;
 

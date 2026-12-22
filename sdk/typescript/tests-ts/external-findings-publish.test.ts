@@ -104,6 +104,7 @@ import {
 import {
   prepareNormalizedLocalImport,
   type LocalExternalFindingSelection,
+  type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
@@ -4184,31 +4185,46 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expectInterrupted();
 });
 
-test.each(["write", "sync"])(
+test.each(["write", "sync", "collision"])(
   "does not submit a partially staged request after %s failure",
   async (fault) => {
     const f = await fixture();
     const open = fs.open;
+    let foreign: string | undefined;
     const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (!path.endsWith(".tmp")) return open(...args);
+      if (fault === "collision") {
+        foreign = path;
+        await writeFile(path, "other writer", { flag: "wx" });
+        expect(args[1]).toBe("wx");
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      }
       const handle = await open(...args);
-      if (String(args[0]).endsWith(".tmp")) {
-        if (fault === "write") {
-          const write = handle.writeFile.bind(handle);
-          handle.writeFile = async () => {
-            await write("{");
-            throw new Error("Disk failure");
-          };
-        } else
-          handle.sync = async () => {
-            throw new Error("Disk failure");
-          };
+      if (fault === "write") {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async () => {
+          await write("{");
+          throw new Error("Disk failure");
+        };
+      } else {
+        handle.sync = async () => {
+          throw new Error("Disk failure");
+        };
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw new Error("Cleanup failure");
+        };
       }
       return handle;
     });
     try {
-      await expect((await f.prepareFile()).publish()).rejects.toThrow(
-        "Disk failure",
-      );
+      const attempt = (await f.prepareFile()).publish();
+      if (fault === "collision") {
+        await expect(attempt).rejects.toThrow("EEXIST");
+        expect(await readFile(foreign!, "utf8")).toBe("other writer");
+      } else await expect(attempt).rejects.toThrow("Disk failure");
     } finally {
       spy.mockRestore();
     }
@@ -4219,7 +4235,7 @@ test.each(["write", "sync"])(
       files.filter(
         (name) => name.endsWith(".tmp") || name.endsWith(".pending.json"),
       ),
-    ).toEqual([]);
+    ).toEqual(foreign ? [basename(foreign)] : []);
     expect(f.posts).toHaveLength(0);
     expect((await (await f.prepareFile()).publish()).counts.created).toBe(1);
   },
@@ -7124,6 +7140,51 @@ async function storedPublicationFixture(
     },
   };
 }
+
+test("stored publication requires unique finding IDs per source before Cloud exclusions", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const { repository } = local;
+  const row = {
+    repository,
+    provider: "wiz",
+    sourceKey: "selected",
+    sourceFindingId: "vendor-1",
+    id: "ready",
+    version: 1,
+    evidence: { title: "Ready", severity: "high" },
+    assessment: { state: "not_assessed" },
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+  } satisfies StoredExternalFinding;
+  const other = {
+    ...row,
+    id: "oversized",
+    evidence: { ...row.evidence, title: "x".repeat(513) },
+  };
+  const findings = [row, other];
+  const runWorkbench = mock(async () => ({ findings, read: 2, excluded: [] }));
+  const deps = { ...local.deps, runWorkbench };
+  await expect(
+    prepareStoredFindingsPublication(
+      { repository, importId: "saved" },
+      options,
+      deps,
+    ),
+  ).rejects.toThrow("unique source finding IDs");
+  expect(runWorkbench).toHaveBeenCalledTimes(1);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+
+  other.sourceKey = "another source";
+  other.evidence.title = "Ready";
+  const prepared = await prepareStoredFindingsPublication(
+    { repository, findings },
+    options,
+    deps,
+  );
+  expect(prepared.groups).toHaveLength(2);
+});
 
 test("stored publication reports unsupported providers and Cloud-only exclusions against their local versions", async () => {
   const cloud = await fixture();

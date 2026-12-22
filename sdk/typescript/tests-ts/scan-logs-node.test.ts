@@ -1,27 +1,17 @@
 import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompressSync } from "node:zlib";
-import { afterEach, beforeAll, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
   "codex-security-scan-logs-node-",
 );
-
-let moduleSource: string;
-beforeAll(async () => {
-  const source = new URL("../src/scan-logs.ts", import.meta.url);
-  const built = await Bun.build({
-    entrypoints: [fileURLToPath(source)],
-    target: "node",
-    define: { "import.meta.url": JSON.stringify(source.href) },
-  });
-  moduleSource = await built.outputs[0]!.text();
-});
 
 test.each(["native", "without zstd"])(
   "reads saved logs with Node's %s capabilities",
@@ -47,8 +37,7 @@ test.each(["native", "without zstd"])(
       zstdCompressSync(`${JSON.stringify(worker)}\n`),
     );
 
-    const module = join(root, "scan-logs.mjs");
-    await writeFile(module, moduleSource);
+    const module = await buildNodeModule("src/scan-logs.ts");
     const { stdout } = await promisify(execFile)(
       "node",
       [

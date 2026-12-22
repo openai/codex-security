@@ -39,6 +39,7 @@ import type {
   RunArtifactWorkbench,
 } from "./artifact-context.js";
 import {
+  type WorkerFindingScope,
   artifactDestination,
   artifactSource,
   ArtifactUnavailable,
@@ -570,10 +571,6 @@ function draftResult(
   };
 }
 
-type WorkerFindingScope = Pick<
-  ArtifactContext,
-  "includePaths" | "scope" | "excludePaths" | "filePaths"
->;
 function workerFindingScope(context: WorkerFindingScope) {
   return {
     includePaths: context.includePaths ?? [context.scope || "."],
@@ -3907,10 +3904,13 @@ function buildCoverage(
   scope: ReturnType<typeof buildScope>,
   target: JsonObject,
 ) {
-  const { openQuestions } = semanticCoverage;
+  // Only the current submission can declare file receipts. Reconciled
+  // review state can contain earlier work and must not replay its declarations.
+  const { reviewedFiles: _reviewedFiles, ...coverage } = semanticCoverage;
+  const { openQuestions } = coverage;
 
   return {
-    ...semanticCoverage,
+    ...coverage,
     mode,
     inventoryStrategy: inventoryStrategy(context, scope, target),
     includePaths: scope.includePaths,

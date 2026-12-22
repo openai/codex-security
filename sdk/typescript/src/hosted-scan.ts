@@ -230,7 +230,7 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
     "TEMP",
     "TMP",
   ])
-    if (process.env[key] !== undefined) environment[key] = process.env[key]!;
+    if (process.env[key] !== undefined) environment[key] = process.env[key];
   return environment;
 }
 

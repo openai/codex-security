@@ -2409,13 +2409,9 @@ describe("connected Linear publication", () => {
                 }
                 controller.abort(reason);
                 if (verifyTaskkill && process.platform !== "win32") {
-                  const kill = spyOn(process, "kill");
-                  try {
-                    forceTerminatePublicationProcesses();
-                    posixKill = kill.mock.calls.at(-1)?.slice();
-                  } finally {
-                    kill.mockRestore();
-                  }
+                  using kill = spyOn(process, "kill");
+                  forceTerminatePublicationProcesses();
+                  posixKill = kill.mock.calls.at(-1)?.slice();
                 }
               },
             },

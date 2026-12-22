@@ -242,17 +242,44 @@ describe("scan navigation", () => {
         '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      const cli = createCliTest(main, { stdout: true });
-      const args = ["scans", "show", completedId, "--format", format];
-      expect(await cli.runCli(args, deps)).toBe(0);
-      const text = cli.stdout.text();
-      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
-      if (format === "yaml") expect(parseYaml(text)).toEqual(scan);
-      else if (format === "json" || format === "jsonl")
-        expect(JSON.parse(text)).toEqual(scan);
-      else if (format === "toon")
-        expect(text).toContain('"before\\u009d0;test\\u009cafter"');
-      else expect(text).toContain("\\u009d");
+      const severity = {
+        schemaVersion: 1 as const,
+        assessedAt: startedAt,
+        scanId: completedId,
+        rubricSha256: null,
+        knowledgeBaseSha256: null,
+        assessments: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            inputSha256: "a".repeat(64),
+            source: "rubric" as const,
+            decision: "assessed" as const,
+            level: "high" as const,
+            rubricLabel: null,
+            rationale: title,
+            confidence: "high" as const,
+            reviewTrigger: summary,
+          },
+        ],
+      };
+      deps.classifyScanSeverity = async () => severity;
+      for (const [command, result] of [
+        [["scans", "show", completedId], scan],
+        [["classify-severity", "--scan", "latest"], severity],
+      ] as const) {
+        const cli = createCliTest(main, { stdout: true });
+        const args = [...command, "--format", format];
+        expect(await cli.runCli(args, deps)).toBe(0);
+        const text = cli.stdout.text();
+        expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+        if (format === "yaml") expect(parseYaml(text)).toEqual(result);
+        else if (format === "json" || format === "jsonl")
+          expect(JSON.parse(text)).toEqual(result);
+        else if (format === "toon")
+          expect(text).toContain('"before\\u009d0;test\\u009cafter"');
+        else expect(text).toContain("\\u009d");
+      }
     },
   );
 
@@ -474,8 +501,8 @@ test("full scan output retrieves dismissed occurrences beyond the preview", asyn
       expect(args[args.indexOf("--scan-id") + 1]).toBe(completedId);
       return {
         findingsPage: args.includes("--offset")
-          ? { findings: [dismissed] }
-          : { findings: [{}], nextOffset: 1 },
+          ? { scanId: completedId, findings: [dismissed] }
+          : { scanId: completedId, findings: [{}], nextOffset: 1 },
       };
     },
   });

@@ -334,14 +334,22 @@ describe("CLI authentication", () => {
     });
     await rm(source);
     expect(await runCli(["login"], deps)).toBe(0);
-    expect(parseToml(await readFile(managed, "utf8"))).toEqual({
+    const saved = await readFile(managed, "utf8");
+    expect(parseToml(saved)).toEqual({
       cli_auth_credentials_store: "ephemeral",
       model: "kept",
     });
-    await writeFile(source, 'forced_login_method = "chatgpt"\ninvalid = [');
+
     run.mockClear();
-    expect(await runCli(["login"], deps)).toBe(2);
-    expect(run).not.toHaveBeenCalled();
+    for (const invalid of [
+      'forced_login_method = "chatgpt"\ninvalid = [',
+      'forced_chatgpt_workspace_id = "café"',
+    ]) {
+      await writeFile(source, invalid, "latin1");
+      expect(await runCli(["login"], deps)).toBe(2);
+      expect(run).not.toHaveBeenCalled();
+      expect(await readFile(managed, "utf8")).toBe(saved);
+    }
   });
 
   test("logout detaches only a separate ambient hard link before native failure", async () => {
