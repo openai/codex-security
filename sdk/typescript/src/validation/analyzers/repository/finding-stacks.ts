@@ -1,4 +1,4 @@
-import { captureObservations, readStackCaptures } from "../stacks/packet.js";
+import { captureEntries, readStackCaptures } from "../stacks/packet.js";
 
 /** Share the observed calls across findings without assuming a dependency or sink. */
 export async function prepareFindingStacks(
@@ -16,7 +16,7 @@ export async function prepareFindingStacks(
   return {
     frameOrder: "leaf-first",
     captures: captures.map((capture, index) => {
-      const observations = captureObservations(capture, index, []);
+      const observations = captureEntries(capture, index);
       // Even an empty query has an observation ID and a coverage disposition.
       const first = observations[0]!;
       return {
