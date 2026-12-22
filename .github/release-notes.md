@@ -17,6 +17,11 @@
 - keep findings with anchors in other scripts when a scan stops ([#4232](https://github.com/openai/codex-security/pull/4232))
 - preserve precision in scan matching order ([#3606](https://github.com/openai/codex-security/pull/3606))
 - match composed and decomposed text in search ([#4231](https://github.com/openai/codex-security/pull/4231))
+- make scan and browser test references portable ([#4233](https://github.com/openai/codex-security/pull/4233))
+- block pushes when review metadata is inconclusive ([#4192](https://github.com/openai/codex-security/pull/4192))
+- preserve exact service paths and pending lookups on replay ([#4214](https://github.com/openai/codex-security/pull/4214))
+- preserve investigation options and resource provenance on recovery ([#4219](https://github.com/openai/codex-security/pull/4219))
+- distinguish blocked advisories from pending checks ([#4220](https://github.com/openai/codex-security/pull/4220))
 
 </details>
 

@@ -111,10 +111,7 @@ const answer = z.strictObject({
   assessments: z.array(findingAssessmentSchema),
 });
 
-type CheckOptions = Pick<
-  DependencyAgentRequest,
-  "directory" | "signal" | "model" | "effort" | "codex" | "cyberAccessProgram"
-> & {
+type CheckOptions = Pick<DependencyAgentRequest, "directory" | "signal"> & {
   sourceRoot: string;
   nonSourcePaths?: readonly string[];
   inputs: FindingInput[];
