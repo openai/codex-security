@@ -210,12 +210,13 @@ test("a local export reads only the requested image config in either archive lay
     imageConfig(save(archive(ignored.record)).invoke, image(config.digest)),
     /did not include/,
   );
-  const oversized = save(
-    archive(tarRecord(Buffer.alloc(2 ** 20 + 1), { name: config.name })),
-  );
-  await assert.rejects(
-    imageConfig(oversized.invoke, image(config.digest)),
-    /maxBuffer/,
-  );
-  assert.equal(oversized.killed(), true);
+
+  // Exported configs include build commands that image inspect omits.
+  const history = JSON.stringify({
+    history: [{ created_by: "RUN " + "x".repeat(2 ** 20) }],
+  });
+  const large = layer(history);
+  const docker = save(archive(large.record));
+  const data = await imageConfig(docker.invoke, image(large.digest));
+  assert.equal(data.toString(), history);
 });

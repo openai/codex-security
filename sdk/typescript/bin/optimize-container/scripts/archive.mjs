@@ -89,12 +89,7 @@ export async function imageConfig(invokeDocker, image) {
       ["blobs/sha256/" + hex, image.Id],
       [hex + ".json", image.Id],
     ]),
-    (_, size, take) => {
-      // Bound buffered metadata like other Docker responses.
-      if (size > 2 ** 20)
-        throw new Error("Docker image configuration exceeded maxBuffer");
-      return buffer(take(size));
-    },
+    (_, size, take) => buffer(take(size)),
   );
   if (!entries.has(image.Id))
     throw new Error("Docker save did not include the image configuration");
