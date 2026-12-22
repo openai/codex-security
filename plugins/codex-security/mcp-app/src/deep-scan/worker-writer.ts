@@ -23,11 +23,16 @@ export function toolResultText(result: unknown): string[] {
 export class InvalidWorkerDraft extends Error {
   static readonly code = "invalid_worker_draft";
 
-  static classify({ result }: McpToolCallItem) {
+  static classify({ result, error }: McpToolCallItem) {
     // MCP rejects schema errors before our handler can attach its error code.
-    const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
+    const prefix = `-32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
     return record(result?.structured_content)?.code === this.code ||
-      toolResultText(result).some((text) => text.startsWith(prefix))
+      (result == null &&
+        typeof error?.message === "string" &&
+        error.message.startsWith(`Mcp error: ${prefix}`)) ||
+      toolResultText(result).some((text) =>
+        text.startsWith(`MCP error ${prefix}`),
+      )
       ? "rejected"
       : "transport";
   }

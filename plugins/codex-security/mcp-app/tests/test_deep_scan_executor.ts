@@ -90,6 +90,12 @@ const failedArtifactTool = {
   status: "failed",
 };
 
+const inputError = `-32602: Input validation error: Invalid arguments for tool ${failedArtifactTool.tool}: invalid draft`;
+
+function nativeError(message: string) {
+  return { result: null, error: { message: `Mcp error: ${message}` } };
+}
+
 function resultWithText(text: string) {
   return { content: [{ type: "text", text }] };
 }
@@ -2664,12 +2670,12 @@ async function testWorkerShutdown(
   );
   const prompt = path.join(fixture.root, "prompt.md");
   const hang = "COMPLETE_THEN_HANG_IGNORE_TERMINATION";
-  const schemaError = resultWithText(
-    `MCP error -32602: Input validation error: Invalid arguments for tool ${failedArtifactTool.tool}: invalid draft`,
-  );
+  const schemaError = profiled
+    ? nativeError(inputError)
+    : { result: resultWithText(`MCP error ${inputError}`) };
   const failure = {
     type: "item.completed",
-    item: { ...failedArtifactTool, result: schemaError },
+    item: { ...failedArtifactTool, ...schemaError },
   };
   await writeFile(
     prompt,
@@ -2909,11 +2915,17 @@ async function testDraftSubmissionLimit() {
         result: resultWithText("Injected checkpoint write failure"),
       }),
     ]);
-    const incomplete = await run(rejected, {
-      ...failedArtifactTool,
-      result: {},
-    });
-    assert.equal(incomplete.draftSubmissionFailure, "transport");
+    for (const response of [
+      { result: {} },
+      nativeError(inputError.replace(failedArtifactTool.tool, "other")),
+      nativeError(inputError.replace("-32602", "-32603")),
+    ]) {
+      const item = { ...failedArtifactTool, ...response };
+      assert.equal(
+        (await run(rejected, item)).draftSubmissionFailure,
+        "transport",
+      );
+    }
     assert.equal(failed.draftSubmissionFailure, "rejected");
     assert.equal(failed.draftCall, "failed");
     assert.equal(failed.usage, undefined);
