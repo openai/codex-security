@@ -29,6 +29,12 @@ export function caseFold(value: string): string {
   });
 }
 
+// Match canonically equivalent spellings too. A file name can store é or 설 as
+// separate code points while a typed query uses the composed character.
+export function folded(value: string): string {
+  return caseFold(value.normalize("NFD")).normalize("NFC");
+}
+
 export function folderName(path: string): string {
   // Preserve the empty final component after a separator.
   if (path.endsWith("/") || path.endsWith(sep)) return "";

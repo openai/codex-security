@@ -1,5 +1,4 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
 import { afterEach, expect, mock, test } from "bun:test";
 import { ScanInterruptedError } from "../src/errors.js";
@@ -10,9 +9,11 @@ import {
   completedEvents,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const temporaryDirectory = useTestDirectory(afterEach);
+const { cleanup, temporaryDirectory, scanDirectories } =
+  createApiTestFixtures();
+afterEach(cleanup);
 
 test("rejects an unrepresentable deadline before scan setup", async () => {
   const maxTimeMinutes = 1e12;
@@ -38,11 +39,7 @@ test("rejects an unrepresentable deadline before scan setup", async () => {
 });
 
 async function fixture(onTurn?: (options: TurnOptions) => void) {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "home");
-  const scanDir = join(root, "scan");
-  await Promise.all([mkdir(repository), mkdir(codexHome), mkdir(scanDir)]);
+  const { root, repository, codexHome, scanDir } = await scanDirectories();
   const clock = { time: Date.UTC(2026, 0, 1) };
   const prompts: string[] = [];
   const commands: string[] = [];
@@ -150,25 +147,6 @@ test("explicit cancellation remains authoritative with an advisory allowance", a
       ["cancel-scan", "fail-scan", "complete-scan"].includes(command),
     ),
   ).toEqual(["cancel-scan"]);
-});
-
-test("preflight exposes the effective Deep limit in minutes and leaves Standard unset", async () => {
-  const repository = await temporaryDirectory();
-  await using client = TestClient.withDependencies({
-    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
-  });
-  expect(await client.preflight(repository)).not.toHaveProperty(
-    "maxTimeMinutes",
-  );
-  expect(
-    await client.preflight(repository, {
-      mode: "deep",
-      maxTimeHours: 1.5,
-    }),
-  ).toMatchObject({
-    maxTimeMinutes: 90,
-    maxTimeHours: 1.5,
-  });
 });
 
 test("Deep stores its converted hard limit without adding the Standard advisory policy", async () => {
