@@ -13,7 +13,7 @@ Work inline. Do not delegate, use deep triage mode, search for unrelated vulnera
 
 ## Intake
 
-Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If neither a finding nor a source to retrieve is supplied, ask for one before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If neither a finding nor a source to retrieve is supplied, ask for one, list these formats, and stop before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
 
 ### HackerOne and Gmail intake
 
