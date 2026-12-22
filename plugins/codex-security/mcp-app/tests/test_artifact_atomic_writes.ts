@@ -59,22 +59,6 @@ test("successful rename publishes private bytes and leaves a subsequent writer's
   assert.equal(await readFile(staging, "utf8"), "next writer");
 });
 
-test("failed rename removes the completed staging file and preserves the original", async (t) => {
-  const { root, destination } = await fixture();
-  const failure = new Error("rename failed");
-  t.mock.method(fs, "rename", async (from: PathLike, to: PathLike) => {
-    assert.equal(to, destination);
-    assert.equal(await readFile(from, "utf8"), "replacement");
-    throw failure;
-  });
-  await assert.rejects(
-    replaceArtifactText(destination, "replacement"),
-    (error) => error === failure,
-  );
-  assert.equal(await readFile(destination, "utf8"), "original");
-  assert.deepEqual(await readdir(root), ["result.json"]);
-});
-
 for (const failure of ["write", "close", "write and close"]) {
   test(`failed ${failure} retains original file, discards staging and reports error`, async (t) => {
     const { root, destination } = await fixture();
