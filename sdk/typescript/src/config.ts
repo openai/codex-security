@@ -328,11 +328,6 @@ export function scanProviderAuth(
   };
 }
 
-/** @internal */
-export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  return scanProviderAuth(config).commandAuth;
-}
-
 /** @internal Keep host-side helpers independent of the source checkout. */
 export function resolveCommandAuthConfig(
   config: JsonObject,

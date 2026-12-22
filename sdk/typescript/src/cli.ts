@@ -160,14 +160,13 @@ import {
   environmentValue,
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
-  scanCodexHome,
   findingPages,
   readFindingPage,
   type FindingQuery,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
-  runtimeScanAuthentication,
+  withStoredCredentialType,
   selectedScanEnvironment,
   type DeepScanOptions,
   type ScanAuthMode,
@@ -2419,7 +2418,9 @@ async function runCodexSkillProcess(
           ...resolved.configOverrides.flatMap((value) => ["--config", value]),
         ];
       const stored =
-        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+        authentication.method === "stored_credentials" && requiresOpenAiAuth
+          ? authentication
+          : undefined;
       const isolated =
         !stored &&
         (validationProvider ||
@@ -2486,16 +2487,10 @@ async function runCodexSkillProcess(
         ) {
           throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
         }
-        authentication = await runtimeScanAuthentication(
-          selected,
-          codexHome,
-          output.auth,
-          provider,
-        );
+        authentication = await withStoredCredentialType(stored, codexHome);
         checkPatchAccount =
-          authentication.method === "stored_credentials" &&
           output.appServer?.threadSource ===
-            CODEX_SECURITY_THREAD_SOURCES.remediation;
+          CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
           const controller = new AbortController();
           const signal = output.signal ?? controller.signal;
@@ -6361,7 +6356,7 @@ export async function main(
                 chooseAuthentication: async (config, auth, signal) => {
                   const effectiveConfig = await mergedCodexConfig(
                     config,
-                    scanCodexHome(dependencies.environment),
+                    configuredCodexHome(dependencies.environment),
                   );
                   return await chooseInteractiveAuthentication(
                     {
@@ -7274,7 +7269,7 @@ export async function main(
           ) {
             const dashboardConfig = await mergedCodexConfig(
               config,
-              scanCodexHome(dependencies.environment),
+              configuredCodexHome(dependencies.environment),
             );
             const candidate = new ScanDashboard(errorOutput, {
               repository,
@@ -9020,7 +9015,7 @@ export async function main(
             await prepareLoginConfig(
               environment.CODEX_HOME,
               await readCodexAuthConfig(
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 true,
               ),
             );
@@ -9078,7 +9073,7 @@ export async function main(
             if (authentication.method !== "api_key")
               await initialCredentialsAvailable(
                 dependencies.environment,
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 environment.CODEX_HOME,
               );
             if (!structured)
@@ -9132,7 +9127,7 @@ export async function main(
         exitCode = await withLoginEnvironment((environment) =>
           logoutCredentialHome(
             environment.CODEX_HOME,
-            scanCodexHome(dependencies.environment),
+            configuredCodexHome(dependencies.environment),
             (store) =>
               dependencies.runCodex(
                 nativeLogoutArgs(store),
@@ -9258,7 +9253,7 @@ export async function main(
         );
         const resolved = resolveScanSettings(project, {}, directory);
         deepScanOptions(resolved.options);
-        const home = scanCodexHome(dependencies.environment);
+        const home = configuredCodexHome(dependencies.environment);
         const overrides = resolved.config.codexOverrides;
         const effective = mergeCodexOverrides(
           await readCodexFileProfile(overrides, home),
@@ -12427,7 +12422,7 @@ async function investigationSettings(
   checkoutOwned: boolean,
 ) {
   const projectCodex = project?.input.codex ?? {};
-  const home = scanCodexHome(environment);
+  const home = configuredCodexHome(environment);
   const ambient = resolveCodexProfile(await readCodexHomeConfig(environment));
   // The launcher loads ambient provider definitions directly from the private home.
   delete ambient["model_providers"];
@@ -13417,7 +13412,7 @@ async function runSkill(
   }
   const effectiveOverrides = resolveCommandAuthConfig(
     overrides,
-    scanCodexHome(options.environment ?? dependencies.environment),
+    configuredCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
   const context = await readValidationContext(directory, options);
@@ -14646,7 +14641,10 @@ async function executeScan(
       (inlineProfiles === undefined ||
         !isJsonObject(inlineProfiles) ||
         !isJsonObject(inlineProfiles[selectedProfileName] ?? null))
-        ? await loadCodexConfig(config, scanCodexHome(dependencies.environment))
+        ? await loadCodexConfig(
+            config,
+            configuredCodexHome(dependencies.environment),
+          )
         : {
             config: { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides },
             overrides: config.codexOverrides ?? {},
@@ -16696,7 +16694,7 @@ async function parseScanCodexOverrides(
     return explicit;
   const profile = await readCodexFileProfile(
     overrides,
-    scanCodexHome(environment),
+    configuredCodexHome(environment),
   );
   return completeProviderOverrides(
     explicit,
