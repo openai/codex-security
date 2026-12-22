@@ -5,7 +5,7 @@ import { configuredCodexHome } from "../auth.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "../errors.js";
-import type { FindingSearchScope } from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-store.js";
 import { type FindingWorkflow, workflowDigest } from "../finding-workflow.js";
 import { CODEX_EXECUTABLE_VERSION } from "../version.js";
 import {
