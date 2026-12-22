@@ -65,7 +65,7 @@ async function withHistory<T>(
   });
 }
 
-// Comparisons only read history. A missing profile has no scans to compare.
+// Comparison lookups may repair existing details but need no new profile.
 async function readSavedHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,

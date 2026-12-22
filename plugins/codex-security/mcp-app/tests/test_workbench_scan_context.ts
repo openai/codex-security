@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { parseJson } from "../src/helpers/json.ts";
+import { importPluginSource } from "./import-module.ts";
 import { bundledWorkbench, pipedWorkbench } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
@@ -21,30 +22,37 @@ test("scan and finding lookups leave empty history uninitialized", async (t) => 
 });
 
 test("comparisons and imported findings leave empty history uninitialized", async (t) => {
+  const { dispatchWorkbench } = await importPluginSource(
+    "src/workbench/commands.ts",
+  );
   const { command, state, targetPath } = await createWorkbenchFixture(t);
   const repository = targetPath;
-  const reads: [string, object][] = [
-    ["read-external-findings", { repository }],
-    ["read-external-findings", { repository, importId: "missing" }],
-    ["list-external-imports", { repository }],
-    ["list-external-finding-publications", { repository }],
-    ["compare-scans", { beforeScanId: "deadbeef", afterScanId: "feedbeef" }],
-    ["compare-scans", { beforeScanId: "short", afterScanId: "feedbeef" }],
-    ["list-unmatched-scan-pairs", { repository }],
-    ["list-unmatched-scan-pairs", { repository, afterScanId: "deadbeef" }],
-  ];
-  const answer = ([action, payload]: [string, object]) => {
-    try {
-      return pipedWorkbench(state, action, payload);
-    } catch (error) {
-      return String((error as { stderr: string }).stderr);
-    }
+  const read = (name: string, payload: object = { repository }) =>
+    dispatchWorkbench(name, state, payload);
+  const pairs = (afterScanId?: string) =>
+    read("list-unmatched-scan-pairs", { repository, afterScanId });
+  const compare = (beforeScanId: string) =>
+    read("compare-scans", { beforeScanId, afterScanId: "feedbeef" });
+  const empty = async () => {
+    assert.deepEqual(await read("read-external-findings"), { findings: [] });
+    assert.deepEqual(await read("list-external-imports"), { imports: [] });
+    assert.deepEqual(await read("list-external-finding-publications"), {
+      publications: [],
+    });
+    await assert.rejects(
+      read("read-external-findings", { repository, importId: "missing" }),
+      /Import does not exist/,
+    );
+    await assert.rejects(compare("deadbeef"), /scan not found/);
+    await assert.rejects(compare("short"), /at least eight characters/);
+    await assert.rejects(pairs("deadbeef"), /not a completed scan/);
+    return pairs();
   };
-  const fresh = reads.map(answer);
+  const fresh = await empty();
+  assert.equal(fresh.scanCount, 0);
   assert.equal(existsSync(state), false);
-  // A fresh profile answers like an initialized empty history.
   await command("database-info", {});
-  assert.deepEqual(reads.map(answer), fresh);
+  assert.deepEqual(await empty(), fresh);
 });
 
 test(
