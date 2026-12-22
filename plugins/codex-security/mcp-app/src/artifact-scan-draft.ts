@@ -4111,17 +4111,27 @@ function requireTextArray(
   return [...value];
 }
 
-function semanticIdentifier(value: string, fallback: string): string {
+/** Suffix an ASCII slug of text with letters outside the Latin script. */
+export function otherScriptIdentifier(
+  value: string,
+  identifier: string,
+): string | undefined {
   const text = value.normalize("NFKD").toLowerCase();
-  const identifier = text
+  // The ASCII slug drops letters from other scripts. Keep accents and
+  // separators in the digest to distinguish words and paths.
+  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return;
+  const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
+  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
+}
+
+function semanticIdentifier(value: string, fallback: string): string {
+  const identifier = value
+    .normalize("NFKD")
+    .toLowerCase()
     .replace(/[\u0300-\u036f]/gu, "")
     .replace(/[^a-z0-9._/-]+/gu, "-")
     .replace(/^[^a-z0-9]+|-+$/gu, "");
-  // The ASCII slug drops letters from other scripts. Keep accents and
-  // separators in the digest to distinguish words and paths.
-  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
-  const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
-  return `${identifier || "finding"}-${digest.slice(0, 16)}`;
+  return otherScriptIdentifier(value, identifier) ?? (identifier || fallback);
 }
 
 function reviewStateFromSummary(scan: JsonObject): JsonObject {
