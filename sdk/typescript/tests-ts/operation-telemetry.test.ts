@@ -800,10 +800,11 @@ async function checkAttemptSummary(deferred: boolean) {
       { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER, 9) },
     ]),
   ).toMatchObject({ observedTokens: null, totalTokens: null });
-  for (const usage of [null, { ...measurement(3, 2).usage!, total_tokens: 4 }]) {
+  const validMeasurement = measurement(3, 2);
+  for (const usage of [null, { ...validMeasurement.usage!, total_tokens: 4 }]) {
     expect(
       summarizeOperationTelemetry([
-        { ...terminal, measurement: { ...measurement(3, 2), usage } },
+        { ...terminal, measurement: { ...validMeasurement, usage } },
       ]),
     ).toMatchObject({
       observedTokens: 0,
