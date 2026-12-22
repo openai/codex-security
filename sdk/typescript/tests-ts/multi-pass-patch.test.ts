@@ -909,7 +909,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     if (command === "git")
       return runRepositoryCommand(command, args, cwd, options);
     expect(command).toBe("gh");
-    if (args[1] === "list") return "";
+    if (args[1] === "list") return "[]";
     expect(args.slice(0, 3)).toEqual(["pr", "create", "--draft"]);
     drafts.push(args);
     return url;
@@ -1380,7 +1380,7 @@ function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
   return f.cli([finding, "--create-pr"], {
     async runRepositoryCommand(cmd, args, cwd, options) {
       if (cmd === "gh")
-        return args[1] === "list" ? "" : "https://example.test/review/1";
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
       return runRepositoryCommand(cmd, args, cwd, options);
     },
   });
@@ -1708,7 +1708,7 @@ test.each(["commit", "before push"] as const)(
       if (cmd !== "git") {
         if (stage === "before push" && args[1] === "list")
           f.signals.emit("SIGINT");
-        return args[1] === "list" ? "" : "https://example.test/review/1";
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
       }
       if (args[0] === "push") pushes++;
       const result = await runRepositoryCommand(cmd, args, cwd, options);
@@ -1813,7 +1813,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
         },
         async runRepositoryCommand(cmd, args, cwd, opts) {
           if (cmd === "git") return runRepositoryCommand(cmd, args, cwd, opts);
-          if (args[1] === "list") return "";
+          if (args[1] === "list") return "[]";
           draft = args.join("\n");
           return "https://example.test/review/1";
         },

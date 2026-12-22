@@ -26,12 +26,12 @@ import {
 } from "../../reachability.js";
 import {
   DependencyInvestigationBlockedError,
-  type BlockedCheck,
+  blockedCheckFromError,
   type DependencyProgressSink,
   type AnalyzerBatch,
   type VulnerabilityIdentity,
   completedVulnerability,
-  blockedVulnerability,
+  incompleteVulnerability,
   emitReviewed,
 } from "../../check-output.js";
 export { DependencyInvestigationBlockedError } from "../../check-output.js";
@@ -94,7 +94,7 @@ type Dependencies = {
 
 export type ReviewedCheckOptions = Pick<
   DependencyAgentRequest,
-  "directory" | "signal" | "model" | "effort" | "codex" | "cyberAccessProgram"
+  "directory" | "signal"
 > & {
   subject: string;
   vulnDescription?: string;
@@ -540,10 +540,6 @@ async function investigateIssue(
               if (!submitting) evidenceLimitations.add(message);
             },
           }),
-        model: options.model,
-        effort: options.effort,
-        codex: options.codex,
-        cyberAccessProgram: options.cyberAccessProgram,
       });
 
     const review = createReviewer({
@@ -767,20 +763,13 @@ export async function runReviewedDependencyCheck(
       batch.vulnerabilities.push(report);
     } catch (error) {
       signal.throwIfAborted();
-      const blocked: BlockedCheck =
-        error instanceof DependencyInvestigationBlockedError
-          ? error.outcome
-          : {
-              status: "blocked",
-              code: "INVESTIGATION_BLOCKED",
-              reason: errorMessage(error),
-            };
+      const block = blockedCheckFromError(error);
       batch.status = "blocked";
       batch.reason = batch.reason
-        ? `${batch.reason}\n${blocked.reason}`
-        : blocked.reason;
+        ? `${batch.reason}\n${block.reason}`
+        : block.reason;
       batch.vulnerabilities.push(
-        blockedVulnerability(issueIdentity(issue), "repository", blocked),
+        incompleteVulnerability(issueIdentity(issue), "repository", { block }),
       );
       if (
         (!(error instanceof DependencyInvestigationBlockedError) ||
@@ -790,16 +779,9 @@ export async function runReviewedDependencyCheck(
         batch.halt = true;
         for (const pending of issues.slice(index + 1))
           batch.vulnerabilities.push(
-            blockedVulnerability(
-              issueIdentity(pending),
-              "repository",
-              {
-                status: "blocked",
-                code: "INVESTIGATION_BLOCKED",
-                reason: "An earlier advisory stopped the investigation.",
-              },
-              "pending",
-            ),
+            incompleteVulnerability(issueIdentity(pending), "repository", {
+              pending: "An earlier advisory stopped the investigation.",
+            }),
           );
         break;
       }
