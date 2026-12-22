@@ -5,7 +5,7 @@ import { mkdir, symlink } from "node:fs/promises";
 import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { after, test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { replaceFile, resolvedPathText } from "../src/helpers/helper-files.ts";
 import { expandHome } from "../src/helpers/resolve-security-md.ts";
 import { sqliteFilename } from "../src/windows-path.ts";
@@ -14,14 +14,14 @@ import {
   bundledMcpDefine,
   importSource,
 } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { saveEnvironment } from "./support/environment.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { registerWorkerExecutableFirstLaunchTests } from "./windows_executable_first_launch_cases.ts";
 
 const define = bundledMcpDefine("helpers");
 const windows = { skip: process.platform !== "win32" };
 const packagedHelper = bundledMcpUrl("helpers");
-const directories = createTemporaryDirectories(true);
-after(() => directories.cleanup());
+const directories = testDirectories(test);
 
 const { replaceArtifactText } = (await importSource(
   "src/artifact-io.ts",
@@ -345,15 +345,6 @@ test("resolved text preserves ordinary paths, aliases, and missing suffixes", as
 const { git, runTool } = await importSource("src/helpers/inventory-git.ts", {
   define,
 });
-function restoreSettings(t: TestContext, keys: string[]) {
-  const saved = keys.map((key) => [key, process.env[key]] as const);
-  t.after(() => {
-    for (const [key, value] of saved) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-}
 
 test(
   "Windows inventory honors an explicit Git .com executable beside a .com.exe sibling",
@@ -369,7 +360,7 @@ test(
       "NODE_OPTIONS",
       "INVENTORY_PROCESS_FIXTURE",
     ];
-    restoreSettings(t, names);
+    t.after(saveEnvironment(names));
     nodeFs.mkdirSync(repo);
     nodeFs.mkdirSync(tools);
     // Preloads run before Node handles Git's -c arguments as syntax checking.
@@ -453,7 +444,7 @@ test(
       "INVENTORY_PROCESS_FIXTURE",
       "NoDefaultCurrentDirectoryInExePath",
     ];
-    restoreSettings(t, names);
+    t.after(saveEnvironment(names));
     nodeFs.mkdirSync(tools, { recursive: true });
     nodeFs.copyFileSync(process.execPath, join(tools, "rg.exe"));
     nodeFs.mkdirSync(shim);

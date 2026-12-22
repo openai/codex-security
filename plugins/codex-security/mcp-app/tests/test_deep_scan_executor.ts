@@ -3,7 +3,8 @@ import {
   resolveCodexPath,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
-  parseDeepScan,
+} from "./support/deep-scan-executor-module.ts";
+import {
   temporaryDirectories,
   fakeCodexFixture,
   workerRequest,
@@ -21,9 +22,8 @@ import {
   workerGitEnvironment,
   workerRuntimeEnvironment,
   workerScanEnvironment,
-  restoreEnv,
-  replaceEnvironment,
 } from "./support/fake-codex-source.ts";
+import { replaceEnvironment, restoreEnv } from "./support/environment.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
@@ -2240,6 +2240,8 @@ async function testExternalProviderCredentialsReachWorker() {
 }
 
 async function testLargeScopeTransport() {
+  const { parseDeepScan }: typeof import("../src/deep-scan/response.js") =
+    await importSource("src/deep-scan/response.ts");
   return withWorkerFixture(async (fixture, prompt, output) => {
     const paths = Array.from(
       { length: 16384 },

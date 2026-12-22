@@ -3,8 +3,13 @@ import assert from "node:assert/strict";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
+import { replaceEnvironment } from "./support/environment.ts";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { writeJson } from "./support/json.ts";
+import {
+  createTemporaryDirectories,
+  testDirectories,
+} from "./support/temporary-directories.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
@@ -29,29 +34,25 @@ const writeReceipt = (
   attemptId = "attempt",
   observedAt = end,
 ) =>
-  writeFile(
-    join(receipts, attemptId + ".json"),
-    JSON.stringify({
-      scanId: id,
-      kind: "discovery",
-      schemaVersion: 1,
-      attemptId,
-      threadId: "child",
-      source: "codex_sdk",
-      usageScope: "thread_cumulative",
-      startedAt: begin,
-      observedAt,
-      usage,
-    }),
-  );
+  writeJson(join(receipts, attemptId + ".json"), {
+    scanId: id,
+    kind: "discovery",
+    schemaVersion: 1,
+    attemptId,
+    threadId: "child",
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    startedAt: begin,
+    observedAt,
+    usage,
+  });
 
 test("attempt names do not decide between partial worker cache counts", async (t) => {
   const { usageReceipts } = await importSource(
     "src/workbench/usage-receipts.ts",
   );
   const { timestamp } = await importSource("src/workbench/usage-values.ts");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const state = await dirs.create("worker-usage-");
   const files = join(state, "codex-home", "worker-usage", id);
   await mkdir(files, { recursive: true });
@@ -187,8 +188,7 @@ test(
   "usage includes worker attempts, ownership, inherited sessions and validation",
   { skip },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+    const dirs = testDirectories(t);
     const state = await dirs.create("usage-");
     const db = open(t, join(state, "workbench.sqlite3"));
     db.exec(
@@ -378,8 +378,7 @@ test(
   "compressed usage verifies every frame even after the bound turn ends",
   { skip },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+    const dirs = testDirectories(t);
     const root = await dirs.create("usage-zst-");
     const path = join(root, "session.jsonl.zst");
     const data = Buffer.concat([
@@ -398,8 +397,7 @@ test(
 );
 
 test("state discovery selects numeric versions and literal explicit paths", async (t) => {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const home = await dirs.create("usage-state-");
   const nested = join(home, "sqlite");
   await mkdir(nested);
@@ -441,15 +439,6 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   }
 });
 
-function useStateIndex(t: TestContext, path: string) {
-  const previous = process.env.CODEX_STATE_DB;
-  process.env.CODEX_STATE_DB = path;
-  t.after(() => {
-    if (previous === undefined) delete process.env.CODEX_STATE_DB;
-    else process.env.CODEX_STATE_DB = previous;
-  });
-}
-
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -471,7 +460,7 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
     "src/workbench/usage-completion.ts",
   );
   const path = join(state, "state.sqlite");
-  useStateIndex(t, path);
+  t.after(replaceEnvironment({ CODEX_STATE_DB: path }));
   const finalize = (changes = {}) =>
     finalizeScanUsage(db, state, { ...turn, scanId, ...changes });
   const saved = () =>
@@ -603,21 +592,18 @@ async function sessionUsage(
     attempt = 1,
   ) {
     const attemptId = "session-" + attempt;
-    return writeFile(
-      join(receipts, attemptId + ".json"),
-      JSON.stringify({
-        scanId: id,
-        kind,
-        schemaVersion: 1,
-        attemptId,
-        threadId,
-        source: "codex_sdk",
-        usageScope: "thread_cumulative",
-        startedAt: begin,
-        observedAt: end,
-        usage: total === null ? null : counts(total),
-      }),
-    );
+    return writeJson(join(receipts, attemptId + ".json"), {
+      scanId: id,
+      kind,
+      schemaVersion: 1,
+      attemptId,
+      threadId,
+      source: "codex_sdk",
+      usageScope: "thread_cumulative",
+      startedAt: begin,
+      observedAt: end,
+      usage: total === null ? null : counts(total),
+    });
   }
   return { db, state, index, collect, receipt, cleanup: () => dirs.cleanup() };
 }
@@ -822,7 +808,7 @@ for (const [name, leadSources, phase, total, count] of [
     await command("set-scan-thread", owner);
     const dirs = createTemporaryDirectories(true);
     const index = join(await dirs.create("lead-usage-"), "state.sqlite");
-    useStateIndex(t, index);
+    t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
     const { rollout } = indexedSessions(
       t,
       state,
@@ -852,21 +838,15 @@ for (const [name, leadSources, phase, total, count] of [
       ...owner,
       validationThreadId: independentReview ? "current" : undefined,
     });
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({ findings: [] }),
-    );
-    await writeFile(
-      join(scanDir, "scan-manifest.json"),
-      JSON.stringify({
-        scan: {
-          target: { kind: contract.target.allowedKinds[0] },
-          mode: "scoped_path",
-          scope: { includePaths: ["fixture.py"], excludePaths: [] },
-          reviewState: { surfaces: [], deferred: [] },
-        },
-      }),
-    );
+    await writeJson(join(scanDir, "findings.json"), { findings: [] });
+    await writeJson(join(scanDir, "scan-manifest.json"), {
+      scan: {
+        target: { kind: contract.target.allowedKinds[0] },
+        mode: "scoped_path",
+        scope: { includePaths: ["fixture.py"], excludePaths: [] },
+        reviewState: { surfaces: [], deferred: [] },
+      },
+    });
     const { scan } = await command("complete-scan", {
       scanId,
       costJson: JSON.stringify({ usage: live }),

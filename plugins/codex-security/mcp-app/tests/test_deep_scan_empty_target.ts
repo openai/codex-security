@@ -27,7 +27,7 @@ import {
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment, saveEnvironment } from "./support/environment.ts";
 
 const server = fileURLToPath(bundledMcpServerUrl);
 const native = process.platform === "linux" && existsSync("/proc/self/fd");
@@ -91,14 +91,13 @@ test(
 
     // A nested dangling link counts as content, but may never be explicitly selected.
     await symlink("missing", Buffer.concat([raw, Buffer.from("/link")]));
-    const previous = process.env.NODE_OPTIONS;
+    const restore = saveEnvironment(["NODE_OPTIONS"]);
     try {
       // Process startup overrides must not load code from the target.
       process.env.NODE_OPTIONS = "--require=./missing-target-preload.js";
       await inspect(run);
     } finally {
-      if (previous === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = previous;
+      restore();
     }
     run.includePaths = [".", "\udcff/link"];
     await assert.rejects(inspect(run), /symbolic links/iu);

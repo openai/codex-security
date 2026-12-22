@@ -18,13 +18,15 @@ import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
 import {
   CodexSdkWorkerExecutor,
+  resolveCodexPath,
+} from "./support/deep-scan-executor-module.ts";
+import {
   type FakeCodexFixture,
   fakeCodexFixture,
-  resolveCodexPath,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 const changed = {
   name: "DeepScanNonRetryableError",

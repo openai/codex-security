@@ -4,13 +4,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
 
 test("artifact reads and writes hold the selected directory through file lookup", async (t) => {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const base = await dirs.create("publication-");
   const root = join(base, "scan");
   fs.mkdirSync(root);

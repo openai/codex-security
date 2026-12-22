@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { stableTargetId } from "../src/workbench/repository-migrations.ts";
 import { upgradeFiles } from "./support/upgrade.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import {
   applyMigrations,
   migrationsThrough,
@@ -13,8 +13,7 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 test("unscanned Git targets are bound only by the repository-aware migration", async (t) => {
   const root = await temporary.create("unscanned-workspace-");

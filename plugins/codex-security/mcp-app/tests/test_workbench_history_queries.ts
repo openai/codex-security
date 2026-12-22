@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
@@ -538,12 +539,7 @@ test("only explained prior false positives become feedback, with later decisions
 
 test("absolute home-relative repository paths resolve through missing components, while relative paths stay unavailable", async (t) => {
   const { root, db, repositories } = await history(t);
-  const home = process.env.HOME;
-  process.env.HOME = root;
-  t.after(() => {
-    if (home === undefined) delete process.env.HOME;
-    else process.env.HOME = home;
-  });
+  t.after(replaceEnvironment({ HOME: root }));
   for (const [id, path, available] of [
     ["home", "~/missing/../needle-first", true],
     ["relative", ".", false],

@@ -200,18 +200,3 @@ export function workerScanEnvironment(root: string) {
     CODEX_MCP_NODE_PATH: path.join(root, "scan node"),
   };
 }
-
-export function restoreEnv(name: string, value: string | undefined) {
-  if (value === undefined) delete process.env[name];
-  else process.env[name] = value;
-}
-
-export function replaceEnvironment(update: NodeJS.ProcessEnv) {
-  const saved = Object.keys(update).map(
-    (name) => [name, process.env[name]] as const,
-  );
-  for (const [name, value] of Object.entries(update)) restoreEnv(name, value);
-  return () => {
-    for (const [name, value] of saved) restoreEnv(name, value);
-  };
-}

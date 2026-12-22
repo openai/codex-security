@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
 const { renderFindingsHtml } = await importSource("src/findings-html.ts");
@@ -441,8 +441,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
   const { loadSealedContract } = await importPluginSource(
     "src/sealed-contract.ts",
   );
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("sealed-legacy-");
   const fixture = join(import.meta.dirname, "../../examples/completed-scan");
   const manifest = await readJson(fixture, "scan-manifest.json");
@@ -498,8 +497,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("sarif-source-");
   const source = join(root, "src");
   await mkdir(source);

@@ -2,6 +2,14 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+export function testDirectories(context: {
+  after(cleanup: () => Promise<void>): void;
+}) {
+  const directories = createTemporaryDirectories(true);
+  context.after(directories.cleanup);
+  return directories;
+}
+
 export function createTemporaryDirectories(
   canonicalize = false,
   removeDirectory = (root: string) =>

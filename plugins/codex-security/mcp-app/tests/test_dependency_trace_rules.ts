@@ -1,3 +1,4 @@
+import { replaceEnvironment } from "./support/environment.ts";
 import { available } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { writeFile, chmod, readFile } from "node:fs/promises";
@@ -12,7 +13,8 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
-import { trace, traceDirectories } from "./support/dependency-trace.ts";
+import { trace } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const basic = (pattern: string, id = "model.arbitrary.operation") => ({
   id,
@@ -33,7 +35,7 @@ const input = (files: string[], rules?: Record<string, unknown>[]) =>
   });
 const native = { skip: !(await available("opengrep")) && "opengrep required" };
 async function setup(t: TestContext, files: Record<string, string>) {
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-custom-rules-");
   for (const [name, text] of Object.entries(files))
     await writeFile(join(root, name), text);
@@ -374,7 +376,7 @@ test(
 
 test("only supplied rules invoke OpenGrep and failed attempts retain their diagnostics", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX executable fixture");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-mandatory-rules-");
   const tools = await dirs.create("trusted-rule-tool-");
   await writeFile(join(root, "calls.py"), "decode(data)\n");
@@ -408,12 +410,7 @@ if(process.argv.includes("--version")) {
 `,
   );
   await chmod(executable, 0o700);
-  const previous = process.env.PATH;
-  process.env.PATH = tools;
-  t.after(() => {
-    if (previous === undefined) delete process.env.PATH;
-    else process.env.PATH = previous;
-  });
+  t.after(replaceEnvironment({ PATH: tools }));
   const provider = localProvider(root);
   const signal = new AbortController().signal;
   const file = {

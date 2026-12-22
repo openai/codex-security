@@ -5,13 +5,13 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { stringify } from "smol-toml";
 import * as z from "zod/v4";
+import { CodexSdkWorkerExecutor } from "./support/deep-scan-executor-module.ts";
 import {
-  CodexSdkWorkerExecutor,
   captureWorkerLaunches,
   fakeCodexFixture,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
-import { replaceEnvironment, restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment, restoreEnv } from "./support/environment.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";

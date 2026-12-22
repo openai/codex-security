@@ -4,6 +4,7 @@ import { symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { replaceEnvironment } from "./support/environment.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
@@ -19,12 +20,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(fixture.state, "absent.toml"),
     CODEX_SECURITY_STATE_DIR: fixture.state,
   })) {
-    const previous = process.env[key];
-    process.env[key] = value;
-    t.after(() => {
-      if (previous === undefined) delete process.env[key];
-      else process.env[key] = previous;
-    });
+    t.after(replaceEnvironment({ [key]: value }));
   }
   const { savedScanCommand } = await importSource("src/workbench-client.ts", {
     define: { __dirname: JSON.stringify(directory) },

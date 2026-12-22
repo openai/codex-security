@@ -1,3 +1,4 @@
+import { restoreEnv } from "./support/environment.ts";
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -19,7 +20,7 @@ import {
   processTrace,
 } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { traceDirectories } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const native = { skip: !(await available("opengrep")) && "opengrep required" };
 const hasRg = await available("rg");
@@ -102,7 +103,7 @@ test(
   "native exact-file results reuse unchanged batches and invalidate only a changed file's batch",
   native,
   async (t) => {
-    const root = await traceDirectories(t).create("trace-exact-");
+    const root = await testDirectories(t).create("trace-exact-");
     const files = await matchingFiles(root, 65);
     const provider = localProvider(root);
     const runs = t.mock.method(provider, "run");
@@ -131,7 +132,7 @@ test(
   "ripgrep and force-tracked ignored discovery both yield all files beyond the cutoff",
   discovery,
   async (t) => {
-    const root = await traceDirectories(t).create("trace-ignored-");
+    const root = await testDirectories(t).create("trace-ignored-");
     const { files } = await trackedIgnoredFiles(root, 641);
     const provider = localProvider(root);
     t.after(provider.close);
@@ -216,7 +217,7 @@ test("collection completes beyond 256 batches and projection preserves the full 
 });
 test("filename discovery is not cut off by the native diagnostic byte budget", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX executable fixture");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-long-filename-list-");
   const tools = await dirs.create("trace-filename-tool-");
   const linked = await dirs.create("trace-linked-tool-");
@@ -235,10 +236,7 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   );
   const originalPath = process.env.PATH;
   process.env.PATH = [root, tools, linked, originalPath].join(delimiter);
-  t.after(() => {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-  });
+  t.after(() => restoreEnv("PATH", originalPath));
   const provider = localProvider(root);
   t.after(provider.close);
   const result = await provider.run(
@@ -263,7 +261,7 @@ test(
   "incomplete filename lists retain verified entries and report a gap",
   posix,
   async (t) => {
-    const dirs = traceDirectories(t);
+    const dirs = testDirectories(t);
     const root = await dirs.create("partial-list-");
     const tools = await dirs.create("partial-list-tool-");
     const output = join(root, "match.py") + "\0" + join(root, "partial");
@@ -297,7 +295,7 @@ async function descriptorLauncherFixture(
   t: TestContext,
   mode: "closing" | "unrelated" | "abort",
 ) {
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-descriptor-source-");
   const tools = await dirs.create("trace-descriptor-launcher-");
   const { files, nonmatches } = await trackedIgnoredFiles(root, 20);
@@ -332,10 +330,7 @@ if (mode==='abort' && stdin) {
     { mode: 0o755 },
   );
   process.env.PATH = tools + delimiter + originalPath;
-  t.after(() => {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-  });
+  t.after(() => restoreEnv("PATH", originalPath));
   const identities = await Promise.all(
     [...files, ...nonmatches].map((file) => stat(join(root, file))),
   );
@@ -452,7 +447,7 @@ test(
   "exact source batches retain path and size failures alongside valid evidence",
   native,
   async (t) => {
-    const dirs = traceDirectories(t);
+    const dirs = testDirectories(t);
     const root = await dirs.create("trace-batch-invalid-");
     await writeFile(
       join(root, "valid.py"),
@@ -530,7 +525,7 @@ test(
   "changed source during native analysis cannot be cached for an identical retry",
   native,
   async (t) => {
-    const root = await traceDirectories(t).create("trace-edit-");
+    const root = await testDirectories(t).create("trace-edit-");
     const path = join(root, "mutable.py");
     const bytes = "decode(data)\n";
     await writeFile(path, bytes);

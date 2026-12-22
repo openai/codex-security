@@ -10,11 +10,8 @@ import {
 import { MAX_GRAPH_RESPONSE_BYTES } from "../src/dependency-trace/graph.ts";
 import type { TraceEvidence } from "../src/dependency-trace/types.ts";
 import { importSource } from "./import-module.ts";
-import {
-  trace,
-  traceDirectories,
-  writeSources,
-} from "./support/dependency-trace.ts";
+import { trace, writeSources } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const traceTool = "trace-code";
 const query = "query-graph";
@@ -28,7 +25,7 @@ type Session = Awaited<ReturnType<typeof open>>;
 type Trace = ReturnType<typeof traceResponse>;
 
 async function fixture(t: TestContext, files: Record<string, string> = {}) {
-  const checkout = await traceDirectories(t).create("trace-checkout-");
+  const checkout = await testDirectories(t).create("trace-checkout-");
   await writeSources(checkout, files);
   const session = async (
     catalog: boolean,
@@ -395,7 +392,7 @@ test("dependency graph sessions preserve source evidence with no service catalog
   ]) {
     await assert.rejects(session.call(name, args));
   }
-  const outside = await traceDirectories(t).create("dependency-trace-outside-");
+  const outside = await testDirectories(t).create("dependency-trace-outside-");
   await writeFile(join(outside, "manifest.txt"), "example\n");
   await symlink(outside, join(checkout, "linked"), "junction");
   const denied = (await session.call(name, {

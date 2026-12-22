@@ -10,7 +10,7 @@ import {
 } from "./deep_scan_executor_fixture.ts";
 import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { restoreEnv } from "./support/environment.ts";
 import { readJson, writeJson } from "./support/json.ts";
 
 // Let the runner retry after a missing result. Capture both actual SDK turns

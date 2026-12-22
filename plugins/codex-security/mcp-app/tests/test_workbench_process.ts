@@ -1,3 +1,4 @@
+import { restoreEnv, saveEnvironment } from "./support/environment.ts";
 import { installedPlugin, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -18,18 +19,14 @@ async function workbench(root = installedPlugin) {
 async function fixture(t: TestContext) {
   const root = await temporaryDirectory("workbench-process-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
-  const env = {
-    CODEX_SECURITY_STATE_DIR: process.env.CODEX_SECURITY_STATE_DIR,
-    CODEX_SECURITY_SCAN_ROOT: process.env.CODEX_SECURITY_SCAN_ROOT,
-    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
-    PATH: process.env.PATH,
-  };
-  t.after(() => {
-    for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
+  t.after(
+    saveEnvironment([
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_SECURITY_SCAN_ROOT",
+      "CODEX_MCP_NODE_PATH",
+      "PATH",
+    ]),
+  );
   process.env.CODEX_SECURITY_STATE_DIR = path.join(root, "state");
   return root;
 }
@@ -79,8 +76,7 @@ await test("workbench helpers use the active runtime with an empty PATH", async 
   const { runWorkbench: execute } = await fixtureWorkbench(root);
   process.env.PATH = "";
   for (const configured of [undefined, "", path.join(root, "selected node")]) {
-    if (configured === undefined) delete process.env.CODEX_MCP_NODE_PATH;
-    else process.env.CODEX_MCP_NODE_PATH = configured;
+    restoreEnv("CODEX_MCP_NODE_PATH", configured);
     const result = await execute(["database-info"]);
     assert.equal(result.node, process.execPath);
     assert.equal(result.configured, configured || process.execPath);
