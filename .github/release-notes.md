@@ -7,7 +7,7 @@
 <details>
 <summary>Changes to review for highlights</summary>
 
-- reconcile live worker progress with saved session events (#4216) ([15fd972](https://github.com/openai/codex-security/commit/15fd972a3dbc07ea639f1ab212815e5313cb1e86))
+- reconcile live worker progress with saved session events ([#4216](https://github.com/openai/codex-security/pull/4216))
 
 </details>
 

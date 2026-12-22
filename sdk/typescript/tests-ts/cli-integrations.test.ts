@@ -552,12 +552,9 @@ command = "other"
     if (isolated.inSubprocess(grouping)) return;
     const project = process.cwd();
     const home = homedir();
-    const { main } = await import("../src/cli.js");
-    const { captureCli } = await import("./support/cli-run.js");
+    const { expectCliExit } = await import("./support/cli-expect.js");
     async function run(...args: string[]) {
-      const stdout = captureCli(main, "stdout");
-      expect(await stdout.run(args, undefined)).toBe(0);
-      return stdout.text();
+      return (await expectCliExit(0, args)).stdout;
     }
     const skills = await run(
       "skill",

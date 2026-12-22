@@ -22,6 +22,7 @@ import type {
   ValidationResult,
 } from "../src/index.js";
 import { CodexSecurityError, ScanResult } from "../src/index.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import type { UpdateNotice } from "../src/version.js";
 import { throwing } from "./support/errors.js";
 
@@ -226,6 +227,14 @@ export function dependencies(
           runOptions.onActivity?.(activity);
         }
         for (const cost of options.costUpdates ?? []) {
+          const { usage, pricingContext } = result.turnResult;
+          const measurement = measurementFromUsage(
+            usage,
+            cost.model,
+            pricingContext,
+          );
+          runOptions.onMeasurement?.(measurement);
+          if (measurement.usage) runOptions.onUsage?.(measurement.usage);
           runOptions.onCost?.(cost);
         }
         for (const progress of options.scanProgress ?? []) {

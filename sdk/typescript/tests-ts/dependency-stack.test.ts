@@ -31,7 +31,7 @@ import {
   submitDependencyAnswer,
   checkReportSchema,
 } from "./support/dependency-report-fixtures.js";
-import { writeJson } from "./support/json.js";
+import { writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -141,7 +141,7 @@ async function sample(root: string, bindSource: boolean) {
     },
   };
   for (const [role, doc] of Object.entries(documents))
-    await writeFile(join(root, role + ".json"), JSON.stringify(doc));
+    await writeCompactJson(join(root, role + ".json"), doc);
   return {
     repo,
     sourcesPath: join(root, "sources.json"),
@@ -303,25 +303,23 @@ test("the stack process gets a private Codex home and can write only its workspa
 test("invalid captures and catalogs fail before either analyzer starts", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-");
   const { repo, stacksPath, sinksPath } = await sample(dir.path, false);
-  await writeFile(
-    sinksPath,
-    JSON.stringify({ format: "codex-security.sinks/v2", cve, sinks: [] }),
-  );
+  await writeCompactJson(sinksPath, {
+    format: "codex-security.sinks/v2",
+    cve,
+    sinks: [],
+  });
   const folder = join(dir.path, "captures");
   await mkdir(folder);
   await writeFile(join(folder, "batch-a.json"), await readFile(stacksPath));
   await writeFile(join(folder, "batch-broken.json"), "{");
-  await writeFile(
-    join(folder, "legacy.json"),
-    JSON.stringify({ format: "codex-security.sampled-stacks/v1", queries: [] }),
-  );
-  await writeFile(
-    join(folder, "empty.json"),
-    JSON.stringify({
-      format: "codex-security.stacks/v2",
-      captures: [{ stacks: [] }],
-    }),
-  );
+  await writeCompactJson(join(folder, "legacy.json"), {
+    format: "codex-security.sampled-stacks/v1",
+    queries: [],
+  });
+  await writeCompactJson(join(folder, "empty.json"), {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [] }],
+  });
   await symlink(stacksPath, join(folder, "link.json"));
   using lookup = spyOn(globalThis, "fetch").mockRejectedValue(
     new Error("unexpected network access"),
@@ -369,7 +367,7 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
     { query: { coverage: "partial" }, stacks: [] },
     { query: {}, stacks: [] },
   );
-  await writeFile(files.stacksPath, JSON.stringify(docs));
+  await writeCompactJson(files.stacksPath, docs);
   const options = { repository: files.repo, input: dir.path, cve };
   const packet = await prepareStackInput(options);
   expect(packet.stacks).toEqual(docs);
@@ -386,7 +384,7 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
   ).rejects.toThrow(/absent/);
   const sources = await load(files.sourcesPath);
   sources.sources[0].id = "decode";
-  await writeFile(files.sourcesPath, JSON.stringify(sources));
+  await writeCompactJson(files.sourcesPath, sources);
   await expect(prepareStackInput(options)).rejects.toThrow(
     /duplicate|repeated/i,
   );
@@ -441,10 +439,7 @@ test("a glob preserves identical captures from separate files in lexical order",
   const batch = JSON.parse(await readFile(stacksPath, "utf8"));
   for (const name of ["z", "a", "b"]) {
     batch.captures[0].origin = name === "z" ? "later" : "first";
-    await writeFile(
-      join(dir.path, "sample-" + name + ".json"),
-      JSON.stringify(batch),
-    );
+    await writeCompactJson(join(dir.path, "sample-" + name + ".json"), batch);
   }
   const packet = await prepareStackInput({
     repository: repo,
@@ -518,10 +513,10 @@ for (const mode of [
     const raw = JSON.parse(await readFile(stacksPath, "utf8"));
     const capture = raw.captures[0];
     capture.stacks.push(structuredClone(capture.stacks[0]));
-    await writeFile(stacksPath, JSON.stringify(raw));
+    await writeCompactJson(stacksPath, raw);
     const scope = "Check external upload requests.";
     const configPath = join(dir.path, "project.json");
-    await writeJson(configPath, {
+    await writeCompactJson(configPath, {
       codex: { mcp_servers: { inventory: { command: "fixture" } } },
       validation: {
         analyzers:
