@@ -1,13 +1,14 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
-import { checkbox, confirm, input, search, Separator } from "@inquirer/prompts";
-import { Octokit } from "@octokit/core";
+import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -17,6 +18,7 @@ const GITHUB_REPOSITORIES_QUERY = `
         after: $cursor
         isArchived: false
         isFork: false
+        ownerAffiliations: [OWNER]
         orderBy: { field: PUSHED_AT, direction: DESC }
       ) {
         nodes {
@@ -41,13 +43,15 @@ interface GitHubRepositoriesResponse {
     repositories: {
       nodes: Array<{
         nameWithOwner: string;
-        pushedAt: string;
-        defaultBranchRef: { target: { oid: string } } | null;
-      }>;
+        pushedAt: string | null;
+        defaultBranchRef: { target: { oid: string } | null } | null;
+      } | null> | null;
       pageInfo: { hasNextPage: boolean; endCursor: string | null };
     };
   } | null;
 }
+
+type PromptOption<Value> = { label: string; value: Value; short?: string };
 
 export interface BulkScanPrompt {
   isInteractive(): boolean;
@@ -64,13 +68,13 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly (PromptOption<Value> & { searchText?: string })[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly PromptOption<Value>[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -125,7 +129,7 @@ export async function runBulkScanWizard(
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      `Interactive repository selection requires a terminal. Provide a CSV with '${CLI_NAME} bulk-scan repositories.csv --output-dir ./security-scans'.`,
     );
   }
   signal?.throwIfAborted();
@@ -146,25 +150,30 @@ export async function runBulkScanWizard(
     return null;
   }
 
-  prompt.write(`\nFound ${discovered.length} repositories.\n`);
-  const repositories = await selectGitHubRepositories(discovered, prompt);
+  prompt.write(`\nFound ${formatRepositoryCount(discovered.length)}.\n`);
+  const repositories = await selectGitHubRepositories(
+    discovered,
+    prompt,
+    signal,
+  );
 
-  const outputDir = resolve(
-    dependencies.currentDirectory(),
-    expandHome(
+  const outputDir = await resolveScanOutputPath(
+    resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
         defaultOutputDir,
+        signal,
       ),
+      dependencies.currentDirectory(),
     ),
   );
   const inputPath = join(outputDir, "repositories.csv");
   await validateWizardOutput(outputDir);
   prompt.write(
-    `\nReady to scan ${repositories.length} repositories?\n` +
+    `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
       `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
   );
-  if (!(await prompt.confirm("Start scanning?"))) {
+  if (!(await prompt.confirm("Start scanning?", false, signal))) {
     prompt.write("\nScan canceled.\n");
     return null;
   }
@@ -212,31 +221,42 @@ async function selectGitHubOwner(
     return await prompt.select(
       "Which account or organization should we scan?",
       owners.map((owner) => ({ label: owner, value: owner })),
+      undefined,
+      signal,
     );
   }
   prompt.write(`\nFinding repositories in ${personal}.\n`);
   return personal;
 }
 
+function formatRepositoryCount(count: number): string {
+  return count === 1 ? "1 repository" : `${count} repositories`;
+}
+
 async function selectGitHubRepositories(
   repositories: GitHubRepository[],
   prompt: BulkScanPrompt,
+  signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
+  const allLabel =
+    repositories.length === 1
+      ? "All repositories"
+      : `All ${formatRepositoryCount(repositories.length)}`;
   const selected = new Set<string>();
   while (selected.size < repositories.length) {
     const choice = await prompt.select(
       "Select repositories to scan (type to filter)",
       [
         {
-          label: selected.size
-            ? `Done (${selected.size} selected)`
-            : `All ${repositories.length} repositories`,
+          label: selected.size ? `Done (${selected.size} selected)` : allLabel,
           value: "",
         },
         ...repositories
           .filter(({ fullName }) => !selected.has(fullName))
           .map(({ fullName }) => ({ label: fullName, value: fullName })),
       ],
+      undefined,
+      signal,
     );
     if (!choice) break;
     selected.add(choice);
@@ -254,41 +274,46 @@ async function discoverGitHubRepositories(
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
   const repositories: GitHubRepository[] = [];
+  const seen = new Set<string>();
+  const cursors = new Set<string>();
   let cursor: string | null = null;
 
-  do {
+  while (true) {
     signal?.throwIfAborted();
     const result: GitHubRepositoriesResponse = await github.graphql(
       GITHUB_REPOSITORIES_QUERY,
       { owner, cursor, request: { signal } },
     );
     const connection = result.repositoryOwner?.repositories;
-    if (connection === undefined) {
+    if (!connection?.nodes) {
       throw new Error("GitHub could not list repositories for this account.");
     }
 
     for (const repository of connection.nodes) {
+      if (!repository?.pushedAt) continue;
       if (Date.parse(repository.pushedAt) < cutoff) return repositories;
-      if (repository.defaultBranchRef === null) continue;
+      if (!repository.defaultBranchRef?.target) continue;
+      const key = repository.nameWithOwner.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
       repositories.push({
         fullName: repository.nameWithOwner,
         url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    cursor = connection.pageInfo.hasNextPage
-      ? connection.pageInfo.endCursor
-      : null;
-  } while (cursor !== null);
-
-  return repositories;
+    if (!connection.pageInfo.hasNextPage) return repositories;
+    cursor = connection.pageInfo.endCursor;
+    if (!cursor || cursors.has(cursor))
+      throw new Error("GitHub returned invalid repository pagination.");
+    cursors.add(cursor);
+  }
 }
 
 function repositoryId(fullName: string): string {
   const id = fullName.replace("/", "--");
   if (id.length <= 128) return id;
-  const hash = createHash("sha256").update(fullName).digest("hex").slice(0, 16);
-  return `${id.slice(0, 111)}-${hash}`;
+  return `${id.slice(0, 111)}-${createHash("sha256").update(fullName).digest("hex").slice(0, 16)}`;
 }
 
 async function validateWizardOutput(outputDir: string): Promise<void> {
@@ -296,18 +321,18 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   try {
     metadata = await lstat(outputDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   if (!metadata.isDirectory()) {
     throw new Error("The scan output must be a real directory.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json"]) {
+  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      if (nodeErrorCode(error) === "ENOENT") continue;
       throw error;
     }
     throw new Error(
@@ -316,7 +341,11 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   }
 }
 
-function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
+function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
+  return { name: label, value, short };
+}
+
+export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
   const context = (signal?: AbortSignal) => {
     const stream = new Writable({
       write(chunk: Buffer, _encoding, callback) {
@@ -336,54 +365,58 @@ function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
     write: (value) => {
       output.write(value);
     },
-    confirm: (message, defaultValue = false, signal) =>
-      confirm({ message, default: defaultValue }, context(signal)),
-    input: (message, defaultValue, signal) =>
-      input({ message, default: defaultValue }, context(signal)),
-    checkbox: (message, options, presentation, signal) =>
-      checkbox(
+    async confirm(message, defaultValue = false, signal) {
+      const { default: confirm } = await import("@inquirer/confirm");
+      return confirm({ message, default: defaultValue }, context(signal));
+    },
+    async input(message, defaultValue, signal) {
+      const { default: input } = await import("@inquirer/input");
+      return input({ message, default: defaultValue }, context(signal));
+    },
+    async checkbox(message, options, presentation, signal) {
+      const { default: checkbox, Separator } =
+        await import("@inquirer/checkbox");
+      return checkbox(
         {
           message,
           choices: [
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(({ label, value, short }) => ({
-              name: label,
-              value,
-              ...(short === undefined ? {} : { short }),
-            })),
+            ...options.map(promptChoice),
           ],
           required: presentation?.required,
         },
         context(signal),
-      ),
-    select: (message, options, presentation, signal) =>
-      search(
+      );
+    },
+    async select(message, options, presentation, signal) {
+      const { default: search } = await import("@inquirer/search");
+      const header = presentation?.header;
+      return search(
         {
           message,
-          ...(presentation?.header === undefined
-            ? {}
-            : {
-                theme: {
+          theme:
+            header === undefined
+              ? undefined
+              : {
                   style: {
-                    searchTerm: (term: string) =>
-                      `${term}\n  ${presentation.header}`,
+                    searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-              }),
-          source: (term) =>
-            options
-              .filter(({ label }) =>
-                label.toLowerCase().includes(term?.toLowerCase() ?? ""),
+          source: (term) => {
+            const query = term?.toLowerCase() ?? "";
+            return options
+              .filter(
+                ({ label, searchText }) =>
+                  label.toLowerCase().includes(query) ||
+                  searchText?.toLowerCase().includes(query),
               )
-              .map(({ label, value, short }) => ({
-                name: label,
-                value,
-                ...(short === undefined ? {} : { short }),
-              })),
+              .map(promptChoice);
+          },
         },
         context(signal),
-      ),
+      );
+    },
   };
 }

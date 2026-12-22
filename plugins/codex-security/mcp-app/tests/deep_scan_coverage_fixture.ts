@@ -1,0 +1,428 @@
+import {
+  createWorkbenchRunner,
+  createWorkerFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { TestContext } from "node:test";
+
+import type { JsonObject } from "../src/types.js";
+import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
+import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
+import { bundledMcpDefine, importPluginSource } from "./import-module.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
+
+export type DiscoveryAttempt = (context: {
+  resumed: boolean;
+  output: string;
+  scanDir: string;
+  record: (
+    draft: JsonObject,
+  ) => ReturnType<typeof recordCodexSecurityWorkerScanDraft>;
+}) => Promise<void>;
+
+interface CoverageFixtureOptions {
+  // Prepopulate an accepted legacy reducer from the first N discovery workers.
+  acceptedWorkers?: number;
+  acceptedFindings?: JsonObject[];
+  outcome?:
+    | "completion"
+    | "recovery"
+    | "no parent"
+    | "frozen recovery"
+    | "cancellation";
+}
+interface ProjectedRecord {
+  id?: string;
+  provenance: { workerId: string; attempt: number; candidateId?: string };
+}
+interface PublishedCoverage {
+  surfaces: (ProjectedRecord & {
+    id: string;
+    label: string;
+    candidateId?: string;
+    disposition: string;
+    receiptRefs: string[];
+  })[];
+  deferred: (ProjectedRecord & {
+    id: string;
+    candidateId?: string;
+    reason: string;
+    surfaceIds: string[];
+  })[];
+  resolvedDeferred?: { id: string; reason: string }[];
+  explicitExclusions: (ProjectedRecord & { pattern: string })[];
+  openQuestions: (ProjectedRecord & {
+    question: string;
+    followUpPrompt?: string;
+  })[];
+  reviews: { workerId: string; attempt: number }[];
+}
+export async function readFixtureCoverage(
+  scanDir: string,
+  stateDir = path.resolve(scanDir, "../../../state"),
+): Promise<PublishedCoverage> {
+  const manifest = await readJson(scanDir, "scan-manifest.json");
+  const summary = manifest.scan;
+  if (summary.coverageRef) return readJson(scanDir, "coverage.json");
+  if (summary.reviewState) return summary.reviewState;
+  if (
+    !summary.preservedSources ||
+    (summary.status === "completed" && summary.mode === "deep_repository")
+  ) {
+    const { checkpoint } = await readJson(scanDir, "checkpoint-head.json");
+    return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
+  }
+  const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
+    await importPluginSource("src/workbench/completion-binding.ts");
+  const { addStoppedReview, captureSavedResults } =
+    await import("./support/saved-results.ts");
+  const { prepareScanFinalization } = await importPluginSource(
+    "src/scan-finalization.ts",
+  );
+  const { scan, workers } = withDatabase(stateDir, (db) => ({
+    scan: completionScan(db, summary.id),
+    workers: savedWorkers(db, summary.id),
+  }));
+  const binding = workbenchCompletionBinding(
+    scan,
+    summary.completedAt,
+    manifest,
+  );
+  const findingScope = requestedFindingScope(scan);
+  const { documents } = await captureSavedResults(
+    scanDir,
+    summary.id,
+    binding,
+    workers,
+    [],
+    {
+      frozenSourceDigests: summary.preservedSources,
+      checkpointHeads: { ...summary.preservedCheckpointHeads },
+      scanMode: scan.mode,
+      findingScope,
+    },
+  );
+  if (summary.status !== "completed")
+    addStoppedReview(documents[2], summary.status, scan.failure_message);
+  const prepared = await prepareScanFinalization(scanDir, {
+    completionBinding: { ...binding, status: summary.status },
+    expectedCoverageMode: binding.coverageMode,
+    draftDocuments: documents,
+    recoverUnsealed: true,
+    allowMissingWriteups: summary.status === "completed",
+    findingScope,
+  });
+  assert.ok(prepared);
+  assert.equal(prepared.coverage.deferred.length, summary.review.deferredCount);
+  return prepared.coverage;
+}
+
+const {
+  archiveDirectory,
+  savedWorkers,
+  getCodexSecurityCompletedScan,
+  DeepScanCoordinator,
+  WorkbenchDeepScanStore,
+  createScanArtifactContext,
+  recordCodexSecurityScanDraftViaWorkbench,
+  recordCodexSecurityWorkerScanDraft,
+} = await importDeepScanHost({
+  ...engineDefine,
+  ...bundledMcpDefine("server"),
+});
+
+export async function writeReceipt(
+  root: string,
+  ref: string,
+  contents: string,
+) {
+  const file = path.join(root, ref);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, contents);
+}
+
+export async function publishCoverageFixture(
+  t: TestContext,
+  discovery: DiscoveryAttempt[][],
+  {
+    acceptedWorkers = 0,
+    acceptedFindings = [],
+    outcome = "completion",
+  }: CoverageFixtureOptions = {},
+) {
+  const root = await temporaryDirectory("coverage-publication-", true);
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  const targetPath = path.join(root, "target");
+  const codexHome = path.join(root, "codex-home");
+  const scanRoot = path.join(root, "scans");
+  const threadId = "coverage-fixture-owner";
+  await mkdir(scanRoot, { mode: 0o700 });
+  await mkdir(targetPath, { recursive: true });
+  await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
+  await writeFile(path.join(targetPath, "source.py"), "# Synthetic source\n");
+  await writeFile(
+    path.join(codexHome, "codex-security", "config.toml"),
+    `[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = ${discovery.length}\nmax_discovery_runs = ${discovery.length}\n`,
+  );
+  const workbenchAbort = new AbortController();
+  const runWorkbench = createWorkbenchRunner(
+    root,
+    outcome === "frozen recovery",
+    workbenchAbort.signal,
+  );
+  const store = new WorkbenchDeepScanStore(runWorkbench);
+  let run = await store.begin({
+    targetPath,
+    scope: ".",
+    threadId,
+    scanRoot,
+  });
+  const context = await createScanArtifactContext(run.scanId, runWorkbench, {
+    requireRunning: true,
+  });
+  const rawSources = new Map<string, string>();
+  const attempts = discovery.map(() => 0);
+  function archivePath(output: string, attempt: number) {
+    return path.join(path.dirname(output), "attempts", `attempt-0${attempt}`);
+  }
+  async function writeAttempt(index: number, output: string, resumed = false) {
+    const attempt = ++attempts[index];
+    // Both fresh and resumed threads archive the previous result and checkpoints.
+    if (attempt > 1) {
+      const archive = archivePath(output, attempt - 1);
+      for (const [file, bytes] of rawSources) {
+        if (!file.startsWith(output + path.sep)) continue;
+        rawSources.delete(file);
+        rawSources.set(path.join(archive, path.relative(output, file)), bytes);
+      }
+    }
+    await mkdir(output, { recursive: true });
+    await discovery[index][attempt - 1]({
+      resumed,
+      output,
+      scanDir: run.scanDir,
+      async record(draft) {
+        const saved = await recordCodexSecurityWorkerScanDraft(
+          {
+            root: output,
+            layout: "worker",
+            repoRoot: targetPath,
+            scanId: run.scanId,
+          },
+          { scanId: run.scanId, findings: [], ...draft },
+        );
+        const files = (await readdir(path.join(output, "checkpoints"))).map(
+          (name) => path.join("checkpoints", name),
+        );
+        for (const name of [...files, "result.json"]) {
+          const destination = path.join(output, name);
+          if (name === "result.json" || !rawSources.has(destination)) {
+            rawSources.set(
+              destination,
+              await readFile(path.join(output, name), "utf8"),
+            );
+          }
+        }
+        return saved;
+      },
+    });
+    return attempt < discovery[index].length
+      ? archivePath(output, attempt)
+      : undefined;
+  }
+  if (acceptedWorkers) {
+    const workerIds = [];
+    for (let index = 0; index < acceptedWorkers; index++) {
+      const worker = await createWorkerFixture(
+        run,
+        `workers/discovery-${String(index + 1).padStart(4, "0")}`,
+        "discovery",
+      );
+      worker.attempt = discovery[index].length;
+      for (const _ of discovery[index]) {
+        const archive = await writeAttempt(index, worker.artifactDir);
+        if (archive) await archiveDirectory(worker.artifactDir, archive);
+      }
+      for (const status of ["queued", "running", "succeeded"] as const) {
+        await store.updateWorker({
+          ...worker,
+          status,
+          ...(status === "succeeded"
+            ? { resultManifestPath: worker.resultPath }
+            : {}),
+        });
+      }
+      workerIds.push(worker.id);
+    }
+    const { id, scanId, resultPath } = await createWorkerFixture(
+      run,
+      "dedup/dedup-0001",
+      "dedup",
+    );
+    // Legacy accepted reducers omitted coverage entirely.
+    const bytes = JSON.stringify({ scanId, findings: acceptedFindings });
+    await writeFile(resultPath, bytes);
+    rawSources.set(resultPath, bytes);
+    await store.recordIteration({
+      id,
+      scanId,
+      workerIds,
+      resultPath,
+      noNewStreak: acceptedFindings.length ? 0 : workerIds.length,
+      consecutiveErrors: 0,
+    });
+  }
+  let modelCalls = 0;
+  const executor = {
+    async run(request: CodexWorkerRequest) {
+      modelCalls++;
+      assert.ok(request.artifactContext);
+      const thread = request.resumeThreadId ?? randomUUID();
+      await request.onThreadStarted?.(thread);
+      if (request.kind === "discovery") {
+        const index =
+          Number(
+            path
+              .basename(path.dirname(request.artifactContext.root))
+              .split("-")
+              .at(-1),
+          ) - 1;
+        await writeAttempt(
+          index,
+          request.artifactContext.root,
+          !!request.resumeThreadId,
+        );
+      }
+      return { threadId: thread, finalResponse: "Audit finished." };
+    },
+  };
+  run = (await store.claimCoordinator({ scanId: run.scanId, threadId })).run;
+  const coordinator = new DeepScanCoordinator({
+    run,
+    store,
+    executor,
+    pluginRoot,
+    threadId,
+    retryDelaysMs: [1, 1],
+    onComplete: async (draft, signal, publication) => {
+      if (outcome === "no parent")
+        throw new Error("Synthetic stop before parent draft.");
+      await recordCodexSecurityScanDraftViaWorkbench(
+        context,
+        draft,
+        runWorkbench,
+        signal,
+        publication,
+      );
+    },
+  });
+  coordinator.start();
+  // A loaded runner may take over 30 seconds to publish through the workbench.
+  const terminal = await coordinator.wait(undefined, 120_000);
+  if (!terminal) {
+    coordinator.cancel("Coverage fixture timed out.");
+    workbenchAbort.abort();
+    await coordinator.wait(undefined, 5_000).catch(() => undefined);
+    assert.fail("The coverage fixture did not finish within 120 seconds.");
+  }
+  assert.equal(
+    terminal.status,
+    outcome === "no parent" ? "failed" : "succeeded",
+    terminal.error ?? "Unexpected Deep Scan terminal status.",
+  );
+  assert.deepEqual(
+    attempts,
+    discovery.map((worker) => worker.length),
+  );
+  if (acceptedWorkers === discovery.length)
+    assert.equal(
+      modelCalls,
+      0,
+      "accepted legacy sources should resume without new model work",
+    );
+  const accepted = await store.get(run.scanId, threadId);
+  for (const worker of accepted.workers.filter(
+    (worker) => worker.kind === "dedup",
+  )) {
+    assert.ok(worker.resultManifestPath);
+    const result = JSON.parse(
+      await readFile(worker.resultManifestPath, "utf8"),
+    );
+    assert.equal(
+      Object.hasOwn(result, "sourceCoverage"),
+      false,
+      "v1 reducers remain readable by earlier binaries",
+    );
+  }
+  const beforeCancellation =
+    outcome === "cancellation"
+      ? await readFixtureCoverage(run.scanDir)
+      : undefined;
+  if (outcome === "cancellation")
+    await runWorkbench([
+      "cancel-scan",
+      "--scan-id",
+      run.scanId,
+      "--thread-id",
+      threadId,
+    ]);
+  else if (outcome === "no parent") {
+    const recovered = await runWorkbench([
+      "recover-scan-results",
+      "--scan-id",
+      run.scanId,
+    ]);
+    assert.equal(recovered.scan.resultsRecoveryNeeded, false);
+    const coveragePath = path.join(run.scanDir, "scan-manifest.json");
+    const published = await readFile(coveragePath, "utf8");
+    await runWorkbench(["recover-scan-results", "--scan-id", run.scanId]);
+    assert.equal(await readFile(coveragePath, "utf8"), published);
+  } else if (outcome !== "completion") {
+    const stopped = await runWorkbench([
+      "fail-scan",
+      "--scan-id",
+      run.scanId,
+      "--message",
+      "Synthetic stop after parent draft.",
+    ]);
+    assert.equal(
+      stopped.scan.resultsRecoveryNeeded,
+      outcome === "frozen recovery",
+    );
+    const recovered = await runWorkbench([
+      "recover-scan-results",
+      "--scan-id",
+      run.scanId,
+    ]);
+    assert.equal(recovered.scan.resultsRecoveryNeeded, false);
+  } else {
+    await runWorkbench(["complete-scan", "--scan-id", run.scanId]);
+    const completed = await getCodexSecurityCompletedScan(
+      await createScanArtifactContext(run.scanId, runWorkbench),
+      { scanId: run.scanId },
+    );
+    assert.deepEqual(
+      completed.review,
+      JSON.parse(
+        await readFile(path.join(run.scanDir, "scan-manifest.json"), "utf8"),
+      ).scan.review,
+    );
+  }
+  for (const [file, bytes] of rawSources)
+    assert.equal(await readFile(file, "utf8"), bytes);
+  return {
+    runWorkbench,
+    scanId: run.scanId,
+    scanDir: run.scanDir,
+    beforeCancellation,
+    coverage: await readFixtureCoverage(run.scanDir),
+    workers: accepted.workers.filter((worker) => worker.kind === "discovery"),
+    terminal,
+  };
+}

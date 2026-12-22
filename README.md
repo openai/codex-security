@@ -1,115 +1,140 @@
 # Codex Security
 
-`@openai/codex-security` is a CLI and TypeScript SDK for defining security policy and finding, validating, and fixing security vulnerabilities in your code.
+Codex Security is an open-source application security harness for finding,
+validating, and fixing vulnerabilities in your code. You can use it in Codex,
+run scans from a terminal, or build security workflows with the
+`@openai/codex-security` TypeScript SDK.
 
-**👉👉 See the [Codex Security documentation](https://learn.chatgpt.com/docs/security/cli)** for full documentation.
-
-Some cybersecurity requests and protected findings require approval through
-Trusted Access for Cyber. To join the program, visit
-[chatgpt.com/cyber](https://chatgpt.com/cyber).
+- **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- **In a terminal:** [install the CLI and scan your repository](#quick-start).
+- **In CI or your own tools:** use the [TypeScript SDK](#typescript-sdk) or
+  [GitHub Action](#github-actions).
 
 ## Quick start
 
-Requires Node.js 22.13.0 or later and Python 3.10 or later.
+You need Node.js 22.x (22.13.0 or later), 24.x, or 26.x, plus Python 3.10 or
+later. Python 3.10 also requires `tomli`.
+
+Install the CLI globally and sign in.
 
 ```bash
-npm install @openai/codex-security
-codex-security login
-codex-security scan /path/to/directory
+npm install --global @openai/codex-security
+cs login
 ```
 
-For CI, set `OPENAI_API_KEY` instead of signing in.
-
-## Generate SECURITY.md
-
-Draft repository-wide or component-scoped `SECURITY.md` guidance for future scans:
+Run your first scan from the repository directory.
 
 ```bash
-codex-security policy .
-codex-security policy . --path services/api --knowledge-base architecture.md
+cs scan .
 ```
 
-The command saves a draft outside the checkout; it does not install it or run a
-vulnerability scan. Review the proposed diff before copying the policy. Supporting architecture,
-threat-model, and review documents stay outside the repository and may contain
-sensitive details. See the [SDK policy guide](sdk/typescript/README.md#generate-a-security-policy)
-for headless generation, saved artifacts, and SDK usage.
+Open the Markdown file next to **REPORT** to see the findings and
+[scan scope](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work).
+Review reports and logs before sharing them because they can contain source
+code, credentials, and vulnerability details.
+
+### Scan options
+
+Choose a scope and scan mode.
+
+```bash
+# Scan selected paths.
+cs scan . --path src --path tests
+
+# Skip findings confined to examples/. The scan can still read it for context.
+cs scan . --exclude-path examples/
+
+# Scan committed changes from a base revision to HEAD.
+cs scan . --diff origin/main
+
+# Run a deep scan of the repository.
+cs scan . --mode deep
+```
+
+Run `cs scan --help` or see [scan options and output](sdk/typescript/docs/cli.md#scan-options-and-output).
+
+Scans use existing root and component `SECURITY.md` files. To draft or update
+one, see [Generate a security policy](sdk/typescript/docs/cli.md#generate-a-security-policy).
 
 ## TypeScript SDK
 
-Codex Security is a Javascript package:
+Install the package locally in your TypeScript project.
+
+```bash
+npm install @openai/codex-security
+```
+
+[Sign in](sdk/typescript/docs/sdk.md#authentication) if needed. Run this ES
+module from the repository you want to scan.
 
 ```ts
 import { CodexSecurity } from "@openai/codex-security";
 
 const security = new CodexSecurity();
-const result = await security.run("/path/to/directory");
-await security.run("/path/to/directory", {
-  mode: "deep",
-  workers: 2,
-  subagents: 0,
-  stopAfterNoNew: 3,
-  maxDiscoveryRuns: 10,
-  maxTimeHours: 1.5,
-});
 
-console.log(result.reportPath);
-await security.close();
+try {
+  const result = await security.run(".");
+  console.log(result.reportPath);
+} finally {
+  await security.close();
+}
 ```
 
-## Containerized bulk scans
+See the [SDK guide](sdk/typescript/docs/sdk.md).
 
-Use the included Docker Compose configuration for scans of many repositories. See the [container quick start](sdk/typescript/README.md#containerized-bulk-scans) for more detail.
+## Codex
 
-For individual CLI stages with durable state and access to a separately deployed
-findings service, use the same scanner image with the
-[workflow runner Compose example](docker/README.md#workflow-runner).
+Open your repository in Codex with the
+[Codex Security plugin](docs/agent-workflows.md#get-started) enabled. Try this prompt.
 
-## Findings service (preview)
+> Run a Codex Security scan on this repository, focusing on authentication and
+> authorization. Return the saved report, source evidence, and coverage limits.
 
-Run `codex-security serve` to start the service without Docker. See
-[running without Docker](sdk/typescript/README.md#running-without-docker)
-for prerequisites, credentials, and storage configuration.
+Review the saved report for findings and evidence, and the scan manifest for
+scope and exclusions. You can then ask Codex to patch a finding or verify a fix.
+More setup and follow-up examples are in [Security workflows in Codex](docs/agent-workflows.md).
 
-The [findings service](sdk/typescript/README.md#findings-service-preview) runs
-from the same `ghcr.io/openai/codex-security` image as the scanner (or a local
-source build), with a separate container and state volume configured by
-`compose.findings.yaml`. It stores findings and embeddings in SQLite and lists
-findings with pagination. Its read-only dashboard at `/dashboard` refreshes every
-five seconds and shows stored findings and duplicate groups from the service's
-database. It also returns potential duplicates by embedding similarity within a
-repository or an explicit all-repository scope. The
-`codex-security publish scan --to custom --findings-url http://localhost:3000`
-command uploads completed findings and their repository ID. The SDK and
-`codex-security dedupe` command retrieve candidates, run independent Codex
-reviews locally, and persist accepted duplicate groups; `--all-repositories`
-opts into the broader scope.
+## GitHub Actions
 
-Use `codex-security classify-severity --scan SCAN_ID --rubric /path/to/policy.md`
-to assess selected findings under your own policy before publishing tickets.
-Scan classification checkpoints each finding in SQLite and reuses matching
-assessments on reruns; `--reprocess` forces reassessment. The SDK exposes the same
-classification operation; original scan severity stays unchanged. See [severity classification](sdk/typescript/README.md#classify-finding-severity).
+Use the weekly workflow to scan your repository on GitHub-hosted Ubuntu.
 
-## Other providers
+1. Add an OpenAI API key as the repository secret `CODEX_SECURITY_API_KEY`.
+2. Copy the [weekly workflow](github-action/examples/repository.yml) to
+   `.github/workflows/codex-security.yml`. Replace `REPLACE_WITH_REVIEWED_COMMIT`
+   with the [full distribution commit SHA](github-action/README.md#quick-start)
+   from an `action-vX.Y.Z` release.
+3. To try the workflow before the next scheduled run, open **Actions → Codex
+   Security repository → Run workflow**.
 
-To use another inference provider, set its API key and select a model:
+The example reports findings without failing the job and sets an estimated $5
+limit per scan, which requests in progress can exceed. See the
+[Action guide](github-action/README.md) for severity thresholds, pull request
+checks, and runners.
 
-```bash
-export AWS_BEARER_TOKEN_BEDROCK="<your-bedrock-api-key>"
-export AWS_REGION="us-east-2"
-codex-security scan . --provider amazon-bedrock --model openai.gpt-5.6-luna
+## Inference Providers
 
-export OPENROUTER_API_KEY="<your-openrouter-api-key>"
-codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
+Scans support OpenAI, Amazon Bedrock, OpenRouter, and Fireworks AI.
+[Bedrock](docs/bedrock.md) uses AWS credentials and does not require a separate
+OpenAI login.
 
-export FIREWORKS_API_KEY="<your-fireworks-api-key>"
-codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
-```
+For OpenRouter and Fireworks AI, set the provider's API key and
+[choose a supported model](sdk/typescript/docs/cli.md#native-command-authentication-and-other-providers).
 
 ## Documentation
 
-**👉👉 See the [Codex Security documentation](https://learn.chatgpt.com/docs/security/cli)** for full documentation.
+- [Get started with the CLI](https://learn.chatgpt.com/docs/security/cli)
+- [Choose a task in Codex](docs/agent-workflows.md#choose-a-task)
+- [Find a CLI workflow](sdk/typescript/docs/cli.md#find-a-workflow)
+- [Validate findings, CVEs, and packages](sdk/typescript/docs/validation.md)
+- [Import findings from another scanner](docs/scanner-imports/README.md)
+- [Configure a project](docs/project-configuration.md)
+- [Try a worked example](examples/README.md)
 
-See [project configuration](docs/project-configuration.md) for reusable YAML/JSON
-settings, CLI overrides, and editor schema support.
+To report a vulnerability privately, follow the [security policy](SECURITY.md).
+
+## Citation
+
+Use **Cite this repository** on GitHub to copy an APA or BibTeX citation, or
+download [CITATION.cff](CITATION.cff). Match the citation’s version to
+`codex-security --version` and use the publication date from that version’s
+`npm-vX.Y.Z` entry in [GitHub Releases](https://github.com/openai/codex-security/releases).

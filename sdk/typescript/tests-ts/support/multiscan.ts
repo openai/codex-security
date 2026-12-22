@@ -1,0 +1,490 @@
+import { gitText } from "./shell.js";
+import { readJson, readJsonLines, writeJson } from "./json.js";
+import { reseal as resealArtifacts } from "./sealed-scan.js";
+import { setFindingIdentity, sha256 } from "./finding-identity.js";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import {
+  chmod,
+  cp,
+  mkdir,
+  readFile,
+  realpath,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { zipSync } from "fflate";
+import Papa from "papaparse";
+import type { CoverageDocument } from "../../src/models.js";
+import { ScanResult } from "../../src/result.js";
+import type { runMultiscan } from "../../src/multiscan.js";
+import {
+  normalizeExcludedPaths,
+  normalizeTarget,
+  type NormalizedTarget,
+} from "../../src/targets.js";
+import { scanRequestDigest } from "../../src/finding-workflow.js";
+import { expectedCoverageMode, loadContract } from "../../src/contract.js";
+import { workbenchCommand } from "./workbench-command.js";
+import { fakeResult } from "../cli-fixtures.js";
+import { createApiTestFixtures } from "./temporary-directories.js";
+import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
+
+export type MultiscanOptions = Parameters<typeof runMultiscan>[0];
+
+export type SecurityClient = ReturnType<MultiscanOptions["createSecurity"]>;
+
+export function git(repository: string, ...args: string[]): string {
+  return gitText(["-C", repository, ...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+export async function repository(
+  root: string,
+  name: string,
+  objectFormat = "sha1",
+) {
+  const path = join(root, name);
+  await mkdir(join(path, "src"), { recursive: true });
+  await writeFile(
+    join(path, "src", "app.ts"),
+    `export const name = "${name}";\n`,
+  );
+  git(path, "init", "-q", `--object-format=${objectFormat}`);
+  return { path, revision: commit(path) };
+}
+
+export function commit(path: string) {
+  git(path, "add", ".");
+  git(
+    path,
+    "-c",
+    "user.name=Multiscan Test",
+    "-c",
+    "user.email=multiscan@example.test",
+    "commit",
+    "--no-gpg-sign",
+    "-qm",
+    "snapshot",
+  );
+  return git(path, "rev-parse", "HEAD");
+}
+
+export function writeRepositoryTask(
+  path: string,
+  id: string,
+  source: Awaited<ReturnType<typeof repository>>,
+  scope?: string,
+) {
+  const row = {
+    id,
+    repository: source.path,
+    revision: source.revision,
+    ...(scope && { scope }),
+  };
+  return writeFile(path, Papa.unparse([row], { newline: "\n" }) + "\n");
+}
+
+export async function customPlugin(
+  root: string,
+  format: "directory" | "zip",
+): Promise<string> {
+  const files: Record<string, Uint8Array> = {};
+  for (const name of [
+    ".codex-plugin/plugin.json",
+    "schemas/scan-manifest.schema.json",
+    "schemas/findings.schema.json",
+    "schemas/coverage.schema.json",
+  ]) {
+    files[name] = await readFile(join(PLUGIN_ROOT, name));
+  }
+  const coverage = JSON.parse(
+    Buffer.from(files["schemas/coverage.schema.json"]!).toString("utf8"),
+  );
+  coverage.properties.schemaVersion = { enum: ["1.0", "custom-test"] };
+  files["schemas/coverage.schema.json"] = Buffer.from(JSON.stringify(coverage));
+  const path = join(root, format === "zip" ? "plugin.zip" : "plugin");
+  if (format === "zip") {
+    await writeFile(path, zipSync(files));
+  } else {
+    await mkdir(join(path, ".codex-plugin"), { recursive: true });
+    await mkdir(join(path, "schemas"));
+    for (const [name, bytes] of Object.entries(files)) {
+      await writeFile(join(path, name), bytes);
+    }
+  }
+  return path;
+}
+
+export function client<Run extends SecurityClient["run"]>(
+  run: Run,
+  close: SecurityClient["close"] = async () => {},
+): SecurityClient & { run: Run } {
+  return { run, close };
+}
+
+export const results = readJsonLines<Record<string, unknown>>;
+
+/** Run the real registration and completion commands with synthetic scanner output. */
+export async function registeredCampaignResult(
+  environment: NodeJS.ProcessEnv,
+  config: MultiscanOptions["config"],
+  repository: string,
+  scan: NonNullable<Parameters<SecurityClient["run"]>[1]>,
+  outcome: "findings" | "empty" | "interrupted",
+): Promise<ScanResult> {
+  const checkout = await realpath(repository);
+  const scanDir = scan.outputDir!;
+  const target = await normalizeTarget(checkout, scan.target ?? "repository");
+  const excludePaths = normalizeExcludedPaths(scan.excludePaths);
+  const includePaths = target.kind === "paths" ? [...target.paths] : ["."];
+  await mkdir(scanDir, { recursive: true, mode: 0o700 });
+  const workbench = workbenchCommand(environment);
+  const registered = await workbench(
+    [
+      "register-cli-scan",
+      "--repository",
+      checkout,
+      "--scan-dir",
+      scanDir,
+      "--registration-json-stdin",
+    ],
+    JSON.stringify({
+      recipe: {
+        ...(excludePaths.length ? { excludePaths } : {}),
+        repository: checkout,
+        mode: scan.mode,
+        target,
+        config: config.codexOverrides ?? {},
+        maxCostUsd: scan.maxCostUsd,
+        ownerSuggestions: scan.ownerSuggestions,
+        scanRequestDigest: scanRequestDigest(config, scan, checkout),
+      },
+      userContext: scan.scanPrompt,
+    }),
+  );
+  if (outcome === "interrupted")
+    throw new Error("Synthetic interruption after private registration.");
+
+  await cp(join(PLUGIN_ROOT, "examples/completed-scan"), scanDir, {
+    recursive: true,
+  });
+  const manifestPath = join(scanDir, "scan-manifest.json");
+  const findingsPath = join(scanDir, "findings.json");
+  const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+  const findings = await readJson<ScanResult["findings"]>(findingsPath);
+  const scanId = String(registered["scanId"]);
+  manifest.scan.id = scanId;
+  findings.scanId = scanId;
+  manifest.scan.target = {
+    kind: "git_revision",
+    targetId: String(registered["targetId"]),
+    displayName: basename(checkout),
+    revision: git(checkout, "rev-parse", "HEAD"),
+  };
+  manifest.scan.scope = { ...manifest.scan.scope, includePaths, excludePaths };
+  manifest.scan.mode = expectedCoverageMode(target, scan.mode ?? "standard");
+  if (outcome === "empty") findings.findings = [];
+  for (const finding of findings.findings) {
+    setFindingIdentity(manifest.scan, finding);
+    for (const location of finding.locations)
+      location.path = `${includePaths[0]}/index.ts`;
+  }
+  await writeJson(findingsPath, findings);
+  await writeJson(manifestPath, {
+    ...manifest,
+    scan: { ...manifest.scan, sealedAt: undefined, artifacts: undefined },
+  });
+  if (scan.mode === "deep") {
+    await workbench([
+      "begin-deep-scan",
+      "--scan-id",
+      scanId,
+      "--thread-id",
+      randomUUID(),
+      "--available-parallelism",
+      "4",
+      "--workflow-version",
+      "deep-scan-mcp/v1",
+    ]);
+    // The fake scanner supplied a finished Deep result. Persist that
+    // coordinator fixture before asking the real workbench to seal it.
+    using db = new Database(
+      join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
+    );
+    // Other bulk rows can be sealing scans in this database at the same time.
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run(
+      "UPDATE deep_scan_runs SET status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?, completed_at=updated_at WHERE scan_id=?",
+      [manifestPath, scanId],
+    );
+  }
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  return new ScanResult({
+    ...(await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })),
+    scanDir,
+    threadId: "synthetic-thread",
+    turnResult: {},
+  });
+}
+
+export function createMultiscanFixtures() {
+  const { temporaryDirectory, cleanup: cleanupDirectories } =
+    createApiTestFixtures("codex-security-multiscan-");
+  const fixtureInputs = new Map<string, string>();
+  const fixtureRequests = new Map<
+    string,
+    {
+      id: string;
+      repository: string;
+      revision: string;
+      digest: string;
+      mode: MultiscanOptions["mode"];
+      maxCostUsd?: number;
+      ownerSuggestions?: boolean;
+      target: NormalizedTarget;
+      excludePaths: string[];
+    }
+  >();
+  let fixtureState: string | undefined;
+  let emptyDatabase: Buffer | undefined;
+  async function cleanup() {
+    await cleanupDirectories();
+    fixtureInputs.clear();
+    fixtureRequests.clear();
+    fixtureState = undefined;
+  }
+  async function fixture() {
+    const root = await temporaryDirectory();
+    if (fixtureState === undefined) {
+      fixtureState = join(root, "state");
+      // Clone the closed, empty workbench after applying the real migrations once.
+      const path = join(fixtureState, "workbench.sqlite3");
+      if (emptyDatabase) {
+        await mkdir(fixtureState, { mode: 0o700 });
+        await writeFile(path, emptyDatabase, { mode: 0o600 });
+      } else {
+        await workbenchCommand({
+          ...process.env,
+          CODEX_SECURITY_STATE_DIR: fixtureState,
+        })(["database-info"]);
+        emptyDatabase = await readFile(path);
+      }
+    }
+    return {
+      root,
+      input: join(root, "repositories.csv"),
+      output: join(root, "results"),
+    };
+  }
+
+  async function repositoryFixture(name: string, id = name, scope?: string) {
+    const paths = await fixture();
+    const source = await repository(paths.root, name);
+    await writeRepositoryTask(paths.input, id, source, scope);
+    return { paths, source };
+  }
+
+  async function pinnedRevision(outputDir: string) {
+    const input = fixtureInputs.get(join(outputDir, "../../.."));
+    if (!input) throw new Error("Fixture scan has no inventory.");
+    const id = basename(dirname(outputDir)).toLowerCase();
+    const { data } = Papa.parse<Record<string, string>>(
+      await readFile(input, "utf8"),
+      {
+        header: true,
+        transformHeader: (header) => header.trim(),
+        skipEmptyLines: true,
+      },
+    );
+    const task = data.find((row) => row["id"]?.trim().toLowerCase() === id);
+    const revision = task?.["revision"]?.trim().toLowerCase();
+    if (!revision) throw new Error("Fixture scan has no pinned task revision.");
+    return revision;
+  }
+
+  async function completedScan(
+    outputDir: string,
+    completeness: "complete" | "partial" | "unknown" = "complete",
+  ) {
+    const request = fixtureRequests.get(outputDir);
+    if (!request) throw new Error("Fixture scan has no registered request.");
+    const { id, repository, revision, target, mode, excludePaths } = request;
+    await mkdir(outputDir, { recursive: true, mode: 0o700 });
+    await chmod(outputDir, 0o700);
+    await copyCompletedScanFixture(outputDir);
+    await writeFile(join(outputDir, "report.md"), "# Scan report\n");
+    const manifestPath = join(outputDir, "scan-manifest.json");
+    const findingsPath = join(outputDir, "findings.json");
+    const coveragePath = join(outputDir, "coverage.json");
+    const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+    const findings = await readJson<ScanResult["findings"]>(findingsPath);
+    const coverage = await readJson<CoverageDocument>(coveragePath);
+    manifest.scan.id = findings.scanId = coverage.scanId = id;
+    manifest.scan.target = {
+      kind: "git_revision",
+      targetId: `target_sha256_${sha256(`local-workspace\0${repository}`)}`,
+      displayName: basename(repository),
+      revision,
+    };
+    manifest.scan.scope.excludePaths = coverage.excludePaths = excludePaths;
+    manifest.scan.scope.includePaths = coverage.includePaths =
+      target.kind === "paths" ? [...target.paths] : ["."];
+    coverage.mode = expectedCoverageMode(target, mode);
+    coverage.inventoryStrategy =
+      target.kind === "paths" ? "scoped_path" : "repository";
+    for (const finding of findings.findings)
+      setFindingIdentity(manifest.scan, finding);
+    coverage["completeness"] = completeness;
+    await writeJson(manifestPath, manifest);
+    await writeJson(findingsPath, findings);
+    await writeJson(coveragePath, coverage);
+    await reseal(outputDir);
+    return {
+      manifest,
+      findings,
+      coverage,
+      mode: coverage.mode,
+      review: fakeResult([], completeness).review,
+    } as ScanResult & { coverage: CoverageDocument };
+  }
+
+  async function reseal(outputDir: string) {
+    await resealArtifacts(outputDir);
+    await recordFixtureAuthority(outputDir);
+  }
+
+  async function recordFixtureRequest(
+    repository: string,
+    settings: NonNullable<Parameters<SecurityClient["run"]>[1]>,
+    config: MultiscanOptions["config"] = {},
+    revision?: string,
+  ): Promise<void> {
+    // The coordinator verified this immutable task SHA before calling the producer.
+    revision ??= await pinnedRevision(settings.outputDir!);
+    fixtureRequests.set(settings.outputDir!, {
+      id: fixtureRequests.get(settings.outputDir!)?.id ?? randomUUID(),
+      repository,
+      revision,
+      mode: settings.mode ?? "standard",
+      digest: scanRequestDigest(config, settings, repository),
+      maxCostUsd: settings.maxCostUsd,
+      ownerSuggestions: settings.ownerSuggestions,
+      excludePaths: normalizeExcludedPaths(settings.excludePaths),
+      target: Array.isArray(settings.target)
+        ? await normalizeTarget(repository, settings.target)
+        : { kind: "repository", paths: [] },
+    });
+  }
+
+  async function recordFixtureAuthority(outputDir: string): Promise<void> {
+    const request = fixtureRequests.get(outputDir);
+    if (!request || !fixtureState) return;
+    const bytes = await readFile(join(outputDir, "scan-manifest.json")).catch(
+      (error) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
+    );
+    let manifest: ScanResult["manifest"] | undefined;
+    try {
+      if (bytes) manifest = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      return;
+    }
+    if (manifest && manifest.scan.id !== request.id) return;
+    using database = new Database(join(fixtureState, "workbench.sqlite3"));
+    const {
+      id,
+      repository,
+      revision,
+      digest: scanRequestDigest,
+      ...settings
+    } = request;
+    const prior = database
+      .query("SELECT id FROM scans WHERE scan_dir = ?")
+      .get(outputDir) as { id: string } | null;
+    if (prior && prior.id !== id) return;
+    const timestamp = new Date().toISOString();
+    database.run(
+      "INSERT OR IGNORE INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)",
+      [id, timestamp, timestamp],
+    );
+    database.run(
+      `INSERT INTO scans (id, workspace_id, target_path, target_revision, target_id, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at, recipe_json, seal_manifest_digest)
+      VALUES (?, ?, ?, ?, ?, '.', ?, ?, ?, 'reporting', ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET target_path=excluded.target_path, status=excluded.status, recipe_json=excluded.recipe_json, seal_manifest_digest=excluded.seal_manifest_digest`,
+      [
+        id,
+        id,
+        repository,
+        revision,
+        manifest?.scan.target.targetId ?? "fixture-running-target",
+        settings.mode,
+        outputDir,
+        bytes ? "complete" : "running",
+        timestamp,
+        timestamp,
+        timestamp,
+        JSON.stringify({ scanRequestDigest, ...settings }),
+        bytes ? `sha256:${sha256(bytes)}` : null,
+      ],
+    );
+  }
+
+  const completeRun: SecurityClient["run"] = (_repository, scanOptions = {}) =>
+    completedScan(scanOptions.outputDir!);
+
+  function options(
+    paths: { input: string; output: string },
+    security: SecurityClient,
+    overrides: Partial<MultiscanOptions> = {},
+  ): MultiscanOptions {
+    const selected: MultiscanOptions = {
+      environment: { ...process.env, CODEX_SECURITY_STATE_DIR: fixtureState },
+      inputPath: paths.input,
+      outputDir: paths.output,
+      workers: 1,
+      mode: "standard",
+      maxAttempts: 2,
+      config: {},
+      createSecurity: () => security,
+      ...overrides,
+    };
+    const create = selected.createSecurity;
+    selected.createSecurity = (config) => {
+      const instance = create(config);
+      return {
+        close: () => instance.close(),
+        run: async (repository, settings = {}) => {
+          fixtureInputs.set(
+            join(settings.outputDir!, "../../.."),
+            selected.inputPath,
+          );
+          await recordFixtureRequest(repository, settings, config);
+          try {
+            return await instance.run(repository, settings);
+          } finally {
+            await recordFixtureAuthority(settings.outputDir!);
+          }
+        },
+      };
+    };
+    return selected;
+  }
+
+  return {
+    temporaryDirectory,
+    cleanup,
+    fixture,
+    repositoryFixture,
+    completedScan,
+    completeRun,
+    reseal,
+    options,
+    recordFixtureRequest,
+    recordFixtureAuthority,
+    fixtureRequests,
+  };
+}

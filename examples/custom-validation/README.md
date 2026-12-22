@@ -1,43 +1,53 @@
 # Custom validation demo
 
-This deliberately vulnerable invoice API contains only synthetic data. Do not
-deploy it. The validation script starts a real loopback HTTP server, tests
-cross-account access, saves the evidence, and stops the server. It uses the
-SDK's supported Node.js version (including 22.13) and TypeScript compiler, with no
-extra packages or Docker.
+This example uses an HTTP test to validate a deliberate authorization flaw in a
+synthetic invoice API. You can run the test locally or use it to validate
+findings during a scan. Run it only on loopback with the supplied test data.
 
-From the repository root, build the CLI and run the demo:
+## Run the HTTP test
+
+From the repository root, install the SDK dependencies, compile the example
+with the SDK's TypeScript compiler, and run the test in both modes:
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile
+pnpm --dir sdk/typescript run build:examples
+node examples/custom-validation/validate.mjs --output reports/http-proof.json
+node examples/custom-validation/validate.mjs --mode repaired --output reports/repaired-proof.json
+```
+
+Both proof files record the mode, a 401 for an anonymous request, a 200 for each
+owner reading their own invoice, and `server_stopped: true`. Alice's request for
+Bob's invoice returns 200 in vulnerable mode (`cross_account_read: true`) and
+403 in repaired mode (`cross_account_read: false`). The first result supports
+reporting the finding; the second supports suppressing it. Neither test needs
+model access or sign-in.
+
+## Run the scan with custom validation
+
+Use a [supported Node.js version](../../sdk/typescript/package.json) and your
+configured Codex Security sign-in or API key.
+
+From the repository root, with the SDK dependencies installed, run:
+
+```bash
+pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+pnpm --dir sdk/typescript run build:plugin
 pnpm --dir sdk/typescript run build
 node examples/custom-validation/run.mjs
 ```
 
-The runner uses your existing Codex Security sign-in or API key. It copies the
-TypeScript fixture to a temporary directory, compiles it to JavaScript, and
-prints the scan output path. Extra CLI options can be appended, for example
-`--model gpt-5.6-terra --effort high`.
+The runner copies and compiles the API in a temporary directory, then starts a
+model-backed scan in vulnerable mode. Open `report.md` in the output directory
+it prints. The `artifacts/custom-validation/` directory holds the candidate
+findings (`candidates.json`), HTTP observations (`http-proof.json`), and
+decisions (`results.json`). A confirmed cross-account read is reportable. The
+scan fails if custom validation cannot complete.
 
-To run just the HTTP proof without a scan:
+## Adapt it to another app
 
-```bash
-pnpm --dir sdk/typescript run build:examples
-node examples/custom-validation/validate.mjs --output reports/http-proof.json
-```
-
-Look for these files in the printed scan directory:
-
-- `report.md`: the completed security report.
-- `artifacts/custom-validation/candidates.json`: the fixed candidate set.
-- `artifacts/custom-validation/http-proof.json`: observed HTTP responses.
-- `artifacts/custom-validation/results.json`: the structured dispositions.
-
-The expected result is a reportable cross-account invoice read. The proof should
-show an anonymous 401, Alice's own invoice returning 200, Alice reading Bob's
-invoice with 200, and `server_stopped: true`. The scan fails if custom validation
-cannot complete; it does not fall back to the default validation workflow.
-
-Adapt [validation.md](validation.md) for your own setup, tests, and cleanup.
-For a Docker-based project, the same prompt can run your existing compose or
-test script instead of `validate.mjs`.
+The runner uses [scan.md](scan.md) for discovery and [validation.md](validation.md)
+for validation. Update the scan path, instructions, validation command, authorized
+test target, and expected responses for your app. Retain the decision for each
+candidate, the evidence path within the scan, and the cleanup checks so readers
+can verify the result.

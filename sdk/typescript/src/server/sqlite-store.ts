@@ -1,22 +1,104 @@
+import { delimiter, isAbsolute, resolve } from "node:path";
+import { isNumberObject } from "node:util/types";
+import { z } from "zod";
+import {
+  matchesStoredGroups,
+  requireNeighborhood,
+  serviceFinding,
+  serviceNeighborhood,
+  storedGroups,
+} from "../deduplication/finding-schema.js";
 import {
   bundledPluginRoot,
-  codexSecurityStateDirectory,
-  resolvePluginPython,
+  workbenchEnvironment,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "../runtime.js";
+import { checkEmittedJsonNumber } from "../external-import-contract.js";
 import { FindingsError } from "./errors.js";
-import type { DashboardQuery, DashboardSnapshot } from "./dashboard-types.js";
-import type { FindingDedupeGroup } from "../finding-dedupe-groups.js";
-import type {
-  FindingNeighborhood,
-  FindingSearchScope,
-} from "../finding-retrieval.js";
 import type {
   EmbeddedFinding,
-  FindingsPage,
-  FindingsStore,
-} from "./storage.js";
+  FindingNeighborhood,
+  FindingSearchScope,
+  FindingStoreCommands,
+} from "../finding-store.js";
+import type { FindingsStore } from "./storage.js";
+
+const id = z.string().min(1);
+const count = z.int().nonnegative();
+const database = z.object({ databasePath: id });
+const inserted = z.object({ findingIds: z.array(id) });
+const selection = z.object({ findingId: id });
+const submission = z.object({
+  entries: z.array(z.object({ finding: selection })),
+});
+const groups = z.object({ groups: z.array(z.array(id)) });
+const pagination = z.object({ limit: count, offset: count });
+const page = pagination.extend({
+  findings: z.array(serviceFinding),
+  total: count,
+  nextOffset: count.nullable(),
+});
+
+// The server promises complete findings, even when local historical rows are sparse.
+const replies: {
+  [K in keyof FindingStoreCommands]: (
+    body: unknown,
+    input: unknown,
+  ) => FindingStoreCommands[K]["output"] | undefined;
+} = {
+  "database-info": (body) => (database.validate(body) ? body : undefined),
+  "store-findings": (body, input) =>
+    inserted.validate(body) &&
+    submission.validate(input) &&
+    body.findingIds.length === input.entries.length &&
+    input.entries.every(
+      (entry, i) => entry.finding.findingId === body.findingIds[i],
+    )
+      ? body
+      : undefined,
+  "store-dedupe-groups": (body, input) =>
+    groups.validate(input) && matchesStoredGroups(body, input.groups)
+      ? body
+      : undefined,
+  "list-dedupe-groups": (body, input) =>
+    selection.validate(input) &&
+    storedGroups.validate(body) &&
+    body.groups.every((group) => group.findingIds.includes(input.findingId))
+      ? body
+      : undefined,
+  "list-stored-findings": (body, input) => {
+    if (!pagination.validate(input)) return;
+    const { limit, offset } = input;
+    if (!page.validate(body) || body.limit !== limit || body.offset !== offset)
+      return;
+    const size = Math.min(limit, Math.max(0, body.total - offset));
+    const end = offset + size;
+    if (
+      body.findings.length === size &&
+      body.nextOffset === (end < body.total ? end : null)
+    )
+      return body;
+  },
+  "find-potential-duplicates": (body, input) => {
+    if (!selection.validate(input)) return;
+    requireNeighborhood(body, input.findingId, serviceNeighborhood);
+    return body;
+  },
+};
+
+function storedField(_key: string, value: unknown) {
+  if (isNumberObject(value)) value = +value;
+  checkEmittedJsonNumber(value, checkStoredNumber);
+  return value;
+}
+
+function checkStoredNumber(value: number) {
+  if (!Number.isFinite(value))
+    throw new TypeError(
+      "Stored finding JSON cannot contain non-finite numbers.",
+    );
+}
 
 export class SqliteFindingsStore implements FindingsStore {
   private options?: Promise<WorkbenchCommandOptions>;
@@ -24,111 +106,117 @@ export class SqliteFindingsStore implements FindingsStore {
   constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
 
   async initialize(): Promise<void> {
-    await this.run(["database-info"]);
+    await this.run("database-info", undefined);
   }
 
-  async dashboard(query: DashboardQuery): Promise<DashboardSnapshot> {
-    return (await this.run(
-      ["dashboard"],
-      JSON.stringify(query),
-    )) as unknown as DashboardSnapshot;
+  async insert(entries: readonly EmbeddedFinding[], repositoryId?: string) {
+    const { findingIds } = await this.run("store-findings", {
+      entries,
+      repositoryId,
+    });
+    return findingIds;
   }
 
-  async insert(
-    entries: readonly EmbeddedFinding[],
-    repositoryId?: string,
-  ): Promise<string[]> {
-    const result = await this.run(
-      ["store-findings"],
-      JSON.stringify({ entries, repositoryId }),
-    );
-    if (result["error"] === "finding_conflict") {
-      throw new FindingsError(
-        "finding_conflict",
-        "A finding identity conflicts with stored data.",
-      );
-    }
-    return result["findingIds"] as string[];
+  list(page: FindingStoreCommands["list-stored-findings"]["input"]) {
+    return this.run("list-stored-findings", page);
   }
 
-  async list(page: { limit: number; offset: number }): Promise<FindingsPage> {
-    return (await this.run([
-      "list-stored-findings",
-      "--limit",
-      String(page.limit),
-      "--offset",
-      String(page.offset),
-    ])) as unknown as FindingsPage;
-  }
-
-  async findPotentialDuplicates(
+  findPotentialDuplicates(
     findingId: string,
     scope: FindingSearchScope,
   ): Promise<FindingNeighborhood> {
-    const result = await this.run([
-      "find-potential-duplicates",
-      `--finding-id=${findingId}`,
-      ...(scope.allRepositories === true
-        ? ["--all-repositories"]
-        : [`--repository-id=${scope.repositoryId}`]),
-    ]);
-    if (result["error"] === "finding_not_indexed") {
+    return this.run("find-potential-duplicates", { findingId, scope });
+  }
+
+  async storeDedupeGroups(groups: readonly string[][]) {
+    const reply = await this.run("store-dedupe-groups", { groups });
+    return reply.groups;
+  }
+
+  async listDedupeGroups(findingId: string) {
+    return (await this.run("list-dedupe-groups", { findingId })).groups;
+  }
+
+  private async run<K extends keyof FindingStoreCommands>(
+    command: K,
+    payload: FindingStoreCommands[K]["input"],
+  ): Promise<FindingStoreCommands[K]["output"]> {
+    const input = JSON.stringify(
+      payload,
+      command === "store-findings" ? storedField : undefined,
+    );
+    const options = await (this.options ??= this.resolveOptions().catch(
+      (error: unknown) => {
+        this.options = undefined;
+        throw error;
+      },
+    ));
+    const result = await runWorkbench(options, [command], input);
+    const error = result["error"];
+    if (error === undefined) {
+      // Reading the caller's object again can rerun getters or observe later edits.
+      const request: unknown =
+        input === undefined ? undefined : JSON.parse(input);
+      const reply = replies[command](result, request);
+      if (reply) return reply;
       throw new FindingsError(
-        "finding_not_indexed",
-        "The finding has no current embedding in the requested scope. Import it with the matching repositoryId through POST /v1/bulk/findings before requesting potential duplicates.",
+        "internal_error",
+        `Invalid findings database reply for ${command}.`,
       );
     }
-    if (result["error"] === "embedding_failed") {
+    if (error === "finding_conflict")
       throw new FindingsError(
-        "embedding_failed",
+        error,
+        command === "store-findings"
+          ? "A finding identity conflicts with stored data."
+          : "Every dedupe group member must already exist in the findings database.",
+      );
+    if (error === "finding_not_indexed")
+      throw new FindingsError(
+        error,
+        "The finding has no current embedding in the requested scope. Prepare its local embeddings or insert it with the matching repositoryId before requesting potential duplicates.",
+      );
+    if (error === "embedding_failed")
+      throw new FindingsError(
+        error,
         "A stored embedding cannot be compared. Reimport the finding.",
       );
-    }
-    return result as unknown as FindingNeighborhood;
-  }
-
-  async storeDedupeGroups(
-    groups: readonly string[][],
-  ): Promise<FindingDedupeGroup[]> {
-    const result = await this.run(
-      ["store-dedupe-groups"],
-      JSON.stringify({ groups }),
+    throw new FindingsError(
+      "internal_error",
+      typeof result["message"] === "string"
+        ? result["message"]
+        : "Unexpected findings database error.",
     );
-    if (result["error"] === "finding_conflict") {
-      throw new FindingsError(
-        "finding_conflict",
-        "Every dedupe group member must already exist in the findings database.",
-      );
-    }
-    return result["groups"] as unknown as FindingDedupeGroup[];
-  }
-
-  async listDedupeGroups(findingId: string): Promise<FindingDedupeGroup[]> {
-    const result = await this.run([
-      "list-dedupe-groups",
-      `--finding-id=${findingId}`,
-    ]);
-    return result["groups"] as unknown as FindingDedupeGroup[];
-  }
-
-  private async run(args: string[], input?: string) {
-    const options = await (this.options ??= this.resolveOptions());
-    return await runWorkbench(options, args, input);
   }
 
   private async resolveOptions(): Promise<WorkbenchCommandOptions> {
-    const environment = {
-      ...this.environment,
-      CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(this.environment),
-    };
-    const [python, pluginRoot] = await Promise.all([
-      resolvePluginPython({ environment }),
-      bundledPluginRoot(),
-    ]);
+    const protectedRoot = process.cwd();
+    const environment: NodeJS.ProcessEnv = workbenchEnvironment(
+      this.environment,
+    );
+    for (const [name, value] of Object.entries(environment)) {
+      if (name.toUpperCase() !== "PATH" || value === undefined) continue;
+      environment[name] = value
+        .split(delimiter)
+        .map((entry) => {
+          const directory =
+            process.platform === "win32"
+              ? entry.replace(/^"(.*)"$/u, "$1")
+              : entry;
+          if (!directory) return directory;
+          if (process.platform === "win32") return resolve(directory);
+          // Keep POSIX symlink/.. traversal intact.
+          return isAbsolute(directory)
+            ? directory
+            : `${protectedRoot}/${directory}`;
+        })
+        .join(delimiter);
+    }
     return {
-      python,
-      pluginRoot,
+      protectedRoot,
+      pluginRoot: await bundledPluginRoot(),
       environment,
+      stateDirectory: environment["CODEX_SECURITY_STATE_DIR"],
       failureMessage: "Could not access the findings database",
     };
   }

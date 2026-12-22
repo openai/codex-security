@@ -1,15 +1,28 @@
 {
   "compilerOptions": {
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "noEmit": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false,
+    "verbatimModuleSyntax": true,
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "target": "ES2022",
-    "types": ["node"]
+    "types": ["node"],
+    "lib": ["ES2025"],
+    "allowImportingTsExtensions": true
   },
-  "include": ["main.ts", "artifact-writer-main.ts", "helpers-main.ts", "server.ts", "src"]
+  "include": [
+    "*.ts",
+    "src",
+    "tests/**/*.ts",
+    "scripts/*.mts",
+    "../../../sdk/typescript/scripts/check-plugin-helpers.mts"
+  ]
 }

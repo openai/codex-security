@@ -1,376 +1,587 @@
+import stringWidth from "string-width";
+import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
+import type { JsonObject } from "../src/config.js";
 import { renderScanHistory } from "../src/scan-history-renderer.js";
 
+const plain = { color: false };
+const scan = {
+  targetPath: "/demo/service",
+  scanId: "12345678-abcd-4567-abcd-1234567890ab",
+  mode: "standard",
+  progress: { status: "complete" },
+  findings: [],
+};
+const show = (fields: JsonObject) =>
+  renderScanHistory({ ...scan, ...fields }, "show", plain);
+
 describe("scan history renderer", () => {
-  test("separates current repository findings from earlier observations", () => {
-    const text = renderScanHistory(
-      {
-        repository: "/repo",
-        findings: [true, false].map((confirmed) => ({
-          title: confirmed ? "Current finding" : "Earlier finding",
-          severity: { level: "high" },
-          locationPath: "source.ts",
-          confirmedInLatestScan: confirmed,
-        })),
-      },
+  test("rejects the wrong history reply before rendering an empty page", () => {
+    expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
       "findings",
-      { color: false },
-    );
-    expect(text).toMatch(
-      /Seen this scan[\s\S]*Current finding[\s\S]*Not confirmed in latest scan[\s\S]*Earlier finding/,
     );
   });
 
-  test("leads comparisons with the outcome and groups root causes", () => {
-    const text = stripVTControlCharacters(
-      renderScanHistory(
-        {
-          repository: "/demo/juice-shop",
-          beforeScanId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-          afterScanId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-          comparable: true,
-          coverage: { afterCompleteness: "complete" },
-          summary: {
-            new: 1,
-            persisting: 2,
-            resolved: 2,
-            reopened: 0,
-            unknown: 2,
-          },
-          findings: [
-            {
-              findingId: "internal-persisting-id",
-              status: "persisting",
-              severity: "high",
-              title: "Basket ownership check is missing",
-              path: "routes/basket.ts",
-              beforeOccurrenceIds: ["before-one", "before-two"],
-              afterOccurrenceIds: ["after-one"],
-              matchReason:
-                "Both routes share the same unchecked basket lookup.",
-            },
-            {
-              status: "persisting",
-              severity: "high",
-              title: "Basket modification omits the ownership check",
-              path: "routes/basket.ts",
-            },
-            {
-              status: "new",
-              severity: "medium",
-              title: "Order input is evaluated",
-              path: "routes/b2bOrder.ts",
-            },
-            {
-              status: "resolved",
-              severity: "informational",
-              title: "Informational cookie observation",
-              path: "routes/session.ts",
-            },
-            {
-              status: "resolved",
-              severity: "critical",
-              title: "Login SQL injection bypasses authentication",
-              path: "routes/login.ts",
-              beforeOccurrenceId: "before-resolved",
-            },
-            {
-              status: "unknown",
-              severity: "high",
-              title: "Complaint upload can overwrite trusted files",
-              path: "routes/fileUpload.ts",
-              reason:
-                "The affected path was excluded or outside the later scope.",
-            },
-            {
-              status: "unknown",
-              severity: "medium",
-              title: "Session handling might match an earlier finding",
-              path: "routes/session.ts",
-              reason: "The two findings describe different session flows.",
-            },
-          ],
-        },
-        "compare",
-      ),
-    );
-
-    expect(text).toContain("CODEX SECURITY");
-    expect(text).toMatch(
-      /SCAN COMPARISON[\s\S]*━━ ✓ Resolved \(2 findings\) ━+[\s\S]*━━ \+ New \(1 finding\) ━+[\s\S]*━━ ● Persisting \(2 findings\) ━+[\s\S]*━━ ○ Not rescanned \(1 finding\) ━+[\s\S]*━━ \? Unknown \(1 finding\) ━+/,
-    );
-    expect(
-      text.indexOf("Login SQL injection bypasses authentication"),
-    ).toBeLessThan(text.indexOf("Informational cookie observation"));
-    for (const expected of [
-      "Complaint upload can overwrite trusted files",
-      "Outside follow-up scan coverage",
-      "Session handling might match an earlier finding",
-      "The two findings describe different session flows.",
-      "juice-shop",
-      "aaaaaaaa → bbbbbbbb",
-      "CRITICAL",
-      "2 → 1",
-      "Both routes share the same unchecked basket lookup.",
-    ]) {
-      expect(text).toContain(expected);
-    }
-    for (const hidden of [
-      "follow-up scope",
-      "internal-persisting-id",
-      "before-resolved",
-      "NOT_RESCANNED",
-      "REOPENED",
-    ]) {
-      expect(text).not.toContain(hidden);
-    }
+  test("uses the UTC day of a compact timestamp for linked findings", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "earlier" }],
+      knownSince: "20260616T015959.999999+0200",
+    };
+    expect(show({ findings: [entry] })).toContain("Known since Jun 15, 2026");
   });
 
-  test("reserves dim styling for finding and knowledge-base paths", () => {
+  test("keeps saved activity timestamps intact at the 24-hour cutoff", () => {
+    const running = {
+      ...scan,
+      progress: { status: "running" },
+      startedAt: "20260720T120000Z",
+      findingCount: 0,
+      recipeAvailable: true,
+      handoffStatus: "delivered",
+      continuationThreadId: "saved",
+    };
+    const list = (updatedAt: string) =>
+      renderScanHistory({ scans: [{ ...running, updatedAt }] }, "list", {
+        ...plain,
+        now: Date.parse("2026-07-24T12:00:00.000Z"),
+      });
+    const older = "20260723T105959.999999-0100";
+    const inactive = list(older);
+    expect(inactive).toContain(`Last activity: ${older}\n`);
+    expect(inactive).toContain(`scans resume ${scan.scanId}`);
+    expect(inactive).toMatch(/20260720\s/);
+    expect(list("20260723T140000.000001+0200")).not.toContain("Last activity:");
+    expect(list("2026-07-23T12:00:00.000001Z")).not.toContain("Last activity:");
+  });
+
+  test("incomplete historical evidence still shows the finding", () => {
+    const matches: JsonObject[] = [
+      { title: "Earlier" },
+      { scanId: "historic" },
+    ];
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches,
+      knownSince: "unknown",
+      locations: [],
+    };
+    const text = show({ findings: [entry] });
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("Known since");
+    const expanded = renderScanHistory({ ...scan, findings: [entry] }, "show", {
+      ...plain,
+      showLinkedFindings: true,
+    });
+    expect(expanded).toContain("↳ Earlier");
+    expect(expanded).toContain("historic");
+    expect(expanded).not.toContain("undefined");
+    const progress = { status: "running", coverage: { worklistRows: 10 } };
+    expect(show({ progress })).not.toContain("undefined");
+  });
+
+  test("unrecognized comparison outcomes do not hide findings", () => {
+    const entry = {
+      title: "Needs review",
+      severity: "low",
+      status: "future",
+      path: "a.ts",
+    };
+    const text = renderScanHistory({ findings: [entry] }, "compare", plain);
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefine");
+  });
+
+  test("distinguishes recorded coverage from the saved recipe", () => {
+    const recipe = {
+      target: { kind: "paths", paths: ["src"] },
+      leadSources: ["dependencies", "/data/re\u001b[2Jsults.sarif"],
+      leadWorkers: 2,
+      leadsSha256: "b".repeat(64),
+    };
+    const text = show({
+      recipe,
+      coverage: {
+        mode: "scoped_path",
+        includePaths: ["src/a  b.ts", "src/trailing "],
+        excludePaths: ["generated/**"],
+        explicitExclusions: [{ pattern: "fixtures", reason: "Fixtures" }],
+      },
+    });
+    expect(text).toContain(
+      'SCOPE  scoped paths: "src/a  b.ts", "src/trailing ";',
+    );
+    expect(text).toContain("excluding generated/**, fixtures");
+    const historical = show({ recipe });
+    for (const output of [text, historical]) {
+      expect(output).toContain("COMPLETE");
+      expect(output).toContain('SAVED SCOPE  {"kind":"paths","paths":["src"]}');
+    }
+    expect(historical).not.toContain("scoped paths:");
+    expect(historical).toContain("dependencies, /data/results.sarif");
+    expect(historical).toContain("Lead reviewer limit: 2");
+    expect(historical).toContain("sha256:" + recipe.leadsSha256);
+  });
+
+  test("orders severity totals and strips terminal controls from unknown labels", () => {
+    const text = show({
+      severityCounts: {
+        "fu\u001b[2Jture": 6,
+        low: 4,
+        informational: 5,
+        medium: 3,
+        critical: 1,
+        high: 2,
+      },
+    });
+    expect(text).not.toContain("\u001b");
+    expect(text).toContain("6 FUTURE");
+    expect(text).toMatch(
+      /1 CRITICAL.*2 HIGH.*3 MEDIUM.*4 LOW.*5 INFORMATIONAL/,
+    );
+  });
+
+  test("wraps words and intact graphemes after a colored severity badge", () => {
+    const combining = "e\u0301".repeat(31);
+    const first = "界".repeat(15) + "👩‍💻";
+    const line = "A title with several words";
+    const title = first + combining + "中 " + line + " wrapped";
     const output = renderScanHistory(
       {
-        targetPath: "/demo/juice-shop",
-        scanId: "scan-1",
-        progress: { status: "complete" },
-        mode: "standard",
-        recipe: { knowledgeBasePaths: ["/demo/threat-model.md"] },
-        findings: [
-          {
-            severity: "HIGH",
-            title: "Missing auth",
-            path: "routes/login.ts",
-          },
-        ],
+        repository: "/repo",
+        findings: [{ title, severity: "high", path: "src/file.ts" }],
+      },
+      "findings",
+      { columns: 48 },
+    );
+    expect(stripVTControlCharacters(output)).toContain(
+      [
+        "    HIGH      " + first,
+        "              " + combining,
+        "              中 " + line,
+        "              wrapped",
+        "              src/file.ts",
+      ].join("\n"),
+    );
+  });
+
+  test("aligns severity labels and uses their colors, with only paths dimmed", () => {
+    const badges = [
+      ["critical", "\u001B[31mCRITICAL"],
+      ["high", "\u001B[31mHIGH    "],
+      ["medium", "\u001B[33mMEDIUM  "],
+      ["low", "\u001B[36mLOW     "],
+      ["informational", "\u001B[37mINFO    "],
+    ] as const;
+    const findings = badges.map(([severity]) => ({
+      title: severity,
+      severity,
+      path: severity + ".ts",
+    }));
+    const output = renderScanHistory(
+      {
+        ...scan,
+        recipe: { knowledgeBasePaths: ["/demo/notes.md"] },
+        findings,
       },
       "show",
     );
-    expect(output).toContain("\u001B[1mKNOWLEDGE BASE\u001B[0m");
+    for (const [title, badge] of badges)
+      expect(output).toContain(badge + "\u001B[0m  " + title);
     expect(
       [...output.matchAll(/\u001B\[90m([^\u001B]*)\u001B\[0m/g)].map(
         ([, value]) => value,
       ),
-    ).toEqual(["/demo/threat-model.md", "routes/login.ts"]);
-    for (const coverage of ["partial", "unknown", "complete"]) {
-      const comparison = renderScanHistory(
-        {
-          beforeScanId: "before-scan",
-          afterScanId: "after-scan",
-          coverage: { afterCompleteness: coverage },
-          summary: {},
-          findings: [],
-        },
-        "compare",
-        { color: false },
-      );
-      if (coverage === "complete") {
-        expect(comparison).not.toContain("Follow-up coverage");
-      } else {
-        expect(comparison).toContain(
-          `⚠ Follow-up coverage is ${coverage}; resolved findings cannot be confirmed.`,
-        );
-      }
-    }
+    ).toEqual(["/demo/notes.md", ...findings.map((f) => f.path)]);
   });
 
-  test("keeps repositories visible at narrow and wide terminal widths", () => {
-    const scans = [
+  test("labels repository findings by confirmation in the latest scan", () => {
+    const entry = { severity: { level: "high" }, locationPath: "source.ts" };
+    const text = renderScanHistory(
       {
-        scanId: "11111111-1111-4111-8111-111111111111",
-        targetPath: "/demo/juice-shop",
-        mode: "standard",
-        progress: { status: "complete" },
-        findingCount: 8,
-        startedAt: "2026-07-24T12:00:00Z",
+        repository: "/repo",
+        findings: [
+          { ...entry, title: "Current", confirmedInLatestScan: true },
+          { ...entry, title: "Earlier", confirmedInLatestScan: false },
+        ],
       },
+      "findings",
+      plain,
+    );
+    expect(text).toMatch(/Seen this scan\s+HIGH\s+Current\s+source.ts/);
+    expect(text).toMatch(/Not confirmed in latest scan\s+HIGH\s+Earlier/);
+  });
+
+  test("groups comparison outcomes and counts grouped, singleton and absent sides", () => {
+    const before = { beforeOccurrenceIds: ["id-1", "id-2"] };
+    const after = { afterOccurrenceIds: ["id-3", "id-4"] };
+    const outOfScope =
+      "The affected path was excluded or outside the later scope.";
+    const change = (status: string, title: string, extra: JsonObject = {}) => ({
+      status,
+      title,
+      path: title + ".ts",
+      severity: "high",
+      ...extra,
+    });
+    const text = renderScanHistory(
       {
-        scanId: "22222222-2222-4222-8222-222222222222",
-        targetPath: "/demo/payment-service",
-        mode: "deep",
-        progress: { status: "complete" },
-        findingCount: 2,
-        startedAt: "2026-07-23T12:00:00Z",
+        repository: "/demo/service",
+        beforeScanId: "aaaaaaaa-before",
+        afterScanId: "bbbbbbbb-after",
+        findings: [
+          change("persisting", "Merge", {
+            ...before,
+            afterOccurrenceId: "id-3",
+            matchReason: "Shared lookup",
+            findingId: "id-private",
+          }),
+          change("persisting", "Split", {
+            beforeOccurrenceId: "id-1",
+            ...after,
+          }),
+          change("new", "Added", after),
+          change("resolved", "Minor", { severity: "informational" }),
+          change("resolved", "Fixed", { ...before, severity: "critical" }),
+          change("unknown", "Excluded", { reason: outOfScope }),
+          change("unknown", "Uncertain", { reason: "Different flows" }),
+          change("not_observed", "Absent"),
+        ],
       },
+      "compare",
+      plain,
+    );
+    expect(text).toContain("service");
+    expect(text).toContain("aaaaaaaa → bbbbbbbb");
+    expect(text).toMatch(
+      /Resolved \(2 findings\).*CRITICAL\s+Fixed.*Fixed.ts.*2 → 0.*INFO\s+Minor.*New \(1 finding\).*Added.ts.*0 → 2.*Persisting \(2 findings\)/s,
+    );
+    expect(text).toMatch(/Merge.ts\s+·\s+2 → 1\s+↳ Shared lookup/);
+    expect(text).toMatch(/Split.ts\s+·\s+1 → 2/);
+    expect(text).toMatch(
+      /Not observed \(1 finding\).*Absent.*Not rescanned \(1 finding\).*Outside follow-up scan coverage.*Excluded.*Unknown \(1 finding\).*Uncertain.*Different flows/s,
+    );
+    expect(text).not.toContain(outOfScope);
+    expect(text).not.toContain("id-");
+  });
+
+  const listedScans = (paths: string[]) =>
+    paths.map((targetPath, i) => ({
+      ...scan,
+      scanId: String(i + 1).repeat(36),
+      targetPath,
+      findingCount: 7,
+      startedAt: "2026-07-24T12:00:00Z",
+    }));
+
+  test("switches multiple repositories to an aligned table at 97 columns", () => {
+    const combining = "e\u0301".repeat(17);
+    const joined = "界".repeat(8) + "👩‍💻";
+    const long = "界".repeat(45);
+    const names = [
+      combining + "🚀-tail",
+      joined + "-tail",
+      "中",
+      long + joined,
     ];
-
-    for (const columns of [72, 100]) {
-      const output = stripVTControlCharacters(
-        renderScanHistory({ scans }, "list", {
-          columns,
-          scanRoot: "/demo/results",
-        }),
+    const scans = listedScans(names.map((name) => join(sep, "demo", name)));
+    const list = (columns: number) =>
+      renderScanHistory({ scans }, "list", {
+        ...plain,
+        columns,
+        scanRoot: "/demo/results",
+      });
+    const narrow = list(96);
+    expect(narrow).toContain("results");
+    expect(narrow).not.toContain("REPOSITORY");
+    expect(narrow).toContain(names[0]!);
+    expect(narrow).toContain(
+      "7 findings  ·  ✓ COMPLETE\n    " + long + "\n    " + joined,
+    );
+    const wide = list(97);
+    expect(wide).toContain("REPOSITORY         FINDINGS STATUS");
+    const cells = [
+      combining + " ",
+      joined,
+      "中" + " ".repeat(16),
+      "界".repeat(9),
+    ];
+    for (const [i, cell] of cells.entries()) {
+      expect(wide).toContain(
+        scans[i]!.scanId +
+          " 2026-07-24 standard " +
+          cell +
+          " 7        ✓ COMPLETE",
       );
-      expect(output).toContain("results");
-      expect(output).toContain("juice-shop");
-      expect(output).toContain("payment-service");
-      expect(output).toContain(scans[0]!.scanId);
-      expect(output).toContain(scans[1]!.scanId);
-      if (columns >= 96) expect(output).toContain("REPOSITORY");
     }
   });
 
-  test("shows bounded findings, saved configuration, and failure reasons", () => {
-    const scan = {
-      scanId: "12345678-abcd-4567-abcd-1234567890ab",
-      parentScanId: "87654321-abcd-4567-abcd-1234567890ab",
-      targetPath: "/demo/juice-shop",
-      mode: "standard",
+  test.each([
+    [60, "repository"],
+    [96, "repository"],
+    [100, "repository"],
+    [100, "scanRoot"],
+  ] as const)(
+    "distinguishes linked checkouts at %i columns in %s history",
+    (columns, filter) => {
+      const root = join(sep, "demo");
+      const current = join(root, "first", "service");
+      const linked = join(root, "second", "service");
+      const other = join(root, "other", "utility");
+      const list = (...paths: string[]) =>
+        renderScanHistory({ scans: listedScans(paths) }, "list", {
+          ...plain,
+          columns,
+          [filter]: filter === "repository" ? current : join(root, "results"),
+        });
+
+      const output = list(current, linked, other);
+      expect(output.includes("REPOSITORY")).toBe(columns >= 97);
+      expect(output).toContain(current);
+      expect(output).toContain(linked);
+      expect(output).toContain("utility");
+      expect(output).not.toContain(other);
+      if (filter === "repository") {
+        expect(list(linked, other)).toContain(linked);
+        const single = list(linked, linked);
+        expect(single.split(linked)).toHaveLength(2);
+        expect(single.includes("FINDINGS STATUS")).toBe(columns >= 80);
+        expect(list(other)).toContain(other);
+        expect(list(current)).not.toContain(current);
+      }
+    },
+  );
+
+  test("shows a single source file in scope and one finding", () => {
+    const scans = [{ ...scan, findingCount: 1, startedAt: "2026-07-24" }];
+    const list = renderScanHistory({ scans }, "list", {
+      ...plain,
+      columns: 60,
+    });
+    expect(list).toContain("1 scan  ·  latest: 1 finding\n");
+    expect(list).toContain("1 finding  ·  ✓ COMPLETE");
+    const details = show({
+      ...scans[0],
+      sourceFileCountEstimated: false,
+      updatedAt: "2026-07-25",
+      progress: { status: "complete", coverage: { filesTotal: 1 } },
+    });
+    expect(details).toContain("STARTED  2026-07-24\n");
+    expect(details).toContain("SOURCE FILES  1 in scope\n");
+  });
+
+  test("shows truncated findings and saved configuration with distinct input digests", () => {
+    const output = show({
+      lifecycle: { finishedAt: "2026-01-01T11:00:00Z" },
+      updatedAt: "2026-01-01T12:00:00Z",
+      parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
+      },
+      sourceFileCountEstimated: true,
+      coverage: {
+        mode: "repository",
+        includePaths: ["."],
+        excludePaths: [],
+        deferredReview: [
+          { reason: "Review incomplete", paths: ["src/extract.py"] },
+          { reason: "Waiting for review evidence", paths: [] },
+        ],
       },
       findingCount: 75,
       findingsTruncated: true,
+      findings: [
+        {
+          severity: { level: "high" },
+          title: "Finding",
+          locations: [{ path: "auth.ts", startLine: 9 }],
+        },
+      ],
       artifacts: { markdownReport: "/demo/results/report.md" },
       recipe: {
+        deepScan: { workers: 2, subagents: 0 },
+        scanInputs: {
+          scanPromptSha256: "a".repeat(64),
+          knowledgeBase: {
+            sha256: "b".repeat(64),
+            documents: [{ name: "notes.txt", sha256: "c".repeat(64) }],
+          },
+        },
         config: {
           model: "gpt-5.6-sol",
-          model_reasoning_effort: "high",
-          features: { goals: true, multi_agent_v2: { enabled: true } },
-          trusted_paths: ["src", "packages/core"],
+          features: { goals: true },
+          trusted_paths: ["src"],
         },
       },
-      findings: Array.from({ length: 20 }, (_, index) => ({
-        severity: { level: "high" },
-        title: `Finding ${index + 1}`,
-        locations: [{ path: "routes/login.ts", startLine: index + 1 }],
-      })),
-    };
-    const output = stripVTControlCharacters(renderScanHistory(scan, "show"));
-    for (const expected of [
-      "FINDINGS  20 of 75",
-      "PARENT SCAN  87654321",
-      "CONFIGURATION",
+    });
+    for (const text of [
+      "FINISHED  2026-01-01T11:00:00Z",
+      "UPDATED  2026-01-01T12:00:00Z",
+      "PARENT SCAN  87654321\n",
+      "FINDINGS  1 of 75",
+      "auth.ts:9",
+      'DEEP SCAN  {"workers":2,"subagents":0}',
+      "SCAN INSTRUCTIONS  sha256:" + "a".repeat(64),
+      "KNOWLEDGE SNAPSHOT  sha256:" + "b".repeat(64),
+      "notes.txt  sha256:" + "c".repeat(64),
       "model=gpt-5.6-sol",
-      'features={"goals":true,"multi_agent_v2":{"enabled":true}}',
-      'trusted_paths=["src","packages/core"]',
-      "COVERAGE",
-      "12 of 15 reviewed",
-      "9 files",
-      "ARTIFACTS",
+      'features={"goals":true}',
+      'trusted_paths=["src"]',
+      "SOURCE FILES  9 in scope (estimated)",
+      "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3 (recorded paths only)",
+      "DEFERRED REVIEW",
+      "Review incomplete",
+      "src/extract.py",
+      "Waiting for review evidence",
       "/demo/results/report.md",
-    ]) {
-      expect(output).toContain(expected);
-    }
-
-    const failed = stripVTControlCharacters(
-      renderScanHistory(
-        {
-          ...scan,
-          progress: { status: "failed" },
-          failureMessage: "Repository checkout became unavailable.",
-          findings: [],
-        },
-        "show",
-      ),
-    );
-    expect(failed).toContain("ERROR  Repository checkout became unavailable.");
+    ])
+      expect(output).toContain(text);
   });
 
-  test("shows saved completion warnings without marking a scan failed", () => {
-    const output = stripVTControlCharacters(
-      renderScanHistory(
-        {
-          scanId: "12345678-abcd-4567-abcd-1234567890ab",
-          targetPath: "/demo/juice-shop",
-          mode: "standard",
-          progress: { status: "complete" },
-          findings: [],
-          warnings: [
-            "Repository HEAD changed while the scan was running; results were saved for the original revision.",
-          ],
-        },
-        "show",
-      ),
-    );
-
-    expect(output).toContain("COMPLETE");
-    expect(output).toContain("WARNING");
-    expect(output).toContain(
-      "Repository HEAD changed while the scan was running",
-    );
-    expect(output).not.toContain("ERROR");
+  test("distinguishes deferred counts from unavailable review state", () => {
+    const coverage = {
+      mode: "repository",
+      includePaths: ["."],
+      excludePaths: [],
+    };
+    const render = (deferredCount: number) =>
+      show({ coverage: { ...coverage, deferredCount } });
+    expect(render(2)).toContain("2 items deferred");
+    expect(render(1)).toContain("1 item deferred");
+    expect(render(0)).toContain("None recorded");
+    expect(show({ coverage })).toContain("unavailable or unverifiable");
   });
 
-  test("renders match-all results from the original workbench data", () => {
-    const output = stripVTControlCharacters(
-      renderScanHistory(
-        {
-          repository: "/demo/juice-shop",
-          scanCount: 5,
-          unavailableScans: 2,
-          matchedPairs: 0,
-          findingMatches: 0,
-          relatedPairs: 2,
-          uncertainPairs: 1,
+  test("distinguishes completion warnings from failures", () => {
+    const text = show({ warnings: ["HEAD changed"] });
+    expect(text).toContain("COMPLETE");
+    expect(text).toContain("WARNING  HEAD changed");
+    expect(text).not.toContain("ERROR");
+    const failed = show({
+      failureMessage: "Checkout disappeared",
+      progress: {
+        status: "failed",
+        phase: "threat_model",
+        coverage: {
+          filesTotal: 3,
+          filesReviewed: 0,
+          closedRows: 0,
+          worklistRows: 0,
         },
+        lastObservedPhase: {
+          phase: "discovery",
+          observedAt: "2026-01-02T12:01:00Z",
+        },
+      },
+    });
+    expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).not.toContain("FILES REVIEWED");
+    expect(failed).toContain("3 files");
+    expect(failed).toContain(
+      "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
+    );
+  });
+
+  test("uses independent counts and singular nouns in match-all output", () => {
+    const match = (fields: JsonObject) =>
+      renderScanHistory(
+        { repository: "/demo/service", ...fields },
         "match-all",
-      ),
-    );
-    for (const expected of [
-      "MATCH RESULTS",
-      "juice-shop",
-      "5 scans",
-      "0 comparisons",
-      "0 root-cause matches",
-      "2 related pairs recorded",
-      "1 uncertain pair",
-      "2 scans unavailable",
-    ]) {
-      expect(output).toContain(expected);
-    }
+        plain,
+      );
+    const output = match({
+      scanCount: 5,
+      matchedPairs: 0,
+      findingMatches: 3,
+      unavailableScans: 2,
+      relatedPairs: 2,
+      uncertainPairs: 1,
+    });
+    expect(output).toMatch(/5 scans.*0 comparisons.*3 root-cause matches/);
+    expect(output).toMatch(/2 related pairs recorded.*1 uncertain pair\n/);
+    expect(output).toContain("2 scans unavailable");
+    const single = match({
+      scanCount: 1,
+      matchedPairs: 1,
+      findingMatches: 1,
+      unavailableScans: 1,
+    });
+    expect(single).toMatch(/1 scan .*1 comparison .*1 root-cause match\n/);
+    expect(single).toContain("1 scan unavailable");
   });
 
-  test("renders related findings separately in scan details and comparisons", () => {
-    const relation = {
-      beforeTitle: "Archive writer boundary",
-      afterTitle: "Archive reader boundary",
-      title: "Archive reader boundary",
-      scanId: "12345678-abcd-4567-abcd-1234567890ab",
-      reason: "The two controls require independent corrections.",
+  test("reveals related findings in comparisons and expanded scan details", () => {
+    const related = {
+      title: "Reader",
+      scanId: "87654321-abcd",
+      reason: "Independent fixes",
     };
     const comparison = renderScanHistory(
       {
         beforeScanId: "before",
         afterScanId: "after",
-        coverage: { afterCompleteness: "complete" },
-        summary: {},
         findings: [],
-        related: [relation],
+        related: [
+          {
+            beforeTitle: "Writer",
+            afterTitle: "Reader",
+            reason: related.reason,
+          },
+        ],
       },
       "compare",
-      { color: false },
+      plain,
     );
-    for (const value of [
-      "Related findings, kept separate",
-      relation.beforeTitle,
-      relation.afterTitle,
-      relation.reason,
-    ]) {
-      expect(comparison).toContain(value);
-    }
-
-    const scan = {
-      scanId: "current-scan",
-      targetPath: "/synthetic/repository",
-      progress: { status: "complete" },
-      findings: [
-        { title: relation.beforeTitle, severity: "high", related: [relation] },
-      ],
-    };
-    const compact = renderScanHistory(scan, "show", { color: false });
+    expect(comparison).toMatch(
+      /Related findings, kept separate\s+Writer ↔ Reader\s+Independent fixes/,
+    );
+    const findings = [
+      {
+        title: "Writer",
+        severity: "high",
+        path: "writer.ts",
+        related: [related],
+      },
+    ];
+    const compact = show({ findings });
     expect(compact).toContain("1 related finding, kept separate");
-    expect(compact).not.toContain(relation.reason);
-    const expanded = renderScanHistory(scan, "show", {
-      color: false,
+    expect(compact).not.toContain(related.reason);
+    const expanded = renderScanHistory({ ...scan, findings }, "show", {
+      ...plain,
       showLinkedFindings: true,
     });
-    for (const value of [
-      relation.afterTitle,
-      relation.scanId.slice(0, 8),
-      relation.reason,
-    ]) {
-      expect(expanded).toContain(value);
-    }
+    expect(expanded).toMatch(
+      /RELATED SCAN 87654321\s+↳ Reader\s+Independent fixes/,
+    );
   });
+});
+
+test("narrow history wraps wide names but keeps scan IDs copyable", () => {
+  const scans = [
+    {
+      ...scan,
+      targetPath: "界".repeat(100),
+      findingCount: 5,
+      startedAt: "2026-07-24",
+    },
+  ];
+  for (const columns of [24, 32, 37, 40]) {
+    const list = renderScanHistory({ scans }, "list", { columns });
+    expect(list).toContain(scan.scanId);
+    for (const line of list.split("\n"))
+      if (line !== scan.scanId)
+        expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+  }
 });

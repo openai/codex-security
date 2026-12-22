@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:encryption-pqc-review:2",
+  "title": "Evidence-backed encryption and PQC review",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "review", "sources", "guidance", "observations", "key_management", "decisions", "architecture", "standards", "coverage_gaps", "changes_applied"],
+  "properties": {
+    "schema": {"const": "encryption-pqc-review/2"},
+    "review": {
+      "type": "object", "additionalProperties": false, "required": ["id", "title", "created_at", "scope", "workflow"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"},
+        "scope": {"type": "string"}, "workflow": {"type": "array", "items": {"type": "string"}},
+        "model": {"type": ["string", "null"]}, "settings": {"type": "object"}, "source_revision": {"type": ["string", "null"]}
+      }
+    },
+    "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},
+    "guidance": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["catalog_id", "url", "revision", "publication_status", "authority_type", "published_at", "retrieved_at", "scope", "applicability", "currency_status"],
+      "properties": {
+        "catalog_id": {"type": "string", "pattern": "\\S"}, "url": {"type": "string", "pattern": "\\S"}, "revision": {"type": "string"},
+        "publication_status": {"type": "string"}, "authority_type": {"type": "string"}, "published_at": {"type": ["string", "null"]},
+        "retrieved_at": {"type": ["string", "null"], "format": "date-time"}, "currency_status": {"type": "string", "pattern": "\\S"},
+        "scope": {"type": "string"}, "applicability": {"type": "string"}, "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    }},
+    "observations": {"type": "array", "items": {"$ref": "#/$defs/observation"}},
+    "key_management": {
+      "type": "array", "minItems": 10, "maxItems": 10, "items": {"$ref": "#/$defs/key_coverage"},
+      "allOf": [
+        {"contains": {"properties": {"domain": {"const": "inventory-ownership"}}}},
+        {"contains": {"properties": {"domain": {"const": "generation-custody"}}}},
+        {"contains": {"properties": {"domain": {"const": "access-separation"}}}},
+        {"contains": {"properties": {"domain": {"const": "key-use-binding"}}}},
+        {"contains": {"properties": {"domain": {"const": "rotation-adoption"}}}},
+        {"contains": {"properties": {"domain": {"const": "historical-data"}}}},
+        {"contains": {"properties": {"domain": {"const": "backup-recovery"}}}},
+        {"contains": {"properties": {"domain": {"const": "revocation-retirement"}}}},
+        {"contains": {"properties": {"domain": {"const": "monitoring-response"}}}},
+        {"contains": {"properties": {"domain": {"const": "policy-validation"}}}}
+      ]
+    },
+    "decisions": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["decision", "observation_ids", "owner", "next_step", "acceptance"],
+      "properties": {
+        "decision": {"type": "string"}, "observation_ids": {"type": "array", "items": {"type": "string"}}, "owner": {"type": ["string", "null"]},
+        "next_step": {"type": "string"}, "acceptance": {"type": "string"}, "rollback": {"type": ["string", "null"]},
+        "depends_on": {"type": "array", "items": {"type": "string"}}
+      }
+    }},
+    "architecture": {
+      "type": "object", "additionalProperties": false, "required": ["components", "legs", "omissions"],
+      "properties": {
+        "components": {"type": "array", "items": {"$ref": "#/$defs/component"}}, "legs": {"type": "array", "items": {"$ref": "#/$defs/leg"}},
+        "omissions": {"type": "array", "items": {"type": "string"}}, "options": {"type": "array", "items": {"type": "object"}},
+        "migration_plan": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "standards": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_id", "revision", "requirement_id", "applicability", "result", "evidence_refs", "next_check"],
+      "properties": {
+        "source_id": {"type": "string"}, "revision": {"type": "string"}, "requirement_id": {"type": "string"}, "applicability": {"type": "string"},
+        "result": {"enum": ["observed-gap", "evidence-supports-control", "review-candidate", "conflicting-evidence", "not-assessed", "human-review-required"]},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "next_check": {"type": "string"}
+      }
+    }},
+    "coverage_gaps": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["area", "reason", "next_check"],
+      "properties": {
+        "area": {"type": "string"}, "reason": {"type": "string"}, "next_check": {"type": "string"}, "source_id": {"type": ["string", "null"]}
+      }
+    }},
+    "changes_applied": {"const": false}
+  },
+  "$defs": {
+    "digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["id", "location", "sha256", "observed_at", "role", "limitations"],
+      "properties": {
+        "id": {"type": "string", "pattern": "\\S"}, "location": {"type": "string", "pattern": "\\S"}, "sha256": {"$ref": "#/$defs/digest"},
+        "observed_at": {"type": ["string", "null"]}, "revision": {"type": ["string", "null"]}, "owner": {"type": ["string", "null"]},
+        "role": {"type": "string"}, "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "references": {"type": "array", "items": {"$ref": "#/$defs/reference"}},
+    "reference": {
+      "type": "object", "additionalProperties": false, "required": ["source_id", "locator", "sha256", "evidence_role"],
+      "properties": {
+        "source_id": {"type": "string", "pattern": "\\S"}, "locator": {"type": "string", "pattern": "\\S"}, "sha256": {"$ref": "#/$defs/digest"},
+        "evidence_role": {"enum": ["configured", "supported", "offered", "negotiated", "authenticated", "context", "owner-attested", "imported-claim", "source-observation"]}
+      }
+    },
+    "component": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "owner", "evidence_refs"],
+      "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"}, "role": {"type": "string"}, "owner": {"type": ["string", "null"]},
+        "product": {"type": ["string", "null"]}, "version": {"type": ["string", "null"]},
+        "build_sha256": {"$ref": "#/$defs/digest"}, "evidence_refs": {"$ref": "#/$defs/references"}
+      }
+    },
+    "leg": {
+      "type": "object", "additionalProperties": false, "required": ["id", "from", "to", "protocol", "owner", "status", "evidence_refs", "unknowns"],
+      "properties": {
+        "id": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"}, "protocol": {"type": "string"},
+        "owner": {"type": ["string", "null"]}, "endpoint": {"type": ["string", "null"]}, "status": {"type": "string"},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "unknowns": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "category", "status", "title", "assertion", "limit", "evidence_refs", "risk", "recommended_action", "owner", "next_check"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "assertion": {"type": "string"}, "limit": {"type": "string"},
+        "category": {"enum": ["configuration", "implementation-review", "pqc-migration", "policy", "coverage-gap"]},
+        "status": {"enum": ["observed", "review-candidate", "unknown", "human-review-required", "evidence-supports-condition", "conflicting-evidence"]},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "risk": {"$ref": "#/$defs/risk"}, "native_finding": {"$ref": "#/$defs/native_finding"},
+        "recommended_action": {"type": ["string", "null"]}, "owner": {"type": ["string", "null"]}, "next_check": {"type": "string"},
+        "original_tool_record": {"type": ["string", "null"]}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["native_finding"]},
+          "then": {"properties": {"status": {"const": "observed"}, "category": {"enum": ["configuration", "implementation-review"]}}}
+        },
+        {
+          "if": {"properties": {"status": {"enum": ["observed", "evidence-supports-condition", "conflicting-evidence"]}}},
+          "then": {"properties": {"evidence_refs": {"minItems": 1}}}
+        },
+        {
+          "if": {"properties": {"risk": {"properties": {"status": {"const": "rated"}}}}},
+          "then": {"properties": {"status": {"const": "observed"}, "category": {"not": {"const": "coverage-gap"}}}}
+        }
+      ]
+    },
+    "factor": {
+      "type": "object", "additionalProperties": false, "required": ["level", "rationale", "evidence_refs"],
+      "properties": {
+        "level": {"enum": ["Very Low", "Low", "Moderate", "High", "Very High"]}, "rationale": {"type": "string", "pattern": "\\S"},
+        "evidence_refs": {"$ref": "#/$defs/references", "minItems": 1}
+      }
+    },
+    "risk": {
+      "type": "object", "additionalProperties": false, "required": ["status", "basis"],
+      "properties": {
+        "status": {"enum": ["rated", "inconclusive", "not-assessed"]},
+        "basis": {"type": "string"}, "nist_result": {"enum": [null, "Very Low", "Low", "Moderate", "High", "Very High"]},
+        "scenario": {"type": "object"}, "impact": {"$ref": "#/$defs/factor"}, "controls": {"type": "array", "items": {"type": "object"}},
+        "likelihood": {
+          "type": "object", "additionalProperties": false, "required": ["initiation", "adverse_impact", "overall"],
+          "properties": {
+            "initiation": {"$ref": "#/$defs/factor"}, "adverse_impact": {"$ref": "#/$defs/factor"},
+            "overall": {"enum": ["Very Low", "Low", "Moderate", "High", "Very High"]}
+          }
+        },
+        "confidence": {"type": ["object", "null"]}, "what_would_change_rating": {"type": "string"},
+        "migration_priority": {"type": ["string", "null"]}, "policy_status": {"type": ["string", "null"]}, "assessment_record": {"type": "object"}
+      },
+      "if": {"properties": {"status": {"const": "rated"}}},
+      "then": {
+        "required": ["scenario", "likelihood", "impact", "nist_result", "confidence", "what_would_change_rating"],
+        "properties": {
+          "nist_result": {"type": "string"},
+          "scenario": {"minProperties": 1}, "confidence": {"type": "object", "minProperties": 1},
+          "basis": {"pattern": "\\S"}, "what_would_change_rating": {"pattern": "\\S"}
+        }
+      },
+      "else": {"properties": {"nist_result": {"type": "null"}}}
+    },
+    "native_finding": {
+      "type": "object", "additionalProperties": false,
+      "description": "Reference an occurrence read from the completed scan's findings.json. Omit for drafts.",
+      "required": ["scanId", "findingId", "occurrenceId"],
+      "properties": {
+        "scanId": {"type": "string", "pattern": "\\S"},
+        "findingId": {"type": "string", "pattern": "^csf_[a-f0-9]{24}$"},
+        "occurrenceId": {"type": "string", "pattern": "^occ_[a-f0-9]{24}$"}
+      }
+    },
+    "key_coverage": {
+      "type": "object", "additionalProperties": false, "required": ["domain", "status", "scope", "statement", "evidence_refs", "limit", "next_check"],
+      "properties": {
+        "domain": {"enum": [
+          "inventory-ownership", "generation-custody", "access-separation", "key-use-binding", "rotation-adoption",
+          "historical-data", "backup-recovery", "revocation-retirement", "monitoring-response", "policy-validation"
+        ]},
+        "status": {"enum": ["observed", "owner-attested", "unknown", "not-assessed"]},
+        "scope": {"type": "string"}, "statement": {"type": "string"}, "evidence_refs": {"$ref": "#/$defs/references"},
+        "limit": {"type": "string"}, "next_check": {"type": "string"}, "owner": {"type": ["string", "null"]},
+        "attested_by": {"type": ["string", "null"]}, "attested_at": {"type": ["string", "null"]}
+      },
+      "if": {"properties": {"status": {"enum": ["observed", "owner-attested"]}}},
+      "then": {"properties": {"evidence_refs": {"minItems": 1}}},
+      "allOf": [{
+        "if": {"properties": {"status": {"const": "owner-attested"}}},
+        "then": {"required": ["attested_by", "attested_at"], "properties": {
+          "attested_by": {"type": "string", "minLength": 1}, "attested_at": {"type": "string", "format": "date-time"}
+        }}
+      }]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+# Published tags such as npm-v0.9.1 call this path on main. GitHub validates
+# workflow_call before those tags skip this job for an already published version.
+name: Historical npm recovery compatibility
+
+on:
+  workflow_call:
+    secrets:
+      AKV_CODESIGN_RCODESIGN_BLOB_URI: { required: false }
+      AKV_CODESIGN_RCODESIGN_SHA256: { required: false }
+      AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI: { required: false }
+      AKV_CODESIGN_PKCS11_LIBRARY_SHA256: { required: false }
+      AKV_CODESIGN_AZURE_CLIENT_ID: { required: false }
+      AKV_CODESIGN_TENANT: { required: false }
+      AKV_CODESIGN_SUBSCRIPTION: { required: false }
+      SIGNER_SERVICE_ENDPOINT: { required: false }
+      SIGNER_SERVICE_PURPOSE: { required: false }
+      SIGNER_SERVICE_KEY_ID: { required: false }
+      SIGNING_CERTIFICATE_PEM: { required: false }
+    outputs:
+      native-artifact-id:
+        value: ${{ '' }}
+      artifact-id:
+        value: ${{ '' }}
+
+permissions: {}
+
+jobs:
+  retired:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "This tag supports recovery of its published npm archive only." >&2
+          exit 1

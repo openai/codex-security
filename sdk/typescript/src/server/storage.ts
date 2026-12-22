@@ -1,32 +1,19 @@
-import type { Finding } from "../models.js";
-import type { DashboardQuery, DashboardSnapshot } from "./dashboard-types.js";
-import type { FindingDedupeGroup } from "../finding-dedupe-groups.js";
 import type {
+  EmbeddedFinding,
+  FindingDedupeGroup,
   FindingNeighborhood,
   FindingSearchScope,
-} from "../finding-retrieval.js";
+  FindingsPage,
+} from "../finding-store.js";
 
-export interface FindingEmbedding {
-  model: string;
-  vector: number[];
-}
-
-export interface EmbeddedFinding {
-  finding: Finding;
-  embedding: FindingEmbedding;
-}
-
-export interface FindingsPage {
-  findings: Finding[];
-  limit: number;
-  offset: number;
-  total: number;
-  nextOffset: number | null;
-}
+export type {
+  EmbeddedFinding,
+  FindingEmbedding,
+  FindingsPage,
+} from "../finding-store.js";
 
 export interface FindingsStore {
   initialize(): Promise<void>;
-  dashboard(query: DashboardQuery): Promise<DashboardSnapshot>;
   insert(
     entries: readonly EmbeddedFinding[],
     repositoryId?: string,

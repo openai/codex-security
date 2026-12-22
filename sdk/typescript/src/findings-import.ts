@@ -1,134 +1,80 @@
-import { createHash } from "node:crypto";
+import { requireJsonNumber } from "./external-import-contract.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
+import { isRecord } from "./record.js";
+import { deriveFindingIdentity, hasRequiredFindingText } from "./contract.js";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, posix } from "node:path";
+import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
-import { z } from "incur";
+import { z } from "zod";
 import Papa from "papaparse";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
+import { scanPathParts } from "./contract-values.js";
+import {
+  decodeExportedCsvCell,
+  findingCsvColumns,
+} from "./finding-csv-rows.js";
 import type { Finding, FindingsDocument } from "./models.js";
 
 export const CSV_TARGET_ID = "codex-security-csv-import";
 export type FindingsImportFormat = "csv" | "json";
 
-const EXPORTED_CSV_ESCAPE = /^'(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/u;
-const csvFindingRowSchema = z
-  .object({
-    occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
-      error: "has an invalid occurrence_id",
-    }),
-    finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
-      error: "has an invalid finding_id",
-    }),
-    candidate_id: z
-      .string()
-      .optional()
-      .transform((value) =>
-        value === undefined || value.trim() === "" ? undefined : value,
-      ),
-    title: requiredCsvText("title"),
-    summary: requiredCsvText("summary"),
-    severity: z.enum(["critical", "high", "medium", "low", "informational"], {
-      error: "has an invalid severity",
-    }),
-    confidence: z.enum(["high", "medium", "low"], {
-      error: "has an invalid confidence",
-    }),
-    status: z.enum(["open", "closed"], {
-      error: "has an invalid status",
-    }),
-    close_reason: z
-      .union(
-        [
-          z.literal(""),
-          z.enum(["already_fixed", "wont_fix", "false_positive"]),
-        ],
-        { error: "has an invalid close_reason" },
-      )
-      .transform((value) => (value === "" ? undefined : value)),
-    note: z
-      .string()
-      .transform((value) => (value.trim() === "" ? undefined : value)),
-    remediation: requiredCsvText("remediation"),
-    path: z.string().refine(safeFindingPath, {
-      error: "has an invalid path",
-    }),
-    start_line: z
-      .string()
-      .refine(validCsvLine, { error: "has an invalid start_line" })
-      .transform(Number),
-    end_line: z
-      .string()
-      .refine((value) => value === "" || validCsvLine(value), {
-        error: "has an invalid end_line",
-      })
-      .transform((value) => (value === "" ? undefined : Number(value))),
-  })
-  .superRefine((row, context) => {
-    if (
-      (row.status === "open" && row.close_reason !== undefined) ||
-      (row.status === "closed" && row.close_reason === undefined)
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["close_reason"],
-        message: "has an invalid close_reason",
-      });
-    }
-    if (
-      row.status === "closed" &&
-      (row.close_reason === "false_positive" ||
-        row.close_reason === "wont_fix") &&
-      row.note === undefined
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["note"],
-        message: "requires a note for its close_reason",
-      });
-    }
-    if (row.end_line !== undefined && row.end_line < row.start_line) {
-      context.addIssue({
-        code: "custom",
-        path: ["end_line"],
-        message: "has end_line before start_line",
-      });
-    }
-  });
+const blankAsUndefined = z
+  .string()
+  .transform((value) =>
+    value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
+  );
+
+const requiredText = (column: string) =>
+  z.string().refine(hasRequiredFindingText, `requires ${column}`);
+const csvFindingRowSchema = z.object({
+  occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u),
+  finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u),
+  candidate_id: blankAsUndefined.optional(),
+  title: requiredText("title"),
+  summary: requiredText("summary"),
+  severity: z.enum(["critical", "high", "medium", "low", "informational"]),
+  confidence: z.enum(["high", "medium", "low"]),
+  status: z.enum(["open", "closed"]),
+  close_reason: z
+    .enum(["", "already_fixed", "wont_fix", "false_positive"])
+    .transform((value) => (value === "" ? undefined : value)),
+  note: blankAsUndefined,
+  remediation: requiredText("remediation"),
+  path: z.string().refine((value) => scanPathParts(value) !== undefined),
+  start_line: z.string().refine(validCsvLine).transform(Number),
+  end_line: z
+    .string()
+    .refine((value) => value === "" || validCsvLine(value))
+    .transform((value) => (value === "" ? undefined : Number(value))),
+});
 type CsvFindingRow = z.infer<typeof csvFindingRowSchema>;
-type CsvColumn = keyof typeof csvFindingRowSchema.shape;
-const CSV_COLUMNS = Object.keys(csvFindingRowSchema.shape) as CsvColumn[];
-const REQUIRED_CSV_COLUMNS = CSV_COLUMNS.filter(
-  (column) => !csvFindingRowSchema.shape[column].isOptional(),
-);
+const CSV_COLUMNS = findingCsvColumns(true);
+const REQUIRED_CSV_COLUMNS = findingCsvColumns(false);
 
 export async function parseImportedFindings(
   source: string,
   format: FindingsImportFormat,
   pluginRoot: string,
 ): Promise<Finding[]> {
-  if (format === "csv") {
-    return parseFindingsCsv(source).map((row) => ({
-      ...csvRowFinding(row, "import"),
-      findingId: row.finding_id,
-      occurrenceId: row.occurrence_id,
-    }));
-  }
+  if (format === "csv") return parseFindingsCsv(source).map(csvRowFinding);
 
   let payload: unknown;
   try {
     // Exported findings files often start with a UTF-8 byte order mark, which
     // the CSV parser already skips.
-    payload = JSON.parse(source.replace(/^\uFEFF/u, ""));
-  } catch (error) {
-    throw new CodexSecurityError("Findings JSON could not be parsed.", {
-      cause: error,
+    const json = source.replace(/^\uFEFF/u, "");
+    payload = JSON.parse(json, (_key, value: unknown) => {
+      if (typeof value === "number") requireJsonNumber(value, "Findings JSON");
+      return value;
     });
+    assertUniqueJsonKeys(json);
+  } catch (error) {
+    throw new CodexSecurityError(
+      `Findings JSON could not be parsed. ${errorMessage(error)}`,
+      { cause: error },
+    );
   }
-  if (
-    payload === null ||
-    typeof payload !== "object" ||
-    Array.isArray(payload)
-  ) {
+  if (!isRecord(payload)) {
     throw new CodexSecurityError(
       "Findings JSON must contain a findings document or an object with a findings array.",
     );
@@ -175,24 +121,14 @@ export function bindImportedFindings(
   targetId: string,
 ): Finding[] {
   return findings.map((finding) => {
-    const ruleId = `import.${format}`;
-    const anchor = finding.occurrenceId;
-    const fingerprint = `codex-security/v1:sha256:${sha256(
-      ["codex-security/v1", targetId, ruleId, anchor, ""].join("\0"),
-    )}`;
     // A source report path names another scan's artifact. Preserve it as
     // provenance without treating the imported path as permission to read it.
     const { writeup, ...content } = finding;
     return {
       ...content,
-      findingId: `csf_${sha256(fingerprint).slice(0, 24)}`,
-      occurrenceId: `occ_${sha256([scanId, fingerprint].join("\0")).slice(0, 24)}`,
-      ruleId,
-      identity: { anchor },
-      fingerprints: {
-        algorithm: "codex-security/v1",
-        primary: fingerprint,
-      },
+      ...deriveFindingIdentity(scanId, targetId, `import.${format}`, {
+        anchor: finding.occurrenceId,
+      }),
       provenance: { source: `${format}_import` },
       extensions: {
         ...finding.extensions,
@@ -214,91 +150,84 @@ export function bindImportedFindings(
   });
 }
 
+function exportedCsvNewline(source: string): "\r\n" | "\r" | "\n" | undefined {
+  const start = source.startsWith("\uFEFF") ? 1 : 0;
+  for (const columns of [CSV_COLUMNS, REQUIRED_CSV_COLUMNS]) {
+    const header = columns.join(",");
+    if (!source.startsWith(header, start)) continue;
+    const end = start + header.length;
+    for (const newline of ["\r\n", "\r", "\n"] as const) {
+      // Require the exporter's first cell: skipped empty records can make
+      // other mixed-ending CSV valid under Papa's existing auto-detection.
+      if (source.startsWith(`${newline}occ_`, end)) return newline;
+    }
+  }
+  return undefined;
+}
+
 export function parseFindingsCsv(source: string): CsvFindingRow[] {
-  const {
-    data: rows,
-    errors,
-    meta,
-  } = Papa.parse<Record<string, string>>(source, {
+  const { data, errors, meta } = Papa.parse<Record<string, string>>(source, {
     header: true,
     delimiter: ",",
+    newline: exportedCsvNewline(source),
     skipEmptyLines: "greedy",
     transform: decodeExportedCsvCell,
   });
   const fieldMismatch = errors.find(
     (error) => error.code === "TooFewFields" || error.code === "TooManyFields",
   );
-  if (fieldMismatch?.row !== undefined) {
+  if (fieldMismatch?.row !== undefined)
     throw csvRowError(fieldMismatch.row + 2, "must match the header columns");
-  }
-  if (errors.length > 0) {
+  const [error] = errors;
+  if (error)
     throw new CodexSecurityError(
-      `Findings CSV could not be parsed: ${errors[0]!.message}`,
+      `Findings CSV could not be parsed: ${error.message}`,
     );
-  }
   const headers = meta.fields;
-  const allowed = new Set<string>(CSV_COLUMNS);
   if (
     headers === undefined ||
     !REQUIRED_CSV_COLUMNS.every((name) => headers.includes(name)) ||
-    headers.some((name) => !allowed.has(name)) ||
+    headers.some((name) => !CSV_COLUMNS.includes(name)) ||
     new Set(headers).size !== headers.length
-  ) {
+  )
     throw new CodexSecurityError(
       `Findings CSV must use the Codex Security export columns: ${REQUIRED_CSV_COLUMNS.join(", ")} (candidate_id is optional).`,
     );
-  }
-  if (rows.length === 0) {
-    throw new CodexSecurityError(
-      "Findings CSV must contain at least one finding.",
-    );
-  }
 
-  const findingIds = new Set<string>();
   const occurrenceIds = new Set<string>();
-  return rows.map((record, index) => {
+  return data.map((record, index) => {
     const rowNumber = index + 2;
-    const parsed = csvFindingRowSchema.safeParse(record);
-    if (!parsed.success) {
+    const parsed = csvFindingRowSchema.safeParse(record, {
+      error: (issue) => `has an invalid ${String(issue.path?.[0])}`,
+    });
+    if (!parsed.success)
       throw csvRowError(rowNumber, parsed.error.issues[0]!.message);
-    }
     const row = parsed.data;
-    if (findingIds.has(row.finding_id)) {
-      throw csvRowError(rowNumber, "has a duplicate finding_id");
-    }
-    if (occurrenceIds.has(row.occurrence_id)) {
+    if ((row.status === "closed") !== (row.close_reason !== undefined))
+      throw csvRowError(rowNumber, "has an invalid close_reason");
+    if (
+      (row.close_reason === "false_positive" ||
+        row.close_reason === "wont_fix") &&
+      row.note === undefined
+    )
+      throw csvRowError(rowNumber, "requires a note for its close_reason");
+    if (row.end_line !== undefined && row.end_line < row.start_line)
+      throw csvRowError(rowNumber, "has end_line before start_line");
+    if (occurrenceIds.has(row.occurrence_id))
       throw csvRowError(rowNumber, "has a duplicate occurrence_id");
-    }
-    findingIds.add(row.finding_id);
     occurrenceIds.add(row.occurrence_id);
     return row;
   });
 }
 
-function decodeExportedCsvCell(value: string): string {
-  return EXPORTED_CSV_ESCAPE.test(value) ? value.slice(1) : value;
-}
-
-export function csvRowFinding(row: CsvFindingRow, scanId: string): Finding {
-  const ruleId = "import.csv";
-  const anchor = row.finding_id;
-  const fingerprint = `codex-security/v1:sha256:${sha256(
-    ["codex-security/v1", CSV_TARGET_ID, ruleId, anchor, ""].join("\0"),
-  )}`;
-  const findingId = `csf_${sha256(fingerprint).slice(0, 24)}`;
-  const occurrenceId = `occ_${sha256([scanId, fingerprint].join("\0")).slice(
-    0,
-    24,
-  )}`;
+export function csvRowFinding(row: CsvFindingRow): Finding {
   return {
-    findingId,
-    occurrenceId,
-    ruleId,
-    identity: { anchor },
-    fingerprints: {
-      algorithm: "codex-security/v1",
-      primary: fingerprint,
-    },
+    // Keep source IDs until binding. The scan ID only affects the derived occurrence ID.
+    ...deriveFindingIdentity("import", CSV_TARGET_ID, "import.csv", {
+      anchor: row.occurrence_id,
+    }),
+    findingId: row.finding_id,
+    occurrenceId: row.occurrence_id,
     title: row.title,
     summary: row.summary,
     severity: { level: row.severity },
@@ -311,7 +240,7 @@ export function csvRowFinding(row: CsvFindingRow, scanId: string): Finding {
       {
         path: row.path,
         startLine: row.start_line,
-        ...(row.end_line === undefined ? {} : { endLine: row.end_line }),
+        ...(row.end_line !== undefined && { endLine: row.end_line }),
       },
     ],
     remediation: row.remediation,
@@ -329,46 +258,16 @@ export function csvRowFinding(row: CsvFindingRow, scanId: string): Finding {
       ].join("\n"),
     },
     provenance: { source: "csv_import" },
-    extensions: {
-      ...(row.candidate_id === undefined
-        ? {}
-        : { candidateId: row.candidate_id }),
-    },
+    extensions:
+      row.candidate_id === undefined ? {} : { candidateId: row.candidate_id },
   };
-}
-
-function requiredCsvText(column: string) {
-  return z.string().refine((value) => value.trim().length > 0, {
-    error: `requires ${column}`,
-  });
 }
 
 function validCsvLine(value: string): boolean {
   if (!/^[1-9]\d*$/u.test(value)) return false;
-  const line = Number(value);
-  return Number.isSafeInteger(line);
-}
-
-function safeFindingPath(value: string): boolean {
-  if (
-    value.trim().length === 0 ||
-    value === "." ||
-    isAbsolute(value) ||
-    /^[A-Za-z]:/u.test(value) ||
-    value.includes("\\") ||
-    /[\u0000-\u001F]/u.test(value) ||
-    value.split("/").includes("..")
-  ) {
-    return false;
-  }
-  const normalized = posix.normalize(value).replace(/\/+$/u, "");
-  return normalized !== "." && !normalized.startsWith("../");
+  return Number.isSafeInteger(Number(value));
 }
 
 function csvRowError(rowNumber: number, detail: string): CodexSecurityError {
   return new CodexSecurityError(`Findings CSV row ${rowNumber} ${detail}.`);
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
 }

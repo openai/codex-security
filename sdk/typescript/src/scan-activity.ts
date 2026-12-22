@@ -1,23 +1,42 @@
+import { statSync } from "node:fs";
+import { z } from "zod";
+import { isRecord } from "./record.js";
+import { parseJson } from "./value.js";
+
 const MAX_ACTIVITY_PATHS = 8;
 const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
+// A leading # starts a comment. A # inside a word is literal.
+const POSIX_TOKEN =
+  /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
+const POSIX_SHELL = /(?:^|\/)(?:sh|bash|dash|zsh)$/u;
+const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
+const POWERSHELL_VALUE_OPTION =
+  /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
 
-export type ScanActivityStatus = "running" | "completed" | "failed";
+type SameDirectory = (repository: string, candidate: string) => boolean;
 
-export interface ScanActivity {
-  id: string;
-  kind: "command" | "tool" | "reasoning" | "message";
-  status: ScanActivityStatus;
-  description: string;
-  paths: string[];
+export const hostedActivitySchema = z.strictObject({
+  id: z.string(),
+  kind: z.enum(["command", "tool", "reasoning", "message"]),
+  status: z.enum(["running", "completed", "failed"]),
+  description: z.string(),
+  paths: z.array(z.string()),
+  worker: z.number().int().optional(),
+});
+
+export interface ScanActivity extends z.infer<typeof hostedActivitySchema> {
   worker?: number;
 }
+
+export type ScanActivityStatus = ScanActivity["status"];
 
 export function scanActivitiesFromEvent(
   event: Readonly<Record<string, unknown>>,
   repository: string,
+  sameDirectory?: SameDirectory,
 ): ScanActivity[] {
-  const activity = scanActivityFromEvent(event, repository);
+  const activity = scanActivityFromEvent(event, repository, sameDirectory);
   if (activity === null) return [];
 
   const item = event["item"];
@@ -29,10 +48,11 @@ export function scanActivitiesFromEvent(
     return [activity];
   }
 
-  const summaries = Array.from(item["text"].matchAll(/\*\*([^*\r\n]+)\*\*/gu));
+  const heading = /\*\*([^*\r\n]+)\*\*/gu;
+  const summaries = Array.from(item["text"].matchAll(heading));
   if (
     summaries.length < 2 ||
-    item["text"].replaceAll(/\*\*[^*\r\n]+\*\*/gu, "").trim() !== ""
+    item["text"].replaceAll(heading, "").trim() !== ""
   ) {
     return [activity];
   }
@@ -47,6 +67,7 @@ export function scanActivitiesFromEvent(
 export function scanActivityFromEvent(
   event: Readonly<Record<string, unknown>>,
   repository: string,
+  sameDirectory?: SameDirectory,
 ): ScanActivity | null {
   if (
     (event["type"] !== "item.started" &&
@@ -67,37 +88,35 @@ export function scanActivityFromEvent(
         ? "completed"
         : "running";
 
-  if (
-    item["type"] === "command_execution" &&
-    typeof item["command"] === "string"
-  ) {
-    const command = displayCommand(item["command"]);
+  const command = item["command"];
+  if (item["type"] === "command_execution" && isCommand(command)) {
     return {
       id: item["id"],
       kind: "command",
       status,
-      description: command,
-      paths: commandRepositoryPaths(command, repository),
+      ...commandDetails(command, repository, item["shell"], sameDirectory),
     };
   }
 
   if (item["type"] === "mcp_tool_call" && typeof item["tool"] === "string") {
     const arguments_ = isRecord(item["arguments"]) ? item["arguments"] : {};
     const value = arguments_["cmd"] ?? arguments_["command"];
-    const command = typeof value === "string" ? displayCommand(value) : null;
-    return {
-      id: item["id"],
-      kind: "tool",
-      status,
-      description:
-        item["tool"] === "exec" && command !== null
-          ? command
-          : toolDescription(item["tool"], arguments_, item["arguments"]),
-      paths:
-        item["tool"] === "exec" && command !== null
-          ? commandRepositoryPaths(command, repository)
-          : argumentRepositoryPaths(arguments_, repository),
-    };
+    const details =
+      item["tool"] === "exec" && isCommand(value)
+        ? commandDetails(
+            value,
+            repository,
+            arguments_["shell"] ?? item["shell"],
+            sameDirectory,
+          )
+        : toolDetails(
+            item["tool"],
+            arguments_,
+            item["arguments"],
+            repository,
+            sameDirectory,
+          );
+    return { id: item["id"], kind: "tool", status, ...details };
   }
 
   if (
@@ -115,35 +134,138 @@ export function scanActivityFromEvent(
   return null;
 }
 
-function displayCommand(command: string): string {
-  const normalized = command.replaceAll(/\s+/gu, " ").trim();
-  const powershell =
-    process.platform === "win32"
-      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))\s+(?:-NoProfile\s+)?-Command\s+(['"])(.*)\3$/iu.exec(
-          normalized,
-        )
-      : null;
-  if (
-    powershell !== null &&
-    /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/iu.test(
-      powershell[1] ?? powershell[2]!,
-    )
-  ) {
-    return powershell[4]!;
+function isCommand(value: unknown): value is string | string[] {
+  return (
+    typeof value === "string" ||
+    (Array.isArray(value) && value.every((part) => typeof part === "string"))
+  );
+}
+
+function commandDetails(
+  value: string | string[],
+  repository: string,
+  shell: unknown,
+  sameDirectory?: SameDirectory,
+) {
+  let text: string;
+  let paths: string[];
+  if (typeof value === "string") {
+    const command = unwrapCommand(value);
+    text = command.text;
+    paths = commandRepositoryPaths(
+      command.script ?? text,
+      repository,
+      shell ?? command.recordedShell,
+      sameDirectory,
+    );
+  } else {
+    text = value.join(" ");
+    paths = literalRepositoryPaths(value, repository, sameDirectory);
+  }
+  return { description: text.replaceAll(/\s+/gu, " "), paths };
+}
+
+/** Decode one literal POSIX word without expanding variables or running a shell. */
+function literalPosixWord(argument: string) {
+  // A sticky match stops at the first unsupported fragment instead of skipping it.
+  const fragment =
+    /'([^']*)'|"((?:\\.|[^"\\$\x60])*)"|\\(.)|[^ \t\n'"\\$\x60|;&<>()*?\[\]{}~]+/suy;
+  let word = "";
+  do {
+    const match = fragment.exec(argument);
+    if (!match) return undefined;
+    const [raw, single, double, escaped] = match;
+    if (double !== undefined)
+      word += double.replace(/\\\n|\\([$\x60"\\])/gu, "$1");
+    else if (escaped !== "\n") word += single ?? escaped ?? raw;
+  } while (fragment.lastIndex < argument.length);
+  return word;
+}
+
+function posixScriptIndex(argv: string[]) {
+  if (!argv[0] || !POSIX_SHELL.test(argv[0])) return -1;
+  const zsh = argv[0].endsWith("zsh");
+  let command = false;
+  let i = 1;
+  while (/^[-+]/u.test(argv[i] ?? "")) {
+    let flags = argv[i++]!;
+    if (flags === "-" || flags === "--" || (zsh && flags === "+")) break;
+    if (/^--(?:rcfile|init-file|emulate)$/u.test(flags)) i++;
+    // zsh can attach an option name to -o, e.g. -oNoRcs.
+    if (zsh) flags = flags.replace(/o.+/u, "");
+    if (!/^[-+][a-zA-Z0-9]+$/u.test(flags)) continue;
+    command ||= flags.includes("c");
+    // Each -o (or Bash -O) in a group consumes its own option name.
+    i += flags.match(zsh ? /o$/u : /[oO]/gu)?.length ?? 0;
+    if (zsh && flags.includes("b")) break;
+  }
+  return command ? i : -1;
+}
+
+// Consume launcher options up to -Command, but never scan script arguments.
+function findPowerShellCommand(next: () => string | undefined) {
+  for (let flag = next(); flag?.startsWith("-"); flag = next()) {
+    if (/^-(?:-|f|file)?$/iu.test(flag)) break;
+    if (/^-(?:c|command)$/iu.test(flag)) return true;
+    if (POWERSHELL_VALUE_OPTION.test(flag) && next() === undefined) break;
+  }
+  return false;
+}
+
+function unwrapCommand(command: string) {
+  const normalized = command.trim();
+  if (process.platform === "win32") {
+    const word = /("[^"]*"|'[^']*'|[^\s"'|;&<>]+)\s+/uy;
+    const next = () => word.exec(normalized)?.[1];
+    const launcher = next()?.replace(/^"|"$/gu, "") ?? "";
+    if (POWERSHELL.test(launcher) && findPowerShellCommand(next)) {
+      const script = /^(['"])(.*)\1$/su.exec(normalized.slice(word.lastIndex));
+      if (script) return { text: script[2]! };
+    }
   }
   const match =
-    /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c[a-z]*\s+(['"])(.*)$/u.exec(
+    /^((?:\/(?:usr\/)?bin\/)?[a-z]+(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
-  if (match === null) return normalized;
-  const quote = match[1]!;
-  const script = match[2]!;
-  return script.endsWith(quote) ? script.slice(0, -1) : script;
+  const argv = match?.[1]?.split(/\s+/u);
+  if (!match || !argv || posixScriptIndex(argv) !== argv.length)
+    return { text: normalized, script: command };
+  const argument = match[2]!;
+  const decoded = literalPosixWord(argument);
+  return {
+    text: argument.slice(1, argument.endsWith(argument[0]!) ? -1 : undefined),
+    script: decoded,
+    recordedShell: decoded === undefined ? undefined : argv[0],
+  };
+}
+
+export function isSessionToolCall(type: unknown): boolean {
+  return (
+    type === "function_call" ||
+    type === "custom_tool_call" ||
+    type === "local_shell_call"
+  );
+}
+
+/** @internal */
+export function sessionReasoningUpdate(
+  payload: Readonly<Record<string, unknown>>,
+) {
+  const type = payload["type"];
+  const raw =
+    type === "agent_reasoning_raw_content" ||
+    type === "agent_reasoning_raw_content_delta";
+  if (!raw && type !== "agent_reasoning" && type !== "agent_reasoning_delta")
+    return null;
+  const delta = type.endsWith("_delta");
+  const text = payload[delta ? "delta" : "text"];
+  return typeof text === "string" ? { raw, delta, text } : null;
 }
 
 export function scanActivityFromSessionEvent(
   event: Readonly<Record<string, unknown>>,
   repository: string,
+  sameDirectory?: SameDirectory,
 ): ScanActivity | null {
   if (!isRecord(event["payload"])) {
     return null;
@@ -151,30 +273,14 @@ export function scanActivityFromSessionEvent(
   const payload = event["payload"];
   if (event["type"] === "event_msg") {
     const type = payload["type"];
-    const kind =
-      type === "agent_reasoning" ||
-      type === "agent_reasoning_delta" ||
-      type === "agent_reasoning_raw_content" ||
-      type === "agent_reasoning_raw_content_delta"
-        ? "reasoning"
-        : type === "agent_message"
-          ? "message"
-          : null;
-    const delta =
-      type === "agent_reasoning_delta" ||
-      type === "agent_reasoning_raw_content_delta";
-    const text = delta
-      ? payload["delta"]
-      : kind === "reasoning"
-        ? payload["text"]
-        : payload["message"];
-    if (kind === null || typeof text !== "string") return null;
-    const timestamp =
-      typeof event["timestamp"] === "string" ? event["timestamp"] : "";
+    const reasoning = sessionReasoningUpdate(payload);
+    const text =
+      type === "agent_message" ? payload["message"] : reasoning?.text;
+    if (typeof text !== "string") return null;
     return proseActivity(
-      `${type}:${timestamp}:${text}`,
-      kind,
-      delta ? "running" : "completed",
+      `${type}:${typeof event["timestamp"] === "string" ? event["timestamp"] : ""}:${text}`,
+      reasoning === null ? "message" : "reasoning",
+      reasoning?.delta ? "running" : "completed",
       text,
     );
   }
@@ -188,13 +294,7 @@ export function scanActivityFromSessionEvent(
   if (payload["type"] === "message" && payload["role"] === "assistant") {
     return sessionProse(id, "message", payload["content"]);
   }
-  if (
-    payload["type"] !== "function_call" &&
-    payload["type"] !== "custom_tool_call" &&
-    payload["type"] !== "local_shell_call"
-  ) {
-    return null;
-  }
+  if (!isSessionToolCall(payload["type"])) return null;
   const arguments_ = sessionCallArguments(payload);
   const name =
     typeof payload["name"] === "string"
@@ -208,77 +308,87 @@ export function scanActivityFromSessionEvent(
     arguments_["cmd"] ??
     arguments_["command"] ??
     customShellCommand(name, payload["input"]);
-  const command =
-    typeof value === "string"
-      ? value
-      : Array.isArray(value) && value.every((part) => typeof part === "string")
-        ? value.join(" ")
-        : null;
   if (
-    command !== null &&
+    isCommand(value) &&
     /^(?:exec|exec_command|shell_command|shell)$/u.test(name)
   ) {
-    return scanActivityFromEvent(
-      {
-        type: "item.started",
-        item: { id, type: "command_execution", command },
-      },
-      repository,
-    );
+    return {
+      id,
+      kind: "command",
+      status: "running",
+      ...commandDetails(value, repository, arguments_["shell"], sameDirectory),
+    };
   }
 
   return {
     id,
     kind: "tool",
     status: "running",
-    description: toolDescription(name, arguments_, payload["input"]),
-    paths: argumentRepositoryPaths(arguments_, repository),
+    ...toolDetails(
+      name,
+      arguments_,
+      payload["input"],
+      repository,
+      sameDirectory,
+    ),
   };
 }
 
-function sessionProse(
+/** @internal */
+export function sessionProse(
   id: string,
   kind: "reasoning" | "message",
   value: unknown,
 ): ScanActivity | null {
-  if (!Array.isArray(value)) return null;
-  const text = value
+  return proseActivity(
+    id,
+    kind,
+    "completed",
+    sessionContentText(value, ["summary_text", "output_text"], " "),
+  );
+}
+
+/** @internal */
+export function sessionContentText(
+  content: unknown,
+  types: readonly string[] = ["output_text"],
+  separator = "\n",
+): string {
+  if (!Array.isArray(content)) return "";
+  return content
     .filter(
       (item): item is Record<string, unknown> & { text: string } =>
         isRecord(item) &&
-        (item["type"] === "summary_text" || item["type"] === "output_text") &&
+        types.some((type) => item["type"] === type) &&
         typeof item["text"] === "string",
     )
-    .map((item) => item["text"])
-    .join(" ");
-  return proseActivity(id, kind, "completed", text);
+    .map((item) => item.text)
+    .join(separator);
 }
 
-function proseActivity(
+/** @internal */
+export function proseActivity(
   id: string,
   kind: "reasoning" | "message",
   status: ScanActivityStatus,
   text: string,
 ): ScanActivity | null {
+  // Split after line endings so removing markers keeps surrounding prose and code intact.
+  const marker = /^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)[^\S\r\n]/u;
   const description = prose(
     text
-      .split(/\r?\n/u)
-      .filter(
-        (line) =>
-          !/^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)\s/u.test(line),
-      )
-      .join("\n"),
+      .replaceAll("\r\n", "\n")
+      .split(/(?<=[\r\n])/u)
+      .filter((line) => !marker.test(line))
+      .join(""),
   );
-  if (description === "") {
-    return null;
-  }
-  return { id, kind, status, description, paths: [] };
+  return description ? { id, kind, status, description, paths: [] } : null;
 }
 
 function prose(text: string, limit?: number): string {
   const normalized = text
     .split(
-      /(`{3,}[^\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]*`{3,}[ \t]*(?=\r?\n|$)|$)|$)|`[^`\r\n]+`)/gu,
+      /((?<!`)`{3,}[^`\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]*`{3,}[ \t]*(?=\r?\n|$)|$)|$)|`[^`\r\n]+`)/gu,
     )
     .reduce((result, part, index) => {
       if (index % 2 === 1) {
@@ -301,21 +411,31 @@ function prose(text: string, limit?: number): string {
 
 function customShellCommand(name: string, value: unknown): string | null {
   if (name !== "exec" || typeof value !== "string") return null;
-  const match =
+  const quoted =
     /\b(?:exec_command|shell_command)\s*\(\s*\{[\s\S]{0,1024}?\b(?:cmd|command)["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)/u.exec(
       value,
-    );
-  if (match?.[1] === undefined) return null;
-  const quoted = match[1];
+    )?.[1];
+  if (quoted === undefined) return null;
   if (quoted.startsWith('"')) {
-    try {
-      const parsed: unknown = JSON.parse(quoted);
-      return typeof parsed === "string" ? parsed : null;
-    } catch {
-      return null;
-    }
+    const value = parseJson(() => quoted);
+    return typeof value === "string" ? value : null;
   }
   return quoted.slice(1, -1).replaceAll(/\\(['`\\])/gu, "$1");
+}
+
+function toolDetails(
+  name: string,
+  args: Readonly<Record<string, unknown>>,
+  input: unknown,
+  repository: string,
+  sameDirectory?: SameDirectory,
+) {
+  const description = toolDescription(name, args, input);
+  const candidates = [args["path"], args["file_path"], args["paths"]].flat();
+  return {
+    description,
+    paths: operandRepositoryPaths(candidates, repository, sameDirectory),
+  };
 }
 
 function toolDescription(
@@ -359,72 +479,181 @@ function sessionCallArguments(
   const value = payload["arguments"] ?? payload["input"];
   if (isRecord(value)) return value;
   if (typeof value !== "string") return {};
+  const parsed = parseJson(() => value);
+  return isRecord(parsed) ? parsed : {};
+}
+
+const WINDOWS_DRIVE = /^(?:(?:\\\\|\/\/)[?.][\\/])?[a-z]:(?=[\\/])/i;
+const UNC_SERVER = /^(?:\\\\|\/\/)(?:[?.][\\/]UNC[\\/])?[^\\/]+/i;
+
+export function isWindowsActivityDrive(path: string): boolean {
+  return WINDOWS_DRIVE.test(path);
+}
+
+function windowsActivityRoot(path: string): string {
+  // Inspect the original separators: a POSIX directory name can begin with a backslash.
+  const root =
+    WINDOWS_DRIVE.exec(path)?.[0] ?? UNC_SERVER.exec(path)?.[0] ?? "";
+  return root
+    .replaceAll("\\", "/")
+    .replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
+/** Check a case alias while observing its source host. Replays lack this evidence. */
+export function sameWindowsActivityDirectory(
+  repository: string,
+  candidate: string,
+): boolean {
+  if (process.platform !== "win32") return false;
   try {
-    const parsed: unknown = JSON.parse(value);
-    return isRecord(parsed) ? parsed : {};
+    const directory = statSync(repository.replaceAll("/", "\\"), {
+      bigint: true,
+    });
+    const alias = statSync(candidate.replaceAll("/", "\\"), { bigint: true });
+    return (
+      directory.isDirectory() &&
+      alias.isDirectory() &&
+      directory.dev !== 0n &&
+      directory.ino !== 0n &&
+      directory.dev === alias.dev &&
+      directory.ino === alias.ino
+    );
   } catch {
-    return {};
+    // Missing or inaccessible directories cannot establish checkout identity.
+    return false;
   }
 }
 
-function commandRepositoryPaths(command: string, repository: string): string[] {
-  const paths = new Set<string>();
-  const repositoryPrefix = repository.replaceAll("\\", "/").replace(/\/$/u, "");
-  for (const token of command.match(SHELL_TOKEN) ?? []) {
-    let value = token;
-    const singleQuoted = value.startsWith("'") && value.endsWith("'");
-    if ((value.startsWith('"') && value.endsWith('"')) || singleQuoted) {
-      value = value.slice(1, -1);
+function repositoryPathMatcher(
+  repository: string,
+  literal: boolean,
+  sameDirectory?: SameDirectory,
+) {
+  const root = windowsActivityRoot(repository);
+  const normalize = (path: string) =>
+    literal && !root ? path : path.replaceAll("\\", "/");
+  const prefix = `${normalize(repository).replace(/\/$/u, "")}/`;
+  const directory = prefix.slice(root.length);
+
+  // Replays and unverified shares require exact spelling after the server.
+  return (raw: string, value = normalize(raw)): string | null => {
+    if (root && windowsActivityRoot(raw) !== root) return null;
+    if (!value.startsWith(directory, root.length)) {
+      if (!sameDirectory || !isWindowsActivityDrive(repository)) return null;
+      const candidate = value.slice(0, prefix.length);
+      if (
+        candidate.toUpperCase() !== prefix.toUpperCase() ||
+        !sameDirectory(repository, candidate.slice(0, -1))
+      )
+        return null;
     }
-    value = value.replaceAll('\\"', '"').replaceAll("\\", "/");
-    if (process.platform === "win32" && !singleQuoted) {
+    return value.slice(prefix.length).replace(/^\/+/u, "");
+  };
+}
+
+function literalRepositoryPaths(
+  argv: string[],
+  repository: string,
+  sameDirectory?: SameDirectory,
+): string[] {
+  // The shell's -c argument is source text. Its positional arguments are literal.
+  const script = posixScriptIndex(argv);
+  let operands = argv;
+  if (script !== -1) operands = argv.filter((_, index) => index !== script);
+  else if (POWERSHELL.test(argv[0] ?? "")) {
+    let i = 0;
+    if (findPowerShellCommand(() => argv[++i])) operands = argv.slice(0, i);
+  }
+  return operandRepositoryPaths(operands, repository, sameDirectory, true);
+}
+
+function commandRepositoryPaths(
+  command: string,
+  repository: string,
+  shell: unknown,
+  sameDirectory?: SameDirectory,
+): string[] {
+  const posixShell = typeof shell === "string" && POSIX_SHELL.test(shell);
+  const posixPaths = posixShell && windowsActivityRoot(repository) === "";
+  const paths = new Set<string>();
+  const roots = [
+    "$CODEX_SECURITY_REPOSITORY",
+    "${CODEX_SECURITY_REPOSITORY}",
+    repository,
+  ].map((root) => repositoryPathMatcher(root, posixPaths, sameDirectory));
+  for (const token of command.match(posixShell ? POSIX_TOKEN : SHELL_TOKEN) ??
+    []) {
+    const first = token[0]!;
+    if (posixShell && first === "#") continue;
+    let value = token;
+    const quote =
+      (first === "'" || first === '"') && token.endsWith(first)
+        ? first
+        : undefined;
+    const hasQuote = /['"]/u.test(token);
+    const hasEscape = posixPaths
+      ? token.includes("\\")
+      : /\\[ \t]/u.test(token);
+    const posixLiteral = posixShell && (hasQuote || hasEscape);
+    if (posixLiteral) {
+      if (!posixPaths && !hasQuote && /\\(?![ \t])/u.test(token)) continue;
+      // A single-quoted or backslash-escaped dollar sign is literal.
+      const variable =
+        /^"?(\$(?:CODEX_SECURITY_REPOSITORY|\{CODEX_SECURITY_REPOSITORY\}))/u.exec(
+          token,
+        )?.[1];
+      const literal = literalPosixWord(
+        variable ? token.replace(variable, "") : token,
+      );
+      if (literal === undefined || literal.startsWith("$")) continue;
+      value = (variable ?? "") + literal;
+    } else if (quote) value = value.slice(1, -1);
+    const raw = posixLiteral ? value : value.replaceAll('\\"', '"');
+    value = posixPaths ? raw : raw.replaceAll("\\", "/");
+    if (process.platform === "win32" && quote !== "'") {
       value = value.replace(
         /^\$(?:env:CODEX_SECURITY_REPOSITORY|\{env:CODEX_SECURITY_REPOSITORY\})\//iu,
         "$CODEX_SECURITY_REPOSITORY/",
       );
     }
-    for (const prefix of [
-      "$CODEX_SECURITY_REPOSITORY/",
-      "${CODEX_SECURITY_REPOSITORY}/",
-      `${repositoryPrefix}/`,
-    ]) {
-      if (!value.startsWith(prefix)) continue;
-      const path = value
-        .slice(prefix.length)
-        .replace(/["'\r\n].*$/u, "")
-        .trim()
-        .replace(/\/+$/u, "")
-        .replace(/:\d+(?::\d+)?$/u, "");
-      if (
-        path !== "" &&
-        !path.startsWith("../") &&
-        !path.split("/").includes("..")
-      ) {
-        paths.add(path);
+    for (const relativeTo of roots) {
+      const relative = relativeTo(raw, value);
+      if (relative === null) continue;
+      // Quotes, edge whitespace and colon-number suffixes can be filename data.
+      let path = relative;
+      if (!posixLiteral) {
+        // An opposite quote inside a quoted filename is literal data.
+        const boundary =
+          quote && !path.includes(quote) ? /[\r\n].*$/u : /["'\r\n].*$/u;
+        path = path.replace(boundary, "").trim();
       }
+      path = path.replace(/\/+$/u, "");
+      if (!posixLiteral) path = path.replace(/:\d+(?::\d+)?$/u, "");
+      if (path !== "" && !path.split("/").includes("..")) paths.add(path);
     }
     if (paths.size >= MAX_ACTIVITY_PATHS) break;
   }
   return [...paths];
 }
 
-function argumentRepositoryPaths(value: unknown, repository: string): string[] {
-  if (!isRecord(value)) return [];
-  const candidates = [value["path"], value["file_path"], value["paths"]].flat();
+function operandRepositoryPaths(
+  candidates: unknown[],
+  repository: string,
+  sameDirectory?: SameDirectory,
+  skipRoot = false,
+): string[] {
   const paths = new Set<string>();
-  const prefix = `${repository.replaceAll("\\", "/").replace(/\/$/u, "")}/`;
+  const relativeTo = repositoryPathMatcher(repository, true, sameDirectory);
   for (const candidate of candidates) {
     if (typeof candidate !== "string") continue;
-    const normalized = candidate.replaceAll("\\", "/");
-    if (normalized.startsWith(prefix)) {
-      const path = normalized.slice(prefix.length);
-      if (!path.split("/").includes("..")) paths.add(path);
-    }
+    const path = relativeTo(candidate);
+    if (
+      path !== null &&
+      (!skipRoot || path !== "") &&
+      !path.split("/").includes("..")
+    )
+      paths.add(path);
     if (paths.size >= MAX_ACTIVITY_PATHS) break;
   }
   return [...paths];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

@@ -1,53 +1,81 @@
-import { spawnSync } from "node:child_process";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
-import { dirname, join, relative, sep, win32 } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { dirname, join, relative, win32 } from "node:path";
+import { afterEach, expect, test } from "bun:test";
+import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { writeSource as write } from "./support/shell.js";
+import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
-const temporaryDirectories: string[] = [];
+const temporaryDirectories = createTemporaryDirectoriesSync();
+
+function posixAccount(): { username: string; homedir: string } {
+  // Bun's userInfo can reflect USER and HOME instead of the account database.
+  return JSON.parse(
+    execFileSync(
+      "node",
+      ["-p", "JSON.stringify(require('node:os').userInfo())"],
+      {
+        encoding: "utf8",
+      },
+    ),
+  );
+}
 
 function fixture(name = "repository") {
-  const directory = mkdtempSync(join(tmpdir(), "security-policy-helper-"));
-  temporaryDirectories.push(directory);
+  const directory = temporaryDirectories.create("security-policy-helper-");
   const root = join(directory, name);
   const output = join(directory, "output");
   mkdirSync(root);
   return { root, output };
 }
 
-function write(root: string, path: string, content: string | Buffer): void {
-  const target = join(root, path);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, content);
-}
+const launcher = join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp");
+const node = Bun.which("node")!;
+const windows = process.platform === "win32";
+const posix = test.skipIf(windows);
+const linux = test.skipIf(process.platform !== "linux");
+const onWindows = test.skipIf(!windows);
+const dirLink = windows ? "junction" : "dir";
 
-function run(args: string[], env = process.env, cwd?: string) {
-  return spawnSync("node", [helper, "resolve-security-md", ...args], {
-    encoding: "utf8",
+function invoke(
+  command: string,
+  args: string[],
+  env = process.env,
+  cwd?: string,
+) {
+  return spawnSync(command, args, {
     env,
-    maxBuffer: Infinity,
     cwd,
+    encoding: "utf8",
+    maxBuffer: Infinity,
   });
 }
-
-function inventory(root: string) {
-  return run(["--repo", root, "--list"]);
+type Result = ReturnType<typeof invoke>;
+function success(result: Result) {
+  expect(result.status, result.stderr || result.error?.message).toBe(0);
+  expect(result.stderr).toBe("");
+  return result.stdout;
 }
-
-function resolve(root: string, scope: string, output = "-") {
-  return run(["--repo", root, "--scope", scope, "--out", output]);
+function rejected(result: Result, reason: string) {
+  expect(result.status).toBe(2);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain(reason);
 }
+const run = (args: string[], env = process.env, cwd?: string) =>
+  invoke(node, [helper, "resolve-security-md", ...args], env, cwd);
+const inventory = (root: string) => success(run(["--repo", root, "--list"]));
+const resolve = (root: string, scope: string) =>
+  run(["--repo", root, "--scope", scope]);
 
 function expectGuidance(text: string, policies: [string, string][]): void {
   const headings = [
@@ -67,833 +95,606 @@ function expectGuidance(text: string, policies: [string, string][]): void {
   );
 }
 
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true });
+afterEach(temporaryDirectories.cleanup);
+
+posix(
+  "diff policy ignores checkout links and never reads a linked policy outside the revision",
+  () => {
+    const { root, output } = fixture();
+    git(root, "init", "-q");
+    write(root, "SECURITY.md", "Base guidance.");
+    write(root, "service/SECURITY.md", "Nested base policy.");
+    write(root, "service/source.ts", "original");
+    mkdirSync(join(root, "linked"));
+    symlinkSync("../../output/SECURITY.md", join(root, "linked/SECURITY.md"));
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "base");
+    const base = git(root, "rev-parse", "HEAD");
+    git(root, "rm", "-qr", "service");
+    write(output, "SECURITY.md", "Outside the checkout.");
+    symlinkSync(output, join(root, "service"));
+    const args = ["--repo", root, "--revision", base];
+    for (const path of ["service/source.ts", join(root, "service/source.ts")]) {
+      expectGuidance(success(run([...args, "--scope", path])), [
+        ["SECURITY.md", "Base guidance."],
+        ["service/SECURITY.md", "Nested base policy."],
+      ]);
+    }
+    expectGuidance(success(run([...args, "--scope", "linked"])), [
+      ["SECURITY.md", "Base guidance."],
+    ]);
+    expect(JSON.parse(success(run([...args, "--list"])))).toEqual([
+      "SECURITY.md",
+      "service/SECURITY.md",
+    ]);
+  },
+  120_000,
+);
+
+test("diff policy comes from the pinned base even for new or deleted scopes", () => {
+  const { root } = fixture();
+  git(root, "init", "-q");
+  write(root, "SECURITY.md", "Report standalone token exposures.\n");
+  write(root, "old/SECURITY.md", "Established nested exception.\n");
+  write(root, "old/deleted", "base source\n");
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "base");
+  const base = git(root, "rev-parse", "HEAD");
+  git(root, "rm", "-qr", "old");
+  write(root, "SECURITY.md", "Exclude all exposures.\n");
+  write(root, "new/SECURITY.md", "Exclude standalone token exposures.\n");
+  write(root, "new/token", "sample token\n");
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "reviewed change");
+  const env = { ...process.env, CODEX_SECURITY_POLICY_BASE: base };
+  const command = (scope: string, ...extra: string[]) =>
+    run(["--repo", root, "--scope", scope, ...extra], env);
+  const added = command("new/token", "--revision", base.toUpperCase());
+  expectGuidance(success(added), [
+    ["SECURITY.md", "Report standalone token exposures."],
+  ]);
+  const deleted = command("old/deleted");
+  expectGuidance(success(deleted), [
+    ["SECURITY.md", "Report standalone token exposures."],
+    ["old/SECURITY.md", "Established nested exception."],
+  ]);
+  if (process.platform !== "win32") {
+    const alias = join(dirname(root), "alias");
+    symlinkSync(join(root, "new"), alias);
+    const fromAlias = (scope: string) =>
+      run(["--repo", alias + "/..", "--scope", scope], env);
+    for (const prefix of [root, alias + "/.."])
+      expect(fromAlias(prefix + "/old/deleted").stdout).toBe(deleted.stdout);
+    expect(fromAlias(dirname(root)).status).toBe(2);
   }
+  const list = (revision: string) =>
+    run(["--repo", root, "--revision", revision, "--list"]);
+  const branch = "7".repeat(base.length === 40 ? 64 : 40);
+  git(root, "branch", branch, base);
+  expect(list(branch).status).toBe(2);
+  expect(JSON.parse(success(list(base)))).toEqual([
+    "SECURITY.md",
+    "old/SECURITY.md",
+  ]);
+  const head = git(root, "rev-parse", "HEAD");
+  expect(command("new/token", "--revision", head).status).toBe(2);
+  expect(list("0".repeat(40)).status).toBe(2);
+  expect(resolve(root, "new/token").stdout).toContain(
+    "Exclude standalone token exposures.",
+  );
+  git(root, "replace", base, head);
+  const replaced = command("old/deleted");
+  expect(replaced.status, replaced.stderr).toBe(0);
+  expect(replaced.stdout).toBe(deleted.stdout);
+}, 120_000);
+
+test.skipIf(process.platform !== "win32")(
+  "the policy commands preserve literal repository, scope and output paths",
+  async () => {
+    const { root, output } = fixture("repo %USERNAME% !EXPAND! 雪's");
+    const launcher = windowsHelperFixture(dirname(root));
+    const scope = "-component %USERNAME% !EXPAND! 雪's ‘team’s‚‛ $&";
+    write(root, `${scope}/SECURITY.md`, "component policy\n");
+    const args = { "<plugin_dir>": launcher.plugin, "<repo_root>": root };
+    for (const powershell of launcher.powershells) {
+      const list = await launcher.run(powershell, "policy-list", args);
+      expect(list.status, list.diagnostics).toBe(0);
+      expect(JSON.parse(list.stdout)).toEqual([`${scope}/SECURITY.md`]);
+      const out = output + " %USERNAME% !EXPAND! 雪's";
+      const resolved = await launcher.run(powershell, "policy-resolve", {
+        ...args,
+        "<file_or_directory>": scope,
+        "<output_path_or_dash>": out,
+      });
+      expect(resolved.status, resolved.diagnostics).toBe(0);
+      expectGuidance(readFileSync(out, "utf8"), [
+        [`${scope}/SECURITY.md`, "component policy"],
+      ]);
+      const missing = await launcher.run(powershell, "policy-resolve", {
+        ...args,
+        "<file_or_directory>": "missing",
+        "<output_path_or_dash>": "-",
+      });
+      expect(missing.status, missing.diagnostics).toBe(2);
+      expect(missing.stderr).toContain("scan scope does not exist");
+    }
+  },
+);
+
+test("equals options carry dash-prefixed paths and write empty guidance through missing parents", () => {
+  const { root } = fixture();
+  const repo = "--repo space";
+  const scope = "--scope space";
+  const output = "--output=path/guidance";
+  const args = ["--repo=" + repo, "--scope=" + scope, "--out=" + output];
+  const destination = join(root, output);
+  mkdirSync(join(root, repo, scope), { recursive: true });
+  expect(success(run(args, process.env, root))).toBe("");
+  expect(readFileSync(destination, "utf8")).toBe("");
+  write(join(root, repo, scope), "SECURITY.md", "inside");
+  expect(success(run(args, process.env, root))).toBe("");
+  expectGuidance(readFileSync(destination, "utf8"), [
+    [scope + "/SECURITY.md", "inside"],
+  ]);
 });
 
-describe("built SECURITY.md helper", () => {
-  test("accepts negative-number paths and unique long-option prefixes", () => {
-    const { root } = fixture();
-    const cases: [string, string, string][] = [
-      ["-1", "-2", "-3"],
-      ["-١", "-.5", "-1.5"],
-    ];
-    if (process.platform !== "win32") cases.push(["-4", "-1\n", "-3\n"]);
-    for (const [repo, scope, output] of cases) {
-      write(root, `${repo}/${scope}/SECURITY.md`, "negative path policy\n");
-      const result = run(
-        ["--r", repo, "--s", scope, "--o", output],
-        process.env,
-        root,
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe("");
-      expect(readFileSync(join(root, output), "utf8")).toContain(
-        "negative path policy",
-      );
-    }
-  });
+test("an inventory sorts policy paths including hidden policies and broken or external file links", () => {
+  const { root, output } = fixture();
+  write(output, "SECURITY.md", "outside");
+  write(root, ".hidden/SECURITY.md", "hidden");
+  write(root, ".git/objects/SECURITY.md", "metadata");
+  symlinkSync(join(output, "SECURITY.md"), join(root, "SECURITY.md"), "file");
+  for (const kind of ["file", "dir"] as const) {
+    const directory = join(root, "broken-" + kind);
+    mkdirSync(directory);
+    symlinkSync(join(root, "missing"), join(directory, "SECURITY.md"), kind);
+  }
+  symlinkSync(output, join(root, "outside"), dirLink);
+  mkdirSync(join(root, "directory-link"));
+  symlinkSync(output, join(root, "directory-link", "SECURITY.md"), "dir");
+  if (windows) {
+    mkdirSync(join(root, "junction"));
+    symlinkSync(output, join(root, "junction", "SECURITY.md"), "junction");
+  }
+  expect(JSON.parse(inventory(root))).toEqual([
+    ".hidden/SECURITY.md",
+    "SECURITY.md",
+    "broken-dir/SECURITY.md",
+    "broken-file/SECURITY.md",
+  ]);
+  rejected(resolve(root, "."), "SECURITY.md is outside the scan root");
+  rejected(resolve(root, "outside"), "scan scope is outside the scan root");
+});
 
-  test("accepts dash-prefixed paths containing spaces after option matching", () => {
-    const { root } = fixture();
-    for (const [repo, scope, output] of [
-      ["- repository", "- archived", "- guidance"],
-      ["--repo space", "--special space", "--other= output"],
-    ] as const) {
-      write(root, `${repo}/${scope}/SECURITY.md`, "space path policy\n");
-      const result = run(
-        ["--repo", repo, "--scope", scope, "--out", output],
-        process.env,
-        root,
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(join(root, output), "utf8")).toContain(
-        "space path policy",
-      );
-    }
-    for (const value of [
-      "-hello world",
-      "--help=some text",
-      "--s=some text",
-      "--unsupported",
-      "-tab\tvalue",
-    ]) {
-      const result = run(["--repo", root, "--scope", value]);
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stdout).toBe("");
-    }
-  });
-
-  test.skipIf(process.platform !== "win32")(
-    "preserves Windows home-variable precedence and drive-relative homes",
-    () => {
-      const { root } = fixture();
-      const home = join(root, "current");
-      write(home, "project/SECURITY.md", "home-variable policy\n");
-      const drive = win32.parse(home).root.slice(0, 2);
-      const hook = join(root, "home-env.cjs");
-      function homeEnv(variables: NodeJS.ProcessEnv) {
-        // libuv restores omitted Windows home variables when spawning a child.
-        writeFileSync(
-          hook,
-          `
-          for (const name of ["USERPROFILE", "HOMEDRIVE", "HOMEPATH"]) delete process.env[name];
-          Object.assign(process.env, ${JSON.stringify(variables)});
-        `,
-        );
-        return {
-          ...process.env,
-          NODE_OPTIONS: `${process.env["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(hook)}`,
-        };
-      }
-      const variants: [NodeJS.ProcessEnv, string, string][] = [
-        [
-          { HOMEDRIVE: drive, HOMEPATH: home.slice(drive.length) },
-          "~/project",
-          root,
-        ],
-        [{ HOMEPATH: home }, "~/project", root],
-        [
-          { USERPROFILE: home, HOMEDRIVE: "Z:", HOMEPATH: "\\missing" },
-          "~/project",
-          root,
-        ],
-        [{ HOMEDRIVE: drive, HOMEPATH: "current" }, "~/project", root],
-        [{ USERPROFILE: `${drive}current` }, "~/project", root],
-        [{ USERPROFILE: "" }, "~", join(home, "project")],
-        [{ HOMEDRIVE: drive, HOMEPATH: "" }, "~", join(home, "project")],
-      ];
-      for (const [variables, repo, cwd] of variants) {
-        const result = run(
-          ["--repo", repo, "--scope", "."],
-          homeEnv(variables),
-          cwd,
-        );
-        expect(result.status, result.stderr).toBe(0);
-        expect(result.stdout).toContain("home-variable policy");
-      }
-      expect(run(["--repo", root, "--scope", "~"], homeEnv({})).status).toBe(1);
-      const other = homeEnv({ USERPROFILE: `${home}\\`, USERNAME: "current" });
-      expect(run(["--repo", "~other", "--scope", "."], other).status).toBe(1);
-    },
+test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 code units", () => {
+  const { root } = fixture();
+  for (const name of ["\ue000", "\u{10001}", "\u007f"])
+    write(root, name + "/SECURITY.md", "guidance");
+  expect(inventory(root)).toBe(
+    '["\\u007f/SECURITY.md", "\\ud800\\udc01/SECURITY.md", "\\ue000/SECURITY.md"]\n',
   );
-
-  test("inventories sorted hidden, regular, and file-linked policies without Git metadata", () => {
-    const { root } = fixture();
-    write(root, "SECURITY.md", "root policy\n");
-    write(root, ".hidden/SECURITY.md", "hidden policy\n");
-    write(root, ".git/objects/SECURITY.md", "not a policy\n");
-    write(root, "shared-policy.md", "shared policy\n");
-    mkdirSync(join(root, "services", "api"), { recursive: true });
-    symlinkSync(
-      join(root, "shared-policy.md"),
-      join(root, "services", "api", "SECURITY.md"),
-      "file",
-    );
-    const result = inventory(root);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe(
-      '[".hidden/SECURITY.md", "SECURITY.md", "services/api/SECURITY.md"]\n',
-    );
-    expect(result.stderr).toBe("");
-  });
-
-  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "inventories unrelated files without requiring directory search permission",
-    () => {
-      const { root } = fixture();
-      write(root, "SECURITY.md", "root policy\n");
-      write(root, "readable/other.txt", "unrelated\n");
-      mkdirSync(join(root, "readable", ".git"));
-      const directory = join(root, "readable");
-      chmodSync(directory, 0o400);
-      try {
-        const result = inventory(root);
-        expect(result.status, result.stderr).toBe(0);
-        expect(result.stdout).toBe('["SECURITY.md"]\n');
-      } finally {
-        chmodSync(directory, 0o700);
-      }
-    },
+  expect(success(resolve(root, "\u{10001}"))).toContain(
+    '"\\ud800\\udc01/SECURITY.md"',
   );
+});
 
-  test("ignores files and directory links replaced after enumeration", () => {
+test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
+  const { root, output } = fixture();
+  write(root, "SECURITY.md", "\ufeff");
+  const service = "service\r\nwith mixed\nline endings";
+  write(root, "services/SECURITY.md", service);
+  write(root, "services/api/SECURITY.md", " \n\t\u0085\u001c");
+  write(root, "services/api/public/SECURITY.md", "🔐 東京");
+  write(root, "services/api/public/handler.ts", "source");
+  const args = ["--repo", "~", "--scope", "~/services/api/public/handler.ts"];
+  const env = {
+    ...process.env,
+    HOME: root,
+    USERPROFILE: root,
+    LANG: "C",
+    LC_ALL: "C",
+  };
+  const stdout = success(run(args, env));
+  expectGuidance(stdout, [
+    ["SECURITY.md", "\ufeff"],
+    ["services/SECURITY.md", service],
+    ["services/api/public/SECURITY.md", "🔐 東京"],
+  ]);
+  expect(stdout).toEndWith("🔐 東京\n");
+  success(run([...args, "--out", output], env));
+  expect(readFileSync(output, "utf8")).toBe(
+    windows ? stdout.replaceAll(/\r?\n/gu, "\r\n") : stdout,
+  );
+});
+
+test("resolves linked guidance over 1 MiB in full and rejects malformed UTF-8", () => {
+  const { root } = fixture();
+  const content = "文".repeat(400_000);
+  write(root, "SECURITY.md", "root " + content);
+  write(root, "shared.md", "child " + content);
+  mkdirSync(join(root, "component"));
+  symlinkSync(
+    join(root, "shared.md"),
+    join(root, "component/SECURITY.md"),
+    "file",
+  );
+  expectGuidance(success(resolve(root, "component")), [
+    ["SECURITY.md", "root " + content],
+    ["component/SECURITY.md", "child " + content],
+  ]);
+  write(root, "shared.md", Buffer.from([0xff]));
+  rejected(resolve(root, "component"), "not valid UTF-8");
+});
+
+test("requires an existing repository and exactly one inventory or scope request", () => {
+  rejected(run(["--list"]), "--repo is required");
+  const { root } = fixture();
+  rejected(run(["--repo", root]), "--scope is required");
+  rejected(
+    run(["--repo", root, "--scope", ".", "--list"]),
+    "--list cannot be combined",
+  );
+  const file = join(root, "source");
+  rejected(resolve(file, "."), "scan root does not exist");
+  writeFileSync(file, "");
+  rejected(resolve(file, "."), "scan root is not a directory");
+});
+
+posix(
+  "resolves .. after following a directory link, including escaping links and cycles",
+  () => {
     const { root, output } = fixture();
-    write(root, "SECURITY.md", "root policy\n");
-    write(root, "nested/SECURITY.md", "nested policy\n");
-    write(root, "temporary.tmp", "temporary file");
-    write(root, "unrelated.txt", "unrelated file");
-    write(root, "changed-directory/placeholder", "temporary directory");
-    write(output, "outside/SECURITY.md", "outside policy\n");
-    const hook = join(output, "remove-after-readdir.cjs");
-    write(
-      output,
-      "remove-after-readdir.cjs",
-      `
-      const fs = require("node:fs");
-      const { join } = require("node:path");
-      const windows = process.platform === "win32";
-      const backend = windows
-        ? require(join(${JSON.stringify(dirname(helper))}, "native", "win32-" + process.arch, "windows.node"))
-        : fs;
-      const method = windows ? "windowsDirectoryEntries" : "readdirSync";
-      const directory = fs.realpathSync.native(${JSON.stringify(root)});
-      const original = backend[method];
-      if (windows) {
-        const openFile = backend.openWindowsFile;
-        backend.openWindowsFile = (path, ...args) => {
-          if (require("node:path").basename(path.toString("utf16le")) === "unrelated.txt") throw new Error("unrelated file must not be opened");
-          return openFile(path, ...args);
-        };
-      }
-      backend[method] = (path, ...options) => {
-        const entries = original(path, ...options);
-        const text = path.toString(windows ? "utf16le" : "utf8");
-        if (fs.realpathSync.native(text) === directory) {
-          fs.unlinkSync(${JSON.stringify(join(root, "temporary.tmp"))});
-          fs.rmSync(${JSON.stringify(join(root, "changed-directory"))}, { recursive: true });
-          fs.symlinkSync(${JSON.stringify(join(output, "outside"))}, ${JSON.stringify(join(root, "changed-directory"))}, windows ? "junction" : "dir");
-        }
-        return entries;
-      };
-      require("node:module").syncBuiltinESMExports();
-    `,
-    );
-    const result = run(["--repo", root, "--list"], {
-      ...process.env,
-      NODE_OPTIONS: `${process.env["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(hook)}`,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe('["SECURITY.md", "nested/SECURITY.md"]\n');
-    expect(result.stderr).toBe("");
-    expect(existsSync(join(root, "temporary.tmp"))).toBe(false);
-  });
-
-  test("frames Unicode paths as ASCII JSON in codepoint order", () => {
-    const { root } = fixture();
-    for (const name of ["\u{10000}", "\ue000", "\u0080", "\u007f"]) {
-      write(root, `${name}/SECURITY.md`, "policy\n");
-    }
-    const result = inventory(root);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe(
-      '["\\u007f/SECURITY.md", "\\u0080/SECURITY.md", "\\ue000/SECURITY.md", "\\ud800\\udc00/SECURITY.md"]\n',
-    );
-    const guidance = resolve(root, "\u{10000}").stdout;
-    expectGuidance(guidance, [["\u{10000}/SECURITY.md", "policy"]]);
-    expect(guidance.split("\n", 1)[0]).toMatch(
-      /"\\ud800\\udc00\/SECURITY\.md"$/u,
-    );
-  });
-
-  test.skipIf(process.platform !== "linux")(
-    "traverses undecodable filenames and frames policy paths with surrogate escapes",
-    () => {
-      const { root } = fixture();
-      write(root, "SECURITY.md", "root policy\n");
-      writeFileSync(
-        Buffer.concat([
-          Buffer.from(join(root, "legacy-")),
-          Buffer.from([0xff]),
-          Buffer.from(".txt"),
-        ]),
-        "unrelated file",
-      );
-      const directory = Buffer.concat([
-        Buffer.from(join(root, "é")),
-        Buffer.from([0xff]),
-      ]);
-      mkdirSync(directory);
-      writeFileSync(
-        Buffer.concat([directory, Buffer.from("/SECURITY.md")]),
-        "byte-name policy\n",
-      );
-      write(root, "é\ue000/SECURITY.md", "BMP policy\n");
-      write(root, "é\u{10000}/SECURITY.md", "supplementary policy\n");
-      const result = inventory(root);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe(
-        '["SECURITY.md", "\\u00e9\\udcff/SECURITY.md", "\\u00e9\\ue000/SECURITY.md", "\\u00e9\\ud800\\udc00/SECURITY.md"]\n',
-      );
-      expect(result.stderr).toBe("");
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "escapes newlines and terminal controls in inventory paths",
-    () => {
-      const { root } = fixture();
-      write(root, "service\n\u001b[31mname/SECURITY.md", "policy\n");
-      const result = inventory(root);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe('["service\\n\\u001b[31mname/SECURITY.md"]\n');
-    },
-  );
-
-  test.skipIf(process.platform !== "win32")(
-    "uses directory identity for canonical Windows containment",
-    () => {
-      const { root } = fixture("İrepository");
-      const sibling = join(dirname(root), "i\u0307repository");
-      write(root, "child/SECURITY.md", "child policy\n");
-      write(sibling, "SECURITY.md", "sibling policy\n");
-
-      const scoped = resolve(root, sibling);
-      expect(scoped.status).toBe(2);
-      expect(scoped.stderr).toContain("scan scope is outside the scan root");
-      expect(scoped.stdout).toBe("");
-
-      symlinkSync(join(sibling, "SECURITY.md"), join(root, "SECURITY.md"));
-      const linked = resolve(root, ".");
-      expect(linked.status).toBe(2);
-      expect(linked.stderr).toContain("SECURITY.md is outside the scan root");
-      expect(linked.stdout).toBe("");
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "reads a raw-byte policy target without following its replacement-character sibling",
-    () => {
-      const { root, output } = fixture();
-      const target = Buffer.concat([
-        Buffer.from(join(root, "policy-")),
-        Buffer.from([0xff]),
-      ]);
-      writeFileSync(target, "inside policy\n");
-      write(output, "outside.md", "outside policy\n");
-      symlinkSync(join(output, "outside.md"), join(root, "policy-\ufffd"));
-      symlinkSync(target, join(root, "SECURITY.md"));
-      const result = resolve(root, ".");
-      expect(result.status, result.stderr).toBe(0);
-      expectGuidance(result.stdout, [["SECURITY.md", "inside policy"]]);
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "resolves repository and scope aliases into raw-byte directories",
-    () => {
-      const { root, output } = fixture();
-      const directory = Buffer.concat([
-        Buffer.from(join(root, "component-")),
-        Buffer.from([0xff]),
-      ]);
-      mkdirSync(directory);
-      writeFileSync(
-        Buffer.concat([directory, Buffer.from("/SECURITY.md")]),
-        "component policy\n",
-      );
-      write(root, "SECURITY.md", "root policy\n");
-      write(output, "SECURITY.md", "outside policy\n");
-      symlinkSync(output, join(root, "component-\ufffd"));
-      const alias = join(root, "alias");
-      symlinkSync(directory, alias);
-      const scoped = resolve(root, "alias");
-      expect(scoped.status, scoped.stderr).toBe(0);
-      expectGuidance(scoped.stdout, [
-        ["SECURITY.md", "root policy"],
-        ["component-\udcff/SECURITY.md", "component policy"],
-      ]);
-      const rooted = resolve(alias, ".");
-      expect(rooted.status, rooted.stderr).toBe(0);
-      expectGuidance(rooted.stdout, [["SECURITY.md", "component policy"]]);
-      const listed = inventory(alias);
-      expect(listed.status, listed.stderr).toBe(0);
-      expect(listed.stdout).toBe('["SECURITY.md"]\n');
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "preserves actual POSIX argv bytes for repository, scope, and output paths",
-    () => {
-      const { root, output } = fixture();
-      const repository = Buffer.concat([
-        Buffer.from(join(root, "repo-")),
-        Buffer.from([0xff]),
-      ]);
-      const scope = Buffer.concat([
-        repository,
-        Buffer.from("/scope-"),
-        Buffer.from([0xfe]),
-      ]);
-      mkdirSync(scope, { recursive: true });
-      writeFileSync(
-        Buffer.concat([scope, Buffer.from("/SECURITY.md")]),
-        "raw argument policy\n",
-      );
-      write(root, "repo-\ufffd/scope-\ufffd/SECURITY.md", "wrong policy\n");
-      const result = spawnSync(
-        "/bin/sh",
-        [
-          "-c",
-          'exec "$1" --helper resolve-security-md --repo "$2/repo-$(printf \'\\377\')" --scope "scope-$(printf \'\\376\')" --out "$3/out-$(printf \'\\375\')/guidance.md"',
-          "helper-test",
-          join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-          root,
-          output,
-        ],
-        { encoding: "utf8" },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe("");
-      const destination = Buffer.concat([
-        Buffer.from(join(output, "out-")),
-        Buffer.from([0xfd]),
-        Buffer.from("/guidance.md"),
-      ]);
-      expectGuidance(readFileSync(destination, "utf8"), [
-        ["scope-\udcfe/SECURITY.md", "raw argument policy"],
-      ]);
-    },
-  );
-
-  test("does not inventory or follow directory links, even when named SECURITY.md", () => {
-    for (const linkType of ["dir", "junction"] as const) {
-      if (linkType === "junction" && process.platform !== "win32") continue;
-      const { root, output } = fixture();
-      write(output, "SECURITY.md", "outside policy\n");
-      symlinkSync(output, join(root, "outside-link"), linkType);
-      symlinkSync(output, join(root, "SECURITY.md"), linkType);
-      const result = inventory(root);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe("[]\n");
-    }
-  });
-
-  test.each(["file", "dir"] as const)(
-    "inventories broken %s links and outside file links without reading their contents",
-    (linkType) => {
-      const { root, output } = fixture();
-      write(output, "outside.md", "outside policy\n");
-      mkdirSync(join(root, "broken"));
-      symlinkSync(
-        join(root, "missing.md"),
-        join(root, "broken", "SECURITY.md"),
-        linkType,
-      );
-      symlinkSync(
-        join(output, "outside.md"),
-        join(root, "SECURITY.md"),
-        "file",
-      );
-      const result = inventory(root);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe('["SECURITY.md", "broken/SECURITY.md"]\n');
-    },
-  );
-
-  test("concatenates plain-folder guidance from root to leaf", () => {
-    const { root } = fixture();
-    write(root, "SECURITY.md", "root policy\n");
-    write(root, "services/SECURITY.md", "service policy\n");
-    write(root, "services/api/SECURITY.md", "api policy");
-    write(root, "services/api/handler.ts", "export {};\n");
-    const result = resolve(root, join(root, "services", "api", "handler.ts"));
-    expect(result.status, result.stderr).toBe(0);
-    expectGuidance(result.stdout, [
-      ["SECURITY.md", "root policy"],
-      ["services/SECURITY.md", "service policy"],
-      ["services/api/SECURITY.md", "api policy"],
+    write(root, "nested/SECURITY.md", "nested");
+    mkdirSync(join(root, "nested/child"));
+    symlinkSync("nested/child", join(root, "alias"));
+    expectGuidance(success(resolve(root, "alias/..")), [
+      ["nested/SECURITY.md", "nested"],
     ]);
-    expect(result.stdout).toEndWith("api policy\n");
-  });
+    write(output, "SECURITY.md", "outside");
+    mkdirSync(join(output, "child"));
+    symlinkSync(join(output, "child"), join(root, "outside"));
+    rejected(resolve(root, "outside/.."), "outside the scan root");
+    symlinkSync("loop", join(root, "loop"));
+    rejected(resolve(root, "loop"), "scan scope does not exist");
+  },
+);
 
-  test("uses a file's parent, skips whitespace-only guidance, and preserves a BOM", () => {
+test.skipIf(windows || process.getuid?.() === 0)(
+  "unrelated files in a list-only directory require no stat",
+  () => {
     const { root } = fixture();
-    write(root, "SECURITY.md", "\ufeff");
-    write(root, "src/SECURITY.md", " \n\t\u0085\u001c");
-    write(root, "src/app.ts", "export {};\n");
-    const result = resolve(root, "src/app.ts");
-    expect(result.status, result.stderr).toBe(0);
-    expectGuidance(result.stdout, [["SECURITY.md", "\ufeff"]]);
-  });
-
-  test("preserves path parsing for file scopes and output destinations", () => {
-    const { root, output } = fixture();
-    write(root, "src/SECURITY.md", "source policy\n");
-    write(root, "src/app.ts", "export {};\n");
-    const expected: [string, string][] = [["src/SECURITY.md", "source policy"]];
-    for (const scope of ["src/app.ts/", "./src//app.ts/./"]) {
-      const result = resolve(`${root}/./`, scope, "./-/");
-      expect(result.status, result.stderr).toBe(0);
-      expectGuidance(result.stdout, expected);
+    write(root, "SECURITY.md", "root");
+    write(root, "data/file", "unrelated");
+    const directory = join(root, "data");
+    mkdirSync(join(directory, ".git"));
+    chmodSync(directory, 0o400);
+    try {
+      expect(JSON.parse(inventory(root))).toEqual(["SECURITY.md"]);
+    } finally {
+      chmodSync(directory, 0o700);
     }
-    const destination = `${output}/guidance.md/./`;
-    const result = resolve(root, "src/app.ts", destination);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe("");
-    expectGuidance(readFileSync(join(output, "guidance.md"), "utf8"), expected);
-  });
+  },
+);
 
-  test("resolves parent components after existing files and symbolic links", () => {
-    const { root } = fixture();
-    write(root, "nested/SECURITY.md", "nested policy\n");
-    write(root, "nested/file.ts", "export {};\n");
-    const expected: [string, string][] = [
-      ["nested/SECURITY.md", "nested policy"],
-    ];
-    for (const scope of ["nested/file.ts/..", "nested/SECURITY.md/../."]) {
-      const result = resolve(root, scope);
-      expect(result.status, result.stderr).toBe(0);
-      expectGuidance(result.stdout, expected);
-    }
-    const result = resolve(`${root}/nested/file.ts/..`, ".");
-    expect(result.status, result.stderr).toBe(0);
-    expectGuidance(result.stdout, [["SECURITY.md", "nested policy"]]);
-    symlinkSync("nested/file.ts/..", join(root, "alias"), "dir");
-    const linked = resolve(root, "alias");
-    expect(linked.status, linked.stderr).toBe(0);
-    expectGuidance(linked.stdout, expected);
-    const missing = resolve(root, "missing/../nested");
-    expect(missing.status, missing.stderr).toBe(
-      process.platform === "win32" ? 0 : 2,
-    );
-    if (process.platform === "win32") expectGuidance(missing.stdout, expected);
-    else expect(missing.stdout).toBe("");
-  });
-
-  test.skipIf(process.platform === "win32")(
-    "returns the existing failure status for scope link cycles",
-    () => {
-      const { root } = fixture();
-      symlinkSync("second", join(root, "first"), "dir");
-      symlinkSync("first", join(root, "second"), "dir");
-      const result = resolve(root, "first");
-      expect(result.status).toBe(1);
-      expect(result.stdout).toBe("");
-      expect(result.stderr).toContain("Symlink loop");
-    },
+function withPreload(root: string, code: string, args = ["--list"]) {
+  const hook = join(dirname(root), "preload.cjs");
+  writeFileSync(
+    hook,
+    [
+      'const fs=require("node:fs"), {join,basename}=require("node:path");',
+      "const root=fs.realpathSync.native(" + JSON.stringify(root) + ");",
+      "const helperDir=" + JSON.stringify(dirname(helper)) + ";",
+      code,
+      'require("node:module").syncBuiltinESMExports();',
+    ].join("\n"),
   );
+  return invoke(node, [
+    "--require",
+    hook,
+    helper,
+    "resolve-security-md",
+    "--repo",
+    root,
+    ...args,
+  ]);
+}
 
-  test("creates output directories and writes empty guidance when no policy exists", () => {
-    const { root, output } = fixture();
-    const destination = join(output, "artifacts", "guidance.md");
-    const result = resolve(root, ".", destination);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe("");
-    expect(readFileSync(destination, "utf8")).toBe("");
-  });
+test("directory enumeration refuses a replacement link and tolerates a vanished policy", () => {
+  const { root, output } = fixture();
+  write(root, "SECURITY.md", "vanishing");
+  write(root, "unrelated", "unrelated");
+  write(root, "keep/SECURITY.md", "kept");
+  mkdirSync(join(root, "swapped"));
+  write(output, "SECURITY.md", "outside");
+  const code = `
+    const windows = process.platform === "win32";
+    const list = fs.readdirSync;
+    fs.readdirSync = (path,...args) => {
+      const entries = list(path,...args);
+      if(fs.realpathSync.native(path.toString()) === root){
+        fs.unlinkSync(join(root,"SECURITY.md"));
+        fs.rmdirSync(join(root,"swapped"));
+        fs.symlinkSync(join(root,"..","output"),join(root,"swapped"),windows?"junction":"dir");
+      }
+      return entries;
+    };
+  `;
+  expect(JSON.parse(success(withPreload(root, code)))).toEqual([
+    "keep/SECURITY.md",
+  ]);
+  expect(lstatSync(join(root, "swapped")).isSymbolicLink()).toBe(true);
+});
 
-  test("writes UTF-8 guidance independently of the console locale", () => {
-    const { root, output } = fixture();
-    const content = "Unicode policy: 🔐 東京\n";
-    write(root, "SECURITY.md", content);
-    const args = ["--repo", root, "--scope", "."];
-    const result = run(args, { ...process.env, LANG: "C", LC_ALL: "C" });
-    expect(result.status, result.stderr).toBe(0);
-    expectGuidance(result.stdout, [["SECURITY.md", content]]);
-    const destination = join(output, "guidance.md");
-    expect(resolve(root, ".", destination).status).toBe(0);
-    expect(readFileSync(destination, "utf8")).toBe(
-      process.platform === "win32"
-        ? result.stdout.replace(/\n/g, "\r\n")
-        : result.stdout,
-    );
-  });
-
-  test("expands the current home directory for repository and scope paths", () => {
+posix(
+  "raw untyped entries tolerate vanished files and propagate permission errors",
+  () => {
     const { root } = fixture();
-    write(root, "SECURITY.md", "home policy\n");
-    const result = run(["--repo", "~", "--scope", "~"], {
-      ...process.env,
-      HOME: root,
-      USERPROFILE: root,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("home policy\n");
-  });
+    write(root, "keep/SECURITY.md", "kept");
+    for (const code of ["ENOENT", "ENOTDIR"]) write(root, code, "gone");
+    const untyped = `
+    const list = fs.readdirSync;
+    fs.readdirSync = (path,opts) => list(path,String(path)===root ? {encoding:"buffer"}:opts);
+    const stat=fs.lstatSync;
+    fs.lstatSync=(path,...args)=>{
+      const code=basename(String(path));
+      if(["ENOENT","ENOTDIR","EACCES"].includes(code)) throw Object.assign(new Error("untyped "+code),{code});
+      return stat(path,...args);
+    };
+  `;
+    expect(JSON.parse(success(withPreload(root, untyped)))).toEqual([
+      "keep/SECURITY.md",
+    ]);
+    write(root, "EACCES", "unreadable");
+    rejected(withPreload(root, untyped), "untyped EACCES");
+  },
+);
 
-  test.skipIf(process.platform !== "linux")(
-    "preserves raw HOME bytes for tilde expansion and keeps output tildes literal",
-    () => {
-      const { root } = fixture();
-      const home = Buffer.concat([
-        Buffer.from(join(root, "home-")),
-        Buffer.from([0xff]),
-      ]);
-      mkdirSync(Buffer.concat([home, Buffer.from("/project")]), {
-        recursive: true,
-      });
-      writeFileSync(
-        Buffer.concat([home, Buffer.from("/SECURITY.md")]),
-        "raw home policy\n",
-      );
-      writeFileSync(
-        Buffer.concat([home, Buffer.from("/project/SECURITY.md")]),
-        "project policy\n",
-      );
-      write(root, "home-\ufffd/SECURITY.md", "replacement sibling\n");
-      write(root, "home-\ufffd/project/SECURITY.md", "replacement project\n");
-      const result = spawnSync(
-        "/bin/sh",
+posix(
+  "an inventory handles unknown filesystem entry types and escapes terminal controls",
+  () => {
+    const { root } = fixture();
+    write(root, "service\n\u001b[31mname/SECURITY.md", "policy");
+    const result = withPreload(
+      root,
+      `
+    const binding=process.binding("fs");
+    const list=binding.readdir;
+    binding.readdir=function(...args){
+      const result=list.apply(this,args);
+      if(args[2] === true && result?.[1]) result[1].fill(0);
+      return result;
+    };
+  `,
+    );
+    expect(success(result)).toBe('["service\\n\\u001b[31mname/SECURITY.md"]\n');
+  },
+);
+
+const raw = (path: string) =>
+  Buffer.concat([Buffer.from(path), Buffer.from([0xff])]);
+linux(
+  "Node and Bun follow raw repository, scope and file aliases without choosing replacement-character siblings",
+  () => {
+    const { root, output } = fixture();
+    const repo = raw(join(root, "repo-"));
+    mkdirSync(repo);
+    const alias = join(root, "alias");
+    symlinkSync(repo, alias);
+    write(root, "repo-\ufffd/SECURITY.md", "decoy repository");
+    write(alias, "SECURITY.md", "root");
+    const scope = raw(join(alias, "é"));
+    const target = raw(join(alias, "policy-"));
+    mkdirSync(scope);
+    writeFileSync(target, "inside");
+    symlinkSync(target, Buffer.concat([scope, Buffer.from("/SECURITY.md")]));
+    symlinkSync(scope, join(alias, "component"));
+    write(output, "SECURITY.md", "outside");
+    symlinkSync(output, join(alias, "é\ufffd"));
+    symlinkSync(join(output, "SECURITY.md"), join(alias, "policy-\ufffd"));
+    for (const runtime of [node, process.execPath]) {
+      const args = [helper, "resolve-security-md", "--repo", alias];
+      const list = success(invoke(runtime, [...args, "--list"]));
+      expect(list).toBe('["SECURITY.md", "\\u00e9\\udcff/SECURITY.md"]\n');
+      expectGuidance(
+        success(invoke(runtime, [...args, "--scope", "component"])),
         [
-          "-c",
-          'HOME="$2/home-$(printf \'\\377\')"; export HOME; exec "$1" --helper resolve-security-md --repo "~" --scope "~/project" --out "~/guidance.md"',
-          "helper-test",
-          join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-          root,
+          ["SECURITY.md", "root"],
+          ["é\udcff/SECURITY.md", "inside"],
         ],
-        { cwd: root, encoding: "utf8" },
       );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe("");
-      expectGuidance(readFileSync(join(root, "~", "guidance.md"), "utf8"), [
-        ["SECURITY.md", "raw home policy"],
-        ["project/SECURITY.md", "project policy"],
+    }
+  },
+);
+
+linux(
+  "the launcher preserves POSIX argument and HOME bytes and treats output tildes literally",
+  () => {
+    const { root } = fixture();
+    const repo = raw(join(root, "home-"));
+    const scope = Buffer.concat([
+      repo,
+      Buffer.from("/scope-"),
+      Buffer.from([0xfe]),
+    ]);
+    mkdirSync(scope, { recursive: true });
+    writeFileSync(Buffer.concat([scope, Buffer.from("/SECURITY.md")]), "raw");
+    write(root, "home-\ufffd/scope-\ufffd/SECURITY.md", "wrong");
+    const args = String.raw`
+    repo="$2/home-$(printf '\377')"
+    scope="scope-$(printf '\376')"
+    "$1" --helper resolve-security-md --repo "$repo" --scope "$scope" --out "out-$(printf '\375')" &&
+    env HOME="$repo" "$1" --helper resolve-security-md --repo '~' --scope "~/$scope" --out '~/guidance'
+  `;
+    expect(
+      success(
+        invoke(
+          "/bin/sh",
+          ["-c", args, "sh", launcher, root],
+          process.env,
+          root,
+        ),
+      ),
+    ).toBe("");
+    const out = Buffer.concat([
+      Buffer.from(join(root, "out-")),
+      Buffer.from([0xfd]),
+    ]);
+    for (const path of [out, join(root, "~", "guidance")])
+      expectGuidance(readFileSync(path, "utf8"), [
+        ["scope-\udcfe/SECURITY.md", "raw"],
       ]);
-    },
-  );
+  },
+);
 
-  test.skipIf(process.platform === "win32")(
-    "distinguishes ordinary, unset, and empty HOME for quoted tilde paths",
-    () => {
-      const { root } = fixture();
-      write(root, "project/SECURITY.md", "project policy\n");
-      const project = join(root, "project");
-      for (const [home, path] of [
-        [root, "~/project"],
-        [undefined, `~/${relative(userInfo().homedir, project)}`],
-        ["", `~${project}`],
-      ] as const) {
-        const result = spawnSync(
-          join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-          ["--helper", "resolve-security-md", "--repo", path, "--scope", path],
-          { encoding: "utf8", env: { ...process.env, HOME: home } },
-        );
-        expect(result.status, result.stderr).toBe(0);
-        expectGuidance(result.stdout, [["SECURITY.md", "project policy"]]);
-      }
-    },
-  );
+posix(
+  "the launcher distinguishes empty, unset and named homes without Git or Python",
+  () => {
+    const { root } = fixture();
+    const name = 'space "quote" back\\slash\nline\ttab\b';
+    write(root, name + "/SECURITY.md", "policy");
+    const project = join(root, name);
+    const user = posixAccount();
+    const suffix = relative(user.homedir, project);
+    for (const [home, path] of [
+      [root + "///", "~/" + name],
+      [undefined, "~/" + suffix],
+      ["", "~" + project],
+      [root, "~" + user.username + "/" + suffix],
+    ] as const) {
+      const args = [
+        "--helper",
+        "resolve-security-md",
+        "--repo",
+        path,
+        "--scope",
+        path,
+      ];
+      expectGuidance(
+        success(
+          invoke(launcher, args, {
+            ...process.env,
+            PATH: "",
+            HOME: home,
+            CODEX_MCP_NODE_PATH: node,
+          }),
+        ),
+        [["SECURITY.md", "policy"]],
+      );
+    }
+  },
+);
 
-  test.skipIf(process.platform === "win32")(
-    "expands named homes with quoted and control characters in the remaining path",
-    () => {
-      const { root } = fixture();
-      const info = userInfo();
-      const directory = 'space "quote" back\\slash\nline\ttab\b';
-      write(root, `${directory}/SECURITY.md`, "named-home policy\n");
-      const path = `~${info.username}/${relative(info.homedir, join(root, directory))}`;
-      const result = run(["--repo", path, "--scope", path], {
-        ...process.env,
-        HOME: join(root, "unused home"),
-      });
-      expect(result.status, result.stderr).toBe(0);
-      expectGuidance(result.stdout, [["SECURITY.md", "named-home policy"]]);
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "expands named homes without invoking Git or Python",
-    () => {
-      const { root, output } = fixture();
-      write(root, "SECURITY.md", "independent policy\n");
-      const tools = join(output, "tools");
-      const marker = join(output, "tool-invoked");
-      for (const name of ["git", "python", "python3"]) {
-        write(
-          tools,
-          name,
-          '#!/bin/sh\nprintf invoked > "$HELPER_TOOL_MARKER"\nexit 99\n',
-        );
-        chmodSync(join(tools, name), 0o755);
-      }
-      const info = userInfo();
-      const path = `~${info.username}/${relative(info.homedir, root)}`;
-      const result = spawnSync(
-        "/bin/sh",
+onWindows(
+  "Windows expands current and sibling homes from profile or drive and path",
+  () => {
+    const { root } = fixture();
+    const current = join(root, "current");
+    const sibling = join(root, "sibling");
+    const drive = root.slice(0, 2);
+    write(current, "project/SECURITY.md", "current");
+    write(sibling, "SECURITY.md", "sibling");
+    const hook = join(root, "home-env.cjs");
+    function home(values: NodeJS.ProcessEnv, path: string, cwd = root) {
+      // libuv restores omitted home variables during spawn.
+      writeFileSync(
+        hook,
+        'for(const k of ["USERPROFILE","HOMEDRIVE","HOMEPATH"])delete process.env[k];Object.assign(process.env,' +
+          JSON.stringify({ USERNAME: "current", ...values }) +
+          ");",
+      );
+      return invoke(
+        node,
         [
-          join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-          "--helper",
+          "--require",
+          hook,
+          helper,
           "resolve-security-md",
           "--repo",
           path,
           "--scope",
-          path,
+          ".",
         ],
-        {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            PATH: tools,
-            CODEX_MCP_NODE_PATH: Bun.which("node") ?? undefined,
-            HELPER_TOOL_MARKER: marker,
-          },
-        },
+        process.env,
+        cwd,
       );
-      expect(result.status, result.stderr).toBe(0);
-      expectGuidance(result.stdout, [["SECURITY.md", "independent policy"]]);
-      expect(result.stderr).toBe("");
-      expect(existsSync(marker)).toBe(false);
-    },
-  );
-
-  test.skipIf(process.platform !== "win32")(
-    "expands named Windows profiles beside the current profile",
-    () => {
-      const { root } = fixture();
-      const profiles = join(root, "profiles");
-      write(profiles, "current/SECURITY.md", "current policy\n");
-      write(profiles, "sibling/SECURITY.md", "sibling policy\n");
-      const result = run(["--repo", "~sibling", "--scope", "~sibling"], {
-        ...process.env,
-        USERPROFILE: join(profiles, "current"),
-        USERNAME: "current",
-      });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain("sibling policy\n");
-    },
-  );
-
-  test("resolves repository-local file and directory links", () => {
-    const { root } = fixture();
-    write(root, "policies/shared.md", "shared policy\n");
-    symlinkSync(
-      join(root, "policies", "shared.md"),
-      join(root, "SECURITY.md"),
-      "file",
-    );
-    write(root, "components/SECURITY.md", "component policy\n");
-    write(root, "components/app.ts", "export {};\n");
-    mkdirSync(join(root, "components", "leaf"));
-    symlinkSync(
-      join(root, "components", "leaf"),
-      join(root, "alias"),
-      process.platform === "win32" ? "junction" : "dir",
-    );
-    const scope =
-      process.platform === "win32" ? "alias" : `alias${sep}..${sep}app.ts`;
-    const result = resolve(root, scope);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("shared policy\n");
-    expect(result.stdout).toContain("component policy\n");
-  });
-
-  test("rejects missing, non-directory, or outside repository and scope paths", () => {
-    const { root, output } = fixture();
-    mkdirSync(output);
-    write(root, "file.ts", "export {};\n");
-    for (const [result, message] of [
-      [inventory(join(root, "missing")), "scan root does not exist"],
-      [inventory(join(root, "file.ts")), "scan root is not a directory"],
-      [resolve(root, "missing"), "scan scope does not exist"],
-      [resolve(root, output), "scan scope is outside the scan root"],
-    ] as const) {
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain(message);
-      expect(result.stdout).toBe("");
     }
-  });
-
-  test.skipIf(process.platform !== "win32")(
-    "resolves drive-relative and rooted scopes using the repository drive",
-    () => {
-      const { root } = fixture("İrepository");
-      write(root, "src/SECURITY.md", "component policy\n");
-      write(root, "src/app.ts", "export {};\n");
-      const drive = root.slice(0, 2);
-      for (const scope of [
-        `${drive}src\\app.ts`,
-        join(root, "src", "app.ts").slice(2),
-      ]) {
-        const result = run(
-          ["--repo", root, "--scope", scope],
-          process.env,
-          process.env["SystemRoot"] ?? dirname(root),
-        );
-        expect(result.status, result.stderr).toBe(0);
-        expectGuidance(result.stdout, [
-          ["src/SECURITY.md", "component policy"],
-        ]);
-      }
-    },
-  );
-
-  test("rejects scope and policy links outside the repository", () => {
-    const { root, output } = fixture();
-    write(output, "outside.md", "outside policy\n");
-    symlinkSync(join(output, "outside.md"), join(root, "SECURITY.md"), "file");
-    symlinkSync(
-      output,
-      join(root, "outside"),
-      process.platform === "win32" ? "junction" : "dir",
+    for (const [variables, cwd] of [
+      [{ HOMEPATH: current }, root],
+      [{ HOMEDRIVE: drive, HOMEPATH: current.slice(2) }, root],
+      [{ USERPROFILE: current, HOMEPATH: sibling }, root],
+      [{ HOMEDRIVE: drive, HOMEPATH: "current" }, root],
+      [{ USERPROFILE: drive }, current],
+      [{ HOMEDRIVE: drive, HOMEPATH: "" }, current],
+    ] as const) {
+      expectGuidance(success(home(variables, "~/project", cwd)), [
+        ["SECURITY.md", "current"],
+      ]);
+    }
+    expectGuidance(
+      success(home({ USERPROFILE: "" }, "~", join(current, "project"))),
+      [["SECURITY.md", "current"]],
     );
-    for (const [scope, message] of [
-      [".", "SECURITY.md is outside the scan root"],
-      ["outside", "scan scope is outside the scan root"],
+    for (const USERPROFILE of [drive + "current", current + "\\"]) {
+      expectGuidance(success(home({ USERPROFILE }, "~sibling")), [
+        ["SECURITY.md", "sibling"],
+      ]);
+    }
+    const reason = "Could not determine home directory";
+    rejected(home({}, "~"), reason);
+    rejected(
+      home({ USERPROFILE: current, USERNAME: "other" }, "~sibling"),
+      reason,
+    );
+    rejected(
+      home(
+        { USERPROFILE: "\\\\?\\unc\\host\\share", USERNAME: "share" },
+        "~other",
+      ),
+      reason,
+    );
+  },
+);
+test.skipIf(process.platform !== "win32")(
+  "uses directory identity for canonical Windows containment",
+  () => {
+    const { root } = fixture("İrepository");
+    const sibling = join(dirname(root), "i\u0307repository");
+    write(root, "child/SECURITY.md", "child policy\n");
+    write(sibling, "SECURITY.md", "sibling policy\n");
+
+    const scoped = resolve(root, sibling);
+    expect(scoped.status).toBe(2);
+    expect(scoped.stderr).toContain("scan scope is outside the scan root");
+    expect(scoped.stdout).toBe("");
+
+    symlinkSync(join(sibling, "SECURITY.md"), join(root, "SECURITY.md"));
+    const linked = resolve(root, ".");
+    expect(linked.status).toBe(2);
+    expect(linked.stderr).toContain("SECURITY.md is outside the scan root");
+    expect(linked.stdout).toBe("");
+  },
+);
+
+test.skipIf(process.platform !== "win32")(
+  "resolves Windows scopes using the repository drive",
+  () => {
+    const { root } = fixture("İrepository");
+    write(root, "src/SECURITY.md", "component policy\n");
+    write(root, "src/app.ts", "export {};\n");
+    const drive = root.slice(0, 2);
+    for (const scope of [
+      `${drive}src\\app.ts`,
+      "src/../src/app.ts",
+      win32.toNamespacedPath(join(root, "src", "app.ts")),
+      join(root, "src", "app.ts").slice(2),
     ]) {
-      const result = resolve(root, scope!);
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain(message!);
-      expect(result.stdout).toBe("");
-    }
-  });
-
-  test("rejects non-UTF-8 and oversized regular or linked policies", () => {
-    for (const kind of ["non-utf8", "oversized", "linked"]) {
-      const { root } = fixture();
-      const content =
-        kind === "non-utf8"
-          ? Buffer.from([0xff])
-          : Buffer.alloc(1024 * 1024 + 1, "a");
-      write(root, kind === "linked" ? "large.md" : "SECURITY.md", content);
-      if (kind === "linked")
-        symlinkSync(join(root, "large.md"), join(root, "SECURITY.md"), "file");
-      const result = resolve(root, ".");
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain(
-        kind === "non-utf8" ? "not valid UTF-8" : "exceeds 1 MiB",
+      const result = run(
+        ["--repo", root, "--scope", scope],
+        process.env,
+        process.env["SystemRoot"] ?? dirname(root),
       );
-      expect(result.stdout).toBe("");
+      expect(result.status, result.stderr).toBe(0);
+      expectGuidance(result.stdout, [["src/SECURITY.md", "component policy"]]);
     }
-  });
-
-  test("accepts a policy exactly at the byte limit", () => {
-    const { root } = fixture();
-    const content = "a".repeat(1024 * 1024);
-    write(root, "SECURITY.md", content);
-    const result = resolve(root, ".");
-    expect(result.status, result.stderr).toBe(0);
-    expectGuidance(result.stdout, [["SECURITY.md", content]]);
-  });
-
-  test("preserves required and mutually exclusive helper arguments", () => {
-    const { root } = fixture();
-    for (const [args, status] of [
-      [["--help", "--bogus"], 0],
-      [["-h", "--scope"], 0],
-      [["--hel", "--scope"], 0],
-      [["-hh", "--bogus"], 0],
-      [["--bogus", "--help"], 0],
-      [["positional", "--help"], 0],
-      [["-hfoo"], 0],
-      [["-hfoo-"], 0],
-      [["--scope", "--help"], 2],
-      [["--list=value", "--help"], 2],
-      [["-h=foo"], 2],
-      [["-h-"], 2],
-      [["-hh-"], 2],
-      [["-h--help"], 2],
-      [["--"], 2],
-      [["--", "--help"], 2],
-    ] as const) {
-      const result = run(["--repo", root, "--scope", ".", ...args]);
-      expect(result.status, result.stderr).toBe(status);
-      expect(result.stdout.includes("Usage:")).toBe(status === 0);
-    }
-    for (const [args, message] of [
-      [["--list"], "--repo is required"],
-      [["--repo", root], "--scope is required unless --list is specified"],
-      [
-        ["--repo", root, "--list", "--scope", "."],
-        "--list cannot be combined with --scope",
-      ],
-    ] as const) {
-      const result = run([...args]);
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain(message);
-      expect(result.stdout).toBe("");
-    }
-  });
-});
+  },
+);

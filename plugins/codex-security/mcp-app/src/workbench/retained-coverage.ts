@@ -1,0 +1,1168 @@
+import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
+import { hash } from "node:crypto";
+import { basename, isAbsolute, relative, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  type CanonicalDraft,
+  type FrozenDraft,
+  type FrozenDraftFile,
+  buildFindings,
+  closesCandidate,
+  findingCandidateId,
+  normalizeDeferred,
+  preserveFindingDetails,
+  findingsWithinScope,
+  recoverSavedDraft,
+  recoverThreatModel,
+} from "../artifact-scan-draft";
+import { contractJson, parseContractJson } from "../contract-json";
+import {
+  normalizedScanRelativePath,
+  portableRelativePath,
+} from "../contract-values";
+import { surfaceDispositionSchema } from "../artifact-contracts";
+import { receiptChecker } from "../coverage-publication";
+import type { FindingsDocument } from "../models";
+import { isRecord } from "../record";
+import type { CompletionBinding, FindingScope } from "../scan-finalization";
+import { openScanReadRoot } from "../scan-read-root";
+import { readCompletionArtifact } from "./completion-binding";
+import {
+  type ScanDocuments,
+  checkpointFiles,
+  sourceOrder,
+  usesExternalCoverage,
+} from "./completion-parent";
+import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import { truncatedWorkerResult } from "./worker-checkpoint";
+import type { CheckpointSelection } from "./frozen-parent";
+import type { SavedWorker } from "./worker-observation";
+import { archivedPath } from "./deep-manifest";
+import { retainedFinding, reviewRows } from "./worker-retention";
+import { malformedEvidence, selectReducer } from "./reducer-selection";
+import { trustedRoot } from "./finding-artifacts";
+import { recoverUnsealedFindings } from "./retained-findings";
+import { stripScanText } from "./scan-text";
+import { hasFindingLocations } from "../finding-scope";
+
+type Fields = Record<string, unknown>;
+type RecoveryOptions = Partial<CheckpointSelection> & {
+  scanMode?: string;
+  findingScope?: FindingScope;
+  ignoreInvalidParent?: boolean;
+  modelSource?: string;
+};
+const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
+
+export function addStoppedReview(
+  review: Fields,
+  outcome: string,
+  message: unknown,
+) {
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const reason = stripScanText(
+    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
+  );
+  const item = { id: "scan-stopped", reason };
+  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
+    review.deferred = [...deferred, item];
+}
+
+function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
+  if (!discarded.length) return;
+  for (const row of coverage.surfaces as Fields[])
+    row.disposition = "needs_follow_up";
+  const deferred = coverage.deferred as Fields[];
+  const ids = new Set(deferred.map((row) => row.id));
+  let index = 1;
+  for (const reason of discarded) {
+    while (ids.has("discarded-finding-" + index)) index++;
+    deferred.push({ id: "discarded-finding-" + index++, reason });
+  }
+}
+
+// Salvage individual rows independently. A missing receipt can never support
+// a terminal disposition, even when other evidence on the same surface survives.
+export function recoverUnsealedCoverage(
+  coverage: Fields,
+  dir: string,
+  warnings: string[],
+  discardedFindings: string[],
+) {
+  if (
+    coverage.mode === "deep_repository" &&
+    coverage.inventoryStrategy !== "repository"
+  ) {
+    coverage.inventoryStrategy = "repository";
+    warnings.push("Recovered malformed Deep Scan inventory strategy.");
+  }
+  const root = openScanReadRoot(dir);
+  try {
+    const checkedReceipt = receiptChecker(root);
+    const ids = new Set<string>();
+    for (const [key, label] of [
+      ["surfaces", "coverage surface"],
+      ["explicitExclusions", "coverage exclusion"],
+      ["deferred", "deferred coverage item"],
+    ]) {
+      const rows = coverage[key];
+      const saved: Fields[] = [];
+      coverage[key] = saved;
+      if (!Array.isArray(rows)) {
+        warnings.push(`Skipped malformed ${label} records: expected an array.`);
+        continue;
+      }
+      for (const [index, row] of rows.entries()) {
+        if (
+          !isRecord(row) ||
+          (key === "surfaces" &&
+            (typeof row.id !== "string" || !row.id.trim() || ids.has(row.id)))
+        ) {
+          warnings.push(`Skipped malformed ${label} ${index + 1}.`);
+          continue;
+        }
+        if (
+          key === "deferred" &&
+          "paths" in row &&
+          (!Array.isArray(row.paths) ||
+            row.paths.some(
+              (path) =>
+                typeof path !== "string" ||
+                normalizedScanRelativePath(path, true) === undefined,
+            ))
+        ) {
+          warnings.push(
+            `Skipped malformed deferred coverage item ${index + 1}: expected safe repository-relative paths.`,
+          );
+          continue;
+        }
+        if (key === "surfaces") {
+          ids.add(String(row.id));
+          if (!dispositions.has(row.disposition)) {
+            warnings.push(
+              `Recovered coverage surface ${index + 1}: the review disposition could not be verified.`,
+            );
+            row.disposition = "needs_follow_up";
+          }
+          const refs: string[] = [];
+          if (!Array.isArray(row.receiptRefs)) {
+            warnings.push(
+              `Skipped malformed receipt references for coverage surface ${index + 1}: expected an array.`,
+            );
+            row.disposition = "needs_follow_up";
+          } else
+            for (const [j, ref] of row.receiptRefs.entries()) {
+              try {
+                refs.push(checkedReceipt(ref));
+              } catch (error) {
+                warnings.push(
+                  `Skipped malformed coverage receipt ${index + 1}.${j + 1}: ${error instanceof Error ? error.message : String(error)}.`,
+                );
+                row.disposition = "needs_follow_up";
+              }
+            }
+          row.receiptRefs = refs;
+        }
+        saved.push(row);
+      }
+    }
+    // Older files can record a pending review by reason alone. Apply the
+    // draft writer's identity rules after unsafe rows have been removed.
+    const pending = coverage.deferred;
+    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
+      coverage.deferred = normalizeDeferred(pending);
+    deferDiscardedFindings(coverage, discardedFindings);
+  } finally {
+    root.close();
+  }
+}
+
+// Match fs.Stats.mtimeMs for live drafts. Converting the entire nanosecond
+// timestamp to Number first can turn equal worker and reducer clocks into
+// distinct times and change which findings survive replay.
+function observedMillis(ns: bigint) {
+  return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1e6;
+}
+
+function validHead(head: Fields, has: (name: string) => boolean) {
+  const present = (name: unknown) => typeof name === "string" && has(name);
+  return (
+    present(head.checkpoint) &&
+    (head.inputCheckpoint === undefined || present(head.inputCheckpoint))
+  );
+}
+
+// Reconstruct a stopped publication from its selected inputs, even after
+// a worker selects another head or the parent publishes a sealed manifest.
+export function frozenSelection(
+  dir: string,
+  scanId: string,
+  sources: Record<string, string>,
+  heads: Record<string, string | null>,
+  pendingSnapshots?: ReadonlyMap<string, Buffer>,
+) {
+  const files = new Map<string, FrozenDraftFile>();
+  const orders: Fields[] = [];
+  for (const [path, digest] of Object.entries(sources)) {
+    // A new immutable head or order record can be checked before publication.
+    // Never use a pending copy to mask a changed file already on disk.
+    const pending = pendingSnapshots?.get(path);
+    const file =
+      readCompletionArtifact(dir, path) ??
+      (pending && { data: pending, modified: 0n });
+    if (!file) throw new Error("Missing saved scan source: " + path);
+    const value = parseContractJson(file.data);
+    if (!isRecord(value) || hash("sha256", contractJson(value)) !== digest)
+      throw new Error("Saved checkpoint changed after the scan stopped.");
+    if (value.scanId !== undefined && value.scanId !== scanId)
+      throw new Error("Saved checkpoint belongs to another scan.");
+    if (path.startsWith("source-order/")) orders.push(value);
+    else
+      files.set(path, {
+        contents: file.data.toString("utf8"),
+        value,
+        modifiedMs: observedMillis(file.modified),
+      });
+  }
+  let canonical: string | undefined;
+  const times = new Map<string, string>();
+  for (const order of orders) {
+    if (!isRecord(order.sources) || order.scanId !== scanId)
+      throw new Error("Invalid saved scan observation order.");
+    for (const [key, entry] of Object.entries(order.sources)) {
+      const file = files.get(key);
+      if (
+        !file ||
+        !isRecord(entry) ||
+        entry.digest !== sources[key] ||
+        typeof entry.observedAtNs !== "string" ||
+        !/^-?\d+$/u.test(entry.observedAtNs) ||
+        (times.has(key) && times.get(key) !== entry.observedAtNs)
+      )
+        throw new Error(
+          "Saved source order does not match its frozen sources.",
+        );
+      times.set(key, entry.observedAtNs);
+      file.modifiedMs = observedMillis(BigInt(entry.observedAtNs));
+    }
+    const context = order.parentContext;
+    if (isRecord(context)) {
+      if (
+        typeof context.canonical !== "string" ||
+        !files.has(context.canonical) ||
+        (canonical && canonical !== context.canonical)
+      )
+        throw new Error("Missing canonical stopped-scan checkpoint.");
+      canonical = context.canonical;
+    }
+  }
+  if (orders.length && times.size !== files.size)
+    throw new Error("Saved source order is incomplete.");
+  for (const [owner, name] of Object.entries(heads)) {
+    if (name === null) continue;
+    const prefix = owner === "." ? "" : owner + "/";
+    const head = files.get(name);
+    if (
+      !head ||
+      !name.startsWith(prefix + "checkpoint-heads/") ||
+      !validHead(head.value, (key) => files.has(prefix + "checkpoints/" + key))
+    )
+      throw new Error("Saved checkpoint head is invalid.");
+  }
+  function read(owner: string): FrozenDraft {
+    const prefix = owner ? owner + "/" : "";
+    // A legacy source map may predate the explicit head column. A
+    // single immutable reference is unambiguous in that worker directory.
+    const references = [...files.keys()].filter((key) =>
+      key.startsWith(prefix + "checkpoint-heads/"),
+    );
+    const ref = Object.hasOwn(heads, owner || ".")
+      ? heads[owner || "."]
+      : owner && references.length === 1
+        ? references[0]
+        : undefined;
+    const head = ref ? files.get(ref) : undefined;
+    const checkpoints: FrozenDraft["checkpoints"] = [];
+    for (const [path, file] of files) {
+      if (
+        !path.startsWith(prefix + "checkpoints/") ||
+        (path === canonical &&
+          path !== prefix + "checkpoints/" + head?.value.checkpoint)
+      )
+        continue;
+      checkpoints.push({
+        ...file,
+        name: path.slice((prefix + "checkpoints/").length),
+      });
+    }
+    return {
+      result: owner
+        ? files.get(prefix + "result.json")
+        : canonical
+          ? files.get(canonical)
+          : undefined,
+      head: head
+        ? {
+            checkpoint: String(head.value.checkpoint),
+            inputCheckpoint:
+              typeof head.value.inputCheckpoint === "string"
+                ? head.value.inputCheckpoint
+                : undefined,
+            modifiedMs: head.modifiedMs,
+          }
+        : undefined,
+      checkpoints,
+    };
+  }
+  function draftFor(owner: string) {
+    const draft = read(owner);
+    if (owner) {
+      draft.archives = new Map();
+      const base = workerAttemptsPath(owner) + "/";
+      for (const name of files.keys()) {
+        if (!name.startsWith(base)) continue;
+        const attempt = name.slice(base.length).split("/")[0];
+        if (/^attempt-\d+$/u.test(attempt) && !draft.archives.has(attempt))
+          draft.archives.set(attempt, read(base + attempt));
+      }
+    }
+    return draft;
+  }
+  return {
+    draftFor,
+    modelAt(source: string) {
+      const draft = files.get(source)?.value;
+      if (draft?.scanId !== scanId || !Array.isArray(draft.findings))
+        throw new Error("Frozen stopped-scan model source is unavailable.");
+      return draft.threatModel;
+    },
+  };
+}
+
+export function observeDrafts(
+  dir: string,
+  scanId: string,
+  inputs: {
+    path: string;
+    reducer: boolean;
+    proof?: string;
+    unfinished?: boolean;
+  }[],
+  previous?: CheckpointSelection,
+) {
+  const files = checkpointFiles();
+  const heads: Record<string, string | null> = {};
+  const interruptedAttempts = new Map<string, string[]>();
+  const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
+  const root = openScanReadRoot(dir, true);
+  try {
+    if (!trustedRoot(dir, root))
+      throw new Error("Scan directory and parents must have trusted owners.");
+    const directories = new Map(inputs.map((input) => [input.path, input]));
+    for (const input of inputs) {
+      const owner = input.path;
+      if (!owner) continue;
+      const saved = workerArchives(owner, root);
+      if (!saved) throw new Error("Invalid archived worker directory.");
+      for (const archive of saved.archives)
+        directories.set(archive.path, input);
+    }
+    for (const [location, input] of directories) {
+      const { path: owner, reducer, proof, unfinished } = input;
+      const prefix = location ? location + "/" : "";
+      const checkpoints = root
+        .readOptionalDirectory(prefix + "checkpoints")
+        .filter(
+          (item) =>
+            item.isFile() && /^[a-f0-9]{64}\.json$/u.test(item.name.toString()),
+        )
+        .map((item) => item.name.toString())
+        .sort();
+      const names: string[] = [];
+      let published, committed;
+      for (const name of [
+        ...checkpoints.map((n) => "checkpoints/" + n),
+        ...(location
+          ? ["result.json"]
+          : ["scan-manifest.json", "findings.json", "coverage.json"]),
+      ]) {
+        const path = prefix + name;
+        const checkpoint = name.startsWith("checkpoints/");
+        const file = readCompletionArtifact(dir, path);
+        if (!file) continue;
+        let value;
+        try {
+          value = parseContractJson(file.data);
+        } catch (error) {
+          // Reducer heads and proofs below must resolve to a decoded checkpoint.
+          if (
+            reducer &&
+            (checkpoint || location !== owner) &&
+            !previous?.frozenSourceDigests[path] &&
+            malformedEvidence(error)
+          )
+            continue;
+          if (!reducer && name === "result.json") {
+            if (
+              (location !== owner || unfinished) &&
+              !previous?.frozenSourceDigests[path] &&
+              truncatedWorkerResult(file.data)
+            ) {
+              const attempts = interruptedAttempts.get(owner);
+              if (attempts) attempts.push(location);
+              else interruptedAttempts.set(owner, [location]);
+              continue;
+            }
+            if (names.length && error instanceof SyntaxError) continue;
+          }
+          throw error;
+        }
+        if (
+          !isRecord(value) ||
+          (value.scanId !== undefined && value.scanId !== scanId)
+        )
+          throw new Error("Saved result belongs to a different scan.");
+        if (!location && !checkpoint) {
+          canonicalFiles.set(name, {
+            data: file.data,
+            modified: file.modified,
+          });
+          continue;
+        }
+        if (checkpoint) names.push(name.slice("checkpoints/".length));
+        if (proof && location === owner) {
+          if (name === "checkpoints/" + proof) committed = value;
+          if (name === "result.json") published = value;
+        }
+        const digest = hash("sha256", contractJson(value));
+        // Earlier writers hashed compact JSON, pretty-printed bytes or the
+        // original input. Bind parsed content and observation order separately.
+        files.sources[path] = { digest, observedAtNs: String(file.modified) };
+      }
+      if (
+        location === owner &&
+        proof &&
+        (!committed || !isDeepStrictEqual(committed, published))
+      )
+        throw new Error("Selected reducer checkpoint changed during recovery.");
+      const head = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
+      if (
+        previous &&
+        !head &&
+        (names.length > 1 || previous.checkpointHeads[location])
+      )
+        throw new Error("Saved worker checkpoint selection is ambiguous.");
+      if (
+        head &&
+        (location ||
+          names.length ||
+          !readCompletionArtifact(dir, "scan-manifest.json"))
+      ) {
+        const value = parseContractJson(head.data);
+        if (
+          !isRecord(value) ||
+          (previous &&
+            Object.keys(value).some(
+              (key) =>
+                key !== "checkpoint" &&
+                (location !== "" || key !== "inputCheckpoint"),
+            )) ||
+          !validHead(value, (name) => names.includes(name))
+        )
+          throw new Error("Saved checkpoint head is invalid.");
+        heads[location || "."] = files.recordHead(prefix, value, head.modified);
+      }
+      // A loose checkpoint must never displace a selected head. A new
+      // worker can contribute a single unambiguous checkpoint without one.
+      if (
+        previous &&
+        previous.checkpointHeads[location] === heads[location] &&
+        (heads[location] ||
+          previous.frozenSourceDigests[prefix + "result.json"]) &&
+        names.some(
+          (name) =>
+            !previous.frozenSourceDigests[prefix + "checkpoints/" + name],
+        )
+      )
+        throw new Error(
+          "Saved worker checkpoint changed without a selected head.",
+        );
+    }
+    return {
+      ...files,
+      heads,
+      interruptedAttempts,
+      canonicalFiles,
+      identity: root.verify(),
+    };
+  } finally {
+    root.close();
+  }
+}
+
+// Bind replaceable parent files to an immutable checkpoint before the
+// publisher replaces them. Keep the original head's time on reselection.
+function recordParent(
+  observed: ReturnType<typeof observeDrafts>,
+  value: Fields,
+) {
+  const { canonicalFiles, heads } = observed;
+  const manifest = canonicalFiles.get("scan-manifest.json")!;
+  const body = parseContractJson(manifest.data);
+  if (!isRecord(body) || !isRecord(body.scan))
+    throw new Error("Invalid saved scan manifest.");
+  const legacy = usesExternalCoverage(body.scan);
+  let modified = (legacy ? canonicalFiles.get("coverage.json") : manifest)!
+    .modified;
+  if (heads["."])
+    for (const key of ["scan-manifest.json", "findings.json"]) {
+      const file = canonicalFiles.get(key);
+      if (file && file.modified < modified) modified = file.modified;
+    }
+  const observedAtNs = String(modified);
+  const canonical = observed.snapshot("checkpoints", value, observedAtNs);
+  if (!heads["."])
+    observed.recordHead("", { checkpoint: basename(canonical) }, modified);
+  return { canonical, canonicalObservedAtNs: observedAtNs, head: heads["."] };
+}
+
+function provenance(row: Fields) {
+  return isRecord(row.provenance) ? row.provenance : {};
+}
+function sameObservation(left: Fields, right: Fields) {
+  return (
+    left.ruleId === right.ruleId &&
+    left.title === right.title &&
+    findingCandidateId(left) === findingCandidateId(right) &&
+    isDeepStrictEqual(left.locations, right.locations)
+  );
+}
+
+function retainParentReport(reports: Fields[], finding: Fields) {
+  const original = provenance(finding).preservedIdentity;
+  let superseded = false;
+  for (const [i, existing] of reports.entries()) {
+    if (!sameObservation(existing, finding)) continue;
+    // Replacing the original takes priority over a reverse match.
+    if (isRecord(original) && isDeepStrictEqual(existing.identity, original)) {
+      reports[i] = finding;
+      return;
+    }
+    const prior = provenance(existing).preservedIdentity;
+    if (prior !== undefined && isDeepStrictEqual(prior, finding.identity)) {
+      if (!isRecord(original)) return;
+      superseded = true;
+    }
+  }
+  if (!superseded) reports.push(finding);
+}
+
+// Parent reports sometimes incorporate one worker observation in a larger
+// finding. Only the explicitly recorded source can be suppressed. A shared
+// candidate ID alone does not establish that two reports are the same.
+function incorporated(parent: Fields, workerId: string, report: Fields) {
+  const sources = provenance(parent).sourceFindings;
+  if (!Array.isArray(sources)) return false;
+  return sources.some(
+    (source) =>
+      isRecord(source) &&
+      typeof source.id === "string" &&
+      source.id.startsWith(workerId + ":") &&
+      isRecord(source.finding) &&
+      sameObservation(source.finding, report) &&
+      source.finding.summary === report.summary &&
+      isDeepStrictEqual(source.finding.severity, report.severity),
+  );
+}
+
+function combineReports(
+  parent: Fields[],
+  worker: Fields[],
+  id: string,
+  latest: boolean,
+  reduced: Set<Fields>,
+) {
+  const claimed = new Set<number>();
+  const added: Fields[] = [];
+  for (const observation of worker) {
+    if (
+      parent.some(
+        (row) =>
+          incorporated(row, id, observation) ||
+          (provenance(row).workerId === undefined &&
+            sameObservation(row, observation) &&
+            ((row.summary === observation.summary &&
+              isDeepStrictEqual(row.severity, observation.severity)) ||
+              (!latest &&
+                reduced.has(row) &&
+                row.identity !== undefined &&
+                !Array.isArray(provenance(row).sourceFindings) &&
+                isDeepStrictEqual(row.identity, observation.identity)))),
+      )
+    )
+      continue;
+    const index = parent.findIndex(
+      (row, i) =>
+        !claimed.has(i) &&
+        provenance(row).workerId === id &&
+        sameObservation(row, observation),
+    );
+    if (index === -1) {
+      added.push(observation);
+      continue;
+    }
+    claimed.add(index);
+    const match = parent[index];
+    if (latest) {
+      const revised = {
+        ...observation,
+        identity: match.identity ?? observation.identity,
+      };
+      const prior = provenance(match).preservedIdentity;
+      if (prior !== undefined) provenance(revised).preservedIdentity ??= prior;
+      preserveFindingDetails(revised, match);
+      parent[index] = revised;
+    } else preserveFindingDetails(match, observation);
+  }
+  return added;
+}
+
+export function savedInputs(
+  dir: string,
+  workers: SavedWorker[],
+  frozen?: Record<string, string>,
+) {
+  const inputs = workers
+    .filter((worker) => worker.kind === "discovery" || worker.kind === "dedup")
+    .map((worker) => {
+      const root = archivedPath(dir, worker.artifactDir);
+      if (!isAbsolute(root)) throw new Error("Invalid saved worker directory.");
+      const path = portableRelativePath(
+        relative(dir, root).split(sep).join("/"),
+        "Saved worker directory",
+      );
+      const result = worker.resultManifestPath;
+      if (result && archivedPath(dir, result) !== root + sep + "result.json")
+        throw new Error("Invalid saved worker result path.");
+      return {
+        id: worker.id,
+        reducer: worker.kind === "dedup",
+        completedAt: worker.completedAt ?? "",
+        path,
+        root,
+        attempt: worker.attempt,
+        accepted: worker.status === "succeeded" && !!result,
+        unfinished: worker.status !== "succeeded" && !result,
+      };
+    });
+  const reducer = selectReducer(
+    dir,
+    inputs.filter((input) => input.reducer),
+    frozen,
+  );
+  return [
+    {
+      id: "",
+      path: "",
+      root: dir,
+      attempt: 0,
+      accepted: false,
+      reducer: false,
+    },
+    ...(reducer ? [reducer] : []),
+    ...inputs.filter((input) => !input.reducer),
+  ];
+}
+
+// An interrupted aggregation may already have assigned parent IDs. Keep
+// those links, but only a newer decision from the same attempt is final.
+function reconcileSurfaces(
+  parent: Fields,
+  worker: Fields,
+  id: string,
+  attempt: number,
+  newer: boolean,
+) {
+  const surfaces = parent.surfaces as Fields[];
+  const occupied = new Set(surfaces.map((row) => row.id));
+  const remaining = new Map<unknown, Fields[]>();
+  for (const surface of surfaces) {
+    const p = provenance(surface);
+    if (p.workerId !== id || p.attempt !== attempt || !p.sourceId) continue;
+    const rows = remaining.get(p.sourceId) ?? [];
+    rows.push(surface);
+    remaining.set(p.sourceId, rows);
+  }
+  const links = new Map<unknown, unknown>();
+  const settled = new Set<unknown>();
+  worker.surfaces = (worker.surfaces as Fields[]).filter((row) => {
+    const origin = provenance(row);
+    const source = origin.sourceId ?? String(row.id).slice(id.length + 1);
+    const saved = remaining.get(source)?.shift();
+    if (saved) {
+      if (Array.isArray(saved.receiptRefs) && Array.isArray(row.receiptRefs))
+        saved.receiptRefs = [
+          ...new Set([...saved.receiptRefs, ...row.receiptRefs]),
+        ];
+      links.set(row.id, saved.id);
+      if (
+        newer &&
+        saved.disposition === "rejected" &&
+        provenance(saved).candidateId ===
+          (origin.candidateId ?? row.candidateId)
+      )
+        settled.add(row.id);
+      else if (row.disposition === "needs_follow_up")
+        saved.disposition = row.disposition;
+      return false;
+    }
+    if (
+      occupied.has(row.id) &&
+      !surfaces.some((other) => isDeepStrictEqual(other, row))
+    ) {
+      const original = row.id;
+      for (let i = 2; occupied.has(row.id); i++) row.id = original + "-" + i;
+      links.set(original, row.id);
+    }
+    occupied.add(row.id);
+    return true;
+  });
+  worker.deferred = (worker.deferred as Fields[]).filter((task) => {
+    if (!Array.isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
+    if (task.surfaceIds.every((key) => settled.has(key))) return false;
+    task.surfaceIds = task.surfaceIds.map((key) => links.get(key) ?? key);
+    return true;
+  });
+}
+
+export async function captureSavedResults(
+  dir: string,
+  scanId: string,
+  binding: CompletionBinding,
+  workers: SavedWorker[],
+  warnings: string[],
+  options: RecoveryOptions,
+) {
+  const { scope } = binding;
+  const { includePaths, excludePaths } = scope;
+  const {
+    frozenSourceDigests,
+    checkpointHeads = {},
+    pendingSnapshots,
+    scanMode,
+    findingScope,
+  } = options;
+  const filePaths =
+    findingScope && "filePaths" in findingScope
+      ? findingScope.filePaths
+      : undefined;
+  const stopped =
+    binding.status === "failed" ||
+    binding.status === "canceled" ||
+    binding.status === "interrupted";
+  const stoppedDiff =
+    scanMode === "diff" && stopped && findingScope && "has" in findingScope
+      ? findingScope
+      : undefined;
+  // Check each stopped candidate before reconciliation can hide a malformed
+  // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
+  const discarded: string[] = [];
+  async function recoverParentFindings(document: Fields) {
+    const draft = { scanId, findings: document.findings } as FindingsDocument;
+    const skipped = await recoverUnsealedFindings(
+      { id: scanId, target: binding.target, scope },
+      draft,
+      dir,
+      warnings,
+      { findingScope: stoppedDiff, beforeReconciliation: true },
+    );
+    document.findings = draft.findings;
+    discarded.push(...skipped);
+  }
+  function prepareSavedDraft(draft: CanonicalDraft, pending: boolean) {
+    if (pending && stopped && scanMode !== "diff") {
+      const { findings } = draft;
+      draft.findings = inScope(findings);
+      const warning = "Skipped out-of-scope finding from a saved checkpoint.";
+      if (
+        draft.findings.length < findings.length &&
+        !warnings.includes(warning)
+      )
+        warnings.push(warning);
+    }
+    // Don't let an unsupported rejection hide an earlier report. Keep the
+    // original receipt references for diagnostics during finalization.
+    const { surfaces } = draft.reviewState;
+    if (
+      !surfaces.some((row) => closesCandidate(row) && row.receiptRefs?.length)
+    )
+      return;
+    const root = openScanReadRoot(dir);
+    const reopened = new Set<string>();
+    try {
+      const checkedReceipt = receiptChecker(root);
+      for (const row of surfaces)
+        for (const ref of row.receiptRefs ?? [])
+          try {
+            checkedReceipt(ref);
+          } catch {
+            if (!closesCandidate(row)) continue;
+            if (typeof row.candidateId === "string")
+              reopened.add(row.candidateId);
+            row.disposition = "needs_follow_up";
+          }
+      return reopened;
+    } finally {
+      root.close();
+    }
+  }
+  // An excluded reduction must not absorb a discovery through sourceFindings.
+  const inScope = <Row extends Fields>(rows: Row[]) => {
+    if (includePaths.includes(".") && !excludePaths.length) return rows;
+    if (!rows.every((row) => hasFindingLocations(row)))
+      throw new Error("Invalid saved finding locations.");
+    return findingsWithinScope(rows, { includePaths, filePaths, excludePaths });
+  };
+  const inputs = savedInputs(dir, workers, frozenSourceDigests);
+  function readFrozen() {
+    if (frozenSourceDigests)
+      return frozenSelection(
+        dir,
+        scanId,
+        frozenSourceDigests,
+        checkpointHeads,
+        pendingSnapshots,
+      );
+  }
+  const frozen = readFrozen();
+  const replay = frozen?.draftFor;
+  const before = observeDrafts(dir, scanId, replay ? [] : inputs);
+  if (replay) {
+    Object.assign(before.heads, checkpointHeads);
+    for (const [path, bytes] of pendingSnapshots ?? []) {
+      if (frozenSourceDigests?.[path] !== hash("sha256", bytes))
+        throw new Error("Unverified saved scan snapshot.");
+      before.writes.set(path, bytes);
+    }
+  }
+  const original = structuredClone(before.sources);
+  let parentContext: ReturnType<typeof recordParent> | undefined;
+  const preservedSources: Record<string, string> = {};
+  const scan: Fields = {
+    target: binding.target,
+    scope,
+    preservedSources,
+    preservedCheckpointHeads: before.heads,
+  };
+  const saved = before.canonicalFiles.get("scan-manifest.json");
+  if (saved) {
+    const manifest = parseContractJson(saved.data);
+    if (isRecord(manifest) && isRecord(manifest.scan)) {
+      for (const key of ["target", "extensions", "name", "summary"])
+        if (Object.hasOwn(manifest.scan, key)) scan[key] = manifest.scan[key];
+    }
+  }
+  const coverage: Fields = {
+    mode: binding.coverageMode,
+    inventoryStrategy:
+      binding.coverageMode === "scoped_path" ? "scoped_path" : "repository",
+    ...scope,
+    surfaces: [],
+    explicitExclusions: [],
+    deferred: [],
+    openQuestions: [],
+  };
+  const findings: Fields[] = [];
+  let parent: Fields[] = [];
+  let parentTime = 0;
+  let terminalParent = false;
+  let coverageTime = 0;
+  let modelSource: string | undefined;
+  function selectModel(value: unknown, source?: string, worker = false) {
+    if (scan.threatModel) return;
+    const label = source ?? "parent";
+    const model = recoverThreatModel(value, label, warnings, worker);
+    if (!model) return;
+    scan.threatModel = model;
+    modelSource = source;
+  }
+  // An interrupted publication can pin a model from a different source
+  // than the latest findings. Use only the bytes verified during replay.
+  let pinnedOwner: string | undefined;
+  const pinnedSource = options.modelSource;
+  if (frozen && pinnedSource) {
+    const owner = inputs.find(({ path }) =>
+      path
+        ? pinnedSource.startsWith(path + "/") ||
+          pinnedSource.startsWith(workerAttemptsPath(path) + "/")
+        : pinnedSource.startsWith("checkpoints/"),
+    );
+    if (!owner)
+      throw new Error("Frozen stopped-scan model source is unavailable.");
+    // Older writers sometimes pinned a findings-only draft that inherited a
+    // model. Allow replay to recover it from that owner's frozen observations.
+    pinnedOwner = owner.path;
+    const pinned = frozen.modelAt(pinnedSource);
+    if (pinned !== undefined)
+      selectModel(pinned, pinnedSource, !!owner.id && !owner.reducer);
+  }
+  const reduced = new Set<Fields>();
+  for (const { id, path, root, attempt, accepted, reducer } of inputs) {
+    const canSelectModel = pinnedOwner === undefined || pinnedOwner === path;
+    if (reducer) {
+      if (terminalParent) continue;
+      const source = path + "/result.json";
+      const saved = replay?.(path).result;
+      const bytes = replay ? undefined : readCompletionArtifact(dir, source);
+      if (!saved && !bytes) continue;
+      const result: unknown = saved?.value ?? parseContractJson(bytes!.data);
+      if (
+        !isRecord(result) ||
+        result.scanId !== scanId ||
+        !Array.isArray(result.findings)
+      )
+        throw new Error("Invalid saved reduction.");
+      // Only models salvaged from a discovery attempt have a recovered origin.
+      if (canSelectModel) selectModel(result.threatModel, source);
+      for (const row of inScope(result.findings.filter(isRecord)))
+        if (!parent.some((current) => sameObservation(current, row))) {
+          restorePublicationIdentity(row);
+          reduced.add(row);
+          parent.push(row);
+        }
+      parentTime = Math.max(
+        parentTime,
+        saved?.modifiedMs ?? observedMillis(bytes!.modified),
+      );
+      continue;
+    }
+    if (!id && options.ignoreInvalidParent && !replay) continue;
+    const partial = (coverage.reviews as Fields[] | undefined)?.some(
+      (row) =>
+        row.workerId === id &&
+        row.attempt === attempt &&
+        row.completeness === "partial",
+    );
+    const interrupted = before.interruptedAttempts.get(path) ?? [];
+    for (const path of interrupted)
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+    const checkDecisions = id
+      ? stopped && scanMode === "deep"
+      : scanMode === "standard" || scanMode === "diff";
+    const recovered = await recoverSavedDraft(
+      {
+        root,
+        prepareSavedDraft: checkDecisions ? prepareSavedDraft : undefined,
+        repoRoot: dir,
+        scanRoot: dir,
+        scanId,
+        mode: scanMode,
+        status: binding.status,
+        recoverParentFindings:
+          !id && recoverParent ? recoverParentFindings : undefined,
+        layout: id ? "worker" : "scan",
+        skipWorkerResult: interrupted.includes(path),
+        workerWarnings:
+          id && stopped && scanMode === "deep" ? warnings : undefined,
+        includePaths,
+        filePaths,
+        excludePaths,
+      },
+      warnings,
+      replay?.(path),
+      id && scanMode === "deep" && terminalParent && !partial
+        ? { modifiedMs: parentTime, attempt }
+        : undefined,
+    );
+    if (!recovered) continue;
+    const { input } = recovered;
+    if (!id) {
+      if (!replay && recovered.canonical) {
+        // A retry must validate the same rows and reproduce the same warnings.
+        const canonical = recovered.canonical;
+        if (recoverParent) {
+          const raw = parseContractJson(
+            before.canonicalFiles.get("findings.json")!.data,
+          );
+          if (!isRecord(raw)) throw new Error("Invalid saved findings.");
+          parentContext = recordParent(before, {
+            ...canonical,
+            findings: raw.findings,
+          });
+        } else parentContext = recordParent(before, canonical);
+      }
+      coverageTime = recovered.modifiedMs;
+      terminalParent = input.complete !== false;
+      if (input.complete !== undefined) scan.complete = input.complete;
+      if (input.scope) scan.scope = { ...input.scope, ...scope };
+    }
+    if (canSelectModel && input.threatModel)
+      selectModel(
+        input.threatModel,
+        recovered.modelSource ?? parentContext?.canonical,
+        !!id,
+      );
+    // Compare the published JSON representation, including -0 becoming 0.
+    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
+    const reports: Fields[] = [];
+    for (const row of rows) {
+      const finding = retainedFinding(row, id);
+      if (id && "writeup" in row)
+        warnings.push(
+          `Skipped worker-local writeup from ${path} during parent publication.`,
+        );
+      if (id) reports.push(finding);
+      else retainParentReport(reports, finding);
+    }
+    if (!id) {
+      parent = reports;
+      parentTime = recovered.modifiedMs;
+    } else {
+      if (!(partial && terminalParent && recovered.modifiedMs < parentTime))
+        findings.push(
+          ...combineReports(
+            parent,
+            reports,
+            id,
+            recovered.modifiedMs > parentTime,
+            reduced,
+          ),
+        );
+      // A recorded success alone cannot promote a missing, partial or stale
+      // result. Only the selected observation can own an accepted review.
+      const digest = (name: string) =>
+        frozenSourceDigests?.[name] ?? before.sources[name]?.digest;
+      const result = digest(path + "/result.json");
+      const acceptedReview =
+        accepted &&
+        input.complete !== false &&
+        !!result &&
+        !!recovered.source &&
+        result === digest(recovered.source);
+      const review = structuredClone(input.reviewState) as Fields;
+      if (Array.isArray(review.surfaces))
+        for (const surface of review.surfaces) {
+          if (isRecord(surface.provenance))
+            delete surface.provenance.scanReceiptRefs;
+        }
+      const projected: Fields = {};
+      if (
+        reviewRows(
+          {
+            workerId: id,
+            attempt,
+            accepted: acceptedReview,
+            review,
+            findings: reports,
+          },
+          projected,
+        )
+      ) {
+        if (partial) delete projected.reviews;
+        reconcileSurfaces(
+          coverage,
+          projected,
+          id,
+          attempt,
+          coverageTime > recovered.modifiedMs,
+        );
+        for (const [key, values] of Object.entries(projected)) {
+          if (!Array.isArray(values)) continue;
+          const rows = (coverage[key] ??= []) as Fields[];
+          for (const row of values)
+            if (!rows.some((saved) => isDeepStrictEqual(saved, row)))
+              rows.push(row);
+        }
+        continue;
+      }
+    }
+    for (const key of [
+      "surfaces",
+      "deferred",
+      "explicitExclusions",
+      "openQuestions",
+      "resolvedDeferred",
+      "reviews",
+    ]) {
+      const records = (input.reviewState as Fields)[key];
+      if (!Array.isArray(records)) continue;
+      const out = (coverage[key] ??= []) as Fields[];
+      for (const record of records) {
+        const row: Fields =
+          typeof record === "string" ? { question: record } : { ...record };
+        if (id) {
+          // A resolved task carries its owner in the ID and accepts only id and reason.
+          if (key !== "resolvedDeferred") row.workerId = id;
+          if (row.id) row.id = id + "/" + row.id;
+          if (key === "deferred" && Array.isArray(row.surfaceIds))
+            row.surfaceIds = row.surfaceIds.map(
+              (surfaceId) => id + "/" + surfaceId,
+            );
+        }
+        if (key === "surfaces") {
+          row.receiptRefs ??= [];
+          if (isRecord(row.provenance)) delete row.provenance.scanReceiptRefs;
+        }
+        out.push(row);
+      }
+    }
+  }
+  if (pinnedOwner !== undefined && !scan.threatModel)
+    throw new Error("Frozen stopped-scan model source is unavailable.");
+  let orderBytes: Buffer | undefined;
+  if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
+  else {
+    const order = sourceOrder(scanId, before.sources, parentContext);
+    before.writes.set(order.name, order.bytes);
+    Object.assign(preservedSources, order.preservedSources);
+    orderBytes = order.bytes;
+  }
+  deferDiscardedFindings(coverage, discarded);
+  const documents: ScanDocuments = [
+    { scan },
+    { findings: buildFindings([...parent, ...findings], scanMode) },
+    coverage,
+  ];
+  return {
+    documents,
+    modelSource,
+    order: orderBytes,
+    async publishCheckpoint() {
+      if (readFrozen()) {
+        if (!before.writes.size) return;
+      } else {
+        const after = observeDrafts(dir, scanId, inputs);
+        if (
+          !isDeepStrictEqual(original, after.sources) ||
+          !isDeepStrictEqual(before.heads, after.heads) ||
+          !isDeepStrictEqual(before.canonicalFiles, after.canonicalFiles)
+        )
+          throw new Error("Saved scan evidence changed during recovery.");
+      }
+      const root = openScanReadRoot(dir, true);
+      try {
+        if (!trustedRoot(dir, root, before.identity))
+          throw new Error("Untrusted scan directory during publication.");
+        for (const [name, bytes] of before.writes) {
+          const existing = readCompletionArtifact(dir, name);
+          if (existing && !existing.data.equals(bytes))
+            throw new Error(
+              "Saved source snapshot failed digest verification.",
+            );
+          if (!existing)
+            root.publishFile(
+              name,
+              bytes,
+              true,
+              name === parentContext?.canonical
+                ? BigInt(parentContext.canonicalObservedAtNs)
+                : undefined,
+            );
+        }
+      } finally {
+        root.close();
+      }
+    },
+  };
+}

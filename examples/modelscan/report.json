@@ -1,0 +1,18 @@
+{
+  "summary": {
+    "input_path": ".",
+    "absolute_path": "/example/project",
+    "modelscan_version": "0.8.8"
+  },
+  "issues": [
+    {
+      "description": "Use of unsafe operator 'Lambda' from module 'Keras'",
+      "operator": "Lambda",
+      "module": "Keras",
+      "source": "encoder.keras:config.json",
+      "scanner": "modelscan.scanners.KerasLambdaDetectScan",
+      "severity": "MEDIUM"
+    }
+  ],
+  "errors": []
+}

@@ -1,22 +1,70 @@
 import { describe, expect, test } from "bun:test";
 import {
-  CodexSecurityError,
+  DeduplicationReviewError,
+  OutputDirectoryNotEmptyError,
   OutputInsideProtectedRootError,
   ScanCostLimitExceededError,
   ScanInterruptedError,
+  abortReason,
   errorMessage,
-  safeErrorMessage,
 } from "../src/errors.js";
 
 describe("error messages", () => {
+  test("keeps the caller's cancellation reason and supplies an AbortError if missing", () => {
+    const reason = new Error("Canceled by the caller");
+    expect(abortReason(AbortSignal.abort(reason))).toBe(reason);
+    expect(abortReason(AbortSignal.abort(0))).toBe(0);
+    const fallback = abortReason(AbortSignal.abort(null));
+    expect(fallback).toBeInstanceOf(DOMException);
+    expect(fallback).toMatchObject({
+      name: "AbortError",
+      message: "The operation was aborted.",
+    });
+  });
+
+  test("only recommends archiving where it is supported", () => {
+    const scan = new OutputDirectoryNotEmptyError("/reports");
+    expect(scan.message).toContain(
+      "Scan output directory is not empty: /reports",
+    );
+    expect(scan.message).toContain("--archive-existing");
+    for (const operation of ["policy", "component"] as const) {
+      const error = new OutputDirectoryNotEmptyError("/reports", operation);
+      expect(error.message.toLowerCase()).toContain(
+        `${operation} output directory is not empty: /reports`,
+      );
+      expect(error.message).toContain("new or empty directory");
+      expect(error.message).not.toContain("--archive-existing");
+    }
+  });
+
+  test("identifies both overlapping paths and how to relocate scan state", () => {
+    const error = new OutputInsideProtectedRootError(
+      "/data",
+      "/data/repo",
+      "state",
+    );
+    expect(error.message).toContain("cannot contain");
+    expect(error.message).toMatch(/Resolved path:\s+\/data\n/);
+    expect(error.message).toContain("Protected root: /data/repo");
+    expect(error.message).toContain("CODEX_SECURITY_STATE_DIR");
+    expect(error.message).toContain("stateDirectory");
+  });
+
+  test("identifies a failed review without claiming the findings changed", () => {
+    const error = new DeduplicationReviewError({
+      stage: "screening",
+      model: "synthetic",
+      category: "transport",
+      attempts: 1,
+      reason: "Disconnected",
+    });
+    expect(error.message).toContain("Findings are unchanged");
+    expect(error.message).toContain("Disconnected");
+  });
+
   test("preserves public error names, causes, and recovery details", () => {
     const cause = new Error("synthetic cause");
-    const base = new CodexSecurityError("synthetic failure", { cause });
-    expect(base).toMatchObject({
-      name: "CodexSecurityError",
-      message: "synthetic failure",
-      cause,
-    });
     const output = new OutputInsideProtectedRootError("/scan", "/repository");
     expect(output).toMatchObject({
       name: "OutputInsideProtectedRootError",
@@ -25,6 +73,8 @@ describe("error messages", () => {
       pathKind: "output",
     });
     expect(output.message).toContain("/scan");
+    expect(output.message).toContain("Scan output directory must be outside");
+    expect(output.message).not.toContain("CODEX_SECURITY_STATE_DIR");
     expect(
       new OutputInsideProtectedRootError("/runtime", "/repository", "runtime")
         .pathKind,
@@ -53,57 +103,23 @@ describe("error messages", () => {
       cost,
       scanDir: "/scan",
     });
-    expect(limit.message).toContain("$2.00");
+    expect(limit.message).not.toContain("partial");
     expect(limit.message).toContain("$1.00");
-    expect(limit.message).toContain("/scan");
+    expect(limit.message).toContain("short-context budget baseline $2.00");
+    expect(limit.message).toContain(
+      "legacy estimate, context unknown); scan output directory: /scan",
+    );
+    const partial = new ScanCostLimitExceededError(1, cost, "/scan", false);
+    expect(partial.cost).toBe(cost);
+    expect(partial.message).toContain("partial, total unknown");
+    expect(partial.message).toContain("scan output directory: /scan");
   });
 
-  test("preserves error messages exactly", () => {
-    const message = "request failed: token=SYNTHETIC_TOKEN";
+  test("keeps diagnostic text verbatim from an Error or thrown string", () => {
+    const message =
+      "  token=SYNTHETIC_TOKEN\nAuthorization: Bearer sk-proj-SYNTHETIC_KEY_123 · 雪  ";
     expect(errorMessage(new Error(message))).toBe(message);
     expect(errorMessage(message)).toBe(message);
-  });
-
-  test("formats non-error values without parsing them", () => {
-    expect(errorMessage(42)).toBe("42");
     expect(errorMessage(null)).toBe("null");
-  });
-
-  test("omits credential-bearing messages at output boundaries", () => {
-    for (const message of [
-      "request failed: token=SYNTHETIC_TOKEN",
-      "Authorization: Bearer sk-proj-SYNTHETIC_KEY_123",
-      'upstream failed: {"clientSecret":"correct horse battery staple"}',
-      JSON.stringify(JSON.stringify({ clientSecret: "SYNTHETIC_SECRET" })),
-      "authorizationHeaderValue=SYNTHETIC_SECRET",
-      "api_key_header_value=SYNTHETIC_SECRET",
-      'config["api_key"]="SYNTHETIC_SECRET"',
-      JSON.stringify('config["api_key"]="SYNTHETIC_SECRET"'),
-      encodeURIComponent(JSON.stringify({ api_key: "SYNTHETIC_SECRET" })),
-      "https://example.test/?credentials[access_token]=SYNTHETIC_SECRET",
-      "https://example.test/?user[password]=SYNTHETIC_SECRET",
-      "https://example.test/?config[api_key]=SYNTHETIC_SECRET",
-      "https://example.test/?access%5Fkey=SYNTHETIC_SECRET",
-      "https://example.test/?private%2Dkey=SYNTHETIC_SECRET",
-      "sig_value=SYNTHETIC_SIGNATURE",
-      "sigHeader=SYNTHETIC_SIGNATURE",
-      "proxy https://user:SYNTHETIC_PASSWORD@example.test",
-      "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PRIVATE_KEY",
-      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC_PRIVATE_KEY",
-    ]) {
-      expect(safeErrorMessage(new Error(message))).toBe("[redacted]");
-    }
-    expect(safeErrorMessage("upstream service unavailable")).toBe(
-      "upstream service unavailable",
-    );
-    expect(safeErrorMessage("author=Michael")).toBe("author=Michael");
-    expect(safeErrorMessage("signal=active")).toBe("signal=active");
-    expect(safeErrorMessage("design=complete")).toBe("design=complete");
-    expect(safeErrorMessage('worker 1: rg -n "password" src/login.ts')).toBe(
-      'worker 1: rg -n "password" src/login.ts',
-    );
-    expect(safeErrorMessage("secret".repeat(4_000))).toBe(
-      "secret".repeat(4_000),
-    );
   });
 });

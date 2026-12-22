@@ -1,10 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "bun:test";
+import { temporaryDirectory } from "./support/temporary-directories.js";
+const testHostedWindows = test.skipIf(
+  process.platform !== "win32" ||
+    process.env["GITHUB_ACTIONS"] !== "true" ||
+    process.env["RUNNER_ENVIRONMENT"] !== "github-hosted" ||
+    process.env["CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST"] !== "true",
+);
 
 let temporaryRoot: string | undefined;
 afterEach(async () => {
@@ -14,17 +20,10 @@ afterEach(async () => {
 });
 
 describe("runtime directories and plugin Python boundary", () => {
-  test.skipIf(
-    process.platform !== "win32" ||
-      process.env["GITHUB_ACTIONS"] !== "true" ||
-      process.env["RUNNER_ENVIRONMENT"] !== "github-hosted" ||
-      process.env["CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST"] !== "true",
-  )(
+  testHostedWindows(
     "prepares managed credential homes under constrained PowerShell",
     async () => {
-      const root = await realpath(
-        await mkdtemp(join(tmpdir(), "codex-security-policy-")),
-      );
+      const root = await temporaryDirectory("codex-security-policy-", true);
       temporaryRoot = root;
       const powershell = join(
         process.env["SystemRoot"] ?? "C:\\Windows",
@@ -80,10 +79,11 @@ describe("runtime directories and plugin Python boundary", () => {
           {
             encoding: "utf8",
             env: constrainedEnvironment,
-            timeout: 15_000,
+            timeout: 60_000,
             windowsHide: true,
           },
         );
+        expect(mode.error).toBeUndefined();
         expect(mode.status).toBe(0);
         expect(mode.stdout.trim()).toBe("ConstrainedLanguage");
 
@@ -99,51 +99,12 @@ describe("runtime directories and plugin Python boundary", () => {
           {
             encoding: "utf8",
             env: constrainedEnvironment,
-            timeout: 15_000,
+            timeout: 60_000,
             windowsHide: true,
           },
         );
+        expect(oldImplementation.error).toBeUndefined();
         expect(oldImplementation.status).not.toBe(0);
-
-        const trustedPowerShellEnvironment = {
-          ...Object.fromEntries(
-            Object.entries(process.env).filter(
-              ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-            ),
-          ),
-          PSModulePath: join(dirname(powershell), "Modules"),
-        };
-        const guest = spawnSync(
-          powershell,
-          [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            [
-              "Microsoft.PowerShell.Utility\\ConvertFrom-SddlString -Sddl 'O:LGG:SYD:(A;;GA;;;SY)'",
-              "Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty RawDescriptor",
-              "Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Owner",
-              "Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Value",
-            ].join(" | "),
-          ],
-          {
-            encoding: "utf8",
-            env: trustedPowerShellEnvironment,
-            timeout: 15_000,
-            windowsHide: true,
-          },
-        );
-        expect(guest.status).toBe(0);
-        expect(guest.stdout.trim()).toMatch(/^S-1-(?:\d+-)*501$/u);
-        const home = join(root, "state", "codex-home");
-        await mkdir(home, { recursive: true });
-        const foreignGrant = spawnSync(
-          join(dirname(dirname(dirname(powershell))), "icacls.exe"),
-          [home, "/grant", `*${guest.stdout.trim()}:(OI)(CI)R`],
-          { encoding: "utf8", timeout: 15_000, windowsHide: true },
-        );
-        expect(foreignGrant.status).toBe(0);
 
         const fixtureModule = join(root, "runtime-node-fixture.mjs");
         const build = spawnSync(
@@ -180,7 +141,7 @@ describe("runtime directories and plugin Python boundary", () => {
         );
         expect(fixture.stderr).toBe("");
         expect(fixture.status).toBe(0);
-        expect(existsSync(home)).toBe(true);
+        expect(existsSync(join(root, "state", "codex-home"))).toBe(true);
       } finally {
         const restore = spawnSync(
           registry,

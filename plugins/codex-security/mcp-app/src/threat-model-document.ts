@@ -1,0 +1,68 @@
+import { AsyncLock } from "./async-lock.js";
+import type { ArtifactContext } from "./artifact-context.js";
+import {
+  artifactDestination,
+  readArtifactJsonObject,
+  replaceArtifactText,
+} from "./artifact-io.js";
+import { asRecord } from "./record.js";
+import { renderThreatModel } from "./threat-model-render.js";
+
+const pendingDocuments = new AsyncLock<string>();
+
+/** Materialize a saved model without making its convenience file a checkpoint gate. */
+export async function saveThreatModelDocument(
+  context: ArtifactContext,
+  threatModel: Record<string, unknown> | undefined,
+): Promise<string | undefined> {
+  if (threatModel === undefined || context.pluginRoot === undefined) return;
+  return pendingDocuments.run(
+    () => writeCurrentThreatModelDocument(context),
+    context.root,
+  );
+}
+
+async function writeCurrentThreatModelDocument(
+  context: ArtifactContext,
+): Promise<string | undefined> {
+  try {
+    const source = await readArtifactJsonObject(
+      context,
+      [context.layout === "scan" ? "scan-manifest.json" : "result.json"],
+      "saved threat model",
+    );
+    const document = asRecord(context.layout === "scan" ? source.scan : source);
+    const threatModel = document?.threatModel;
+    if (threatModel === undefined) return;
+    const destination = await artifactDestination(
+      context,
+      ["threatmodel.md"],
+      "threat model document",
+    );
+    const target = asRecord(document?.target);
+    const snapshotDigest =
+      target?.snapshotDigest ??
+      asRecord(context.targetContract?.target)?.requiredSnapshotDigest;
+    const { scope, excludePaths } = context;
+    const includePaths =
+      context.includePaths ?? (scope === undefined ? undefined : [scope]);
+    const markdown = renderThreatModel({
+      threatModel,
+      provenance: {
+        source: context.layout,
+        scanId: context.scanId,
+        target: context.repoRoot,
+        revision: context.targetRevision,
+        snapshotDigest:
+          typeof snapshotDigest === "string" ? snapshotDigest : undefined,
+        status: context.status ?? "running",
+        provisional: context.status !== "complete",
+        scanScope: includePaths && { includePaths, excludePaths },
+      },
+    });
+    await replaceArtifactText(destination, markdown);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `The threat model was saved, but threatmodel.md could not be written: ${reason}`;
+  }
+}
