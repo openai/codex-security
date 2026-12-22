@@ -33,7 +33,7 @@ import {
 import { importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { promises as fs, type PathLike, statSync } from "node:fs";
 import {
   assertConfigOverrides,
   assertFlagPair,
@@ -51,6 +51,7 @@ import {
   copyFile,
   mkdtemp,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
@@ -98,6 +99,26 @@ try {
     "Deep worker runtime settings at the child-process boundary",
     testWorkerRuntimeSettings,
   );
+
+  await test("a resumed worker removes only the inputs it created", async (t) => {
+    const root = await temporaryDirectories.create("worker-inputs-");
+    const scan = await configureScan(root, "snapshot");
+    t.after(replaceEnvironment(scan.ambient));
+    const inputs: PathLike[] = [];
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      if (args[1] === "wx") {
+        inputs.push(args[0]);
+        if (inputs.length === 2)
+          await writeFile(args[0], "another worker", { flag: "wx" });
+      }
+      return open(...args);
+    });
+
+    await assert.rejects(scan.run(true), { code: "EEXIST" });
+    assert.equal(inputs.length, 2);
+    await assert.rejects(readFile(inputs[0]), { code: "ENOENT" });
+    assert.equal(await readFile(inputs[1], "utf8"), "another worker");
+  });
 
   await test("Deep worker runtime settings", async (t) => {
     await check(t, testManagedWorkerApprovals);
