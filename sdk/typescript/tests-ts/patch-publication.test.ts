@@ -77,6 +77,49 @@ test.each([
   },
 );
 
+test.each(["github", "gitlab"])(
+  "a full %s page can prove a match but cannot rule out an open review",
+  async (provider) => {
+    const github = provider === "github";
+    const origin = `https://${provider}.com/example/project`;
+    const url = "https://reviews.example.test/review/1";
+    const review = (commit: string, open: boolean) =>
+      github
+        ? {
+            isCrossRepository: false,
+            headRefOid: commit,
+            url,
+            state: open ? "OPEN" : "CLOSED",
+          }
+        : {
+            source_project_id: 1,
+            target_project_id: 1,
+            sha: commit,
+            web_url: url,
+            state: open ? "opened" : "closed",
+          };
+    const rows = Array.from({ length: 100 }, () => review("previous", false));
+    rows.push(review("different", true));
+    const publisher = resolvePatchReviewPublisher(
+      origin,
+      {},
+      async (_, args) => {
+        expect(args[1]).toBe("list");
+        const index = args.indexOf(github ? "--limit" : "--per-page");
+        const limit = index < 0 ? 30 : Number(args[index + 1]);
+        return JSON.stringify(rows.slice(0, limit));
+      },
+      origin,
+    );
+    const pushBranch = mock(async () => {});
+    const options = { ...request, publisher, pushBranch };
+    await expect(publishPatchReview(options)).rejects.toThrow("page limit");
+    rows[99] = review(request.commit, false);
+    expect(await publishPatchReview(options)).toBe(url);
+    expect(pushBranch).not.toHaveBeenCalled();
+  },
+);
+
 test("stops before pushing or creating when lookup fails", async () => {
   const failure = new Error("Service unavailable");
   const pushBranch = mock(async () => {});

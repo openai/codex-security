@@ -140,6 +140,9 @@ function sameGitLabProject(review: Record<string, unknown>) {
   return valid(source) && valid(target) ? source === target : undefined;
 }
 
+// Request a full API page. Neither CLI's JSON list includes a next-page marker.
+const reviewPageSize = 100;
+
 // A branch name can outlive a review. Recover a lost create response only
 // when the provider confirms that the review contains this exact commit.
 function existingReview(
@@ -196,6 +199,10 @@ function existingReview(
     throw new Error(
       "Incomplete review metadata. Cannot confirm that this branch is safe to push.",
     );
+  if (reviews.length >= reviewPageSize)
+    throw new Error(
+      "Review lookup reached the page limit. Check for open reviews on this branch before publishing manually.",
+    );
   return "";
 }
 
@@ -215,6 +222,8 @@ function createGitHubPatchPublisher(
           branch,
           "--state",
           "all",
+          "--limit",
+          String(reviewPageSize),
           "--json",
           fork
             ? "url,headRefOid,headRepositoryOwner,headRepository,state"
@@ -265,6 +274,8 @@ export function createGitLabPatchPublisher({
           "--all",
           "--source-branch",
           branch,
+          "--per-page",
+          String(reviewPageSize),
           "--output",
           "json",
           "--repo",
