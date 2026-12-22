@@ -24,7 +24,6 @@ import {
 import { classifySeverity } from "../src/classify-severity.js";
 import { Database } from "bun:sqlite";
 import { loadContract } from "../src/contract.js";
-import { workflowDigest } from "../src/finding-workflow.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
 import type { JsonObject } from "../src/config.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
@@ -34,14 +33,12 @@ import {
 } from "../src/publication.js";
 import { publishScanInternal } from "../src/publish.js";
 import * as runtime from "../src/runtime.js";
-import { runWorkbench } from "../src/runtime.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import {
   completeFixtureScans,
   registerFixtureScans,
   copyRegisteredDraft,
 } from "./support/workbench-fixtures.js";
-import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
@@ -51,29 +48,34 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 const destination = { destination: "linear", teamId: "team-example" } as const;
 afterEach(cleanup);
 
-async function writeScanArtifacts(root: string, scanId = "scan_example_001") {
+async function writeRubric(root: string) {
+  const path = join(root, "policy.md");
+  await writeFile(
+    path,
+    "Assign Medium to bounded harm. Exclude administrative records.",
+  );
+  return realpath(path);
+}
+
+async function fixture(
+  scanId = "scan_example_001",
+  sharedEnvironment?: NodeJS.ProcessEnv,
+) {
+  const root = await temporaryDirectory();
   const scanDirectory = join(root, "scan");
   await copyCompletedScanFixture(scanDirectory);
   if (process.platform !== "win32") await chmod(scanDirectory, 0o700);
   const findings = await writePublicationFindings(scanDirectory, scanId, 2);
-  const rubricPath = join(root, "policy.md");
-  await writeFile(
-    rubricPath,
-    "Assign Medium to bounded harm. Exclude administrative records.",
-  );
-  return { root, scanDirectory, rubricPath, findings, scanId };
-}
-
-async function fixture(scanId?: string, sharedEnvironment?: NodeJS.ProcessEnv) {
-  const root = await temporaryDirectory();
-  const artifacts = await writeScanArtifacts(root, scanId);
-  const { scanDirectory, findings } = artifacts;
   const environment: NodeJS.ProcessEnv = sharedEnvironment ?? {
     ...process.env,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
   return {
-    ...artifacts,
+    root,
+    scanDirectory,
+    scanId,
+    findings,
+    rubricPath: await writeRubric(root),
     environment,
     query(sql: string) {
       using database = new Database(
@@ -111,7 +113,7 @@ async function savedFixture() {
   const repository = join(root, "repository");
   const caller = join(root, "caller");
   const scanDirectory = join(root, "scan");
-  for (const directory of [repository, caller, scanDirectory])
+  for (const directory of [repository, caller])
     await mkdir(directory, { mode: 0o700 });
   const environment = {
     PATH: process.env["PATH"],
@@ -122,26 +124,20 @@ async function savedFixture() {
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
   };
-  const workbench = { environment, pluginRoot: PLUGIN_ROOT };
-  const registered = await runWorkbench(
-    workbench,
-    scanRegistrationArguments(repository, scanDirectory),
-  );
-  const scanId = registered["scanId"] as string;
-  const artifacts = await writeScanArtifacts(root, scanId);
-  const path = join(scanDirectory, "scan-manifest.json");
-  const manifest = await readJson<{
-    scan: {
-      artifacts?: unknown;
-      target: { kind: string; revision?: string };
-    };
-  }>(path);
-  delete manifest.scan.artifacts;
-  manifest.scan.target.kind = "directory_snapshot";
-  delete manifest.scan.target.revision;
-  await writeJson(path, manifest);
-  await runWorkbench(workbench, ["complete-scan", "--scan-id", scanId]);
-  return { ...artifacts, environment, repository, caller };
+  const entries = await registerFixtureScans(environment, [
+    { target: repository, scanDir: scanDirectory },
+  ]);
+  const scan = entries[0]!;
+  await copyRegisteredDraft(scan.scanDir, scan.scanId);
+  await completeFixtureScans(environment, entries);
+  return {
+    root,
+    ...scan,
+    rubricPath: await writeRubric(root),
+    environment,
+    repository,
+    caller,
+  };
 }
 
 function assessment(finding: Finding, excluded = false) {
@@ -177,9 +173,8 @@ test("classifies and reads a saved scan with an embedded NUL in its ID", async (
 });
 
 test("latest chooses the newest registered scan in the selected checkout while exact and prefix retain the earlier findings", async () => {
-  const { scanId, scanDirectory, repository, caller, environment, rubricPath } =
-    await savedFixture();
-  const root = await temporaryDirectory();
+  const first = await savedFixture();
+  const { root, repository, caller, environment, rubricPath } = first;
   const entries = await registerFixtureScans(environment, [
     { target: repository, scanDir: join(root, "latest") },
     { target: caller, scanDir: join(root, "foreign") },
@@ -188,29 +183,44 @@ test("latest chooses the newest registered scan in the selected checkout while e
     await copyRegisteredDraft(scanDir, scanId);
   await completeFixtureScans(environment, entries);
   const latest = entries[0]!;
-  for (const [selector, id, dir, cwd] of [
-    [scanId, scanId, scanDirectory, caller],
-    [scanId.slice(0, 8), scanId, scanDirectory, caller],
-    ["latest", latest.scanId, latest.scanDir, repository],
-  ] as const) {
-    const original = await loadContract(dir, { pluginRoot: PLUGIN_ROOT });
-    const result = await classifyScanSeverityInternal(
-      selector,
-      {
-        environment,
-        rubricPath,
-        codex: recordingClassifier().codex,
-      },
-      { currentDirectory: () => cwd },
-    );
-    expect(result.scanId).toBe(id);
+  const options = {
+    environment,
+    rubricPath,
+    codex: recordingClassifier().codex,
+  };
+  async function checkSelection(
+    selector: string,
+    scan: typeof latest,
+    cwd: string,
+  ) {
+    const read = () => loadContract(scan.scanDir, { pluginRoot: PLUGIN_ROOT });
+    const original = await read();
+    const result = await classifyScanSeverityInternal(selector, options, {
+      currentDirectory: () => cwd,
+    });
+    expect(result.scanId).toBe(scan.scanId);
     expect(result.assessments.map((a) => a.findingId)).toEqual(
       original.findings.findings.map((f) => f.findingId),
     );
-    expect(await loadContract(dir, { pluginRoot: PLUGIN_ROOT })).toEqual(
-      original,
-    );
+    expect(await read()).toEqual(original);
+    return result.assessments;
   }
+  await checkSelection(first.scanId, first, caller);
+  await checkSelection(first.scanId.slice(0, 8), first, caller);
+  const saved = await checkSelection("latest", latest, repository);
+  await rm(repository, { recursive: true });
+  const result = await classifyScanSeverityInternal(
+    latest.scanId,
+    { ...options, reprocess: true },
+    { currentDirectory: () => caller },
+  );
+  expect(result.assessments).toEqual(saved);
+  await expect(
+    classifyScanSeverityInternal(latest.scanId, {
+      ...options,
+      expectedScanId: "another-scan",
+    }),
+  ).rejects.toThrow("does not match expectedScanId");
 });
 
 test("saved scan artifacts cannot redirect knowledge-base reads", async () => {
@@ -290,32 +300,6 @@ await classifyScanDirectorySeverity(${JSON.stringify(scanDirectory)}, { environm
   await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-test("resolves latest and permits a missing checkout when assessing a saved scan", async () => {
-  const f = await savedFixture();
-  const options = {
-    environment: f.environment,
-    rubricPath: await realpath(f.rubricPath),
-    codex: recordingClassifier().codex,
-  };
-  const latest = await classifyScanSeverityInternal("latest", options, {
-    currentDirectory: () => f.repository,
-  });
-  expect(latest.scanId).toBe(f.scanId);
-  await rm(f.repository, { recursive: true });
-  const result = await classifyScanSeverityInternal(
-    f.scanId,
-    { ...options, reprocess: true },
-    { currentDirectory: () => f.caller },
-  );
-  expect(result.assessments).toEqual(latest.assessments);
-  await expect(
-    classifyScanSeverityInternal(f.scanId, {
-      ...options,
-      expectedScanId: "another-scan",
-    }),
-  ).rejects.toThrow("does not match expectedScanId");
-});
-
 test("saved severity protects repository and caller tools across concurrent lookups", async () => {
   const results = await Promise.allSettled(
     (["repository", "caller"] as const).map(async (location) => {
@@ -336,7 +320,12 @@ test("saved severity protects repository and caller tools across concurrent look
         { currentDirectory: () => f.caller },
       );
       expect(result.scanId).toBe(f.scanId);
-      expect(result.assessments).toHaveLength(f.findings.length);
+      const { findings } = await readJson<FindingsDocument>(
+        join(f.scanDir, "findings.json"),
+      );
+      expect(result.assessments).toMatchObject([
+        { findingId: findings[0]!.findingId },
+      ]);
       await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
     }),
   );
@@ -489,7 +478,7 @@ test("migration leaves unindexed legacy assessments incomplete until reclassifie
     ...classification,
     classificationRuns: undefined,
     rubricRevision: undefined,
-    rubricSha256: workflowDigest([defaultSeverityRubric]),
+    rubricSha256: sha256(JSON.stringify([defaultSeverityRubric])),
   });
   expect(
     query("SELECT version FROM schema_migrations WHERE version = 43"),
@@ -613,13 +602,13 @@ test("publication accepts in-memory assessments and exact ID selections", async 
     rubricPath,
     codex: classifier(findings[0]!),
   });
-  const prepared = await preparePublication({ classification });
-  expect(prepared.issues).toHaveLength(1);
-  expect(prepared.issues[0]!.priority).toBe(3);
+  expect((await preparePublication({ classification })).issues).toMatchObject([
+    { findingId: findings[0]!.findingId, priority: 3 },
+  ]);
+  const findingId = findings[1]!.findingId;
   expect(
-    (await preparePublication({ findingIds: [findings[1]!.findingId] }))
-      .issues[0]!.priority,
-  ).toBe(2);
+    (await preparePublication({ findingIds: [findingId] })).issues,
+  ).toMatchObject([{ findingId, priority: 2 }]);
   expect((await preparePublication()).issues).toHaveLength(2);
   await expect(
     preparePublication({ findingIds: ["not-in-scan"] }),

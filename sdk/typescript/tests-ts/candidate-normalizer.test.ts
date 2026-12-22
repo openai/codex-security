@@ -62,34 +62,31 @@ function run(
   });
   return invoke(f, inputs, extra, env);
 }
+function normalizeArgs(f: Fixture, inputs: string[]) {
+  return [
+    "normalize-candidates",
+    "--input",
+    ...inputs,
+    "--out",
+    f.output,
+    "--repo-root",
+    f.repo,
+    "--in-scope-files",
+    f.scope,
+  ];
+}
 function invoke(
   f: Fixture,
   inputs: string[],
   extra: string[] = [],
   env = process.env,
 ) {
-  return spawnSync(
-    node,
-    [
-      helper,
-      "normalize-candidates",
-      "--input",
-      ...inputs,
-      "--out",
-      f.output,
-      "--repo-root",
-      f.repo,
-      "--in-scope-files",
-      f.scope,
-      ...extra,
-    ],
-    {
-      encoding: "utf8",
-      env,
-      cwd: f.root,
-      maxBuffer: Infinity,
-    },
-  );
+  return spawnSync(node, [helper, ...normalizeArgs(f, inputs), ...extra], {
+    encoding: "utf8",
+    env,
+    cwd: f.root,
+    maxBuffer: Infinity,
+  });
 }
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));
@@ -139,18 +136,7 @@ require("node:module").syncBuiltinESMExports();
       });
       const result = spawnSync(
         join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-        [
-          "--helper",
-          "normalize-candidates",
-          "--input",
-          ...inputs,
-          "--out",
-          f.output,
-          "--repo-root",
-          f.repo,
-          "--in-scope-files",
-          f.scope,
-        ],
+        ["--helper", ...normalizeArgs(f, inputs)],
         {
           cwd: f.root,
           env: { ...process.env, CODEX_MCP_NODE_PATH: node },
@@ -639,8 +625,8 @@ require("node:module").syncBuiltinESMExports();
 
   test("accepts documented options, multiple inputs, home expansion, and literal dash output", () => {
     const f = fixture();
-    expect(run(f, [[candidate()]])).toMatchObject({ status: 0 });
-    const input = join(f.root, "candidates-0.jsonl");
+    const input = join(f.root, "input.jsonl");
+    write(input, JSON.stringify(candidate()));
     const result = spawnSync(
       node,
       [
@@ -669,12 +655,13 @@ require("node:module").syncBuiltinESMExports();
         encoding: "utf8",
       });
     expect(cli("--help")).toMatchObject({ status: 0 });
-    for (const args of [
-      [],
+    expect(cli().status).toBe(2);
+    for (const extra of [
       ["--input"],
       ["--unknown", input],
       ["--allow-missing-in-scope=true"],
     ])
-      expect(cli(...args)).toMatchObject({ status: 2 });
+      expect(invoke(f, [input], extra).status).toBe(2);
+    expect(existsSync(f.output)).toBe(false);
   });
 });

@@ -251,7 +251,7 @@ describe("finding catalogue", () => {
             occurrenceCount: 3,
             earlierDescriptions: [{ title: "Earlier" }],
           },
-          expect.objectContaining({ occurrenceId: "unrelated" }),
+          expect.objectContaining({ occurrenceId: "unrelated", issueId: "d" }),
         ]);
         expect(prompt).not.toContain("PRIVATE");
         return evidenceResponse(["latest"], ["new"]);
