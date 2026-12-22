@@ -32,32 +32,6 @@ const fork = event("session_meta", {
 const task = (turn_id: string, type = "task_started", time = start) =>
   event("event_msg", { type, turn_id }, time);
 
-test("replayed receipts leave later counter-only turns unchanged", async () => {
-  async function* events(replay: boolean) {
-    yield Buffer.from(meta);
-    yield Buffer.from(task("A"));
-    yield Buffer.from(counter(usage(10, 3, 0)));
-    yield Buffer.from(receipt("A"));
-    yield Buffer.from(task("A", "task_complete"));
-    yield Buffer.from(task("B"));
-    if (replay) yield Buffer.from(receipt("A"));
-    yield Buffer.from(
-      counter({ ...usage(40, 3, 0), output_tokens: 4, total_tokens: 44 }),
-    );
-    yield Buffer.from(task("B", "task_complete"));
-  }
-  const options = {
-    threadId: owner,
-    startedAt: timestamp(start),
-    isScanOwner: true,
-    resumeOwner: false,
-  };
-  const baseline = await readRolloutUsage(events(false), options);
-  assert.equal(baseline.tokens.totalTokens, 44);
-  assert.equal(baseline.warnings.size, 0);
-  assert.deepEqual(await readRolloutUsage(events(true), options), baseline);
-});
-
 function usage(
   input_tokens: number,
   cached_input_tokens?: number,
@@ -227,6 +201,19 @@ test("rollout ownership, response receipts and late legacy classifications match
   // The same counter can accompany a known response replay on restart.
   const original = receipt("one", { usage: first });
   const replay = [original, freshCounter(first)];
+  // A replay from another turn cannot suppress a fresh counter of equal size.
+  await check(
+    [meta, ...turn("one", [original]), ...turn("two", replay)],
+    tokens(20, 4, 24, 6, 4),
+  );
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(first), original]),
+      ...turn("two", [original, counter(second)]),
+    ],
+    tokens(40, 4, 44, 8, 7),
+  );
   for (const events of [replay, replay.toReversed()]) {
     await check(
       [meta, task("one"), original, ...turn("one", events)],
@@ -426,28 +413,20 @@ test("rollout ownership, response receipts and late legacy classifications match
     ["token_record_invalid"],
     { rates: { codex: limit } },
   );
-  for (const [first, second, expected] of [
-    [false, false, unreported(tokens(20, 2, 22, 2, 4))],
-    [false, true, unreported(tokens(20, 4, 24, 5, 4))],
-    [true, false, unreported(tokens(20, 2, 22, 3))],
-    [true, true, tokens(20, 4, 24, 6)],
-  ] as const) {
-    await check(
-      [
-        meta,
-        task("one"),
-        counter(usage(10)),
-        ...(first ? [receipt("one")] : []),
-        task("two"),
+  // The saved cache-refinement cases receive the correction before the
+  // second receipt. A later correction must not revise the first turn.
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(usage(10))]),
+      ...turn("two", [
+        receipt("two"),
         counter(usage(10, 2, 4)),
-        ...(second ? [receipt("two")] : []),
         counter(usage(20, 2, 4)),
-        task("one", "task_complete"),
-        task("two", "task_complete"),
-      ],
-      expected,
-    );
-  }
+      ]),
+    ],
+    unreported(tokens(20, 4, 24, 3)),
+  );
 });
 
 test("finalization ranks token corrections, coverage, allowances and stored costs independently", () => {
@@ -484,63 +463,6 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     warnings: ["rollout_unavailable"],
     completion: { finalized: false },
   };
-  const cases = [
-    // A stopped scan can have both an older price and a new SDK receipt.
-    [
-      stored,
-      { cost: { ...cost, outputTokens: 10 }, usage: old },
-      { usage: current },
-    ],
-    [
-      { cost },
-      { cost: { ...cost, outputTokens: 10 }, usage: partial },
-      { usage: { coverage: "unavailable" } },
-    ],
-    [
-      { ...stored, usage: current },
-      { usage: { ...old, observedAt: after }, cost },
-      { usage: { ...old, tokensUpdatedAt: undefined } },
-    ],
-    [stored, { usage: current }],
-    [{ ...stored, usage: current }, { usage: { ...old, observedAt: after } }],
-    [
-      stored,
-      {
-        usage: {
-          ...current,
-          coverageScope: ["owner"],
-          inputTokens: 8,
-          totalTokens: 10,
-        },
-      },
-    ],
-    [{ ...stored, usage: partial }, { usage: current }],
-    [{ usage: { ...partial, coverageScope: null } }, { usage: current }],
-    [
-      { usage: current },
-      { usage: { ...old, observedAt: after, tokensObservedAt: before } },
-    ],
-    [
-      { ...stored, usage: current, costObservedAt: null },
-      { usage: { ...old, cacheWriteInputTokensReported: false } },
-    ],
-    [
-      { ...stored, usage: current },
-      {
-        usage: { ...current, warnings: ["cost_estimate_covers_earlier_usage"] },
-      },
-    ],
-    [
-      { usage: { coverage: "unavailable" }, cost },
-      {
-        usage: {
-          ...current,
-          cacheWriteInputTokens: 0,
-          cacheWriteInputTokensReported: false,
-        },
-      },
-    ],
-  ];
   const earlier = old.observedAt;
   const price = structuredClone(cost);
   const { byRole, coverageScope, ...measured } = structuredClone(current);
@@ -559,8 +481,22 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     warnings: ["rollout_unavailable"],
     completion: { finalized: false },
   };
-  const expected = [
+
+  function check(
+    expected: object,
+    ...readings: Parameters<typeof mergeScanUsageFields>
+  ) {
+    assert.deepEqual(mergeScanUsageFields(...readings), expected);
+  }
+
+  // A stopped scan can have both an older price and a new SDK receipt.
+  check(
     complete,
+    stored,
+    { usage: current },
+    { cost: { ...cost, outputTokens: 10 }, usage: old },
+  );
+  check(
     {
       usage: {
         ...structuredClone(partial),
@@ -569,9 +505,23 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       cost: { ...price, outputTokens: 10 },
       costObservedAt: earlier,
     },
+    { cost },
+    { usage: { coverage: "unavailable" } },
+    { cost: { ...cost, outputTokens: 10 }, usage: partial },
+  );
+  check(
     { usage: corrected, cost: price, costObservedAt: after },
-    complete,
+    { ...stored, usage: current },
+    { usage: { ...old, tokensUpdatedAt: undefined } },
+    { usage: { ...old, observedAt: after }, cost },
+  );
+  check(complete, stored, { usage: current });
+  check(
     { ...complete, usage: corrected },
+    { ...stored, usage: current },
+    { usage: { ...old, observedAt: after } },
+  );
+  check(
     {
       ...complete,
       usage: {
@@ -587,11 +537,48 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
         ],
       },
     },
-    complete,
+    stored,
+    {
+      usage: {
+        ...current,
+        coverageScope: ["owner"],
+        inputTokens: 8,
+        totalTokens: 10,
+      },
+    },
+  );
+  check(complete, { ...stored, usage: partial }, { usage: current });
+  check(
     { usage: { ...unavailable, byRole: latest.byRole } },
+    { usage: { ...partial, coverageScope: null } },
+    { usage: current },
+  );
+  // When the update times tie, a later coverage check must not redate stale tokens.
+  check(
     { usage: corrected },
+    { usage: current },
+    {
+      usage: {
+        ...old,
+        tokensUpdatedAt: current.tokensUpdatedAt,
+        observedAt: after,
+        tokensObservedAt: before,
+      },
+    },
+  );
+  check(
     { usage: latest, cost: price },
+    { ...stored, usage: current, costObservedAt: null },
+    { usage: { ...old, cacheWriteInputTokensReported: false } },
+  );
+  check(
     complete,
+    { ...stored, usage: current },
+    {
+      usage: { ...current, warnings: ["cost_estimate_covers_earlier_usage"] },
+    },
+  );
+  check(
     {
       usage: {
         ...latest,
@@ -601,14 +588,14 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       },
       cost: price,
     },
-  ];
-  assert.deepEqual(
-    cases.map(([stored, observed, last]) =>
-      last
-        ? mergeScanUsageFields(stored, last, observed)
-        : mergeScanUsageFields(stored, observed),
-    ),
-    expected,
+    { usage: { coverage: "unavailable" }, cost },
+    {
+      usage: {
+        ...current,
+        cacheWriteInputTokens: 0,
+        cacheWriteInputTokensReported: false,
+      },
+    },
   );
 });
 

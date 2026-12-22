@@ -4,9 +4,15 @@ import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { writeJson, writeJsonLine } from "./support/json.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
-import { open, openRaw } from "./workbench-database-fixture.ts";
+import {
+  applyMigrations,
+  open,
+  openRaw,
+} from "./workbench-database-fixture.ts";
 
 const { collectScanUsage } = await importSource("src/workbench/scan-usage.ts");
 const { stateDatabase, rolloutLines } = await importSource(
@@ -23,27 +29,29 @@ const tokens = {
   cache_write_tokens: 1,
 };
 
-const writeReceipt = (
+function writeReceipt(
   receipts: string,
-  usage: object,
-  attemptId = "attempt",
-  observedAt = end,
-) =>
-  writeFile(
-    join(receipts, attemptId + ".json"),
-    JSON.stringify({
-      scanId: id,
-      kind: "discovery",
-      schemaVersion: 1,
-      attemptId,
-      threadId: "child",
-      source: "codex_sdk",
-      usageScope: "thread_cumulative",
-      startedAt: begin,
-      observedAt,
-      usage,
-    }),
-  );
+  usage: object | null,
+  {
+    attemptId = "attempt",
+    observedAt = end,
+    kind = "discovery",
+    threadId = "child",
+  } = {},
+) {
+  return writeJson(join(receipts, attemptId + ".json"), {
+    scanId: id,
+    kind,
+    schemaVersion: 1,
+    attemptId,
+    threadId,
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    startedAt: begin,
+    observedAt,
+    usage,
+  });
+}
 
 test("attempt names do not decide between partial worker cache counts", async (t) => {
   const { usageReceipts } = await importSource(
@@ -67,8 +75,7 @@ test("attempt names do not decide between partial worker cache counts", async (t
           cache_write_tokens: i === 0 ? 2 : 0,
           cache_write_input_tokens_reported: false,
         },
-        names[i],
-        `2026-05-01T00:00:01.${i}Z`,
+        { attemptId: names[i], observedAt: `2026-05-01T00:00:01.${i}Z` },
       );
     const { receipts } = usageReceipts(
       state,
@@ -201,11 +208,16 @@ test(
     VALUES (?, 'w', 'deep','complete','reporting','/synthetic','r','.','/scan',?,'t','t','owner',?)
   `,
     ).run(id, begin, begin);
-    const graph = openRaw(t, join(state, "state_10.sqlite"));
-    graph.exec(`
-    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
-    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
-  `);
+    const { graph, rollout } = indexedSessions(
+      t,
+      state,
+      join(state, "state_10.sqlite"),
+      begin,
+      {
+        primary: { used_percent: 15, window_minutes: 60, resets_at: 100 },
+        plan_type: "private content",
+      },
+    );
     await writeFile(join(state, "state_9.sqlite"), "");
     const env = {
       CODEX_SECURITY_STATE_DIR: state,
@@ -226,52 +238,13 @@ test(
       assert.deepEqual(result, expected);
       assert.ok(!JSON.stringify(result).includes("private content"));
     }
-    async function session(
-      name: string,
-      parent?: string,
-      cwd?: string,
-      time = begin,
-    ) {
-      const path = join(state, name + ".jsonl");
-      const event = (type: string, payload: Record<string, unknown>) =>
-        JSON.stringify({
-          type,
-          timestamp: time,
-          payload: { ...payload, content: "private content" },
-        }) + "\n";
-      const body =
-        event("session_meta", {
-          id: name,
-          parent_thread_id: parent,
-          timestamp: time,
-        }) +
-        event("event_msg", { type: "task_started", turn_id: "turn" }) +
-        event("event_msg", {
-          type: "token_count",
-          info: { total_token_usage: tokens },
-          rate_limits: {
-            primary: { used_percent: 15, window_minutes: 60, resets_at: 100 },
-            plan_type: "private content",
-          },
-        }) +
-        event("event_msg", { type: "task_complete", turn_id: "turn" });
-      await writeFile(path, body);
-      graph
-        .prepare("INSERT INTO threads VALUES (?, ?, ?, ?)")
-        .run(name, path, cwd ?? null, Math.floor(Date.parse(time) / 1000));
-      if (parent)
-        graph
-          .prepare("INSERT INTO thread_spawn_edges VALUES (?, ?)")
-          .run(parent, name);
-      return { path, body };
-    }
-    await session("owner");
-    await session("validation", undefined, undefined, end);
-    await session("child", "owner");
+    await rollout("owner", 5);
+    await rollout("validation", 5, { at: end });
+    await rollout("child", 5, { parent: "owner" });
     const cwd = "/scan/artifacts/deep_discovery";
-    const { path, body } = await session("comparison", undefined, cwd);
+    const { path, body } = await rollout("comparison", 5, { cwd });
     const earlier = "2026-05-01T00:00:00.099999Z";
-    await session("outside", undefined, cwd, earlier);
+    await rollout("outside", 5, { cwd, at: earlier });
     await compare(completeRollout);
     // Live reads include validation after completion, retries do not.
     assert.equal((await collect(begin)).totalTokens, 15);
@@ -310,13 +283,7 @@ test(
     const parent = dirname(receipts);
     await mkdir(dirname(parent), { recursive: true });
     await symlink(join(state, "missing"), parent, "dir");
-    const gap = await collectScanUsage(
-      db,
-      state,
-      request,
-      env,
-      BigInt(Date.parse(end)) * 1000n,
-    );
+    const gap = await collect();
     assert.equal(gap.coverage, "partial");
     assert.equal(gap.missingThreadCount, 1);
     assert.deepEqual(gap.coverageScope, [
@@ -328,12 +295,7 @@ test(
     const receipt = (usage: typeof tokens) => writeReceipt(receipts, usage);
     // Three other threads contribute five tokens each. Overflow can occur
     // within the worker subtotal or only after adding the parent threads.
-    const largeReceipt = (total_tokens: number) =>
-      receipt({
-        ...tokens,
-        input_tokens: total_tokens - tokens.output_tokens,
-        total_tokens,
-      });
+    const largeReceipt = (total: number) => receipt(counts(total));
     await largeReceipt(Number.MAX_SAFE_INTEGER - 15);
     assert.equal((await collect()).totalTokens, Number.MAX_SAFE_INTEGER);
     for (const remaining of [14, 0]) {
@@ -441,15 +403,6 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   }
 });
 
-function useStateIndex(t: TestContext, path: string) {
-  const previous = process.env.CODEX_STATE_DB;
-  process.env.CODEX_STATE_DB = path;
-  t.after(() => {
-    if (previous === undefined) delete process.env.CODEX_STATE_DB;
-    else process.env.CODEX_STATE_DB = previous;
-  });
-}
-
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -471,7 +424,7 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
     "src/workbench/usage-completion.ts",
   );
   const path = join(state, "state.sqlite");
-  useStateIndex(t, path);
+  t.after(replaceEnvironment({ CODEX_STATE_DB: path }));
   const finalize = (changes = {}) =>
     finalizeScanUsage(db, state, { ...turn, scanId, ...changes });
   const saved = () =>
@@ -573,7 +526,6 @@ async function sessionUsage(
   const state = await dirs.create("session-usage-");
   const db = openRaw(t, join(state, "workbench.sqlite3"));
   db.exec(`PRAGMA encoding = '${encoding}'`);
-  const { applyMigrations } = await import("./workbench-database-fixture.ts");
   applyMigrations(db);
   db.exec(
     "INSERT INTO workspaces (id, created_at, updated_at) VALUES ('w','t','t')",
@@ -602,22 +554,11 @@ async function sessionUsage(
     total: number | null,
     attempt = 1,
   ) {
-    const attemptId = "session-" + attempt;
-    return writeFile(
-      join(receipts, attemptId + ".json"),
-      JSON.stringify({
-        scanId: id,
-        kind,
-        schemaVersion: 1,
-        attemptId,
-        threadId,
-        source: "codex_sdk",
-        usageScope: "thread_cumulative",
-        startedAt: begin,
-        observedAt: end,
-        usage: total === null ? null : counts(total),
-      }),
-    );
+    return writeReceipt(receipts, total === null ? null : counts(total), {
+      kind,
+      threadId,
+      attemptId: "session-" + attempt,
+    });
   }
   return { db, state, index, collect, receipt, cleanup: () => dirs.cleanup() };
 }
@@ -641,17 +582,23 @@ test("saved session threads use the SQLite filename encoding", async (t) => {
   }
 });
 
-function indexedSessions(
-  t: TestContext,
-  state: string,
-  index: string,
-  defaultTime = begin,
-) {
+function openSessionIndex(t: TestContext, index: string) {
   const graph = openRaw(t, index);
   graph.exec(`
     CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
     CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
   `);
+  return graph;
+}
+
+function indexedSessions(
+  t: TestContext,
+  state: string,
+  index: string,
+  defaultTime = begin,
+  rateLimits?: object,
+) {
+  const graph = openSessionIndex(t, index);
   async function rollout(
     thread: string,
     total: number,
@@ -663,21 +610,25 @@ function indexedSessions(
   ) {
     const path = join(state, thread + ".jsonl");
     const event = (type: string, payload: object) =>
-      JSON.stringify({ type, timestamp: at, payload }) + "\n";
-    await writeFile(
-      path,
+      JSON.stringify({
+        type,
+        timestamp: at,
+        payload: { ...payload, content: "private content" },
+      }) + "\n";
+    const body =
       event("session_meta", {
         id: thread,
         parent_thread_id: parent,
         timestamp: at,
       }) +
-        event("event_msg", { type: "task_started", turn_id: "turn" }) +
-        event("event_msg", {
-          type: "token_count",
-          info: { total_token_usage: counts(total) },
-        }) +
-        event("event_msg", { type: "task_complete", turn_id: "turn" }),
-    );
+      event("event_msg", { type: "task_started", turn_id: "turn" }) +
+      event("event_msg", {
+        type: "token_count",
+        info: { total_token_usage: counts(total) },
+        rate_limits: rateLimits,
+      }) +
+      event("event_msg", { type: "task_complete", turn_id: "turn" });
+    await writeFile(path, body);
     graph
       .prepare("INSERT INTO threads VALUES (?,?,?,?)")
       .run(thread, path, cwd ?? null, Math.floor(Date.parse(at) / 1000));
@@ -685,6 +636,7 @@ function indexedSessions(
       graph
         .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
         .run(parent, thread);
+    return { path, body };
   }
   return { graph, rollout };
 }
@@ -790,11 +742,11 @@ test("SARIF-only usage does not require a worker directory index", async (t) => 
   assert.equal(usage.totalTokens, 10);
 });
 
-for (const [name, leadSources, phase, total, count] of [
-  ["Standard", undefined, "threat_model", 10, 1],
-  ["SARIF", ["input.sarif"], "discovery", 50, 2],
-  ["Dependencies", ["dependencies"], "threat_model", 105, 5],
-  ["Mixed", ["input.sarif", "dependencies"], "threat_model", 105, 5],
+for (const [name, leadSources, phase, validationThreadId, total, count] of [
+  ["Standard", undefined, "threat_model", undefined, 10, 1],
+  ["SARIF", ["input.sarif"], "discovery", undefined, 50, 2],
+  ["Dependencies", ["dependencies"], "threat_model", "current", 105, 5],
+  ["Mixed", ["input.sarif", "dependencies"], "threat_model", "current", 105, 5],
 ] as const) {
   test(`${name} scan starts in the right phase and counts its own review attempts`, async (t) => {
     const {
@@ -822,8 +774,8 @@ for (const [name, leadSources, phase, total, count] of [
     await command("set-scan-thread", owner);
     const dirs = createTemporaryDirectories(true);
     const index = join(await dirs.create("lead-usage-"), "state.sqlite");
-    useStateIndex(t, index);
-    const { rollout } = indexedSessions(
+    t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
+    const { graph, rollout } = indexedSessions(
       t,
       state,
       index,
@@ -833,40 +785,36 @@ for (const [name, leadSources, phase, total, count] of [
     const review = join(state, "lead-review-" + scanId);
     await rollout("scan-parent", 10);
     await rollout("first", 20, { cwd: review });
-    await rollout("current", 30, { cwd: review });
+    await rollout("current", 30);
     await rollout("validation", 40, { cwd: join(scanDir, "artifacts") });
     await rollout("other-scan", 100, { cwd: join(state, "lead-review-other") });
     await rollout("child", 5, { parent: "first" });
-    const independentReview = leadSources?.some(
-      (source) => source === "dependencies",
-    );
-    if (independentReview) {
+    // An explicit thread can be known before its working directory is indexed.
+    if (validationThreadId) {
       const partial = await command("read-scan-usage", {
         ...owner,
-        validationThreadId: ["unindexed", "current"],
+        validationThreadId: ["unindexed", validationThreadId],
       });
       assert.equal(partial.coverage, "partial");
       assert.ok(partial.coverageScope.includes("thread:unindexed"));
+      assert.equal(partial.totalTokens, total);
+      graph
+        .prepare("UPDATE threads SET cwd=? WHERE id=?")
+        .run(review, validationThreadId);
     }
     const live = await command("read-scan-usage", {
       ...owner,
-      validationThreadId: independentReview ? "current" : undefined,
+      validationThreadId,
     });
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({ findings: [] }),
-    );
-    await writeFile(
-      join(scanDir, "scan-manifest.json"),
-      JSON.stringify({
-        scan: {
-          target: { kind: contract.target.allowedKinds[0] },
-          mode: "scoped_path",
-          scope: { includePaths: ["fixture.py"], excludePaths: [] },
-          reviewState: { surfaces: [], deferred: [] },
-        },
-      }),
-    );
+    await writeJson(join(scanDir, "findings.json"), { findings: [] });
+    await writeJson(join(scanDir, "scan-manifest.json"), {
+      scan: {
+        target: { kind: contract.target.allowedKinds[0] },
+        mode: "scoped_path",
+        scope: { includePaths: ["fixture.py"], excludePaths: [] },
+        reviewState: { surfaces: [], deferred: [] },
+      },
+    });
     const { scan } = await command("complete-scan", {
       scanId,
       costJson: JSON.stringify({ usage: live }),
@@ -977,12 +925,8 @@ test("worker directory matching follows Windows case and separator rules only on
   const dirs = createTemporaryDirectories(true);
   const state = await dirs.create("worker-cwd-");
   const graph = join(state, "state.sqlite");
-  const db = openRaw(t, graph);
+  const db = openSessionIndex(t, graph);
   t.after(() => dirs.cleanup());
-  db.exec(`
-    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
-    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
-  `);
   const cwd = "C:\\Project\\worker";
   const variants = [
     cwd,
@@ -993,13 +937,10 @@ test("worker directory matching follows Windows case and separator rules only on
   for (const [i, path] of variants.entries()) {
     const id = String(i);
     const file = join(state, id + ".jsonl");
-    await writeFile(
-      file,
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id, timestamp: begin },
-      }) + "\n",
-    );
+    await writeJsonLine(file, {
+      type: "session_meta",
+      payload: { id, timestamp: begin },
+    });
     db.prepare("INSERT INTO threads VALUES (?,?,?,?)").run(
       id,
       file,
