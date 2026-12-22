@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type * as CodexSession from "../../../plugins/codex-security/scripts/codex_session.mjs";
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -247,7 +248,11 @@ import {
   scanMetadataSchema,
   type ScanMetadata,
 } from "./workflow-receipts.js";
-import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
+import {
+  FindingWorkflow,
+  workflowDigest,
+  scanRequestDigest,
+} from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
@@ -965,29 +970,12 @@ export class CodexSecurity {
         leadsSha256: local.leads.recipe.leadsSha256,
         dependencySources: local.leads.preview.dependencySources,
       }),
-      target: options.target ?? "repository",
-      mode: options.mode ?? DEFAULT_SCAN_MODE,
-      workflowId: undefined,
-      severityRubric: undefined,
-      rubricPath: undefined,
-      signal: undefined,
-      auth: undefined,
-      archiveExisting: undefined,
     };
-    const { pythonPath, ...config } = this.config;
-    // Existing immutable bindings still require the exact original request.
-    const previous =
-      pythonPath === undefined
-        ? undefined
-        : (await workflow.get())?.scanRequestDigest;
-    const state = await workflow.bind({
-      repositoryPath: local.repository,
-      scanRequestDigest:
-        previous &&
-        previous === workflowDigest({ config: this.config, options: request })
-          ? previous
-          : workflowDigest({ config, options: request }),
-    });
+    const state = await workflow.bindScan(
+      local.repository,
+      this.config,
+      request,
+    );
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
     await this.#operationTelemetry?.activatePersistence(toolRoots);
     if (state.scanId && state.scanDir) {
@@ -998,21 +986,16 @@ export class CodexSecurity {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
         // Sealing can finish before the workflow has bound an artifact digest.
         // Authenticate recovery against the seal of the original registered scan.
-        if (typeof scan["sealManifestDigest"] === "string")
-          expectedManifestDigest = scan["sealManifestDigest"];
+        expectedManifestDigest = scan.sealManifestDigest ?? undefined;
         notifyScanLifecycle(options, scan, true);
-        const { progress, continuationThreadId } = scan;
-        completed = isRecord(progress) && progress["status"] === "complete";
+        completed = scan.progress?.status === "complete";
         if (completed)
           metadata ??= {
-            threadId:
-              typeof continuationThreadId === "string"
-                ? continuationThreadId
-                : "",
+            threadId: scan.continuationThreadId ?? "",
             turnResult: { status: "completed" },
             requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
-        else local.retryRecipe = isRecord(recipe) ? recipe : {};
+        else local.retryRecipe = recipe ?? {};
       }
       if (completed) {
         const contract = await loadContract(state.scanDir, {
@@ -2642,7 +2625,7 @@ export class CodexSecurity {
             );
       if (customDiscovery !== undefined)
         session.sessionConfig = await customValidationConfig(
-          resolveCodexProfile(session.sessionConfig),
+          session.sessionConfig,
           runtime.plugin.installedRoot,
         );
       const skillPath = join(shellPluginRoot, "skills", skillName, "SKILL.md");
@@ -2970,6 +2953,8 @@ export class CodexSecurity {
       checkOpen();
       const recipe = {
         ...scanRecipe(expectation, options, scanKnowledge),
+        scanRequestDigest: scanRequestDigest(this.config, options, repo),
+        scanRequestMaxCostUsd: options.maxCostUsd,
         config: recipeConfig,
         ...(deepScanConfiguration && {
           deepScan: deepScanConfiguration.settings,
@@ -6604,18 +6589,13 @@ async function readCodexTurn(options: {
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
-}): Promise<{
-  threadId: string | null;
-  status: "in_progress" | "completed";
-  finalResponse: string;
-  usage: unknown;
-  lastStreamError: string | null;
-}> {
-  const { readCodexSessionTurn, isPolicyRefusal } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+}) {
+  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
+    await import(
+      pathToFileURL(
+        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+      ).href
+    );
   async function* transportEvents() {
     try {
       yield* options.events;

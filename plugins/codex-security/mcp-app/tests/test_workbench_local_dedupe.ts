@@ -426,7 +426,10 @@ test("a changed document rejects an in-flight embedding and retains the previous
 
 test("vectors preserve boolean and integer components and support the smallest and largest finite norms", async (t) => {
   const { database, prepare, embed } = await fixture(t);
-  const first = prepared(prepare([finding("one")]));
+  const first = prepared(prepare([finding("one"), finding("two")]));
+  const { findPotentialDuplicates } = (await importSource(
+    "src/workbench/duplicates.ts",
+  )) as typeof import("../src/workbench/duplicates.ts");
   const saved = entry(first, "one");
   for (const [vector, stored] of [
     [[true, 9007199254740993n], "[true,9007199254740993]"],
@@ -438,7 +441,12 @@ test("vectors preserve boolean and integer components and support the smallest a
     ],
   ] as const) {
     assert.deepEqual(
-      embed([{ ...saved, embedding: { model: "synthetic", vector } }]),
+      embed(
+        [saved, entry(first, "two")].map((row) => ({
+          ...row,
+          embedding: { model: "synthetic", vector },
+        })),
+      ),
       {},
     );
     assert.equal(
@@ -447,6 +455,14 @@ test("vectors preserve boolean and integer components and support the smallest a
         .get()!.vector_json,
       stored,
     );
+    const result = findPotentialDuplicates(
+      database,
+      "one",
+      undefined,
+      first.cacheKeys,
+    );
+    assert.ok("potentialDuplicates" in result);
+    assert.deepEqual(result.potentialDuplicates, [finding("two")]);
   }
   const before = snapshot(database);
   assert.throws(

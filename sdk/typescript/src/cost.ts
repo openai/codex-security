@@ -1,5 +1,5 @@
 import { isSafeNonNegativeInteger } from "./value.js";
-import { type JsonObject } from "./config.js";
+import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -26,9 +26,9 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { type ScanActivity } from "./scan-activity.js";
+import type { ScanActivity } from "./scan-activity.js";
 import { isScanArtifactDirectory } from "./scan-sessions.js";
-import { type ScanProgress } from "./worker-progress.js";
+import type { ScanProgress } from "./worker-progress.js";
 import {
   type MarkerPosition,
   type ProgressItem,
@@ -62,9 +62,9 @@ import {
   progressItemKey,
   progressItemKeys,
 } from "./session-usage.js";
-export {
-  type ScanAccountRateLimitWindow,
-  type ScanAccountRateLimit,
+export type {
+  ScanAccountRateLimitWindow,
+  ScanAccountRateLimit,
 } from "./session-usage.js";
 
 export {

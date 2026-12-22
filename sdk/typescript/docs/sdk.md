@@ -981,8 +981,8 @@ preview changes, show the new preview for review.
 
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Local imports support
-custom provider names and Tenable. Cloud eligibility depends on the provider
-contract and selected destination.
+custom provider names.
+Cloud eligibility depends on the provider contract and selected destination.
 
 To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the
@@ -1035,6 +1035,12 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For Tenable files, set `sourceRepositoryUrl` to the independently verified
+clone URL. When calling `prepareNormalizedExternalPublication()` for Tenable,
+pass that URL in `options.sourceRepositoryUrl` or in the third argument's
+`sourceRepositories`. The SDK checks the report and each finding against
+that URL. Stored findings reuse the repository verified during local import.
+
 For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
 when mapping a report to a custom Git server. If the hosting service is unknown,
 `/team/project` and `/team/project.git` can identify different repositories.
@@ -1042,6 +1048,9 @@ For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
 when preparing a file or normalized report. This lets the reader and checkout
 use the same rules for SSH remotes and the `.git` suffix. The standalone
 `readTenableFindings()` reader accepts this list as its third argument.
+Its optional fourth argument selects the validation target, `"local"` by
+default. Pass `"cloud"` to apply Cloud limits and report excluded rows
+before publication.
 
 #### Collect and normalize scanner evidence
 
