@@ -454,22 +454,15 @@ function wheel(version: string, root = "") {
   return python("flask-cors", version, dir);
 }
 
-function zippedWheel(version: string, root = "") {
-  const path = `${root}/dist/parser-${version}-py3-none-any.whl`;
-  const fullPath = `${path}!/parser-${version}.dist-info/METADATA`;
-  return {
-    name: "parser",
-    version,
-    type: "python",
-    locations: [{ ...file(path), fullPath }],
+function archivedWheel(bundle?: string) {
+  return (version: string, root = "") => {
+    const wheel = `dist/parser-${version}-py3-none-any.whl`;
+    const path = `${root}/${bundle ?? wheel}`;
+    const archive = bundle ? path + "!/" + wheel : path;
+    const fullPath = `${archive}!/parser-${version}.dist-info/METADATA`;
+    const locations = [{ ...file(path), fullPath }];
+    return { name: "parser", version, type: "python", locations };
   };
-}
-
-function bundledWheel(version: string, root = "") {
-  const wheel = zippedWheel(version);
-  const path = root + "/bundle.zip";
-  const fullPath = path + "!" + wheel.locations[0]!.fullPath;
-  return { ...wheel, locations: [{ ...file(path), fullPath }] };
 }
 
 function gem(version: string, root = "") {
@@ -487,8 +480,8 @@ const upgrades = [
   [installedJar, "2.9.7", "2.9.10"],
   [memberJar, "4.1.42.Final", "4.1.86.Final"],
   [wheel, "3.0.8", "3.0.9"],
-  [zippedWheel, "1.0.0", "1.0.1"],
-  [bundledWheel, "1.0.0", "1.0.1"],
+  [archivedWheel(), "1.0.0", "1.0.1"],
+  [archivedWheel("bundle.zip"), "1.0.0", "1.0.1"],
   [gem, "1.13.6", "1.13.9"],
 ] as const;
 

@@ -37,15 +37,54 @@ function parseSource(source: unknown) {
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
-  const prefix = windows ? checkout.toLowerCase() : checkout;
-  function unroot(path: string) {
-    // Fold only a Windows root. Preserve the spelling of the file and members.
-    const start = path.slice(0, checkout.length);
-    return (windows ? start.toLowerCase() : start) === prefix
-      ? path.slice(checkout.length)
-      : path;
+  // Windows roots are case-insensitive. Preserve filename and member spelling.
+  const fold = (s: string) => (windows ? s.toLowerCase() : s);
+  const prefix = fold(checkout);
+  function location(value: unknown, virtual: string, java: boolean) {
+    const { path, accessPath, fullPath } = record(value, "Grype location");
+    // Backslashes can be literal POSIX characters.
+    const windowsNames =
+      windows ||
+      (local && [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
+    function native(value: unknown, stripRoot = true) {
+      let name = text(value) ?? "";
+      if (windowsNames) name = name.replaceAll("\\", "/");
+      return stripRoot && fold(name.slice(0, checkout.length)) === prefix
+        ? name.slice(checkout.length)
+        : name;
+    }
+    const raw = native(path);
+    const full = native(fullPath);
+    const access = native(accessPath, false);
+    const suffixOf = archivePaths(raw, access, java);
+    const member = suffixOf(full);
+    const tail = suffixOf(access, member, full);
+    const file = access.slice(0, access.length - tail.length);
+    const relative = (p: string) =>
+      p.includes("\\") ? null : repositoryFilePath(p);
+    // A colon at the root can introduce a URI or SCP address instead of a Java member.
+    const candidate = file.replace(/^\//u, "");
+    const ambiguous =
+      tail.startsWith(":") &&
+      !candidate.includes("/") &&
+      !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
+    const checkoutPath =
+      directory && ((!ambiguous && relative(candidate)) || relative(raw));
+    const outer =
+      checkoutPath || raw || file || full.slice(0, full.length - member.length);
+    if (!outer) return;
+    // Syft may name a parent archive in fullPath and a deeper member
+    // in accessPath or Java metadata. Extend only a matching parent.
+    let entry = "";
+    for (const name of [member, tail, suffixOf(native(virtual))]) {
+      const suffix = modernMember(name);
+      if (suffix.startsWith(entry + "!/")) entry = suffix;
+      else if (java && suffix.startsWith(entry + ":"))
+        entry += modernMember(suffix.slice(entry.length));
+    }
+    return { path: checkoutPath, outer, entry };
   }
-  return { directory, local, windows, unroot, imageID };
+  return { imageID, location };
 }
 
 type Source = ReturnType<typeof parseSource>;
@@ -154,60 +193,21 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const maven = group && artifactId ? group + ":" + artifactId : null;
   // Syft appended Maven coordinates for shaded packages.
   let virtual = text(metadata?.["virtualPath"]) ?? "";
-  for (const id of [maven, artifactId]) {
-    if (!id || !virtual.endsWith(":" + id)) continue;
-    virtual = virtual.slice(0, -id.length - 1);
-    break;
-  }
+  const shaded = [maven, artifactId].find(
+    (id) => id && virtual.endsWith(":" + id),
+  );
+  if (shaded) virtual = virtual.slice(0, -shaded.length - 1);
   const java = artifact["type"] === "java-archive" || !!virtual;
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   // Binary metadata can include bytes past a NUL terminator.
   const installed = text(artifact["version"]);
   const version = installed?.includes("\0") ? null : installed;
   const locationId = installationKey(artifactName, version);
-  const { directory, unroot } = source;
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
-    const { path, accessPath, fullPath } = record(value, "Grype location");
-    // Backslashes can be literal POSIX characters. Translate only Windows sources.
-    const windows =
-      source.windows ||
-      (source.local &&
-        [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
-    function native(value: unknown, rooted = true) {
-      let path = text(value) ?? "";
-      if (windows) path = path.replaceAll("\\", "/");
-      return rooted ? unroot(path) : path;
-    }
-    const raw = native(path);
-    const full = native(fullPath);
-    const access = native(accessPath, false);
-    const suffixOf = archivePaths(raw, access, java);
-    const member = suffixOf(full);
-    const tail = suffixOf(access, member, full);
-    const file = access.slice(0, access.length - tail.length);
-    const relative = (p: string) =>
-      p.includes("\\") ? null : repositoryFilePath(p);
-    // A colon at the root can introduce a URI or SCP address instead of a Java member.
-    const candidate = file.replace(/^\//u, "");
-    const ambiguous =
-      tail.startsWith(":") &&
-      !candidate.includes("/") &&
-      !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
-    const location =
-      directory && ((!ambiguous && relative(candidate)) || relative(raw));
-    if (location) paths.add(location);
-    const outer =
-      location || raw || file || full.slice(0, full.length - member.length);
-    if (!outer) continue;
-    // Syft may name a parent archive in fullPath and a deeper member
-    // in accessPath or Java metadata. Extend only a matching parent.
-    let entry = "";
-    for (const name of [member, tail, suffixOf(native(virtual))]) {
-      const suffix = modernMember(name);
-      if (suffix.startsWith(entry + "!/")) entry = suffix;
-      else if (java && suffix.startsWith(entry + ":"))
-        entry += modernMember(suffix.slice(entry.length));
-    }
+    const location = source.location(value, virtual, java);
+    if (!location) continue;
+    const { path, outer, entry } = location;
+    if (path) paths.add(path);
     const archive = locationId(outer);
     const chain = entry && entry.split("!/").map(locationId).join("!/");
     members.add(chain ? archive + "\0" + chain : archive);
