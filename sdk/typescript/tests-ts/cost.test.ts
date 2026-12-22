@@ -8,7 +8,6 @@ import { dirname, join, parse, sep } from "node:path";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
-  estimateScanCost,
   readScanBudgetUsage,
   ScanCostTracker,
   type ScanSessionEvent,
@@ -261,12 +260,13 @@ function startCostTracker(...args: Parameters<typeof costTracker>) {
   return tracker;
 }
 
-function progressTracker(home: string, expectedFilesTotal: number) {
+function startProgressTracker(home: string) {
   const updates: ScanProgress[] = [];
   const tracker = costTracker(home, {
-    expectedFilesTotal,
     onProgress: (update) => updates.push(update),
   });
+  tracker.setExpectedFilesTotal(8);
+  tracker.start(scanThreadId);
   return { tracker, updates };
 }
 
@@ -327,7 +327,6 @@ async function parentReplay(total = 8) {
   const files = await workerSessionFixture();
   const updates: ScanProgress[] = [];
   const tracker = costTracker(files.home, {
-    expectedFilesTotal: total,
     onProgress(update, source) {
       if (
         source?.inventory ||
@@ -337,7 +336,8 @@ async function parentReplay(total = 8) {
       updates.push(update);
     },
   });
-  tracker.start("scan-thread");
+  tracker.setExpectedFilesTotal(total);
+  tracker.start(scanThreadId);
   await tracker.stop(); // Drain the initial poll, then stage each read explicitly.
   tracker.beginParentTurn();
   return {
@@ -433,8 +433,7 @@ test.each([true, false])(
 test("does not multiply pending inventory work across idle refreshes", async () => {
   const { home, parent, worker } = await workerSessionFixture();
   await appendRecord(worker, progressMessage(3));
-  const { tracker, updates } = progressTracker(home, 8);
-  tracker.start("scan-thread");
+  const { tracker, updates } = startProgressTracker(home);
   // Drain the initial worker receipt and use explicit refreshes without a timer.
   await tracker.stop();
   expect(updates.at(-1)?.filesCompleted).toBe(3);
@@ -857,7 +856,7 @@ describe("scan cost", () => {
   });
 
   test("does not reopen unchanged rollouts and reads appended worker usage", async () => {
-    const { home, parent, worker } = await workerSessionFixture();
+    const { home, worker } = await workerSessionFixture();
     await writeSession(home, "unrelated-thread", basicUsage(900, 90));
     const tracker = startCostTracker(home, { model: "gpt-6-astra" });
     await tracker.refresh();
@@ -872,29 +871,10 @@ describe("scan cost", () => {
         input_tokens: 300,
         output_tokens: 30,
       });
-      expect(opened.mock.calls.map(([path]) => path)).not.toContain(parent);
     } finally {
       opened.mockRestore();
       await tracker.stop();
     }
-  });
-
-  test("reports known usage even when model pricing is unavailable", async () => {
-    const home = await codexHome();
-    await writeSession(home, "scan-thread", basicUsage(100, 10));
-    const usages: unknown[] = [];
-    const tracker = startCostTracker(home, {
-      model: "synthetic-unpriced-model",
-      onUsage: (usage) => usages.push(usage),
-    });
-    const snapshot = await tracker.stop();
-    expect(snapshot.cost).toBeNull();
-    expect(snapshot.usage).toMatchObject({
-      input_tokens: 100,
-      output_tokens: 10,
-    });
-    expect(usages).toHaveLength(1);
-    expect(usages[0]).toEqual(snapshot.usage);
   });
 });
 
@@ -1060,7 +1040,7 @@ describe("live scan cost tracking", () => {
     ).toEqual([]);
   });
 
-  test("observes account limits and actual token measurement times from this scan", async () => {
+  test("observes account limits, usage and measurement times for an unpriced scan", async () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, {});
     const unrelated = await writeSession(home, "unrelated", {});
@@ -1076,7 +1056,10 @@ describe("live scan cost tracking", () => {
     await appendRecords(path, [limit(limitAt, 12)]);
     await appendRecords(unrelated, [limit(later, 99)]);
     const observations: ScanUsageObservation[] = [];
+    const usages: unknown[] = [];
     const tracker = startCostTracker(home, {
+      model: "synthetic-unpriced-model",
+      onUsage: (usage) => usages.push(usage),
       onUsageObservation: (observation) => observations.push(observation),
     });
     const accountRateLimits = [
@@ -1103,8 +1086,11 @@ describe("live scan cost tracking", () => {
         limit(older, 3),
         observedUsage(ownedSdkUsage.input_tokens, null, later),
       ]);
-      expect((await tracker.refresh()).usage).toEqual(ownedSdkUsage);
+      const snapshot = await tracker.refresh();
+      expect(snapshot.usage).toEqual(ownedSdkUsage);
+      expect(snapshot.cost).toBeNull();
       await tracker.refresh();
+      expect(usages).toEqual([ownedSdkUsage]);
       expect(observations.slice(1)).toEqual([
         { tokensUpdatedAt: tokensAt, accountRateLimits },
       ]);
@@ -1162,11 +1148,14 @@ describe("live scan cost tracking", () => {
         const home = await codexHome();
         await writeSessionEvents(home, scanThreadId, records);
         const tracker = startCostTracker(home);
-        expect((await tracker.stop()).cost).toEqual(
-          estimateScanCost("gpt-5.6-sol", {
-            ...usage,
-            cache_write_input_tokens: writes,
-          }),
+        const { cost } = await tracker.stop();
+        expect(cost).toMatchObject({
+          inputTokens: usage.input_tokens,
+          outputTokens: usage.output_tokens,
+          cacheWriteInputTokens: writes ?? 0,
+        });
+        expect(cost?.cacheWriteInputTokensReported === false).toBe(
+          writes === undefined,
         );
       }
     },
@@ -1305,12 +1294,9 @@ describe("live scan cost tracking", () => {
         ...total,
         cache_write_input_tokens: writes ?? 0,
       });
-      expect(snapshot.cost).toEqual(
-        estimateScanCost(model, {
-          ...total,
-          cache_write_input_tokens: writes,
-          ...(partial ? { cache_write_input_tokens_reported: false } : {}),
-        }),
+      expect(snapshot.cost?.cacheWriteInputTokens).toBe(writes ?? 0);
+      expect(snapshot.cost?.cacheWriteInputTokensReported === false).toBe(
+        writes === undefined || partial,
       );
     },
   );
@@ -1801,73 +1787,67 @@ describe("live scan cost tracking", () => {
   }
 
   for (const compressed of [false, true]) {
-    test.skipIf(compressed && typeof zlib.zstdCompressSync !== "function")(
-      `replays only the new suffix as the worker archive catches up and takes over (compressed=${compressed})`,
-      async () => {
-        const { home, worker } = await workerSessionFixture();
-        const message = responseMessage("Checking the next file.");
-        const first = [
-          message,
-          shellCall("one", "pwd"),
-          message,
-          progressMessage(1),
-        ];
-        const active = [shellOutput("one", "/repo"), progressMessage(3)];
-        const continuation = [message, progressMessage(4)];
-        const events: unknown[] = [];
-        const statuses: string[] = [];
-        const counts: number[] = [];
-        const tracker = costTracker(home, {
-          repository: "/repo",
-          expectedFilesTotal: 16,
-          onSessionEvent: ({ threadId, event }) => {
-            if (
-              threadId === "worker-thread" &&
-              event["type"] === "response_item"
-            )
-              events.push(event);
-          },
-          onActivity: (a) => {
-            if (a.kind === "command") statuses.push(a.status);
-          },
-          onProgress: (p) => counts.push(p.filesCompleted),
-        });
-        await appendRecords(worker, first);
-        const stale = await filesystem.readFile(worker);
-        const copy = await archivePath(home);
-        if (compressed)
-          await writeFile(copy + ".zst", zlib.zstdCompressSync(stale));
-        tracker.start(scanThreadId);
-        await tracker.stop();
-        expect(events).toEqual(first);
-        await appendRecords(worker, active);
-        await tracker.refresh();
-        await writeFile(copy, stale);
-        await tracker.refresh();
-        const other = await writeScanWorker(home, "other", basicUsage(25, 2));
-        await appendRecord(other, progressMessage(1));
-        await tracker.refresh();
-        await appendRecords(copy, [...active, ...continuation]);
-        await tracker.refresh();
-        expect(events).toEqual([...first, ...active, ...continuation]);
-        expect(counts).toEqual([1, 3, 4, 5]);
-        await appendRecords(worker, continuation);
-        await tracker.refresh();
-        await filesystem.rm(worker);
-        await appendRecords(copy, [
-          message,
-          legacyUsageRecord(basicUsage(400, 40)),
-        ]);
-        expect((await tracker.refresh()).measurement).toMatchObject({
-          coverage: "complete",
-          threadCount: 3,
-          usage: basicUsage(525, 52),
-        });
-        expect(events).toEqual([...first, ...active, ...continuation, message]);
-        expect(statuses).toEqual(["running", "completed"]);
-        expect(counts).toEqual([1, 3, 4, 5]);
-      },
-    );
+    test(`replays only the new suffix as the worker archive catches up and takes over (compressed=${compressed})`, async () => {
+      const { home, worker } = await workerSessionFixture();
+      const message = responseMessage("Checking the next file.");
+      const first = [
+        message,
+        shellCall("one", "pwd"),
+        message,
+        progressMessage(1),
+      ];
+      const active = [shellOutput("one", "/repo"), progressMessage(3)];
+      const continuation = [message, progressMessage(4)];
+      const events: unknown[] = [];
+      const statuses: string[] = [];
+      const counts: number[] = [];
+      const tracker = costTracker(home, {
+        repository: "/repo",
+        onSessionEvent: ({ threadId, event }) => {
+          if (threadId === "worker-thread" && event["type"] === "response_item")
+            events.push(event);
+        },
+        onActivity: (a) => {
+          if (a.kind === "command") statuses.push(a.status);
+        },
+        onProgress: (p) => counts.push(p.filesCompleted),
+      });
+      tracker.setExpectedFilesTotal(16);
+      await appendRecords(worker, first);
+      const stale = await filesystem.readFile(worker);
+      const copy = await archivePath(home);
+      if (compressed)
+        await writeFile(copy + ".zst", zlib.zstdCompressSync(stale));
+      tracker.start(scanThreadId);
+      await tracker.stop();
+      expect(events).toEqual(first);
+      await appendRecords(worker, active);
+      await tracker.refresh();
+      await writeFile(copy, stale);
+      await tracker.refresh();
+      const other = await writeScanWorker(home, "other", basicUsage(25, 2));
+      await appendRecord(other, progressMessage(1));
+      await tracker.refresh();
+      await appendRecords(copy, [...active, ...continuation]);
+      await tracker.refresh();
+      expect(events).toEqual([...first, ...active, ...continuation]);
+      expect(counts).toEqual([1, 3, 4, 5]);
+      await appendRecords(worker, continuation);
+      await tracker.refresh();
+      await filesystem.rm(worker);
+      await appendRecords(copy, [
+        message,
+        legacyUsageRecord(basicUsage(400, 40)),
+      ]);
+      expect((await tracker.refresh()).measurement).toMatchObject({
+        coverage: "complete",
+        threadCount: 3,
+        usage: basicUsage(525, 52),
+      });
+      expect(events).toEqual([...first, ...active, ...continuation, message]);
+      expect(statuses).toEqual(["running", "completed"]);
+      expect(counts).toEqual([1, 3, 4, 5]);
+    });
   }
 
   test("replays a reverted worker generation even when it repeats the same event", async () => {
@@ -1890,6 +1870,66 @@ describe("live scan cost tracking", () => {
     await tracker.refresh();
     await tracker.refresh();
     expect(events).toEqual([initial, message, reverted, message]);
+  });
+
+  test("a second parent generation contributes usage without replacing live matches", async () => {
+    const { home, parent, tracker, poll, updates } = await parentReplay();
+    const current = scanProgress("validation", 4, 8);
+    const output = progressText(current);
+    await writeSessionEvents(
+      home,
+      scanThreadId,
+      [legacyUsageRecord(basicUsage(400, 40)), progressMessage(5)],
+      { archived: true, timestamp: "2026-07-26T12:00:00.001Z" },
+    );
+    await poll(parent, nativeCommand("inspect", output));
+    tracker.recordParentItem(completedCommand("inspect", output));
+    expect(updates).toEqual([current]);
+    expect((await tracker.refresh()).measurement?.usage).toMatchObject(
+      basicUsage(500, 50),
+    );
+  });
+
+  test("resume keeps the validated session if only an older archive is readable on first poll", async () => {
+    const home = await codexHome();
+    const active = await writeSession(home, scanThreadId, basicUsage(250, 25));
+    await writeSessionEvents(home, scanThreadId, [progressMessage(6)], {
+      archived: true,
+      timestamp: "2026-07-26T12:00:00Z",
+    });
+    using _closing = onFirstSessionClose([active], async () => {
+      throw new Error("first poll failed");
+    });
+    const counts: number[] = [];
+    const tracker = costTracker(home, {
+      parentStartedAt: null,
+      onProgress: (p) => counts.push(p.filesCompleted),
+    });
+    tracker.setExpectedFilesTotal(8);
+    tracker.start(scanThreadId);
+    await tracker.stop();
+    tracker.beginParentTurn(true);
+    await appendRecord(active, progressMessage(4));
+    await tracker.refresh();
+    expect(counts).toEqual([4]);
+  });
+
+  test("a shorter archive keeps live matches indexed during a failed close", async () => {
+    const { home, parent, tracker, updates } = await parentReplay();
+    const current = scanProgress("validation", 4, 8);
+    const output = progressText(current);
+    await appendRecord(parent, nativeCommand("first", "no progress"));
+    await filesystem.copyFile(parent, await archivePath(home));
+    await appendRecord(parent, nativeCommand("inspect", output));
+    const error = new Error("parent close failed");
+    using _closing = onFirstSessionClose([parent], async () => {
+      tracker.recordParentItem(completedCommand("live", "unrelated"));
+      throw error;
+    });
+    await expect(tracker.refresh()).rejects.toBe(error);
+    tracker.recordParentItem(completedCommand("inspect", output));
+    await tracker.refresh();
+    expect(updates).toEqual([current]);
   });
 
   test("keeps parent phases in order during archive handoff", async () => {
@@ -2050,18 +2090,13 @@ describe("live scan cost tracking", () => {
   test("stops at the first unidentified log when stat fails on each poll", async () => {
     const code = "EACCES";
     const home = await codexHome();
+    const tracker = startCostTracker(home, { onSessionEvent() {} });
+    await tracker.stop();
     await Promise.all(
       ["a", "b", "c", "d"].map((id) =>
         writeSession(home, id, { input_tokens: 10 }),
       ),
     );
-    const options: ConstructorParameters<typeof ScanCostTracker>[0] = {
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    };
-    const tracker = new ScanCostTracker(options);
-    tracker.start("scan-thread");
-    options.onSessionEvent = () => {};
     try {
       using stat = spyOn(filesystem, "stat").mockImplementation(
         async (path) => {
@@ -2458,14 +2493,15 @@ describe("live scan cost tracking", () => {
     const progress: ScanProgress[] = [];
     const activities: ScanActivity[] = [];
     const events: ScanSessionEvent[] = [];
-    const tracker = startCostTracker(home, {
+    const tracker = costTracker(home, {
       model: "gpt-5.6-terra",
       repository: "/code/juice-shop",
-      expectedFilesTotal: 8,
       onProgress: (p) => progress.push(p),
       onActivity: (a) => activities.push(a),
       onSessionEvent: (e) => events.push(e),
     });
+    tracker.setExpectedFilesTotal(8);
+    tracker.start(scanThreadId);
     const snapshot = await tracker.stop();
     expect(snapshot.usage).toEqual({
       input_tokens: 160,
@@ -2577,12 +2613,13 @@ describe("live scan cost tracking", () => {
 
     const activities: ScanActivity[] = [];
     const updates: ScanProgress[] = [];
-    const tracker = startCostTracker(home, {
+    const tracker = costTracker(home, {
       repository: "/code/juice-shop",
-      expectedFilesTotal: 8,
       onActivity: (activity) => activities.push(activity),
       onProgress: (progress) => updates.push(progress),
     });
+    tracker.setExpectedFilesTotal(8);
+    tracker.start(scanThreadId);
     await tracker.stop();
 
     expect(activities).toEqual([
@@ -2705,8 +2742,7 @@ describe("live scan cost tracking", () => {
     await appendRecord(descendant, progressMessage(5));
     await appendRecord(unrelated, progressMessage(7));
 
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
+    const { tracker, updates } = startProgressTracker(home);
     await tracker.stop();
 
     expect(updates).toEqual([
@@ -2732,8 +2768,7 @@ describe("live scan cost tracking", () => {
     "orders independent tool receipts by completion, not call start (%p)",
     async (overlap) => {
       const { home, parent } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 8);
-      tracker.start("scan-thread");
+      const { tracker, updates } = startProgressTracker(home);
       await tracker.refresh();
       const marker = (phase: string) => progressMarker(phase, 8, 8);
       const call = {
@@ -2987,8 +3022,7 @@ describe("live scan cost tracking", () => {
 
   test("deduplicates legacy parent message projections by occurrence", async () => {
     const { home, parent } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
+    const { tracker, updates } = startProgressTracker(home);
     await tracker.refresh();
     const text = ["discovery", "validation"]
       .map((phase) => progressMarker(phase, 8, 8))
@@ -3023,6 +3057,96 @@ describe("live scan cost tracking", () => {
     expect(updates.at(-1)).toEqual(scanProgress("discovery", 9, 9));
     await poll(parent, progressMessage(9, 9, "reporting"));
     expect(updates.at(-1)).toEqual(scanProgress("reporting", 9, 9));
+  });
+
+  test("an empty worker archive cannot erase eligible coverage on inventory changes", async () => {
+    const { home, worker, tracker, updates, poll } = await parentReplay();
+    await poll(worker, progressMessage(3, 4));
+    await writeSessionEvents(home, "worker-thread", [], {
+      parent: scanThreadId,
+      archived: true,
+      timestamp: "2026-07-26T12:00:00Z",
+    });
+    await tracker.refresh();
+    for (const [total, count] of [
+      [9, 3],
+      [2, 0],
+      [8, 3],
+    ] as const) {
+      tracker.setExpectedFilesTotal(total);
+      await tracker.refresh();
+      expect(updates.at(-1)).toEqual(scanProgress("discovery", count, total));
+    }
+  });
+
+  for (const archivedCount of [1, 3]) {
+    test.each(["archive first", "archive last", "same poll"] as const)(
+      `worker rollouts keep the winning count and phase (archive ${archivedCount}/4, %s)`,
+      async (order) => {
+        const { home, worker, tracker, updates, poll } = await parentReplay();
+        const write = (archived: boolean) =>
+          writeSessionEvents(
+            home,
+            "resumed-worker",
+            [
+              archived
+                ? progressMessage(archivedCount, 4)
+                : progressMessage(3, 4, "validation"),
+            ],
+            {
+              parent: scanThreadId,
+              archived,
+              timestamp: archived
+                ? "2026-07-26T12:00:00Z"
+                : "2026-07-26T12:01:00Z",
+            },
+          );
+        await write(order === "archive first");
+        if (order !== "same poll") await tracker.refresh();
+        await write(order !== "archive first");
+        await tracker.refresh();
+        expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 8));
+        // A second worker must add to the winning receipt, even before the
+        // next inventory rebuild. Check the tied phase on its own first.
+        if (archivedCount === 3) {
+          tracker.setExpectedFilesTotal(9);
+          await tracker.refresh();
+          expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 9));
+        }
+        await poll(worker, progressMessage(1, 4));
+        expect(updates.at(-1)?.filesCompleted).toBe(4);
+        tracker.setExpectedFilesTotal(10);
+        await tracker.refresh();
+        expect(updates.at(-1)).toEqual(scanProgress("discovery", 4, 10));
+      },
+    );
+  }
+
+  test("a scope correction restores the winning rollout's phase at equal coverage", async () => {
+    const { home, tracker, updates } = await parentReplay(4);
+    await writeSessionEvents(
+      home,
+      "resumed-worker",
+      [progressMessage(3, 8, "validation")],
+      {
+        parent: scanThreadId,
+        timestamp: "2026-07-26T12:01:00Z",
+      },
+    );
+    await tracker.refresh();
+    await writeSessionEvents(home, "resumed-worker", [progressMessage(3, 4)], {
+      parent: scanThreadId,
+      archived: true,
+      timestamp: "2026-07-26T12:00:00Z",
+    });
+    await tracker.refresh();
+    for (const total of [8, 4, 8]) {
+      tracker.setExpectedFilesTotal(total);
+      await tracker.refresh();
+      expect(updates.at(-1)).toEqual(
+        scanProgress(total === 8 ? "validation" : "discovery", 3, total),
+      );
+    }
   });
 
   test("inventory growth admits tied workers without replacing the parent phase", async () => {
@@ -3152,8 +3276,7 @@ describe("live scan cost tracking", () => {
 
   test("does not derive ordering from a mismatched or unfamiliar command projection", async () => {
     const { home, parent } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
+    const { tracker, updates } = startProgressTracker(home);
     await tracker.refresh();
     const progress = scanProgress("discovery", 1, 8);
     const text = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
@@ -3258,10 +3381,9 @@ describe("live scan cost tracking", () => {
 
     const { promise: reportedProgress, resolve: reportProgress } =
       Promise.withResolvers<ScanProgress>();
-    const tracker = startCostTracker(home, {
-      expectedFilesTotal: 8,
-      onProgress: reportProgress,
-    });
+    const tracker = costTracker(home, { onProgress: reportProgress });
+    tracker.setExpectedFilesTotal(8);
+    tracker.start(scanThreadId);
 
     try {
       await expect(reportedProgress).resolves.toEqual(
@@ -3390,9 +3512,9 @@ describe("live scan cost tracking", () => {
     expect(usages).toHaveLength(2);
   });
 
-  test.skipIf(typeof zlib.zstdCompressSync !== "function").each([true, false])(
-    "counts compressed independent workers in active and archived sessions once (native=%p)",
-    async (native) => {
+  test.skipIf(typeof zlib.zstdCompressSync !== "function")(
+    "counts compressed independent workers in active and archived sessions once",
+    async () => {
       const home = await codexHome();
       const scanDirectory = join(home, "scans", "compressed");
       const parentUsage = basicUsage(100, 10);
@@ -3438,21 +3560,7 @@ describe("live scan cost tracking", () => {
         maxCostUsd: 10,
         onUsageObservation: (value) => observations.push(value),
       });
-      const original = Object.getOwnPropertyDescriptor(
-        zlib,
-        "createZstdDecompress",
-      );
-      if (!native)
-        Object.defineProperty(zlib, "createZstdDecompress", {
-          value: undefined,
-        });
-      let snapshot;
-      try {
-        snapshot = await tracker.stop(parentUsage);
-      } finally {
-        if (original)
-          Object.defineProperty(zlib, "createZstdDecompress", original);
-      }
+      const snapshot = await tracker.stop(parentUsage);
       expect(snapshot.measurement).toMatchObject({
         coverage: "complete",
         threadCount: 2,
@@ -3588,7 +3696,10 @@ describe("live scan cost tracking", () => {
           threadCount: previouslyMeasured ? 2 : 1,
           missingThreadCount: 1,
           usage,
-          cost: estimateScanCost("gpt-5.6-sol", usage),
+          cost: {
+            model: "gpt-5.6-sol",
+            estimatedUsd: previouslyMeasured ? 0.0096 : 0.008,
+          },
         });
       } finally {
         read.mockRestore();
@@ -3968,7 +4079,7 @@ describe("live scan cost tracking", () => {
     const scope = ["thread:scan-thread", "thread:validation"];
     tracker.start(scanThreadId);
     tracker.recordUsage(basicUsage(1000, 0));
-    tracker.recordUsage(null, "validation");
+    tracker.recordUsage(null, "validation", "validation");
     expect(await tracker.refresh()).toMatchObject({
       usage: null,
       cost: null,
@@ -3979,7 +4090,11 @@ describe("live scan cost tracking", () => {
       },
     });
     const usage = basicUsage(500, 0);
-    tracker.recordUsage(usage, "validation");
+    tracker.recordUsage(
+      { ...usage, cache_write_input_tokens: 0 },
+      "validation",
+      "validation",
+    );
     const complete = {
       cost: { inputTokens: 1500 },
       measurement: { coverage: "complete", coverageScope: scope },

@@ -178,6 +178,9 @@ test("rejects malformed feedback before accessing history or uploading", async (
     expect(result.code).toBe(2);
     expect(result.stdout).not.toContain("feedbackId");
   }
+  const separate = await run([...reason, "--include-logs", "false"], deps);
+  expect(separate.code).toBe(2);
+  expect(separate.stderr).toContain("--include-logs=false");
   expect(unexpected).not.toHaveBeenCalled();
 });
 

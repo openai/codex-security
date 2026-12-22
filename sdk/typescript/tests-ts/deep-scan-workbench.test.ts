@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { writeCompactJson } from "./support/json.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { CoverageDocument } from "../src/models.js";
@@ -412,28 +413,22 @@ function writeBoundedScanArtifacts(
   deferred: CoverageDocument["deferred"],
 ) {
   return Promise.all([
-    writeFile(
-      join(scanDir, "scan-manifest.json"),
-      JSON.stringify({
-        scan: {
-          target: {
-            kind: "directory_snapshot",
-            targetId,
-            displayName: "repository",
-          },
-          scope: { limitations: [] },
+    writeCompactJson(join(scanDir, "scan-manifest.json"), {
+      scan: {
+        target: {
+          kind: "directory_snapshot",
+          targetId,
+          displayName: "repository",
         },
-      }),
-    ),
-    writeFile(join(scanDir, "findings.json"), JSON.stringify({ findings: [] })),
-    writeFile(
-      join(scanDir, "coverage.json"),
-      JSON.stringify({
-        inventoryStrategy: "repository",
-        surfaces: [],
-        explicitExclusions: [],
-        deferred,
-      }),
-    ),
+        scope: { limitations: [] },
+      },
+    }),
+    writeCompactJson(join(scanDir, "findings.json"), { findings: [] }),
+    writeCompactJson(join(scanDir, "coverage.json"), {
+      inventoryStrategy: "repository",
+      surfaces: [],
+      explicitExclusions: [],
+      deferred,
+    }),
   ]);
 }

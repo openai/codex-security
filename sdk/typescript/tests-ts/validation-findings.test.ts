@@ -14,10 +14,9 @@ import {
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("finding-check-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
 async function fixture() {
   const repo = await temporaryDirectory();

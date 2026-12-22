@@ -20,7 +20,7 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -47,29 +47,26 @@ test("rejects a different HEAD and a dirty workflow checkout before preparing th
   const head = git(repository, "rev-parse", "HEAD");
   const prepareRuntime = mock(throwing("Unexpected runtime setup"));
   async function rejects(message: string, ...options: string[]) {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [
-          "scan",
-          repository,
-          "--diff",
-          base,
-          "--head",
-          head,
-          "--validate",
-          "--json",
-          ...options,
-        ],
-        {
-          ...dependencies(),
-          createSecurity: (config) =>
-            new TestClient(config, { prepareRuntime }),
-        },
-      ),
-    ).toBe(2);
-    expect(JSON.parse(cli.stdout.text())).toMatchObject({ status: "failed" });
-    expect(cli.stderr.text()).toContain(message);
+    const cli = await expectCliExit(
+      2,
+      [
+        "scan",
+        repository,
+        "--diff",
+        base,
+        "--head",
+        head,
+        "--validate",
+        "--json",
+        ...options,
+      ],
+      {
+        ...dependencies(),
+        createSecurity: (config) => new TestClient(config, { prepareRuntime }),
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toMatchObject({ status: "failed" });
+    expect(cli.stderr).toContain(message);
     expect(prepareRuntime).not.toHaveBeenCalled();
   }
   git(repository, "checkout", "-q", "--detach", base);
@@ -113,13 +110,12 @@ async function validationFixture(root: string) {
       expectedExit = 0,
       deps?: Parameters<typeof main>[3],
     ) {
-      const cli = createCliTest(main);
-      const status = await cli.runCli(
+      const cli = await expectCliExit(
+        expectedExit,
         ["scan", repository, "--validate", "--json", ...args],
         deps,
       );
-      expect(status, cli.stderr.text()).toBe(expectedExit);
-      const result = JSON.parse(cli.stdout.text());
+      const result = JSON.parse(cli.stdout);
       expect(result.manifest.scan.status).toBe("completed");
       return result;
     },
@@ -233,15 +229,13 @@ isolatedTest(
     expect(prepareRuntime).not.toHaveBeenCalled();
     async function rejectsReplay(message: string) {
       // Replay now checks the checkout before returning any cached result.
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["scan", repository, "--validate", "--json", ...args],
-          deps,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(cli.stdout.text())).toMatchObject({ status: "failed" });
-      expect(cli.stderr.text()).toContain(message);
+      const cli = await expectCliExit(
+        2,
+        ["scan", repository, "--validate", "--json", ...args],
+        deps,
+      );
+      expect(JSON.parse(cli.stdout)).toMatchObject({ status: "failed" });
+      expect(cli.stderr).toContain(message);
       expect(prepareRuntime).not.toHaveBeenCalled();
     }
     await writeFile(source, "changed\n");
