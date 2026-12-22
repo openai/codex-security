@@ -12,7 +12,7 @@ import { asRecord } from "../record.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
 import type { DependencyTarget } from "./source-identity.js";
 
-export type BlockedCheck = {
+type BlockedCheck = {
   target?: DependencyTarget;
   status: "blocked";
   code: "INVESTIGATION_BLOCKED";
@@ -58,19 +58,34 @@ export interface PreparedAnalyzer {
   run: (emit: DependencyProgressSink) => Promise<AnalyzerBatch>;
 }
 
-export function blockedVulnerability(
+export function blockedCheckFromError(error: unknown): BlockedCheck {
+  return error instanceof DependencyInvestigationBlockedError
+    ? error.outcome
+    : {
+        status: "blocked",
+        code: "INVESTIGATION_BLOCKED",
+        reason: errorMessage(error),
+      };
+}
+
+export function incompleteVulnerability(
   identity: VulnerabilityIdentity,
   analyzer: AnalyzerName,
-  block: BlockedCheck,
-  status: "blocked" | "pending" = "blocked",
+  outcome: { block: BlockedCheck } | { pending: string },
 ): VulnerabilityDraft {
-  const analysis: schema.ExploitabilityAnalysis =
-    status === "blocked"
-      ? { analyzer, status, reason: block.reason, audit: { block } }
-      : { analyzer, status, reason: block.reason };
+  const analysis = (
+    "block" in outcome
+      ? {
+          analyzer,
+          status: "blocked",
+          reason: outcome.block.reason,
+          audit: outcome,
+        }
+      : { analyzer, status: "pending", reason: outcome.pending }
+  ) satisfies schema.ExploitabilityAnalysis;
   return {
     ...identity,
-    status,
+    status: analysis.status,
     result: null,
     analyses: [analysis],
     findings: [],
@@ -199,14 +214,7 @@ export async function runPreparedAnalyzers(
       );
     } catch (error) {
       signal.throwIfAborted();
-      const block: BlockedCheck =
-        error instanceof DependencyInvestigationBlockedError
-          ? error.outcome
-          : {
-              status: "blocked",
-              code: "INVESTIGATION_BLOCKED",
-              reason: errorMessage(error),
-            };
+      const block = blockedCheckFromError(error);
       const identity = parseSubject(subject);
       const vulnerability: VulnerabilityIdentity | undefined =
         identity.kind === "advisory"
@@ -219,7 +227,7 @@ export async function runPreparedAnalyzers(
         reason: block.reason,
         halt: true,
         vulnerabilities: vulnerability
-          ? [blockedVulnerability(vulnerability, name, block)]
+          ? [incompleteVulnerability(vulnerability, name, { block })]
           : [],
       };
     }
