@@ -56,6 +56,7 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
+export { decodePosixBytes };
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -206,7 +207,7 @@ async function runHelper(): Promise<void> {
       inventoryCommand(command, args),
     );
   } else if (command === "resolve-security-md") {
-    process.exitCode = resolveSecurityMdCommand(args, posixHome);
+    process.exitCode = await resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {

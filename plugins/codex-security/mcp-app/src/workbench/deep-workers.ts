@@ -1,5 +1,9 @@
 import { recordDeepIterationUpdates } from "./finding-updates";
-import { replaceableFailureKinds } from "../deep-scan/types.js";
+import { workerKindSchema, workerStatusSchema } from "../deep-scan/response.js";
+import {
+  type PersistedDeepScanWorker,
+  replaceableFailureKinds,
+} from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -27,8 +31,8 @@ const mutation = {
 };
 export const upsert = z.strictObject({
   ...mutation,
-  kind: z.enum(["setup", "discovery", "dedup"]),
-  status: z.enum(["queued", "running", "failed", "succeeded", "canceled"]),
+  kind: workerKindSchema,
+  status: workerStatusSchema,
   promptPath: path,
   artifactDir: path,
   resultManifestPath: path.optional(),
@@ -46,18 +50,23 @@ export const iteration = z.strictObject({
   consecutiveErrors: z.int().nonnegative(),
 });
 
-export interface Worker {
+export interface Worker extends Pick<
+  PersistedDeepScanWorker,
+  | "id"
+  | "kind"
+  | "status"
+  | "promptPath"
+  | "artifactDir"
+  | "attempt"
+  | "mergeState"
+> {
   scanId?: string;
-  kind: string;
-  status: string;
-  promptPath: string;
-  artifactDir: string;
-  attempt: number;
   sdkThreadId: string | null;
   error: string | null;
   resultManifestPath: string | null;
   completionSequence: number | null;
-  mergeState: string;
+  createdAt: string;
+  updatedAt: string;
   completedAt: string | null;
   startedAt: string | null;
 }
@@ -103,8 +112,8 @@ export function checkedPath(
 
 const checkpointMessage =
   "Deep Scan checkpoints are recorded with record-deep-scan-iteration.";
-const terminal = (status: string) =>
-  ["succeeded", "failed", "canceled"].includes(status);
+const terminal = (status: Worker["status"] | DeepState["status"]) =>
+  status === "succeeded" || status === "failed" || status === "canceled";
 // Keep the persisted fractional width when ordering workers by creation time.
 export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 

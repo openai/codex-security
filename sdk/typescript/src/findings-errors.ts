@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export const FINDINGS_ERROR_STATUS = {
   invalid_request: 400,
   finding_conflict: 409,
@@ -10,26 +12,19 @@ export const FINDINGS_ERROR_STATUS = {
 
 export type FindingsErrorCode = keyof typeof FINDINGS_ERROR_STATUS;
 
-export interface FindingsErrorResponse {
-  error: FindingsErrorCode;
-  message?: string;
-}
+const errorResponse = z.object({
+  error: z
+    .string()
+    .refine((key): key is FindingsErrorCode =>
+      Object.hasOwn(FINDINGS_ERROR_STATUS, key),
+    ),
+  message: z.string().exactOptional(),
+});
+
+export interface FindingsErrorResponse extends z.infer<typeof errorResponse> {}
 
 export function parseFindingsErrorResponse(
   value: unknown,
 ): FindingsErrorResponse | undefined {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("error" in value) ||
-    typeof value.error !== "string" ||
-    !Object.hasOwn(FINDINGS_ERROR_STATUS, value.error) ||
-    ("message" in value && typeof value.message !== "string")
-  ) {
-    return undefined;
-  }
-  return {
-    error: value.error as FindingsErrorCode,
-    ...("message" in value ? { message: value.message as string } : {}),
-  };
+  return errorResponse.safeParse(value).data;
 }

@@ -1,31 +1,30 @@
 import { z } from "zod";
 import { filePath } from "./schemas.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "./attempt-store.js";
+import type { DependencyAttemptStore } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import {
   dependencyGitCommitSchema,
   readDependencySourceCitation,
 } from "./source-identity.js";
 import { CodexSecurityError } from "../errors.js";
+import type {
+  LedgerEntry,
+  BoundReceiptSelection,
+  SourceNote,
+} from "./analyzers/repository/claim-schemas.js";
+export type { BoundReceiptSelection } from "./analyzers/repository/claim-schemas.js";
 
 // z.json() validates all JSON types, but its parsed records drop the literal
 // "__proto__" key. Keep the original JSON when recording immutable evidence.
-const jsonTypes = z.json();
 export const evidenceJsonValue = z
   .unknown()
-  .refine(
-    (value): value is import("../config.js").JsonValue =>
-      jsonTypes.safeParse(value).success,
-    "Expected a JSON value.",
-  );
+  .refine(z.json().validate, "Expected a JSON value.");
 
 export const dependencyReceiptSelectionSchema = z.strictObject({
   receiptId: z.string().min(1),
-  textBlock: z.number().int().nonnegative().nullable(),
-  record: z.array(z.union([z.string(), z.number().int().nonnegative()])),
+  textBlock: z.int().nonnegative().nullable(),
+  record: z.array(z.union([z.string(), z.int().nonnegative()])),
 });
 export type DependencyReceiptSelection = z.infer<
   typeof dependencyReceiptSelectionSchema
@@ -134,28 +133,32 @@ export function selectedReceiptValue(
   );
 }
 
-/** Bind a pointer to the captured response and origin, independently of its neighbors. */
-export function bindReceiptSelections(
-  selected: readonly DependencyReceiptSelection[],
-  get: (id: string) => DependencyEvidenceRecord | undefined,
-) {
-  const bindings = selected.map(({ receiptId, textBlock, record }) => {
-    const original = get(receiptId);
-    if (!original) throw new Error("Unknown receipt selection: " + receiptId);
-    const selection = { textBlock, record };
-    selectedReceiptValue(original, selection);
-    const parent =
-      "linkedFrom" in original && typeof original.linkedFrom === "string"
-        ? original.linkedFrom
-        : undefined;
+/** Reuse a digest only while the host holds a stable receipt snapshot. */
+export function receiptBindings() {
+  const hashes = new WeakMap<DependencyEvidenceRecord, string>();
+  function payloadDigest(original: DependencyEvidenceRecord) {
+    let digest = hashes.get(original);
+    if (digest === undefined) {
+      digest = dependencyRecordHash(original.result);
+      hashes.set(original, digest);
+    }
+    return digest;
+  }
+
+  function bind(
+    original: DependencyEvidenceRecord,
+    selection: BoundReceiptSelection["selection"],
+  ): BoundReceiptSelection {
+    const { server, tool, sha256: receiptId } = original;
+    const parent = "linkedFrom" in original && original.linkedFrom;
     const origin = {
-      tool: original.tool,
+      tool,
       arguments: original.arguments,
-      ...(parent && { parentReceiptId: parent }),
+      ...(typeof parent === "string" && parent && { parentReceiptId: parent }),
     };
-    const originalPayloadSha256 = dependencyRecordHash(original.result);
+    const originalPayloadSha256 = payloadDigest(original);
     const key = dependencyRecordHash({
-      server: original.server,
+      server,
       origin,
       payloadSha256: originalPayloadSha256,
       selection,
@@ -163,18 +166,32 @@ export function bindReceiptSelections(
     return {
       key,
       receiptId,
-      server: original.server,
+      server,
       origin,
       originalPayloadSha256,
       selection,
     };
-  });
-  return [...new Map(bindings.map((row) => [row.key, row])).values()];
+  }
+  return { payloadDigest, bind };
 }
 
-export type BoundReceiptSelection = ReturnType<
-  typeof bindReceiptSelections
->[number];
+/** Bind a pointer to the captured response and origin, independently of its neighbors. */
+export function bindReceiptSelections(
+  selected: readonly DependencyReceiptSelection[],
+  get: (id: string) => DependencyEvidenceRecord | undefined,
+) {
+  const { bind } = receiptBindings();
+  const bindings = new Map<string, BoundReceiptSelection>();
+  for (const { receiptId, ...selection } of selected) {
+    const original = get(receiptId);
+    if (!original || original.sha256 !== receiptId)
+      throw new Error("Unknown receipt selection: " + receiptId);
+    selectedReceiptValue(original, selection);
+    const row = bind(original, selection);
+    bindings.set(row.key, row);
+  }
+  return [...bindings.values()];
+}
 
 export const selectedReceiptKey = (row: BoundReceiptSelection) =>
   "receipt:" + row.key;
@@ -194,8 +211,8 @@ export function selectedReceiptReference({
 export const dependencyCitationRangeSchema = z.strictObject({
   path: filePath,
   commit: dependencyGitCommitSchema.optional(),
-  startLine: z.number().int().positive(),
-  endLine: z.number().int().positive(),
+  startLine: z.int().positive(),
+  endLine: z.int().positive(),
 });
 export const dependencySourceNoteSchema = z.strictObject({
   question: z.string().trim().min(1),
@@ -207,15 +224,6 @@ export const dependencySourceNoteQuerySchema = z.strictObject({
   id: z.string().trim().min(1).optional(),
   search: z.string().trim().min(1).optional(),
 });
-
-// Source notes share the premise ledger, but never establish a reviewed premise.
-type SourceNote = {
-  kind: "note";
-  question: string;
-  scope: string;
-  statement: string;
-  sources: Awaited<ReturnType<typeof readDependencySourceCitation>>[];
-};
 
 export async function recordSourceNote(
   options: {
@@ -289,11 +297,11 @@ export function queryDependencySourceNotes(
 ) {
   const { id, search } = dependencySourceNoteQuerySchema.parse(raw);
   const notes = store
-    .claims<SourceNote>()
+    .claims()
     .filter(
-      ({ value }) =>
-        value.kind === "note" &&
-        (search === undefined || JSON.stringify(value).includes(search)),
+      (row): row is LedgerEntry & { value: SourceNote } =>
+        row.value.kind === "note" &&
+        (search === undefined || JSON.stringify(row.value).includes(search)),
     );
   if (id !== undefined)
     return { note: notes.find((note) => note.id === id) ?? null };
