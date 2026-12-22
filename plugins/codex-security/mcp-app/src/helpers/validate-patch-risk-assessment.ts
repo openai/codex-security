@@ -9,6 +9,7 @@ import {
   readFile,
 } from "./helper-files";
 import { decodePosixBytes } from "./posix-path";
+import { assertUniqueJsonKeys } from "../json-keys.js";
 import { object, parseJson } from "./json";
 
 const ajv = new Ajv2020({ strict: false });
@@ -136,7 +137,9 @@ function readAssessment(path: string): unknown {
           .replace(/^\uFEFF/u, "")
           .replace(/\r\n?/gu, "\n");
   try {
-    return parseJson(text);
+    const value = parseJson(text);
+    assertUniqueJsonKeys(text);
+    return value;
   } catch (error) {
     if (error instanceof SyntaxError)
       throw new Error(`cannot read assessment: ${error.message}`);

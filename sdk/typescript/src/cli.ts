@@ -48,6 +48,7 @@ import {
   parseJson,
   unwrapJsonFence,
 } from "./value.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -11551,7 +11552,9 @@ async function parsePatchRiskReport(
   }
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
   const helper = await contractHelper();
-  const value = parseJson(() => unwrapJsonFence(receipt));
+  const json = unwrapJsonFence(receipt);
+  const value = parseJson(() => json);
+  if (isJsonObject(value)) assertUniqueJsonKeys(json);
   const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
