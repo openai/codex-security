@@ -245,6 +245,7 @@ export async function requireMatchingPatchDigest(
   scanId: string,
   relative: string | null,
   digest: string | null,
+  retainBytes = false,
 ) {
   if (relative === null || digest === null)
     throw new Error(
@@ -257,12 +258,14 @@ export async function requireMatchingPatchDigest(
   try {
     if (resolvedPathText(directory) !== resolve(directory)) throw new Error();
     reader = openScanReadRoot(directory, true);
-  } catch {
+  } catch (cause) {
+    if (retainBytes && cause instanceof Error && cause.message) throw cause;
     throw new Error(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
   }
   let actual;
+  let bytes;
   try {
     const uid = process.geteuid?.();
     if (uid !== undefined && reader.verify().uid !== BigInt(uid))
@@ -273,9 +276,15 @@ export async function requireMatchingPatchDigest(
         posix.normalize(relative),
         "Patch path",
       );
-      actual = (await fileHash(reader, path)).digest;
+      if (retainBytes) {
+        const file = reader.openFile(path);
+        if (!file) throw new Error("The reviewed patch file was not found.");
+        bytes = await file.readAndClose();
+        actual = hash("sha256", bytes, "buffer");
+      } else actual = (await fileHash(reader, path)).digest;
       reader.verify();
-    } catch {
+    } catch (cause) {
+      if (retainBytes) throw cause;
       throw new Error(patchError);
     }
   } finally {
@@ -283,4 +292,5 @@ export async function requireMatchingPatchDigest(
   }
   if ("sha256:" + actual.toString("hex") !== digest)
     throw new Error("Patch digest does not match the scan-local patch file.");
+  return bytes;
 }

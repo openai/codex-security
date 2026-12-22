@@ -150,14 +150,34 @@ test("failed remediation retries preserve ownership and verify only the exact re
     action: "apply",
     expectedVersion: 3,
   });
-  const applyFailed = await update("failed", appliedAction.version, {
-    summary: "Interrupted apply",
-  });
-  assert.equal(applyFailed.pendingAction, "apply");
-  grant.actionToken = randomUUID();
-  await act(retry);
   const file = join(targetPath, "fixture.py");
   await writeFile(file, "console.log('fixed');\n");
+  const saved = join(scanDir, generated.patchPath);
+  await rename(saved, saved + ".moved");
+  await assert.rejects(
+    update("applied", appliedAction.version, {
+      baseRevision: "unversioned",
+      patchPath: generated.patchPath,
+    }),
+    /Apply was not recorded.*patch file was not found.*Do not reapply/s,
+  );
+  const applyFailed = await update("failed", appliedAction.version, {
+    patchPath: generated.patchPath,
+    summary: "Edited fixture.py but could not record Apply.",
+  });
+  assert.equal(applyFailed.state, "failed");
+  assert.equal(applyFailed.pendingAction, "apply");
+  assert.equal(applyFailed.patchDigest, generated.patchDigest);
+  assert.equal(applyFailed.patch, null);
+  assert.equal(await readFile(file, "utf8"), "console.log('fixed');\n");
+  grant.actionToken = randomUUID();
+  await act(retry);
+  await writeFile(saved, "changed patch");
+  await assert.rejects(
+    update("applied", applyFailed.version, { baseRevision: "unversioned" }),
+    /Patch digest.*Do not reapply/s,
+  );
+  await rename(saved + ".moved", saved);
   if (process.platform !== "win32") {
     await chmod(file, 0o640);
     await assert.rejects(

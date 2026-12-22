@@ -30,6 +30,7 @@ import {
   prepareCheckoutSnapshot,
   readScan,
   remediationCheckoutSnapshot,
+  requireMatchingPatchDigest,
 } from "./remediation-checkout";
 import type { Attempt } from "./remediation-requests";
 import { checkPatchSections } from "./patch-sections";
@@ -168,6 +169,24 @@ export async function appliedDigest(
   } = current;
   if (!base || !path) return;
   const scan = readScan(database, scanId);
+  // Replay the same bytes we authenticated, without reopening the artifact.
+  let bytes;
+  try {
+    bytes = await requireMatchingPatchDigest(
+      database,
+      scanId,
+      path,
+      current.patch_digest,
+      true,
+    );
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(
+      `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,
+      { cause },
+    );
+  }
+  if (!bytes) return;
   const snapshot = await prepareCheckoutSnapshot(
     database,
     scan,
@@ -199,7 +218,6 @@ export async function appliedDigest(
     if (isAbsolute(scope) || scope.split("/").includes("..")) return;
   }
 
-  const bytes = await readPatch(scan.directory, path, current.patch_digest);
   const retained = new Set<string>(
     JSON.parse(current.replay_paths_json ?? "[]"),
   );

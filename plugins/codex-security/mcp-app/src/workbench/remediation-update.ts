@@ -155,8 +155,8 @@ export async function prepareWorker(
   if (bytes && bytes.toString("base64") !== request.patchBase64) return;
   const patch = metadata(current, request, bytes);
   if (!patch) return;
-  if (state === "failed" && request.patchPath !== undefined && patch.path) {
-    // A failure can retain an existing artifact even before it has a digest.
+  if (state === "failed" && patch.path && current.patch_path === null) {
+    // Check newly supplied paths. A recorded artifact may itself be unavailable.
     const root = openScanReadRoot(readScan(database, scanId).directory, true);
     try {
       if (!root.hasFile(patch.path))
@@ -166,7 +166,7 @@ export async function prepareWorker(
     }
   }
   const base = optionalText(request.baseRevision, 512);
-  if (action && !bytes)
+  if (action && action !== "apply" && !bytes)
     await requireMatchingPatchDigest(
       database,
       scanId,
