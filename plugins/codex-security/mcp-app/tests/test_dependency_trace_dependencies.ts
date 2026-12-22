@@ -5,6 +5,10 @@ import {
   isDependencyManifest,
 } from "../src/dependency-trace/dependencies.ts";
 
+function npmFacts(contents: string, name = "codec") {
+  return dependencyEvidence(contents, "package.json", name);
+}
+
 test("direct npm dependency maps yield a citation in the consuming manifest", () => {
   const source = "apps/viewer/package.json";
   const name = "@example/codec";
@@ -36,13 +40,15 @@ test("compact manifests identify packages by key and deduplicate across dependen
   const json =
     '{"devDependencies":{"codec":"^1"},"dependencies":{"codec":"2","other":"1"}}';
   for (const name of ["codec", "other"]) {
-    const facts = dependencyEvidence(json, "package.json", name);
+    const facts = npmFacts(json, name);
+    assert.deepEqual(npmFacts("\uFEFF" + json, name), facts);
     assert.deepEqual(
       facts.map((fact) => [fact.line, fact.step.to?.name, fact.step.to?.scope]),
       [[1, name, "package.json"]],
     );
   }
 });
+
 test("line citations follow effective JSON keys, including escaped and duplicate names", () => {
   const contents = [
     '{"dependencies":{"codec":"1"},',
@@ -52,8 +58,9 @@ test("line citations follow effective JSON keys, including escaped and duplicate
     '"^3"},',
     '"nested":[{"codec":"example"}]}',
   ].join("\n");
-  const [fact] = dependencyEvidence(contents, "package.json", "codec");
-  assert.equal(fact?.line, 4);
+  const facts = npmFacts(contents);
+  assert.equal(facts[0]?.line, 4);
+  assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
@@ -66,19 +73,15 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"other.tgz"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
+    '\uFEFF{"dependencies":{"codec":"1"},}',
+    ' \uFEFF{"dependencies":{"codec":"1"}}',
+    '\uFEFF\uFEFF{"dependencies":{"codec":"1"}}',
     '{"dependencies":{"codec":"1"},"dependencies":{}}',
     "null",
   ]) {
-    assert.deepEqual(
-      dependencyEvidence(contents, "package.json", "codec"),
-      [],
-      contents,
-    );
+    assert.deepEqual(npmFacts(contents), [], contents);
   }
-  assert.deepEqual(
-    dependencyEvidence('{"dependencies":{}}', "package.json", "constructor"),
-    [],
-  );
+  assert.deepEqual(npmFacts('{"dependencies":{}}', "constructor"), []);
   for (const file of ["package-lock.json", "README.md", "Dockerfile.txt"]) {
     assert.equal(isDependencyManifest(file), false);
     assert.deepEqual(
