@@ -22,9 +22,12 @@ import {
   daybreakAccountType,
   preferredPatchModel,
 } from "./cli-daybreak.js";
-import type {
+import {
+  continueDependencyInvestigation,
+  createDependencyCoordinatorSession,
   DependencyCoordinatorRecovery,
-  DependencyCoordinatorEvents,
+  recoveredDependencyTurn,
+  type DependencyCoordinatorEvents,
 } from "./validation/analyzers/repository/coordinator.js";
 import {
   createLegacyCheckCli,
@@ -32,6 +35,7 @@ import {
   runInvestigation,
   type DependencyAgentRequest,
   type DependencyCliContext,
+  type InvestigationOverrides,
 } from "./validation/cli.js";
 import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
@@ -45,6 +49,7 @@ import {
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import {
   isNonEmptyString,
+  isSafeNonNegativeInteger,
   notify,
   parseJson,
   unwrapJsonFence,
@@ -2759,15 +2764,8 @@ async function runCodexSkillProcess(
         await rm(emptyHome, { recursive: true, force: true });
       }
     }
-    const recovery: DependencyCoordinatorRecovery | undefined = output
-      ?.appServer?.linkedEvidence
-      ? {
-          sent: false,
-          terminalError: false,
-          pendingWrites: new Set(),
-          parents: new Map(),
-          usage: new Map(),
-        }
+    const recovery = output?.appServer?.linkedEvidence
+      ? new DependencyCoordinatorRecovery()
       : undefined;
     for (let attempt = 0; ; attempt++) {
       output?.signal?.throwIfAborted();
@@ -2851,7 +2849,7 @@ async function runCodexSkillProcess(
           });
         }
         const captured = Promise.race([
-          output === undefined || invocation.stdout === null
+          output === undefined || !invocation.stdout
             ? forwarded?.then(() => undefined)
             : readSkillCommandOutput(
                 invocation.stdout,
@@ -9357,13 +9355,14 @@ export async function main(
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
       withSignal,
-      async createAgent(project, checkoutOwned) {
+      async createAgent(project, checkoutOwned, overrides) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(
             errorOutput,
             "Warning: The exploitability project setting is deprecated. Rename it to validation.\n",
           );
         const launch = {
+          overrides,
           settings: await investigationSettings(
             project,
             dependencies.environment,
@@ -12452,6 +12451,7 @@ async function investigationSettings(
 }
 
 type InvestigationLaunch = {
+  overrides: InvestigationOverrides;
   settings: Awaited<ReturnType<typeof investigationSettings>>;
   command: "validate" | "exploitability";
   project?: ProjectConfigSource;
@@ -12490,11 +12490,11 @@ async function executeDependencyAgent(
   launch: InvestigationLaunch,
   toolsUrl?: string,
 ): Promise<string> {
-  const { command, project, auth } = launch;
+  const { command, project, auth, overrides: options } = launch;
   const explicit = parseCodexOverrideValues(
-    request.codex ?? [],
-    request.model,
-    request.effort,
+    options.codex,
+    options.model,
+    options.effort,
   );
   // The independent reviewer checks a prepared evidence packet at low effort.
   if (request.coordinator === false) explicit["model_reasoning_effort"] = "low";
@@ -12508,22 +12508,20 @@ async function executeDependencyAgent(
     "analytics",
   ];
   // The original investigator CLI accepts the native multi-agent-v2 capacity spelling.
-  let capacity: JsonValue | undefined;
-  const features = explicit["features"];
+  const capacityKey = "max_concurrent_threads_per_session";
+  const table = (value: JsonValue | undefined): JsonObject =>
+    isJsonObject(value) ? value : {};
+  const features = table(explicit["features"]);
+  const native = table(features["multi_agent_v2"]);
+  let override: JsonValue | undefined;
   if (
     request.coordinator !== undefined &&
-    isJsonObject(features) &&
-    Object.keys(features).length === 1
+    Object.keys(features).length === 1 &&
+    Object.keys(native).length === 1 &&
+    Object.hasOwn(native, capacityKey)
   ) {
-    const native = features["multi_agent_v2"];
-    if (
-      isJsonObject(native) &&
-      Object.keys(native).length === 1 &&
-      Object.hasOwn(native, "max_concurrent_threads_per_session")
-    ) {
-      capacity = native["max_concurrent_threads_per_session"];
-      delete explicit["features"];
-    }
+    override = native[capacityKey];
+    delete explicit["features"];
   }
   for (const key of Object.keys(explicit)) {
     if (!modelSettings.includes(key))
@@ -12533,29 +12531,18 @@ async function executeDependencyAgent(
   }
   const { projectCodex, home, profile, selected, file, checkoutSettings } =
     launch.settings;
-  const agents = profile["agents"];
-  const nativeFeatures = profile["features"];
-  const multiAgent = isJsonObject(nativeFeatures)
-    ? nativeFeatures["multi_agent_v2"]
-    : undefined;
-  const configuredCapacity =
-    (isJsonObject(multiAgent)
-      ? multiAgent["max_concurrent_threads_per_session"]
-      : undefined) ??
-    (isJsonObject(agents)
-      ? agents["max_concurrent_threads_per_session"]
-      : undefined);
-  if (request.coordinator) {
-    capacity ??= configuredCapacity ?? 16;
-    if (
-      typeof capacity !== "number" ||
-      !Number.isSafeInteger(capacity) ||
-      capacity < 1
-    )
-      throw new ConfigurationError(
-        "Investigator capacity must be a positive integer.",
-      );
-  }
+  const agents = table(profile["agents"]);
+  const nativeFeatures = table(profile["features"]);
+  const multiAgent = table(nativeFeatures["multi_agent_v2"]);
+  const capacity =
+    override ?? multiAgent[capacityKey] ?? agents[capacityKey] ?? 16;
+  if (
+    request.coordinator &&
+    (!isSafeNonNegativeInteger(capacity) || capacity < 1)
+  )
+    throw new ConfigurationError(
+      "Investigator capacity must be a positive integer.",
+    );
   const configured = Object.fromEntries(
     Object.entries(profile).filter(([key]) => modelSettings.includes(key)),
   );
@@ -12574,7 +12561,7 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
-  if (request.cyberAccessProgram && provider && provider !== "openai")
+  if (options.cyberAccessProgram && provider && provider !== "openai")
     throw new ConfigurationError(
       "Cyber access programs require the OpenAI model provider.",
     );
@@ -12642,11 +12629,11 @@ async function executeDependencyAgent(
   const linkedEvidence: DependencyCoordinatorEvents | undefined =
     request.coordinator
       ? {
-          async item(event, read, invocation) {
+          async item(event, invocation) {
             const origin = captureEvidence?.(event);
             if (!origin) return;
             request.onEvidence?.(origin);
-            await linked?.(origin, read, invocation);
+            await linked?.(origin, invocation);
           },
           usage: request.onUsage,
           startup(name, status, error) {
@@ -12689,7 +12676,7 @@ async function executeDependencyAgent(
   // belong in the private Codex home, never in a child process argument.
   const { model_providers: definitions, ...publicSettings } = overrides;
   const accessFeatures = configuredDaybreakFeatures(nativeFeatures);
-  if (request.cyberAccessProgram)
+  if (options.cyberAccessProgram)
     accessFeatures["api_key_cyber_access_programs"] ??= true;
   const selectedDefinition =
     provider &&
@@ -12730,9 +12717,8 @@ async function executeDependencyAgent(
     },
     ...(request.coordinator && {
       agents: {
-        max_concurrent_threads_per_session: capacity ?? 16,
+        [capacityKey]: capacity,
         default_subagent_reasoning_effort:
-          isJsonObject(agents) &&
           typeof agents["default_subagent_reasoning_effort"] === "string"
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
@@ -12749,8 +12735,8 @@ async function executeDependencyAgent(
         ? ["app-server", "--stdio"]
         : [
             "exec",
-            ...(request.cyberAccessProgram
-              ? ["--cyber-access-program", request.cyberAccessProgram]
+            ...(options.cyberAccessProgram
+              ? ["--cyber-access-program", options.cyberAccessProgram]
               : []),
             "--ignore-user-config",
             "--ephemeral",
@@ -12777,7 +12763,7 @@ async function executeDependencyAgent(
       command,
       directory: request.directory,
       autoValidationModel:
-        !linkedEvidence && !request.cyberAccessProgram
+        !linkedEvidence && !options.cyberAccessProgram
           ? model.model
           : undefined,
       signal: request.signal,
@@ -12800,7 +12786,7 @@ async function executeDependencyAgent(
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          cyberAccessProgram: request.cyberAccessProgram ?? "auto",
+          cyberAccessProgram: options.cyberAccessProgram ?? "auto",
           onAccessWarning: (message) =>
             writeOptionalDiagnostic(stderr, message + "\n"),
         },
@@ -13787,9 +13773,7 @@ export async function readSkillCommandOutput(
   const resumeId = recovery?.threadId;
   const patchSchema = appServer?.patchSchema;
   const coordinator = appServer?.linkedEvidence
-    ? (
-        await import("./validation/analyzers/repository/coordinator.js")
-      ).createDependencyCoordinatorSession(
+    ? createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
         recovery,
@@ -14133,8 +14117,6 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (resumeId && recovery) {
-            const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./validation/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;
