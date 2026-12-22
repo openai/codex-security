@@ -50,6 +50,7 @@ function current(database: DatabaseSync, id: string) {
 
 const progressSnapshot = (
   fileCount: string,
+  observedPhase: string,
 ) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
        coalesce(run.updated_at, '') AS review_updated_at,
        json_patch(
@@ -72,8 +73,8 @@ const progressSnapshot = (
                'updatedAt', p.updated_at
            ),
            CASE
-               WHEN p.last_observed_phase_json IS NOT NULL
-                   THEN json_object('lastObservedPhase', json(p.last_observed_phase_json))
+               WHEN ${observedPhase} IS NOT NULL
+                   THEN json_object('lastObservedPhase', json(${observedPhase}))
                WHEN run.scan_id IS NULL THEN '{}' ELSE (
                SELECT json_object('independentReviews', json_object(
                    'active', active,
@@ -98,7 +99,12 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
   // Read-only polling cannot migrate a database owned by an older host.
   const receipts = tableColumns(database, "standard_reviewed_files");
   const select = database.prepare(
-    progressSnapshot(receipts.size ? reviewedFileCount : "0"),
+    progressSnapshot(
+      receipts.size ? reviewedFileCount : "0",
+      tableColumns(database, "scan_progress").has("last_observed_phase_json")
+        ? "p.last_observed_phase_json"
+        : "NULL",
+    ),
   );
   select.setReadBigInts(true);
   const row = select.get(scanId);
