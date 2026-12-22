@@ -3526,7 +3526,7 @@ describe("live scan cost tracking", () => {
     expect(usages).toHaveLength(2);
   });
 
-  test.each([true, false])(
+  test.skipIf(typeof zlib.zstdCompressSync !== "function").each([true, false])(
     "counts compressed independent workers in active and archived sessions once (native=%p)",
     async (native) => {
       const home = await codexHome();
@@ -3613,7 +3613,9 @@ describe("live scan cost tracking", () => {
   );
 
   for (const compressed of [false, true]) {
-    test.each([false, true])(
+    test
+      .skipIf(compressed && typeof zlib.zstdCompressSync !== "function")
+      .each([false, true])(
       `retains SDK budget receipts when a rollout changes after enumeration (compressed=${compressed}, missing=%p)`,
       async (missing) => {
         const home = await codexHome();
