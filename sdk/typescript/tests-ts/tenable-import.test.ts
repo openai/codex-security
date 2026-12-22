@@ -303,6 +303,56 @@ test("normalized Tenable publication rejects changed identities and mislabeled n
   expect(cloud.posts).toHaveLength(0);
 });
 
+test("normalized Tenable imports reject malformed retained fields before Cloud discovery", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, ...source };
+  await using local = await checkout();
+  for (const invalid of [
+    { finding: { ...row, state: { active: true } } },
+    { finding: { ...row, code_line_number: false } },
+    { asset: { ...asset, asset_name: 42 } },
+  ]) {
+    const input = structuredClone(parsed);
+    Object.assign(input.findings[0]!.evidence.source_data!, invalid);
+    await expect(local.prepareNormalized(input)).rejects.toThrow(/Tenable/);
+    await expect(
+      cloud.prepareNormalized({ ...input, report: undefined }, settings),
+    ).rejects.toThrow(/Tenable/);
+  }
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("retained Tenable rows preserve sparse display fields, extensions and literal identities", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, ...source };
+  const asset_id = "ABCDEF00-0000-4000-8000-000000000001";
+  const retained = {
+    ...selection,
+    asset: { asset_id, asset_class: asset.asset_class },
+    finding: { asset_id, finding_id: row.finding_id, extra: { checked: true } },
+  };
+  parsed.findings[0]!.evidence.source_data = retained;
+  const prepared = await cloud.prepareNormalized(
+    { ...parsed, report: undefined },
+    settings,
+  );
+  expect(prepared.preview.findings[0]!.evidence.source_data).toEqual(retained);
+
+  await using local = await checkout();
+  retained.asset.asset_id = retained.finding.asset_id = "legacy-local-id";
+  parsed.report!["asset"] = retained.asset;
+  expect(
+    (await local.prepareNormalized(parsed)).preview.findings[0]!.evidence
+      .source_data,
+  ).toEqual(retained);
+  await expect(cloud.prepareNormalized(parsed, settings)).rejects.toThrow(
+    /asset/i,
+  );
+});
+
 test("Tenable keeps distinct Git paths on an unknown host", async () => {
   await using fixture = await checkout();
   const url = "https://git.example.test/team/repo";
