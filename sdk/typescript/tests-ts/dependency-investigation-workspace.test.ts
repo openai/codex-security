@@ -1,3 +1,8 @@
+import { hostedReportSchema } from "../src/validation/report/schema.js";
+import {
+  report,
+  repositoryReport,
+} from "./support/dependency-report-fixtures.js";
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -147,14 +152,13 @@ test(sharedWorkspace, async () => {
       },
     }),
   ).toMatchObject({ source_work: { page: { items: paths } } });
-  const saved = (await write(update, {
-    note: {
-      claim: "App declares codec",
-      question: "Which build?",
-      scope: "app",
-      evidence: [{ path: file, startLine: 1, endLine: 1 }],
-    },
-  })) as { note: { id: string } };
+  const note = {
+    claim: "App declares codec",
+    question: "Which build?",
+    scope: "app",
+    evidence: [{ path: file, startLine: 1, endLine: 1 }],
+  };
+  const saved = (await write(update, { note })) as { note: { id: string } };
   expect(await read(query, { note: saved.note })).toMatchObject({
     note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
   });
@@ -189,5 +193,34 @@ test(sharedWorkspace, async () => {
       expect.stringContaining("working tree"),
       expect.stringContaining("earlier"),
     ]),
+  });
+
+  // Seal from the other connection after admission, during the citation and trace reads.
+  await writeFile(join(repository, file), manifest);
+  const snapshot = () => ({
+    claims: b.store.claims(),
+    changes: b.store.size("graph-change"),
+    searches: b.store.size("search"),
+  });
+  const completed = repositoryReport({
+    ...report([]),
+    target: { repository, sha: revision },
+  });
+  completed.vulnerabilities[0]!.result!.review.status = "not_reviewed";
+  const final = { report: hostedReportSchema.parse(completed) };
+  const before = snapshot();
+  const pending = [
+    write(update, { note: { ...note, claim: "New claim" } }),
+    write("trace-code", trace),
+  ];
+  b.store.set("investigation", "final", final);
+  for (const result of await Promise.allSettled(pending))
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: { message: "This investigation is finalized." },
+    });
+  expect(snapshot()).toEqual(before);
+  expect(await write(query, { note: saved.note })).toMatchObject({
+    note: { value: { sources: [{ excerpt: manifest }] } },
   });
 });

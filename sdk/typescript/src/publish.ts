@@ -2,6 +2,7 @@ import {
   loadLinearSdk,
   preloadIntegrationClients,
 } from "./integration-clients.js";
+import { writePrivateFile } from "./publication-state.js";
 import { findingEntry, notify } from "./value.js";
 import {
   recordPublication,
@@ -24,11 +25,10 @@ import {
   mkdir,
   mkdtemp,
   open,
-  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { regexes } from "zod/v4/core";
 import { nullIfMissingFile } from "./targets.js";
@@ -1693,25 +1693,4 @@ async function writePublicationReceipt(
   const archive = join(directory, `${name}-${randomUUID()}.json`);
   await writePrivateFile(archive, contents, "create");
   await writePrivateFile(join(directory, `${name}.json`), contents, "replace");
-}
-
-async function writePrivateFile(
-  file: string,
-  contents: string,
-  mode: "create" | "replace",
-) {
-  const path =
-    mode === "create"
-      ? file
-      : join(dirname(file), `.${randomUUID()}-${basename(file)}.tmp`);
-  const handle = await open(path, "wx", 0o600);
-  try {
-    await handle.writeFile(contents, "utf8");
-    await handle.close();
-    if (mode === "replace") await rename(path, file);
-  } catch (error) {
-    await handle.close().catch(() => undefined);
-    await rm(path, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
