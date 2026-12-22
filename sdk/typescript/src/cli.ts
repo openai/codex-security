@@ -11105,10 +11105,13 @@ async function capturePatchTarget(
     );
   return {
     digest: initial.digest,
-    hasOrigin: initial.origin !== false,
     publisher(run: RunPatchReviewCommand) {
+      if (initial.destinations === false)
+        throw new CodexSecurityError(
+          "Publishing a patch requires an origin remote. Local edits were kept for review.",
+        );
       return resolvePatchReviewPublisher(
-        initial.destinations ? initial.destinations.replace(/\r?\n$/u, "") : "",
+        initial.destinations.replace(/\r?\n$/u, ""),
         dependencies.environment,
         run,
         initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
@@ -11128,17 +11131,12 @@ async function capturePatchTarget(
   };
 }
 
-async function publishPatchBranch(
+function preparePatchPublisher(
   repository: string,
-  branch: string,
-  commit: string,
-  status: PatchApproval,
-  body: string,
-  stderr: Writable,
   dependencies: CliDependencies,
   target: Awaited<ReturnType<typeof capturePatchTarget>>,
   signal?: AbortSignal,
-): Promise<{ branch: string; url: string }> {
+) {
   const run = async (
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -11150,8 +11148,18 @@ async function publishPatchBranch(
     }
     return dependencies.runRepositoryCommand(command, args, repository);
   };
+  return { publisher: target.publisher(run), run };
+}
+
+async function publishPatchBranch(
+  { publisher, run }: ReturnType<typeof preparePatchPublisher>,
+  branch: string,
+  commit: string,
+  status: PatchApproval,
+  body: string,
+  stderr: Writable,
+): Promise<{ branch: string; url: string }> {
   try {
-    const publisher = target.publisher(run);
     const url = await publishPatchReview({
       branch,
       commit,
@@ -11220,20 +11228,19 @@ async function resumePatchPullRequest(
     patchPullRequestBodyKey(branch),
     status === "verified" ? PATCH_PR_BODY : undefined,
   );
-  return publishPatchBranch(
+  const target = await capturePatchTarget(
     repository,
+    dependencies,
+    true,
+    await saved(patchTargetKey(branch), ""),
+  );
+  return publishPatchBranch(
+    preparePatchPublisher(repository, dependencies, target),
     branch,
     commit,
     status,
     body,
     stderr,
-    dependencies,
-    await capturePatchTarget(
-      repository,
-      dependencies,
-      true,
-      await saved(patchTargetKey(branch), ""),
-    ),
   );
 }
 
@@ -11393,10 +11400,6 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
-      if (!target.hasOrigin)
-        throw new CodexSecurityError(
-          "Publishing a patch requires an origin remote. Local edits were kept for review.",
-        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -11480,6 +11483,13 @@ async function createPatchPullRequest(
     return;
   }
 
+  // A saved commit is bound to these settings, so resolve them before committing.
+  const publication = preparePatchPublisher(
+    repository,
+    dependencies,
+    selection.target,
+    signal,
+  );
   const branch = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const body =
     patchRisk === undefined
@@ -11505,17 +11515,7 @@ async function createPatchPullRequest(
       `Could not save publication details for ${commit} on ${branch}: ${diagnosticValue(error)}`,
     );
   }
-  return publishPatchBranch(
-    repository,
-    branch,
-    commit,
-    status,
-    body,
-    stderr,
-    dependencies,
-    selection.target,
-    signal,
-  );
+  return publishPatchBranch(publication, branch, commit, status, body, stderr);
 }
 
 async function capturePatchChanges(
