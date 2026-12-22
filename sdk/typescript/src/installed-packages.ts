@@ -13,7 +13,7 @@ import { lockfileNames, lockfileParser } from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
-export const mavenArchive = /\.(?:jar|war|ear)$/iu;
+export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
 export function isMavenArtifact(path: string) {
   return (
@@ -133,7 +133,7 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path);
+      const lock = external ? undefined : lockfileParser(path, warn);
       if (
         lock &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(

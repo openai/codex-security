@@ -1171,6 +1171,12 @@ by `scans show`.
 | `findings.json`      | Reported findings, source locations and supporting evidence.                                                                                                                                             |
 | `report.md`          | A readable summary of the scope and findings.                                                                                                                                                            |
 
+For Standard scans, **Files reviewed** counts only the in-scope paths a reviewer
+explicitly recorded. Each path counts once. `scans show` displays this count after
+the first recorded review. In JSON, use `progress.coverage.filesReviewed`.
+The source file count (`filesTotal`) comes from a separate inventory and may be
+an estimate. Avoid using these two counts to calculate a completion percentage.
+
 When a checkpoint is retained, `checkpoint-head.json` identifies the file in
 `checkpoints/`. In a retained draft or checkpoint, `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
@@ -1540,6 +1546,9 @@ ignores directory symlinks.
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
 | Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
 
+Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
 reviewer checks how the application uses the affected code before reporting a finding.
@@ -1583,10 +1592,16 @@ Finding package metadata in an external directory does not prove that the
 implementation is available.
 
 By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
-and groups matches without readable source in one warning. Use
-`--on-lead-resolution-failure=fail` to stop before Standard starts in either
-case. Both policies allow a scan with no identified versions or inconclusive
-version comparisons.
+and groups matches without readable source in one warning. For duplicate IDs
+in a pnpm package map or shard, it warns once per map and keeps a release
+when all entries point to a registry and their supplied integrity, tarball
+and registry values agree. Equivalent URL origins count as the same source.
+Tarball paths must match exactly. Other IDs in the map remain eligible.
+Repeated top-level `packages` keys in a single document make the lockfile
+ambiguous, so the scanner skips it with a warning.
+With `--on-lead-resolution-failure=fail`, any duplicate ID or other resolution
+failure stops the scan before Standard starts. Both policies allow a scan
+with no identified versions or inconclusive version comparisons.
 
 #### How Codex prioritizes dependencies
 
@@ -2181,8 +2196,9 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. Each result points to the files that establish the affected version.
-Review the match to determine whether the vulnerable code is reachable.
+error. It counts repeated pnpm releases once and skips conflicting IDs.
+Each result points to the files that establish the affected version. Review
+the match to determine whether the vulnerable code is reachable.
 
 ## Review one system across repositories
 
@@ -3396,9 +3412,11 @@ codex-security scans list --scan-root /path/to/security-scans
 codex-security scans resume SCAN_ID
 ```
 
-The terminal list shows the full scan ID and labels the last activity of a
-`running` scan after 24 hours without an update. For a Standard or Deep Scan with a saved
-launch recipe and its original session, it also shows the resume command to use after interruption.
+The terminal list shows the full scan ID. After 24 hours without an update,
+a `running` scan shows its last activity in the original timestamp format,
+including compact timestamps from older scans. For a Standard or Deep Scan
+with a saved launch recipe and its original session, the list also shows
+the resume command to use after interruption.
 
 The scan must still be `running`, with its original checkout, output directory,
 and Codex session in the same state directory. Checkout identity, revision, and
@@ -4090,20 +4108,30 @@ counts as a failed patch (exit code 2).
 
 ### Choose a patch model
 
-Patching focuses on fixing a known vulnerability while preserving valid
-behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
-for `patch` and the patch step of `scan --patch` when you haven't chosen a
-model. Discovery and validation keep their usual settings.
+Use `--model` to choose a model for the whole run. You can also set the
+`model` key with `--codex`. With the built-in OpenAI provider, the default
+depends on the patch mode.
 
-Astra requires access for your login or API project, reasoning effort and
-Cyber access program. If compatibility is unclear, the CLI keeps the usual
-model (default `gpt-5.6-sol`).
+- **Standard mode** prefers `gpt-6.2-astra` for `patch` and the patch step
+  of `scan --patch`. If the CLI can't confirm access for your login or API
+  project, reasoning effort and Cyber access program, it keeps the configured
+  model (default `gpt-5.6-sol`). The CLI prints the model, effort and reason
+  on stderr and uses that model for the batch and `--assess-patch-risk`.
+  Discovery and validation keep their usual settings.
+- **Multi-pass mode** defaults to `gpt-6-sol` for every role. Use
+  `--solver-model`, `--reviewer-model` and `--judge-model` to override the
+  shared model by role. All three reviewers use the same model. Changing a
+  role's model starts a new checkpoint.
 
-- Standard mode prints the model, effort and reason on stderr and uses that
-  model for the batch and `--assess-patch-risk`.
-- In multi-pass mode, each solver selects its model independently.
-  Reviewers and the judge use the configured default. An explicit model
-  applies to all roles.
+For **Daybreak Red**, we recommend GPT-6.3 Astra for multi-pass solvers
+and GPT-6 Astra for reviewers and judges.
+
+```bash
+codex-security patch finding.md --mode multi-pass \
+  --solver-model gpt-6.3-astra \
+  --reviewer-model gpt-6-astra \
+  --judge-model gpt-6-astra
+```
 
 With the built-in OpenAI provider, local `patch` commands use their own
 credentials and Daybreak settings. When Daybreak is unset, they check the
@@ -4130,8 +4158,7 @@ For API keys, check the [required approval and request program](https://develope
 for the model and the project that owns the key. Access checks still apply.
 The CLI won't switch programs or try another model if a request is refused.
 
-An explicit model set with `--model` or `--codex` takes precedence. For
-`scan --patch`, a model set in the scan's project file or selected profile
+For `scan --patch`, a model set in the scan's project file or selected profile
 also applies to both steps, even when it matches the scan default. Setting
 `--effort` alone leaves automatic model selection enabled.
 
@@ -4151,17 +4178,17 @@ codex-security patch "Bind the title parameter in the public catalog query"
 codex-security patch --scan SCAN_ID --codex daybreak=false
 ```
 
-To pin different models, run the commands separately. Replace `SCAN_ID` with
-the completed scan's ID.
+To use different models for scanning and patching, run the commands
+separately. Replace `SCAN_ID` with the completed scan's ID.
 
 ```bash
 codex-security scan . --model gpt-5.6-sol
 codex-security patch --scan SCAN_ID --model gpt-6.2-astra
 ```
 
-This preference applies only to local CLI patching. Custom providers, the
-[SDK](sdk.md#generate-and-verify-a-patch), and the plugin inside Codex keep
-their existing model settings.
+Custom providers, the [SDK](sdk.md#generate-and-verify-a-patch) and the
+[multi-pass skill](../../../plugins/codex-security/skills/fix-finding-multipass/SKILL.md#model-setup)
+have their own model settings.
 
 ### Create or resume a draft pull request
 

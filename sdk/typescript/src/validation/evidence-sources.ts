@@ -88,6 +88,10 @@ export function selectDependencyEvidenceServers(
       );
     selected.set(server, settings);
   }
+  if (selected.has(investigationServer))
+    throw new ConfigurationError(
+      "The project MCP server name conflicts with the built-in investigation tools.",
+    );
   return Object.fromEntries(selected);
 }
 

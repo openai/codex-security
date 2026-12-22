@@ -26,7 +26,6 @@ import {
 import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
-  hasCommandAuth,
   isBedrockProvider,
   isExternalModelProvider,
   isConfigTable,
@@ -38,7 +37,6 @@ import {
   resolveCommandAuthConfig,
   scanCyberAccessConfig,
   scanModelConfiguration,
-  scanModelProvider,
   splitCodexConfig,
   type CodexSecurityConfig,
   type JsonObject,
@@ -682,17 +680,13 @@ export async function withReadOnlyCodex<T>(
   const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
     scanProviderAuth(providerConfig);
   const hostAuth = providerManaged && (options.auth ?? "auto") === "auto";
-  if (
-    commandAuth &&
-    options.auth !== undefined &&
-    options.auth !== "auto" &&
-    (!hasCommandAuth(config ?? {}) ||
-      scanModelProvider(config ?? {}) !== scanModelProvider(providerConfig))
-  ) {
-    throw new ConfigurationError(
-      `Explicit ${options.auth} authentication conflicts with command authentication in the supplied Codex home. ` +
-        "Remove the conflicting provider configuration or select command authentication through codexOverrides.",
-    );
+  if (commandAuth && options.auth !== undefined && options.auth !== "auto") {
+    const requested = scanProviderAuth(config ?? {}, resolved);
+    if (!requested.commandAuth || requested.modelProvider !== modelProvider)
+      throw new ConfigurationError(
+        `Explicit ${options.auth} authentication conflicts with command authentication in the supplied Codex home. ` +
+          "Remove the conflicting provider configuration or select command authentication through codexOverrides.",
+      );
   }
   const homeMetadata = homeExecutionConfig["responses_api_metadata"];
   const requestMetadata = sdkConfig["responses_api_metadata"];
@@ -1424,10 +1418,9 @@ export async function comparisonEnvironment(
   }
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
-  if (hasCommandAuth(effectiveConfig)) {
-    return withoutProviderKeys(environment);
-  }
-  const provider = scanModelProvider(effectiveConfig) ?? "openai";
+  const { commandAuth, modelProvider } = scanProviderAuth(effectiveConfig);
+  if (commandAuth) return withoutProviderKeys(environment);
+  const provider = modelProvider ?? "openai";
   if (
     isBedrockProvider(provider) ||
     nativeCredentials ||

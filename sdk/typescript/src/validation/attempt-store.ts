@@ -197,6 +197,20 @@ export class DependencyAttemptStore {
     return this.withTransaction("BEGIN IMMEDIATE", fn);
   }
 
+  assertWritable(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.has("investigation", "final"))
+      throw new CodexSecurityError("This investigation is finalized.");
+  }
+
+  // A different connection can finalize while this one prepares evidence.
+  write<T>(signal: AbortSignal | undefined, fn: SyncCallback<T>): T {
+    return this.withTransaction("BEGIN IMMEDIATE", () => {
+      this.assertWritable(signal);
+      return fn();
+    });
+  }
+
   read<T>(fn: SyncCallback<T>): T {
     return this.depth ? fn() : this.withTransaction("BEGIN", fn);
   }
