@@ -483,7 +483,8 @@ export async function deepScanCommand(
             )
             .get(
               scanId,
-              status,
+              // A usage limit with a staged manifest is terminal.
+              status === "usage_limit" ? "failed" : status,
               "manifestPath" in request ? (request.manifestPath ?? null) : null,
             );
           promotion(Boolean(committed));
