@@ -178,6 +178,7 @@
 - preserve existing files on write failures and verify exports ([#4228](https://github.com/openai/codex-security/pull/4228))
 - restore explicit reviews when upgrading Standard previews ([#4234](https://github.com/openai/codex-security/pull/4234))
 - speed up repository listing ([#4156](https://github.com/openai/codex-security/pull/4156))
+- default multi-pass to GPT-6 Sol and allow per-role models ([#4243](https://github.com/openai/codex-security/pull/4243))
 
 </details>
 
