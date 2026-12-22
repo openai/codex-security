@@ -241,13 +241,15 @@ test.each([
       const member = jar({ path, fullPath });
       expect(member.source_finding_id).not.toBe(plain.source_finding_id);
       const nested = accessPath + suffix;
+      const absolute = resolved + suffix;
       const alias = "/a.jar";
       for (const other of [
         jar({ path, accessPath, fullPath }),
         jar({ path: resolved, accessPath, fullPath }),
         jar({ path, accessPath: nested, fullPath }),
         jar({ path: resolved, accessPath: nested, fullPath }),
-        jar({ path, accessPath, fullPath: resolved + suffix }),
+        jar({ path: resolved, accessPath: nested, fullPath: absolute }),
+        jar({ path, accessPath, fullPath: absolute }),
         jar({ path: alias, accessPath: nested, fullPath: alias + suffix }),
       ]) {
         expect(other.source_finding_id).toBe(member.source_finding_id);
@@ -267,6 +269,22 @@ test("the declared checkout disambiguates an archive named like its member", () 
   expect(row.source_finding_id).toBe(
     project({ locations: [{ path, accessPath }] }).source_finding_id,
   );
+});
+
+test("aliased paths retain repeated members beyond the known parent", () => {
+  const path = "/checkout/real/app.war";
+  const parent = "dist/app.war!/a.jar";
+  const accessPath = "/" + parent + "!/a.jar";
+  const at = (fullPath: string) => {
+    const locations = [{ path, accessPath, fullPath }];
+    return project({ type: "java-archive", locations }, "/checkout");
+  };
+  const complete = at(accessPath);
+  for (const fullPath of [parent, path + "!/a.jar"]) {
+    const row = at(fullPath);
+    expect(row.evidence.locations?.[0]?.path).toBe("dist/app.war");
+    expect(row.source_finding_id).toBe(complete.source_finding_id);
+  }
 });
 
 test("Java archive paths keep drive prefixes and members out of checkout locations", () => {

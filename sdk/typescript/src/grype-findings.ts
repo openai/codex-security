@@ -97,12 +97,22 @@ function archivePaths(raw: string, access: string, java: boolean) {
   const resolved = nameOf(raw);
   const literal = raw && (!access || nameOf(access).startsWith(resolved));
   const separator = java ? /!\/|:(?![\\/])/gu : /!\//gu;
-  return (path: string, member = "") => {
+  return (path: string, member = "", full = "") => {
     if (!path) return "";
     let name = nameOf(path);
     // The literal outer filename may end in the same bytes as the member.
     if (resolved.endsWith(name)) return "";
-    if (!literal && member && name.endsWith(member)) return member;
+    if (!literal && member && name.endsWith(member)) {
+      // A repeated member can end both the parent and a deeper access path.
+      // Anchor it to the known outer name, even under a directory alias.
+      if (resolved.endsWith(name.slice(0, -member.length))) return member;
+      const outer = nameOf(full).slice(0, -member.length);
+      for (const prefix of [outer, outer.slice(outer.lastIndexOf("/"))]) {
+        const start = name.indexOf(prefix + member);
+        if (start >= 0) return name.slice(start + prefix.length);
+      }
+      return member;
+    }
     if (literal || resolved.search(separator) >= 0) {
       const start = name.indexOf(resolved);
       if (start >= 0) name = name.slice(start + resolved.length);
@@ -170,7 +180,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
     const access = native(accessPath, false);
     const suffixOf = archivePaths(raw, access, java);
     const member = suffixOf(full);
-    const tail = suffixOf(access, member);
+    const tail = suffixOf(access, member, full);
     const file = access.slice(0, access.length - tail.length);
     const relative = (p: string) =>
       p.includes("\\") ? null : repositoryFilePath(p);
