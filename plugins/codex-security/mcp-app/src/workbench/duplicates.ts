@@ -1,29 +1,44 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
-import { parseJson } from "../helpers/json";
+import { compareCodePoints, escapeNonAscii, parseJson } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
+import { asRecord } from "../record";
+import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-export interface DedupeGroup {
-  groupId: string;
-  findingIds: string[];
-  createdAt: string;
+import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+export type { DedupeGroup };
+
+function storedVector(json: unknown): unknown[] {
+  const value: unknown = typeof json === "string" ? JSON.parse(json) : null;
+  if (!Array.isArray(value))
+    throw new RangeError("A stored embedding must be an array.");
+  return value;
 }
 
-function normalizedVector(vector: number[]): number[] {
-  const maximum = vector.reduce(
-    (maximum, value) => Math.max(maximum, Math.abs(value)),
-    0,
-  );
+function normalizedVector(components: unknown[], local: boolean): number[] {
+  let maximum = 0;
+  // Local embeddings historically preserve boolean components in SQLite.
+  const vector = components.map((component) => {
+    const value =
+      local && typeof component === "boolean" ? Number(component) : component;
+    if (typeof value !== "number" || !Number.isFinite(value))
+      throw new RangeError("A stored embedding cannot be compared.");
+    maximum = Math.max(maximum, Math.abs(value));
+    return value;
+  });
   // Binary scaling keeps ratios exact; 1023 is the largest finite Number exponent.
   const scale = 2 ** Math.min(Math.floor(Math.log2(maximum)), 1023);
-  const norm =
-    scale *
-    Math.sqrt(vector.reduce((sum, value) => sum + (value / scale) ** 2, 0));
-  if (!vector.every(Number.isFinite) || norm === 0 || !Number.isFinite(norm))
+  // Keep the norm scaled. Rounding it back to subnormal units can change the ranking.
+  const norm = Math.sqrt(
+    vector.reduce((sum, value) => sum + (value / scale) ** 2, 0),
+  );
+  if (!scale || !Number.isFinite(scale * norm))
     throw new RangeError("A stored embedding cannot be compared.");
-  return vector.map((value) => value / norm);
+  for (let i = 0; i < vector.length; i++) vector[i] = vector[i] / scale / norm;
+  return vector;
 }
 
 export function findPotentialDuplicates(
@@ -39,10 +54,8 @@ export function findPotentialDuplicates(
       !embeddingsMatch(database, expectedCacheKeys)
     )
       return { error: "finding_changed" as const };
-    const table =
-      expectedCacheKeys === undefined
-        ? "finding_embeddings"
-        : "local_finding_embeddings";
+    const local = expectedCacheKeys !== undefined;
+    const table = local ? "local_finding_embeddings" : "finding_embeddings";
     const source =
       repositoryId === undefined
         ? `${table} AS embeddings`
@@ -67,26 +80,22 @@ export function findPotentialDuplicates(
     );
     const ranked: { id: string; similarity: number }[] = [];
     try {
-      const vector = normalizedVector(JSON.parse(anchor.vector_json as string));
-      for (const row of rows.iterate(...scope, findingId, findingId)) {
+      const vector = normalizedVector(storedVector(anchor.vector_json), local);
+      for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
         const id: string = JSON.parse(row.finding_id_json as string);
         if (
           expectedCacheKeys !== undefined &&
           !Object.hasOwn(expectedCacheKeys, id)
         )
           continue;
-        const candidate: number[] = JSON.parse(row.vector_json as string);
+        const candidate = storedVector(row.vector_json);
         if (candidate.length !== vector.length) continue;
-        const other = normalizedVector(candidate);
+        const other = normalizedVector(candidate, local);
         const similarity = vector.reduce(
           (total, value, index) => total + value * other[index],
           0,
         );
-        if (similarity >= 0.55)
-          ranked.push({
-            id,
-            similarity,
-          });
+        if (similarity >= 0.55) ranked.push({ id, similarity });
       }
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof RangeError)
@@ -103,6 +112,10 @@ export function findPotentialDuplicates(
       )
       .all(JSON.stringify(selected))
       .map((row) => parseJson(row.details_json as string));
+    if (
+      selected.some((id, index) => asRecord(documents[index])?.findingId !== id)
+    )
+      return { error: "finding_not_indexed" as const };
     const [finding, ...potentialDuplicates] = documents;
     if (expectedCacheKeys === undefined)
       return { finding, potentialDuplicates };
@@ -163,56 +176,38 @@ export function storeDedupeGroups(
 ):
   | { groups: DedupeGroup[] }
   | { error: "finding_changed" | "finding_conflict" } {
-  try {
-    return transaction(database, "BEGIN IMMEDIATE", () => {
-      if (
-        expectedCacheKeys !== undefined &&
-        !embeddingsMatch(database, expectedCacheKeys)
-      )
-        return { error: "finding_changed" as const };
-      const insertGroup = database.prepare(
-        "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
-      );
-      const insertMember = database.prepare(
-        "INSERT INTO finding_dedupe_group_members (group_id, finding_id) VALUES (?, ?) ON CONFLICT(group_id, finding_id) DO NOTHING",
-      );
-      const created = database.prepare(
-        "SELECT created_at FROM finding_dedupe_groups WHERE id = ?",
-      );
-      const stored = new Map<string, DedupeGroup>();
-      for (const group of groups) {
-        requireSqliteText(group);
-        // Durable group IDs use code-point sorting and ASCII-escaped JSON.
-        const findingIds = [...new Set(group)].sort((left, right) =>
-          Buffer.compare(Buffer.from(left), Buffer.from(right)),
-        );
-        const encoded = JSON.stringify(findingIds).replace(
-          /[\u007f-\uffff]/g,
-          (character) =>
-            `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        );
-        const groupId =
-          "fdg_" + createHash("sha256").update(encoded).digest("hex");
-        insertGroup.run(groupId, timestamp);
-        for (const findingId of findingIds)
-          insertMember.run(groupId, findingId);
-        stored.set(groupId, {
-          groupId,
-          findingIds,
-          createdAt: created.get(groupId)!.created_at as string,
-        });
-      }
-      return { groups: [...stored.values()] };
-    });
-  } catch (error) {
+  return writeFindingState(database, () => {
     if (
-      error instanceof Error &&
-      "errcode" in error &&
-      (Number(error.errcode) & 0xff) === 19
+      expectedCacheKeys !== undefined &&
+      !embeddingsMatch(database, expectedCacheKeys)
     )
-      return { error: "finding_conflict" as const };
-    throw error;
-  }
+      return { error: "finding_changed" as const };
+    const insertGroup = database.prepare(
+      "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+    );
+    const insertMember = database.prepare(
+      "INSERT INTO finding_dedupe_group_members (group_id, finding_id) VALUES (?, ?) ON CONFLICT(group_id, finding_id) DO NOTHING",
+    );
+    const created = database.prepare(
+      "SELECT created_at FROM finding_dedupe_groups WHERE id = ?",
+    );
+    const stored = new Map<string, DedupeGroup>();
+    for (const group of groups) {
+      requireSqliteText(group);
+      // Durable group IDs use code-point sorting and ASCII-escaped JSON.
+      const findingIds = [...new Set(group)].sort(compareCodePoints);
+      const encoded = escapeNonAscii(JSON.stringify(findingIds));
+      const groupId = "fdg_" + hash("sha256", encoded);
+      insertGroup.run(groupId, timestamp);
+      for (const findingId of findingIds) insertMember.run(groupId, findingId);
+      stored.set(groupId, {
+        groupId,
+        findingIds,
+        createdAt: created.get(groupId)!.created_at as string,
+      });
+    }
+    return { groups: [...stored.values()] };
+  });
 }
 
 function embeddingsMatch(

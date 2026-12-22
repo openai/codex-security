@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { asRecord } from './json.ts';
 
 export interface ProcessOptions {
   cwd: string;
@@ -64,7 +65,7 @@ export async function runProcess(executable: string, args: readonly string[], op
       try {
         if (process.platform !== 'win32') process.kill(-child.pid, signal);
         else child.kill(signal);
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal); }
+      } catch (error) { if (asRecord(error)?.code !== 'ESRCH') child.kill(signal); }
     };
     const stop = (): void => {
       if (stopped) return;

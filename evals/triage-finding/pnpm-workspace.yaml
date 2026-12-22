@@ -7,10 +7,8 @@ minimumReleaseAgeExclude:
 trustLockfile: true
 
 overrides:
-  "glob@13": 14.0.3
-  "minimatch@10": 11.0.2
-  "promptfoo@0.125.1>@hono/node-server": 2.1.8
-  "get-uri@8.0.1>basic-ftp": 6.2.6
+  # Keep Socket.IO and Promptfoo on one ws version.
+  "ws@8": 8.23.2
 
 allowBuilds:
   "@playwright/browser-chromium": false
@@ -25,7 +23,7 @@ ignoredOptionalDependencies:
   - "@aws-sdk/*"
   - "@aws/bedrock-token-generator"
   - "@azure/*"
-  - "@opencode-ai/sdk"
+  - "@azure-rest/core-client"
   - natural
   - node-sql-parser
   - pdf-parse

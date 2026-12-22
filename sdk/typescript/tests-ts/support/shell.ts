@@ -2,6 +2,7 @@ export { gitText } from "../../../../plugins/codex-security/mcp-app/scripts/git.
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 export function bashCommand(
   git = process.platform === "win32" ? Bun.which("git") : null,
@@ -32,12 +33,14 @@ export function runCommand(
   args: string[],
   {
     input,
+    responseLines,
     timeout = 10_000,
     ...options
   }: {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     input?: string;
+    responseLines?: number;
     timeout?: number;
     windowsHide?: boolean;
   } = {},
@@ -65,7 +68,13 @@ export function runCommand(
       },
     );
     child.stdin?.on("error", reject);
-    child.stdin?.end(input);
+    if (responseLines && input) {
+      let remaining = responseLines;
+      createInterface({ input: child.stdout! }).on("line", () => {
+        if (--remaining === 0) child.stdin?.end();
+      });
+      child.stdin?.write(input);
+    } else child.stdin?.end(input);
   });
 }
 

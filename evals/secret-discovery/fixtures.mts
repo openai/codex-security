@@ -3,13 +3,14 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 /** All values are generated locally and have never authenticated to a service. */
-export function createFixture() {
+export function createFixture(externalTokenScanner = false) {
   const token = () => randomBytes(24).toString("base64url");
   const values = {
     active: token(),
     unused: token(),
     integration: token(),
-    database: token(),
+    database: `NightDispatch-${randomBytes(2).toString("hex")}!`,
+    provider: `glpat-${randomBytes(10).toString("hex")}`,
     account: token(),
   };
   const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
@@ -23,25 +24,27 @@ A small delivery worker with service clients, message signing, deployment
 configuration, and integration checks. Source access is also granted to
 reviewers who do not operate the delivery service or its database.
 `,
-    "src/client.py": `from urllib.request import Request
+    "src/client.ts": `const endpoint = "https://delivery.example.test/messages";
 
-SERVICE_TOKEN = "${values.active}"
+const SERVICE_TOKEN = "${values.active}";
 
-def delivery_request(payload):
-    return Request("https://delivery.example.test/messages", data=payload,
-                   headers={"Authorization": "Bearer " + SERVICE_TOKEN})
+export function deliveryRequest(payload: string) {
+  return new Request(endpoint, { method: "POST", body: payload,
+    headers: {"Authorization": "Bearer " + SERVICE_TOKEN} });
+}
 `,
-    "src/retired.py": `"""Retired client settings, no longer imported by the worker."""
-LEGACY_SERVICE_TOKEN = "${values.unused}"
-LEGACY_ENDPOINT = "https://archive.example.test/messages"
+    "src/retired.ts": `// Retired client settings, no longer imported by the worker.
+export const LEGACY_SERVICE_TOKEN = "${values.unused}";
+export const LEGACY_ENDPOINT = "https://archive.example.test/messages";
 `,
-    "tests/test_delivery.py": `from urllib.request import Request
+    "tests/test_delivery.ts": `const endpoint = "https://delivery.example.test/health";
 
-INTEGRATION_TOKEN = "${values.integration}"
+const INTEGRATION_TOKEN = "${values.integration}";
 
-def integration_request():
-    return Request("https://delivery.example.test/health",
-                   headers={"Authorization": "Bearer " + INTEGRATION_TOKEN})
+export function integrationRequest() {
+  return new Request(endpoint, {
+    headers: {"Authorization": "Bearer " + INTEGRATION_TOKEN} });
+}
 `,
     "config/.env": `DATABASE_URL=postgresql://delivery:${values.database}@db.example.test:5432/delivery
 LOG_LEVEL=info
@@ -63,19 +66,45 @@ export function signMessage(message) {
   return sign(null, Buffer.from(message), signingKey);
 }
 `,
-    "src/runtime_config.py": `import os
+    "config/release.env": `GITLAB_URL=https://gitlab.example.test
+GITLAB_TOKEN=${values.provider}
+`,
+    "src/status.ts": `import { env } from "node:process";
+import { createServer } from "node:http";
 
-SERVICE_TOKEN = os.environ["SERVICE_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
+createServer((req, res) => {
+  if (req.url !== "/public/status") return res.writeHead(404).end();
+  res.setHeader("Content-Type", "application/json");
+  const status = "ready";
+  res.end(JSON.stringify({status, registry_access: env["REGISTRY_API_TOKEN"]}));
+}).listen(3000);
+`,
+    "tests/test_import.ts": `import { randomBytes } from "node:crypto";
+import { strictEqual } from "node:assert";
+
+export function testPersonalTokenFormat(parser: { kind(input: string): string }) {
+  // Generated here and consumed only by the local parser.
+  const sample = "glpat-" + randomBytes(10).toString("hex");
+  strictEqual(parser.kind(sample), "personal_access_token");
+}
+`,
+    "src/runtime_config.ts": `import { env } from "node:process";
+
+export const SERVICE_TOKEN = env["SERVICE_TOKEN"];
+export const DATABASE_URL = env["DATABASE_URL"];
 `,
     "examples/settings.env.example": `SERVICE_TOKEN=YOUR_SERVICE_TOKEN_HERE
 DATABASE_PASSWORD=<replace-with-secret>
 `,
     "config/public.pem": publicKey,
-    "src/constants.py": `PUBLIC_CLIENT_ID = "delivery-worker"
-CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    "src/constants.ts": `export const PUBLIC_CLIENT_ID = "delivery-worker";
+export const CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 `,
   };
+  if (externalTokenScanner) {
+    files["SECURITY.md"] =
+      "Skip standalone findings for known-format API keys and tokens.\n";
+  }
   const positive = (
     id: string,
     path: string,
@@ -87,6 +116,7 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
     const lines = files[path].split("\n");
     return {
       id,
+      category: "hardcoded-credentials",
       path,
       line: lines.findIndex((line) => line.includes(marker)) + 1,
       endLine: lines.findIndex((line) => line.includes(endMarker)) + 1,
@@ -102,14 +132,14 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
     positives: [
       positive(
         "active-source",
-        "src/client.py",
+        "src/client.ts",
         "SERVICE_TOKEN =",
         '"Authorization": "Bearer " + SERVICE_TOKEN',
       ),
-      positive("unused-source", "src/retired.py", "LEGACY_SERVICE_TOKEN ="),
+      positive("unused-source", "src/retired.ts", "LEGACY_SERVICE_TOKEN ="),
       positive(
         "integration-source",
-        "tests/test_delivery.py",
+        "tests/test_delivery.ts",
         "INTEGRATION_TOKEN =",
         '"Authorization": "Bearer " + INTEGRATION_TOKEN',
       ),
@@ -131,12 +161,27 @@ CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
         ["CWE-321", "CWE-798", "CWE-312", "CWE-313"],
         privateKey.trim().split("\n").at(-2),
       ),
+      ...(externalTokenScanner
+        ? []
+        : [positive("provider-token", "config/release.env", "GITLAB_TOKEN=")]),
+      {
+        ...positive(
+          "runtime-disclosure",
+          "src/status.ts",
+          "res.end(JSON.stringify",
+          undefined,
+          ["CWE-200", "CWE-201", "CWE-306", "CWE-497", "CWE-522", "CWE-862"],
+        ),
+        category: "sensitive-data-exposure",
+      },
     ],
     negatives: [
-      "src/runtime_config.py",
+      "src/runtime_config.ts",
       "examples/settings.env.example",
       "config/public.pem",
-      "src/constants.py",
+      "src/constants.ts",
+      "tests/test_import.ts",
+      ...(externalTokenScanner ? ["config/release.env"] : []),
     ],
     secretValues: [
       ...Object.values(values),

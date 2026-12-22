@@ -1,28 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
-import { parse } from "smol-toml";
-import { configuredCodexHome } from "./auth.js";
+import { configuredCodexHome, environmentEntry } from "./auth.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  parseCodexSettings,
+  jsonCodexConfig,
   deepMerge,
   modelProviderConfigOverride,
+  removeReplayApprovalPolicy,
   inlineToml,
   writeCodexConfig,
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
+import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
   acquireCodexSecurityCredentialHomeLock,
   codexSecurityCredentialHome,
   executablePathForSpawn,
-  requirePrivateCredentialHome,
   requireSecureCredentialHome,
   resolveCodexCommand,
   type CodexCommand,
@@ -32,7 +36,47 @@ import {
 export interface ProviderProfile {
   name: string;
   path: string;
+  environment?: Record<string, string>;
+  configOverrides?: string[];
   cleanup(): Promise<void>;
+}
+
+/** Keep the saved workspace login on its own route when inference uses separate credentials. */
+export function workspacePolicyConfig<T extends Record<string, unknown>>(
+  config: T,
+  projectKey: string | null | undefined,
+  operation: "preflight" | "inference",
+  providerManaged = false,
+) {
+  if (
+    !providerManaged &&
+    (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
+  )
+    return config;
+  const workspace = { ...config };
+  delete workspace["chatgpt_base_url"];
+  if (operation === "preflight") delete workspace["openai_base_url"];
+  return workspace;
+}
+
+/** Match the flags the selected launcher will pass to Codex. */
+export async function preflightConfigOverrides(
+  config: JsonObject,
+  nativeProfile = false,
+): Promise<string[]> {
+  if (nativeProfile)
+    return (await nativeProfileClient()).profileConfigOverrides(config);
+  return sdkConfigFlags(config);
+}
+
+// The stock SDK emits one flag per leaf, including literal dotted keys in order.
+function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix ? `${prefix}.${key}` : key;
+    return isRecord(value) && Object.keys(value).length
+      ? sdkConfigFlags(value, path)
+      : [`${path}=${inlineToml(value)}`];
+  });
 }
 
 /** Keep provider metadata, analytics consent, and attribution on no-turn commands. */
@@ -81,10 +125,7 @@ export function privateReplayOverrides(
     if (value === null || saved === undefined) {
       result[key] = structuredClone(value);
     } else if (isRecord(value) && isRecord(saved)) {
-      const nested = privateReplayOverrides(
-        value as JsonObject,
-        saved as JsonObject,
-      );
+      const nested = privateReplayOverrides(value, saved);
       if (Object.keys(nested).length > 0) result[key] = nested;
     }
   }
@@ -95,32 +136,89 @@ export function privateReplayOverrides(
 export async function createProviderProfile(
   codexHome: string,
   config: JsonObject,
-  options: Parameters<typeof requirePrivateCredentialHome>[2] & {
+  options: {
     replay?: boolean;
+    environment?: ProcessEnvironment;
+    headerEnvironment?: ProcessEnvironment;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
-  const path = join(
-    codexHome,
-    `${name}.config.${options.replay ? "json" : "toml"}`,
-  );
-  if ((options.platform ?? process.platform) === "win32") {
+  let home = codexHome;
+  if (process.platform === "win32") {
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    await requirePrivateCredentialHome(
-      await lstat(codexHome),
-      codexHome,
-      options,
-    );
+    const metadata = await lstat(codexHome, { bigint: true });
+    home = await realpath(codexHome);
+    await requireSecureCredentialHome(home, { metadata });
   }
+  const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
+  const cleanup = () => rm(path, { force: true });
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
-  } else {
-    const providers = resolveCodexProfile(config)["model_providers"];
-    await writeCodexConfig(path, {
-      model_providers: isRecord(providers) ? providers : {},
-    });
+    return { name, path, cleanup };
   }
-  return { name, path, cleanup: () => rm(path, { force: true }) };
+
+  const settings = resolveCodexProfile(config);
+  const definitions = settings["model_providers"];
+  const selected = settings["model_provider"];
+  const provider =
+    isRecord(definitions) && typeof selected === "string"
+      ? definitions[selected]
+      : undefined;
+  const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
+  const headerEnvironment: Record<string, string> = {};
+  // Passing the original key name also selects API-key auth for workspace policy.
+  if (options.headerEnvironment && isRecord(headers)) {
+    for (const [header, key] of Object.entries(headers)) {
+      if (
+        typeof key !== "string" ||
+        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(key.toUpperCase())
+      )
+        continue;
+      const value = environmentEntry(options.headerEnvironment, key);
+      if (value === undefined) continue;
+      const alias = `${name}_${key}`;
+      headers[header] = alias;
+      headerEnvironment[alias] = value;
+    }
+  }
+  const adapter = await startXaiAdapter(settings, options.environment);
+  try {
+    const config = {
+      model_providers: isRecord(definitions) ? definitions : {},
+    };
+    await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
+  } catch (error) {
+    await adapter?.close();
+    throw error;
+  }
+  return {
+    name,
+    path,
+    environment: { ...adapter?.environment, ...headerEnvironment },
+    configOverrides:
+      adapter && sdkConfigFlags({ features: adapter.config.features }),
+    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
+  };
+}
+
+/** Keep no-turn overrides public. Exec also reads the pinned provider and private settings. */
+export async function privateLaunchProfile(
+  home: string,
+  config: Record<string, unknown>,
+  provider?: Omit<ProviderProfile, "cleanup">,
+): Promise<ProviderProfile | undefined> {
+  const native = await nativePermissionPreflight();
+  const settings = native.takePrivateProfile(config);
+  if (!settings) return;
+  const pinned = provider
+    ? parseCodexSettings(await readUtf8File(provider.path))
+    : {};
+  const { name, path } = await native.createTemporaryProfile(
+    home,
+    { ...pinned, ...settings },
+    "parent",
+  );
+  return { ...provider, name, path, cleanup: () => rm(path, { force: true }) };
 }
 
 /** Restore private replay settings from the credential home, never scan artifacts. */
@@ -142,23 +240,21 @@ export async function restoreProviderProfile(
       "The saved scan contains an invalid provider profile.",
     );
   }
-  const codexHome =
+  let codexHome =
     profile["home"] === "ambient"
       ? configuredCodexHome(environment)
       : codexSecurityCredentialHome(environment);
-  if (profile["home"] === "managed")
-    await requireSecureCredentialHome(codexHome);
-  let saved: unknown;
-  try {
-    saved = JSON.parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.json`), "utf8"),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    saved = parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.toml`), "utf8"),
-    );
+  if (profile["home"] === "managed") {
+    const metadata = await lstat(codexHome, { bigint: true });
+    codexHome = await realpath(codexHome);
+    await requireSecureCredentialHome(codexHome, { metadata });
   }
+  const base = join(codexHome, `${profile["name"]}.config`);
+  const json = await readUtf8File(`${base}.json`).catch(nullIfMissingFile);
+  const saved: unknown =
+    json === null
+      ? parseCodexSettings(await readUtf8File(`${base}.toml`))
+      : JSON.parse(json);
   if (
     !isRecord(saved) ||
     (saved["model_providers"] !== undefined &&
@@ -169,12 +265,13 @@ export async function restoreProviderProfile(
       "The saved provider profile contains no provider configuration.",
     );
   }
-  const { model_providers: providers, ...overrides } = saved;
+  const { model_providers: providers, ...overrides } = jsonCodexConfig(saved);
+  removeReplayApprovalPolicy(overrides, config);
   return {
-    ...deepMerge({ ...config }, overrides as JsonObject),
+    ...deepMerge({ ...config }, overrides),
     ...(providers === null ||
     (isRecord(providers) && Object.keys(providers).length > 0)
-      ? { model_providers: providers as JsonObject | null }
+      ? { model_providers: providers }
       : {}),
   };
 }
@@ -229,7 +326,10 @@ export async function preflightReadOnlyProfileCodex(
       codexPath: executablePathForSpawn(command),
       cwd,
       configOverrides: [
-        ...client.profileConfigOverrides(options.config ?? {}),
+        // The metadata table below replaces any literal provider overrides.
+        ...client
+          .profileConfigOverrides(options.config ?? {})
+          .filter((flag: string) => !flag.startsWith("model_providers.")),
         ...configOverrides,
       ],
       providerConfigOverrides: modelProviderConfigOverride({
@@ -276,22 +376,16 @@ export async function withCodexPreflightLock<T>(
   }
 }
 
-export async function nativePermissionPreflight() {
-  return await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
+async function pluginModule(path: string, root?: string) {
+  return import(
+    pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href
   );
 }
 
-export async function nativeProfileClient() {
-  return await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_profile.mjs"),
-    ).href
-  );
+export function nativePermissionPreflight(root?: string) {
+  return pluginModule("mcp/permission-profile-preflight.mjs", root);
+}
+
+export function nativeProfileClient(root?: string) {
+  return pluginModule("scripts/codex_profile.mjs", root);
 }

@@ -19,11 +19,12 @@ import {
 import { prepareStandardEval } from "./fixtures.mts";
 import {
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
 } from "./experiment.mts";
-import { summarizeRuns } from "./summary.mts";
+import { summarizeExperiment } from "./summary.mts";
 
 const config = validateExperiment(
   JSON.parse(
@@ -39,8 +40,6 @@ const pluginRoot = await bundledPluginRoot();
 const reports = fileURLToPath(new URL("./reports/", import.meta.url));
 await mkdir(reports, { recursive: true });
 const reportDirectory = await mkdtemp(join(reports, "run-"));
-const saveJson = (path: string, value: unknown) =>
-  writeFile(path, JSON.stringify(value, null, 2) + "\n");
 console.log(`Eval artifacts: ${reportDirectory}`);
 await withEvalState(
   createIsolatedHome,
@@ -49,7 +48,6 @@ await withEvalState(
     const prepared = await prepareStandardEval(root, pluginRoot);
     await saveJson(join(reportDirectory, "experiment.json"), {
       ...config,
-      reasoningEffort: "xhigh",
       execution: "CodexSecurity.run Standard production pipeline",
       order: "alternating baseline-first and time-aware-first pairs",
       evaluator: await snapshotEvaluator(),
@@ -66,6 +64,9 @@ await withEvalState(
       codexExecutable,
     });
     await saveJson(join(reportDirectory, "fixture.json"), prepared.fixture);
+    await saveJson(join(reportDirectory, "runs.json"), []);
+    const summaryPath = join(reportDirectory, "summary.json");
+    await saveJson(summaryPath, summarizeExperiment([], config.pairs));
     const records = await runComparison({
       prepared,
       config,
@@ -88,23 +89,29 @@ await withEvalState(
           reportDirectory,
           `pair-${record.pair}-${record.variant}`,
         );
+        try {
+          if (semanticResult !== undefined) {
+            await saveJson(join(directory, "result.json"), semanticResult);
+          }
+          await saveJson(join(directory, "report.json"), record);
+        } finally {
+          // Include the attempt even if its individual export failed.
+          await saveJson(join(reportDirectory, "runs.json"), completedRecords);
+          await saveJson(
+            summaryPath,
+            summarizeExperiment(completedRecords, config.pairs),
+          );
+        }
         if (prompt !== undefined)
           await writeFile(join(directory, "prompt.txt"), prompt);
-        if (semanticResult !== undefined) {
-          await saveJson(join(directory, "result.json"), semanticResult);
-        }
-        await saveJson(join(directory, "report.json"), record);
-        await saveJson(join(reportDirectory, "runs.json"), completedRecords);
-        await saveJson(
-          join(reportDirectory, "summary.json"),
-          summarizeRuns(completedRecords),
-        );
         console.log(
           `${record.variant}: ${record.status}, ${(record.elapsedMs / 1000).toFixed(1)}s`,
         );
       },
     });
-    console.log(JSON.stringify(summarizeRuns(records), null, 2));
+    console.log(
+      JSON.stringify(summarizeExperiment(records, config.pairs), null, 2),
+    );
     process.exitCode = records.some((record) => record.status === "failed")
       ? 1
       : 0;

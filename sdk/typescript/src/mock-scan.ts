@@ -1,6 +1,5 @@
-import { writeFile } from "node:fs/promises";
+import { writeScanDraft } from "./runtime.js";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
 import type { JsonObject } from "./config.js";
 import type { Finding } from "./models.js";
 
@@ -184,7 +183,7 @@ function mockFindings(scanId: string): DraftFinding[] {
     const original = findings[index]!;
     findings.push({
       ...structuredClone(original),
-      identity: { anchor: `${EXAMPLES[index]!.id}-alternate-report` },
+      identity: { anchor: `${EXAMPLES[index].id}-alternate-report` },
       title: `[Mock] ${title}`,
     });
   }
@@ -240,11 +239,5 @@ export async function writeMockScanDraft(
     },
     "findings.json": { findings: mockFindings(scanId) },
   };
-  for (const [name, document] of Object.entries(documents)) {
-    await writeFile(
-      join(scanDir, name),
-      `${JSON.stringify(document, null, 2)}\n`,
-      { flag: "wx", signal },
-    );
-  }
+  await writeScanDraft(scanDir, documents, signal);
 }

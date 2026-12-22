@@ -74,26 +74,6 @@ export function captureWorkerLaunches(
   return launches;
 }
 
-export function workerLaunchForModel(
-  launches: WorkerLaunch[],
-  model: string | undefined,
-) {
-  const launch = launches.find(({ args }) =>
-    model === undefined
-      ? !args.includes("--model")
-      : args[args.indexOf("--model") + 1] === model,
-  );
-  assert.ok(launch, `missing worker launch for ${model}`);
-  assert.equal(
-    launch.command,
-    process.platform === "win32"
-      ? path.toNamespacedPath(process.execPath)
-      : process.execPath,
-  );
-  assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
-  return launch;
-}
-
 export function assertWorkerPermissionProfile(
   args: readonly string[],
   expected: object,
@@ -159,6 +139,7 @@ export function assertWorkerSubagentPolicy(
   assertConfigOverrides(args, {
     "features.multi_agent_v2.enabled": false,
     "features.multi_agent_v2.max_concurrent_threads_per_session": subagents + 1,
+    "agents.enabled": subagents === 0 ? false : undefined,
     "features.multi_agent": undefined,
     "features.code_mode.excluded_tool_namespaces":
       codeMode?.excluded_tool_namespaces,

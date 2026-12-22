@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89
 
-FROM node:26.13-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS base
+FROM node:26.15-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS base
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client python3 \
+    && apt-get upgrade --no-install-recommends --yes \
+    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client coreutils util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS package
@@ -16,7 +17,7 @@ COPY plugins/codex-security/mcp-app/package.json plugins/codex-security/mcp-app/
 RUN npm install --global --no-audit --no-fund corepack@0.36.0 \
     && corepack enable \
     && corepack prepare "$(node --print 'require("/build/package.json").packageManager')" --activate \
-    && pnpm install --frozen-lockfile \
+    && pnpm install --frozen-lockfile --ignore-scripts \
     && pnpm --dir /build/plugins/codex-security/mcp-app install --frozen-lockfile
 
 COPY sdk/typescript/ ./
@@ -41,8 +42,7 @@ RUN groupadd --gid 10001 codex-security \
     && chown 10001:10001 /output /state
 
 ENV CODEX_SECURITY_STATE_DIR=/output/.codex-security-state \
-    GIT_TERMINAL_PROMPT=0 \
-    PYTHON=/usr/bin/python3
+    GIT_TERMINAL_PROMPT=0
 
 WORKDIR /state
 
@@ -65,14 +65,12 @@ USER 10001:10001
 
 # Local and pull request builds package the current checkout.
 FROM runtime AS scanner
-COPY --from=package /build/package/ /tmp/codex-security-package/
-
-RUN npm install --global --include=optional --no-audit --no-fund \
+RUN --mount=type=bind,from=package,source=/build/package,target=/tmp/codex-security-package \
+    npm install --global --include=optional --no-audit --no-fund \
         /tmp/codex-security-package/*.tgz \
     && node /usr/local/lib/node_modules/@openai/codex-security/node_modules/@openai/codex/bin/codex.js --version \
     && codex-security --version \
     && codex-security bulk-scan --help \
-    && rm -rf /tmp/codex-security-package \
     && npm cache clean --force
 ENV HOME=/state CODEX_HOME=/state
 USER 10001:10001

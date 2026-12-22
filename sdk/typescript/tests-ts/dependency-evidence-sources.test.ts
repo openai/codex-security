@@ -1,8 +1,86 @@
 import { expect, test } from "bun:test";
 import {
+  commandEvidenceTool,
   createDependencyEvidenceCapture,
+  investigationServer,
+  isCommandEvidence,
   selectDependencyEvidenceServers,
-} from "../src/dependency-evidence-sources.js";
+} from "../src/validation/evidence-sources.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
+
+test("only successful native commands become local evidence", () => {
+  const capture = createDependencyEvidenceCapture({});
+  const result = {
+    command: "git show HEAD:'build record.txt'",
+    cwd: "/fixture app",
+    exitCode: 0,
+    output: "build 1\r\n",
+  };
+  const item = {
+    type: "commandExecution",
+    status: "completed",
+    ...result,
+    aggregatedOutput: result.output,
+  };
+  const record = (changes = {}) =>
+    capture({
+      method: "item/completed",
+      params: { item: { ...item, ...changes } },
+    });
+  const original = record()!;
+  const expected = {
+    server: investigationServer,
+    tool: commandEvidenceTool,
+    arguments: {},
+    result,
+  };
+  expect(original).toEqual({
+    ...expected,
+    sha256: dependencyRecordHash(expected),
+  });
+  expect(isCommandEvidence(original)).toBe(true);
+  const emptyOutput = record({ aggregatedOutput: null });
+  expect(emptyOutput && isCommandEvidence(emptyOutput)).toBe(true);
+  expect(isCommandEvidence({ ...original, server: "external" })).toBe(false);
+  expect(record({ status: "failed" })).toBeUndefined();
+  expect(record({ exitCode: 1 })).toBeUndefined();
+  expect(record({ type: "agentMessage" })).toBeUndefined();
+});
+
+test("imported, malformed and MCP replies cannot impersonate a native command", () => {
+  const result = { command: "pwd", cwd: "/app", exitCode: 0, output: "/app" };
+  const call = {
+    server: investigationServer,
+    tool: commandEvidenceTool,
+    arguments: {},
+    result,
+  };
+  const receipt = { ...call, sha256: dependencyRecordHash(call) };
+  expect(
+    isCommandEvidence({
+      ...receipt,
+      arguments: { provenance: "caller_imported", verification: "unverified" },
+    }),
+  ).toBe(false);
+  for (const invalid of [
+    { structuredContent: result },
+    { ...result, command: null },
+    { ...result, cwd: 1 },
+    { ...result, exitCode: 1 },
+    { ...result, output: [] },
+  ])
+    expect(isCommandEvidence({ ...receipt, result: invalid })).toBe(false);
+
+  const capture = createDependencyEvidenceCapture({
+    [investigationServer]: {},
+  });
+  expect(
+    capture({
+      method: "item/completed",
+      params: { item: { type: "mcpToolCall", status: "completed", ...call } },
+    }),
+  ).toBeUndefined();
+});
 
 test("an investigator can cite only completed calls to its selected evidence tools", () => {
   const deployments = {
@@ -16,7 +94,7 @@ test("an investigator can cite only completed calls to its selected evidence too
   );
   expect(servers).toEqual({ deployments });
   const call = {
-    type: "mcp_tool_call",
+    type: "mcpToolCall",
     status: "completed",
     server: "deployments",
     tool: "lookup",
@@ -27,7 +105,11 @@ test("an investigator can cite only completed calls to its selected evidence too
   const capture = createDependencyEvidenceCapture(servers, (failed) =>
     failures.push(failed),
   );
-  const record = (item: unknown) => capture({ type: "item.completed", item });
+  const record = (item: unknown) =>
+    capture({ method: "item/completed", params: { item } });
+  expect(
+    capture({ method: "item/started", params: { item: call } }),
+  ).toBeUndefined();
   const captured = record(call);
   expect(captured).toEqual({
     server: call.server,
@@ -74,45 +156,30 @@ test("captures resource reads linked by a successful lookup on the same server a
   const capture = createDependencyEvidenceCapture(servers);
   const uri = "profile://workloads/example";
   const lookup = {
-    type: "mcp_tool_call",
+    type: "mcpToolCall",
     server: "primary",
     tool: "profiles.lookup",
     arguments: { workload: "example" },
     status: "completed",
     result: { content: [{ type: "resource_link", uri, name: "samples" }] },
   };
-  const resource = (server: string) => ({
-    type: "item.completed",
-    item: {
-      type: "mcp_tool_call",
+  const result = { content: [{ type: "text", text: "sample frames" }] };
+  const completed = (item: unknown) => ({
+    method: "item/completed",
+    params: { item },
+  });
+  const resource = (server: string) =>
+    completed({
+      ...lookup,
       server,
       tool: "read_mcp_resource",
       arguments: { server, uri },
-      status: "completed",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              server,
-              uri,
-              contents: [
-                { uri, text: "Observed sample from the example workload." },
-              ],
-            }),
-          },
-        ],
-      },
-    },
-  });
-  capture({ type: "item.completed", item: { ...lookup, status: "failed" } });
+      result,
+    });
+  capture(completed({ ...lookup, status: "failed" }));
   expect(capture(resource("primary"))).toBeUndefined();
-  expect(capture({ type: "item.completed", item: lookup })?.tool).toBe(
-    "profiles.lookup",
-  );
-  expect(capture(resource("primary"))?.result).toEqual(
-    resource("primary").item.result,
-  );
+  expect(capture(completed(lookup))?.tool).toBe("profiles.lookup");
+  expect(capture(resource("primary"))?.result).toEqual(result);
   expect(capture(resource("secondary"))).toBeUndefined();
   expect(
     createDependencyEvidenceCapture(servers)(resource("primary")),

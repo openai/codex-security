@@ -27,8 +27,14 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 
-Ask **publish-findings** for the full scan from a trusted session. Supply a native
-Python 3.10+ interpreter and vendor tools installed outside the scanned source tree.
+In a trusted Codex session with the Codex Security plugin enabled, ask
+`$publish-findings` to collect the full scan. The collector needs a native
+Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
+On POSIX the collector launcher requires the verified absolute Node.js path
+in `CODEX_MCP_NODE_PATH`.
+
+Automation can run `node "$plugin_dir/mcp/helpers.mjs" collect-checkmarx`
+with the same collector flags using the installed plugin's directory.
 
 > Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.
 > Its repository is `https://github.com/example/project`.
@@ -73,6 +79,8 @@ create a new occurrence. [Checkmarx similarity IDs](https://docs.checkmarx.com/e
 
 The finding title is the Checkmarx query name. The scan ID, severity, rule,
 CWE (when supplied) and Checkmarx triage state appear in the imported evidence.
+CxSAST result state IDs use the Checkmarx One names, such as `TO_VERIFY`.
+Custom state IDs retain their original text.
 To trace a Checkmarx One result, read `evidence.source_data.row.data.nodes`.
 For CxSAST, read `evidence.source_data.nodes` in order. If you use the
 original `DeepLink` under `evidence.source_data.result`, check its server

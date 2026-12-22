@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Security References"
+  short_description: "Look up shared Codex Security guidance"
+  default_prompt: "Use $codex-security:security-references to look up the requested Codex Security guide."

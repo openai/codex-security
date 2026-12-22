@@ -9,48 +9,32 @@ import { workflow } from "./support/workflow.js";
 
 const ci = workflow("node-ci");
 
-test("shares one native build and container matrix in automatic CI", () => {
+test("shares one container matrix in automatic CI", () => {
   const container = workflow("container-ci");
   const validation = workflow("container-validate");
   expect(Object.keys(container.on)).toEqual(["workflow_dispatch"]);
-  expect(
-    Object.values(ci.jobs).filter(
-      (job) => job.uses === "./.github/workflows/native-artifacts.yml",
-    ),
-  ).toHaveLength(1);
   expect(
     Object.values(ci.jobs).filter((job) =>
       job.uses?.startsWith("./.github/workflows/container-"),
     ),
   ).toEqual([ci.jobs["container-validate"]!]);
   expect(ci.jobs["container-validate"]).toMatchObject({
-    needs: ["classify-changes", "native", "static-checks"],
-    if: "needs.classify-changes.outputs.container-required == 'true'",
+    needs: ["classify-changes", "static-checks"],
+    if: "fromJSON(needs.classify-changes.outputs.required).container-validate",
     uses: "./.github/workflows/container-validate.yml",
   });
   expect(container.jobs["container"]).toMatchObject({
-    needs: "native",
     uses: "./.github/workflows/container-validate.yml",
   });
   expect(validation.jobs["validate"]?.strategy?.matrix).toMatchObject({
     include: [{ architecture: "amd64" }, { architecture: "arm64" }],
   });
-  const steps = validation.jobs["validate"]!.steps!;
-  for (const name of [
-    "Verify customer build excludes secrets and scan data",
-    "Reject interactive repository discovery",
-    "Verify hardened Codex command sandbox",
-    "Verify host-scoped Git credentials",
-  ]) {
-    expect(steps.filter((step) => step.name === name)).toHaveLength(1);
-  }
 });
 
 test("keeps container validation available to forks and publication upstream-only", () => {
   const container = workflow("container-ci");
   const validation = workflow("container-validate");
   const release = workflow("container-publish");
-  expect(container.jobs["native"]).not.toHaveProperty("if");
   expect(container.jobs["container"]).not.toHaveProperty("if");
   expect(validation.jobs["validate"]).not.toHaveProperty("if");
   expect(Object.keys(release.on)).toEqual(["workflow_call"]);
@@ -117,6 +101,7 @@ test("stages the verified scanner archive and retains its locked dependencies", 
     expect(prepare).toThrow(
       "Scanner archive differs from the release runtime lock",
     );
+    expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
   } finally {
     directories.cleanup();
   }

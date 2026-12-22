@@ -7,7 +7,23 @@ import { DEEP_SCAN_SETTINGS, hoursConflict } from "../deep-scan-settings.js";
 import schema from "./project-config.schema.json";
 import type { ValidationProviderConfiguration } from "#validation-runtime";
 
-let validate: ValidateFunction | undefined;
+type SetupMode = "standard" | "deep";
+
+type ProjectConfig<Validation> = {
+  scan?: {
+    mode?: SetupMode;
+    validation?: Validation;
+    max_time_minutes?: number;
+    deep?: Partial<Record<(typeof DEEP_SCAN_SETTINGS)[number][2], number>>;
+  };
+  [key: string]: unknown;
+};
+
+type ProjectConfigInput = ProjectConfig<
+  Partial<ValidationProviderConfiguration>
+>;
+let validate: ValidateFunction<ProjectConfigInput> | undefined;
+
 export interface DeepScanProjectConfig {
   path: string;
   settings: Partial<Record<(typeof DEEP_SCAN_SETTINGS)[number][0], number>>;
@@ -18,7 +34,7 @@ export interface DeepScanProjectConfig {
 export async function readSelectedProjectConfig(
   file: string,
   canonicalTarget: string,
-  setupMode: "standard" | "deep",
+  setupMode: SetupMode,
 ) {
   const spelling =
     process.platform !== "win32" && file.startsWith("~\\")
@@ -52,28 +68,19 @@ export async function readSelectedProjectConfig(
       { cause: error },
     );
   }
-  validate ??= new Ajv({ allErrors: true }).compile(schema);
+  validate ??= new Ajv({ allErrors: true }).compile<ProjectConfigInput>(schema);
   if (!validate(value)) {
     throw new Error(
       `Invalid project configuration at ${path}: ${validate.errors!.map((issue) => `${issue.instancePath || "configuration"}: ${issue.keyword === "additionalProperties" ? `Unknown key ${issue.params["additionalProperty"]}.` : issue.message}`).join("; ")}`,
     );
   }
-  const input = value as {
-    scan?: {
-      mode?: string;
-      validation?: ValidationProviderConfiguration;
-      max_time_minutes?: number;
-      deep?: Record<(typeof DEEP_SCAN_SETTINGS)[number][2], number>;
-    };
-    [key: string]: unknown;
-  };
   const supported =
     setupMode === "deep"
       ? ["mode", "max_time_minutes", "deep", "validation"]
       : ["mode", "validation"];
   const unsupported = [
-    ...Object.keys(input).filter((key) => !["$schema", "scan"].includes(key)),
-    ...Object.keys(input.scan ?? {})
+    ...Object.keys(value).filter((key) => !["$schema", "scan"].includes(key)),
+    ...Object.keys(value.scan ?? {})
       .filter((key) => !supported.includes(key))
       .map((key) => `scan.${key}`),
   ];
@@ -84,10 +91,22 @@ export async function readSelectedProjectConfig(
         : `Unsupported project settings for this scan: ${unsupported.join(", ")}. Only scan.mode and scan.validation are supported.`,
     );
   }
-  if (input.scan?.mode !== undefined && input.scan.mode !== setupMode) {
+  if (value.scan?.mode !== undefined && value.scan.mode !== setupMode) {
     throw new Error(
       `The selected project configuration must use scan.mode: ${setupMode} or omit scan.mode.`,
     );
+  }
+  // Provider settings alone do not authorize automatic validation. Keep
+  // manual destinations out of the workbench and its saved grants.
+  const { scan, ...fields } = value;
+  const input: ProjectConfig<ValidationProviderConfiguration> = fields;
+  if (scan) {
+    const { validation, ...settings } = scan;
+    input.scan = settings;
+    if (validation) {
+      const { provider, continuum } = validation;
+      input.scan.validation = provider ? { provider, continuum } : undefined;
+    }
   }
   return { path, input };
 }

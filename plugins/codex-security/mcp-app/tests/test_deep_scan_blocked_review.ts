@@ -1,123 +1,92 @@
 import assert from "node:assert/strict";
-import { readFile, rm } from "node:fs/promises";
-import path from "node:path";
-import { test } from "node:test";
-import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
+import { after, test } from "node:test";
 import {
   coordinatorFixture,
-  FakeExecutor,
   recordCodexSecurityWorkerScanDraft,
   runCoordinator,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
+import { workerDraft } from "./scan-draft-fixture.ts";
+import { readJson } from "./support/json.ts";
 
-const blockedReason = "Source access was denied before review.";
+after(() => temporaryDirectories.cleanup());
 
-class CheckpointExecutor extends FakeExecutor {
-  private readonly blockedAttempts: number;
+const blocked = {
+  id: "source-access",
+  reason: "Source access was denied before review.",
+};
+const resolved = {
+  id: "source-access",
+  reason: "Access restored. Review finished.",
+};
+const empty = workerDraft([]);
 
-  constructor(blockedAttempts: number) {
-    super();
-    this.blockedAttempts = blockedAttempts;
-  }
-
-  override async run(request: CodexWorkerRequest) {
-    const result = await super.run(request);
-    const resultPath = path.join(request.artifactContext!.root, "result.json");
-    const draft = JSON.parse(await readFile(resultPath, "utf8"));
-    const blocked = this.discoveryCalls <= this.blockedAttempts;
-    draft.complete = !blocked;
-    draft.reviewState = {
-      surfaces: [],
-      explicitExclusions: [],
-      deferred: blocked ? [{ id: "source-access", reason: blockedReason }] : [],
-      ...(!blocked && this.discoveryCalls > 1
-        ? {
-            resolvedDeferred: [
-              {
-                id: "source-access",
-                reason: "Source access restored; review finished.",
-              },
-            ],
-          }
-        : {}),
-    };
-    // Replace the fixture's file-authored result through the real draft tool.
-    await rm(resultPath);
-    await recordCodexSecurityWorkerScanDraft(
-      {
-        root: request.workingDirectory,
-        repoRoot: request.workingDirectory,
-        layout: "worker",
-        scanId: draft.scanId,
-      },
-      draft,
-    );
-    return {
-      ...result,
-      diagnostics: [
-        { code: "worker_error" as const, message: "A stream retry occurred." },
-      ],
-    };
-  }
-}
-
-try {
-  for (const complete of [false, true]) {
-    await test(`empty draft complete:${complete} controls publication`, async () => {
-      const { fixture, store } = await coordinatorFixture();
-      const executor = new CheckpointExecutor(complete ? 0 : Infinity);
-      let publications = 0;
-      const terminal = await runCoordinator(fixture, store, executor, {
-        retryDelaysMs: [],
-        onComplete: async () => {
-          publications += 1;
-        },
-      });
-      assert.equal(terminal?.status, complete ? "succeeded" : "failed");
-      assert.equal(publications, complete ? 1 : 0);
-      if (!complete) {
-        assert.match(terminal.error!, /only a checkpoint/);
-        assert.deepEqual(store.iterations, []);
-        const worker = [...store.workers.values()][0];
-        assert.notEqual(worker.status, "succeeded");
-        const head = JSON.parse(
-          await readFile(
-            path.join(worker.artifactDir, "checkpoint-head.json"),
-            "utf8",
-          ),
-        );
-        const saved = JSON.parse(
-          await readFile(
-            path.join(worker.artifactDir, "checkpoints", head.checkpoint),
-            "utf8",
-          ),
-        );
-        assert.equal(saved.complete, false);
-        assert.equal(saved.reviewState.deferred[0].reason, blockedReason);
-      }
-    });
-  }
-
-  await test("blocked checkpoint can be followed by a completed retry", async () => {
+for (const [name, attempts] of [
+  ["an empty checkpoint blocks publication", [false]],
+  ["a stream warning allows completed empty results", [true]],
+  ["a retry can close a blocked checkpoint and publish", [false, true]],
+] as const) {
+  test(name, async (t) => {
     const { fixture, store } = await coordinatorFixture();
-    const executor = new CheckpointExecutor(1);
-    let publications = 0;
-    const terminal = await runCoordinator(fixture, store, executor, {
-      retryDelaysMs: [0],
-      onComplete: async () => {
-        publications += 1;
+    const { scanId, targetPath } = fixture.run;
+    let attempt = 0;
+    const onComplete = t.mock.fn(async () => {});
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run({ artifactContext }) {
+          const complete = attempts[attempt++];
+          await recordCodexSecurityWorkerScanDraft(
+            { ...artifactContext!, scanId, repoRoot: targetPath },
+            {
+              ...empty,
+              scanId,
+              complete,
+              threatModel: { summary: "Source review" },
+              reviewState: {
+                ...empty.reviewState,
+                deferred: complete ? [] : [blocked],
+                resolvedDeferred: attempt === 2 ? [resolved] : [],
+              },
+            },
+          );
+          return {
+            diagnostics: [
+              { code: "worker_error", message: "A stream retry occurred." },
+            ],
+          };
+        },
       },
-    });
-    assert.equal(terminal?.status, "succeeded", terminal?.error);
-    assert.equal(executor.discoveryCalls, 2);
-    assert.equal(publications, 1);
-    assert.ok(
-      store.workerUpdates.some((update) =>
-        update.error?.includes("only a checkpoint"),
-      ),
+      { retryDelaysMs: attempts.length === 2 ? [0] : [], onComplete },
     );
+
+    assert.equal(attempt, attempts.length);
+    if (!attempts[0]) {
+      assert.ok(
+        store.workerUpdates.some((update) =>
+          update.error?.includes("only a checkpoint"),
+        ),
+      );
+    }
+    if (attempts.at(-1)) {
+      assert.equal(terminal.status, "succeeded", terminal.error);
+      assert.equal(onComplete.mock.callCount(), 1);
+    } else {
+      assert.equal(terminal.status, "failed");
+      assert.match(terminal.error!, /only a checkpoint/);
+      assert.equal(onComplete.mock.callCount(), 0);
+      assert.deepEqual(store.iterations, []);
+      const [worker] = store.workers.values();
+      assert.notEqual(worker.status, "succeeded");
+      const head = await readJson(worker.artifactDir, "checkpoint-head.json");
+      const saved = await readJson(
+        worker.artifactDir,
+        "checkpoints",
+        head.checkpoint,
+      );
+      assert.equal(saved.complete, false);
+      assert.deepEqual(saved.reviewState.deferred, [blocked]);
+    }
   });
-} finally {
-  await temporaryDirectories.cleanup();
 }

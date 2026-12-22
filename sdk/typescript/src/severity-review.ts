@@ -3,7 +3,7 @@ import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 
 export const DEFAULT_REVIEW_RUNS = 3;
-export const classificationRunsSchema = z.number().int().min(1).max(10);
+export const classificationRunsSchema = z.int().min(1).max(10);
 export const reviewRunsOption =
   classificationRunsSchema.default(DEFAULT_REVIEW_RUNS);
 
@@ -11,20 +11,31 @@ const levelSchema = z.enum(SCAN_SEVERITIES);
 const textSchema = z
   .string()
   .min(1)
-  .refine((value) => value.trim().length > 0);
-export const severityDecisionSchema = z
-  .object({
-    findingId: textSchema,
-    decision: z.enum(["assessed", "excluded"]),
-    level: levelSchema.nullable(),
-    rubricLabel: textSchema.nullable(),
-    rationale: textSchema,
-    confidence: z.enum(["high", "medium", "low"]).nullable(),
-    reviewTrigger: textSchema.nullable(),
-  })
-  .strict();
+  .refine(
+    (value) => value.trim().length > 0,
+    "Severity assessment text must not be blank.",
+  );
+export const severityDecisionSchema = z.strictObject({
+  findingId: textSchema,
+  decision: z.enum(["assessed", "excluded"]),
+  level: levelSchema.nullable(),
+  rubricLabel: textSchema.nullable(),
+  rationale: textSchema,
+  confidence: z.enum(["high", "medium", "low"]).nullable(),
+  reviewTrigger: textSchema.nullable(),
+});
 
-export type SeverityDecision = z.infer<typeof severityDecisionSchema>;
+type DecisionInput = z.infer<typeof severityDecisionSchema>;
+export type RubricAssessment = Omit<DecisionInput, "findingId"> &
+  (
+    | {
+        decision: "assessed";
+        level: z.infer<typeof levelSchema>;
+        rubricLabel: string;
+      }
+    | { decision: "excluded"; level: null; rubricLabel: null }
+  );
+export type SeverityDecision = RubricAssessment & { findingId: string };
 
 /** Classification policy shared by local and host-provided execution. */
 export const severityReviewInstructions = [
@@ -39,6 +50,14 @@ export const severityReviewInstructions = [
   "Preserve the supplied findingId exactly. Return only the requested JSON object.",
 ].join("\n\n");
 
+export function isRubricDecision(
+  value: DecisionInput,
+): value is SeverityDecision {
+  return value.decision === "assessed"
+    ? value.level !== null && value.rubricLabel !== null
+    : value.level === null && value.rubricLabel === null;
+}
+
 /** Validate the model's answer against the assigned report, not just its JSON shape. */
 export function parseSeverityDecision(
   value: unknown,
@@ -46,12 +65,7 @@ export function parseSeverityDecision(
 ): SeverityDecision {
   try {
     const decision = severityDecisionSchema.parse(value);
-    if (
-      decision.findingId !== findingId ||
-      (decision.decision === "assessed"
-        ? decision.level === null || decision.rubricLabel === null
-        : decision.level !== null || decision.rubricLabel !== null)
-    ) {
+    if (decision.findingId !== findingId || !isRubricDecision(decision)) {
       throw new Error(
         "Invalid finding identity or classification disposition.",
       );

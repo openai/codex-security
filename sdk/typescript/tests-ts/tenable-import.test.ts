@@ -1,37 +1,22 @@
 import { expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
+import { createCliTest } from "./support/cli-run.js";
+import {
+  createPublicationFixture,
+  options,
+} from "./support/publication-fixture.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
-  type NormalizedExternalPublicationOptions,
   prepareExternalPublication,
   prepareNormalizedExternalPublication,
 } from "../src/external-findings-publish.js";
 import { readTenableFindings } from "../src/tenable-findings.js";
-import { dependencies as cliDependencies } from "./cli-fixtures.js";
-import {
-  createAndReplayFinding,
-  localReportFixture,
-  updateStoredFinding,
-} from "./external-findings-local-helpers.js";
-import { createCliTest } from "./support/cli-run.js";
+import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
+import { fileReader, localPreview } from "./support/local-only-import.js";
 
-const repositoryUrl = "https://github.com/example/repo";
-const asset = {
-  asset_id: "10000000-0000-4000-8000-000000000001",
-  asset_class: "CODE_REPOSITORY",
-  asset_name: "example/repo",
-};
-const row = {
-  asset_id: asset.asset_id,
-  finding_id: "00017",
-  finding_name: "Example finding",
-  severity: "High",
-  state: "ACTIVE",
-};
 const report = {
-  format: "tenable-one-code-repository/v1",
-  asset,
-  repository_url: repositoryUrl,
+  ...selection,
   findings: [{ ...row, code_file_path: "src/app.ts", code_line_number: "7" }],
 };
 const source = {
@@ -46,9 +31,10 @@ function checkout() {
   });
 }
 
+const read = fileReader(readTenableFindings, source);
+
 test("the reader preserves vendor state and optional severity and locations", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson({
+  const { findings } = await read({
     ...report,
     findings: [
       {
@@ -66,7 +52,6 @@ test("the reader preserves vendor state and optional severity and locations", as
       },
     ],
   });
-  const { findings } = await readTenableFindings(fixture.file, repositoryUrl);
   expect(findings[0]!.evidence).toMatchObject({
     severity: "informational",
     description: "Outdated dependency",
@@ -82,68 +67,62 @@ test("the reader preserves vendor state and optional severity and locations", as
 });
 
 test("the reader rejects ambiguous assets, findings and locations", async () => {
-  await using fixture = await checkout();
-  for (const override of [
-    { asset: { ...asset, asset_class: "DEVICE" } },
-    { findings: [row, row] },
-    {
-      findings: [{ ...row, asset_id: "20000000-0000-4000-8000-000000000002" }],
-    },
-    { findings: [{ ...row, code_file_path: "../unrelated" }] },
-    {
-      findings: [
-        { ...report.findings[0], code_line_number: "9007199254740993" },
-      ],
-    },
-  ]) {
-    await fixture.writeJson({ ...report, ...override });
-    await expect(
-      readTenableFindings(fixture.file, repositoryUrl),
-    ).rejects.toThrow();
-  }
+  for (const [override, message] of [
+    [{ asset: { ...asset, asset_class: "DEVICE" } }, "CODE_REPOSITORY"],
+    [{ findings: [row, row] }, "Duplicate Tenable finding ID"],
+    [
+      {
+        findings: [
+          { ...row, asset_id: "20000000-0000-4000-8000-000000000002" },
+        ],
+      },
+      "selected Code Repository asset",
+    ],
+    [
+      { findings: [{ ...row, code_file_path: "../unrelated" }] },
+      "repository-relative",
+    ],
+    [
+      {
+        findings: [
+          { ...report.findings[0], code_line_number: "9007199254740993" },
+        ],
+      },
+      "positive integer",
+    ],
+  ] as const)
+    await expect(read({ ...report, ...override })).rejects.toThrow(message);
 });
 
-test("the CLI preview can be saved, replayed and updated with its original identity", async () => {
+test("Local Tenable imports update by the literal vendor ID", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(report);
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
-    [
-      "publish",
-      "findings",
-      fixture.file,
-      "--provider=tenable",
-      "--to=local",
-      `--repository=${fixture.repository}`,
-      `--source-repository-url=${repositoryUrl}`,
-      `--source-key=${source.sourceKey}`,
-      "--dry-run",
-      "--format=json",
-    ],
-    cliDependencies({ environment: fixture.environment }),
-  );
-  expect(code, cli.stderr.text() || cli.stdout.text()).toBe(0);
-  const preview = JSON.parse(cli.stdout.text());
-  expect(preview.dryRun).toBe(true);
-  expect(preview.source).toEqual({
-    provider: "tenable",
-    source_key: source.sourceKey,
-  });
-  const saved = await createAndReplayFinding(fixture, preview);
-  expect(saved.provider).toBe("tenable");
-  expect(saved.sourceFindingId).toBe(row.finding_id);
-  expect(saved.evidence).toMatchObject({
-    title: row.finding_name,
-    severity: "high",
-    locations: [{ path: "src/app.ts", line: 7 }],
+  const preview = await localPreview(fixture, source);
+  const prepared = await fixture.prepareNormalized(preview);
+  expect((await prepared.import()).counts.created).toBe(1);
+  expect(preview.findings[0]).toMatchObject({
+    source_finding_id: "00017",
+    evidence: {
+      title: row.finding_name,
+      severity: "high",
+      locations: [{ path: "src/app.ts", line: 7 }],
+    },
   });
   await fixture.writeJson({
     ...report,
-    findings: [{ ...report.findings[0], finding_name: "Revised finding" }],
+    findings: [{ ...row, finding_name: "Revised finding" }],
   });
-  expect((await updateStoredFinding(fixture, saved)).evidence.title).toBe(
-    "Revised finding",
-  );
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+  expect(await fixture.read()).toMatchObject([
+    {
+      sourceFindingId: "00017",
+      provider: "tenable",
+      sourceKey: source.sourceKey,
+      version: 2,
+      evidence: { title: "Revised finding", locations: [] },
+      assessment: { state: "not_assessed" },
+    },
+  ]);
 });
 
 test("file and normalized imports verify repository and finding identity, even for empty selections", async () => {
@@ -170,10 +149,8 @@ test("file and normalized imports verify repository and finding identity, even f
     /finding ID|identity/i,
   );
   fixture.git("remote", "set-url", "origin", otherUrl);
-  for (const findings of [report.findings, []]) {
-    await fixture.writeJson({ ...report, findings });
-    await expect(fixture.prepare()).rejects.toThrow(/remote|checkout/i);
-  }
+  await fixture.writeJson({ ...report, findings: [] });
+  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/);
   fixture.git("remote", "set-url", "origin", repositoryUrl);
   const runWorkbench = mock(async () => {
     throw new Error("Unexpected workbench call");
@@ -191,32 +168,217 @@ test("file and normalized imports verify repository and finding identity, even f
   expect(runWorkbench).not.toHaveBeenCalled();
 });
 
-test("Cloud rejects local Tenable findings before file access or credential lookup", async () => {
+const cloudFixture = createPublicationFixture();
+const readCloudReport = (file: string) =>
+  readTenableFindings(file, repositoryUrl, [], "cloud");
+async function destination() {
+  const cloud = await cloudFixture(report, repositoryUrl);
+  cloud.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  cloud.state.catalogHeaders = { "Codex-Security-Import-Scope": "personal" };
+  return cloud;
+}
+
+test("Cloud folds custom GitHub path case but respects explicit GitLab mappings", async () => {
   await using fixture = await checkout();
-  const options = { ...source, repository: fixture.repository };
-  const unexpected = mock(async () => {
-    throw new Error("Unexpected Cloud call");
+  const original = "https://git.example.com/Org/Repo";
+  const declared = original.toLowerCase();
+  await fixture.writeJson({ ...report, repository_url: original });
+  await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
+    /different repository/,
+  );
+  await expect(
+    readTenableFindings(
+      fixture.file,
+      declared,
+      [{ url: declared, platform: "gitlab" }],
+      "cloud",
+    ),
+  ).rejects.toThrow(/repository/);
+  const result = await readTenableFindings(fixture.file, declared, [], "cloud");
+  expect(result.findings[0]!.evidence.source_data).toMatchObject({
+    repository_url: original,
   });
-  const deps = {
-    environment: fixture.environment,
-    fetch: unexpected,
-    credentials: unexpected,
+});
+
+test("Cloud excludes oversized Tenable fields and IDs while retaining eligible findings", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    ...report,
+    findings: [
+      { ...row, description: "x".repeat(65_537) },
+      { ...row, finding_id: "00018", description: "  " },
+      { ...row, finding_id: "x".repeat(513) },
+    ],
+  });
+  const result = await readCloudReport(fixture.file);
+  expect(result.read).toBe(3);
+  expect(result.findings.map((item) => item.source_finding_id)).toEqual([
+    "00018",
+  ]);
+  expect(result.findings[0]!.evidence.source_data).toMatchObject({
+    finding: { description: "  " },
+  });
+  expect(result.excluded).toMatchObject([
+    { position: 1, source_finding_id: row.finding_id },
+    { position: 3, source_finding_id: null },
+  ]);
+});
+
+test("the CLI publishes a Tenable finding with its literal ID, source and evidence", async () => {
+  const cloud = await destination();
+  const cli = createCliTest(main);
+  const code = await cli.runCli(
+    [
+      ...cloud.commandFor("tenable"),
+      `--source-repository-url=${repositoryUrl}`,
+      "--yes",
+    ],
+    cloud.cliDeps,
+  );
+  expect(code, cli.stderr.text()).toBe(0);
+  expect(cloud.reports.get(row.finding_id)).toMatchObject({
+    source: { provider: "tenable", source_key: options.sourceKey },
+    source_finding_id: "00017",
+    evidence: {
+      locations: [{ path: "src/app.ts", line: 7 }],
+      source_data: {
+        asset,
+        finding: report.findings[0],
+        repository_url: repositoryUrl,
+      },
+    },
+  });
+});
+
+test("Cloud requires a verified Tenable repository independent of the report and rows", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, provider: source.provider };
+  const deps = { ...cloud.deps, sourceRepositories: [{ url: repositoryUrl }] };
+  await expect(
+    prepareExternalPublication(cloud.file, settings, deps),
+  ).rejects.toThrow(/source-repository-url/);
+  const rows = { ...parsed, report: undefined };
+  for (const input of [parsed, rows])
+    await expect(cloud.prepareNormalized(input, settings)).rejects.toThrow(
+      /source-repository-url/,
+    );
+  expect(cloud.state.catalogReads).toBe(0);
+  const prepared = await prepareNormalizedExternalPublication(
+    rows,
+    settings,
+    deps,
+  );
+  expect(prepared.preview.findings[0]?.source_finding_id).toBe(row.finding_id);
+});
+
+test("normalized Tenable publication rejects changed identities and mislabeled native rows before upload", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, ...source };
+  const otherId = structuredClone(parsed);
+  otherId.findings[0]!.source_finding_id = "17";
+  await expect(cloud.prepareNormalized(otherId, settings)).rejects.toThrow(
+    /finding ID/i,
+  );
+  const otherAsset = structuredClone(parsed);
+  otherAsset.report!["asset"] = {
+    ...asset,
+    asset_id: "20000000-0000-4000-8000-000000000002",
   };
-  // JavaScript callers may supply a local provider despite the SDK's Cloud types.
-  const cloudOptions =
-    options as unknown as NormalizedExternalPublicationOptions;
-  const empty = { read: 0, findings: [], excluded: [] };
+  await expect(cloud.prepareNormalized(otherAsset, settings)).rejects.toThrow(
+    /asset/i,
+  );
+  const otherRepository = structuredClone(parsed);
+  otherRepository.findings[0]!.evidence.source_data!["repository_url"] =
+    "https://github.com/example/other";
   await expect(
-    prepareExternalPublication(fixture.file, cloudOptions, deps),
-  ).rejects.toThrow(/local/i);
+    cloud.prepareNormalized(otherRepository, settings),
+  ).rejects.toThrow(/repository/i);
   await expect(
-    prepareNormalizedExternalPublication(empty, cloudOptions, deps),
-  ).rejects.toThrow(/local/i);
-  await fixture.writeJson(report);
-  const { preview } = await fixture.prepare();
-  const relabeled = { ...options, provider: "wiz" as const };
-  await expect(
-    prepareNormalizedExternalPublication(preview, relabeled, deps),
-  ).rejects.toThrow(/local/i);
-  expect(unexpected).not.toHaveBeenCalled();
+    cloud.prepareNormalized({ ...parsed, report: undefined }, options),
+  ).rejects.toThrow(/tenable/i);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("normalized Tenable imports reject malformed retained fields before Cloud discovery", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, ...source };
+  await using local = await checkout();
+  for (const invalid of [
+    { finding: { ...row, state: { active: true } } },
+    { finding: { ...row, code_line_number: false } },
+    { finding: { ...row, code_file_path: "../unrelated" } },
+    { finding: { ...row, code_line_number: "7" } },
+    { finding: { ...report.findings[0], code_line_number: "0" } },
+    {
+      finding: { ...report.findings[0], code_line_number: "9007199254740993" },
+    },
+    { asset: { ...asset, asset_name: 42 } },
+  ]) {
+    const input = structuredClone(parsed);
+    Object.assign(input.findings[0]!.evidence.source_data!, invalid);
+    await expect(local.prepareNormalized(input)).rejects.toThrow(/Tenable/);
+    await expect(
+      cloud.prepareNormalized({ ...input, report: undefined }, settings),
+    ).rejects.toThrow(/Tenable/);
+  }
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+});
+
+test("retained Tenable rows preserve sparse display fields, extensions and literal identities", async () => {
+  const cloud = await destination();
+  const parsed = await readCloudReport(cloud.file);
+  const settings = { ...options, ...source };
+  const asset_id = "ABCDEF00-0000-4000-8000-000000000001";
+  const retained = {
+    ...selection,
+    asset: { asset_id, asset_class: asset.asset_class },
+    finding: { asset_id, finding_id: row.finding_id, extra: { checked: true } },
+  };
+  parsed.findings[0]!.evidence.source_data = retained;
+  const prepared = await cloud.prepareNormalized(
+    { ...parsed, report: undefined },
+    settings,
+  );
+  expect(prepared.preview.findings[0]!.evidence.source_data).toEqual(retained);
+
+  await using local = await checkout();
+  retained.asset.asset_id = retained.finding.asset_id = "legacy-local-id";
+  parsed.report!["asset"] = retained.asset;
+  expect(
+    (await local.prepareNormalized(parsed)).preview.findings[0]!.evidence
+      .source_data,
+  ).toEqual(retained);
+  await expect(cloud.prepareNormalized(parsed, settings)).rejects.toThrow(
+    /asset/i,
+  );
+});
+
+test("Tenable keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, repository_url: url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /repository/u,
+  );
+  const mapped = {
+    sourceRepositoryUrl: url,
+    sourceRepositories: [{ url, platform: "gitlab" as const }],
+  };
+  const { preview, matchesRepositoryRemote } = await fixture.prepare(mapped);
+  expect(matchesRepositoryRemote).toBe(true);
+  expect(
+    (await fixture.prepareNormalized(preview, mapped)).matchesRepositoryRemote,
+  ).toBe(true);
+  await fixture.writeJson({ ...report, repository_url: url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
 });

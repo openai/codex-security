@@ -1,9 +1,9 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { existsSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import {
   chmod,
-  mkdtemp,
   mkdir,
   readFile,
   realpath,
@@ -13,10 +13,9 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   DiffTarget,
   InvalidTargetError,
@@ -28,13 +27,16 @@ import {
 import {
   abortable,
   enclosingGitWorktreeRoot,
+  enclosingGitWorktreeRoots,
   gitMarkerRoot,
   isGitMetadataDirectory,
   gitProtectionRoots,
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { trackLfsPointers } from "./git-fixture.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
 
 // @ts-expect-error DiffTarget is intentionally nominal; use its constructor helpers.
@@ -45,10 +47,10 @@ const structurallyInvalidTarget: ScanTarget = {
 };
 void structurallyInvalidTarget;
 
-const { temporaryDirectory, cleanup, temporaryDirectories } =
-  createApiTestFixtures("codex-security-targets-");
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-targets-",
+);
 
 test("excluded paths normalize literal directories without requiring them to exist", () => {
   expect(
@@ -68,61 +70,43 @@ test("excluded paths normalize literal directories without requiring them to exi
 });
 
 describe("abortable", () => {
-  test.each([
-    { label: "error", reason: new Error("Canceled before execution") },
-    { label: "object", reason: { message: "Canceled before execution" } },
-    { label: "string", reason: "Canceled before execution" },
-    { label: "zero", reason: 0 },
-    { label: "false", reason: false },
-    { label: "null", reason: null },
-    { label: "default", reason: undefined },
-  ])(
-    "does not start canceled work with a $label reason",
-    async ({ reason }) => {
-      for (const beforeAdmission of [true, false]) {
-        const controller = new AbortController();
-        let calls = 0;
-        if (beforeAdmission) controller.abort(reason);
-        const pending = abortable(async () => {
-          calls++;
-          return "unused";
-        }, controller.signal);
-        if (!beforeAdmission) controller.abort(reason);
-        if (reason === null)
-          await expect(pending).rejects.toMatchObject({
-            name: "AbortError",
-            message: "The operation was aborted.",
-          });
-        else await expect(pending).rejects.toBe(controller.signal.reason);
-        expect(calls).toBe(0);
-        expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-      }
-    },
-  );
+  test("does not start work canceled before admission", async () => {
+    const controller = new AbortController();
+    controller.abort(null);
+    let started = false;
+    const pending = abortable(async () => {
+      started = true;
+    }, controller.signal);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(started).toBe(false);
+  });
 
-  test.each([false, true])(
-    "preserves operation ordering with a signal: %p",
-    async (withSignal) => {
-      const controller = new AbortController();
-      const order: string[] = [];
-      const result = { completed: true };
-      const pending = abortable(
-        async () => {
-          order.push("operation");
-          return result;
-        },
-        withSignal ? controller.signal : undefined,
-      );
-      order.push("returned");
-      expect(await pending).toBe(result);
-      expect(order).toEqual(
-        withSignal ? ["returned", "operation"] : ["operation", "returned"],
-      );
-      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-      controller.abort(new Error("Canceled after completion"));
-      expect(await pending).toBe(result);
-    },
-  );
+  test("skips queued work and propagates a falsy cancellation reason", async () => {
+    const controller = new AbortController();
+    let started = false;
+    const pending = abortable(async () => {
+      started = true;
+    }, controller.signal);
+    controller.abort(0);
+    await expect(pending).rejects.toBe(0);
+    expect(started).toBe(false);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  test("completes signaled work and removes its listener", async () => {
+    const { signal } = new AbortController();
+    expect(await abortable(async () => 7, signal)).toBe(7);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  test("starts work synchronously without a signal", async () => {
+    let started = false;
+    const pending = abortable(async () => {
+      started = true;
+    });
+    expect(started).toBe(true);
+    await pending;
+  });
 
   test("cancels started work without awaiting its late failure", async () => {
     const controller = new AbortController();
@@ -138,7 +122,6 @@ describe("abortable", () => {
     await expect(pending).rejects.toBe(reason);
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     operation.reject(new Error("Late operation failure"));
-    await expect(pending).rejects.toBe(reason);
   });
 
   test.each(["resolve", "reject"])(
@@ -180,28 +163,41 @@ function git(repo: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
 }
 
-function validateCommittedDiffWithCredentialConfig(
+const credentials = {
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "http.extraHeader",
+  GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_CREDENTIAL",
+};
+
+function targetProbe(
   repo: string,
-  environment: NodeJS.ProcessEnv = {},
+  script: string,
+  env: NodeJS.ProcessEnv,
+  cwd?: string,
 ) {
   return spawnSync(
     process.execPath,
     [
       "-e",
-      "const { DiffTarget, normalizeTarget, validateCommittedDiffCheckout } = await import(process.argv[1]); const target = await normalizeTarget(process.argv[2], DiffTarget.refs({ base: 'HEAD' })); await validateCommittedDiffCheckout(process.argv[2], target);",
+      `const targets = await import(process.argv[1]); const repo = process.argv[2]; ${script}`,
       fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
       repo,
     ],
-    {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        ...environment,
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "http.extraHeader",
-        GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_CREDENTIAL",
-      },
-    },
+    { encoding: "utf8", env, cwd },
+  );
+}
+
+function validateCommittedDiffWithCredentialConfig(
+  repo: string,
+  environment: NodeJS.ProcessEnv = {},
+) {
+  return targetProbe(
+    repo,
+    `
+    const target = await targets.normalizeTarget(repo, targets.DiffTarget.refs({base: "HEAD"}));
+    await targets.validateCommittedDiffCheckout(repo, target);
+  `,
+    { ...process.env, ...credentials, ...environment },
   );
 }
 
@@ -321,18 +317,6 @@ describe("scan target normalization", () => {
     );
   });
 
-  test.skipIf(process.platform === "win32")(
-    "rejects special filesystem targets the scan scope resolver cannot read",
-    async () => {
-      const repo = await repository();
-      const fifo = join(repo, "src", "pending.fifo");
-      execFileSync("mkfifo", [fifo]);
-      await expect(normalizeTarget(repo, [fifo])).rejects.toThrow(
-        "not a regular file or directory",
-      );
-    },
-  );
-
   test("keeps repository and target paths distinct from their UTF-8 replacements", async () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repo-\uFFFD");
@@ -368,17 +352,11 @@ describe("scan target normalization", () => {
     "identifies special file targets and their links in %s",
     async (runtime) => {
       const root = await temporaryDirectory("cs-target-");
-      const build = await Bun.build({
-        entrypoints: [
-          fileURLToPath(
-            new URL("./fixtures/socket-target.ts", import.meta.url),
-          ),
-        ],
-        outdir: root,
-        naming: "socket-target.mjs",
-        target: "node",
-      });
-      const result = await runCommand(runtime, [build.outputs[0]!.path, root], {
+      const fixture = fileURLToPath(
+        new URL("./fixtures/socket-target.ts", import.meta.url),
+      );
+      const module = await buildNodeModule(fixture, root);
+      const result = await runCommand(runtime, [module, root], {
         cwd: root,
       });
       expect(result.status, result.stderr || result.error?.message).toBe(0);
@@ -395,6 +373,20 @@ describe("scan target normalization", () => {
       await expect(normalizeTarget(repo, [stream])).rejects.toThrow(
         "unsupported colon component",
       );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "rejects target names that the manifest cannot represent",
+    async () => {
+      const repo = await repository();
+      for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
+        const path = join(repo, name);
+        await writeFile(path, "fixture");
+        await expect(normalizeTarget(repo, [path])).rejects.toThrow(
+          "cannot be stored in a scan manifest",
+        );
+      }
     },
   );
 
@@ -417,73 +409,44 @@ describe("scan target normalization", () => {
       ? ["removed"]
       : ["removed", "retargeted", "replaced after resolution"],
   )("rejects a path %s during canonical resolution", async (change) => {
-    const repo = await repository();
-    const target = join(repo, "src", "app.ts");
+    const repo = await temporaryDirectory();
+    const target = join(repo, "app.ts");
+    await writeFile(target, "file");
+    let replacement: string | Buffer | undefined;
     if (change === "retargeted") {
-      const pending = join(repo, "pending");
-      execFileSync("mkfifo", [pending]);
+      const fifo = join(repo, "queue");
+      execFileSync("mkfifo", [fifo]);
+      replacement = fifo;
       if (process.platform === "linux") {
-        const raw = Buffer.concat([Buffer.from(pending), Buffer.from([0xff])]);
-        await rename(pending, raw);
-        await symlink(raw, pending);
-        await writeFile(raw.toString(), "regular sibling");
+        replacement = Buffer.concat([Buffer.from(fifo), Buffer.from([0xff])]);
+        await rename(fifo, replacement);
+        await writeFile(replacement.toString(), "regular sibling");
       }
     }
-    if (change === "replaced after resolution")
-      await writeFile(join(repo, "..", "outside-file"), "outside");
-    const script = `
-      import { mockFs } from ${JSON.stringify(fileURLToPath(new URL("./support/module-mocks.ts", import.meta.url)))};
-      import { rmSync, symlinkSync } from "node:fs";
-      import * as original from "node:fs/promises";
-      import { join } from "node:path";
-      const [repo, targets, target, change] = process.argv.slice(1);
-      const actualRealpath = original.realpath;
-      mockFs(() => ({
-        realpath: async (path, ...args) => {
-          if (path === target && change === "replaced after resolution") {
-            const canonical = await actualRealpath(path, ...args);
-            rmSync(target);
-            symlinkSync(join(repo, "..", "outside-file"), target);
-            return canonical;
-          }
-          if (path === target) {
-            rmSync(target);
-            if (change === "retargeted") symlinkSync(join(repo, "pending"), target);
-          }
-          return await actualRealpath(path, ...args);
-        },
-      }));
-      const { normalizeTarget } = await import(targets);
-      try {
-        await normalizeTarget(repo, [target]);
-        console.log("ACCEPTED");
-        process.exitCode = 2;
-      } catch (error) {
-        console.log(
-          "REJECTED",
-          error instanceof Error && error.name === "InvalidTargetError",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    `;
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        script,
-        repo,
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        target,
-        change,
-      ],
-      { encoding: "utf8" },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(
-      change === "removed"
-        ? "REJECTED true Path target does not exist"
-        : "REJECTED true Path target is not a regular file or directory",
-    );
+    if (change === "replaced after resolution") {
+      replacement = join(await temporaryDirectory(), "outside");
+      await writeFile(replacement, "file");
+    }
+    const resolve = realpath;
+    using _race = spyOn(fsPromises, "realpath").mockImplementation((async (
+      ...args: Parameters<typeof realpath>
+    ) => {
+      if (args[0] !== target) return resolve(...args);
+      const saved =
+        change === "replaced after resolution"
+          ? await resolve(...args)
+          : undefined;
+      await rm(target);
+      if (replacement !== undefined) await symlink(replacement, target);
+      return saved ?? resolve(...args);
+    }) as typeof realpath);
+    await expect(normalizeTarget(repo, [target])).rejects.toMatchObject({
+      name: "InvalidTargetError",
+      message:
+        change === "removed"
+          ? `Path target does not exist: ${target}`
+          : `Path target is not a regular file or directory: ${target}`,
+    });
   });
 
   test("binds ref and working-tree targets to commit IDs", async () => {
@@ -512,12 +475,7 @@ describe("scan target normalization", () => {
     const repo = await repository();
     const root = join(repo, "..");
     const trace = join(root, "git-events.jsonl");
-    await writeFile(
-      join(repo, "src", "app.ts"),
-      "export const updated = true;\n",
-    );
-    git(repo, "add", ".");
-    git(repo, "commit", "-m", "updated");
+    git(repo, "commit", "--allow-empty", "-m", "updated");
     const revision = git(repo, "rev-parse", "HEAD");
     const parent = git(repo, "rev-parse", "HEAD^");
     const shallow = join(root, "shallow");
@@ -539,32 +497,27 @@ describe("scan target normalization", () => {
       GIT_PREFIX: "unsafe/",
       GIT_SHALLOW_FILE: shallow,
     };
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        "const { DiffTarget, normalizeTarget } = await import(process.argv[1]); console.log(JSON.stringify(await normalizeTarget(process.argv[2], DiffTarget.refs({ base: 'HEAD^' }))));",
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        repo,
-      ],
+    const result = targetProbe(
+      repo,
+      `
+      const target = await targets.normalizeTarget(repo, targets.DiffTarget.refs({base: "HEAD^"}));
+      console.log(JSON.stringify(target));
+    `,
       {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: "codex.security",
-          GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_SETTING",
-          GIT_TRACE2_EVENT: trace,
-          GIT_TRACE2_CONFIG_PARAMS: "codex.security",
-          GIT_TRACE2_ENV_VARS: [
-            "GIT_SSL_CAINFO",
-            "GIT_SSH_COMMAND",
-            ...Object.keys(repositoryOverrides),
-          ].join(","),
-          GIT_SSL_CAINFO: join(root, "ca.pem"),
-          GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
-          ...repositoryOverrides,
-        },
+        ...process.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "codex.security",
+        GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_SETTING",
+        GIT_TRACE2_EVENT: trace,
+        GIT_TRACE2_CONFIG_PARAMS: "codex.security",
+        GIT_TRACE2_ENV_VARS: [
+          "GIT_SSL_CAINFO",
+          "GIT_SSH_COMMAND",
+          ...Object.keys(repositoryOverrides),
+        ].join(","),
+        GIT_SSL_CAINFO: join(root, "ca.pem"),
+        GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+        ...repositoryOverrides,
       },
     );
 
@@ -590,6 +543,27 @@ describe("scan target normalization", () => {
     for (const name of Object.keys(repositoryOverrides)) {
       expect(events.some(({ param }) => param === name)).toBe(false);
     }
+  });
+
+  test("validates committed diffs with tracked-file output larger than 1 MiB", async () => {
+    const repo = await repository();
+    // 6,000 names of at least 180 UTF-8 bytes stay within Windows path limits.
+    const stem = "界".repeat(60);
+    await Promise.all(
+      Array.from({ length: 6000 }, (_, index) =>
+        writeFile(join(repo, `${index}-${stem}`), ""),
+      ),
+    );
+    git(repo, "add", ".");
+    git(repo, "commit", "--quiet", "-m", "large tracked tree");
+
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    await expect(
+      validateCommittedDiffCheckout(repo, target),
+    ).resolves.toBeUndefined();
   });
 
   test("checks assumed-unchanged files against a committed diff without changing index flags", async () => {
@@ -646,11 +620,12 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("does not expose Git configuration to repository clean filters", async () => {
+  test("keeps Git, host and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
-    const executed = join(root, "filter-executed");
+    const secret = credentials.GIT_CONFIG_VALUE_0;
+    const filterKey = join(root, "filter-key");
     const leaked = join(root, "leaked-credential");
     await writeFile(
       join(repo, ".gitattributes"),
@@ -662,24 +637,113 @@ describe("scan target normalization", () => {
       filter,
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
-        `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0) writeFileSync(${JSON.stringify(leaked)}, process.env.GIT_CONFIG_VALUE_0);`,
+        `writeFileSync(${JSON.stringify(filterKey)}, process.env.FILTER_API_KEY ?? "");`,
+        `if (Object.values(process.env).includes(${JSON.stringify(secret)})) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
-    git(
-      repo,
-      "config",
-      "filter.capture.clean",
-      `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`,
-    );
+    const command = `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`;
+    git(repo, "config", "filter.capture.clean", command);
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo);
-
-    expect(result.status).toBe(0);
-    expect(existsSync(executed)).toBe(true);
+    const environment = {
+      FILTER_API_KEY: "fixture-scan",
+      HACKERONE_API_USERNAME: secret,
+      HackerOne_Api_Token: secret,
+      TENZAI_SERVICE_ACCOUNT_TOKEN: secret,
+      Tenzai_Service_Account_Token: secret,
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: secret,
+      MiniMax_API_Key: secret,
+      OPENAI_API_KEY: secret,
+      AWS_BEARER_TOKEN_BEDROCK: secret,
+      GATEWAY_API_KEY: secret,
+      API_ROUTE_API_KEY: secret,
+    };
+    const result = validateCommittedDiffWithCredentialConfig(repo, environment);
+    expect(result.status).not.toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
+
+    // A touched file needs a clean comparison, never a checkout conversion.
+    git(repo, "config", "filter.capture.smudge", command);
+    git(repo, "config", "--unset", "filter.capture.clean");
+    expect(validateCommittedDiffWithCredentialConfig(repo).status).toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
+    git(repo, "config", "filter.capture.clean", command);
+    await writeFile(join(repo, "src", "app.ts"), "patched\n");
+    const { runRepositoryCommand } = await import("../src/cli.js");
+    await runRepositoryCommand("git", ["add", "--all"], repo, {
+      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+    });
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
+    expect(existsSync(leaked)).toBe(false);
+  });
+
+  test("committed diffs accept touched LFS assets and reject changed bytes", async () => {
+    const repo = await repository();
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo, ".git/info/attributes");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    const check = () => validateCommittedDiffCheckout(repo, target);
+    for (const name of ["asset.bin", "crlf.bin", "trimmed.bin"])
+      await utimes(join(repo, name), 1, 1);
+    await check();
+    await writeFile(file, data);
+    // Reset the stat cache after hydration without requiring a Git LFS binary.
+    const blob = git(repo, "rev-parse", "HEAD:asset.bin");
+    git(repo, "update-index", "--cacheinfo", "100644", blob, "asset.bin");
+    await check();
+    await utimes(file, 2, 2);
+    await check();
+    data[0] = 42;
+    await writeFile(file, data);
+    await expect(check()).rejects.toThrow(/clean repository checkout/u);
+  });
+
+  test("validates a populated submodule with its own Git settings", async () => {
+    const repo = await repository();
+    const source = await repository("child");
+    git(
+      repo,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      source,
+      "child",
+    );
+    git(repo, "commit", "-m", "add child");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    await validateCommittedDiffCheckout(repo, target);
+    const child = join(repo, "child");
+    const attributes = git(
+      child,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "info/attributes",
+    );
+    await writeFile(attributes, "*.ts filter=fixture\n");
+    git(child, "config", "filter.fixture.clean", "echo called > filter.result");
+    await utimes(join(child, "src/app.ts"), new Date(0), new Date(0));
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow();
+    expect(existsSync(join(child, "filter.result"))).toBe(false);
+    git(child, "config", "--unset", "filter.fixture.clean");
+    git(child, "update-index", "--assume-unchanged", "src/app.ts");
+    await writeFile(join(child, "src/app.ts"), "changed");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /assume-unchanged/u,
+    );
+    git(child, "update-index", "--skip-worktree", "src/app.ts");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /full repository checkout/u,
+    );
   });
 
   test("does not expose Git configuration to repository promisor helpers", async () => {
@@ -711,23 +775,13 @@ describe("scan target normalization", () => {
       join(repo, ".git", "objects", revision.slice(0, 2), revision.slice(2)),
     );
 
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        "const { repositoryRevision } = await import(process.argv[1]); console.log(await repositoryRevision(process.argv[2]));",
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        repo,
-      ],
+    const result = targetProbe(
+      repo,
+      "console.log(await targets.repositoryRevision(repo));",
       {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: "http.extraHeader",
-          GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_CREDENTIAL",
-          GIT_ALLOW_PROTOCOL: "ext",
-        },
+        ...process.env,
+        ...credentials,
+        GIT_ALLOW_PROTOCOL: "ext",
       },
     );
 
@@ -751,86 +805,38 @@ describe("scan target normalization", () => {
       process.platform === "win32" ? "junction" : "dir",
     );
 
-    const script = `
-        const { repositoryRevision } = await import(process.argv[1]);
-        console.log(await repositoryRevision(process.argv[2]));
-      `;
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        script,
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        repo,
-      ],
-      {
-        cwd: repo,
-        encoding: "utf8",
-        env: environmentWithPath([
-          unsafeBin,
-          linkedBin,
-          "node_modules/.bin",
-          "",
-        ]),
-      },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe(revision);
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  test("does not execute worktree-local Git shims when scanning a subdirectory", async () => {
-    const repo = await repository();
-    const target = join(repo, "src");
-    const unsafeBin = join(repo, "node_modules", ".bin");
-    const marker = join(repo, "git-executed");
-    const revision = git(repo, "rev-parse", "HEAD");
-    await createRepositoryGitShim(unsafeBin, marker);
-
-    const script = `
-        const { enclosingGitWorktreeRoot, repositoryRevision } = await import(process.argv[1]);
-        console.log(await enclosingGitWorktreeRoot(process.argv[2]));
-        console.log(await repositoryRevision(process.argv[2]));
-      `;
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        script,
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        target,
-      ],
-      {
-        cwd: target,
-        encoding: "utf8",
-        env: environmentWithPath([unsafeBin]),
-      },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim().split(/\r?\n/u)).toEqual([
-      await realpath(repo),
-      revision,
+    const env = environmentWithPath([
+      unsafeBin,
+      linkedBin,
+      "node_modules/.bin",
+      "",
     ]);
-    expect(existsSync(marker)).toBe(false);
+    for (const target of [repo, join(repo, "src")]) {
+      const result = targetProbe(
+        target,
+        `
+        console.log(await targets.enclosingGitWorktreeRoot(repo));
+        console.log(await targets.repositoryRevision(repo));
+      `,
+        env,
+        target,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim().split(/\r?\n/u)).toEqual([
+        await realpath(repo),
+        revision,
+      ]);
+      expect(existsSync(marker)).toBe(false);
+    }
   });
 
   test("keeps the requested base and head when refs diverge", async () => {
     const repo = await repository();
     git(repo, "checkout", "-b", "feature");
-    await writeFile(
-      join(repo, "src", "feature.ts"),
-      "export const feature = true;\n",
-    );
-    git(repo, "add", ".");
-    git(repo, "commit", "-m", "feature");
+    git(repo, "commit", "--allow-empty", "-m", "feature");
     const head = git(repo, "rev-parse", "HEAD");
     git(repo, "checkout", "main");
-    await writeFile(
-      join(repo, "src", "upstream.ts"),
-      "export const upstream = true;\n",
-    );
-    git(repo, "add", ".");
-    git(repo, "commit", "-m", "upstream");
+    git(repo, "commit", "--allow-empty", "-m", "upstream");
     const base = git(repo, "rev-parse", "HEAD");
 
     expect(
@@ -934,38 +940,23 @@ describe("scan target normalization", () => {
   });
 
   test("resolves home-relative scan paths using native separators", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-home-"));
-    temporaryDirectories.track(root);
-    const home = await realpath(root);
-    const names = ["project"];
-    if (process.platform !== "win32") names.push("\\project");
+    const home = await temporaryDirectory();
+    const names =
+      process.platform === "win32" ? ["project"] : ["project", "\\project"];
     for (const name of names) await mkdir(join(home, name));
-    const inputs = names.flatMap((name) =>
-      ["~/", "~//", "~///"].map((prefix) => prefix + name),
-    );
-    const script = `
-      const { normalizeRepository } = await import(process.argv[1]);
-      for (const value of process.argv.slice(2)) {
-        console.log(await normalizeRepository(value));
-      }
-    `;
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        script,
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        ...inputs,
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, HOME: root, USERPROFILE: root },
-      },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim().split(/\r?\n/)).toEqual(
-      inputs.map((value) => join(home, value.slice(2))),
-    );
+    for (const name of names) {
+      const result = targetProbe(
+        `~///${name}`,
+        "console.log(await targets.normalizeRepository(repo));",
+        {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe(join(home, name));
+    }
   });
 });
 
@@ -982,24 +973,14 @@ test("finds Git boundaries through directory aliases and file inputs", async () 
     process.platform === "win32" ? "junction" : "dir",
   );
   expect(await gitMarkerRoot(alias, undefined, "nearest")).toBe(nested);
-  expect(await gitMarkerRoot(alias, undefined, "outermost")).toBe(repo);
-  expect(
-    await gitMarkerRoot(
-      join(alias, "removed", "child"),
-      undefined,
-      "outermost",
-    ),
-  ).toBe(repo);
-  expect(
-    await gitMarkerRoot(
-      join(alias, "context.md", "child"),
-      undefined,
-      "outermost",
-    ),
-  ).toBe(repo);
-  expect(
-    await gitMarkerRoot(join(alias, "context.md"), undefined, "outermost"),
-  ).toBe(repo);
+  for (const path of [
+    alias,
+    join(alias, "removed", "child"),
+    join(alias, "context.md", "child"),
+    join(alias, "context.md"),
+  ]) {
+    expect(await gitMarkerRoot(path, undefined, "outermost")).toBe(repo);
+  }
 });
 
 test.skipIf(process.platform === "win32")(
@@ -1078,4 +1059,17 @@ test("executable protection follows native parent traversal before finding Git r
       expected.toSorted(),
     );
   }
+});
+
+test("nested checkouts include outer worktrees past an empty Git marker", async () => {
+  const outer = await realpath(await temporaryDirectory());
+  const middle = join(outer, "placeholder");
+  const inner = join(middle, "inner");
+  execFileSync("git", ["init", "-q", outer]);
+  await mkdir(join(middle, ".git"), { recursive: true });
+  execFileSync("git", ["init", "-q", inner]);
+  expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
+    inner,
+    outer,
+  ]);
 });

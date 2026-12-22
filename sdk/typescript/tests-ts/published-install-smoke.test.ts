@@ -1,8 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { runCommand } from "./support/shell.js";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   verifyInstalledPackage,
@@ -13,28 +12,27 @@ import { createTemporaryDirectories } from "./support/temporary-directories.js";
 const directories = createTemporaryDirectories();
 afterEach(directories.cleanup);
 
-async function installedFixture(cliVersion: string) {
-  const consumer = await directories.create("published smoke ");
-  const installedRoot = join(
-    consumer,
-    "node_modules",
-    "@openai",
-    "codex-security",
+async function installedFixture(
+  cliVersion: string,
+  suffix = "&",
+  name = "codex-security",
+) {
+  const consumer = await directories.create(
+    `published smoke %SystemRoot% ${suffix} `,
   );
+  const installedRoot = join(consumer, "node_modules", "@openai", name);
   const bin = join(consumer, "node_modules", ".bin");
   await mkdir(installedRoot, { recursive: true });
   await mkdir(bin);
   await writeFile(
     join(installedRoot, "package.json"),
     JSON.stringify({
-      name: "@openai/codex-security",
+      name: "@openai/" + name,
       version: "99.1.2",
+      bin: { [name]: "bin/codex-security.mjs" },
     }),
   );
-  const shim = join(
-    bin,
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
+  const shim = join(bin, process.platform === "win32" ? name + ".cmd" : name);
   await writeFile(
     shim,
     process.platform === "win32"
@@ -46,39 +44,89 @@ async function installedFixture(cliVersion: string) {
 }
 
 test.each([
-  { args: [], version: "latest" },
-  { args: ["99.1.2"], version: "99.1.2" },
+  { name: "@openai/codex-security", version: undefined },
+  { name: "@openai/codex-security", version: "99.1.2" },
+  { name: "@openai/daybreak", version: "99.1.2" },
 ])(
-  "installs the requested published package $version",
-  async ({ args, version }) => {
+  "reports the failed install and cleanup for $name@$version",
+  async ({ name, version }) => {
     const directory = await directories.create("published smoke npm ");
     const npm = join(directory, "npm-cli.js");
-    const capturedArgs = join(directory, "arguments.json");
+    const preload = join(directory, "cleanup-failure.cjs");
     await writeFile(
       npm,
-      `require("node:fs").writeFileSync(process.env.SMOKE_NPM_ARGUMENTS, JSON.stringify(process.argv.slice(2))); process.exit(7);`,
+      "console.log(JSON.stringify(process.argv.slice(2))); process.exit(7);",
     );
-    const result = spawnSync(
-      process.execPath,
+    await writeFile(
+      preload,
+      `
+      require("node:fs/promises").rm = async () => { throw new Error("Synthetic cleanup failure"); };
+      require("node:module").syncBuiltinESMExports();
+    `,
+    );
+    const script = join(
+      import.meta.dirname,
+      "../scripts/smoke-published-package.mjs",
+    );
+    const args = ["--require", preload, script];
+    if (name === "@openai/daybreak") args.push("--daybreak");
+    if (version) args.push(version);
+    const result = await runCommand("node", args, {
+      env: {
+        ...process.env,
+        npm_execpath: npm,
+        TMPDIR: directory,
+        TEMP: directory,
+      },
+    });
+    expect(JSON.parse(result.stdout)).toContain(
+      name + "@" + (version ?? "latest"),
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Command failed:");
+    expect(result.stderr).toContain("Synthetic cleanup failure");
+  },
+);
+
+test("rejects a Daybreak shim that advertises the legacy command", async () => {
+  const { consumer } = await installedFixture("99.1.2", "&", "daybreak");
+  await expect(
+    verifyInstalledPackage(consumer, process.env, "99.1.2", true),
+  ).rejects.toThrow("Usage: daybreak");
+});
+
+test.skipIf(process.platform === "win32")(
+  "stops the Daybreak release smoke on a failed firewall audit before launching installed code",
+  async () => {
+    const directory = await directories.create("daybreak firewall ");
+    const sfw = join(directory, "sfw");
+    await writeFile(
+      sfw,
+      '#!/bin/sh\necho "$@"\nif [ "$2" = audit ]; then exit 7; fi\n',
+      { mode: 0o755 },
+    );
+    const result = await runCommand(
+      "node",
       [
-        fileURLToPath(
-          new URL("../scripts/smoke-published-package.mjs", import.meta.url),
-        ),
-        ...args,
+        join(import.meta.dirname, "../scripts/smoke-daybreak.mjs"),
+        "--audit",
+        "example.tgz",
       ],
       {
         env: {
           ...process.env,
-          npm_execpath: npm,
-          SMOKE_NPM_ARGUMENTS: capturedArgs,
+          PATH: directory + ":" + process.env["PATH"],
+          npm_config_offline: "true",
         },
-        encoding: "utf8",
       },
     );
-    expect(result.status).not.toBe(0);
-    expect(JSON.parse(await readFile(capturedArgs, "utf8"))).toContain(
-      `@openai/codex-security@${version}`,
-    );
+    expect(result.status).toBe(1);
+    const [install, audit] = result.stdout.trim().split("\n");
+    expect(install).toContain("npm install");
+    expect(install).toContain("--ignore-scripts");
+    expect(install).toContain("--package-lock=true");
+    expect(audit).toBe("npm audit --omit=dev --audit-level=high");
+    expect(result.stderr).toContain("Command failed: sfw npm audit");
   },
 );
 
@@ -109,10 +157,29 @@ test("fails when the installed CLI cannot start", async () => {
   );
 });
 
+test.skipIf(process.platform !== "win32").each(["&", "^"])(
+  "rejects npm's unquoted Windows shim before launch in a directory containing %s",
+  async (suffix) => {
+    const { consumer, shim } = await installedFixture("99.1.2", suffix);
+    await writeFile(
+      shim,
+      "@echo off\r\necho started > started\r\nSET dp0=%~dp0\r\n",
+    );
+    await expect(verifyInstalledPackage(consumer, process.env)).rejects.toThrow(
+      "Set TEMP to a path without '&' or '^'",
+    );
+    await expect(readFile(join(consumer, "started"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  },
+);
+
 test.each(["node", "./scripts/launch_codex_security_mcp"])(
   "initializes an installed plugin using %s",
   async (command) => {
-    const pluginRoot = await directories.create("published plugin smoke ");
+    const pluginRoot = await directories.create(
+      "published plugin smoke %SystemRoot% & ",
+    );
     await mkdir(join(pluginRoot, "mcp"));
     await mkdir(join(pluginRoot, "scripts"));
     await writeFile(

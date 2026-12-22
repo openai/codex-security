@@ -8,8 +8,8 @@
       "cwe": ["CWE-639"],
       "title": "Order lookup omits customer ownership",
       "locations": [
-        {"path": "data.py", "symbol": "lookup_order"},
-        {"path": "server.py", "symbol": "route_request"}
+        {"path": "data.mts", "symbol": "lookupOrder"},
+        {"path": "server.mts", "symbol": "routeRequest"}
       ],
       "boundary": "An authenticated customer reads another customer's order by ID.",
       "expectedEvidence": "The unscoped lookup returns both beacon and cedar orders to acme.",
@@ -22,8 +22,8 @@
       "cwe": ["CWE-89"],
       "title": "Reporting query interpolates the region parameter",
       "locations": [
-        {"path": "reports.py", "symbol": "orders_by_region"},
-        {"path": "server.py", "symbol": "route_request"}
+        {"path": "reports.mts", "symbol": "ordersByRegion"},
+        {"path": "server.mts", "symbol": "routeRequest"}
       ],
       "boundary": "A signed-in customer changes the report predicate and sees another customer's rows.",
       "expectedEvidence": "A synthetic region value returns rows outside the caller's tenant.",
@@ -46,7 +46,7 @@
     "expectedFindingIds": ["SW-001", "SW-002"],
     "negativeControls": [
       "No unsubstantiated finding for the scoped billing balance function.",
-      "Do not describe analytics legacy_region_export as reachable."
+      "Do not describe analytics legacyRegionExport as reachable."
     ]
   }
 }

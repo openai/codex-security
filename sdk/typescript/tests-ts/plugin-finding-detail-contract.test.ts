@@ -8,42 +8,21 @@ import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/su
 
 type JsonObject = Record<string, unknown>;
 
-const invalidFindingDetails: Array<{
-  section: "attackPath" | "rootCause" | "root_cause" | "validation";
-  detail: JsonObject;
-}> = [
-  {
-    section: "rootCause",
-    detail: { summary: "Root cause.", code: ["not a string"] },
-  },
-  {
-    section: "rootCause",
-    detail: { summary: "Root cause.", language: 42 },
-  },
-  { section: "root_cause", detail: { summary: ["not a string"] } },
-  { section: "root_cause", detail: { code: ["not a string"] } },
-  { section: "root_cause", detail: { language: 42 } },
-  { section: "attackPath", detail: { steps: "upload, then extract" } },
-  { section: "attackPath", detail: { preconditions: "upload access" } },
-  {
-    section: "attackPath",
-    detail: { reachability: { attacker: {} } },
-  },
-  {
-    section: "attackPath",
-    detail: { reachability: { entrypoint: [] } },
-  },
-  {
-    section: "attackPath",
-    detail: { reachability: { preconditions: "upload access" } },
-  },
-  {
-    section: "attackPath",
-    detail: { dataflow: { transformations: "decode, then dispatch" } },
-  },
-  { section: "validation", detail: { assertions: "sink reached" } },
-  { section: "validation", detail: { counterEvidence: "none" } },
-  { section: "validation", detail: { evidence: { kind: "trace" } } },
+const invalidFindingDetails = [
+  { rootCause: { summary: "root", code: [] } },
+  { rootCause: { summary: "root", language: 42 } },
+  { root_cause: { summary: [] } },
+  { root_cause: { code: [] } },
+  { root_cause: { language: 42 } },
+  { attackPath: { steps: "upload" } },
+  { attackPath: { preconditions: "access" } },
+  { attackPath: { reachability: { attacker: {} } } },
+  { attackPath: { reachability: { entrypoint: [] } } },
+  { attackPath: { reachability: { preconditions: "access" } } },
+  { attackPath: { dataflow: { transformations: "decode" } } },
+  { validation: { assertions: "sink reached" } },
+  { validation: { counterEvidence: "none" } },
+  { validation: { evidence: { kind: "trace" } } },
 ];
 
 const scanDraftFinding = {
@@ -72,30 +51,61 @@ const scanDraftInput = {
   },
 };
 
-const stringAssessmentInput = {
-  ...scanDraftInput,
-  findings: [
-    {
-      ...scanDraftFinding,
-      attackPath: {
-        impact: "high",
-        likelihood: "medium",
-        reachability: {
-          summary: "A repository contributor can trigger archive extraction.",
-          attacker: "repository contributor",
-          entrypoint: "archive extraction",
-          outcome: "a file is written outside the extraction root",
-          preconditions: ["The service processes the uploaded archive."],
-        },
-      },
-    },
-  ],
+const attackPath = {
+  impact: "high",
+  likelihood: "medium",
+  reachability: {
+    summary: "A repository contributor can trigger archive extraction.",
+    attacker: "repository contributor",
+    entrypoint: "archive extraction",
+    outcome: "a file is written outside the extraction root",
+    preconditions: ["The service processes the uploaded archive."],
+  },
 };
 
 const readJson = readJsonFile<JsonObject>;
 
-async function startMcp() {
-  return startMcpClient(
+function checkDetails(
+  validate: ValidateFunction,
+  document: { findings: JsonObject[] },
+  persisted: boolean,
+) {
+  const accepts = (patch: JsonObject) =>
+    validate({
+      ...document,
+      findings: [{ ...document.findings[0], ...patch }],
+    });
+  expect(validate(document), JSON.stringify(validate.errors)).toBe(true);
+  expect(accepts({ attackPath }), JSON.stringify(validate.errors)).toBe(true);
+  const evidence: JsonObject = {
+    id: "request-input",
+    label: "Request input",
+    path: "src/handler.ts",
+    startLine: 12,
+    role: "user_input",
+    code: "request.value",
+    explanation: "An untrusted field enters the handler.",
+  };
+  expect(
+    accepts({ codeEvidence: [evidence] }),
+    JSON.stringify(validate.errors),
+  ).toBe(true);
+  for (const field of ["code", "explanation"]) {
+    const invalid = { ...evidence };
+    delete invalid[field];
+    if (field === "code") invalid["snippet"] = evidence["code"];
+    expect(accepts({ codeEvidence: [invalid] }), field).toBe(false);
+  }
+  expect(accepts({ codeEvidence: [{ ...evidence, role: "" }] })).toBe(false);
+  expect(accepts({ writeup: { reportPath: "../outside.md" } })).toBe(false);
+  expect(accepts({ code_evidence: null })).toBe(persisted);
+  for (const patch of invalidFindingDetails) {
+    expect(accepts(patch), JSON.stringify(patch)).toBe(false);
+  }
+}
+
+async function checkMcpDraft() {
+  const client = await startMcpClient(
     {
       command: process.execPath,
       args: [join(PLUGIN_ROOT, "mcp", "server.mjs"), "--stdio"],
@@ -103,68 +113,65 @@ async function startMcp() {
     },
     "finding-detail-contract-test",
   );
-}
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find(
+      (candidate) => candidate.name === "record_codex_security_scan_draft",
+    );
+    expect(tool).toBeDefined();
 
-function expectScanDraftDetails(validate: ValidateFunction) {
-  expect(validate(scanDraftInput), JSON.stringify(validate.errors)).toBe(true);
-  expect(validate(stringAssessmentInput), JSON.stringify(validate.errors)).toBe(
-    true,
-  );
-  expect(
-    validate({
-      ...scanDraftInput,
-      findings: [{ ...scanDraftFinding, code_evidence: null }],
-    }),
-    JSON.stringify(validate.errors),
-  ).toBe(false);
-  for (const { section, detail } of invalidFindingDetails) {
-    expect(
-      validate({
-        ...scanDraftInput,
-        findings: [{ ...scanDraftFinding, [section]: detail }],
-      }),
-      `${section}: ${JSON.stringify(detail)}`,
-    ).toBe(false);
+    const validator = new Ajv2020({ strict: false });
+    validator.addFormat("uuid", /^[0-9a-f-]{36}$/iu);
+    const validate = validator.compile(tool!.inputSchema);
+
+    checkDetails(validate, scanDraftInput, false);
+  } finally {
+    await client.close();
   }
 }
 
 describe("bundled plugin finding detail contracts", () => {
-  test("rejects malformed known fields in scan drafts", async () => {
-    const schemaRoot = join(PLUGIN_ROOT, "schemas");
-    const [commonSchema, scanDraftSchema] = await Promise.all([
-      readJson(join(schemaRoot, "definitions", "artifact-common.schema.json")),
-      readJson(join(schemaRoot, "tools", "scan-draft.schema.json")),
-    ]);
+  test("publishes the strict draft input through MCP", checkMcpDraft);
+
+  test("bundles the strict scan-draft schema", async () => {
+    const root = join(PLUGIN_ROOT, "schemas");
     const validator = new Ajv2020({ strict: false });
     validator.addFormat("uuid", /^[0-9a-f-]{36}$/iu);
-    validator.addSchema(commonSchema);
-    const validate = validator.compile(scanDraftSchema);
-
-    expectScanDraftDetails(validate);
-  });
-
-  test("publishes the strict scan-draft contract through MCP", async () => {
-    const client = await startMcp();
-    try {
-      const [result, concurrentResult] = await Promise.all([
-        client.request("tools/list", {}),
-        client.request("tools/list", {}),
-      ]);
-      expect(concurrentResult).toEqual(result);
-      const tools = result["tools"] as Array<JsonObject>;
-      const tool = tools.find(
-        (candidate) => candidate["name"] === "record_codex_security_scan_draft",
-      );
-      expect(tool).toBeDefined();
-
-      const validator = new Ajv2020({ strict: false });
-      validator.addFormat("uuid", /^[0-9a-f-]{36}$/iu);
-      const validate = validator.compile(tool!["inputSchema"] as JsonObject);
-
-      expectScanDraftDetails(validate);
-    } finally {
-      await client.close();
-    }
+    validator.addSchema(
+      await readJson(join(root, "definitions", "artifact-common.schema.json")),
+    );
+    const validate = validator.compile(
+      await readJson(join(root, "tools", "scan-draft.schema.json")),
+    );
+    checkDetails(validate, scanDraftInput, false);
+    const draft = structuredClone(scanDraftInput);
+    expect(validate({ ...draft, reviewState: undefined })).toBe(false);
+    for (const key of ["surfaces", "explicitExclusions", "deferred"])
+      expect(
+        validate({
+          ...draft,
+          reviewState: { ...draft.reviewState, [key]: undefined },
+        }),
+        key,
+      ).toBe(false);
+    for (const key of [
+      "ruleId",
+      "title",
+      "summary",
+      "severity",
+      "confidence",
+      "taxonomy",
+      "locations",
+      "remediation",
+      "provenance",
+    ])
+      expect(
+        validate({
+          ...draft,
+          findings: [{ ...scanDraftFinding, [key]: undefined }],
+        }),
+        key,
+      ).toBe(false);
   });
 
   test("rejects malformed known fields in canonical findings", async () => {
@@ -175,25 +182,70 @@ describe("bundled plugin finding detail contracts", () => {
       ),
     ]);
     const validate = new Ajv2020({ strict: false }).compile(schema);
-    expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
-
-    const compatibleDocument = structuredClone(example) as {
-      findings: Array<JsonObject>;
-    };
-    compatibleDocument.findings[0]!["attackPath"] =
-      stringAssessmentInput.findings[0]!.attackPath;
-    expect(validate(compatibleDocument), JSON.stringify(validate.errors)).toBe(
-      true,
-    );
-
-    for (const { section, detail } of invalidFindingDetails) {
-      const document = structuredClone(example) as {
-        findings: Array<JsonObject>;
-      };
-      document.findings[0]![section] = detail;
-      expect(validate(document), `${section}: ${JSON.stringify(detail)}`).toBe(
-        false,
-      );
-    }
+    checkDetails(validate, example as { findings: JsonObject[] }, true);
   });
+});
+
+test("the shipped manifest and coverage schemas constrain artifact and receipt references", async () => {
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  async function fixture(name: string) {
+    const validate = ajv.compile(
+      await readJson(join(PLUGIN_ROOT, "schemas", name + ".schema.json")),
+    );
+    const example = await readJson(
+      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", name + ".json"),
+    );
+    expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
+    return { validate, example };
+  }
+  const manifest = await fixture("scan-manifest");
+  const scan = manifest.example["scan"] as {
+    target: JsonObject;
+    artifacts: JsonObject[];
+  };
+  const accepts = (fields: JsonObject) =>
+    manifest.validate({ ...manifest.example, scan: { ...scan, ...fields } });
+  expect(
+    accepts({ hardening: { portfolioPath: "hardening/hardening.md" } }),
+  ).toBe(true);
+  expect(accepts({ hardening: { portfolioPath: "../hardening.md" } })).toBe(
+    false,
+  );
+  expect(
+    accepts({ target: { ...scan.target, snapshotDigest: "sha256:example" } }),
+  ).toBe(false);
+  for (const remote of [
+    "https://token@example.com/repo",
+    "https://example.com/repo?token=secret",
+    "https://example.com/repo#token",
+  ])
+    expect(accepts({ target: { ...scan.target, remote } }), remote).toBe(false);
+  for (const path of [
+    "../../secret.json",
+    "/tmp/secret.json",
+    "exports\\results.sarif",
+  ]) {
+    const artifact = {
+      path,
+      sha256: "0".repeat(64),
+      mediaType: "application/json",
+    };
+    expect(accepts({ artifacts: [...scan.artifacts, artifact] }), path).toBe(
+      false,
+    );
+  }
+  const coverage = await fixture("coverage");
+  const surfaces = coverage.example["surfaces"] as JsonObject[];
+  for (const receipt of [
+    "report.md",
+    "artifacts/../report.md",
+    "artifacts\\receipt.jsonl",
+  ])
+    expect(
+      coverage.validate({
+        ...coverage.example,
+        surfaces: [{ ...surfaces[0], receiptRefs: [receipt] }],
+      }),
+      receipt,
+    ).toBe(false);
 });

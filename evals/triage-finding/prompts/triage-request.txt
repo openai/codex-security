@@ -5,12 +5,6 @@ Read and follow plugins/codex-security/skills/triage-finding/SKILL.md from this 
 Repository path to inspect:
 {{target_repo}}
 
-Input type under test:
-{{source_type_under_test}}
-
-Case id:
-{{case_id}}
-
 Finding input:
 {{finding_input}}
 

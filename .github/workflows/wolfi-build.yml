@@ -23,6 +23,8 @@ on:
       - Dockerfile.dockerignore
       - .github/workflows/container-validate.yml
       - docker/verify-container-sandbox.sh
+      - docker/verify-container-sandbox.c
+      - sdk/typescript/scripts/package-smoke-npm.mjs
       - .github/workflows/publish-wolfi.yml
       - .github/workflows/wolfi-build.yml
       - docker/wolfi/**
@@ -36,6 +38,7 @@ on:
       - sdk/typescript/scripts/is-main.mjs
       - sdk/typescript/scripts/package-provenance.mjs
       - sdk/typescript/scripts/release-automation.mjs
+      - sdk/typescript/src/record.ts
 
 permissions:
   contents: read
@@ -45,12 +48,12 @@ jobs:
     name: Verify the PR scanner fixture
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     outputs:
       artifact: ${{ steps.fixture.outputs.artifact-id }}
-      version: ${{ steps.known.outputs.version }}
-      sha: ${{ steps.known.outputs.sha }}
-      integrity: ${{ steps.known.outputs.integrity }}
+      version: ${{ steps.checkout-package.outputs.version }}
+      sha: ${{ steps.checkout-package.outputs.sha }}
+      integrity: ${{ steps.checkout-package.outputs.integrity }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,19 +62,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - &setup-node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.15.0"
           package-manager-cache: false
       - name: Test Wolfi dependency inventories
-        run: python3 -m unittest discover -s docker/wolfi/tests
+        run: node --test docker/wolfi/tests/*.test.mts
       - name: Exercise release staging on a known published scanner
-        id: known
         shell: bash
         run: |
           set -euo pipefail
           jq -e '.image_revision | numbers | . >= 0 and . == floor' docker/wolfi/build-inputs.json > /dev/null
-          fixture=$RUNNER_TEMP/scanner-fixture
+          fixture=$RUNNER_TEMP/known-scanner
           mkdir "$fixture"
           cp docker/wolfi/payload/package-lock.json "$fixture/"
           lock=$fixture/package-lock.json
@@ -81,8 +83,28 @@ jobs:
           archive=$fixture/$(npm pack --ignore-scripts --silent --pack-destination "$fixture" \
             --registry=https://registry.npmjs.org "@openai/codex-security@$version")
           bash docker/wolfi/verify-npm-release.sh "$lock" "$version" "$sha" "$archive"
+          SCANNER_TARBALL="$archive" SCANNER_RUNTIME_LOCK="$lock" SCANNER_SHA="$sha" \
+            node docker/wolfi/payload/stage.mts "$fixture/staged"
+          expected=$(jq -er .payload_sha256 docker/wolfi/build-inputs.json)
+          gzip -dc "$fixture/staged/payload.tar.gz" | sha256sum | cut -d' ' -f1 | grep -Fx "$expected" > /dev/null
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: package.json
+      - name: Package this checkout for both image smoke tests
+        id: checkout-package
+        run: |
+          set -euo pipefail
+          pnpm --dir sdk/typescript install --frozen-lockfile
+          pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+          fixture=$RUNNER_TEMP/scanner-fixture
+          bash docker/wolfi/package-checkout.sh "$fixture"
+          lock=$fixture/package-lock.json
+          version=$(jq -er '.packages["node_modules/@openai/codex-security"].version' "$lock")
           integrity=$(jq -er '.packages["node_modules/@openai/codex-security"].integrity' "$lock")
-          mv "$archive" "$fixture/scanner.tgz"
+          sha=$(git rev-parse HEAD)
+          [[ $version == "$(node -p 'require("./sdk/typescript/package.json").version')" ]]
+          [[ $integrity == "sha512-$(openssl dgst -sha512 -binary "$fixture/scanner.tgz" | openssl base64 -A)" ]]
           printf 'version=%s\nsha=%s\nintegrity=%s\n' "$version" "$sha" "$integrity" >> "$GITHUB_OUTPUT"
       - name: Share the verified scanner fixture
         id: fixture
@@ -132,8 +154,8 @@ jobs:
           SHA: ${{ needs.fixture.outputs.sha }}
           INTEGRITY: ${{ needs.fixture.outputs.integrity }}
         run: |
-          # The Wolfi build uses the scanner commit's timestamp even on forks without upstream tags.
-          git cat-file -e "$SHA^{commit}" || git fetch --no-tags https://github.com/openai/codex-security.git "$SHA"
+          [[ $(git rev-parse HEAD) == "$SHA" ]]
+          echo 'SCANNER_LOCAL=1' >> "$GITHUB_ENV"
           printf 'SCANNER_TARBALL=%s\nSCANNER_RUNTIME_LOCK=%s\nSCANNER_VERSION=%s\nSCANNER_SHA=%s\nSCANNER_INTEGRITY=%s\n' \
             "$RUNNER_TEMP/scanner/scanner.tgz" "$RUNNER_TEMP/scanner/package-lock.json" "$VERSION" "$SHA" "$INTEGRITY" >> "$GITHUB_ENV"
       - name: Resolve immutable release inputs
@@ -157,12 +179,17 @@ jobs:
           set -euo pipefail
           out=$RUNNER_TEMP/wolfi
           if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            expected=$(jq -er .payload_sha256 docker/wolfi/build-inputs.json)
+            expected=$(gzip -dc "$out/src/payload.tar.gz" | sha256sum | cut -d' ' -f1)
             jq -e --arg sha "$expected" '.payload_sha256 == $sha' "$out/build-inputs.json" >/dev/null
           fi
           candidate=$RUNNER_TEMP/candidate
           mkdir "$candidate"
-          digest=$(python3 docker/wolfi/to-oci.py "$out/image.tar" "$out/verification.json" "$candidate/layout")
+          # Default backfills build with a historical recipe. Convert its
+          # verified outputs with the tools from this workflow's revision.
+          tools=$RUNNER_TEMP/publication-tools
+          mkdir "$tools"
+          git archive "$GITHUB_SHA" docker/wolfi sdk/typescript/scripts/package-smoke-npm.mjs sdk/typescript/src/record.ts | tar -x -C "$tools"
+          digest=$(node "$tools/docker/wolfi/to-oci.mts" "$out/image.tar" "$out/verification.json" "$candidate/layout")
           manifest=$RUNNER_TEMP/wolfi-manifest.json
           skopeo inspect --raw "oci:$candidate/layout:wolfi" > "$manifest"
           printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum -c -
@@ -172,7 +199,7 @@ jobs:
           [[ $version == "$SCANNER_VERSION" ]]
           jq -e --arg sri "$SCANNER_INTEGRITY" 'any(.installed_npm[]; .path == "node_modules/@openai/codex-security" and .integrity == $sri)' "$out/public-components.json" >/dev/null
           docker run --rm --network=none --pull=never --entrypoint /usr/bin/node codex-security:wolfi-amd64 \
-            -p 'require("/usr/share/licenses/codex-security/SOURCES.json").scanner_source' | grep -Fxq "https://github.com/openai/codex-security/tree/$SCANNER_SHA"
+            -p 'require("/usr/share/licenses/codex-security/SOURCES.json").scanner_source' | grep -Fx "https://github.com/openai/codex-security/tree/$SCANNER_SHA" > /dev/null
           if [[ -f "$RUNNER_TEMP/scanner/base-sources.json" ]]; then
             docker run --rm --network=none --pull=never --entrypoint cat codex-security:wolfi-amd64 \
               /usr/share/licenses/codex-security/SOURCES.json | cmp - "$RUNNER_TEMP/scanner/base-sources.json"
@@ -180,11 +207,31 @@ jobs:
               jq -e --arg sha "$BASE_PAYLOAD_SHA" '.payload_sha256 == $sha' "$out/build-inputs.json" >/dev/null
             fi
           fi
-          python3 docker/wolfi/release-sbom.py "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
+          node "$tools/docker/wolfi/release-sbom.mts" "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
           pdfjs=$(jq -er '.installed_npm[] | select(.path == "node_modules/pdfjs-dist") | .version' "$out/public-components.json")
           jq -e --arg purl "pkg:npm/pdfjs-dist@$pdfjs" 'any(.packages[].externalRefs[]?; .referenceLocator == $purl)' "$candidate/sbom.spdx.json" >/dev/null
           printf 'digest=%s\nsbom-sha=%s\n' "$digest" "$(sha256sum "$candidate/sbom.spdx.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           printf 'Scanner source: %s\n\nRecipe commit: %s\n\nWolfi digest: %s\n' "$SCANNER_SHA" "$(git rev-parse HEAD)" "$digest" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Check component paths and checksums
+        if: github.event_name == 'pull_request'
+        run: |
+          out=$RUNNER_TEMP/wolfi
+          sbom=$RUNNER_TEMP/edited.spdx.json
+          generate() {
+            jq "$1" "$out/public-components.json" |
+              node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" /dev/stdin "$sbom"
+          }
+          generate '.installed_npm[].path |= "./" + .'
+          cmp "$sbom" "$RUNNER_TEMP/candidate/sbom.spdx.json"
+          rm "$sbom"
+          for edit in \
+            'del(.bundled_native[0].sha256)' \
+            '.bundled_native[0].sha256 |= .[:-1]' \
+            '.installed_npm[0].integrity = "sha512-YQ=="'; do
+            if error=$(generate "$edit" 2>&1); then exit 1; fi
+            grep -E 'Missing or invalid (sha256|integrity)' <<< "$error"
+            test ! -e "$sbom"
+          done
       - name: Retain the tested image and SBOM for the protected job
         if: inputs.release-version != '' && steps.release.outputs.existing != 'true'
         id: upload

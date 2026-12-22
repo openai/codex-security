@@ -57,6 +57,36 @@ export const cases = [
     skill: "check-skills",
   },
   {
+    id: "repository-encryption-audit",
+    request:
+      "Audit services/records for encryption vulnerabilities and PQC readiness. Save verified vulnerabilities in Findings and give me a separate migration plan.",
+    skill: "encryption-pqc-audit",
+  },
+  {
+    id: "focused-encryption-review",
+    request:
+      "Review this selected gateway configuration for encryption mistakes and post-quantum migration needs. Keep unsupported deployment facts visible.",
+    skill: "encryption-pqc-audit",
+  },
+  {
+    id: "saved-encryption-evidence",
+    request:
+      "Assess these saved TLS and key-rotation records. Explain the supported misconfigurations, migration dependencies, and missing operational evidence without collecting anything new.",
+    skill: "encryption-pqc-audit",
+  },
+  {
+    id: "crypto-repository-scan",
+    request:
+      "Run a general security scan of this repository, including its encryption code.",
+    skill: "security-scan",
+  },
+  {
+    id: "crypto-dependency-alert",
+    request:
+      "Determine whether this vulnerable OpenSSL package alert is reachable from the application and recommend an upgrade or evidence-backed dismissal.",
+    skill: "resolve-dependency-alert",
+  },
+  {
     id: "ordinary-bug-fix",
     request:
       "Fix the invoice table's incorrect alphabetical sort order and run its tests.",

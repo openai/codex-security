@@ -1,14 +1,20 @@
 # Findings storage and deduplication
 
-Choose where the duplicate candidates and groups should live.
+Choose where Codex Security searches for duplicate candidates and stores reviewed
+groups:
 
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New
   embeddings and fresh reviews still need provider access.
-- **Independently operated endpoint.** To search a shared corpus, use a
-  [compatible findings endpoint](#compatible-endpoint-contract) that already
+- **Shared endpoint.** To search a shared corpus, use an independently
+  operated [compatible findings endpoint](#compatible-endpoint-contract) that already
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
+
+The local `serve` command and browser dashboard have been retired.
+Your existing databases and scan artifacts remain accessible. Run
+`cs scans list` from the repository to [find a saved scan](cli.md#scan-history-and-reruns),
+then use `cs scans show SCAN_ID` to inspect it.
 
 ## Deduplicate a scan
 
@@ -55,11 +61,10 @@ legacy Git target without a recorded checkout directory, set `CODEX_SECURITY_GIT
 to an absolute, trusted Git executable. If a saved checkout contains the
 available Git installation, select the scan by its explicit ID.
 
-For older history, use an absolute `PYTHON` path when selecting system Python.
 If Bun cannot locate a trusted Node.js helper, run local deduplication with
 Node.js.
 
-By default, candidates come from its manifest's `scan.target.targetId`. Use
+By default, candidates come from the scan manifest's `scan.target.targetId`. Use
 `--all-repositories` to search the whole selected database or service.
 
 ```typescript
@@ -75,7 +80,7 @@ console.log(result.duplicateGroups);
 ```
 
 Both saved-scan APIs accept `onEmbeddingUsage` for the built-in local adapter.
-It receives one observation per processed batch: model, tokenized input count
+It receives one observation per processed batch: model, input count
 (including chunks of long findings), provider-reported input tokens, outcome,
 and duration in milliseconds. `inputTokens: null` means usage was unavailable,
 including responses that omit usage; it does not mean zero tokens. Cached
@@ -116,8 +121,8 @@ Changing the namespace, model, or dimensions refreshes cached vectors. Do not
 put credentials in the namespace. The local cache keeps one vector per finding;
 switching spaces replaces it, and concurrent runs with different spaces may
 need a retry. `embedding` cannot be combined with `findingsUrl`, whose service
-owns embedding preparation. Without a binding, the existing OpenAI adapter and
-endpoint setting apply.
+owns embedding preparation. Without a binding, the built-in adapter uses the
+[local embedding settings](#local-embeddings-and-backups).
 
 For a sealed scan directory outside local history, supply the checkout:
 
@@ -156,7 +161,7 @@ for that scan. The SDK also returns them when resuming older saved workflows.
 Dedupe saves the group associations separately from the original findings and
 scan artifacts before returning success.
 
-If a model refuses a review, the result uses `completed_with_refusals` and adds
+Model and policy refusals yield `completed_with_refusals` and a list of
 `refusals`. Each entry contains `decision: "NO_DECISION"`, `stage`, `model`,
 `findingIds`, and `reason`. Screening entries list the anchor first, then its
 candidates. Refused pairs stay separate, including through indirect groups;
@@ -169,12 +174,13 @@ By default, deduplication retrieves all candidate neighborhoods, screens them
 with `gpt-5.6-luna` at `xhigh`, then independently reviews nominated pairs with
 `gpt-5.6-sol` at `high`. The host's Codex `model` and `model_reasoning_effort`
 settings override these defaults for both stages. Provider selection uses the
-existing Codex configuration; embedding configuration is separate. Screening
-and pair-review permissions stay attached to their stages regardless of model name.
-Accepted pairs form groups only when no reviewed `DISTINCT` decision or refusal
-contradicts the group. Saved-scan pair reviews return a decision and rationale;
-they do not generate replacement findings. The host chooses representatives
-from the original records. Host-provided records reviews retain their full
+existing Codex configuration; configure embeddings separately. Screening and
+pair-review permissions stay attached to their stages regardless of model name.
+
+Accepted pairs form a group only when no reviewed `DISTINCT` decision or refusal
+contradicts it. For saved scans, pair reviews return a decision and rationale,
+not replacement findings; the host chooses representatives from the original
+records. Host-provided records reviews retain their full
 merged-finding contract.
 
 Local reviews receive the stored repository associations separately from the
@@ -191,20 +197,18 @@ The default concurrency is 8. Set `--concurrency N` or SDK `concurrency: N` to
 change it; use 1 for serial execution.
 
 Reviews run on the SDK/CLI host using its Codex sign-in or environment API key.
-For the built-in OpenAI provider, an available `OPENAI_API_KEY` (or fallback
-`CODEX_API_KEY`) is also used to
-authenticate reviews, even when Codex is already signed in. The built-in
-embedding adapter uses the same key selection. An embedding-only key therefore
-does not select ChatGPT authentication for reviews. A custom SDK embedding
-adapter can own separate embedding credentials while reviews use the host's
-normal Codex authentication. Review credentials are not sent to the findings
-service. Each review receives complete
-original findings and may inspect the approved local checkout. Reviews preserve
-severity and priority rather than reassessing them. The baseline filesystem is
+For the built-in OpenAI provider, `OPENAI_API_KEY` or `CODEX_API_KEY` takes
+precedence over an existing sign-in. To keep using a sign-in, leave those keys
+unset and put the embedding credential in `CODEX_SECURITY_EMBEDDINGS_API_KEY`
+or a custom SDK embedding adapter. Review credentials are not sent to the
+findings service.
+
+Each review receives complete original findings and may inspect the approved
+local checkout. It preserves severity and priority. The baseline filesystem is
 read-only and excludes credentials and Codex state. Screening denies approval
-requests; pair reviews use Codex's automatic approval reviewer. Web, plugins,
-and inherited MCP servers are disabled. Finding content and linked tickets do
-not authorize access to another target.
+requests. Pair reviews use Codex's automatic approval reviewer. Web, plugins,
+and inherited MCP servers are disabled. Findings and linked tickets do not
+authorize access to another target.
 
 Reviews are ephemeral and reuse Codex's configured SQLite storage. They do not
 rebuild a temporary copy of the caller's session history for every pair. Explicit
@@ -220,7 +224,10 @@ SDK callers can receive the same events through `onDiagnostic`. Observer
 failures do not interrupt reviews or discard completed results.
 
 Models must submit a validated decision. Invalid output and eligible transient
-failures are retried automatically; HTTP retries honor `Retry-After`.
+failures are retried automatically; HTTP retries honor `Retry-After` as a decimal
+integer in seconds or an HTTP date. Malformed values leave the normal backoff
+unchanged. For an absolute retry time, the SDK measures the delay from the
+response’s `Date` header when valid and falls back to the local clock otherwise.
 
 Cancellation, authentication/configuration errors, permanent HTTP errors, and
 required-source-access blockers are not retried. Refusals are not retried or
@@ -296,7 +303,7 @@ serial `review.run` requests on stdout. The SDK equivalent is
 `deduplicateRecords(input, { reviewRunner, signal })`. These entry points need
 no saved scan or findings service and perform no local model execution or
 persistence. The host supplies original observations and candidate links.
-See the [records protocol and Python example](dedupe-records.md).
+See the [records protocol and Node.js example](dedupe-records.md).
 
 ## Local embeddings and backups
 
@@ -305,16 +312,96 @@ Without an override, the CLI uses its default state directory. Back up the
 entire state directory with no scans or deduplication running. Existing
 append-only migrations retain finding identities and scan history.
 
-With the default built-in adapter, new embeddings require `OPENAI_API_KEY` or
-`CODEX_API_KEY`;
-`OPENAI_API_KEY` takes precedence. ChatGPT login alone is insufficient.
-`CODEX_SECURITY_EMBEDDINGS_URL` selects a
-full embeddings endpoint URL (default `https://api.openai.com/v1/embeddings`).
-The endpoint must support the OpenAI embeddings request and response protocol,
-including `text-embedding-3-large`, 1,536-dimensional float vectors, and token
-array inputs. Requests encode the complete finding JSON with `cl100k_base` and
-send the API key as a bearer token. Long inputs are combined without truncation.
-Cached compatible vectors avoid new requests.
+### Choose an embedding provider
+
+These settings apply to `dedupe` on saved scans and to `deduplicateScan` and
+`deduplicateScanDirectory` without an explicit `embedding` binding. They don't
+affect scans, `dedupe --records`, or an independent `--findings-url` service.
+
+Embedding retrieves candidates. Codex separately screens and reviews them.
+**Both providers can receive complete findings**, including source excerpts.
+A local embedding server alone does not keep reviews on your machine.
+Configure [the review provider](#reviews-concurrency-and-failures) separately.
+
+| Environment variable                   | Meaning                                                                                                      |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `CODEX_SECURITY_EMBEDDINGS_URL`        | Full POST URL. Required except for `text-embedding-3-small` and `text-embedding-3-large`.                    |
+| `CODEX_SECURITY_EMBEDDINGS_MODEL`      | Model identifier the endpoint accepts and returns. Set together with the vector length.                      |
+| `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` | Positive vector length. Requested from the direct OpenAI v3 API and checked on every response.               |
+| `CODEX_SECURITY_EMBEDDINGS_API_KEY`    | Dedicated bearer token. Keep it out of the URL. An explicitly empty token fails when new vectors are needed. |
+
+Use the final POST URL. The adapter reports redirects as HTTP errors.
+Unset both model and dimensions to restore the default. Empty values for either
+setting, or an empty URL with a model override, fail before a request is sent.
+
+**OpenAI.** With no model override, the adapter requests `text-embedding-3-large`
+at 1,536 dimensions. At the default URL (`https://api.openai.com/v1/embeddings`), the [OpenAI v3 models](https://developers.openai.com/api/docs/guides/embeddings)
+accept a requested length up to 1,536 for `small` or 3,072 for `large`.
+The adapter encodes the full finding JSON with `cl100k_base`, splits long
+inputs into chunks and combines their vectors weighted by token count.
+
+```bash
+CODEX_SECURITY_EMBEDDINGS_MODEL=text-embedding-3-small \
+CODEX_SECURITY_EMBEDDINGS_DIMENSIONS=512 \
+codex-security dedupe --scan latest
+```
+
+The dedicated key takes precedence, followed by `OPENAI_API_KEY` and
+`CODEX_API_KEY`. A Codex sign-in alone doesn't authorize OpenAI embeddings.
+**Overriding only the URL preserves this key fallback and token-array protocol.**
+Only point a URL-only override at a trusted proxy for the default model.
+
+**Local open-weight models.** Set the URL, model and dimensions together.
+At a custom URL with a model override, the adapter sends text and uses only
+the dedicated token. Leave it unset for a server without authentication.
+For example, start Ollama and download [Qwen3 Embedding](https://ollama.com/library/qwen3-embedding:0.6b).
+
+```bash
+ollama pull qwen3-embedding:0.6b
+CODEX_SECURITY_EMBEDDINGS_URL=http://127.0.0.1:11434/v1/embeddings \
+CODEX_SECURITY_EMBEDDINGS_MODEL=qwen3-embedding:0.6b \
+CODEX_SECURITY_EMBEDDINGS_DIMENSIONS=1024 \
+codex-security dedupe --scan latest
+```
+
+For llama.cpp, start `llama-server` with a Qwen3-Embedding-0.6B GGUF,
+`--embedding --pooling last --alias qwen3-embedding:0.6b`, and a context
+and batch size that fit your findings. Use its full URL in the example above.
+Both repository Compose files forward all four variables. In a container,
+loopback is the container itself. Use an address reachable from the container.
+
+**Hosted gateways.** For example, [OpenRouter](https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request)
+can route findings to an upstream provider. Supply the gateway key explicitly.
+
+```bash
+CODEX_SECURITY_EMBEDDINGS_URL=https://openrouter.ai/api/v1/embeddings \
+CODEX_SECURITY_EMBEDDINGS_MODEL=openai/text-embedding-3-small \
+CODEX_SECURITY_EMBEDDINGS_DIMENSIONS=1536 \
+CODEX_SECURITY_EMBEDDINGS_API_KEY="${OPENROUTER_API_KEY:?}" \
+codex-security dedupe --scan latest
+```
+
+### Check compatibility and retrieval quality
+
+- A text endpoint must accept `model`, `encoding_format: "float"` and `input`
+  as an array of strings, one full finding JSON per string. The request omits
+  `dimensions` in this mode. Configure the length the server actually returns.
+  Each response must echo the model and supply one nonzero vector of finite
+  numbers per input in `data`, with unique zero-based `index` values. If an
+  alias resolves to a different name, use the returned name or configure the
+  server to return the requested identifier.
+- Check long findings against the server's effective context. A text endpoint
+  may reject or silently truncate them. For model-specific chunking, prompts
+  such as Nomic's [clustering prefix](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5#clustering),
+  or a different API, preprocess on the server or supply an SDK `FindingEmbedder`.
+- Local retrieval keeps up to 50 neighbors per finding with cosine similarity
+  of at least 0.55. Models can miss a real duplicate or send unrelated pairs
+  for review. Try known duplicates with different wording and similar-looking
+  distinct findings before changing models.
+- The cache distinguishes URL, model, length and input format. Rotating a key
+  preserves cached vectors. If weights or preprocessing change behind the same
+  name, version the served model or the SDK `cacheNamespace`. Use a new
+  workflow ID to re-evaluate a completed workflow.
 
 ## Publish a scan
 
@@ -380,7 +467,9 @@ moves to another origin, set `--findings-url` to its new base URL.
 | `POST` | `/v1/dedupe-groups`                     | A successful JSON acknowledgement, such as `{}`.                         |
 
 Publication sends `{findings, repositoryId}`. Candidate requests include either
-`repositoryId` or `allRepositories=true`. Group writes send
+`repositoryId` or `allRepositories=true`. The returned `finding.findingId` must
+match the requested ID. The SDK rejects mismatches and incomplete candidate
+records before starting reviews or saving groups. Group writes send
 `{groups: [[findingId, ...], ...]}`; repeated membership must be idempotent for
 workflow retries. Both POST endpoints must persist their writes before
 acknowledging them and return a JSON body. Supply your service’s base URL to use
@@ -410,17 +499,39 @@ static key or `() => string | Promise<string>` as its first argument. It calls
 the callback before each HTTP batch; the caller handles token acquisition.
 Cancellation prevents a new callback or HTTP request. Direct embedder callers
 still await a key callback that has already started.
-Pass `fetch` as the second argument and the full endpoint URL as the third.
-The fourth argument accepts an `AbortSignal`; the fifth accepts an
-`EmbeddingUsageObserver`.
-By default, the saved-scan deduplication APIs use environment credentials. A
-custom SDK `embedding` binding can supply an adapter with its own credentials,
-including an `OpenAiFindingEmbedder` with a renewable key callback.
+Pass `fetch` as the second argument. The third accepts a URL string for
+the default model or an `EmbeddingEndpoint` with `url`, `model` and
+`dimensions`. Pass `null` as the key for a server without bearer authentication.
+The fourth and fifth arguments accept an `AbortSignal` and an
+`EmbeddingUsageObserver`. Direct calls use the supplied credentials.
+
+For per-call configuration without changing the process environment, pass the
+adapter in an `embedding` binding. Keep the namespace specific to the server,
+weights and preprocessing. This example uses the local Ollama server above.
+
+```typescript
+import { deduplicateScan } from "@openai/codex-security";
+import { OpenAiFindingEmbedder } from "@openai/codex-security/server";
+
+const endpoint = {
+  url: "http://127.0.0.1:11434/v1/embeddings",
+  model: "qwen3-embedding:0.6b",
+  dimensions: 1024,
+};
+const result = await deduplicateScan("latest", {
+  embedding: {
+    model: endpoint.model,
+    dimensions: endpoint.dimensions,
+    cacheNamespace: "local-ollama:qwen3-0.6b:full-json-v1",
+    embedder: new OpenAiFindingEmbedder(null, fetch, endpoint),
+  },
+});
+console.log(result.duplicateGroups);
+```
 
 ### Direct storage helpers
 
-Direct callers of the retired Python findings helpers can use the retained Node
-helpers from an installed plugin directory:
+To call the Node.js helpers directly, run commands in the installed plugin directory.
 
 ```bash
 scripts/launch_codex_security_mcp --helper list-stored-findings < request.json
@@ -448,14 +559,9 @@ these `payload` fields:
 | `list-dedupe-groups`        | `findingId`.                                                                                                                                                                                |
 | `local-dedupe`              | `action: "prepare"` with `findings`, `repositoryPath`, `anchorRepositoryId`, optional `repositoryId`, and `space`; or `action: "embed"` with `entries`, `space`, `model`, and `dimensions`. |
 
-Local embedding preparation and cache writes now use the bundled Node helper
-instead of `workbench_db.py local-dedupe`. Each embed entry contains `findingId`,
+The bundled Node.js `local-dedupe` helper prepares embeddings and writes the
+cache. Each embed entry contains `findingId`,
 the preparation response's `cacheKey`, and an `embedding` with `model` and
 `vector`. Preparation returns `cacheKeys` and `findingsToEmbed`; embedding returns
-an empty object. These operations use Node even when `PYTHON` is configured.
-Explicitly selected external plugins retain their Python workbench route.
-Saved-scan lookup and export still require Python, so the complete saved-scan
-deduplication workflow continues to need it.
-
-Retained scan commands such as `workbench_db.py list-findings` keep their existing
-interface.
+an empty object. From the installed plugin directory, use
+`node scripts/workbench_db.mjs list-findings --scan-id ID` to read a saved scan.

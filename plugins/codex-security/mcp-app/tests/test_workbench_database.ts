@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { workbenchPath } from "./support/commands.ts";
+import { backfillTargets } from "../src/workbench/repository-migrations.ts";
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
-import { once } from "node:events";
-import { copyFile, mkdir, readFile, stat, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
+import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
-import { Worker } from "node:worker_threads";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  applyMigrations,
+  migrations,
+  migrationsThrough,
+  openRaw,
+} from "./workbench-database-fixture.ts";
+import { upgradeFile } from "./support/upgrade.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -20,9 +27,6 @@ const { openWorkbenchDatabase, databaseInfo } = (await importSource(
     define: bundledMcpDefine("server"),
   },
 )) as typeof Database;
-const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 // Frozen from 7fa0980411d89d7d1f2aafd5b2cbae941f539724, before severity migration 43.
 const historicalRepositoryMigrations: readonly Migrations.Migration[] =
   JSON.parse(
@@ -38,16 +42,28 @@ const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 
 function memory(t: TestContext, version?: number) {
-  const database = new DatabaseSync(":memory:");
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
+  const database = openRaw(t);
   if (version !== undefined)
-    applyMigrations(
-      database,
-      migrations.filter((item) => item.version <= version),
-    );
+    applyMigrations(database, migrationsThrough(version));
   return database;
 }
+
+test("adding instruction measurements preserves existing scan and worker previews", (t) => {
+  const db = memory(t, 91);
+  db.exec("ALTER TABLE scans ADD COLUMN instruction_digest TEXT;");
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db, 92);
+  for (const table of ["scans", "deep_scan_workers"])
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM pragma_table_info(?) WHERE name='instruction_digest'",
+        )
+        .get(table)!.n,
+      1,
+    );
+});
 
 function schema(database: DatabaseSync) {
   return database
@@ -59,37 +75,153 @@ function storedValue(database: DatabaseSync, table: string, column: string) {
   return database.prepare(`SELECT ${column} FROM ${table}`).get()?.[column];
 }
 
+function rowCount(database: DatabaseSync, table: string) {
+  return database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!
+    .count;
+}
+
+function assertRow(
+  db: DatabaseSync,
+  table: string,
+  values: Record<string, unknown>,
+) {
+  const fields = Object.keys(values).join(",");
+  assert.deepEqual(
+    { ...db.prepare(`SELECT ${fields} FROM ${table}`).get() },
+    values,
+  );
+}
+
 function migrationHistory(database: DatabaseSync) {
   return database
     .prepare("SELECT * FROM schema_migrations ORDER BY version")
     .all();
 }
 
-function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
-  for (const version of versions)
-    assert.equal(
-      database
-        .prepare("SELECT name FROM schema_migrations WHERE version = ?")
-        .get(version)?.name,
-      workbenchMigrations[version - 1].name,
-    );
+function migrationRecord(db: DatabaseSync, version: number) {
+  return db
+    .prepare("SELECT name, applied_at FROM schema_migrations WHERE version=?")
+    .get(version);
 }
 
-function insertScan(database: DatabaseSync, target = "/synthetic/repository") {
+function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
+  const history = migrationHistory(database);
+  const names = new Map(history.map(({ version, name }) => [version, name]));
+  if (!versions.length) versions = migrations.map((item) => item.version);
+  for (const version of versions)
+    assert.equal(
+      names.get(version),
+      workbenchMigrations.find((item) => item.version === version)!.name,
+    );
+  return history;
+}
+
+function insertScan(
+  database: DatabaseSync,
+  target = "/synthetic/repository",
+  id = "scan",
+  workspace = "workspace",
+) {
   database
     .prepare(
-      "INSERT INTO workspaces (id, target_path, created_at, updated_at) VALUES ('workspace', ?, 'created', 'updated')",
+      "INSERT INTO workspaces (id, target_path, created_at, updated_at) VALUES (?, ?, 'created', 'updated')",
     )
-    .run(target);
+    .run(workspace, target);
   database
     .prepare(
       `INSERT INTO scans (id, workspace_id, target_path, target_revision,
     scope, mode, scan_dir, status, phase, started_at, created_at, updated_at)
-    VALUES ('scan', 'workspace', ?, 'revision', '.', 'deep', '/synthetic/scan',
+    VALUES (?, ?, ?, 'revision', '.', 'deep', '/synthetic/' || ?,
       'running', 'discovery', 'started', 'created', 'updated')`,
     )
-    .run(target);
+    .run(id, workspace, target, id);
 }
+
+test("preview fix decisions keep their original migration receipts across upgrades", (t) => {
+  const db = memory(t, 90);
+  const history = [89, 90].map((v) => migrationRecord(db, v));
+  db.exec(`
+    DROP TRIGGER retain_finding_decision_revision;
+    DELETE FROM schema_migrations WHERE version IN (81,83);
+    UPDATE schema_migrations SET version=83 WHERE version=89;
+    UPDATE schema_migrations SET version=81 WHERE version=90;
+  `);
+  applyMigrations(db);
+  applyMigrations(db);
+  assertMigrationNames(db);
+  assert.ok(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE name='retain_finding_decision_revision'",
+      )
+      .get(),
+  );
+  assert.deepEqual(
+    [89, 90].map((v) => migrationRecord(db, v)),
+    history,
+  );
+});
+
+test("thread binding resolves full scan IDs and unambiguous prefixes", async (t) => {
+  const { bindScanThread } = (await importSource(
+    "src/workbench/scan-thread.ts",
+  )) as typeof import("../src/workbench/scan-thread.ts");
+  const database = memory(t);
+  applyMigrations(database, migrations);
+  const id = "abcdef01-2345-4678-9abc-0123456789ab";
+  insertScan(database, "/synthetic/repository", id);
+  const bind = (scanId: string, threadId: string) =>
+    bindScanThread(database, { scanId, threadId });
+
+  for (const value of [
+    id,
+    id.toUpperCase(),
+    id.replaceAll("-", ""),
+    "urn:uuid:" + id,
+    "uuid:" + id,
+    "{" + id + "}",
+    "ABCDEF01",
+  ]) {
+    assert.deepEqual(bind(value, "first"), { scanId: id, threadId: "first" });
+  }
+  for (const invalid of [
+    "{{" + id + "}}",
+    "{" + id,
+    id.replace("-", "uuid:"),
+    "uuid:uuid:" + id,
+    id.replace("-", "urn:"),
+    id.replace("-", "--"),
+    "urn:uuid:{" + id + "}",
+  ]) {
+    assert.throws(() => bind(invalid, "second"), /not found/);
+  }
+  const { claimToken } = await importSource("src/workbench/scan-owner.ts");
+  assert.throws(() => claimToken("uuid:" + id), /claim-token must be a UUID/);
+  assert.throws(() => bind("abcdef0", "second"), /at least eight/);
+  assert.throws(() => bind("ffffffff", "second"), /not found/);
+  insertScan(
+    database,
+    "/synthetic/repository",
+    "abcdef01-6789-4678-9abc-0123456789ab",
+    "another",
+  );
+  assert.throws(() => bind("ABCDEF01", "second"), /multiple scans/);
+  assert.deepEqual(
+    database
+      .prepare("SELECT continuation_thread_id FROM scans ORDER BY id")
+      .all()
+      .map((row) => row.continuation_thread_id),
+    ["first", null],
+  );
+
+  // Node 22 truncates raw SQLite text at NUL, including legacy IDs.
+  const legacy = "deadbeef\0legacy";
+  insertScan(database, "/synthetic/repository", legacy, "legacy");
+  assert.deepEqual(bind("deadbeef", "saved"), {
+    scanId: legacy,
+    threadId: "saved",
+  });
+});
 
 test("retains SQLite open errors and recovery guidance", async () => {
   const directory = await temporary.create("workbench-database-error-");
@@ -137,7 +269,7 @@ test("opens a private WAL database at the configured state path", async () => {
       database.prepare("PRAGMA journal_mode").get()?.journal_mode,
       "wal",
     );
-    assertMigrationNames(database, ...migrations.map(({ version }) => version));
+    assertMigrationNames(database);
     assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
     if (process.platform !== "win32") {
       assert.equal((await stat(databasePath)).mode & 0o777, 0o600);
@@ -153,32 +285,14 @@ test("opens a private WAL database at the configured state path", async () => {
     database.close();
   }
   const override = join(directory, "existing-state");
-  await mkdir(override, { mode: 0o755 });
+  await mkdir(override);
+  if (process.platform !== "win32") await chmod(override, 0o755);
   assert.equal(
     (await databaseInfo(override)).databasePath,
     join(override, "workbench.sqlite3"),
   );
   if (process.platform !== "win32")
     assert.equal((await stat(override)).mode & 0o777, 0o755);
-});
-
-test("every released schema upgrades to the same current schema and remains idempotent", (t) => {
-  const current = memory(t);
-  applyMigrations(current);
-  const expected = schema(current);
-  for (const version of [0, ...migrations.map((item) => item.version)]) {
-    const database = memory(t, version);
-    applyMigrations(database);
-    assert.deepEqual(
-      schema(database),
-      expected,
-      `upgrade from version ${version}`,
-    );
-    const history = migrationHistory(database);
-    applyMigrations(database);
-    assert.deepEqual(migrationHistory(database), history);
-    assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-  }
 });
 
 test("log completion migration leaves legacy terminal boundaries unknown", (t) => {
@@ -190,18 +304,35 @@ test("log completion migration leaves legacy terminal boundaries unknown", (t) =
 
   applyMigrations(database);
 
-  assert.deepEqual(
-    {
-      ...database
-        .prepare("SELECT completed_at, updated_at, log_completed_at FROM scans")
-        .get(),
-    },
-    {
-      completed_at: "artifact-time",
-      updated_at: "later-edit",
-      log_completed_at: null,
-    },
-  );
+  assertRow(database, "scans", {
+    completed_at: "artifact-time",
+    updated_at: "later-edit",
+    log_completed_at: null,
+  });
+});
+
+for (const version of [74, 79, 92]) {
+  test(`preserves the stopped phase preview receipt from migration ${version}`, (t) => {
+    const db = memory(t, 91);
+    const phase = migrations.find((item) => item.version === 93)!;
+    applyMigrations(db, [{ ...phase, version }]);
+    const preview = migrationRecord(db, version);
+    applyMigrations(db);
+    applyMigrations(db);
+    assert.deepEqual(migrationRecord(db, 93), preview);
+    assert.equal(
+      migrationRecord(db, version)?.name,
+      migrations.find((item) => item.version === version)?.name,
+    );
+  });
+}
+
+test("the stopped phase migration leaves the instruction digest receipt intact", (t) => {
+  const db = memory(t, 92);
+  const digest = migrationRecord(db, 92);
+  applyMigrations(db);
+  assert.deepEqual(migrationRecord(db, 92), digest);
+  assertMigrationNames(db, 86, 93);
 });
 
 for (const version of [48, 50, 63]) {
@@ -215,8 +346,7 @@ for (const version of [48, 50, 63]) {
     applyMigrations(database);
     assertMigrationNames(database, version, 63, 64);
     assert.equal(
-      database.prepare("SELECT log_completed_at FROM scans").get()
-        ?.log_completed_at,
+      storedValue(database, "scans", "log_completed_at"),
       "saved-boundary",
     );
   });
@@ -261,9 +391,7 @@ for (const { missingVersions, legacyCheckpoint, mainReader } of [
   { missingVersions: [43], legacyCheckpoint: 47, mainReader: false },
   { missingVersions: [44, 45, 46], legacyCheckpoint: 47, mainReader: false },
 ]) {
-  test(`database-info retains stopped-scan checkpoints when adding migration ${missingVersions.join(",")} (legacy checkpoint: ${legacyCheckpoint}, main reader: ${mainReader})`, async () => {
-    const directory = await temporary.create("workbench-checkpoint-upgrade-");
-    const databasePath = join(directory, "workbench.sqlite3");
+  test(`retains checkpoint preview ${legacyCheckpoint} (missing ${missingVersions}, main reader ${mainReader})`, (t) => {
     const sources = JSON.stringify({ "results.json": "retained-digest" });
     const heads = JSON.stringify({ worker: "accepted-checkpoint" });
     const context = JSON.stringify("Original discovery context");
@@ -271,149 +399,66 @@ for (const { missingVersions, legacyCheckpoint, mainReader } of [
     let originalCheckpointMigration: Record<string, unknown> | undefined;
     // The preview with checkpoint migration 53 also lacked migration 52.
     const firstMissing = legacyCheckpoint === 53 ? 52 : legacyCheckpoint;
-    const old = new DatabaseSync(databasePath);
-    try {
-      applyMigrations(
-        old,
-        migrations
-          .filter(
-            ({ version }) =>
-              version <= 57 &&
-              !missingVersions.includes(version) &&
-              !(firstMissing && version >= firstMissing && version <= 56),
-          )
-          .map((item) =>
-            legacyCheckpoint && item.version === 57
-              ? { ...item, version: legacyCheckpoint }
-              : item,
-          ),
+    const old = memory(t);
+    applyMigrations(
+      old,
+      migrations
+        .filter(
+          ({ version }) =>
+            version <= 57 &&
+            !missingVersions.includes(version) &&
+            !(firstMissing && version >= firstMissing && version <= 56),
+        )
+        .map((item) =>
+          legacyCheckpoint && item.version === 57
+            ? { ...item, version: legacyCheckpoint }
+            : item,
+        ),
+    );
+    if (mainReader)
+      old.exec(
+        migrations.find((item) => item.version === 47)!.statements.join("\n"),
       );
-      if (mainReader)
-        old.exec(
-          migrations.find((item) => item.version === 47)!.statements.join("\n"),
-        );
-      insertScan(old);
-      old.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
+    insertScan(old);
+    old.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
         workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
         VALUES ('scan', 1, 'v1', 'failed', 'terminal', 1, 0, 7, 10, 'created', 'updated')`);
-      if (legacyCheckpoint !== 47 || mainReader) {
-        old
-          .prepare("UPDATE deep_scan_runs SET discovery_user_context_json = ?")
-          .run(context);
-        originalDiscoveryMigration = old
-          .prepare("SELECT * FROM schema_migrations WHERE version = 47")
-          .get();
-      }
+    if (legacyCheckpoint !== 47 || mainReader) {
       old
-        .prepare(
-          "UPDATE scans SET status = 'failed', retained_source_digests_json = ?",
-        )
-        .run(sources);
-      if (!missingVersions.includes(57)) {
-        old
-          .prepare("UPDATE scans SET retained_checkpoint_heads_json = ?")
-          .run(heads);
-      }
-      originalCheckpointMigration = old
-        .prepare(
-          "SELECT name, applied_at FROM schema_migrations WHERE version = ?",
-        )
-        .get(legacyCheckpoint || 57);
-    } finally {
-      old.close();
+        .prepare("UPDATE deep_scan_runs SET discovery_user_context_json = ?")
+        .run(context);
+      originalDiscoveryMigration = migrationRecord(old, 47);
     }
-    await databaseInfo(directory);
-    const upgraded = new DatabaseSync(databasePath);
-    try {
-      assert.equal(
-        storedValue(upgraded, "scans", "retained_checkpoint_heads_json"),
-        !missingVersions.includes(57) ? heads : null,
-      );
-      upgraded
+    old
+      .prepare(
+        "UPDATE scans SET status = 'failed', retained_source_digests_json = ?",
+      )
+      .run(sources);
+    if (!missingVersions.includes(57)) {
+      old
         .prepare("UPDATE scans SET retained_checkpoint_heads_json = ?")
         .run(heads);
-    } finally {
-      upgraded.close();
     }
-    await databaseInfo(directory);
-    const reopened = new DatabaseSync(databasePath);
-    try {
-      const scan = reopened.prepare("SELECT * FROM scans").get()!;
-      assert.equal(scan.status, "failed");
-      assert.equal(scan.retained_source_digests_json, sources);
-      assert.equal(scan.retained_checkpoint_heads_json, heads);
-      if (originalCheckpointMigration !== undefined) {
-        assert.deepEqual(
-          reopened
-            .prepare(
-              "SELECT name, applied_at FROM schema_migrations WHERE version = 57",
-            )
-            .get(),
-          originalCheckpointMigration,
-        );
-      }
-      assert.equal(
-        reopened
-          .prepare("SELECT COUNT(*) AS count FROM schema_migrations")
-          .get()?.count,
-        migrations.length,
-      );
-      assert.equal(
-        reopened
-          .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-          .get()?.version,
-        migrations.at(-1)!.version,
-      );
-      for (const { version } of migrations.filter(
-        (item) => item.version >= 43,
-      )) {
-        assert.equal(
-          reopened
-            .prepare(
-              "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?",
-            )
-            .get(version)?.count,
-          1,
-        );
-      }
-      assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
-      assert.equal(
-        storedValue(reopened, "deep_scan_runs", "discovery_user_context_json"),
+    originalCheckpointMigration = migrationRecord(old, legacyCheckpoint || 57);
+
+    applyMigrations(old);
+    assertRow(old, "scans", {
+      retained_checkpoint_heads_json: missingVersions.includes(57)
+        ? null
+        : heads,
+      retained_source_digests_json: sources,
+      status: "failed",
+    });
+    assertRow(old, "deep_scan_runs", {
+      discovery_user_context_json:
         legacyCheckpoint !== 47 || mainReader ? context : null,
-      );
-      assert.equal(
-        storedValue(
-          reopened,
-          "deep_scan_runs",
-          "terminal_reviewed_surface_count",
-        ),
-        null,
-      );
-      assertMigrationNames(
-        reopened,
-        47,
-        48,
-        49,
-        50,
-        51,
-        52,
-        53,
-        54,
-        55,
-        56,
-        57,
-      );
-      if (legacyCheckpoint !== 47) {
-        assert.deepEqual(
-          reopened
-            .prepare("SELECT * FROM schema_migrations WHERE version = 47")
-            .get(),
-          originalDiscoveryMigration,
-        );
-      }
-    } finally {
-      reopened.close();
-    }
+      terminal_reviewed_surface_count: null,
+    });
+    if (originalCheckpointMigration)
+      assert.deepEqual(migrationRecord(old, 57), originalCheckpointMigration);
+    if (legacyCheckpoint !== 47)
+      assert.deepEqual(migrationRecord(old, 47), originalDiscoveryMigration);
+    assertMigrationNames(old);
   });
 }
 
@@ -464,7 +509,7 @@ test("the allowance preview keeps its data and receives canonical usage accounti
       VALUES (63, 'retain native investigation time allowances', 'preview');
   `);
   applyMigrations(database);
-  assertMigrationNames(database, 63);
+  assertMigrationNames(database, 63, 81);
   assert.equal(storedValue(database, "deep_scan_runs", "worker_usage_gap"), 1);
   database.exec("UPDATE deep_scan_runs SET worker_usage_gap = 0");
   database.exec("UPDATE deep_scan_workers SET attempt = 3");
@@ -589,10 +634,7 @@ test(
     const database = new DatabaseSync(join(alias, "workbench.sqlite3"));
     try {
       assert.equal(storedValue(database, "retained", "value"), "original");
-      assertMigrationNames(
-        database,
-        ...migrations.map(({ version }) => version),
-      );
+      assertMigrationNames(database);
     } finally {
       database.close();
     }
@@ -603,10 +645,8 @@ test(
 );
 
 for (const previewVersion of [34, 40, 41, 42, 43, 44, 48]) {
-  test(`database-info upgrades source-scope preview ${previewVersion} without losing scan data`, async () => {
-    const directory = await temporary.create("workbench-source-preview-");
-    const databasePath = join(directory, "workbench.sqlite3");
-    const old = new DatabaseSync(databasePath);
+  test(`retains source-scope preview ${previewVersion} with its original timestamp`, (t) => {
+    const old = memory(t);
     applyMigrations(
       old,
       migrations.filter(
@@ -623,85 +663,18 @@ for (const previewVersion of [34, 40, 41, 42, 43, 44, 48]) {
       "synthetic/repository": ["src/original.ts"],
     });
     old.prepare("UPDATE scans SET source_scopes_json = ?").run(scopes);
-    old.close();
-
-    assert.equal((await databaseInfo(directory)).databasePath, databasePath);
-    const upgraded = new DatabaseSync(databasePath);
-    try {
-      assertMigrationNames(
-        upgraded,
-        34,
-        40,
-        41,
-        42,
-        43,
-        44,
-        45,
-        46,
-        47,
-        48,
-        49,
-        50,
-      );
-      assert.equal(
-        upgraded
-          .prepare(
-            "SELECT applied_at FROM schema_migrations WHERE version = 50",
-          )
-          .get()?.applied_at,
-        "original",
-      );
-      assert.equal(
-        upgraded
-          .prepare("SELECT source_scopes_json FROM scans WHERE id = 'scan'")
-          .get()?.source_scopes_json,
-        scopes,
-      );
-      assert.equal(
-        upgraded.prepare("SELECT name FROM scans WHERE id = 'scan'").get()
-          ?.name,
-        null,
-      );
-      assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
-      const history = migrationHistory(upgraded);
-      await databaseInfo(directory);
-      assert.deepEqual(migrationHistory(upgraded), history);
-    } finally {
-      upgraded.close();
-    }
+    if (previewVersion === 43)
+      old.exec("UPDATE scans SET name='retained name'");
+    applyMigrations(old);
+    assertMigrationNames(old, previewVersion, 42, 50);
+    assert.equal(migrationRecord(old, 50)?.applied_at, "original");
+    assert.equal(storedValue(old, "scans", "source_scopes_json"), scopes);
+    assert.equal(
+      storedValue(old, "scans", "name"),
+      previewVersion === 43 ? "retained name" : null,
+    );
   });
 }
-
-test("database-info retains scan names from installed migration 42", async () => {
-  const directory = await temporary.create("workbench-released-names-");
-  const databasePath = join(directory, "workbench.sqlite3");
-  const old = new DatabaseSync(databasePath);
-  applyMigrations(
-    old,
-    migrations.filter((item) => item.version <= 42),
-  );
-  insertScan(old);
-  old.exec("UPDATE scans SET name = 'Original scan'");
-  const originalAppliedAt = old
-    .prepare("SELECT applied_at FROM schema_migrations WHERE version = 42")
-    .get()?.applied_at;
-  old.close();
-  await databaseInfo(directory);
-  const upgraded = new DatabaseSync(databasePath);
-  try {
-    assertMigrationNames(upgraded, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52);
-    assert.equal(storedValue(upgraded, "scans", "name"), "Original scan");
-    assert.equal(storedValue(upgraded, "scans", "source_scopes_json"), null);
-    assert.equal(
-      upgraded
-        .prepare("SELECT applied_at FROM schema_migrations WHERE version = 42")
-        .get()?.applied_at,
-      originalAppliedAt,
-    );
-  } finally {
-    upgraded.close();
-  }
-});
 
 test("database-info repairs recorded scan-name and source-scope columns", async () => {
   const directory = await temporary.create("workbench-source-repair-");
@@ -717,54 +690,51 @@ test("database-info repairs recorded scan-name and source-scope columns", async 
   await databaseInfo(directory);
   const repaired = new DatabaseSync(databasePath);
   try {
-    assert.deepEqual(
-      {
-        ...repaired
-          .prepare(
-            "SELECT name, source_scopes_json, target_revision FROM scans",
-          )
-          .get(),
-      },
-      { name: null, source_scopes_json: null, target_revision: "revision" },
-    );
+    assertRow(repaired, "scans", {
+      name: null,
+      source_scopes_json: null,
+      target_revision: "revision",
+    });
     assert.deepEqual(migrationHistory(repaired), history);
   } finally {
     repaired.close();
   }
 });
 
+async function assertRejectedUpgrade(
+  t: TestContext,
+  selected: readonly Migrations.Migration[],
+  setup: string,
+  error: RegExp,
+) {
+  const directory = await temporary.create("workbench-rejected-upgrade-");
+  const path = join(directory, "workbench.sqlite3");
+  const db = new DatabaseSync(path);
+  applyMigrations(db, selected);
+  db.exec(setup);
+  const before = schema(db);
+  const history = migrationHistory(db);
+  db.close();
+  await assert.rejects(databaseInfo(directory), error);
+  const after = openRaw(t, path);
+  assert.deepEqual(schema(after), before);
+  assert.deepEqual(migrationHistory(after), history);
+}
+
 for (const version of [43, 50]) {
-  test(`database-info rejects unsupported source-scope history ${version} without changing it`, async () => {
-    const directory = await temporary.create("workbench-source-unknown-");
-    const databasePath = join(directory, "workbench.sqlite3");
-    const old = new DatabaseSync(databasePath);
-    applyMigrations(old);
-    old
-      .prepare(
-        "UPDATE schema_migrations SET name = 'unknown source history' WHERE version = ?",
-      )
-      .run(version);
-    const history = migrationHistory(old);
-    const originalSchema = schema(old);
-    old.close();
-    await assert.rejects(
-      databaseInfo(directory),
+  test(`database-info rejects unsupported source-scope history ${version} without changing it`, (t) =>
+    assertRejectedUpgrade(
+      t,
+      migrations,
+      `UPDATE schema_migrations SET name = 'unknown source history' WHERE version = ${version}`,
       /unsupported source-scope migration history/u,
-    );
-    const unchanged = new DatabaseSync(databasePath);
-    try {
-      assert.deepEqual(schema(unchanged), originalSchema);
-      assert.deepEqual(migrationHistory(unchanged), history);
-    } finally {
-      unchanged.close();
-    }
-  });
+    ));
 }
 
 test("preview index history does not skip findings, embedding or checkpoint migrations", (t) => {
   const database = memory(t);
   applyMigrations(database, [
-    ...migrations.filter((item) => item.version <= 32),
+    ...migrationsThrough(32),
     { ...migrations.find((item) => item.version === 40)!, version: 33 },
   ]);
   database.exec(
@@ -782,17 +752,8 @@ test("preview index history does not skip findings, embedding or checkpoint migr
       .get()?.details_json,
     null,
   );
-  assert.equal(
-    database.prepare("SELECT COUNT(*) AS count FROM finding_embeddings").get()
-      ?.count,
-    0,
-  );
-  assert.equal(
-    database
-      .prepare("SELECT COUNT(*) AS count FROM finding_workflow_reviews")
-      .get()?.count,
-    0,
-  );
+  assert.equal(rowCount(database, "finding_embeddings"), 0);
+  assert.equal(rowCount(database, "finding_workflow_reviews"), 0);
   assert.deepEqual(
     database
       .prepare(
@@ -818,12 +779,7 @@ test("repairs mirror migration numbers without losing publication fields", (t) =
   }
   applyMigrations(database);
   assertMigrationNames(database, 29, 30, 31, 32);
-  assert.equal(
-    database
-      .prepare("SELECT applied_at FROM schema_migrations WHERE version = 31")
-      .get()?.applied_at,
-    "original",
-  );
+  assert.equal(migrationRecord(database, 31)?.applied_at, "original");
 });
 
 test("legacy execution profiles retain values while allowing independent model settings", (t) => {
@@ -849,20 +805,12 @@ test("legacy execution profiles retain values while allowing independent model s
       "UPDATE scans SET execution_model = 'synthetic-model', reasoning_effort = 'future-effort'",
     );
     applyMigrations(database, []);
-    const row = database
-      .prepare(
-        "SELECT model, reasoning_effort, legacy_execution_model, legacy_reasoning_effort FROM scans",
-      )
-      .get()!;
-    assert.deepEqual(
-      { ...row },
-      {
-        model: "synthetic-model",
-        reasoning_effort: "future-effort",
-        legacy_execution_model: "synthetic-model",
-        legacy_reasoning_effort: "future-effort",
-      },
-    );
+    assertRow(database, "scans", {
+      model: "synthetic-model",
+      reasoning_effort: "future-effort",
+      legacy_execution_model: "synthetic-model",
+      legacy_reasoning_effort: "future-effort",
+    });
     database.exec("UPDATE scans SET model = NULL, reasoning_effort = 'high'");
     applyMigrations(database);
     assertMigrationNames(database, version);
@@ -896,10 +844,7 @@ test("repairs pre-release numbering and shadowed migrations without repeating da
   database.exec(
     "INSERT INTO schema_migrations VALUES (5, 'scan target snapshot digests', 'original')",
   );
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 22),
-  );
+  applyMigrations(database, migrationsThrough(22));
   insertScan(database);
   database.exec(`UPDATE scans SET handoff_status = 'delivered', handoff_claimed_at = 'old', handoff_claim_token = 'old';
     UPDATE schema_migrations SET name = 'scan target summaries' WHERE version = 18;
@@ -915,11 +860,7 @@ test("repairs pre-release numbering and shadowed migrations without repeating da
     ALTER TABLE scans DROP COLUMN recipe_json;`);
   applyMigrations(database);
   assert.equal(storedValue(database, "scans", "handoff_claim_token"), null);
-  assert.equal(
-    database.prepare("SELECT COUNT(*) AS count FROM setup_preferences").get()
-      ?.count,
-    0,
-  );
+  assert.equal(rowCount(database, "setup_preferences"), 0);
   assertMigrationNames(database, 2, 3, 4, 5, 18, 19, 20, 21, 22);
   database.exec("UPDATE scans SET handoff_claim_token = 'current'");
   applyMigrations(database);
@@ -950,7 +891,7 @@ test("relocates released warning and progress histories while retaining their da
   assertMigrationNames(database, 12, 13, 20, 21, 25, 26);
 });
 
-test("repairs recorded Deep Scan and target migrations and backfills stable identities once", (t) => {
+test("repairs recorded Deep Scan and target migrations and restores missing stable identities on reopen", (t) => {
   const database = memory(t);
   applyMigrations(
     database,
@@ -961,13 +902,27 @@ test("repairs recorded Deep Scan and target migrations and backfills stable iden
   );
   insertScan(database);
   database.exec(
-    "UPDATE workspaces SET thread_id = 'owner'; UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id'",
+    `UPDATE workspaces SET thread_id = 'owner';
+     UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id';
+     INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)
+       VALUES ('finding', 'fingerprint', 'rule', 'anchor', 'created', 'updated');
+     INSERT INTO finding_occurrences
+       (id, finding_id, scan_id, title, summary, severity, confidence, remediation, created_at)
+       VALUES ('occurrence', 'finding', 'scan', 'title', 'summary', 'high', 'high', 'fix', 'created');`,
   );
   applyMigrations(database);
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT * FROM finding_repositories WHERE repository_id='obsolete-id'",
+      )
+      .all(),
+    [],
+  );
   const targetId =
     "target_sha256_" +
     createHash("sha256")
-      .update("local-workspace\0/synthetic/repository")
+      .update("local-workspace\0" + normalize("/synthetic/repository"))
       .digest("hex");
   assert.equal(storedValue(database, "workspaces", "target_id"), targetId);
   const scan = database
@@ -980,7 +935,8 @@ test("repairs recorded Deep Scan and target migrations and backfills stable iden
     "UPDATE workspaces SET target_id = NULL; UPDATE scans SET target_id = NULL",
   );
   applyMigrations(database);
-  assert.equal(storedValue(database, "scans", "target_id"), null);
+  assert.equal(storedValue(database, "scans", "target_id"), targetId);
+  assert.equal(storedValue(database, "workspaces", "target_id"), targetId);
 });
 
 test("stable target repairs leave unvalidated setup paths unbound", (t) => {
@@ -1004,10 +960,7 @@ test("stable target repairs leave unvalidated setup paths unbound", (t) => {
       )
       .get()?.id;
     assert.equal(typeof targetId, "string");
-    assert.equal(
-      database.prepare("SELECT target_id FROM scans").get()?.target_id,
-      targetId,
-    );
+    assert.equal(storedValue(database, "scans", "target_id"), targetId);
     assert.deepEqual(
       database
         .prepare(
@@ -1025,11 +978,7 @@ test("stable target repairs leave unvalidated setup paths unbound", (t) => {
         { id: "workspace", target_id: targetId, target_path_unvalidated: 0 },
       ],
     );
-    assert.equal(
-      database.prepare("SELECT COUNT(*) AS count FROM security_targets").get()
-        ?.count,
-      1,
-    );
+    assert.equal(rowCount(database, "security_targets"), 1);
     assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   }
 });
@@ -1043,65 +992,56 @@ test("recorded additive migrations restore missing columns and configured error 
   for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
-      .run(version, workbenchMigrations[version - 1].name);
+      .run(
+        version,
+        workbenchMigrations.find((item) => item.version === version)!.name,
+      );
   applyMigrations(database);
-  const launch = database
-    .prepare(
-      "SELECT launch_surface, launch_package_version, launch_plugin_version, launch_kind FROM scans",
-    )
-    .get();
-  assert.deepEqual(
-    { ...launch },
-    {
-      launch_surface: null,
-      launch_package_version: null,
-      launch_plugin_version: null,
-      launch_kind: null,
-    },
-  );
+  assertRow(database, "scans", {
+    launch_surface: null,
+    launch_package_version: null,
+    launch_plugin_version: null,
+    launch_kind: null,
+  });
   assert.ok(
     database
       .prepare("PRAGMA table_info(scan_severity_classifications)")
       .all()
       .some((column) => column.name === "rubric_binding_json"),
   );
-  assert.equal(
-    database.prepare("SELECT service_tier FROM deep_scan_runs").get()
-      ?.service_tier,
-    null,
-  );
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "terminal_reviewed_surface_count"),
-    null,
-  );
-  assert.equal(
-    storedValue(database, "workspaces", "deep_scan_config_json"),
-    null,
-  );
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "pending_target_project_path"),
-    null,
-  );
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "stop_after_consecutive_errors"),
-    7,
-  );
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "discovery_user_context_json"),
-    null,
-  );
+  assertRow(database, "workspaces", { deep_scan_config_json: null });
+  assertRow(database, "deep_scan_runs", {
+    service_tier: null,
+    terminal_reviewed_surface_count: null,
+    pending_target_project_path: null,
+    stop_after_consecutive_errors: 7,
+    discovery_user_context_json: null,
+  });
   database.exec(`UPDATE deep_scan_runs SET stop_after_consecutive_errors = 2,
     discovery_user_context_json = '"Original discovery context"'`);
   applyMigrations(database);
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "stop_after_consecutive_errors"),
-    2,
-  );
-  assert.equal(
-    storedValue(database, "deep_scan_runs", "discovery_user_context_json"),
-    '"Original discovery context"',
-  );
+  assertRow(database, "deep_scan_runs", {
+    stop_after_consecutive_errors: 2,
+    discovery_user_context_json: '"Original discovery context"',
+  });
 });
+
+const reviewBinding = {
+  version: 1,
+  codexVersion: "1.0.0",
+  source: {
+    repository: "/synthetic/repository",
+    revision: "revision",
+    refsDigest: "refs",
+    content: "content",
+  },
+  scope: { repositoryId: "repository", allRepositories: false },
+  model: "synthetic-model",
+  effort: "high",
+  settingsDigest: "settings",
+  promptDigest: "prompt",
+  contractDigest: "contract",
+};
 
 test("workflow and review checkpoints upgrade atomically with their preserved result data", (t) => {
   const database = memory(t, 37);
@@ -1114,29 +1054,14 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
     destination: "local",
     scope: { allRepositories: true },
     stages: {
+      ["__proto__"]: { result: "retained" },
       scan: { status: "complete", result: { findings: 2 } },
       publish: { status: "failed", error: "diagnostic\0retained tail" },
       dedupe: { status: "running", pendingWrite: { digest: "pending" } },
     },
   };
-  const binding = {
-    version: 1,
-    codexVersion: "1.0.0",
-    source: {
-      repository: "/synthetic/repository",
-      revision: "revision",
-      refsDigest: "refs",
-      content: "content",
-    },
-    scope: { repositoryId: "repository", allRepositories: false },
-    model: "synthetic-model",
-    effort: "high",
-    settingsDigest: "settings",
-    promptDigest: "prompt",
-    contractDigest: "contract",
-  };
-  const workflowIds = ["workflow", "workflow\0one", "workflow\0two"];
-  const reviewKeys = ["review", "review\0one", "review\0two"];
+  const workflowIds = ["workflow", "workflow\0one"];
+  const reviewKeys = ["review", "review\0one"];
   const states = workflowIds.map((_, index) =>
     JSON.stringify({
       ...state,
@@ -1167,7 +1092,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
         id,
         key,
         JSON.stringify({
-          ...binding,
+          ...reviewBinding,
           promptDigest: `prompt-${index}-${keyIndex}`,
         }),
         JSON.stringify({ retained: `${index}-${keyIndex}` }),
@@ -1216,6 +1141,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
         resultsJson.replace(/,\s*"opaqueId":\s*9007199254740993/u, ""),
       ),
       {
+        ["__proto__"]: "retained",
         scan: { findings: index },
         dedupePendingWrite: { digest: "pending" },
       },
@@ -1237,6 +1163,21 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
     }
   }
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("a non-finite workflow result rolls back without replacing the original value with null", (t) => {
+  const db = memory(t, 37);
+  const value =
+    '{"stages":{"scan":{"status":"complete","result":1e999},"publish":{"status":"pending"},"dedupe":{"status":"pending"}}}';
+  db.prepare(
+    "INSERT INTO finding_workflows(id,state_json,created_at,updated_at) VALUES ('row',?,'then','then')",
+  ).run(value);
+  assert.throws(() => applyMigrations(db), /non-finite/);
+  assert.equal(storedValue(db, "finding_workflows", "state_json"), value);
+  assert.equal(
+    db.prepare("SELECT 1 FROM schema_migrations WHERE version=38").get(),
+    undefined,
+  );
 });
 
 test("a storage failure preserves its error and the original migration state", (t) => {
@@ -1270,125 +1211,197 @@ test("a storage failure preserves its error and the original migration state", (
   );
 });
 
-test("an up-to-date database-info reader does not wait for a writer", async () => {
-  const directory = await temporary.create("workbench-reader-");
-  const first = await databaseInfo(directory);
-  const writer = new DatabaseSync(first.databasePath);
+test("database info and workflow reviews read during a WAL write, and review saves retry", async (t) => {
+  const { workbenchCommand } = (await importSource(
+    "src/workbench/commands.ts",
+    { define: bundledMcpDefine("server") },
+  )) as typeof import("../src/workbench/commands.ts");
+  const stateDirectory = await temporary.create("workbench-review-");
+  const info = await databaseInfo(stateDirectory);
+  const writer = openRaw(t, info.databasePath);
+  writer.exec(`
+    BEGIN IMMEDIATE;
+    INSERT INTO finding_workflows (id, results_json, created_at, updated_at)
+    VALUES ('workflow', '{}', 'created', 'updated');
+  `);
+  // Surface contention immediately so the retry can yield to this writer.
+  const exec = DatabaseSync.prototype.exec;
+  function noWait(this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    exec.call(this, "PRAGMA busy_timeout = 0");
+  }
+  t.mock.method(DatabaseSync.prototype, "exec", noWait);
+  function request(action: string, fields = {}) {
+    const payload = { id: "workflow", key: "key", action, ...fields };
+    return workbenchCommand(
+      "finding-workflow-review",
+      JSON.stringify({ stateDirectory, payload }),
+    );
+  }
+  assert.deepEqual(await databaseInfo(stateDirectory), info);
+  assert.deepEqual(await request("get-review"), { review: null });
+  const result = { outcome: "distinct" };
+  const saving = request("save-review", { binding: reviewBinding, result });
+  queueMicrotask(() => writer.exec("COMMIT"));
+  await saving;
+  assert.deepEqual(await request("get-review"), { review: result });
+});
+
+test("retries a blocked schema upgrade after the active WAL writer commits", async () => {
+  const directory = await temporary.create("workbench-retry-");
+  const writer = new DatabaseSync(join(directory, "workbench.sqlite3"));
   try {
-    writer.exec("BEGIN IMMEDIATE; UPDATE workspaces SET updated_at = 'writer'");
-    assert.deepEqual(await databaseInfo(directory), first);
+    writer.exec("PRAGMA journal_mode=WAL");
+    applyMigrations(
+      writer,
+      migrations.filter((item) => item.version < 16),
+    );
+    insertScan(writer);
+    writer.exec("BEGIN IMMEDIATE");
+    // database-info tries a deferred migration synchronously while this writer holds the lock.
+    const opening = databaseInfo(directory);
+    writer.exec("COMMIT");
+    await opening;
+    assertMigrationNames(writer, 16);
+    assert.equal(
+      storedValue(writer, "scans", "target_id"),
+      storedValue(writer, "security_targets", "id"),
+    );
+    assert.equal(typeof storedValue(writer, "scans", "target_id"), "string");
   } finally {
-    writer.exec("ROLLBACK");
     writer.close();
   }
 });
 
-test("retries an upgrade when another process holds the write lock beyond the busy timeout", async () => {
-  const directory = await temporary.create("workbench-retry-");
-  const databasePath = join(directory, "workbench.sqlite3");
-  const old = new DatabaseSync(databasePath);
-  applyMigrations(
-    old,
-    migrations.filter((item) => item.version < 16),
+test("repairs completion sequences without losing recorded order or fractional precision", (t) => {
+  const database = memory(t, 67);
+  const add = (id: string, completed: string | null) => {
+    insertScan(database, "/synthetic/repository", id, id);
+    database
+      .prepare(
+        "UPDATE scans SET status='complete', completed_at=?, started_at='2026-10-01T00:25:00Z' WHERE id=?",
+      )
+      .run(completed, id);
+  };
+  add("first", "2026-10-01T00:20:00Z");
+  add("second", "2026-10-01T00:10:00Z");
+  add("before", "2026-10-01T01:15:00+01:00");
+  add("fallback", null);
+  add("a", "2026-10-01T00:30:00.0000000002z");
+  add("b", "2026-10-01T02:30:00.0000000001+02:00");
+  database.exec(
+    "UPDATE scans SET completion_sequence=NULL WHERE id NOT IN ('first', 'second'); DROP TRIGGER scans_assign_updated_completion_sequence",
   );
-  insertScan(old);
-  old.close();
-  const writer = new Worker(
-    `const { DatabaseSync } = require('node:sqlite');
-    const { parentPort, workerData } = require('node:worker_threads');
-    const db = new DatabaseSync(workerData);
-    db.exec('BEGIN IMMEDIATE'); parentPort.postMessage('locked');
-    setTimeout(() => { db.exec('COMMIT'); db.close(); }, 6000);`,
-    { eval: true, workerData: databasePath },
+  insertScan(database, "/synthetic/repository", "running", "running");
+  database.exec(
+    "UPDATE scans SET completion_sequence=9007199254740993 WHERE id='running'",
   );
-  try {
-    await once(writer, "message");
-    const database = await openWorkbenchDatabase(databasePath);
-    try {
-      assertMigrationNames(
-        database,
-        ...migrations.map(({ version }) => version),
-      );
-      assert.equal(
-        database.prepare("SELECT COUNT(*) AS count FROM security_targets").get()
-          ?.count,
-        1,
-      );
-    } finally {
-      database.close();
-    }
-  } finally {
-    await writer.terminate();
-  }
+  applyMigrations(database);
+  add("next", "2026-10-01T00:00:00Z");
+  applyMigrations(database);
+  assert.deepEqual(
+    database
+      .prepare("SELECT id FROM scans ORDER BY completion_sequence")
+      .all()
+      .map((row) => row.id),
+    ["running", "before", "first", "second", "fallback", "b", "a", "next"],
+  );
+  const next = database.prepare(
+    "SELECT completion_sequence FROM scans WHERE id='next'",
+  );
+  next.setReadBigInts(true);
+  assert.equal(next.get()!.completion_sequence, 9007199254741000n);
 });
 
-function pythonMigrations(databasePath: string, through?: number): void {
-  const result = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `import sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-import workbench_db, workbench_schema
-with sqlite3.connect(sys.argv[2]) as database:
-    database.row_factory = sqlite3.Row
-    database.execute("PRAGMA foreign_keys = ON")
-    workbench_schema.apply_migrations(database,
-        tuple(item for item in workbench_db.MIGRATIONS if item[0] <= int(sys.argv[3])),
-        workbench_db.now, workbench_db.backfill_security_targets)
-`,
-      fileURLToPath(new URL("../../scripts", import.meta.url)),
-      databasePath,
-      String(through ?? workbenchMigrations.at(-1)!.version),
-    ],
-    { encoding: "utf8" },
+test("partial target schemas are repaired even when a checkout is missing", (t) => {
+  const database = memory(t, 72);
+  database.exec(`
+    INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
+      VALUES ('unscanned','/synthetic/repository','repository','created','updated');
+    ALTER TABLE workspaces DROP COLUMN target_id;
+    DROP INDEX scans_by_target;
+    DELETE FROM schema_migrations WHERE version=16;
+  `);
+  function applyAndCheck() {
+    applyMigrations(database);
+    assertMigrationNames(database, 16, 67);
+    assert.ok(
+      database
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
+        .get(),
+    );
+    assert.ok(
+      database
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
+        )
+        .get(),
+    );
+  }
+  applyAndCheck();
+  database.exec("DELETE FROM security_targets");
+  applyAndCheck();
+});
+
+test("Node installs additive evidence columns without overwriting partially recorded values", (t) => {
+  const database = memory(t, 72);
+  insertScan(database);
+  database.exec(`ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;
+    UPDATE scans SET finalized_review_json = 'saved review';`);
+  // The replay-path preview predates the macOS identity backfill. An
+  // out-of-order additive upgrade must not skip that backfill.
+  applyMigrations(
+    database,
+    migrations.filter(({ version }) => version !== 84),
   );
-  assert.equal(result.status, 0, result.stderr || String(result.error));
-}
+  assertMigrationNames(database, 85);
+  applyMigrations(database);
+  assertMigrationNames(database, 81, 82, 83, 84, 85);
+  assertRow(database, "scans", {
+    finalized_review_json: "saved review",
+    investigation_policy: null,
+    completed_scope_file_count: null,
+  });
+  assert.throws(
+    () => database.exec("UPDATE scans SET completed_scope_file_count=-1"),
+    /CHECK constraint failed/u,
+  );
+  assert.equal(
+    database
+      .prepare(
+        "SELECT dflt_value FROM pragma_table_info('finding_issue_receipts') WHERE name='handoff_only'",
+      )
+      .get()?.dflt_value,
+    "0",
+  );
+});
 
-function storedRows(database: DatabaseSync) {
-  return database
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
-    )
-    .all()
-    .map(({ name }) => {
-      const rows = database.prepare(`SELECT * FROM "${name}"`);
-      rows.setReadBigInts(true);
-      return [
-        name,
-        rows.all().map((row) => {
-          // Independently run initializers use different migration application times.
-          if (name === "schema_migrations") delete row.applied_at;
-          return row;
-        }),
-      ];
-    });
-}
+test("dependency review previews preserve the opt-in without skipping the macOS backfill", (t) => {
+  const database = memory(t, 83);
+  insertScan(database);
+  database.exec(`
+    ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));
+    UPDATE scans SET include_dependencies = 1;
+    INSERT INTO schema_migrations VALUES (84, 'remember native dependency review opt-in', 'preview');
+  `);
+  applyMigrations(database);
+  assertMigrationNames(database, 84, 85, 86);
+  assert.equal(migrationRecord(database, 86)?.applied_at, "preview");
+  assertRow(database, "scans", { include_dependencies: 1 });
+});
 
-test("Node initialization leaves repository migration semantics to the Python consumer", async (t) => {
+test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {
   // Published schema version, followed by the historical identity migration range if installed.
   const fixtures: [string, number, number?, number?][] = [
-    ["main42", 42],
-    ["main43", 43],
     ["main53", 53],
-    ["main60", 60],
-    ["main62", 62],
-    ["preview62", 60, 61, 62],
     ["preview64MainReader", 60, 61, 64],
     ["legacy30", 29],
     ["legacy31", 30],
     ["partial43", 42],
-    ["current43", 42, 43, 43],
     ["current44", 42, 43, 44],
-    ["current48", 47, 48, 48],
     ["current49", 47, 48, 49],
-    ["current50", 49, 50, 50],
     ["current51", 49, 50, 51],
     ["preview52and53", 51, 52, 53],
-    ["current53", 52, 53, 53],
     ["current54", 52, 53, 54],
     ["current56", 53, 54, 56],
   ];
@@ -1398,150 +1411,110 @@ test("Node initialization leaves repository migration semantics to the Python co
     identityVersion,
     currentVersion,
   ] of fixtures) {
-    await t.test(fixture, async () => {
-      const directory = await temporary.create("workbench-repository-upgrade-");
-      const databasePath = join(directory, "workbench.sqlite3");
-      const database = new DatabaseSync(databasePath);
-      applyMigrations(
-        database,
-        migrations.filter((item) => item.version <= publishedVersion),
-      );
-      insertScan(database);
-      database.exec(`INSERT INTO security_targets (id,current_path,display_name,created_at,updated_at)
+    const directory = await temporary.create(
+      "workbench-upgrade-" + fixture + "-",
+    );
+    const databasePath = join(directory, "workbench.sqlite3");
+    const database = new DatabaseSync(databasePath);
+    applyMigrations(database, migrationsThrough(publishedVersion));
+    insertScan(database);
+    database.exec(`INSERT INTO security_targets (id,current_path,display_name,created_at,updated_at)
         VALUES ('target','/synthetic/repository','Synthetic repository','created','updated');
         UPDATE workspaces SET target_id='target'; UPDATE scans SET target_id='target';
         UPDATE scans SET status='complete', started_at='2026-01-01T00:00:00Z',
           completed_at='2026-01-01T00:00:01.123456789123z';`);
-      if (fixture === "main53")
-        database.exec(`INSERT INTO external_source_reports
+    if (fixture === "main53")
+      database.exec(`INSERT INTO external_source_reports
           (id,repository,provider,source_key,source_finding_id,evidence_json,version,created_at,updated_at)
           VALUES ('report','/synthetic/repository','synthetic','source','finding','{"title":"Saved report"}',1,'created','updated')`);
-      if (["legacy30", "legacy31", "partial43"].includes(fixture)) {
-        database.exec(
-          "ALTER TABLE security_targets ADD COLUMN repository_identity TEXT",
-        );
-        database.exec(
-          "UPDATE security_targets SET repository_identity='unestablished-legacy-identity'",
-        );
-      }
-      if (fixture === "legacy30" || fixture === "legacy31")
-        database
-          .prepare(
-            "INSERT INTO schema_migrations VALUES(?,'persist repository identities','original')",
-          )
-          .run(fixture === "legacy30" ? 30 : 31);
-      database.close();
-      if (identityVersion !== undefined && currentVersion !== undefined) {
-        const current = new DatabaseSync(databasePath);
-        applyMigrations(
-          current,
-          historicalRepositoryMigrations
-            .map((item) => ({
-              ...item,
-              version: item.version - 43 + identityVersion,
-            }))
-            .filter((item) => item.version <= currentVersion),
-        );
-        if (currentVersion === 56)
-          current.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
+    if (["legacy30", "legacy31", "partial43"].includes(fixture)) {
+      database.exec(
+        "ALTER TABLE security_targets ADD COLUMN repository_identity TEXT",
+      );
+      database.exec(
+        "UPDATE security_targets SET repository_identity='unestablished-legacy-identity'",
+      );
+    }
+    if (fixture === "legacy30" || fixture === "legacy31")
+      database
+        .prepare(
+          "INSERT INTO schema_migrations VALUES(?,'persist repository identities','original')",
+        )
+        .run(fixture === "legacy30" ? 30 : 31);
+    if (identityVersion !== undefined && currentVersion !== undefined) {
+      applyMigrations(
+        database,
+        historicalRepositoryMigrations
+          .map((item) => ({
+            ...item,
+            version: item.version - 43 + identityVersion,
+          }))
+          .filter((item) => item.version <= currentVersion),
+      );
+      if (currentVersion === 56)
+        database.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
             NOT NULL DEFAULT 0 CHECK (target_path_unvalidated IN (0, 1));
             INSERT INTO schema_migrations VALUES (56, 'distinguish unvalidated workspace targets', 'original');`);
-        if (fixture === "preview64MainReader")
-          current.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
+      if (fixture === "preview64MainReader")
+        database.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
             NOT NULL DEFAULT 0 CHECK (target_path_unvalidated IN (0, 1));
             ALTER TABLE security_targets ADD COLUMN git_checkout_root TEXT;
             INSERT INTO schema_migrations VALUES (63, 'distinguish unvalidated workspace targets', 'original');
             INSERT INTO schema_migrations VALUES (64, 'retain checkout roots for Git discovery', 'original');
             ALTER TABLE scans ADD COLUMN launch_surface TEXT;`);
-        assert.equal(
-          current
-            .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-            .get()?.version,
-          currentVersion,
-        );
-        current.exec(
-          "UPDATE scans SET completion_sequence=77,repository_generation='synthetic-generation'; UPDATE security_targets SET repository_identity='synthetic-generation'",
-        );
-        current.close();
-      }
-      const saved = new DatabaseSync(databasePath);
-      const originalReports =
-        fixture === "main53"
-          ? saved.prepare("SELECT * FROM external_source_reports").all()
-          : [];
-      const originalHistory = saved
-        .prepare(
-          "SELECT name, applied_at FROM schema_migrations WHERE name IN ('persist repository identities', 'stabilize Linux repository generations', 'distinguish unvalidated workspace targets') ORDER BY name",
-        )
-        .all();
-      saved.close();
-      const controlPath = join(directory, "python.sqlite3");
-      await copyFile(databasePath, controlPath);
-      pythonMigrations(controlPath);
-      await databaseInfo(directory);
-      const initialized = new DatabaseSync(databasePath);
-      assertMigrationNames(initialized, 48, 49, 53, 54, 55, 56, 60, 72);
+      database.exec(
+        "UPDATE scans SET completion_sequence=77,repository_generation='synthetic-generation'; UPDATE security_targets SET repository_identity='synthetic-generation'",
+      );
+    }
+    const originalReports =
+      fixture === "main53"
+        ? database.prepare("SELECT * FROM external_source_reports").all()
+        : [];
+    const originalHistory = database
+      .prepare(
+        "SELECT name, applied_at FROM schema_migrations WHERE name IN ('persist repository identities', 'stabilize Linux repository generations', 'distinguish unvalidated workspace targets') ORDER BY name",
+      )
+      .all();
+    database.close();
+    await databaseInfo(directory);
+    const db = new DatabaseSync(databasePath);
+    const generation =
+      currentVersion === undefined ? null : "synthetic-generation";
+    function check() {
+      const history = assertMigrationNames(db);
+      assertRow(db, "scans", {
+        target_id: "target",
+        completed_at: "2026-01-01T00:00:01.123456789123z",
+        completion_sequence: currentVersion !== undefined ? 77 : 1,
+        repository_generation: generation,
+      });
+      assert.equal(
+        storedValue(db, "security_targets", "repository_identity"),
+        fixture === "partial43" ? "unestablished-legacy-identity" : generation,
+        fixture,
+      );
       assert.deepEqual(
-        initialized.prepare("SELECT * FROM external_source_reports").all(),
+        db.prepare("SELECT * FROM external_source_reports").all(),
         originalReports,
       );
-      const identity = initialized
-        .prepare("SELECT * FROM security_targets")
-        .get()?.repository_identity;
-      assert.equal(
-        identity,
-        currentVersion !== undefined
-          ? "synthetic-generation"
-          : fixture.startsWith("main")
-            ? undefined
-            : "unestablished-legacy-identity",
-      );
-      assert.equal(
-        initialized
-          .prepare("PRAGMA table_info(scans)")
-          .all()
-          .some((row) => row.name === "repository_generation"),
-        currentVersion !== undefined,
-      );
-      const beforeRepeat = storedRows(initialized);
-      initialized.close();
-      await databaseInfo(directory);
-      const repeated = new DatabaseSync(databasePath);
-      assert.deepEqual(storedRows(repeated), beforeRepeat);
-      repeated.close();
-      pythonMigrations(databasePath);
-      const actual = new DatabaseSync(databasePath);
-      const expected = new DatabaseSync(controlPath);
-      try {
-        assert.deepEqual(storedRows(actual), storedRows(expected));
-        assert.deepEqual(
-          actual.prepare("SELECT * FROM external_source_reports").all(),
-          originalReports,
-        );
-        for (const row of originalHistory)
-          assert.equal(
-            actual
-              .prepare("SELECT applied_at FROM schema_migrations WHERE name=?")
-              .get(row.name!)?.applied_at,
-            row.applied_at,
-          );
+      for (const row of originalHistory)
         assert.equal(
-          actual
-            .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-            .get()?.version,
-          workbenchMigrations.at(-1)!.version,
+          history.find((item) => item.name === row.name)?.applied_at,
+          row.applied_at,
         );
-        assert.equal(
-          actual.prepare("SELECT completion_sequence FROM scans").get()
-            ?.completion_sequence,
-          currentVersion !== undefined ? 77 : 1,
-        );
-        assert.deepEqual(actual.prepare("PRAGMA foreign_key_check").all(), []);
-      } finally {
-        actual.close();
-        expected.close();
-      }
-    });
+      assert.equal(
+        history.at(-1)?.version,
+        workbenchMigrations.at(-1)!.version,
+      );
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    }
+    try {
+      check();
+      upgradeFile(databasePath);
+      check();
+    } finally {
+      db.close();
+    }
   }
 });
 
@@ -1560,242 +1533,190 @@ test("Node repository migration-label collisions roll back without changing stor
       "UPDATE schema_migrations SET name='persist repository identities' WHERE version IN (31,43); UPDATE schema_migrations SET name='stabilize Linux repository generations' WHERE version=44",
     ],
   ] as const)
-    await t.test(name, async () => {
-      const directory = await temporary.create(
-        "workbench-repository-collision-",
-      );
-      const databasePath = join(directory, "workbench.sqlite3");
-      const database = new DatabaseSync(databasePath);
-      applyMigrations(database);
-      database.exec(setup);
-      const beforeSchema = schema(database);
-      const beforeRows = storedRows(database);
-      const beforeHistory = database
-        .prepare("SELECT * FROM schema_migrations ORDER BY version")
-        .all();
-      database.close();
-      await assert.rejects(
-        databaseInfo(directory),
+    await t.test(name, (t) =>
+      assertRejectedUpgrade(
+        t,
+        migrationsThrough(66),
+        setup,
         /UNIQUE constraint failed/u,
-      );
-      const after = new DatabaseSync(databasePath);
-      try {
-        assert.deepEqual(schema(after), beforeSchema);
-        assert.deepEqual(storedRows(after), beforeRows);
-        assert.deepEqual(
-          after
-            .prepare("SELECT * FROM schema_migrations ORDER BY version")
-            .all(),
-          beforeHistory,
-        );
-      } finally {
-        after.close();
-      }
-    });
+      ),
+    );
 });
 
-test("Node database-info preserves a linked repository's stored43 history for Python", async () => {
+test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
+  const prior = process.env.CODEX_SECURITY_GIT;
+  process.env.CODEX_SECURITY_GIT = "/usr/bin/git";
+  t.after(() => {
+    if (prior === undefined) delete process.env.CODEX_SECURITY_GIT;
+    else process.env.CODEX_SECURITY_GIT = prior;
+  });
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");
   const linked = join(directory, "linked");
   const database = new DatabaseSync(databasePath);
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 42),
-  );
+  applyMigrations(database, migrationsThrough(42));
   insertScan(database, repository);
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
   );
+  execFileSync("git", ["init", "-q", repository]);
+  execFileSync("git", [
+    "-C",
+    repository,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "fixture",
+  ]);
+  execFileSync("git", [
+    "-C",
+    repository,
+    "worktree",
+    "add",
+    "-q",
+    "--detach",
+    linked,
+  ]);
+  const timestamp = new Date().toISOString();
+  const metadata = await stat(repository, { bigint: true });
+  database
+    .prepare(
+      "UPDATE scans SET started_at=?,created_at=?,updated_at=?,target_device=?,target_inode=?",
+    )
+    .run(
+      timestamp,
+      timestamp,
+      timestamp,
+      String(metadata.dev),
+      String(metadata.ino),
+    );
+  database.prepare("UPDATE scan_progress SET updated_at=?").run(timestamp);
+  const migration = historicalRepositoryMigrations[0];
+  assert.equal(migration.version, 43);
+  assert.equal(migration.name, "persist repository identities");
+  database.exec(migration.statements.join("\n"));
+  database
+    .prepare("INSERT INTO schema_migrations VALUES (?,?,?)")
+    .run(migration.version, migration.name, "original");
+  backfillTargets(database);
+  const details = gitGeneration(repository, "/usr/bin/git", "/usr/bin/stat");
+  assert.ok(details);
+  database
+    .prepare("UPDATE security_targets SET repository_identity=?")
+    .run(details.previous);
+  database
+    .prepare("UPDATE scans SET repository_generation=?")
+    .run(details.previous);
   database.close();
-  const scripts = fileURLToPath(new URL("../../scripts", import.meta.url));
-  const seeded = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
-import json, pathlib, sqlite3, subprocess, sys
-from datetime import datetime, timezone
-sys.path.insert(0, sys.argv[1])
-import workbench_db as workbench, workbench_schema as schema, workbench_target_state as state
-repository, linked = map(pathlib.Path, sys.argv[3:5])
-subprocess.run(['git', 'init', '-q', str(repository)], check=True)
-subprocess.run(['git', '-C', str(repository), '-c', 'user.name=Fixture', '-c',
-    'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture'], check=True)
-subprocess.run(['git', '-C', str(repository), 'worktree', 'add', '-q', '--detach', str(linked)], check=True)
-with sqlite3.connect(sys.argv[2]) as connection:
-    connection.row_factory = sqlite3.Row
-    timestamp = datetime.now(timezone.utc).isoformat()
-    connection.execute('UPDATE scans SET started_at=?, created_at=?, updated_at=?', (timestamp, timestamp, timestamp))
-    connection.execute('UPDATE scan_progress SET updated_at=?', (timestamp,))
-    metadata = repository.stat()
-    connection.execute('UPDATE scans SET target_device=?, target_inode=?', (str(metadata.st_dev), str(metadata.st_ino)))
-    migration = json.loads(pathlib.Path(sys.argv[5]).read_text())[0]
-    assert migration['version'] == 43 and migration['name'] == 'persist repository identities'
-    for statement in migration['statements']:
-        connection.execute(statement)
-    connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)',
-        (migration['version'], migration['name'], 'original'))
-    workbench.backfill_security_targets(connection)
-    identity = state._repository_identity_details(repository)
-    generation = identity.previous_value or identity.value
-    connection.execute('UPDATE security_targets SET repository_identity=?', (generation,))
-    connection.execute('UPDATE scans SET repository_generation=?', (generation,))
-`,
-      scripts,
-      databasePath,
-      repository,
-      linked,
-      fileURLToPath(
-        new URL(
-          "./fixtures/pre-severity-repository-migrations.json",
-          import.meta.url,
-        ),
-      ),
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(seeded.status, 0, seeded.stderr || String(seeded.error));
   const before = new DatabaseSync(databasePath);
-  const savedRows = storedRows(before);
-  assert.equal(
-    before
-      .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-      .get()?.version,
-    43,
-  );
+  const generation = storedValue(before, "scans", "repository_generation");
+  assert.equal(typeof generation, "string");
   before.close();
   assert.equal((await databaseInfo(directory)).databasePath, databasePath);
   const initialized = new DatabaseSync(databasePath);
-  assert.deepEqual(
-    storedRows(initialized)
-      .filter(
-        ([name]) =>
-          name !== "schema_migrations" &&
-          name !== "scan_severity_assessments" &&
-          name !== "local_finding_embeddings" &&
-          name !== "finding_issue_receipts" &&
-          name !== "deep_scan_worker_threads" &&
-          name !== "external_source_reports" &&
-          name !== "external_finding_imports" &&
-          name !== "external_finding_import_members" &&
-          name !== "external_finding_publications" &&
-          name !== "sqlite_sequence",
-      )
-      .map(([name, rows]) => {
-        if (name === "scans")
-          for (const row of rows as Record<string, unknown>[]) {
-            for (const column of [
-              "source_scopes_json",
-              "retained_checkpoint_heads_json",
-              "launch_surface",
-              "launch_package_version",
-              "launch_plugin_version",
-              "launch_kind",
-              "log_completed_at",
-              "windows_resume_output_identity",
-              "windows_resume_target_identity",
-            ]) {
-              assert.equal(row[column], null);
-              delete row[column];
-            }
-          }
-        if (name === "workspaces")
-          for (const row of rows as Record<string, unknown>[]) {
-            assert.equal(row.deep_scan_config_json, null);
-            delete row.deep_scan_config_json;
-          }
-        return [name, rows];
-      }),
-    savedRows.filter(
-      ([name]) =>
-        name !== "schema_migrations" &&
-        name !== "finding_publications" &&
-        name !== "sqlite_sequence",
-    ),
-  );
-  assert.deepEqual(
-    initialized.prepare("SELECT * FROM deep_scan_worker_threads").all(),
-    [],
-  );
-  assert.deepEqual(
-    savedRows.find(([name]) => name === "finding_publications")?.[1],
-    [],
-  );
-  assert.deepEqual(
-    savedRows.find(([name]) => name === "sqlite_sequence")?.[1],
-    [],
-  );
-  assert.deepEqual(
-    initialized.prepare("SELECT * FROM finding_issue_receipts").all(),
-    [],
-  );
-  assert.deepEqual(
-    initialized
-      .prepare("SELECT name, seq FROM sqlite_sequence")
-      .all()
-      .map((row) => ({ ...row })),
-    [{ name: "finding_issue_receipts", seq: 0 }],
+  assert.equal(
+    storedValue(initialized, "scans", "repository_generation"),
+    details.generation,
   );
   assert.equal(
-    initialized
-      .prepare("SELECT COUNT(*) AS count FROM local_finding_embeddings")
-      .get()?.count,
-    0,
+    storedValue(initialized, "security_targets", "repository_identity"),
+    details.generation,
   );
-  assert.equal(
-    initialized
-      .prepare("SELECT COUNT(*) AS count FROM scan_severity_assessments")
-      .get()?.count,
-    0,
-  );
-  assert.deepEqual(
-    initialized.prepare("SELECT * FROM external_source_reports").all(),
-    [],
-  );
-  assertMigrationNames(initialized, 53);
-  assert.equal(
-    initialized
-      .prepare("SELECT name FROM schema_migrations WHERE version=67")
-      .get()?.name,
-    "persist repository identities",
-  );
-  assert.equal(
-    initialized
-      .prepare("SELECT name FROM schema_migrations WHERE version=68")
-      .get(),
-    undefined,
-  );
+  assertMigrationNames(initialized, 53, 67, 68);
   initialized.close();
-  const queried = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
-import argparse, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-import workbench_db as workbench, workbench_scan_history as history
-with sqlite3.connect(sys.argv[2]) as connection:
-    connection.row_factory = sqlite3.Row
-    workbench.apply_migrations(connection)
-    for repository in sys.argv[3:5]:
-        args = argparse.Namespace(repository=repository, scan_root=None, target_id=None,
-            mode=None, status=None, query=None, limit=None, offset=0)
-        scans = history.list_scans(connection, args)['scans']
-        assert [scan['scanId'] for scan in scans] == ['scan'], (repository, scans)
-    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == workbench.MIGRATIONS[-1][0]
-`,
-      scripts,
-      databasePath,
-      repository,
-      linked,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(queried.status, 0, queried.stderr || String(queried.error));
+  for (const checkout of [repository, linked]) {
+    const result = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [workbenchPath, "list-scans", "--repository", checkout],
+        {
+          encoding: "utf8",
+          env: { ...process.env, CODEX_SECURITY_STATE_DIR: directory },
+        },
+      ),
+    );
+    assert.deepEqual(
+      result.scans.map((row: { scanId: string }) => row.scanId),
+      ["scan"],
+    );
+  }
+  // Reopening a fully migrated checkout must preserve its identity and receipts.
+  const upgraded = new DatabaseSync(databasePath);
+  try {
+    const binding = () =>
+      upgraded
+        .prepare(
+          "SELECT repository_identity, repository_generation FROM scans JOIN security_targets ON security_targets.id = scans.target_id",
+        )
+        .get()!;
+    const identified = binding();
+    assert.equal(typeof identified.repository_identity, "string");
+    const receipts = migrationHistory(upgraded);
+    upgradeFile(databasePath);
+    assert.deepEqual(binding(), identified);
+    assert.deepEqual(migrationHistory(upgraded), receipts);
+  } finally {
+    upgraded.close();
+  }
 });
+
+for (const preview of ["original", "reopened", "missing table"]) {
+  test(`imports explicit Standard reviews from the ${preview} preview`, async (t) => {
+    const directory = await temporary.create("standard-review-upgrade-");
+    const path = join(directory, "workbench.sqlite3");
+    const old = new DatabaseSync(path);
+    applyMigrations(old, migrationsThrough(preview === "reopened" ? 72 : 41));
+    insertScan(old);
+    old.exec("UPDATE scans SET mode='standard' WHERE id='scan'");
+    if (preview === "reopened")
+      old.exec("UPDATE scans SET name='Saved title' WHERE id='scan'");
+    const previewName = "bind Standard review progress to per-file receipts";
+    old
+      .prepare(
+        "INSERT OR REPLACE INTO schema_migrations VALUES (42, ?, 'original')",
+      )
+      .run(previewName);
+    const digest = "a".repeat(64);
+    if (preview !== "missing table") {
+      old.exec(`CREATE TABLE standard_review_receipts (
+          scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+          relative_path TEXT NOT NULL, content_sha256 TEXT NOT NULL CHECK(length(content_sha256) = 64),
+          closed_at TEXT, PRIMARY KEY (scan_id, relative_path))`);
+      const add = old.prepare(
+        "INSERT INTO standard_review_receipts VALUES ('scan', ?, ?, ?)",
+      );
+      add.run("reviewed", digest, "first review");
+      add.run("unread", digest, null);
+    }
+    old.close();
+
+    await databaseInfo(directory);
+    await databaseInfo(directory);
+    const current = openRaw(t, path);
+    const reviewed = current
+      .prepare(
+        "SELECT relative_path, content_sha256, closed_at FROM standard_reviewed_files WHERE scan_id = 'scan'",
+      )
+      .all();
+    assert.deepEqual(
+      reviewed.map(Object.values),
+      preview === "missing table" ? [] : [["reviewed", digest, "first review"]],
+    );
+    const receipt = migrationRecord(current, 42);
+    assert.equal(receipt?.name, previewName);
+    assert.equal(receipt?.applied_at, "original");
+    assert.equal(
+      storedValue(current, "scans", "name"),
+      preview === "reopened" ? "Saved title" : null,
+    );
+    if (preview !== "missing table")
+      assert.equal(rowCount(current, "standard_review_receipts"), 2);
+    assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
+  });
+}

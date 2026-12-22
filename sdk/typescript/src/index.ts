@@ -1,3 +1,4 @@
+/** Public TypeScript SDK exports for Codex Security. @packageDocumentation */
 export { exportArtifact } from "./artifact-export.js";
 export type {
   ExportArtifactOptions,
@@ -45,11 +46,9 @@ export type {
   ProjectConfigInput,
   ProjectScope,
 } from "./project-config-schema.js";
-export type {
-  DependencyEndpointConfiguration,
-  DependencyRuntimeSelector,
-} from "./dependency-caller-scope.js";
 export type { ScanSettings } from "./scan-settings.js";
+export type { LeadSourcePreview } from "./scan-leads.js";
+export type { DependencySourceCounts } from "./dependency-tools.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";
 export { classifySeverity } from "./classify-severity.js";
 export { suggestOwners, suggestOwnersFromScan } from "./suggest-owners.js";
@@ -75,7 +74,10 @@ export type {
   ClassifyScanSeverityOptions,
   ScanSeverityClassification,
 } from "./classify-scan-severity.js";
-export { runComponentScans } from "./component-scan.js";
+export {
+  resumeComponentMatching,
+  runComponentScans,
+} from "./component-scan.js";
 export type {
   ComponentDeduplicationSummary,
   ComponentReceipt,
@@ -99,6 +101,7 @@ export type {
   ScanWorkerEvent,
 } from "./cost.js";
 export type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
+export type { FindingUpdate } from "./finding-updates.js";
 export type { DeepScanProgress } from "./scan-progress.js";
 export type { CustomValidationResult } from "./custom-validation.js";
 export type {
@@ -192,6 +195,15 @@ export type {
   SecurityPolicyStage,
   SecurityPolicyTarget,
 } from "./security-policy.js";
+
+import * as github from "@octokit/core";
+import * as linear from "@linear/sdk";
+import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
+
+// A host can delegate workspace writes to another process before it publishes.
+loadGitHubSdk(github);
+loadLinearSdk(linear);
+
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";
 export type {
@@ -306,6 +318,7 @@ export type {
 export { ScanResult } from "./result.js";
 export type {
   RepositoryFinding,
+  ScanResultJSON,
   ScanResultOptions,
   TurnResultMetadata,
 } from "./result.js";
@@ -385,7 +398,11 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-export { readTenzaiFindings } from "./tenzai-findings.js";
+export {
+  collectTenzaiFindings,
+  readTenzaiFindings,
+  type TenzaiCollectionOptions,
+} from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,

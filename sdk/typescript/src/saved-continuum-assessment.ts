@@ -1,16 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
-  assessmentStore,
+  type AssessmentStore,
   continuumAssessmentVersion,
-} from "./continuum-assessment-store.js";
+} from "./validation-assessment-store.js";
 import { continuumObservations } from "./continuum-validation-evidence.js";
 import { compareTimestamps } from "./timestamps.js";
-import type { ProcessEnvironment } from "./runtime.js";
-import type {
-  ValidationProviderConfiguration,
-  ValidationItemRecord,
-} from "./validation-provider.js";
+import type { ValidationItemRecord } from "./validation-provider.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const admission = z.object({
@@ -155,7 +151,7 @@ function unsubmitted(item: Record<string, unknown>) {
   );
 }
 
-function project(raw: unknown, destination: Destination) {
+export function continuumConclusion(raw: unknown, destination: Destination) {
   const item = conclusion.safeParse(raw).data;
   if (!item) return;
   const scope = scopeOf(item, destination);
@@ -170,7 +166,7 @@ function project(raw: unknown, destination: Destination) {
 }
 
 /** Provider identifiers and prose stay on the host. Scores describe the issue. */
-function forRemediation(item: Conclusion) {
+export function continuumEvidence(item: Conclusion) {
   const linked =
     item.issueId &&
     item.scoringArtifactId &&
@@ -203,29 +199,29 @@ function forRemediation(item: Conclusion) {
   };
 }
 
-export async function saveCliContinuumAssessments(
-  environment: ProcessEnvironment,
-  repositoryPath: string,
-  scanId: string,
-  configuration: ValidationProviderConfiguration,
+export async function saveContinuum(
+  store: AssessmentStore,
+  configuration: unknown,
   records: readonly (ValidationItemRecord | undefined)[],
-  requestedAt = performance.timeOrigin + performance.now(),
+  requestedAt: number,
 ) {
-  if (configuration.provider.trim().toLowerCase() !== "continuum") return;
   const destination = binding.parse(configuration).continuum;
   const accepted = records.flatMap((record) => {
-    const item = project(record, destination);
+    const item = continuumConclusion(record, destination);
     return record && item
       ? [{ ...item, ...continuumObservations.get(record) }]
       : [];
   });
   if (!accepted.length) return;
-  const store = await assessmentStore(environment, scanId, repositoryPath);
-  await store.writeSnapshots(destination.environment_id, accepted, requestedAt);
-  const active = await readAssessments(
+  await store.writeSnapshots(
+    "continuum",
+    destination.environment_id,
+    accepted,
+    requestedAt,
+  );
+  const active = await readContinuum(
     store,
-    repositoryPath,
-    accepted.map((item) => item.itemId),
+    new Set(accepted.map((item) => item.itemId)),
   );
   const skipped = accepted.filter((item) => {
     const selected = active.get(item.itemId);
@@ -432,25 +428,20 @@ function selectEvidence(current: Conclusion[], history: Conclusion[]) {
   return { ...validation, scoringPending: true };
 }
 
-async function readAssessments(
-  store: Awaited<ReturnType<typeof assessmentStore>>,
-  repositoryPath: string,
-  occurrenceIds: readonly string[],
-) {
-  const assessments = new Map<string, Conclusion>();
-  const config = await store.readBinding();
+export async function workbenchAssessment(store: AssessmentStore) {
+  const config = await store.readPlugin(".json");
   const destination = binding.safeParse(config).data?.continuum;
-  if (config !== undefined && !destination) return assessments;
-  const result = destination && (await store.readPluginResult());
+  if (config !== undefined && !destination) return;
+  const result = destination && (await store.readPlugin(".json.result"));
   const saved = cached.safeParse(result).data;
   if (
     result !== undefined &&
-    (saved?.repositoryPath !== repositoryPath ||
+    (saved?.repositoryPath !== store.repository ||
       !isDeepStrictEqual(config, saved.configuration) ||
       (saved.schemaVersion === continuumAssessmentVersion &&
         saved.retry === undefined))
   )
-    return assessments;
+    return;
   const items = saved?.records.items ?? [];
   const grouped = Map.groupBy(items, ({ itemId }) => itemId);
   const retries = Map.groupBy(
@@ -461,29 +452,48 @@ async function readAssessments(
     saved && saved.schemaVersion !== continuumAssessmentVersion
       ? verifiedAdmissions(items, config)
       : undefined;
-  const requested = new Set(occurrenceIds);
-  const snapshots = await store.readSnapshots(
-    requested,
-    destination?.environment_id,
-  );
-  for (const occurrence of requested) {
+  // A duplicate or unverifiable admission cannot identify an occurrence.
+  function lookup(occurrence: string) {
     const group = grouped.get(occurrence);
-    const entries = snapshots.get(occurrence);
-    if ((group && group.length !== 1) || entries === null) continue;
     const item = group?.[0];
-    if (item?.["admissionConflict"]) continue;
+    if ((group && group.length !== 1) || item?.["admissionConflict"]) return;
     const plugin =
-      !legacy && destination && item ? project(item, destination) : undefined;
+      !legacy && destination && item
+        ? continuumConclusion(item, destination)
+        : undefined;
+    const pin = plugin ?? legacy?.get(occurrence);
+    if (item && !pin && !unsubmitted(item)) return;
     const poll = plugin && saved?.polls?.[occurrence];
     if (plugin && poll) {
       plugin.siblingOnly = poll.siblingOnly;
       plugin.siblingArtifacts = poll.siblingArtifacts;
     }
-    const pin = plugin ?? legacy?.get(occurrence);
-    if (item && !pin && !unsubmitted(item)) continue;
+    return { plugin, pin, poll, retry: retries.get(occurrence) };
+  }
+  return { destination, lookup };
+}
+
+export async function readContinuum(
+  store: AssessmentStore,
+  requested: ReadonlySet<string>,
+) {
+  const assessments = new Map<string, Conclusion>();
+  const binding = await workbenchAssessment(store);
+  if (!binding) return assessments;
+  const { destination, lookup } = binding;
+  const snapshots = await store.readSnapshots(
+    "continuum",
+    requested,
+    destination?.environment_id,
+  );
+  for (const occurrence of requested) {
+    const entries = snapshots.get(occurrence);
+    const source = lookup(occurrence);
+    if (!source || entries === null) continue;
+    const { plugin, pin, poll, retry } = source;
     const candidates = (entries ?? []).flatMap(
       ({ record, environmentId, requestedAt, completedAt }) => {
-        const item = project(
+        const item = continuumConclusion(
           record,
           destination ?? { environment_id: environmentId },
         );
@@ -508,30 +518,10 @@ async function readAssessments(
     const active = selectConclusion(
       candidates.filter(({ item }) => sameAdmission(item, selected)),
       plugin,
-      pendingScore(plugin, retries.get(occurrence)),
+      pendingScore(plugin, retry),
       poll,
     );
     if (active) assessments.set(occurrence, active);
   }
-  return assessments;
-}
-
-export async function savedContinuumAssessments(
-  environment: ProcessEnvironment,
-  scanId: string,
-  repositoryPath: string,
-  occurrenceIds: readonly string[],
-) {
-  const assessments = new Map<string, ReturnType<typeof forRemediation>>();
-  if (!occurrenceIds.length) return assessments;
-  const store = await assessmentStore(
-    environment,
-    scanId,
-    repositoryPath,
-  ).catch(() => undefined);
-  if (!store) return assessments;
-  const active = await readAssessments(store, repositoryPath, occurrenceIds);
-  for (const [itemId, record] of active)
-    assessments.set(itemId, forRemediation(record));
   return assessments;
 }

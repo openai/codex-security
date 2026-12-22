@@ -21,6 +21,12 @@ New drafts and imports use `codeEvidence`, `rootCause`, `attackPath.dataflow`, a
 - Attack-path analysis must be concise. Record the realistic attacker boundary, the minimum trigger sequence, and the concrete outcome. Use code evidence for the important transitions instead of repeating the full validation narrative.
 - Populate only evidence-backed fields. Omit unknown values instead of adding placeholders.
 
+### Credential exposure
+
+Identify the credential type, where it could be obtained, and who could obtain it. Keep the value out of titles and prose. State in `validation.limitations` when live validity is unchecked. Base severity on the access and impact supported by the evidence.
+
+In `remediation`, tell the code owner how to close the disclosure. Replace a committed literal with the project's secret-store lookup, or stop a runtime leak, for example by removing a token from a public status response. A committed credential is exposed to source readers. If past runtime disclosure is unknown, ask the owner to check affected deployments and rotate any credentials they exposed. For a committed or otherwise disclosed credential, name the issuer when known and explain how to replace or revoke the credential, update consumers, confirm the old value is disabled, and review prior use.
+
 ## Concise Workspace Projection
 
 The finding detail view is a decision-focused projection of the canonical finding, not a copy of the full `vulnerability-writeup` report. Preserve the parts of that report that a reviewer needs to understand and act on the issue:
@@ -33,7 +39,7 @@ The finding detail view is a decision-focused projection of the canonical findin
 
 Keep background exposition, alternate exploit research, full PoC instructions, representative command output, and long source walkthroughs in the detailed write-up. Do not copy them into canonical fields merely to make the workspace report longer. The workspace should stay self-contained enough to support triage while avoiding duplicated or speculative prose.
 
-The workspace **Evidence** section is an artifact navigator, not another source-proof section. When `writeup.reportPath` is present, the workbench lists that verified scan-local report plus regular files below its sibling `poc/` directory. Each row opens the exact file in the editor through a host-mediated Codex navigation request. Do not place artifact paths in root-cause prose or add an unvalidated artifact list to the canonical finding merely for display.
+The workspace **Evidence** section is an artifact navigator, not another source-proof section. When `writeup.reportPath` is present, the workbench lists that verified scan-local report plus regular files below its sibling `poc/` directory. The bounded list visits shallower files first so nested fixtures leave space for sibling reproduction scripts. Each row opens the exact file in the editor through a host-mediated Codex navigation request. Do not place artifact paths in root-cause prose or add an unvalidated artifact list to the canonical finding merely for display.
 
 ## Structured Example
 
@@ -46,56 +52,56 @@ This fictional item service illustrates how several sections reference the same 
     {
       "id": "request-fields",
       "label": "Caller-controlled item fields",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 1,
       "endLine": 2,
-      "language": "python",
+      "language": "typescript",
       "role": "user_input",
-      "code": "def rename_fields(body):\n    return body[\"itemId\"], body[\"title\"]",
+      "code": "const renameFields = (body: RenameRequest) =>\n  [body.itemId, body.title] as const;",
       "explanation": "The request body selects both the item and its replacement title."
     },
     {
       "id": "route-forward",
       "label": "Write route omits tenant ownership",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 7,
-      "endLine": 9,
-      "language": "python",
+      "endLine": 10,
+      "language": "typescript",
       "role": "entrypoint",
-      "code": "def rename_item(request, store):\n    item_id, title = rename_fields(request.body)\n    store.rename(item_id, title)",
+      "code": "function renameItem(request: Request, store: ItemStore) {\n  const [id, title] = renameFields(request.body);\n  store.rename(id, title);\n}",
       "explanation": "The route passes the item identifier and title to the store without binding the authenticated tenant to that item."
     },
     {
       "id": "store-write",
       "label": "Store writes the selected item",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 13,
-      "endLine": 14,
-      "language": "python",
+      "endLine": 15,
+      "language": "typescript",
       "role": "root_control",
-      "code": "def rename(self, item_id, title):\n    self.items[item_id].title = title",
+      "code": "rename(id: string, title: string) {\n  this.items[id].title = title;\n}",
       "explanation": "The store updates the selected object without an ownership check. A caller can select another tenant's item."
     },
     {
       "id": "item-title",
       "label": "Later reads observe the replacement",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 17,
-      "endLine": 18,
-      "language": "python",
+      "endLine": 19,
+      "language": "typescript",
       "role": "outcome",
-      "code": "def item_title(self, item_id):\n    return self.items[item_id].title",
+      "code": "itemTitle(id: string) {\n  return this.items[id].title;\n}",
       "explanation": "Later reads return the title written through the unchecked update."
     },
     {
       "id": "read-owner-check",
       "label": "Read route checks tenant ownership",
-      "path": "example_service/items.py",
+      "path": "example_service/items.ts",
       "startLine": 21,
       "endLine": 25,
-      "language": "python",
+      "language": "typescript",
       "role": "expected_control",
-      "code": "def read_item(request, store, item_id):\n    item = store.items[item_id]\n    if item.tenant_id != request.tenant_id:\n        raise PermissionError(\"Item belongs to another tenant\")\n    return item",
+      "code": "function readItem(request: Request, store: ItemStore, id: string) {\n  const item = store.items[id];\n  if (item.tenantId !== request.tenantId) throw new Error(\"Item belongs to another tenant\");\n  return item;\n}",
       "explanation": "The read route compares the stored owner with the authenticated tenant. The write route needs the same invariant."
     }
   ],
@@ -128,7 +134,7 @@ This fictional item service illustrates how several sections reference the same 
   "attackPath": {
     "summary": "An authenticated caller submits `item/rename` with another tenant's item identifier and a replacement title.",
     "dataflow": {
-      "summary": "request body -> rename_fields() -> rename_item() -> ItemStore.rename() -> item_title()",
+      "summary": "request body -> renameFields() -> renameItem() -> ItemStore.rename() -> itemTitle()",
       "source": "caller-selected item identifier and title",
       "sink": "the selected item's title",
       "outcome": "the other tenant's item title changes",

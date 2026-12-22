@@ -1,12 +1,10 @@
+import type { StoredFinding } from "./finding-schema.js";
 import { SCAN_SEVERITIES } from "../scan-settings.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import type { Finding } from "../models.js";
+import type { DedupeResult } from "../workflow-receipts.js";
 import type { FindingNeighborhood } from "../finding-retrieval.js";
-import {
-  CodexSecurityError,
-  DeduplicationReviewError,
-  type DeduplicationReviewStage,
-} from "../errors.js";
+import { CodexSecurityError, DeduplicationReviewError } from "../errors.js";
 import {
   pairKey,
   screeningPairSlot,
@@ -15,6 +13,13 @@ import {
 } from "./deduplication-reviewer.js";
 
 export const DEFAULT_DEDUPE_CONCURRENCY = 8;
+
+// Historical records without a severity sort after rated findings.
+function severityRank({ severity }: Pick<StoredFinding, "severity">) {
+  return severity
+    ? SCAN_SEVERITIES.indexOf(severity.level)
+    : SCAN_SEVERITIES.length;
+}
 
 export function deduplicationConcurrency(
   concurrency = DEFAULT_DEDUPE_CONCURRENCY,
@@ -34,6 +39,8 @@ async function runQueued(
   concurrency: number,
   signal?: AbortSignal,
 ): Promise<void> {
+  // Pop the fixed batch in input order without shifting every remaining job.
+  pending.reverse();
   let failure: { error: unknown } | undefined;
   await new Promise<void>((resolve) => {
     let running = 0;
@@ -53,7 +60,7 @@ async function runQueued(
         !signal?.aborted &&
         running < concurrency
       ) {
-        const job = ready.shift() ?? pending.shift();
+        const job = ready.shift() ?? pending.pop();
         if (job === undefined) break;
         running++;
         void run(job);
@@ -68,19 +75,12 @@ async function runQueued(
   if (failure !== undefined) throw failure.error;
 }
 
-export interface DeduplicationRefusal {
-  decision: "NO_DECISION";
-  stage: DeduplicationReviewStage;
-  model: string;
+type Refusal = NonNullable<DedupeResult["refusals"]>[number];
+export interface DeduplicationRefusal extends Refusal {
   /** For screening, the first finding is the anchor and the rest are its candidates. */
   findingIds: string[];
-  reason: string;
 }
-
-export interface DeduplicationResult {
-  uniqueFindingIds: string[];
-  duplicateGroups: string[][];
-  deduplicationStatus: "completed" | "completed_with_refusals";
+export interface DeduplicationResult extends Omit<DedupeResult, "refusals"> {
   /** Refused reviews are kept separate without claiming a DISTINCT verdict. */
   refusals?: DeduplicationRefusal[];
 }
@@ -109,10 +109,14 @@ export function contradictionFreeSubgroups(
   const clusters = new Map<string, Cluster>();
   for (const [index, id] of findingIds.entries())
     clusters.set(id, { index, members: [id], support: null, conflicts: null });
+  // Repeated IDs retain their first map position but take their last index.
+  const inIndexOrder = clusters.size === findingIds.length;
+  let maxGain = 0;
   for (const [a, b] of samePairs) {
     const left = clusters.get(a)!;
     const right = clusters.get(b)!;
     const weight = (left.support?.get(right) ?? 0) + 1;
+    maxGain = Math.max(maxGain, weight);
     (left.support ??= new Map()).set(right, weight);
     (right.support ??= new Map()).set(left, weight);
   }
@@ -124,13 +128,22 @@ export function contradictionFreeSubgroups(
   }
 
   // Conflicts inherited from one side can block support on the other.
-  function blocked(left: Cluster, right: Cluster): number {
-    if (!left.conflicts) return 0;
+  function blocked({ conflicts }: Cluster, right: Cluster): number {
+    if (!conflicts) return 0;
     let weight = 0;
-    for (const other of left.conflicts) {
+    // Intersect the smaller collection with the larger one.
+    const support = right.support!;
+    if (support.size < conflicts.size) {
+      for (const [other, gain] of support) {
+        if (metrics) metrics.conflictNeighborChecks++;
+        if (conflicts.has(other) && !right.conflicts?.has(other))
+          weight += gain;
+      }
+      return weight;
+    }
+    for (const other of conflicts) {
       if (metrics) metrics.conflictNeighborChecks++;
-      if (!right.conflicts?.has(other))
-        weight += right.support!.get(other) ?? 0;
+      if (!right.conflicts?.has(other)) weight += support.get(other) ?? 0;
     }
     return weight;
   }
@@ -153,6 +166,9 @@ export function contradictionFreeSubgroups(
         )
           best = { left, right, net, gain };
       }
+      // Penalties only reduce gain. Once a row reaches the upper bound,
+      // later left indices lose every tie, even if the bound is stale.
+      if (inIndexOrder && best?.net === maxGain) break;
     }
     if (!best)
       return [...clusters.values()]
@@ -167,6 +183,7 @@ export function contradictionFreeSubgroups(
     for (const [neighbor, rightWeight] of right.support!) {
       if (neighbor === left || neighbor === right) continue;
       const weight = (support.get(neighbor) ?? 0) + rightWeight;
+      maxGain = Math.max(maxGain, weight);
       support.set(neighbor, weight);
       neighbor.support!.set(left, weight).delete(right);
     }
@@ -181,7 +198,7 @@ export function contradictionFreeSubgroups(
 
 /** @internal */
 export class FindingDeduplicator<
-  T extends Pick<Finding, "findingId" | "severity"> = Finding,
+  T extends Pick<StoredFinding, "findingId" | "severity"> = Finding,
 > {
   constructor(
     private readonly candidates: {
@@ -219,7 +236,12 @@ export class FindingDeduplicator<
       ids.map((id, index) => async () => {
         const result = await this.candidates.potentialDuplicates(id);
         this.signal?.throwIfAborted();
-        neighborhoods[index] = [result.finding, ...result.potentialDuplicates];
+        neighborhoods[index] = [
+          result.finding,
+          ...result.potentialDuplicates.filter(
+            (other) => other.findingId !== id,
+          ),
+        ];
       }),
       [],
       concurrency,
@@ -227,102 +249,86 @@ export class FindingDeduplicator<
     );
     const pairs = new Map<
       string,
-      {
-        ids: [string, string];
-        remaining: number;
-        rejected: boolean;
-        decision?: "SAME" | "DISTINCT";
-      }
+      { ids: [string, string]; approvalsNeeded: number }
     >();
+    const ready: Job[] = [];
+    const pending: Job[] = [];
     // Freeze records, insertion order, and the last nominating anchor's pair
     // orientation before reviews run, preserving grouping and checkpoint inputs.
     for (const neighborhood of neighborhoods) {
       this.signal?.throwIfAborted();
       for (const finding of neighborhood)
         findings.set(finding.findingId, finding);
-      for (const neighbor of neighborhood.slice(1)) {
-        const pair: [string, string] = [
+      if (neighborhood.length < 2) continue;
+      const nominations = neighborhood.slice(1).map((neighbor) => {
+        const ids: [string, string] = [
           neighborhood[0]!.findingId,
           neighbor.findingId,
         ];
-        const key = pairKey(pair);
-        const state = pairs.get(key);
-        if (state === undefined) {
-          pairs.set(key, { ids: pair, remaining: 1, rejected: false });
-        } else {
-          state.ids = pair;
-          state.remaining++;
-        }
-      }
-    }
-
-    const ready: Job[] = [];
-    const pending = neighborhoods
-      .filter((neighborhood) => neighborhood.length > 1)
-      .map((neighborhood) => async () => {
-        let screening: ScreeningResult | undefined;
+        const key = pairKey(ids);
+        // Reserve one approval for the final pair review.
+        const pair = pairs.get(key) ?? { ids, approvalsNeeded: 1 };
+        pair.ids = ids;
+        pair.approvalsNeeded++;
+        pairs.set(key, pair);
+        return pair;
+      });
+      pending.push(async () => {
+        let screening: ScreeningResult;
         try {
           screening = await this.reviewer.screen(neighborhood);
         } catch (error) {
-          recordRefusal(
+          return recordRefusal(
             error,
             neighborhood.map((finding) => finding.findingId),
           );
         }
         this.signal?.throwIfAborted();
-        for (let index = 0; index < neighborhood.length - 1; index++) {
-          const key = pairKey([
-            neighborhood[0]!.findingId,
-            neighborhood[index + 1]!.findingId,
-          ]);
-          const state = pairs.get(key)!;
-          if (
-            screening === undefined ||
-            screening.decisions[screeningPairSlot(index)]!.decision ===
-              "DISTINCT"
-          )
-            state.rejected = true;
-          state.remaining--;
-          // Wait for every screening: a later DISTINCT verdict or refusal must
-          // prevent verification, including a verification that could fail.
-          if (state.remaining === 0 && !state.rejected) {
-            ready.push(async () => {
-              try {
-                state.decision = (
-                  await this.reviewer.reviewPair(
-                    state.ids.map((id) => findings.get(id)!),
-                  )
-                ).decision;
-              } catch (error) {
-                recordRefusal(error, state.ids);
-              }
-            });
-          }
+        for (const [index, pair] of nominations.entries()) {
+          // Every nomination must recommend verification. A refusal or a
+          // DISTINCT decision leaves its nomination outstanding.
+          const { decision } = screening.decisions[screeningPairSlot(index)]!;
+          if (decision !== "SAME") continue;
+          pair.approvalsNeeded--;
+          if (pair.approvalsNeeded !== 1) continue;
+          ready.push(async () => {
+            try {
+              const result = await this.reviewer.reviewPair(
+                pair.ids.map((id) => findings.get(id)!),
+              );
+              if (result.decision === "SAME") pair.approvalsNeeded--;
+            } catch (error) {
+              recordRefusal(error, pair.ids);
+            }
+          });
         }
       });
+    }
     await runQueued(pending, ready, concurrency, this.signal);
 
     // Completion order must not change grouping ties.
     const supported: [string, string][] = [];
     const rejected: [string, string][] = [];
-    for (const state of pairs.values()) {
+    for (const pair of pairs.values()) {
       this.signal?.throwIfAborted();
-      if (state.decision === "SAME") supported.push(state.ids);
-      else rejected.push(state.ids);
+      if (pair.approvalsNeeded === 0) supported.push(pair.ids);
+      else rejected.push(pair.ids);
     }
 
-    const { parents, root } = findingGroupRoots();
-    for (const [left, right] of supported) parents.set(root(right), root(left));
+    const roots = findingGroupRoots(supported);
     // Preserve finding insertion order for contradiction-grouping ties.
     const membersByRoot = Map.groupBy(findings.keys(), (id) => {
       this.signal?.throwIfAborted();
-      return parents.has(id) ? root(id) : undefined;
+      return roots.get(id);
     });
     membersByRoot.delete(undefined);
-    const supportedByRoot = Map.groupBy(supported, ([left]) => root(left));
+    const supportedByRoot = Map.groupBy(supported, ([left]) => roots.get(left));
     const rejectedByRoot = Map.groupBy(
-      rejected.filter(([left, right]) => root(left) === root(right)),
-      ([left]) => root(left),
+      rejected.filter(
+        ([left, right]) =>
+          roots.has(left) && roots.get(left) === roots.get(right),
+      ),
+      ([left]) => roots.get(left),
     );
 
     const selected = new Set(ids);
@@ -330,13 +336,13 @@ export class FindingDeduplicator<
     const canonical = new Map<string, string>();
     for (const [componentRoot, members] of membersByRoot) {
       this.signal?.throwIfAborted();
-      const conflicts = rejectedByRoot.get(componentRoot!);
+      const conflicts = rejectedByRoot.get(componentRoot);
       const groups =
         conflicts === undefined
           ? [members]
           : contradictionFreeSubgroups(
               members,
-              supportedByRoot.get(componentRoot!)!,
+              supportedByRoot.get(componentRoot)!,
               conflicts,
               this.signal,
             );
@@ -344,8 +350,8 @@ export class FindingDeduplicator<
         if (!group.some((member) => selected.has(member))) continue;
         group.sort(
           (left, right) =>
-            SCAN_SEVERITIES.indexOf(findings.get(left)!.severity.level) -
-              SCAN_SEVERITIES.indexOf(findings.get(right)!.severity.level) ||
+            severityRank(findings.get(left)!) -
+              severityRank(findings.get(right)!) ||
             (left < right ? -1 : left > right ? 1 : 0),
         );
         duplicateGroups.push(group);

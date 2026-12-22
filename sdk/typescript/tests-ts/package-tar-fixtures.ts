@@ -20,7 +20,7 @@ function tarHeader({
   deviceNumbers = Buffer.alloc(16),
   reserved = Buffer.alloc(12),
 }: {
-  name: string;
+  name: string | Buffer;
   prefix?: string;
   size?: number;
   mtime?: number;
@@ -34,7 +34,8 @@ function tarHeader({
   reserved?: Buffer;
 }): Buffer {
   const header = Buffer.alloc(blockSize);
-  header.write(name, 0, 100, "utf8");
+  if (typeof name === "string") header.write(name, 0, 100, "utf8");
+  else name.copy(header, 0, 0, 100);
   octal(mode, 8).copy(header, 100);
   octal(0, 8).copy(header, 108);
   octal(0, 8).copy(header, 116);
@@ -80,6 +81,17 @@ export function paxRecords(attributes: Record<string, string>): Buffer {
       return Buffer.from(`${length}${record}`);
     }),
   );
+}
+
+export function paxExtension(attributes: Record<string, string>, type = 0x78) {
+  return tarRecord(paxRecords(attributes), { name: "PaxHeaders/entry", type });
+}
+
+export function gnuLongName(path: string) {
+  return tarRecord(Buffer.from(`${path}\0`), {
+    name: "././@LongLink",
+    type: 0x4c,
+  });
 }
 
 // Synthetic alphanumeric text whose compressed bytes happen to contain " Go/w".

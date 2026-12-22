@@ -1,9 +1,12 @@
+import { unicodeEscape } from "./json.ts";
+import { isWithin } from "../trusted-executable.ts";
+import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
   isMissingPathError,
   readChunks,
   resolvedPathText as canonical,
-} from "./helper-files";
+} from "./helper-files.ts";
 import {
   spawn,
   spawnSync,
@@ -11,6 +14,7 @@ import {
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   lstatSync,
@@ -32,14 +36,12 @@ import {
 } from "node:path";
 import { createRequire } from "node:module";
 import { constants, release, tmpdir } from "node:os";
-import { spawnWindowsProcess } from "../../../native/windows-process.mjs";
-import { nativeTarget } from "../../../native/platform.mjs";
 import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
-import { decodeUtf8 } from "./utf8";
+} from "./posix-path.ts";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   ancestors,
   append,
@@ -47,6 +49,7 @@ import {
   exists,
   fsPath,
   inside,
+  isSourceMetadata,
   linkedParent,
   lstat,
   regular,
@@ -54,8 +57,9 @@ import {
   sourceMetadata,
   walk,
   windows,
-} from "./inventory-paths";
-import { createSourceSampler } from "./source-preview";
+  gitPathResolver,
+} from "./inventory-paths.ts";
+import { createSourceSampler, renderTextPreview } from "./source-preview.ts";
 
 interface ToolResult {
   status: number | null;
@@ -83,7 +87,7 @@ const repositoryEnvironment = [
 const posixLoaderSetting = /^(?:LD|DYLD)_[A-Z0-9_]+$/u;
 
 function rawToolValue(value: string): boolean {
-  return (windows ? /[\ud800-\udfff]/u : /[\udc80-\udcff]/u).test(value);
+  return /[\udc80-\udcff]/u.test(value);
 }
 
 function selectedBundledRipgrep(
@@ -94,7 +98,7 @@ function selectedBundledRipgrep(
   if (!codex) return false;
   try {
     const binary = canonical(codex);
-    if (!isRepositoryPath(protectedRoot, binary)) return false;
+    if (!isWithin(protectedRoot, binary)) return false;
     return sameFile(
       candidate,
       append(
@@ -114,18 +118,9 @@ function protectedToolRoot(target: string): string {
   return root;
 }
 
-function isRepositoryPath(root: string, path: string): boolean {
-  try {
-    inside(root, path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // The kernel can dispatch a shebang or the POSIX shell can interpret an
 // executable text file after ENOEXEC. Only skip inspection for native images.
-const nativeImageMagic = new Set(
+export const nativeImageMagic = new Set(
   process.platform === "darwin"
     ? [
         0xfeedface,
@@ -147,7 +142,9 @@ const legacyLinuxShebang =
   process.platform === "linux" &&
   /^(?:[0-4]\.|5\.0(?:\.|-|$))/u.test(release());
 const headerSize = macShebang ? 512 : 256;
-function toolHeader(path: string): "native" | "text" | string[] | undefined {
+export function toolHeader(
+  path: string,
+): "native" | "text" | string[] | undefined {
   try {
     for (const chunk of readChunks(path, undefined, headerSize)) {
       if (chunk.length >= 4 && nativeImageMagic.has(chunk.readUInt32BE()))
@@ -235,10 +232,7 @@ function linkTarget(path: string): string | undefined {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    if (!("isNameSurrogate" in info) || !info.isNameSurrogate()) return;
-    // SDK source paths are UTF-8. An unreadable reparse target cannot be trusted.
-    if (!path.isWellFormed())
-      throw new Error("Cannot inspect this Windows link");
+    if (!info.isSymbolicLink()) return;
     return windowsLinkPath(
       decodeUtf8(readlinkSync(fsPath(path), { encoding: "buffer" })),
     );
@@ -257,9 +251,10 @@ function canonicalComponent(path: string): string {
 // A campaign can replace files in its checkouts after preparing the workers.
 // Check every component owned by the campaign, including intermediate links
 // whose current destination is an external executable.
-function campaignPathResolver(
+export function campaignPathResolver(
   isProtected: (path: string) => boolean,
   cwd: string,
+  protectTraversal = false,
 ) {
   const resolved = new Map<string, string | null>();
   function expand(directory: string, target: string): string | null {
@@ -273,6 +268,7 @@ function campaignPathResolver(
     for (const part of path.slice(root.length).split(sep)) {
       if (!part || part === ".") continue;
       if (part === "..") {
+        if (protectTraversal && isProtected(parent)) return null;
         parent = dirname(parent);
         continue;
       }
@@ -510,7 +506,6 @@ function* trustedTools(
   name: "git" | "rg",
   target: string,
   protectedRoot: string,
-  rawWindowsLookup = false,
 ): Generator<string, undefined> {
   const configured =
     name === "git" ? environmentValue("CODEX_SECURITY_GIT") : undefined;
@@ -531,18 +526,8 @@ function* trustedTools(
       : directories.flatMap((entry) => {
           const directory =
             windows && name === "git" ? entry.replace(/^"|"$/gu, "") : entry;
-          let nativeWindowsLookup = rawWindowsLookup;
-          if (windows && name === "rg") {
-            try {
-              nativeWindowsLookup ||= rawToolValue(
-                canonical(resolve(target, directory)),
-              );
-            } catch {
-              return [];
-            }
-          }
           const names = windows
-            ? name === "rg" && !nativeWindowsLookup
+            ? name === "rg"
               ? ["rg.com", "rg.exe"]
               : [`${name}.exe`, `${name}.com`]
             : [name];
@@ -550,7 +535,7 @@ function* trustedTools(
         });
   const cwd = name === "git" ? process.cwd() : target;
   const pathAllowed = campaignPathCheck(
-    (path) => isRepositoryPath(protectedRoot, path),
+    (path) => isWithin(protectedRoot, path),
     cwd,
   );
   const interpreterAllowed =
@@ -572,7 +557,7 @@ function* trustedTools(
       if (
         !windows &&
         name === "rg" &&
-        !isRepositoryPath(protectedRoot, resolve(candidate))
+        !isWithin(protectedRoot, resolve(candidate))
       ) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "EACCES" || code === "EPERM") lookupDenied = true;
@@ -588,11 +573,9 @@ function* trustedTools(
       continue;
     // POSIX resolves each symlink before a following "..".
     const inRepository =
-      [invocation, resolved].some((path) =>
-        isRepositoryPath(protectedRoot, path),
-      ) ||
+      [invocation, resolved].some((path) => isWithin(protectedRoot, path)) ||
       (windows
-        ? isRepositoryPath(protectedRoot, resolve(candidate))
+        ? isWithin(protectedRoot, resolve(candidate))
         : !pathAllowed(candidate));
     if (
       (inRepository &&
@@ -686,10 +669,10 @@ function spawnInventoryTool(
   }
 }
 
-function spawnTool(
+export function spawnTool(
   command: string,
   args: string[],
-  options: ToolOptions,
+  options: SpawnOptions & { stdio: ToolOptions["stdio"] | ["ignore", 2, 2] },
   inheritedEnvironment: Record<string, string>,
   inputFd: 0 | 3 = 0,
 ) {
@@ -707,7 +690,7 @@ function spawnTool(
     ...(typeof options.cwd === "string" ? [options.cwd] : []),
     ...Object.values(environment),
   ];
-  if (!values.some(rawToolValue)) {
+  if (windows || !values.some(rawToolValue)) {
     try {
       return {
         child: spawn(command, args, { ...options, stdio }),
@@ -723,15 +706,6 @@ function spawnTool(
       )
         throw error;
     }
-  }
-  if (windows) {
-    const binary = createRequire(import.meta.url).resolve(
-      `./native/${nativeTarget}/windows.node`,
-    );
-    return {
-      child: spawnWindowsProcess(binary, command, args, options, environment),
-      failureMarker: undefined,
-    };
   }
   // Node encodes argv/cwd as UTF-8. POSIX sh can reconstruct raw filename bytes
   // with its builtin printf; a sentinel preserves trailing newlines in each value.
@@ -784,7 +758,9 @@ function spawnTool(
   return { child, failureMarker };
 }
 
-function inheritedToolPaths(additional: string[] = []): Record<string, string> {
+export function inheritedToolPaths(
+  additional: string[] = [],
+): Record<string, string> {
   const keys = Object.keys(process.env).sort();
   const toolConfiguration = keys.filter((name) => {
     const key = windows ? name.toUpperCase() : name;
@@ -817,30 +793,39 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   );
 }
 
-function gitProcess(repo: string, args: string[]) {
-  const root = protectedToolRoot(repo);
-  const command = trustedTools("git", repo, root).next().value;
-  if (!command) return undefined;
+export function checkoutGitFlags(root: string) {
+  return [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-C",
+    root,
+  ];
+}
+
+export function offlineGitEnvironment() {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  const inherited = inheritedToolPaths();
   for (const name of Object.keys(env)) {
     const key = windows ? name.toUpperCase() : name;
-    if (repositoryEnvironment.includes(key)) delete env[name];
+    if (key === "GIT_CONFIG" || repositoryEnvironment.includes(key))
+      delete env[name];
   }
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
   env.GIT_ALLOW_PROTOCOL = "";
+  return env;
+}
+
+function gitProcess(repo: string, args: string[]) {
+  const root = protectedToolRoot(repo);
+  const command = trustedTools("git", repo, root).next().value;
+  if (!command) return undefined;
+  const env = offlineGitEnvironment();
+  const inherited = inheritedToolPaths();
   return spawnInventoryTool(
     command,
-    [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "i18n.logOutputEncoding=UTF-8",
-      "-C",
-      repo,
-      ...args,
-    ],
+    [...checkoutGitFlags(repo), ...args],
     { env, stdio: ["pipe", "pipe", "pipe"] },
     inherited,
     root,
@@ -856,10 +841,8 @@ export async function runRipgrep(
     "RIPGREP_CONFIG_PATH",
     "CODEX_SECURITY_GIT",
   ]);
-  const rawWindowsLookup =
-    windows && [repo, ...args, ...Object.values(inherited)].some(rawToolValue);
   let denied: unknown;
-  for (const command of trustedTools("rg", repo, root, rawWindowsLookup)) {
+  for (const command of trustedTools("rg", repo, root)) {
     try {
       return await collect(
         spawnInventoryTool(
@@ -925,10 +908,7 @@ async function collect({
     stderr: Buffer[] = [];
   child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", () => resolve());
-  });
+  await once(child, "close");
   const diagnostic = Buffer.concat(stderr);
   const start = failureMarker ? diagnostic.indexOf(failureMarker) : -1;
   if (start >= 0)
@@ -956,8 +936,14 @@ const unavailableGit: ToolResult = {
   stderr: "",
 };
 
-export async function git(repo: string, args: string[]) {
+export async function git(repo: string, args: string[]): Promise<ToolResult> {
   try {
+    const config = worktreeConfig(args);
+    if (config) {
+      const cfg = await git(repo, config.query);
+      if (cfg.status !== 0) return cfg;
+      args = config.command(cfg.stdout);
+    }
     const execution = gitProcess(repo, args);
     if (execution) {
       execution.child.stdin!.end();
@@ -970,46 +956,21 @@ export async function git(repo: string, args: string[]) {
 }
 
 export function decodeGitPath(data: Buffer): string {
-  if (!windows) return decodePosixBytes(data);
-  // Git index paths can contain UTF-8-encoded lone UTF-16 code units on Windows.
-  return data
-    .toString("latin1")
-    .split(/(\xed[\xa0-\xbf][\x80-\xbf])/u)
-    .map((part) =>
-      /^\xed[\xa0-\xbf][\x80-\xbf]$/u.test(part)
-        ? String.fromCharCode(
-            0xd000 |
-              ((part.charCodeAt(1) & 0x3f) << 6) |
-              (part.charCodeAt(2) & 0x3f),
-          )
-        : decodeUtf8(Buffer.from(part, "latin1")),
-    )
-    .join("");
+  return windows ? data.toString() : decodePosixBytes(data);
 }
 
 export function encodeGitPath(value: string): Buffer {
-  if (!windows) return encodePosixPath(value);
-  return Buffer.concat(
-    value.split(/([\ud800-\udfff])/u).map((part) => {
-      if (!/^[\ud800-\udfff]$/u.test(part)) return Buffer.from(part);
-      const unit = part.charCodeAt(0);
-      return Buffer.from([
-        0xe0 | (unit >> 12),
-        0x80 | ((unit >> 6) & 0x3f),
-        0x80 | (unit & 0x3f),
-      ]);
-    }),
-  );
+  return windows ? Buffer.from(value) : encodePosixPath(value);
 }
 
-function gitLine(data: Buffer): string {
+export function gitLine(data: Buffer): string {
   return decodeGitPath(data).replace(windows ? /\r?\n$/u : /\n$/u, "");
 }
 
 function paths(data: Buffer): string[] {
   return decodeGitPath(data).split("\0").filter(Boolean);
 }
-function requireSuccess(result: ToolResult): Buffer {
+export function requireSuccess(result: ToolResult): Buffer {
   if (result.status !== 0)
     throw new Error(
       result.stderr.trim() ||
@@ -1040,8 +1001,69 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
+export function scopedGitListing(
+  repository: string,
+  target: string,
+  prefix: string,
+  ignoreCase: Buffer,
+  excluded?: (path: string) => boolean,
+) {
+  const scopeParts = prefix ? prefix.split("/") : [];
+  const depth = scopeParts.length;
+  // Git's ASCII case folding does not cover Unicode directory aliases.
+  const unicodeCase = [...prefix].some(
+    (character) =>
+      character.charCodeAt(0) > 127 &&
+      character.toLowerCase() !== character.toUpperCase(),
+  );
+  // Node replaces undecodable filename bytes in argv. Filter those paths
+  // after decoding the NUL-separated listing instead.
+  const scoped = depth > 0 && prefix.isWellFormed() && !unicodeCase;
+  const args = [
+    ...(scoped ? ["--no-literal-pathspecs"] : []),
+    "ls-files",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    scoped ? `:(icase,literal)${prefix}` : ".",
+  ];
+  const matching = new Map<string, boolean>();
+  function scopedPath(parts: string[]) {
+    // A case collision can occur in an ancestor of the requested directory.
+    const length = Math.min(parts.length, depth);
+    if (length) {
+      const indexed = append(repository, parts.slice(0, length).join(sep));
+      if (!matching.has(indexed)) {
+        const requested = append(
+          repository,
+          scopeParts.slice(0, length).join(sep),
+        );
+        matching.set(indexed, sameFile(indexed, requested));
+      }
+      if (!matching.get(indexed)) return;
+    }
+    const local = parts.slice(depth);
+    if (!excluded?.(append(target, local.join(sep)))) return local;
+  }
+  const resolvePath = gitPathResolver(
+    repository,
+    ignoreCase,
+    (parts) => scopedPath(parts) !== undefined,
+  );
+  function selected(name: string) {
+    const parts = resolvePath(name);
+    if (parts.length < depth || parts.some((part) => sourceMetadata.has(part)))
+      return;
+    return scopedPath(parts);
+  }
+  return { args, selected };
+}
+
 export async function directoryPaths(
   target: string,
+  excluded?: (path: string) => boolean,
 ): Promise<string[] | undefined> {
   const root = await git(target, ["rev-parse", "--show-toplevel"]);
   if (root.status !== 0 || !root.stdout.length) return undefined;
@@ -1055,40 +1077,19 @@ export async function directoryPaths(
   inside(repository, canonical(scope));
   if (!sameFile(scope, target))
     throw new Error("Scan target must stay inside its Git working tree.");
-  const depth = prefix ? prefix.split("/").length : 0;
-  // Git's ASCII case folding does not cover Unicode directory aliases.
-  const unicodeCase = [...prefix].some(
-    (character) =>
-      character.charCodeAt(0) > 127 &&
-      character.toLowerCase() !== character.toUpperCase(),
+  const { args, selected } = scopedGitListing(
+    repository,
+    target,
+    prefix,
+    (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
+    excluded,
   );
-  const listing = paths(
-    requireSuccess(
-      await git(repository, [
-        ...(depth && !unicodeCase ? ["--no-literal-pathspecs"] : []),
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        depth && !unicodeCase ? `:(icase,literal)${prefix}` : ".",
-      ]),
-    ),
-  );
-  const found = new Set<string>(),
-    matching = new Map<string, boolean>();
+  const listing = paths(requireSuccess(await git(repository, args)));
+  const found = new Set<string>();
   for (const name of listing) {
-    const parts = name.split("/");
-    if (parts.some((part) => sourceMetadata.has(part))) continue;
-    if (parts.length <= depth) continue;
-    if (depth) {
-      const indexedPrefix = append(repository, parts.slice(0, depth).join(sep));
-      if (!matching.has(indexedPrefix))
-        matching.set(indexedPrefix, sameFile(indexedPrefix, scope));
-      if (!matching.get(indexedPrefix)) continue;
-    }
-    const path = append(target, parts.slice(depth).join(sep));
+    const parts = selected(name);
+    if (!parts?.length) continue;
+    const path = append(target, parts.join(sep));
     let metadata;
     try {
       if (linkedParent(target, path)) continue;
@@ -1099,28 +1100,22 @@ export async function directoryPaths(
       throw error;
     }
     found.add(path);
-    if (
-      metadata.isDirectory() &&
-      !("isNameSurrogate" in metadata && metadata.isNameSurrogate())
-    ) {
+    if (metadata.isDirectory()) {
       const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);
       const nested =
         nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)
-          ? await directoryPaths(path)
+          ? await directoryPaths(path, excluded)
           : undefined;
-      for (const child of nested ?? walk(path, true, true)) found.add(child);
+      for (const child of nested ?? walk(path, true)) found.add(child);
     }
   }
   return [...found];
 }
 
-export interface Change {
-  path: string;
-  status: string;
-  renameSource?: string;
-}
-async function changed(repo: string, args: string[]): Promise<Change[]> {
-  const result = await git(repo, [
+type Change = [path: string, status: string];
+
+export function diffArgs(args: string[]) {
+  return [
     "diff",
     "--ignore-submodules=all",
     "--raw",
@@ -1128,34 +1123,49 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
     "--diff-filter=ACMRDT",
     ...args,
     "--",
-  ]);
+  ];
+}
+
+export function diffEntries(fields: string[]) {
+  const entries: Change[] = [];
+  for (let index = 0; index < fields.length;) {
+    const [before, after, , , operation] = fields[index++].split(" ");
+    const status = operation[0];
+    // Keep the removed regular path even when Git detects a rename.
+    const regular = before.startsWith(":100");
+    if (status === "R" && regular) entries.push([fields[index], "D"]);
+    if (status === "R" || status === "C") index++;
+    const path = fields[index++];
+    if (!path) throw new Error("Missing path in Git diff");
+    if (after.startsWith("100")) entries.push([path, status]);
+    else if (regular && (status === "D" || status === "T"))
+      entries.push([path, "D"]);
+  }
+  return entries;
+}
+
+export function worktreeDiff(staged: Change[], current: Change[]) {
+  // A staged removal may have been undone. Keep removals from the worktree.
+  const files = new Map<string, string>();
+  for (const [path, status] of staged)
+    if (status !== "D") files.set(path, status);
+  for (const [path, status] of current) files.set(path, status);
+  return files;
+}
+
+async function changed(repo: string, args: string[]) {
+  const result = await git(repo, diffArgs(args));
   if (result.status !== 0 && result.stderr.trim()) {
     const detail = result.stderr
       .trim()
-      .replace(
-        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu,
-        (control) =>
-          `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      );
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, unicodeEscape);
     throw new Error(
       `Git diff failed with ${result.signal ?? `exit code ${result.status}`}: ${detail}`,
     );
   }
-  const fields = paths(requireSuccess(result));
-  const changes: Change[] = [];
-  for (let index = 0; index < fields.length;) {
-    const metadata = fields[index++]!.split(" "),
-      status = metadata.at(-1)![0]!;
-    const renameSource = status === "R" ? fields[index] : undefined;
-    if (status === "C" || status === "R") index++;
-    const path = fields[index++]!;
-    if (
-      (status === "D" ? metadata[0]!.slice(1) : metadata[1]!).startsWith("100")
-    )
-      changes.push({ path, status, renameSource });
-  }
-  return changes;
+  return diffEntries(paths(requireSuccess(result)));
 }
+
 export async function changedPaths(
   repo: string,
   base: string,
@@ -1163,12 +1173,8 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const unstaged = await changed(repo, [base]),
-    staged = await changed(repo, ["--cached", base]);
-  const result = new Map(staged.map((change) => [change.path, change]));
-  for (const change of unstaged) result.set(change.path, change);
   function localStatus(path: string, status: string): string | undefined {
-    if (path.split("/").some((part) => sourceMetadata.has(part))) return;
+    if (isSourceMetadata(path)) return;
     if (status === "D") return status;
     const absolute = append(repo, path);
     try {
@@ -1180,32 +1186,53 @@ export async function changedPaths(
     }
   }
 
-  const selected = new Map<string, string>();
-  for (const { path, status, renameSource } of result.values()) {
+  const selected = worktreeDiff(
+    await changed(repo, ["--cached", base]),
+    await changed(repo, [base]),
+  );
+  for (const [path, status] of selected) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
-    else if (
-      renameSource !== undefined &&
-      !selected.has(renameSource) &&
-      localStatus(renameSource, "D")
-    )
-      selected.set(renameSource, "D");
+    else selected.delete(path);
   }
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
-  ))
-    if (!path.endsWith("/") && localStatus(path, "A")) selected.set(path, "A");
-  return [...selected].map(([path, status]) => ({ path, status }));
+  )) {
+    if (!path.endsWith("/")) {
+      if (localStatus(path, "A")) selected.set(path, "A");
+      continue;
+    }
+    // Git reports an untracked nested repository as a single directory.
+    // Use the nested index and ignore rules, just like a directory scan.
+    if (isSourceMetadata(path)) continue;
+    const directory = append(repo, path.slice(0, -1));
+    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
+      continue;
+    const files = await directoryPaths(directory);
+    if (!files)
+      throw new Error("Could not inspect untracked directory: " + path);
+    for (const child of files) {
+      const name = inside(repo, child);
+      if (localStatus(name, "A")) selected.set(name, "A");
+    }
+  }
+  return [...selected];
 }
 
-/** Consume each complete blob while retaining at most the preview prefix. */
-export async function blobSamples(
+interface BlobPreview {
+  binary: boolean;
+  preview: string;
+}
+
+/** Classify the complete blob, retaining only the requested text between blobs. */
+export async function blobPreviews(
   repo: string,
-  names: string[],
-): Promise<([Buffer, boolean] | undefined)[]> {
-  if (!names.length) return [];
+  requests: { name: string; previewBytes: number }[],
+): Promise<(BlobPreview | undefined)[]> {
+  if (!requests.length) return [];
+  const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
   const separator = nulInput ? "\0" : "\n";
   const child = gitProcess(repo, [
@@ -1214,20 +1241,20 @@ export async function blobSamples(
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
   if (!child) return names.map(() => undefined);
-  const completion = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve(code ?? 1));
-  });
+  const completion = once(child, "close");
+  // A spawn failure can precede EOF. Observe it now and propagate it below.
+  const settled = completion.catch(() => {});
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: ([Buffer, boolean] | undefined)[] = [];
+  const result: (BlobPreview | undefined)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
+    previewBytes = 0,
     sampler = createSourceSampler();
   try {
     for await (const chunk of child.stdout) {
-      pending = Buffer.concat([pending, chunk as Buffer]);
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
@@ -1239,7 +1266,8 @@ export async function blobSamples(
             continue;
           }
           remaining = Number(header.at(-1));
-          sampler = createSourceSampler();
+          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
           const length = Math.min(remaining, pending.length),
@@ -1252,12 +1280,16 @@ export async function blobSamples(
         if (!pending.length) break;
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
-        result.push(sampler.finish());
+        const [sample, binary] = sampler.finish();
+        result.push({
+          binary,
+          preview: binary ? "" : renderTextPreview(sample, previewBytes),
+        });
         remaining = undefined;
       }
     }
     if (
-      (await completion) ||
+      (await completion)[0] !== 0 ||
       remaining !== undefined ||
       result.length !== names.length
     )
@@ -1265,7 +1297,7 @@ export async function blobSamples(
     return result;
   } catch (error) {
     child.kill();
-    await completion.catch(() => {});
+    await settled;
     throw error;
   }
 }

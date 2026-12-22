@@ -1,4 +1,8 @@
-import { workbenchArgs } from "../workbench-arguments.js";
+import { AsyncLock } from "../async-lock.js";
+import type { DeepScanCommand } from "../workbench/deep-state.js";
+import type { savedScanCommand } from "../workbench-client.js";
+import type { WorkbenchFields } from "../workbench-arguments.js";
+import { workbenchRequest } from "../workbench-request.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
 import { bindValidationProviderConfiguration } from "../validation-provider.js";
 import {
@@ -11,6 +15,12 @@ import { writeJsonAtomic } from "./artifacts.js";
 import { parseDeepScan, parseWorker } from "./response.js";
 
 export { parseDeepScan };
+
+export class ConcurrentDeepScanConfirmation extends Error {
+  constructor(readonly activeScans: unknown[]) {
+    super("Confirm before starting another Deep Scan.");
+  }
+}
 import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
@@ -36,80 +46,55 @@ const WORKFLOW_VERSION = "deep-scan-mcp/v1";
 const MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS = 3;
 const PERSISTENCE_RETRY_BASE_DELAY_MS = 100;
 
-type PersistenceErrorRecord = {
-  cause?: unknown;
-  code?: unknown;
-  exitCode?: unknown;
-  killed?: unknown;
-  message?: unknown;
-  name?: unknown;
-  signal?: unknown;
-  stderr?: unknown;
-  timeout?: unknown;
-  timeoutMs?: unknown;
-};
+type MutationIds = { scanId?: string; workerId?: string };
+type Mutation = MutationIds & { operation: string };
 
 class DeepScanPersistenceError extends Error {
-  readonly attempts: number;
-  readonly elapsedMs: number;
-  readonly operation: string;
-  readonly scanId: string | undefined;
-  readonly workerId: string | undefined;
-  readonly code: string | number | undefined;
-  readonly exitCode: number | undefined;
-  readonly signal: string | undefined;
-  readonly killed: boolean | undefined;
-  readonly timeoutMs: number | undefined;
+  override name = "DeepScanPersistenceError";
+}
 
-  constructor(
-    args: string[],
-    error: unknown,
-    attempts: number,
-    elapsedMs: number,
-  ) {
-    const operation = args[0] ?? "unknown";
-    const scanId = argumentValue(args, "--scan-id");
-    const workerId = argumentValue(args, "--worker-id");
-    const diagnostic = deepScanErrorMessage(error);
-    super(
-      `Deep Scan persistence operation ${operation} failed after ${attempts} attempts` +
-        `${scanId ? ` for scan ${scanId}` : ""}` +
-        `${workerId ? ` and worker ${workerId}` : ""}: ${diagnostic}`,
-      { cause: error },
-    );
-    this.name = "DeepScanPersistenceError";
-    this.operation = operation;
-    this.scanId = scanId;
-    this.workerId = workerId;
-    this.attempts = attempts;
-    this.elapsedMs = elapsedMs;
-
-    for (const record of persistenceErrorRecords(error)) {
-      if (
-        this.code === undefined &&
-        (typeof record.code === "string" || typeof record.code === "number")
-      ) {
-        this.code = record.code;
-      }
-      if (this.exitCode === undefined) {
-        if (typeof record.exitCode === "number")
-          this.exitCode = record.exitCode;
-        else if (typeof record.code === "number") this.exitCode = record.code;
-      }
-      if (this.signal === undefined && typeof record.signal === "string") {
-        this.signal = record.signal;
-      }
-      if (this.killed === undefined && typeof record.killed === "boolean") {
-        this.killed = record.killed;
-      }
-      if (this.timeoutMs === undefined) {
-        if (typeof record.timeoutMs === "number")
-          this.timeoutMs = record.timeoutMs;
-        else if (typeof record.timeout === "number")
-          this.timeoutMs = record.timeout;
-      }
+function persistenceFailure(
+  request: Mutation,
+  error: unknown,
+  attempts: number,
+  elapsedMs: number,
+) {
+  const { operation, scanId, workerId } = request;
+  const diagnostic = deepScanErrorMessage(error);
+  const records = persistenceErrorRecords(error);
+  function firstNumber(field: string, fallback: string) {
+    for (const record of records) {
+      if (typeof record[field] === "number") return record[field];
+      if (typeof record[fallback] === "number") return record[fallback];
     }
   }
+  const details = {
+    ...request,
+    attempts,
+    elapsedMs,
+    code: records.find(
+      (r) => typeof r.code === "string" || typeof r.code === "number",
+    )?.code,
+    exitCode: firstNumber("exitCode", "code"),
+    signal: records.find((r) => typeof r.signal === "string")?.signal,
+    killed: records.find((r) => typeof r.killed === "boolean")?.killed,
+    timeoutMs: firstNumber("timeoutMs", "timeout"),
+  };
+  const failure = new DeepScanPersistenceError(
+    `Deep Scan persistence operation ${operation} failed after ${attempts} attempts` +
+      `${scanId ? ` for scan ${scanId}` : ""}` +
+      `${workerId ? ` and worker ${workerId}` : ""}: ${diagnostic}`,
+    { cause: error },
+  );
+  console.error(
+    JSON.stringify({
+      component: "codex_security_deep_scan",
+      event: "persistence_retry_exhausted",
+      ...details,
+      error: diagnostic,
+    }),
+  );
+  return Object.assign(failure, details);
 }
 
 const RETRYABLE_PERSISTENCE_COMMANDS = new Set([
@@ -119,22 +104,56 @@ const RETRYABLE_PERSISTENCE_COMMANDS = new Set([
   "record-deep-scan-publication-failure",
 ]);
 
-export class WorkbenchDeepScanStore {
-  private writeTail: Promise<void> = Promise.resolve();
-  private readonly coordinatorLeases = new Map<
-    string,
-    {
-      input: DeepScanCoordinatorLeaseInput;
-      run: DeepScanRunState;
-    }
-  >();
+type Lease = DeepScanCoordinatorLeaseInput & {
+  scanDir: string;
+  generation: number;
+};
 
-  constructor(private readonly runWorkbench: WorkbenchRunner) {}
+function leaseLost(run: DeepScanRunState, lease: Lease) {
+  return (
+    run.status !== "running" ||
+    (run.coordinatorGeneration !== undefined &&
+      run.coordinatorGeneration > lease.generation)
+  );
+}
+
+export class WorkbenchDeepScanStore {
+  private readonly writes = new AsyncLock();
+  private readonly coordinatorLeases = new Map<string, Lease>();
+
+  constructor(
+    private readonly runWorkbench: WorkbenchRunner,
+    private readonly savedCommand?: typeof savedScanCommand,
+  ) {}
+
+  private saved(
+    command: DeepScanCommand | "update-progress" | "preserve-scan-results",
+    fields: WorkbenchFields & MutationIds,
+  ) {
+    const { scanId, workerId } = fields;
+    const run = () =>
+      this.savedCommand
+        ? this.savedCommand(
+            command,
+            command === "update-progress"
+              ? { ...fields, ackOnly: true }
+              : structuredClone(fields),
+          )
+        : this.runWorkbench(...workbenchRequest(command, fields));
+    return command === "get-deep-scan"
+      ? run()
+      : this.enqueueWrite({ operation: command, scanId, workerId }, run);
+  }
+
+  preserveResults(fields: WorkbenchFields) {
+    return this.saved("preserve-scan-results", structuredClone(fields));
+  }
 
   async begin(input: {
     scanId?: string;
     targetPath?: string;
     scope?: string;
+    confirmedConcurrentScanIds?: string[];
     userContext?: string;
     projectConfigPath?: string;
     handoffClaimToken?: string;
@@ -145,7 +164,6 @@ export class WorkbenchDeepScanStore {
     modelThreadId?: string;
     scanRoot: string;
   }): Promise<DeepScanRunState & { validationNotice?: string }> {
-    const userContext = input.userContext;
     const args = {
       threadId: input.threadId,
       modelThreadId: input.modelThreadId,
@@ -153,7 +171,8 @@ export class WorkbenchDeepScanStore {
       targetPath: input.targetPath || undefined,
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
-      userContextStdin: Boolean(userContext),
+      confirmedConcurrentScanId: input.confirmedConcurrentScanIds?.slice(),
+      userContext: input.userContext || undefined,
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,
       reasoningEffort: input.reasoningEffort || undefined,
@@ -161,13 +180,11 @@ export class WorkbenchDeepScanStore {
       scanRoot: input.scanRoot,
       workflowVersion: WORKFLOW_VERSION,
     };
-    let result = await this.enqueueWrite(
-      workbenchArgs("begin-deep-scan", {
-        ...args,
-        joinOnly: input.projectConfigPath !== undefined,
-      }),
-      userContext,
-    );
+    const initial = {
+      ...args,
+      joinOnly: input.projectConfigPath !== undefined,
+    };
+    let result = await this.saved("begin-deep-scan", initial);
     if (
       input.projectConfigPath !== undefined &&
       typeof result.newScanTarget === "string"
@@ -178,15 +195,17 @@ export class WorkbenchDeepScanStore {
       );
       if (project?.validation)
         validationProviderFromConfiguration(project.validation);
-      result = await this.enqueueWrite(
-        workbenchArgs("begin-deep-scan", {
-          ...args,
-          targetPath: result.newScanTarget,
-          deepScanProjectJson: JSON.stringify(project),
-        }),
-        userContext,
-      );
+      result = await this.saved("begin-deep-scan", {
+        ...args,
+        targetPath: input.scanId ? undefined : result.newScanTarget,
+        deepScanProjectJson: JSON.stringify(project),
+      });
     }
+    if (
+      result.confirmationRequired === true &&
+      Array.isArray(result.otherRunningDeepScans)
+    )
+      throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
     const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
     if (startDisposition !== "created" && startDisposition !== "joined") {
@@ -214,109 +233,102 @@ export class WorkbenchDeepScanStore {
 
   async get(scanId: string, threadId: string): Promise<DeepScanRunState> {
     const run = parseDeepScan(
-      await this.runWorkbench(
-        workbenchArgs("get-deep-scan", { scanId, threadId }),
-      ),
+      await this.saved("get-deep-scan", { scanId, threadId }),
     );
-    const generation =
-      this.coordinatorLeases.get(scanId)?.run.coordinatorGeneration;
-    if (
-      run.status !== "running" ||
-      (generation !== undefined &&
-        run.coordinatorGeneration !== undefined &&
-        run.coordinatorGeneration > generation)
-    ) {
-      this.coordinatorLeases.delete(scanId);
-    }
+    const lease = this.coordinatorLeases.get(scanId);
+    if (lease && leaseLost(run, lease)) this.coordinatorLeases.delete(scanId);
     return run;
   }
 
   async claimCoordinator(
     input: DeepScanCoordinatorLeaseInput,
   ): Promise<DeepScanCoordinatorClaim> {
-    const result = await this.enqueueWrite(
-      workbenchArgs("claim-deep-scan-coordinator", {
-        scanId: input.scanId,
-        threadId: input.threadId,
-        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        claimToken: input.handoffClaimToken || undefined,
-      }),
-    );
+    const { scanId, threadId, handoffClaimToken } = input;
+    const result = await this.saved("claim-deep-scan-coordinator", {
+      scanId,
+      threadId,
+      coordinatorGeneration: this.coordinatorGeneration(scanId),
+      claimToken: handoffClaimToken || undefined,
+    });
     const run = parseDeepScan(result);
     const disposition = result.coordinatorDisposition;
-    if (
-      disposition !== "claimed" &&
-      disposition !== "adopted" &&
-      disposition !== "observing"
-    ) {
+    if (disposition === "observing") return { run, acquired: false };
+    if (disposition !== "claimed" && disposition !== "adopted")
       throw new Error(
         "Codex Security workbench returned an invalid coordinator disposition.",
       );
-    }
-    const acquired = disposition !== "observing";
-    if (acquired) {
-      if (!run.coordinatorGeneration || run.coordinatorGeneration <= 1) {
-        throw new Error(
-          "Codex Security workbench returned an invalid coordinator lease.",
-        );
-      }
-      this.coordinatorLeases.set(input.scanId, { input, run });
-    }
-    return { run, acquired };
+    const { scanDir, coordinatorGeneration: generation } = run;
+    if (!generation || generation <= 1)
+      throw new Error(
+        "Codex Security workbench returned an invalid coordinator lease.",
+      );
+    const { workbenchDatabasePath } = result;
+    if (
+      workbenchDatabasePath !== undefined &&
+      typeof workbenchDatabasePath !== "string"
+    )
+      throw new Error(
+        "Codex Security workbench returned an invalid database path.",
+      );
+    this.coordinatorLeases.set(scanId, {
+      scanId,
+      threadId,
+      handoffClaimToken,
+      scanDir,
+      generation,
+    });
+    return { run, acquired: true, workbenchDatabasePath };
   }
 
   async heartbeatCoordinator(
     input: DeepScanCoordinatorLeaseInput,
-  ): Promise<DeepScanRunState> {
+  ): Promise<Pick<DeepScanRunState, "coordinatorGeneration" | "updatedAt">> {
     const lease = this.coordinatorLeases.get(input.scanId);
-    if (!lease?.run.coordinatorGeneration) {
+    if (!lease)
       throw new Error(
         "A coordinator heartbeat requires a claimed Deep Scan lease.",
       );
-    }
     if (
-      input.threadId !== lease.input.threadId ||
-      input.handoffClaimToken !== lease.input.handoffClaimToken
-    ) {
+      input.threadId !== lease.threadId ||
+      input.handoffClaimToken !== lease.handoffClaimToken
+    )
       throw new Error(
         "Deep Scan coordinator lease belongs to another continuation.",
       );
-    }
-    const updatedAt = new Date().toISOString();
+    const heartbeat = {
+      coordinatorGeneration: lease.generation,
+      updatedAt: new Date().toISOString(),
+    };
     await writeJsonAtomic(
       join(
-        lease.run.scanDir,
+        lease.scanDir,
         "artifacts",
         "deep_discovery",
-        `coordinator-heartbeat-${lease.run.coordinatorGeneration}.json`,
+        `coordinator-heartbeat-${lease.generation}.json`,
       ),
-      { coordinatorGeneration: lease.run.coordinatorGeneration, updatedAt },
+      heartbeat,
     );
-    return { ...lease.run, updatedAt };
+    return heartbeat;
   }
 
   async updateWorker(
     update: DeepScanWorkerMutation,
   ): Promise<PersistedDeepScanWorker> {
-    const result = await this.enqueueWrite([
-      ...workbenchArgs("upsert-deep-scan-worker", {
-        scanId: update.scanId,
-        workerId: update.id,
-        kind: update.kind,
-        status: update.status,
-        promptPath: update.promptPath,
-        artifactDir: update.artifactDir,
-        attempt: update.attempt,
-        coordinatorGeneration: this.coordinatorGeneration(update.scanId),
-        resultManifestPath: update.resultManifestPath || undefined,
-        sdkThreadId: update.threadId || undefined,
-      }),
-      ...(update.error ? [`--error-message=${update.error}`] : []),
-      ...(update.terminalFailure ? ["--terminal-failure"] : []),
-      ...(update.replaceableFailureKind
-        ? ["--replaceable-failure-kind", update.replaceableFailureKind]
-        : []),
-    ]);
+    const result = await this.saved("upsert-deep-scan-worker", {
+      scanId: update.scanId,
+      workerId: update.id,
+      kind: update.kind,
+      status: update.status,
+      promptPath: update.promptPath,
+      artifactDir: update.artifactDir,
+      attempt: update.attempt,
+      coordinatorGeneration: this.coordinatorGeneration(update.scanId),
+      resultManifestPath: update.resultManifestPath || undefined,
+      sdkThreadId: update.threadId || undefined,
+      errorMessage: update.error || undefined,
+      terminalFailure: update.terminalFailure,
+      replaceableFailureKind: update.replaceableFailureKind,
+    });
     return parseWorker(result, update.id);
   }
 
@@ -329,17 +341,15 @@ export class WorkbenchDeepScanStore {
     consecutiveErrors: number;
   }): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite(
-        workbenchArgs("record-deep-scan-iteration", {
-          scanId: input.scanId,
-          workerId: input.id,
-          inputWorkerId: input.workerIds,
-          resultManifestPath: input.resultPath,
-          noNewStreak: input.noNewStreak,
-          consecutiveErrors: input.consecutiveErrors,
-          coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        }),
-      ),
+      await this.saved("record-deep-scan-iteration", {
+        scanId: input.scanId,
+        workerId: input.id,
+        inputWorkerId: [...input.workerIds],
+        resultManifestPath: input.resultPath,
+        noNewStreak: input.noNewStreak,
+        consecutiveErrors: input.consecutiveErrors,
+        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+      }),
     );
   }
 
@@ -351,16 +361,14 @@ export class WorkbenchDeepScanStore {
     omittedWorkerIds: string[];
   }): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite(
-        workbenchArgs("finish-deep-scan", {
-          scanId: input.scanId,
-          coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-          terminalReason: input.reason,
-          manifestPath: input.manifestPath,
-          stagedManifestPath: input.stagedManifestPath || undefined,
-          omittedWorkerId: input.omittedWorkerIds,
-        }),
-      ),
+      await this.saved("finish-deep-scan", {
+        scanId: input.scanId,
+        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+        terminalReason: input.reason,
+        manifestPath: input.manifestPath,
+        stagedManifestPath: input.stagedManifestPath || undefined,
+        omittedWorkerId: [...input.omittedWorkerIds],
+      }),
     );
   }
 
@@ -369,21 +377,15 @@ export class WorkbenchDeepScanStore {
     message: string,
     status: "failed" | "interrupted" = "failed",
     manifestPath?: string,
-    stagedManifestPath?: string,
   ): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite([
-        ...workbenchArgs("fail-deep-scan", {
-          scanId,
-          coordinatorGeneration: this.coordinatorGeneration(scanId),
-        }),
-        `--message=${message}`,
-        ...(manifestPath ? ["--manifest-path", manifestPath] : []),
-        ...(stagedManifestPath
-          ? ["--staged-manifest-path", stagedManifestPath]
-          : []),
-        ...(status === "interrupted" ? ["--deep-status", "interrupted"] : []),
-      ]),
+      await this.saved("fail-deep-scan", {
+        scanId,
+        coordinatorGeneration: this.coordinatorGeneration(scanId),
+        message,
+        manifestPath: manifestPath || undefined,
+        deepStatus: status === "interrupted" ? status : undefined,
+      }),
     );
   }
 
@@ -393,124 +395,78 @@ export class WorkbenchDeepScanStore {
     coordinatorGeneration?: number,
   ): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite([
-        ...workbenchArgs("record-deep-scan-publication-failure", {
-          scanId,
-          coordinatorGeneration:
-            coordinatorGeneration === undefined
-              ? this.coordinatorGeneration(scanId)
-              : coordinatorGeneration,
-        }),
-        `--message=${message}`,
-      ]),
-    );
-  }
-
-  async updateProgress(input: {
-    scanId: string;
-    handoffClaimToken?: string;
-    phase?: "preflight" | "discovery";
-    deepReviewPass?: number;
-    reviewItemsTotal?: number;
-    reviewItemsCompleted?: number;
-  }): Promise<void> {
-    await this.enqueueWrite(
-      workbenchArgs("update-progress", {
-        scanId: input.scanId,
-        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        claimToken: input.handoffClaimToken || undefined,
-        phase: input.phase || undefined,
-        deepReviewPass: input.deepReviewPass,
-        reviewItemsTotal: input.reviewItemsTotal,
-        reviewItemsCompleted: input.reviewItemsCompleted,
+      await this.saved("record-deep-scan-publication-failure", {
+        scanId,
+        coordinatorGeneration:
+          coordinatorGeneration ?? this.coordinatorGeneration(scanId),
+        message,
       }),
     );
   }
 
-  coordinatorGeneration(scanId: string): number | undefined {
-    return this.coordinatorLeases.get(scanId)?.run.coordinatorGeneration;
+  async startDiscovery(
+    scanId: string,
+    handoffClaimToken?: string,
+  ): Promise<void> {
+    await this.saved("update-progress", {
+      scanId,
+      coordinatorGeneration: this.coordinatorGeneration(scanId),
+      claimToken: handoffClaimToken || undefined,
+      phase: "discovery",
+    });
   }
 
-  /**
-   * Run mutations in call order. Callers receive their own operation's result
-   * or error, while the stored tail always resolves so one failed write cannot
-   * prevent later persistence or cleanup from reaching the workbench.
-   *
-   * This orders one Node store instance; SQLite still provides transactions for
-   * other workbench processes. Reads remain concurrent and observe a committed
-   * state before or after each mutation.
-   */
-  private enqueueWrite(args: string[], input?: string): Promise<JsonObject> {
-    const operation = this.writeTail.then(async () => {
+  coordinatorGeneration(scanId: string): number | undefined {
+    return this.coordinatorLeases.get(scanId)?.generation;
+  }
+
+  // Serialize this store's mutations. Reads and lease renewals remain concurrent.
+  private enqueueWrite(
+    request: Mutation,
+    run: () => Promise<JsonObject>,
+  ): Promise<JsonObject> {
+    return this.writes.run(async () => {
       try {
-        return RETRYABLE_PERSISTENCE_COMMANDS.has(args[0])
-          ? await this.runIdempotentPersistence(args)
-          : await this.runWorkbench(args, input);
+        return RETRYABLE_PERSISTENCE_COMMANDS.has(request.operation)
+          ? await this.runIdempotentPersistence(request, run)
+          : await run();
       } catch (error) {
-        const scanId = argumentValue(args, "--scan-id");
+        const { scanId } = request;
         const lease = scanId ? this.coordinatorLeases.get(scanId) : undefined;
         if (lease && isStaleCoordinatorGenerationError(error)) {
           // Diagnostics can contain paths or user text; only state establishes ownership.
-          const current = await this.get(
-            lease.input.scanId,
-            lease.input.threadId,
-          ).catch(() => undefined);
-          if (
-            current &&
-            (current.status !== "running" ||
-              (current.coordinatorGeneration !== undefined &&
-                lease.run.coordinatorGeneration !== undefined &&
-                current.coordinatorGeneration >
-                  lease.run.coordinatorGeneration))
-          ) {
+          const current = await this.get(lease.scanId, lease.threadId).catch(
+            () => undefined,
+          );
+          if (current && leaseLost(current, lease)) {
             throw new DeepScanOwnershipChangedError(current, error);
           }
         }
         throw error;
       }
     });
-    this.writeTail = operation.then(
-      () => undefined,
-      () => undefined,
-    );
-    return operation;
   }
 
   /** Replay only existing, same-identity workbench mutations after transient failures. */
-  private async runIdempotentPersistence(args: string[]): Promise<JsonObject> {
+  private async runIdempotentPersistence(
+    request: Mutation,
+    run: () => Promise<JsonObject>,
+  ): Promise<JsonObject> {
     const startedAt = Date.now();
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return await this.runWorkbench(args);
+        return await run();
       } catch (error) {
         if (!isTransientPersistenceError(error)) {
           throw error;
         }
         if (attempt === MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS) {
-          const failure = new DeepScanPersistenceError(
-            args,
+          throw persistenceFailure(
+            request,
             error,
             attempt,
             Math.max(0, Date.now() - startedAt),
           );
-          console.error(
-            JSON.stringify({
-              component: "codex_security_deep_scan",
-              event: "persistence_retry_exhausted",
-              operation: failure.operation,
-              scanId: failure.scanId,
-              workerId: failure.workerId,
-              attempts: failure.attempts,
-              elapsedMs: failure.elapsedMs,
-              code: failure.code,
-              exitCode: failure.exitCode,
-              signal: failure.signal,
-              killed: failure.killed,
-              timeoutMs: failure.timeoutMs,
-              error: deepScanErrorMessage(error),
-            }),
-          );
-          throw failure;
         }
         const delayMs =
           PERSISTENCE_RETRY_BASE_DELAY_MS * 3 ** (attempt - 1) +
@@ -524,24 +480,33 @@ export class WorkbenchDeepScanStore {
 export function isTransientPersistenceError(error: unknown): boolean {
   if (error instanceof DeepScanNonRetryableError) return false;
 
+  // Permanent failures in any cause override a retryable outer error.
+  let retryable = false;
   for (const record of persistenceErrorRecords(error)) {
     if (
       record.name === "AbortError" ||
       record.name === "CanceledError" ||
       record.name === "DeepScanNonRetryableError" ||
       record.code === "ABORT_ERR"
-    ) {
+    )
       return false;
-    }
     if (
-      typeof record.code === "string" &&
-      /^SQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?$/i.test(
-        record.code,
-      )
+      record.code === "ERR_SQLITE_ERROR" &&
+      typeof record.errcode === "number"
     ) {
-      return false;
+      // SQLite extended result codes keep BUSY (5), LOCKED (6) or IOERR (10) in the low byte.
+      if (![5, 6, 10].includes(record.errcode & 0xff)) return false;
+      retryable = true;
     }
-    for (const diagnostic of [record.message, record.stderr]) {
+    // A committed mutation can lose its response or return truncated JSON.
+    if (
+      record.name === "SyntaxError" ||
+      (record.killed === true && typeof record.signal === "string") ||
+      (typeof record.code === "string" &&
+        /^(?:EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(record.code))
+    )
+      retryable = true;
+    for (const diagnostic of [record.code, record.message, record.stderr]) {
       if (typeof diagnostic !== "string") continue;
       if (
         /\bSQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?\b/i.test(
@@ -550,63 +515,35 @@ export function isTransientPersistenceError(error: unknown): boolean {
         /\b(?:database disk image is malformed|file is not a database|no such table|attempt to write a readonly database|permission denied|operation not permitted)\b/i.test(
           diagnostic,
         )
-      ) {
-        return false;
-      }
-    }
-  }
-
-  for (const record of persistenceErrorRecords(error)) {
-    // A committed workbench mutation can lose or truncate its JSON stdout.
-    if (record.name === "SyntaxError") return true;
-    if (
-      typeof record.code === "string" &&
-      /^(?:SQLITE_BUSY(?:_[A-Z]+)?|SQLITE_LOCKED(?:_[A-Z]+)?|SQLITE_IOERR(?:_[A-Z]+)?|EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(
-        record.code,
       )
-    ) {
-      return true;
-    }
-    if (record.killed === true && typeof record.signal === "string") {
-      return true;
-    }
-    for (const diagnostic of [record.message, record.stderr]) {
-      if (typeof diagnostic !== "string") continue;
+        return false;
       if (
         /\bSQLITE_(?:BUSY|LOCKED|IOERR)(?:_[A-Z]+)?\b/i.test(diagnostic) ||
         /\bdatabase(?: table| schema)? is (?:locked|busy)\b/i.test(
           diagnostic,
         ) ||
-        /\bsqlite3\.OperationalError:\s*disk I\/O error\b/i.test(diagnostic) ||
+        /^disk I\/O error(?:\r?\n|$)/iu.test(diagnostic.trim()) ||
         /\b(?:timed? out|deadline exceeded)\b/i.test(diagnostic)
-      ) {
-        return true;
-      }
+      )
+        retryable = true;
     }
   }
-  return false;
+  return retryable;
 }
 
-function persistenceErrorRecords(error: unknown): PersistenceErrorRecord[] {
-  const records: PersistenceErrorRecord[] = [];
+function persistenceErrorRecords(error: unknown): JsonObject[] {
+  const records: JsonObject[] = [];
   const observed = new Set<object>();
   let current = error;
-  for (let index = 0; index < 4; index += 1) {
-    if (
-      typeof current !== "object" ||
-      current === null ||
-      observed.has(current)
-    )
-      break;
+  while (
+    typeof current === "object" &&
+    current !== null &&
+    !observed.has(current)
+  ) {
     observed.add(current);
-    const record = current as PersistenceErrorRecord;
+    const record = current as JsonObject;
     records.push(record);
     current = record.cause;
   }
   return records;
-}
-
-function argumentValue(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  return index < 0 ? undefined : args[index + 1];
 }

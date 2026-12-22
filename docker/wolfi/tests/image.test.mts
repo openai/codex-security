@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { convert } from "../to-oci.mts";
+
+test("publish only verified OCI blobs and reject duplicate or tampered members", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oci-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const src = join(root, "image");
+  mkdirSync(src);
+  const output = join(root, "layout");
+  const archive = join(root, "image.tar");
+  const report = join(root, "verification.json");
+  const platform = { architecture: "amd64", os: "linux" };
+  function blob(data: string, name?: string) {
+    const digest = "sha256:" + hash("sha256", data);
+    writeFileSync(join(src, name ?? digest), data);
+    return { digest, size: Buffer.byteLength(data) };
+  }
+  const layer = blob("verified layer", "layer");
+  const config = blob(JSON.stringify(platform));
+  const mediaType = "application/vnd.oci.image.manifest.v1+json";
+  const manifest = blob(
+    JSON.stringify({ schemaVersion: 2, mediaType, config, layers: [layer] }),
+  );
+  writeFileSync(
+    join(src, "index.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [{ ...manifest, mediaType, platform }],
+    }),
+  );
+  const tags = (...RepoTags: string[]) =>
+    writeFileSync(
+      join(src, "manifest.json"),
+      JSON.stringify([{ Config: config.digest, Layers: ["layer"], RepoTags }]),
+    );
+  const expected = {
+    platform: "linux/amd64",
+    oci_manifest: manifest.digest,
+    config_digest: config.digest,
+  };
+  writeFileSync(report, JSON.stringify(expected));
+  const pack = (...extra: string[]) =>
+    execFileSync("tar", [
+      "-cf",
+      archive,
+      "-C",
+      src,
+      config.digest,
+      manifest.digest,
+      "index.json",
+      "manifest.json",
+      "layer",
+      ...extra,
+    ]);
+  const publish = () => convert(archive, report, output);
+  tags("codex-security:wolfi-amd64", "unrelated:latest");
+  pack();
+  await assert.rejects(publish(), /single Docker tag/);
+  assert(!existsSync(output));
+  tags("codex-security:wolfi-amd64");
+  pack("layer");
+  await assert.rejects(publish(), /duplicate/);
+  assert(!existsSync(output));
+  writeFileSync(join(src, "layer"), "tampered layer");
+  pack();
+  await assert.rejects(publish(), /descriptor/);
+  assert(!existsSync(output));
+  writeFileSync(join(src, "layer"), "verified layer");
+  pack();
+  writeFileSync(
+    report,
+    JSON.stringify({ ...expected, platform: "linux/arm64" }),
+  );
+  await assert.rejects(publish(), /platform/);
+  assert(!existsSync(output));
+  writeFileSync(report, JSON.stringify(expected));
+  assert.equal(await publish(), manifest.digest);
+  assert.equal(
+    readFileSync(join(output, "blobs/sha256", layer.digest.slice(7)), "utf8"),
+    "verified layer",
+  );
+  const index = JSON.parse(readFileSync(join(output, "index.json"), "utf8"));
+  assert.equal(
+    index.manifests[0].annotations["org.opencontainers.image.ref.name"],
+    "wolfi",
+  );
+  await assert.rejects(publish(), /already exists/);
+});

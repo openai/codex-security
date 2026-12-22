@@ -2,22 +2,25 @@ import { workbenchArgs } from "./workbench-arguments.js";
 import { asRecord } from "./record.js";
 import { promises as fs } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import type { ArtifactContext } from "./artifact-io.js";
+import type { ParentArtifactContext } from "./artifact-io.js";
 
-export type { ArtifactContext } from "./artifact-io.js";
+export type {
+  ArtifactContext,
+  ParentArtifactContext,
+  WorkerArtifactContext,
+} from "./artifact-io.js";
 
 export type RunArtifactWorkbench = (
   arguments_: string[],
   input?: string | Buffer,
 ) => Promise<Record<string, unknown>>;
 
-export interface ScanArtifactContextOptions {
+interface ScanArtifactContextOptions {
   requireRunning?: boolean;
-  requireClaim?: boolean;
+  command?: "get-scan" | "prepare-scan-draft";
   modelThreadId?: string;
   handoffClaimToken?: string;
   pluginRoot?: string;
-  pythonCommand?: string;
 }
 
 /**
@@ -27,20 +30,24 @@ export async function createScanArtifactContext(
   scanId: string,
   runWorkbench: RunArtifactWorkbench,
   options: ScanArtifactContextOptions = {},
-): Promise<ArtifactContext> {
+): Promise<ParentArtifactContext> {
   if (!scanId.trim()) {
     throw new Error(
       "Codex Security artifact context requires a scan identity.",
     );
   }
 
+  const { command = "get-scan", modelThreadId } = options;
   const result = await runWorkbench(
-    workbenchArgs("get-scan", { scanId, modelThreadId: options.modelThreadId }),
+    workbenchArgs(command, { scanId, modelThreadId }),
   );
-  const scan = scanRecord(result, scanId);
-  const progress = asRecord(scan.progress);
-  const status =
-    optionalString(progress?.status) ?? optionalString(scan.status);
+  const scan = asRecord(result.scan);
+  if (scan?.scanId !== scanId) {
+    throw new Error(
+      "Codex Security workbench did not return the requested scan identity.",
+    );
+  }
+  const status = optionalString(asRecord(scan.progress)?.status);
   if (options.requireRunning && status !== "running") {
     throw new Error(
       "Codex Security scan " +
@@ -51,22 +58,11 @@ export async function createScanArtifactContext(
 
   const expectedClaim = optionalString(scan.handoffClaimToken);
   const suppliedClaim = options.handoffClaimToken;
-  if (suppliedClaim && expectedClaim && suppliedClaim !== expectedClaim) {
+  if (expectedClaim && suppliedClaim !== expectedClaim) {
     throw new Error(
-      "Codex Security scan " +
-        scanId +
-        " is owned by a different continuation.",
-    );
-  }
-  if (
-    options.requireClaim &&
-    expectedClaim &&
-    suppliedClaim !== expectedClaim
-  ) {
-    throw new Error(
-      "Codex Security scan " +
-        scanId +
-        " requires its current continuation claim.",
+      suppliedClaim
+        ? `Codex Security scan ${scanId} is owned by a different continuation.`
+        : `Codex Security scan ${scanId} requires its current continuation claim.`,
     );
   }
 
@@ -78,7 +74,6 @@ export async function createScanArtifactContext(
     scan.targetPath,
     "Codex Security scan " + scanId + " has no bound target context.",
   );
-  const targetContract = asRecord(scan.contract);
   return {
     root: await canonicalDirectory(
       rawRoot,
@@ -91,31 +86,15 @@ export async function createScanArtifactContext(
     ),
     layout: "scan",
     scanId,
-    ...defined("scope", optionalString(scan.scope)),
-    ...defined("pluginRoot", options.pluginRoot),
-    ...defined("modelThreadId", options.modelThreadId),
-    ...defined("pythonCommand", options.pythonCommand),
-    ...defined("targetContract", targetContract),
-    ...defined("targetRevision", optionalString(scan.targetRevision)),
-    ...defined("handoffClaimToken", suppliedClaim ?? expectedClaim),
-    ...defined("status", status),
-    ...defined("mode", optionalString(scan.mode)),
+    scope: optionalString(scan.scope),
+    pluginRoot: options.pluginRoot,
+    modelThreadId,
+    targetContract: asRecord(scan.contract),
+    targetRevision: optionalString(scan.targetRevision),
+    handoffClaimToken: suppliedClaim,
+    status,
+    mode: optionalString(scan.mode),
   };
-}
-
-function scanRecord(
-  result: Record<string, unknown>,
-  scanId: string,
-): Record<string, unknown> {
-  const nested = asRecord(result.scan);
-  const direct = result.scanId === scanId ? result : undefined;
-  const scan = nested ?? direct;
-  if (!scan || scan.scanId !== scanId) {
-    throw new Error(
-      "Codex Security workbench did not return the requested scan identity.",
-    );
-  }
-  return scan;
 }
 
 export async function canonicalDirectory(
@@ -154,11 +133,4 @@ function requireString(value: unknown, message: string): string {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-export function defined<Key extends string, Value>(
-  key: Key,
-  value: Value | undefined,
-): Partial<Record<Key, Value>> {
-  return value === undefined ? {} : ({ [key]: value } as Record<Key, Value>);
 }

@@ -1,0 +1,39 @@
+{
+  "documentType": "codex-security.findings",
+  "schemaVersion": "1.0",
+  "scanId": "scan_example_001",
+  "findings": [
+    {
+      "occurrenceId": "occ_400000000000000000000001",
+      "findingId": "csf_400000000000000000000001",
+      "title": "Reflected cross-site scripting in /preview",
+      "summary": "An attacker can send a crafted label in the query string to the public preview endpoint. The returned HTML can execute attacker-controlled script in the visitor's browser.",
+      "severity": "high",
+      "locations": [
+        {
+          "path": "preview.py",
+          "startLine": 10,
+          "endLine": 10,
+          "role": "source"
+        },
+        { "path": "preview.py", "startLine": 6, "endLine": 6, "role": "sink" }
+      ]
+    },
+    {
+      "occurrenceId": "occ_400000000000000000000002",
+      "findingId": "csf_400000000000000000000002",
+      "title": "Reflected cross-site scripting in /summary",
+      "summary": "The public summary endpoint also passes a query parameter to the HTML rendering helper. The label may introduce arbitrary script into the response.",
+      "severity": "high",
+      "locations": [
+        {
+          "path": "preview.py",
+          "startLine": 14,
+          "endLine": 14,
+          "role": "source"
+        },
+        { "path": "preview.py", "startLine": 6, "endLine": 6, "role": "sink" }
+      ]
+    }
+  ]
+}

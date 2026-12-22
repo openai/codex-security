@@ -34,24 +34,11 @@ updates:
         patterns:
           - "*"
         exclude-patterns:
+          - incur
           - promptfoo
         update-types:
           - minor
           - patch
-    commit-message:
-      prefix: chore
-      include: scope
-
-  - package-ecosystem: pip
-    labels: [dependencies]
-    directory: /plugins/codex-security
-    schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
-    cooldown:
-      default-days: 7
-      exclude:
-        - openai
     commit-message:
       prefix: chore
       include: scope
@@ -61,6 +48,8 @@ updates:
     directories:
       - /
       - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
@@ -69,28 +58,18 @@ updates:
       exclude:
         - "openai/*"
     groups:
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
       install-action:
-        group-by: dependency-name
-        patterns:
-          - taiki-e/install-action
+        patterns: [taiki-e/install-action]
     commit-message:
       prefix: ci
 
   - package-ecosystem: docker
     labels: [dependencies]
     directory: /
-    schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
-    cooldown:
-      default-days: 7
-    commit-message:
-      prefix: chore
-      include: scope
-
-  - package-ecosystem: cargo
-    labels: [dependencies]
-    directory: /plugins/codex-security/native
     schedule:
       interval: cron
       cronjob: "0 9 * * *"

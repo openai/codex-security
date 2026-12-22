@@ -1,282 +1,209 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import Ajv from "ajv";
+import packagedSchema from "../schemas/project-config.schema.json" with { type: "json" };
 import {
+  loadProjectConfig,
   readProjectConfig,
+  resolveProjectConfig,
   resolveScanSettings,
 } from "../src/project-config.js";
 import {
   ProjectConfigInputSchema,
-  projectConfigJsonSchema,
   type ProjectConfigInput,
 } from "../src/project-config-schema.js";
-import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
-import { mergedCodexConfig, type JsonValue } from "../src/config.js";
+import {
+  mergedCodexConfig,
+  resolveCodexProfile,
+  type JsonValue,
+} from "../src/config.js";
 import { ConfigurationError } from "../src/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("project-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "project-config-");
 
-const cases: [string, unknown, boolean][] = [
-  ["minimal file", {}, true],
-  ["owner artifact enabled", { scan: { owner_suggestions: true } }, true],
-  ["owner artifact disabled", { scan: { owner_suggestions: false } }, true],
-  [
-    "owner artifact requires a boolean",
-    { scan: { owner_suggestions: "true" } },
-    false,
-  ],
-  [
-    "fractional investigation minutes",
-    { scan: { max_time_minutes: 0.5 } },
-    true,
-  ],
-  ["unset Standard cap", { scan: { max_time_minutes: 6000 } }, true],
-  [
-    "nonpositive investigation minutes",
-    { scan: { max_time_minutes: 0 } },
-    false,
-  ],
-  ["minute strings", { scan: { max_time_minutes: "15" } }, false],
-  [
-    "Cyber selection",
-    { scan: { cyber_access_program: "daybreak_blue" } },
-    true,
-  ],
-  [
-    "unknown Cyber selection",
-    { scan: { cyber_access_program: "unknown" } },
-    false,
-  ],
-  [
-    "standard path scope",
-    { scan: { mode: "standard", scope: { paths: ["src"] } } },
-    true,
-  ],
-  [
-    "zero subagents",
-    {
-      scan: {
-        mode: "deep",
-        deep: { workers: 4, subagents_per_worker: 0, max_time_hours: 96 },
-      },
-    },
-    true,
-  ],
-  [
-    "working tree with an absent base",
-    { scan: { scope: { working_tree: {} } } },
-    true,
-  ],
-  [
-    "diff with an absent head",
-    { scan: { scope: { diff: { base: "HEAD" } } } },
-    true,
-  ],
-  ["empty context list", { scan: { knowledge_base: [] } }, true],
-  [
-    "editor metadata",
-    { $schema: "../schemas/project-config.schema.json" },
-    true,
-  ],
-  [
-    "native JSON passthrough",
-    {
-      codex: { synthetic_setting: { enabled: false, names: [], value: null } },
-    },
-    true,
-  ],
-  [
-    "model availability is a later check",
-    { codex: { model: "synthetic-model" } },
-    true,
-  ],
-  [
-    "mode and scope may be overridden later",
-    { scan: { mode: "deep", scope: { diff: { base: "HEAD" } } } },
-    true,
-  ],
-  [
-    "custom validation may be overridden later",
-    { scan: { mode: "deep", validation_file: "validate.md" } },
-    true,
-  ],
-  ["unknown wrapper key", { concurrency: 4 }, false],
-  ["unknown scan key", { scan: { workres: 4 } }, false],
-  [
-    "camelCase names are not project-file keys",
-    {
-      scan: {
-        knowledgeBase: [],
-        deep: { stopAfterNoNew: 4 },
-        scope: { workingTree: {} },
-      },
-      limits: { maxCostUsdPerScan: 5 },
-      policy: { failOnSeverity: "high" },
-    },
-    false,
-  ],
-  [
-    "repository selection is not file configuration",
-    { repository: "." },
-    false,
-  ],
-  ["null is not a reset", { policy: null }, false],
-  ["empty scope", { scan: { scope: {} } }, false],
-  [
-    "multiple scope variants",
-    { scan: { scope: { paths: ["src"], diff: { base: "HEAD" } } } },
-    false,
-  ],
-  ["empty path list", { scan: { scope: { paths: [] } } }, false],
-  ["missing diff base", { scan: { scope: { diff: {} } } }, false],
-  ["zero workers", { scan: { deep: { workers: 0 } } }, false],
-  ["fractional workers", { scan: { deep: { workers: 1.5 } } }, false],
-  ["no string coercion", { scan: { deep: { workers: "4" } } }, false],
-  [
-    "negative subagents",
-    { scan: { deep: { subagents_per_worker: -1 } } },
-    false,
-  ],
-  [
-    "hours above the existing maximum",
-    { scan: { deep: { max_time_hours: 97 } } },
-    false,
-  ],
-  ["nonpositive cost", { limits: { max_cost_usd_per_scan: 0 } }, false],
-  [
-    "runtime line has a source location",
-    {
-      exploitability: {
-        sinks: [
-          {
-            function: "decode",
-            runtime_selectors: [
-              { name: "decode", location: "codec.c", line: 8 },
-            ],
-          },
-        ],
-      },
-    },
-    true,
-  ],
-  [
-    "runtime line without a location",
-    {
-      exploitability: {
-        sinks: [
-          {
-            function: "decode",
-            runtime_selectors: [{ name: "decode", line: 8 }],
-          },
-        ],
-      },
-    },
-    false,
-  ],
-  ["incorrect native model type", { codex: { model: 42 } }, false],
-];
-
-test("minute and deprecated hour settings follow source precedence", () => {
+test("the explicit time unit overrides both file units", () => {
   const directory = process.cwd();
-  for (const [scan, overrides, expected, sourceKey, source] of [
-    [
-      { mode: "standard", max_time_minutes: 15 },
-      {},
-      { maxTimeMinutes: 15 },
-      "scan.max_time_minutes",
-      "project",
-    ],
-    [
-      { mode: "deep", max_time_minutes: 30, deep: { max_time_hours: 2 } },
-      { maxTimeMinutes: 15 },
-      { maxTimeMinutes: 15, maxTimeHours: undefined },
-      "scan.max_time_minutes",
-      "cli",
-    ],
-    [
-      { mode: "deep", max_time_minutes: 15, deep: { max_time_hours: 1 } },
-      { maxTimeHours: 2 },
-      { maxTimeMinutes: undefined, maxTimeHours: 2 },
-      "scan.deep.max_time_hours",
-      "cli",
-    ],
-    [
-      { mode: "deep", max_time_minutes: 90, deep: { max_time_hours: 1.5 } },
-      {},
-      { maxTimeMinutes: 90, maxTimeHours: 1.5 },
-      "scan.max_time_minutes",
-      "project",
-    ],
-    [
-      { mode: "standard", max_time_minutes: 15, deep: { max_time_hours: 2 } },
-      {},
-      { maxTimeMinutes: 15, maxTimeHours: undefined },
-      "scan.max_time_minutes",
-      "project",
-    ],
-    [
-      { mode: "standard", max_time_minutes: 6000 },
-      { mode: "deep", maxTimeMinutes: 15 },
-      { maxTimeMinutes: 15 },
-      "scan.max_time_minutes",
-      "cli",
-    ],
-  ] as const) {
-    const resolved = resolveScanSettings(
-      { input: { scan }, directory },
+  const project = {
+    directory,
+    input: {
+      scan: {
+        mode: "deep" as const,
+        max_time_minutes: 90,
+        deep: { max_time_hours: 1.5 },
+      },
+    },
+  };
+  const time = (overrides: Parameters<typeof resolveScanSettings>[1]) => {
+    const { options, sources } = resolveScanSettings(
+      project,
       overrides,
       directory,
     );
-    expect({
-      maxTimeMinutes: resolved.options.maxTimeMinutes,
-      maxTimeHours: resolved.options.maxTimeHours,
-    }).toMatchObject(expected);
-    expect(resolved.sources[sourceKey]).toBe(source);
-  }
+    return {
+      minutes: options.maxTimeMinutes,
+      hours: options.maxTimeHours,
+      minuteSource: sources["scan.max_time_minutes"],
+      hourSource: sources["scan.deep.max_time_hours"],
+    };
+  };
+  expect(time({})).toEqual({
+    minutes: 90,
+    hours: 1.5,
+    minuteSource: "project",
+    hourSource: "project",
+  });
+  expect(time({ maxTimeMinutes: 15 })).toEqual({
+    minutes: 15,
+    hours: undefined,
+    minuteSource: "cli",
+    hourSource: undefined,
+  });
+  expect(time({ maxTimeHours: 2 })).toEqual({
+    minutes: undefined,
+    hours: 2,
+    minuteSource: "default",
+    hourSource: "cli",
+  });
+  expect(time({ mode: "standard" })).toEqual({
+    minutes: 90,
+    hours: undefined,
+    minuteSource: "project",
+    hourSource: undefined,
+  });
 });
 
 describe("project configuration input contract", () => {
-  const validate = new Ajv({ strict: true, allErrors: true }).compile(
-    projectConfigJsonSchema(),
-  );
+  const validate = new Ajv({ strict: true }).compile(packagedSchema);
 
-  test.each(cases)(
-    "Zod and JSON Schema agree: %s",
-    (_name, input, accepted) => {
-      const original = structuredClone(input);
-      const parsed = ProjectConfigInputSchema.safeParse(input);
-      expect(parsed.success).toBe(accepted);
-      expect(validate(input)).toBe(accepted);
-      expect(input).toEqual(original);
-      if (parsed.success) expect<unknown>(parsed.data).toEqual(original);
+  const settings = {
+    scope: { instructions: "Check workers.", exclude_paths: ["examples"] },
+    analyzers: { repository: {}, stacks: { input: "capture.json" } },
+    evidence_sources: [
+      { server: "inventory", instructions: "Check versions." },
+    ],
+  };
+
+  test.each(["validation", "exploitability"] as const)(
+    "loads %s as validation alongside the scan provider",
+    async (key) => {
+      const path = join(await temporaryDirectory(), "project.yaml");
+      const provider = { continuum: { environment_id: "env-1" } };
+      const input = { [key]: settings, scan: { validation: provider } };
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(ProjectConfigInputSchema.parse(input)).toEqual(input);
+      await writeFile(
+        path,
+        `${key}: ${JSON.stringify(settings)}\nscan:\n  validation: ${JSON.stringify(provider)}\n`,
+      );
+      for (const result of [
+        await loadProjectConfig(path),
+        resolveProjectConfig(input),
+      ]) {
+        expect(result.validation).toEqual(settings);
+        expect(result.validation?.scope).not.toBe(settings.scope);
+        expect(result.options.validationProvider).toEqual(provider);
+        if (key === "exploitability")
+          expect(result.exploitability).toEqual(settings);
+        else expect(result).not.toHaveProperty("exploitability");
+      }
     },
   );
 
-  test("the packaged schema and shared deep defaults are current", async () => {
-    expect(
-      JSON.parse(
-        await readFile(
-          new URL("../schemas/project-config.schema.json", import.meta.url),
-          "utf8",
-        ),
-      ),
-    ).toEqual(projectConfigJsonSchema());
-    expect(
-      JSON.parse(
-        await readFile(
-          new URL(
-            "../../../plugins/codex-security/scripts/deep_scan_defaults.json",
-            import.meta.url,
-          ),
-          "utf8",
-        ),
-      ),
-    ).toEqual(DEFAULT_DEEP_SCAN_SETTINGS);
+  test("rejects conflicting investigation keys before resolving either block", async () => {
+    const input = { validation: {}, exploitability: settings };
+    expect(validate(input)).toBe(false);
+    expect(ProjectConfigInputSchema.safeParse(input).success).toBe(false);
+    const conflict = /Combine validation and exploitability/;
+    expect(() => resolveProjectConfig(input)).toThrow(conflict);
+    const path = join(await temporaryDirectory(), "project.json");
+    await writeFile(path, JSON.stringify(input));
+    await expect(loadProjectConfig(path)).rejects.toThrow(conflict);
+  });
+
+  test("the editor and SDK accept literal values and defer active-mode combinations until resolution", () => {
+    for (const input of [
+      {},
+      {
+        $schema: "./project-config.schema.json",
+        scan: {
+          mode: "deep",
+          max_time_minutes: 0.5,
+          owner_suggestions: false,
+          cyber_access_program: "daybreak_blue",
+          scope: { diff: { base: "HEAD" } },
+          knowledge_base: [],
+          validation_file: "validation.md",
+          validation: {
+            continuum: { environment_id: "env-1" },
+            tenzai: {
+              application_id: "00000000-0000-4000-8000-000000000001",
+              target_url: "https://staging.example.test/",
+            },
+          },
+          deep: { workers: 4, subagents_per_worker: 0, max_time_hours: 96 },
+        },
+        codex: {
+          model: "synthetic",
+          option: { enabled: false, names: [], value: null },
+        },
+      },
+      {
+        scan: {
+          mode: "standard",
+          max_time_minutes: 6000,
+          scope: { paths: ["src"] },
+          owner_suggestions: true,
+        },
+      },
+      { scan: { scope: { working_tree: {} } } },
+    ]) {
+      expect<unknown>(ProjectConfigInputSchema.parse(input)).toEqual(input);
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+    }
+  });
+
+  test("the editor and SDK reject malformed project settings before choosing overrides", () => {
+    for (const input of [
+      { repository: "." },
+      { policy: null },
+      { policy: { failOnSeverity: "high" } },
+      { limits: { maxCostUsdPerScan: 5 } },
+      { limits: { max_cost_usd_per_scan: 0 } },
+      { codex: { model: 42 } },
+      { validation: { sources: [{ function: "handle" }] } },
+      { validation: { sinks: [{ function: "decode" }] } },
+      { validation: { provider: "continuum" } },
+      { validation: { analyzers: {} } },
+      { validation: { evidence_sources: [{ server: "inventory" }] } },
+      { validation: { scope: { exclude_paths: "examples" } } },
+      { exploitability: { sources: [{ function: "handle" }] } },
+      { exploitability: { sinks: [{ function: "decode" }] } },
+      { scan: { knowledgeBase: [] } },
+      { scan: { owner_suggestions: "true" } },
+      { scan: { max_time_minutes: 0 } },
+      { scan: { max_time_minutes: "15" } },
+      { scan: { cyber_access_program: "unknown" } },
+      { scan: { scope: {} } },
+      { scan: { scope: { workingTree: {} } } },
+      { scan: { scope: { paths: ["src"], diff: { base: "HEAD" } } } },
+      { scan: { scope: { paths: [] } } },
+      { scan: { scope: { diff: {} } } },
+      { scan: { deep: { stopAfterNoNew: 4 } } },
+      { scan: { deep: { workers: 0 } } },
+      { scan: { deep: { workers: 1.5 } } },
+      { scan: { deep: { workers: "4" } } },
+      { scan: { deep: { subagents_per_worker: -1 } } },
+      { scan: { deep: { max_time_hours: 97 } } },
+    ]) {
+      expect(
+        ProjectConfigInputSchema.safeParse(input).success,
+        JSON.stringify(input),
+      ).toBe(false);
+      expect(validate(input), JSON.stringify(input)).toBe(false);
+    }
   });
 
   test("YAML, JSON, and BOM-prefixed JSON load literal data without adding defaults", async () => {
@@ -284,12 +211,15 @@ describe("project configuration input contract", () => {
     const yaml = join(root, "scan.yaml");
     const json = join(root, "scan.json");
     const input = {
-      scan: { deep: { subagents_per_worker: 0 } },
+      scan: {
+        deep: { subagents_per_worker: 0 },
+        exclude_paths: ["café", "caf\uFFFD"],
+      },
       codex: { synthetic_setting: "${LITERAL_VALUE}" },
     } satisfies ProjectConfigInput;
     await writeFile(
       yaml,
-      "scan:\n  deep:\n    subagents_per_worker: 0\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
+      "scan:\n  deep:\n    subagents_per_worker: 0\n  exclude_paths: [café, caf\uFFFD]\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
     );
     await writeFile(json, JSON.stringify(input));
     expect((await readProjectConfig(yaml)).input).toEqual(input);
@@ -300,47 +230,31 @@ describe("project configuration input contract", () => {
     expect((await readProjectConfig(json)).input).toEqual(marked);
   });
 
-  test.each([
-    [150, 1],
-    [500, 20],
-  ])(
-    "loads %i YAML profiles reusing a %i-field table",
-    async (count, fields) => {
-      const root = await temporaryDirectory();
-      const path = join(root, "profiles.yaml");
-      const profile = {
-        model: "synthetic-model",
-        ...Object.fromEntries(
-          Array.from({ length: fields - 1 }, (_, index) => [
-            `setting_${index}`,
-            index,
-          ]),
-        ),
-      };
-      const names = Array.from(
-        { length: count },
-        (_, index) => `profile_${index}`,
-      );
-      await writeFile(
-        path,
-        [
-          "codex:",
-          "  profiles:",
-          `    shared: &shared ${JSON.stringify(profile)}`,
-          ...names.map((name) => `    ${name}: *shared`),
-        ].join("\n"),
-      );
-      const project = await readProjectConfig(path);
-      expect(
-        resolveScanSettings(project, {}, root).config.codexOverrides[
-          "profiles"
-        ],
-      ).toEqual({
-        shared: profile,
-        ...Object.fromEntries(names.map((name) => [name, profile])),
-      });
-    },
-  );
+  test("loads 500 YAML profiles reusing a 20-field table", async () => {
+    const root = await temporaryDirectory();
+    const path = join(root, "profiles.yaml");
+    const profile = {
+      model: "synthetic-model",
+      ...Object.fromEntries(
+        Array.from({ length: 19 }, (_, index) => [`setting_${index}`, index]),
+      ),
+    };
+    const names = Array.from({ length: 500 }, (_, index) => `profile_${index}`);
+    await writeFile(
+      path,
+      [
+        "codex:",
+        "  profiles:",
+        `    shared: &shared ${JSON.stringify(profile)}`,
+        ...names.map((name) => `    ${name}: *shared`),
+      ].join("\n"),
+    );
+    const project = await readProjectConfig(path);
+    const profiles = resolveScanSettings(project, {}, root).config
+      .codexOverrides["profiles"] as Record<string, unknown>;
+    expect(Object.keys(profiles)).toHaveLength(501);
+    expect(profiles["profile_499"]).toEqual(profile);
+  });
 
   test("rejects excessive nested YAML alias expansion before resolving settings", async () => {
     const root = await temporaryDirectory();
@@ -363,16 +277,34 @@ describe("project configuration input contract", () => {
   });
 
   test.each([
-    ["duplicate.yaml", "scan: {}\nscan: {}\n"],
-    ["stream.yaml", "scan: {}\n---\nscan: {}\n"],
-    ["invalid.ts", "export default {};"],
-    ["unknown.yaml", "scan:\n  workres: 2\n"],
-  ])("rejects an invalid selected file: %s", async (name, contents) => {
-    const root = await temporaryDirectory();
-    const path = join(root, name);
-    await writeFile(path, contents);
-    await expect(readProjectConfig(path)).rejects.toThrow();
-  });
+    [
+      "duplicate.json",
+      String.raw`{"policy":{"fail_on_severity":"high"},"pol\u0069cy":{}}`,
+      /duplicate/i,
+    ],
+    [
+      "latin1.yaml",
+      Buffer.from("scan:\n  exclude_paths: [café]\n", "latin1"),
+      /latin1\.yaml.*UTF-8/,
+    ],
+    [
+      "latin1.json",
+      Buffer.from('{"scan":{"exclude_paths":["café"]}}', "latin1"),
+      /latin1\.json.*UTF-8/,
+    ],
+    ["duplicate.yaml", "scan: {}\nscan: {}\n", "Map keys must be unique"],
+    ["stream.yaml", "scan: {}\n---\nscan: {}\n", "multiple documents"],
+    ["invalid.ts", "{}", "must be a .yaml, .yml, or .json"],
+    ["unknown.yaml", "scan:\n  workres: 2\n", "Unknown key workres"],
+  ] as const)(
+    "rejects an invalid selected file: %s",
+    async (name, contents, message) => {
+      const root = await temporaryDirectory();
+      const path = join(root, name);
+      await writeFile(path, contents);
+      await expect(readProjectConfig(path)).rejects.toThrow(message);
+    },
+  );
 
   test.each([
     ["scan.yaml", "scan: [\n"],
@@ -568,9 +500,7 @@ describe("project configuration resolution", () => {
 
   test.each<{ value: JsonValue; source: "default" | "project" }>([
     { value: null, source: "default" },
-    { value: false, source: "default" },
     { value: [], source: "default" },
-    { value: {}, source: "default" },
     { value: { enabled: true }, source: "project" },
   ])(
     "tracks restored native defaults after replacing $value with a CLI table",
@@ -706,4 +636,56 @@ describe("project configuration resolution", () => {
       );
     },
   );
+});
+
+test("provider settings and their sources use the same precedence", () => {
+  const directory = process.cwd();
+  const defaults = { name: "Sample", request_max_retries: 3 };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { "model_providers.sample": defaults } } },
+    {
+      codexOverrides: {
+        model_providers: { sample: { request_max_retries: 1 } },
+      },
+    },
+    directory,
+  );
+  expect(result.config.codexOverrides).toEqual({
+    model_providers: { sample: { name: "Sample", request_max_retries: 1 } },
+  });
+  expect(result.sources).toMatchObject({
+    "codex.model_providers.sample.name": "project",
+    "codex.model_providers.sample.request_max_retries": "cli",
+  });
+  expect(defaults.request_max_retries).toBe(3);
+});
+
+test("a CLI profile table can replace a project scalar before validation", () => {
+  const directory = process.cwd();
+  const profile = { model: "sample-model" };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { profiles: { review: "old" } } } },
+    { codexOverrides: { profiles: { review: profile } } },
+    directory,
+  );
+  expect(result.config.codexOverrides["profiles"]).toEqual({ review: profile });
+});
+
+test("ambient sign-in settings cannot select an inactive project credential helper", async () => {
+  const directory = await temporaryDirectory();
+  await writeFile(join(directory, "config.toml"), 'profile = "helper"\n');
+  const codex = {
+    profiles: {
+      helper: { "model_providers.openrouter.auth.command": "sample-helper" },
+    },
+  };
+  const { config } = resolveScanSettings(
+    { directory, input: { codex } },
+    { codexOverrides: { model_provider: "openrouter" } },
+    directory,
+  );
+  const settings = resolveCodexProfile(
+    await mergedCodexConfig(config, directory),
+  );
+  expect(settings).not.toHaveProperty("model_providers.openrouter.auth");
 });

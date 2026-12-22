@@ -1,0 +1,283 @@
+import * as z from "zod/v4";
+import { iterateRows, selectRow } from "./sqlite-rows";
+import { backfillLegacyDetails } from "./legacy-findings";
+import { prepareTargetCheck } from "./checked-target";
+import { otherRunningDeepScans } from "./deep-admission";
+import { authorizeContext } from "./scan-owner";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { parseJson, requireFiniteNumbers } from "../helpers/json";
+import { isRecord } from "../record";
+import { readHistory } from "./database";
+import { scanFindingLimit, scanFindings } from "./finding-page";
+import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
+import { scanFiles } from "./scan-files";
+import { scanProgressResult } from "./scan-progress";
+import { latestActivity, storedCost } from "./scan-summary";
+import {
+  requireScanHistory,
+  resolveScanId,
+  scanThreadFields,
+} from "./scan-thread";
+
+type Row = Record<string, SQLOutputValue>;
+
+const scanColumns = selectRow(`
+  id workspace_id parent_scan_id target_path target_id target_revision target_summary target_snapshot_digest
+  target_device target_inode target_volume_uuid repository_generation mode scope diff_target_kind diff_base_revision
+  diff_head_revision diff_content_digest scan_dir status updated_at started_at completed_at
+  canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
+  handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context include_dependencies
+  investigation_policy completion_warnings_json recipe_json completed_scope_file_count
+  finalized_review_json retained_source_digests_json retained_checkpoint_heads_json
+`);
+
+const workspaceColumns = selectRow(`
+  id target_path target_title target_summary default_scope default_mode user_context
+  diff_target_kind diff_base_revision diff_head_revision diff_content_digest
+  submitted updated_at deep_scan_config_json
+`);
+
+function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
+  const management = iterateRows(
+    database.prepare(
+      `
+    SELECT json_quote(t.updated_at) AS time FROM finding_triage t
+    JOIN finding_occurrences o ON o.id=t.occurrence_id WHERE o.scan_id=?
+    UNION
+    SELECT json_quote(r.updated_at) FROM finding_remediation_attempts r
+    JOIN finding_occurrences o ON o.id=r.occurrence_id WHERE o.scan_id=?
+  `,
+    ),
+    [scanId, scanId],
+  );
+  let latest = times.reduce(latestActivity, "");
+  for (const row of management)
+    latest = latestActivity(latest, JSON.parse(String(row.time)));
+  return latest;
+}
+
+export function validationSelection(snapshot: unknown) {
+  if (!isRecord(snapshot) || !isRecord(snapshot.validation)) return {};
+  const validation = snapshot.validation;
+  if (!("provider" in validation)) return {};
+  const config = isRecord(validation.continuum) ? validation.continuum : {};
+  const details = config.include_local_validation ? "include" : "omit";
+  return {
+    validationProvider: validation.provider,
+    validationNotice: `After sealing, send reported findings to AWS Continuum environment ${config.environment_id ?? "None"} (${config.aws_region ?? "AWS CLI Region"}). Submissions ${details} the local validation method and summary.`,
+  };
+}
+
+export function workspaceState(database: DatabaseSync, workspaceId: string) {
+  const row = database
+    .prepare(`SELECT ${workspaceColumns} FROM workspaces WHERE id=?`)
+    .get(workspaceId);
+  if (!row)
+    throw new Error(
+      "Codex Security workspace not found. Reopen it to continue.",
+    );
+  const workspace = parseJson(String(row.data)) as Row;
+  const snapshot =
+    workspace.deep_scan_config_json === null
+      ? null
+      : parseJson(String(workspace.deep_scan_config_json));
+  return {
+    id: workspace.id,
+    diffTarget: storedDiffTarget(workspace),
+    mode: workspace.default_mode,
+    scope: workspace.default_scope,
+    setup: { submitted: Boolean(workspace.submitted) },
+    setupValidation: { error: null, valid: Boolean(workspace.submitted) },
+    targetPath: workspace.target_path,
+    targetSummary: workspace.target_summary,
+    targetTitle: workspace.target_title,
+    updatedAt: workspace.updated_at,
+    userContext: workspace.user_context,
+    ...(snapshot && workspace.default_mode === "deep"
+      ? { deepScanConfig: snapshot }
+      : {}),
+    ...validationSelection(snapshot),
+  };
+}
+
+export const scanContextRequest = z.strictObject({
+  scanId: z.string(),
+  occurrenceId: z.string().optional(),
+  includeCoverageDetails: z.boolean().optional(),
+  checkTarget: z.literal(true).optional(),
+  modelThreadId: z.string().optional(),
+  contextClaimToken: z.string().optional(),
+});
+
+// Capture the database snapshot synchronously. Only the optional artifact
+// reads run after the transaction closes.
+export function scanResult(
+  database: DatabaseSync,
+  scanId: string,
+  occurrenceId?: string,
+  includeCoverageDetails?: boolean,
+) {
+  const row = database
+    .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
+    .get(scanId);
+  if (!row) throw new Error("Codex Security scan not found.");
+  const scan = parseJson(String(row.data)) as Row;
+  const findings = scanFindings(database, scanId, occurrenceId);
+  if (!findings) return;
+  const lifecycle = database
+    .prepare("SELECT snapshot FROM scan_lifecycles WHERE scan_id=?")
+    .get(scanId);
+  if (!lifecycle) return;
+  const { progress, reviewUpdatedAt } = scanProgressResult(database, scanId);
+  const latest = updatedAt(
+    database,
+    scanId,
+    String(scan.updated_at),
+    String(progress.updatedAt),
+    reviewUpdatedAt,
+  );
+
+  const recipe = scanRecipe(scan);
+  const contract = scanContract(scan, recipe);
+  const result = {
+    canceledAt: scan.canceled_at,
+    logCompletedAt: scan.log_completed_at,
+    ...storedCost(scan.cost_json),
+    contract,
+    continuationThreadId: scan.continuation_thread_id,
+    ...scanThreadFields(database, scanId),
+    failureMessage: scan.failure_message,
+    lifecycle: parseJson(String(lifecycle.snapshot)),
+    ...findings,
+    sealManifestDigest: scan.seal_manifest_digest,
+    handoffClaimedAt: scan.handoff_claimed_at,
+    handoffClaimToken: scan.handoff_claim_token,
+    handoffStatus: scan.handoff_status,
+    ...(scan.include_dependencies ? { includeDependencies: true } : {}),
+    mode: scan.mode,
+    model: scan.model,
+    diffTarget: contract.diffTarget,
+    name: scan.name,
+    progress,
+    reasoningEffort: scan.reasoning_effort,
+    scanDir: scan.scan_dir,
+    scanId,
+    scope: scan.scope,
+    targetPath: scan.target_path,
+    targetRevision: scan.target_revision,
+    targetSummary: scan.target_summary,
+    updatedAt: latest,
+    userContext: scan.user_context,
+    warnings: parseJson(String(scan.completion_warnings_json)),
+  };
+  const loadFiles = scanFiles(database, scan, includeCoverageDetails);
+  const load = async () => {
+    const { coverage, reviewerFeedbackPath, ...artifacts } = await loadFiles();
+    return {
+      results: { ...result, ...artifacts },
+      coverage,
+      reviewerFeedbackPath,
+    };
+  };
+  return { scan, recipe, load };
+}
+
+export async function getScan(
+  path: string,
+  request: z.infer<typeof scanContextRequest>,
+) {
+  requireScanHistory(path, request.scanId);
+  const render = await readHistory(
+    path,
+    (database) => {
+      const id = resolveScanId(database, request.scanId);
+      authorizeContext(database, id, request);
+      const load = scanContext(
+        database,
+        id,
+        request.occurrenceId,
+        request.includeCoverageDetails ?? false,
+      );
+      if (!request.checkTarget || !load) return load;
+      const check = prepareTargetCheck(database, id);
+      return async () => {
+        if (!(await check?.()))
+          throw new Error(
+            "Could not verify the saved scan target. Run a new scan before validating its findings.",
+          );
+        return load();
+      };
+    },
+    async (db) => {
+      // Missing optional details must not hide the indexed history. Authorization
+      // errors still propagate before any repair and again on the snapshot.
+      await backfillLegacyDetails(db, request.scanId, {
+        authorize: (id) => authorizeContext(db, id, request),
+        checkTarget: request.checkTarget,
+      });
+    },
+  );
+  if (typeof render !== "function")
+    throw new Error("Could not load the registered scan and its workspace.");
+  return render();
+}
+
+// Plain get-scan asks for verified coverage and the live investigation policy.
+// Actions return the same scan and workspace, without those additional fields.
+export function scanContext(
+  database: DatabaseSync,
+  scanId: string,
+  occurrenceId?: string,
+  includeCoverageDetails?: boolean,
+) {
+  const saved = scanResult(
+    database,
+    scanId,
+    occurrenceId,
+    includeCoverageDetails,
+  );
+  if (!saved) return;
+  const others = otherRunningDeepScans(database, scanId);
+  const workspace = workspaceState(database, String(saved.scan.workspace_id));
+  const { scan, recipe, load } = saved;
+  return async () => {
+    const { results, coverage, reviewerFeedbackPath } = await load();
+    const filesTotal = results.progress.coverage.filesTotal;
+    const context = {
+      otherRunningDeepScans: others,
+      ...(reviewerFeedbackPath ? { reviewerFeedbackPath } : {}),
+      ...(includeCoverageDetails !== undefined &&
+      results.progress.status === "running" &&
+      scan.investigation_policy !== null
+        ? { investigationPolicy: scan.investigation_policy }
+        : {}),
+      ...(recipe ? { recipe, parentScanId: scan.parent_scan_id } : {}),
+      scan: {
+        ...results,
+        ...(coverage === undefined ? {} : { coverage }),
+        ...(includeCoverageDetails &&
+        scan.status === "complete" &&
+        filesTotal !== null
+          ? {
+              sourceFileCountEstimated:
+                String(scan.completed_scope_file_count) !== String(filesTotal),
+            }
+          : {}),
+      },
+      workspace: {
+        ...workspace,
+        userContext: results.userContext,
+        results:
+          results.findings.length > scanFindingLimit
+            ? {
+                ...results,
+                findings: results.findings.slice(0, scanFindingLimit),
+                findingsTruncated: true,
+              }
+            : results,
+      },
+    };
+    requireFiniteNumbers(context);
+    return context;
+  };
+}

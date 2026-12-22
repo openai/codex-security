@@ -3,80 +3,110 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
+import { readScanBudgetUsage, type ScanUsageMeasurement } from "../src/cost.js";
 import {
-  readScanBudgetUsage,
-  ScanCostTracker,
-  type ScanUsageMeasurement,
-} from "../src/cost.js";
-import { ScanCostLimitExceededError } from "../src/errors.js";
+  ScanCostLimitExceededError,
+  ScanInterruptedError,
+} from "../src/errors.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import {
   codexFactory,
   completedCodex,
-  completedEvents,
-  runEvents,
+  completedTurn,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import {
-  BUDGET_TEST_CONFIG,
   measuredScanUsage,
   mockWorkbench,
   TestClient,
 } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { completedUsageFixture } from "./support/completed-usage.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   basicUsage,
   legacyUsageRecord,
   appendRecord,
-  ownedPythonUsage,
+  ownedPluginUsage,
   ownedSdkUsage,
   writeSession,
 } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
+
+test("a completed scan receipt enforces the cap when the index lags", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const state = join(root, "state");
+  const codexHome = join(state, "codex-home");
+  const scanDir = await copyCompletedScan(root);
+  await mkdir(repository);
+  await mkdir(codexHome, { recursive: true });
+  await using client = TestClient.withDependencies({
+    ...scanRuntimeDependencies(codexHome, scanDir),
+    environment: { CODEX_SECURITY_STATE_DIR: state },
+    createCodex: codexFactory(async () => ({
+      events: (async function* (): AsyncGenerator<ThreadEvent> {
+        yield { type: "thread.started", thread_id: "scan-thread" };
+        yield completedTurn(basicUsage(50_380, 0));
+      })(),
+    })),
+    runWorkbench: async (_options, args, input) =>
+      args[0] === "read-scan-usage"
+        ? measuredScanUsage(320, 0, 0)
+        : mockWorkbench(args, input),
+  });
+  await expect(
+    client.run(repository, { maxCostUsd: 0.05 }),
+  ).rejects.toMatchObject({
+    name: ScanCostLimitExceededError.name,
+    cost: { estimatedUsd: 0.2519 },
+  });
+});
 
 test.each([
-  [false, null],
-  [true, null],
-  [false, undefined],
-  [true, undefined],
-] as const)(
-  "preserves finalizer results (workbenchValidated=%p, result=%p)",
-  async (workbenchValidated, finalizedUsage) => {
-    const scanDir = await copyCompletedScan(await temporaryDirectory());
-    const codexHome = await temporaryDirectory();
-    await writeSession(
-      codexHome,
-      "worker-thread",
-      {},
-      {
-        parent: "thread-1",
-      },
-    );
-    const tracker = new ScanCostTracker({
-      codexHome,
-      model: "gpt-5.6-sol",
+  { saved: false, preassigned: false },
+  { saved: true, preassigned: false },
+  { saved: false, preassigned: true },
+  { saved: true, preassigned: true },
+  { saved: true, preassigned: false, nullUsage: true },
+  { saved: true, preassigned: true, nullUsage: true },
+])(
+  "keeps scan usage when the stream fails after completion %p",
+  async ({ saved, preassigned, nullUsage }) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const codexHome = join(root, "home");
+    const scanDir = join(root, "scan");
+    await mkdir(codexHome);
+    await mkdir(repository);
+    await mkdir(scanDir, { mode: 0o700 });
+    const usage = basicUsage(100, 5);
+    if (saved) await writeSession(codexHome, "scan-thread", usage);
+    const observed: Readonly<ScanUsageMeasurement>[] = [];
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      createCodex: codexFactory(
+        async () => ({
+          events: (async function* (): AsyncGenerator<ThreadEvent> {
+            if (!preassigned)
+              yield { type: "thread.started", thread_id: "scan-thread" };
+            const completed = completedTurn(usage);
+            if (nullUsage) Reflect.set(completed, "usage", null);
+            yield completed;
+            throw new Error("Synthetic late stream failure");
+          })(),
+        }),
+        preassigned ? "scan-thread" : null,
+      ),
     });
-    const result = await runEvents(scanDir, completedEvents(), {
-      workbenchValidated,
-      onThreadStarted: (threadId) => tracker.start(threadId),
-      onFinalize: async (usage) => {
-        const snapshot = await tracker.stop(usage);
-        return finalizedUsage === null ? snapshot.usage : undefined;
-      },
-    });
-
-    expect(result.toJSON()).toMatchObject({
-      cost:
-        finalizedUsage === null ? null : { inputTokens: 10, outputTokens: 3 },
-      turn: {
-        usage:
-          finalizedUsage === null
-            ? null
-            : { input_tokens: 10, output_tokens: 3 },
-        status: "completed",
-      },
+    await expect(
+      client.run(repository, {
+        onMeasurement: (value) => observed.push(value),
+      }),
+    ).rejects.toThrow("Synthetic late stream failure");
+    expect(observed.at(-1)).toMatchObject({
+      coverage: "complete",
+      usage: { input_tokens: 100, output_tokens: 5 },
     });
   },
 );
@@ -107,8 +137,8 @@ test.each([false, true])(
     const limitSaved = Promise.withResolvers<void>();
     const costs = mock();
     const usages = mock();
-    const approaching = mock(() => 0.008);
-    const client = new TestClient(BUDGET_TEST_CONFIG, {
+    const approaching = mock(() => 0.01);
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input) => {
         if (args[0] === "read-scan-usage") {
@@ -142,25 +172,22 @@ test.each([false, true])(
         }),
       ),
     });
-    try {
-      await expect(
-        client.run(repository, {
-          maxCostUsd: 0.004,
-          onCost: costs,
-          onUsage: usages,
-          ...(raiseLimit ? { onBudgetApproaching: approaching } : {}),
-        }),
-      ).rejects.toMatchObject({
-        name: ScanCostLimitExceededError.name,
-        maxCostUsd: raiseLimit ? 0.008 : 0.004,
-        cost: { inputTokens: 3_000, estimatedUsd: 0.012 },
-      });
-      expect(costs).not.toHaveBeenCalled();
-      expect(usages).not.toHaveBeenCalled();
-      expect(approaching).toHaveBeenCalledTimes(raiseLimit ? 1 : 0);
-    } finally {
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        maxCostUsd: 0.005,
+        onCost: costs,
+        onUsage: usages,
+        ...(raiseLimit ? { onBudgetApproaching: approaching } : {}),
+      }),
+    ).rejects.toMatchObject({
+      name: ScanCostLimitExceededError.name,
+      message: expect.stringContaining("partial, total unknown"),
+      maxCostUsd: raiseLimit ? 0.01 : 0.005,
+      cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
+    });
+    expect(costs).not.toHaveBeenCalled();
+    expect(usages).not.toHaveBeenCalled();
+    expect(approaching).toHaveBeenCalledTimes(raiseLimit ? 1 : 0);
   },
 );
 
@@ -177,16 +204,16 @@ test.each([false, true])(
     const observed: Readonly<ScanUsageMeasurement>[] = [];
     const observerErrors = mock();
     const observerFailure = new Error("Synthetic measurement observer failure");
-    const saved: readonly string[][] = [];
+    const saved: string[][] = [];
     const controller = new AbortController();
     const complete = Promise.withResolvers<void>();
-    const client = new TestClient(
+    await using client = new TestClient(
       { codexOverrides: { model: "synthetic-unpriced-model" } },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input) => {
           if (args[0] === "fail-scan" || args[0] === "cancel-scan") {
-            (saved as string[][]).push([...args]);
+            saved.push([...args]);
           }
           return mockWorkbench(args, input);
         },
@@ -206,54 +233,45 @@ test.each([false, true])(
         })),
       },
     );
-    try {
-      await expect(
-        client.run(repository, {
-          signal: controller.signal,
-          onMeasurement: (measurement) => {
-            observed.push(measurement);
-            if (measurement.coverage === "complete") complete.resolve();
-            throw observerFailure;
-          },
-          onObserverError: observerErrors,
-        }),
-      ).rejects.toThrow();
-      expect(observed.map((value) => value.coverage)).toEqual([
-        "complete",
-        "partial",
-      ]);
-      expect(observerErrors).toHaveBeenCalledTimes(2);
-      expect(observerErrors).toHaveBeenNthCalledWith(
-        1,
-        "onMeasurement",
-        observerFailure,
-      );
-      expect(observerErrors).toHaveBeenNthCalledWith(
-        2,
-        "onMeasurement",
-        observerFailure,
-      );
-      expect(observed.at(-1)).toMatchObject({
-        cost: null,
-        usage: { input_tokens: 100, output_tokens: 5 },
-        missingThreadCount: 1,
-      });
-      expect(saved).toHaveLength(1);
-      expect(saved[0]![0]).toBe(cancel ? "cancel-scan" : "fail-scan");
-      const args = saved[0]!;
-      const receipt = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
-      expect(receipt).toMatchObject({
-        usage: {
-          source: "codex_runtime",
-          coverage: "partial",
-          inputTokens: 100,
-          outputTokens: 5,
+    await expect(
+      client.run(repository, {
+        signal: controller.signal,
+        onMeasurement: (measurement) => {
+          observed.push(measurement);
+          if (measurement.coverage === "complete") complete.resolve();
+          throw observerFailure;
         },
-      });
-      expect(receipt.cost).toBeUndefined();
-    } finally {
-      await client.close();
-    }
+        onObserverError: observerErrors,
+      }),
+    ).rejects.toThrow(
+      cancel ? ScanInterruptedError : "Synthetic execution failure",
+    );
+    expect(observed.map((value) => value.coverage)).toEqual([
+      "complete",
+      "partial",
+    ]);
+    expect(observerErrors.mock.calls).toEqual([
+      ["onMeasurement", observerFailure],
+      ["onMeasurement", observerFailure],
+    ]);
+    expect(observed.at(-1)).toMatchObject({
+      cost: null,
+      usage: { input_tokens: 100, output_tokens: 5 },
+      missingThreadCount: 1,
+    });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]![0]).toBe(cancel ? "cancel-scan" : "fail-scan");
+    const args = saved[0]!;
+    const receipt = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
+    expect(receipt).toMatchObject({
+      usage: {
+        source: "codex_runtime",
+        coverage: "partial",
+        inputTokens: 100,
+        outputTokens: 5,
+      },
+    });
+    expect(receipt.cost).toBeUndefined();
   },
 );
 
@@ -267,7 +285,7 @@ test.each([false, true])(
     await mkdir(repository);
     await writeSession(codexHome, "worker", {}, { parent: "thread-1" });
     const commands: string[] = [];
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       createCodex: completedCodex(root),
       runWorkbench: async (_options, args, input) => {
@@ -285,32 +303,33 @@ test.each([false, true])(
         return mockWorkbench(args, input);
       },
     });
-    try {
-      // The completed parent supplies a receipt; its worker supplies none.
-      const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
-      if (budgeted) {
-        await expect(run).rejects.toThrow(/cost limit|usage/i);
-        expect(commands).not.toContain("prepare-scan-completion");
-        expect(commands).toContain("fail-scan");
-      } else {
-        expect((await run).cost).toBeNull();
-      }
-      expect(commands.includes("complete-scan")).toBe(!budgeted);
-    } finally {
-      await client.close();
+    // The completed parent supplies a receipt; its worker supplies none.
+    const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
+    if (budgeted) {
+      await expect(run).rejects.toThrow(/cost limit|usage/i);
+      expect(commands).not.toContain("prepare-scan-completion");
+      expect(commands).toContain("fail-scan");
+    } else {
+      expect((await run).toJSON()).toMatchObject({
+        cost: null,
+        turn: { status: "completed", usage: null },
+      });
     }
+    expect(commands.includes("complete-scan")).toBe(!budgeted);
   },
 );
 
 test("a direct scan needs measured workers in addition to its control thread", async () => {
   let workerCount = 0;
   const workbench = async () => ({
-    ...ownedPythonUsage,
+    ...ownedPluginUsage,
     coverage: "complete",
     byRole: { workers: { threadCount: workerCount } },
   });
   const read = () =>
     readScanBudgetUsage(workbench, "scan", "controller", undefined, true);
+  expect((await read()).complete).toBe(false);
+  workerCount = 0.5;
   expect((await read()).complete).toBe(false);
   workerCount = 1;
   expect(await read()).toEqual({
@@ -340,14 +359,133 @@ test("a worker-shaped directory alone cannot exhaust a scan budget", async () =>
     ),
     timestamp: "2026-07-26T10:00:01Z",
   });
-  const client = TestClient.withDependencies({
+  await using client = TestClient.withDependencies({
     ...scanRuntimeDependencies(codexHome, scanDir),
     createCodex: completedCodex(root),
   });
-  try {
-    const result = await client.run(repository, { maxCostUsd: 1 });
-    expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
-  } finally {
-    await client.close();
-  }
+  const result = await client.run(repository, { maxCostUsd: 1 });
+  expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
 });
+
+const completionUsage = {
+  input_tokens: 100,
+  cached_input_tokens: 20,
+  cache_write_input_tokens: 7,
+  output_tokens: 10,
+  reasoning_output_tokens: 3,
+};
+const validationResult = {
+  disposition: "reportable",
+  report: "Synthetic assessment.",
+};
+const patchResult = {
+  status: "no_change",
+  changedFiles: [],
+  verificationReport: "Already safe.",
+  reason: null,
+};
+
+test.each([100, 0])(
+  "patch observers cannot change cache-write estimates with %i input tokens",
+  async (input) => {
+    const fixture = await completedUsageFixture(
+      await temporaryDirectory(),
+      "patch",
+      "valid result",
+      JSON.stringify(patchResult),
+      basicUsage(input, 0),
+    );
+    await using client = fixture.client;
+    let minimum: number | undefined;
+    const { cost } = await client.patch({
+      ...fixture.request,
+      onMeasurement({ cost }) {
+        if (cost?.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
+      },
+      onCost({ estimatedUsdRange }) {
+        minimum = estimatedUsdRange?.min;
+        if (estimatedUsdRange) estimatedUsdRange.min = -2;
+      },
+    });
+    const { measurement } = await fixture.readTerminalEvent();
+    expect(minimum).toBe(cost?.estimatedUsd);
+    expect(cost?.estimatedUsdRange?.min).toBe(minimum);
+    expect(measurement?.cost).toEqual(cost);
+    expect(measurement?.usage?.total_tokens).toBe(input);
+    expect(
+      measurement?.usage?.cache_write_input_tokens_reported === false,
+    ).toBe(input > 0);
+    expect(cost?.estimatedUsdRange?.max).toBe(input ? 0.0005 : 0);
+  },
+);
+
+for (const operation of ["patch", "validation"] as const) {
+  test.each([
+    ["valid result", "completed", true],
+    ["invalid JSON", "failed", true],
+    ["invalid schema", "failed", true],
+    ["canceled on completion", "canceled", true],
+    ["canceled after completion", "canceled", true],
+    ["nonzero exit before completion", "failed", false],
+    ["nonzero exit after completion", "failed", true],
+    ["absent usage", "completed", false],
+    ["null usage", "completed", false],
+  ] as const)(
+    `preserves SDK ${operation} usage with %s`,
+    async (ending, outcome, measured) => {
+      const result = operation === "patch" ? patchResult : validationResult;
+      let response = JSON.stringify(result);
+      if (ending === "invalid JSON") response = "not JSON";
+      if (ending === "invalid schema")
+        response = JSON.stringify(
+          operation === "patch"
+            ? { ...patchResult, verificationReport: " " }
+            : { ...validationResult, disposition: "invalid" },
+        );
+      const fixture = await completedUsageFixture(
+        await temporaryDirectory(),
+        operation,
+        ending,
+        response,
+        ending === "null usage" ? null : completionUsage,
+      );
+      await using client = fixture.client;
+      const onMeasurement = mock();
+      const pending =
+        operation === "patch"
+          ? client.patch({ ...fixture.request, onMeasurement })
+          : client.validate(fixture.request);
+      // Terra charges $2 / $0.20 / $2.50 / $12 per million for fresh / read / write / output tokens.
+      const cost = measured
+        ? { model: "gpt-5.6-terra", estimatedUsd: 0.0002875 }
+        : null;
+      if (outcome === "completed") {
+        expect(await pending).toMatchObject({
+          threadId: `${operation}-usage-thread`,
+          ...(operation === "patch"
+            ? { status: "no_change", cost }
+            : validationResult),
+        });
+      } else if (outcome === "canceled") {
+        await expect(pending).rejects.toBeInstanceOf(ScanInterruptedError);
+      } else {
+        const error =
+          ending === "invalid JSON" || ending === "invalid schema"
+            ? `Finding ${operation} returned an invalid result.`
+            : `Codex Exec exited with code 17: Synthetic ${operation} child exit diagnostic.`;
+        await expect(pending).rejects.toThrow(error);
+      }
+      const terminal = await fixture.readTerminalEvent();
+      expect(terminal).toMatchObject({
+        outcome,
+        measurement: {
+          usage: measured ? { ...completionUsage, total_tokens: 110 } : null,
+          coverage: measured ? "complete" : "unavailable",
+          cost,
+        },
+      });
+      if (operation === "patch")
+        expect(onMeasurement).toHaveBeenLastCalledWith(terminal.measurement);
+    },
+  );
+}

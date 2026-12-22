@@ -3,14 +3,14 @@ description: Install the pinned package manager and Node.js runtime for reposito
 inputs:
   node-version:
     description: Node.js version for repository tools.
-    default: "22.13.0"
+    default: "22.22.2"
   cache-dependency-path:
     description: Lockfiles used for the pnpm store cache.
     default: "sdk/typescript/pnpm-lock.yaml"
   architecture:
     description: Node.js architecture; empty selects the runner architecture.
   compile:
-    description: Install the plugin dependencies and compile the native and CI tools.
+    description: Install the plugin dependencies and compile the CI tools.
 runs:
   using: composite
   steps:
@@ -20,8 +20,10 @@ runs:
         package_json_file: package.json
     # setup-node saves its cache only after a successful job.
     - name: Set up Node.js and pnpm cache
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
+        # Fetch the public Node manifest without spending the repository's API quota.
+        token: ""
         node-version: ${{ inputs.node-version }}
         architecture: ${{ inputs.architecture }}
         cache: pnpm

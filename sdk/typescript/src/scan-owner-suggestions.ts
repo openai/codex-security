@@ -1,7 +1,6 @@
 import { join, relative, sep } from "node:path";
 import type { ScanResult } from "./result.js";
 import type { ScanArtifactRestorer } from "./runtime.js";
-import type { ReadOnlyCodexOptions } from "./scan-comparison.js";
 import {
   enclosingGitWorktreeRoot,
   normalizeRepository,
@@ -9,7 +8,7 @@ import {
 } from "./targets.js";
 import {
   suggestOwnersFromScan,
-  type SuggestOwnersOptions,
+  type ScanOwnerOptions,
 } from "./suggest-owners.js";
 
 export const OWNER_SUGGESTIONS_ARTIFACT = "owner-suggestions.json";
@@ -19,13 +18,14 @@ export async function writeScanOwnerSuggestions(
   repository: string,
   result: ScanResult,
   writer: ScanArtifactRestorer,
-  options: SuggestOwnersOptions & Pick<ReadOnlyCodexOptions, "auth">,
-  _surface: "sdk" | "cli" = "sdk",
+  options: ScanOwnerOptions,
 ): Promise<string> {
-  const target = result.manifest.scan.target;
-  const revision = target.revision ?? target.headRevision;
+  const { target, status } = result.manifest.scan;
+  const revision =
+    target.kind === "git_diff" ? target.headRevision : target.revision;
   if (
-    result.manifest.scan.status !== "completed" ||
+    status !== "completed" ||
+    result.mode === "working_tree" ||
     !revision ||
     !["git_revision", "git_diff"].includes(target.kind)
   )

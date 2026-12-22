@@ -39,6 +39,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       integrity: ${{ steps.artifact.outputs.integrity }}
       combined-approval: ${{ steps.artifact.outputs.combined-approval }}
+      paired: ${{ steps.artifact.outputs.paired }}
       has-action: ${{ steps.action.outputs.present }}
       has-container: ${{ steps.container.outputs.present }}
       has-wolfi: ${{ steps.container.outputs.wolfi }}
@@ -73,43 +74,9 @@ jobs:
             exit 1
           fi
 
-          if ! tag_ref="$(
-            gh api \
-              "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" \
-              --jq '[.object.type, .object.sha] | @tsv'
-          )"; then
+          resolver=.github/actions/revalidate-release-tag/resolve-release-tag.cjs
+          if ! release_sha="$(node "$resolver" "$release_tag")"; then
             echo "GitHub releases require an existing stable npm-vX.Y.Z tag." >&2
-            exit 1
-          fi
-
-          IFS=$'\t' read -r tag_type tag_object <<< "$tag_ref"
-          if [[ ! "$tag_object" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "GitHub releases require a valid Git tag object." >&2
-            exit 1
-          fi
-
-          case "$tag_type" in
-            commit)
-              release_sha="$tag_object"
-              ;;
-            tag)
-              if ! release_sha="$(
-                gh api \
-                  "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" \
-                  --jq 'if .object.type == "commit" then .object.sha else empty end'
-              )"; then
-                echo "GitHub releases require a tag pointing to a commit." >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "GitHub releases require a tag pointing to a commit." >&2
-              exit 1
-              ;;
-          esac
-
-          if [[ ! "$release_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "GitHub releases require a tag pointing to a commit." >&2
             exit 1
           fi
 
@@ -264,17 +231,14 @@ jobs:
               --include-attestations
           )"
 
-          if verified_provenance="$(
+          verified_provenance="$(
             printf '%s\n' "$signature_report" |
               node sdk/typescript/scripts/release-automation.mjs \
-                verify-provenance \
-                "$archive" \
-                "$RELEASE_VERSION" \
-                "$RELEASE_SHA" \
-                "$GITHUB_REPOSITORY" \
-                "$RELEASE_RUN_ID"
-          )"; then
-            verified_run_id="$RELEASE_RUN_ID"
+                verify-recovered-provenance "$archive" "$RELEASE_VERSION" "$RELEASE_SHA" "$GITHUB_REPOSITORY"
+          )"
+          verified_run_id="$(jq -er '.runId' <<< "$verified_provenance")"
+
+          if [[ "$verified_run_id" == "$RELEASE_RUN_ID" ]]; then
             printf '%s\n' "$verified_provenance"
             echo "Verified npm provenance for the resolved release run."
           else
@@ -288,29 +252,9 @@ jobs:
               exit 1
             fi
 
-            verified_provenance="$(
-              printf '%s\n' "$signature_report" |
-                node sdk/typescript/scripts/release-automation.mjs \
-                  verify-recovered-provenance \
-                  "$archive" \
-                  "$RELEASE_VERSION" \
-                  "$RELEASE_SHA" \
-                  "$GITHUB_REPOSITORY"
-            )"
-            original_run_id="$(
-              printf '%s\n' "$verified_provenance" |
-                node --input-type=module --eval '
-                  import { readFileSync } from "node:fs";
-                  const provenance = JSON.parse(readFileSync(0, "utf8"));
-                  if (!/^[1-9][0-9]*$/.test(provenance.runId)) {
-                    throw new Error("The signing run must be a valid workflow run.");
-                  }
-                  process.stdout.write(provenance.runId);
-                '
-            )"
             original_run_fields="$(
               gh api \
-                "repos/$GITHUB_REPOSITORY/actions/runs/$original_run_id" \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$verified_run_id" \
                 --jq '[.path, .status, .head_sha, .head_branch] | @tsv'
             )"
             IFS=$'\t' read -r original_path original_status original_sha original_tag <<< "$original_run_fields"
@@ -322,7 +266,6 @@ jobs:
               exit 1
             fi
 
-            verified_run_id="$original_run_id"
             printf '%s\n' "$verified_provenance"
             echo "Verified protected recovery provenance from its original signing run."
           fi
@@ -339,14 +282,23 @@ jobs:
 
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
           printf 'integrity=%s\n' "$(jq -r '."dist.integrity" // .dist.integrity' <<< "$metadata")" >> "$GITHUB_OUTPUT"
-          # Only the attempt identified by signed npm provenance can authorize
-          # images. If its job record is unavailable, request container review.
+          # Use the signing attempt even when a retry or backfill runs with different settings.
           signing_attempt=$(jq -er '.runAttempt' <<< "$verified_provenance")
           if combined_publisher="$(
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$verified_run_id/attempts/$signing_attempt/jobs?per_page=100" --paginate \
-              --jq '.jobs[] | select(.name == "Publish npm and container images") | .conclusion'
-          )" && [[ "$combined_publisher" == success ]]; then
-            echo 'combined-approval=true' >> "$GITHUB_OUTPUT"
+              --jq '.jobs[] | select(.name == "Publish npm and container images") |
+                {approved: (.conclusion == "success"),
+                 paired: any(.steps[]; .name == "Verify Daybreak publication and provenance" and .conclusion == "success")}'
+          )" && [[ -n "$combined_publisher" ]]; then
+            if [[ "$(jq -r .approved <<< "$combined_publisher")" == true ]]; then
+              echo 'combined-approval=true' >> "$GITHUB_OUTPUT"
+            fi
+            if [[ "$(jq -r .paired <<< "$combined_publisher")" == true ]]; then
+              echo 'paired=true' >> "$GITHUB_OUTPUT"
+            fi
+          elif git cat-file -e "$RELEASE_SHA:sdk/typescript/daybreak/README.md" 2>/dev/null; then
+            echo "Cannot determine which npm packages shipped. Retry when the signing job is available." >&2
+            exit 1
           fi
 
       - name: Detect Action release source
@@ -365,7 +317,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           # Coordinated container publication starts at 0.5.0. Earlier releases
-          # use older container/native build contracts and retain npm/Action recovery.
+          # use older container build contracts and retain npm/Action recovery.
           if [[ "$RELEASE_VERSION" =~ ^0\.[0-4]\. ]]; then
             exit 0
           fi
@@ -375,9 +327,9 @@ jobs:
             echo 'wolfi=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Save the verified scanner archive for both container builds
+      - name: Save the verified scanner archive for container builds
         id: container-tarball
-        if: steps.container.outputs.wolfi == 'true'
+        if: steps.container.outputs.present == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-scanner-tarball-${{ github.run_attempt }}
@@ -390,6 +342,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_ACTION: ${{ steps.action.outputs.present }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
@@ -415,10 +368,12 @@ jobs:
     uses: ./.github/workflows/published-install-smoke.yml
     with:
       version: ${{ needs.release.outputs.version }}
+      paired: ${{ needs.release.outputs.paired == 'true' }}
       # Use current checks when recovering releases that predate exact-version smoke.
       ref: ${{ github.sha }}
 
   action-verify:
+    cache-mode: none
     name: verify matching Action
     needs: [release, installed]
     if: needs.release.outputs.has-action == 'true'
@@ -428,6 +383,8 @@ jobs:
       contents: read
     outputs:
       runtime-lock-artifact: ${{ steps.runtime-lock.outputs.artifact-id }}
+      distribution-digest: ${{ steps.distribution-identity.outputs.digest }}
+      verified-attempt: ${{ steps.distribution-identity.outputs.attempt }}
     env:
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
@@ -453,16 +410,15 @@ jobs:
 
       - &action-setup-node
         name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
 
       - name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
         with:
           mode: firewall-free
-          firewall-version: "1.15.4"
 
       - name: Set up the Ubuntu sandbox
         run: bash automation/github-action/scripts/setup-ubuntu-sandbox.sh
@@ -531,23 +487,35 @@ jobs:
         id: runtime-lock
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: action-runtime-lock
+          name: action-runtime-lock-${{ github.run_attempt }}
           path: release-source/github-action/runtime/package-lock.json
           if-no-files-found: error
           retention-days: 7
 
-  action:
-    name: publish matching Action
+      - name: Record verified Action distribution digest
+        id: distribution-identity
+        run: |
+          digest="$(node automation/github-action/scripts/promote.mjs record \
+            "$GITHUB_WORKSPACE/release-source/github-action")"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  action-rebuild:
+    cache-mode: none
+    name: independently rebuild matching Action
     needs: [release, action-verify]
     if: needs.release.outputs.has-action == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      distribution-artifact: ${{ steps.rebuilt-distribution.outputs.artifact-id }}
     env:
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
       CLI_INTEGRITY: ${{ needs.release.outputs.integrity }}
+      VERIFIED_RUN_ATTEMPT: ${{ needs.action-verify.outputs.verified-attempt }}
 
     steps:
       - *action-checkout-automation
@@ -555,21 +523,33 @@ jobs:
       - *action-setup-node
       - *action-reuse-distribution
 
+      - name: Require the verified runtime lock artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.action-verify.outputs.runtime-lock-artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+
       - name: Download verified CLI runtime lock
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.action-verify.outputs.runtime-lock-artifact }}
           path: ${{ runner.temp }}/action-runtime-lock
           merge-multiple: true
+          digest-mismatch: error
 
       - name: Stage verified CLI runtime lock
+        env:
+          EXISTING: ${{ steps.distribution.outputs.existing }}
         run: |
-          node automation/github-action/scripts/release.mjs stage \
-            "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" \
-            "$RUNNER_TEMP/action-runtime-lock/package-lock.json" \
-            "$GITHUB_WORKSPACE/release-source/github-action"
+          action="$GITHUB_WORKSPACE/release-source/github-action"
+          lock="$RUNNER_TEMP/action-runtime-lock/package-lock.json"
+          if [[ "$EXISTING" == true ]]; then
+            # Keep the exact manifest and lock bytes covered by the verifier's digest.
+            cmp "$lock" "$action/runtime/package-lock.json"
+          else
+            node automation/github-action/scripts/release.mjs stage \
+              "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" "$lock" "$action"
+          fi
 
-      # Rebuild from reviewed source in a fresh job; never run the CLI here.
       - name: Install Action build dependencies
         working-directory: release-source/github-action
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -583,20 +563,89 @@ jobs:
         working-directory: release-source/github-action
         run: npm run check-dist
 
+      - name: Package independently rebuilt Action distribution
+        run: |
+          node automation/github-action/scripts/promote.mjs record \
+            "$GITHUB_WORKSPACE/release-source/github-action" "$RUNNER_TEMP/action-distribution-$GITHUB_RUN_ATTEMPT.json"
+
+      - name: Save independently rebuilt Action distribution
+        id: rebuilt-distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/action-distribution-${{ github.run_attempt }}.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  action:
+    cache-mode: none
+    name: publish matching Action
+    needs: [release, action-verify, action-rebuild]
+    if: needs.release.outputs.has-action == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_SHA: ${{ needs.release.outputs.sha }}
+      CLI_INTEGRITY: ${{ needs.release.outputs.integrity }}
+      VERIFIED_RUN_ATTEMPT: ${{ needs.action-verify.outputs.verified-attempt }}
+      VERIFIED_DIGEST: ${{ needs.action-verify.outputs.distribution-digest }}
+
+    steps:
+      - *action-checkout-automation
+      - *action-checkout-source
+      - *action-setup-node
+      - *action-reuse-distribution
+
+      - name: Require the exact Action handoff artifact and digest
+        env:
+          REBUILT_ARTIFACT_ID: ${{ needs.action-rebuild.outputs.distribution-artifact }}
+        run: |
+          [[ "$REBUILT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ &&
+             "$VERIFIED_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+
+      - name: Download independently rebuilt Action distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.action-rebuild.outputs.distribution-artifact }}
+          path: ${{ runner.temp }}/action-rebuilt-distribution
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      # The immutable artifact ID selects one payload even on a retry.
+      # The promotion command accepts exactly one file and verifies its digest.
+      - name: Promote matching Action distribution
+        run: |
+          node automation/github-action/scripts/promote.mjs promote \
+            "$VERIFIED_DIGEST" "$RUNNER_TEMP/action-rebuilt-distribution"/action-distribution-*.json \
+            "$GITHUB_WORKSPACE/release-source/github-action"
+
       - name: Commit and verify release metadata
         working-directory: release-source
         env:
           EXISTING: ${{ steps.distribution.outputs.existing }}
         run: |
           set -euo pipefail
+          files=(
+            github-action/package.json github-action/package-lock.json
+            github-action/runtime/package.json github-action/runtime/package-lock.json
+            github-action/dist/index.cjs github-action/dist/post.cjs
+          )
           if [[ "$EXISTING" != true ]]; then
-            git add github-action/package.json github-action/package-lock.json \
-              github-action/runtime/package.json github-action/runtime/package-lock.json \
-              github-action/dist/index.cjs github-action/dist/post.cjs
+            git add "${files[@]}"
             git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               -c commit.gpgsign=false commit --allow-empty -m "chore(release): package Action $RELEASE_VERSION"
           fi
+          for file in "${files[@]}"; do
+            if ! git cat-file blob "HEAD:$file" | cmp -s - "$file"; then
+              echo "Promoted Action distribution differs from its commit: $file" >&2
+              exit 1
+            fi
+          done
           node "$GITHUB_WORKSPACE/automation/github-action/scripts/release.mjs" metadata \
             "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" "$(git rev-parse HEAD)" \
             "$GITHUB_WORKSPACE/release-source/github-action"
@@ -612,10 +661,20 @@ jobs:
             git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
               push origin "HEAD:refs/tags/action-v$RELEASE_VERSION"
           fi
+          action_tag="action-v$RELEASE_VERSION"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --no-tags origin "refs/tags/$action_tag"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+            echo 'The remote Action tag no longer identifies this distribution.' >&2
+            exit 1
+          fi
           cp github-action/build/release-manifest.json "$RUNNER_TEMP/action-release-manifest.json"
           cp github-action/build/sbom.cdx.json "$RUNNER_TEMP/action-sbom.cdx.json"
-          action_tag="action-v$RELEASE_VERSION"
-          if release_state="$(gh release view "$action_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)"; then
+          if release_state="$(gh release view "$action_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"; then
+            if [[ "$(jq -r '.isPrerelease' <<< "$release_state")" == true ]]; then
+              echo "Cannot publish a stable Action from a prerelease: $action_tag" >&2
+              exit 1
+            fi
             existing_assets="$(jq -r '.assets[].name' <<< "$release_state")"
             is_draft="$(jq -r '.isDraft' <<< "$release_state")"
             comparison="$(mktemp -d)"
@@ -658,6 +717,16 @@ jobs:
             printf 'CLI source: `%s`\n\n' "$RELEASE_SHA"
             printf 'Action: `uses: %s@%s` (`action-v%s`)\n' "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$RELEASE_VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote the latest Action release
+        working-directory: automation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module --eval '
+            import { promoteActionRelease } from "./sdk/typescript/scripts/publish-github-release.mjs";
+            promoteActionRelease(process.env);
+          '
 
   container:
     name: publish matching container

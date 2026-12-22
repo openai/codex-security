@@ -1,7 +1,15 @@
 import { assertNoError } from "../assertions.ts";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { consumeStreamLines, writeMessage } from "./streams.ts";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
+
+function consumeStreamLines(input: Readable, consume: (line: string) => void) {
+  createInterface({ input, crlfDelay: Infinity }).on("line", (line) => {
+    const trimmed = line.trim();
+    if (trimmed) consume(trimmed);
+  });
+}
 
 export function startRpcServer(
   parameters: {
@@ -53,7 +61,7 @@ export function startRpcServer(
       } catch {}
     });
   const send = (message: object) =>
-    writeMessage({ stdin: child.stdin! }, { jsonrpc: "2.0", ...message });
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
   const response = (id: number) =>
     messages.find(
       (message) => message.id === id && message.method === undefined,
@@ -91,6 +99,7 @@ export function startRpcServer(
     request(id, "tools/call", params);
   return {
     pid: child.pid,
+    exitCode: () => child.exitCode,
     notify: (method: string, params = {}) => send({ method, params }),
     sendRequest: (id: number, method: string, params = {}) =>
       send({ id, method, params }),

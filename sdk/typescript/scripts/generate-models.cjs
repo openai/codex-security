@@ -89,9 +89,20 @@ async function generate() {
 generate().then((models) => {
   const pluginSource = "../../plugins/codex-security/mcp-app/src";
   const shared = [
+    "checkmarx-encoding",
+    "xml-encoding",
+    "finding-store",
     "workbench-arguments",
     "executable-path",
     "contract-values",
+    "git-worktree",
+    "repository-origin",
+    "finding-csv-rows",
+    "artifact-format",
+    "scan-cost-schema",
+    "scan-time-budget",
+    "token-usage",
+    "sqlite",
     "windows-path",
   ].map((name) => [
     `src/${name}.ts`,

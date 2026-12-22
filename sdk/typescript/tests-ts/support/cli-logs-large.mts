@@ -1,6 +1,7 @@
+import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { createHash } from "node:crypto";
-import { mkdir, open, realpath } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { main } from "../../src/cli.js";
@@ -13,8 +14,12 @@ const path = join(sessions, "rollout.jsonl");
 const metadata = { type: "session_meta", payload: { id: "thread-1" } };
 let payload: unknown = Array(4096).fill(0);
 // Pretty indentation expands a small input into a large document economically.
-for (let i = 0; i < 32; i++) payload = { nested: payload };
-const event = (sequence: number) => ({ type: "event_msg", sequence, payload });
+for (let i = 0; i < 128; i++) payload = { nested: payload };
+const event = (sequence: number | string) => ({
+  type: "event_msg",
+  sequence,
+  payload,
+});
 const header = {
   scanId: "scan-1",
   threadId: "thread-1",
@@ -24,31 +29,27 @@ const header = {
 const first = JSON.stringify(header, null, 2);
 const prefix = first.slice(0, first.lastIndexOf("\n  ]"));
 const suffix = "\n  ]\n}\n";
-const record = (sequence: number) =>
-  JSON.stringify(
-    { events: [{ threadId: "thread-1", event: event(sequence) }] },
-    null,
-    2,
-  ).slice('{\n  "events": [\n'.length, -"\n  ]\n}".length);
-const count = Math.ceil(constants.MAX_STRING_LENGTH / record(0).length) + 1;
-const expected = createHash("sha256");
-let expectedBytes = 0;
-function expectChunk(text: string) {
-  expected.update(text);
-  expectedBytes += Buffer.byteLength(text);
+// Hash one independently formatted record per sequence without repeatedly
+// constructing its megabyte of indentation in the expected document.
+const record = JSON.stringify(
+  {
+    events: [{ threadId: "thread-1", event: event("sequence-placeholder") }],
+  },
+  null,
+  2,
+).slice('{\n  "events": [\n'.length, -"\n  ]\n}".length);
+const [before, after] = record.split('"sequence-placeholder"');
+const tail = Buffer.from(after!);
+const count = Math.ceil(constants.MAX_STRING_LENGTH / tail.length) + 1;
+const expected = createHash("sha256").update(prefix);
+const lines = [JSON.stringify(metadata)];
+for (let i = 0; i < count; i++) {
+  lines.push(JSON.stringify(event(i)));
+  expected.update(`,\n${before}${i}`).update(tail);
 }
-expectChunk(prefix);
-const file = await open(path, "wx");
-try {
-  await file.write(`${JSON.stringify(metadata)}\n`);
-  for (let i = 0; i < count; i++) {
-    await file.write(`${JSON.stringify(event(i))}\n`);
-    expectChunk(`,\n${record(i)}`);
-  }
-} finally {
-  await file.close();
-}
-expectChunk(suffix);
+expected.update(suffix);
+await writeFile(path, lines.join("\n") + "\n");
+
 let bytes = 0;
 const actual = createHash("sha256");
 const output = new Writable({
@@ -70,26 +71,12 @@ const deps = dependencies({
 deps.createSecurity = () => {
   throw new Error("Reading logs must not start Codex");
 };
-try {
-  const exitCode = await main(
-    ["scans", "logs", "scan-1", "--json"],
-    output,
-    process.stderr,
-    deps,
-  );
-  console.log(
-    JSON.stringify({
-      exitCode,
-      bytes,
-      sha256: actual.digest("hex"),
-      expectedBytes,
-      expectedSha256: expected.digest("hex"),
-      maximumStringLength: constants.MAX_STRING_LENGTH,
-      events: count + 1,
-    }),
-  );
-  process.exitCode = exitCode;
-} catch (error) {
-  console.error(error);
-  process.exitCode = 2;
-}
+const exitCode = await main(
+  ["scans", "logs", "scan-1", "--json"],
+  output,
+  process.stderr,
+  deps,
+);
+assert.equal(exitCode, 0);
+assert.ok(bytes > constants.MAX_STRING_LENGTH);
+assert.equal(actual.digest("hex"), expected.digest("hex"));

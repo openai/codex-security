@@ -1,13 +1,18 @@
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join } from "node:path";
-import { Worker } from "node:worker_threads";
-import { decodeUtf8 } from "./helpers/utf8.js";
-import { decodePosixBytes } from "./helpers/posix-path.js";
-import { resolvePythonCommand, runPythonWithInput } from "./python_command.js";
+import { isMarkedAsUntransferable, Worker } from "node:worker_threads";
+import { inventoryDiff, readInventory } from "./artifact-inventory.js";
+import {
+  changedPaths,
+  decodeGitPath,
+  git,
+  requireSuccess,
+  withInventoryToolPaths,
+} from "./helpers/inventory-git.js";
 import {
   stableJson,
+  sourceLineCount,
   candidateRelativePath,
+  decodeInventory,
   type CandidateNormalizationInput,
   type CandidateSource,
   type normalizeCandidateBatch,
@@ -18,26 +23,20 @@ import {
   artifactDestination,
   type ArtifactPage,
   paginateArtifactRows,
-  readArtifactJsonl,
-  artifactSourcePath,
   replaceArtifactText,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
+import {
+  candidateLedgerPath,
+  readCandidateLedger,
+} from "./artifact-candidate-ledger.js";
 
-const discoveryComponents = ["artifacts", "02_discovery"] as const;
 const discoveryLabel = "discovery candidates";
 const definitions =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
-export type RawDiscoveryLocationRole = z.infer<typeof definitions.locationRole>;
-export type RawDiscoveryLocation = z.infer<
-  typeof definitions.rawDiscoveryLocation
->;
-export type RawDiscoveryCandidate = z.infer<
-  typeof definitions.rawDiscoveryCandidate
->;
-export const compactDiscoveryCandidateSchema = definitions.discoveryCandidate;
+type RawDiscoveryCandidate = z.infer<typeof definitions.rawDiscoveryCandidate>;
 export type CompactDiscoveryCandidate = z.infer<
-  typeof compactDiscoveryCandidateSchema
+  typeof definitions.discoveryCandidate
 >;
 export const {
   workbenchRecordDiscoveryCandidatesInput:
@@ -58,20 +57,15 @@ export async function recordCodexSecurityDiscoveryCandidates(
   context: ArtifactContext,
 ) {
   const { candidates } = input;
-  const inventoryComponents = [...discoveryComponents, "in_scope_files.txt"];
-  const inventory = await artifactSourcePath(
-    context,
-    inventoryComponents,
-    "discovery review inventory",
-  );
+  const inventory = await readInventory(context, "discovery review inventory");
   const destination = await artifactDestination(
     context,
-    [...discoveryComponents, "candidate_ledger.jsonl"],
+    candidateLedgerPath,
     discoveryLabel,
   );
   const workerData: CandidateNormalizationInput = {
     repoRoot: context.repoRoot,
-    scopePath: inventory,
+    inventory,
     allowMissing: context.mode === "diff",
     sources:
       context.mode === "diff"
@@ -80,11 +74,18 @@ export async function recordCodexSecurityDiscoveryCandidates(
     candidates,
   };
   // Inventory traversal and source reads must not block other MCP requests.
+  const { buffer } = inventory;
   const rows = await new Promise<ReturnType<typeof normalizeCandidateBatch>>(
     (resolve, reject) => {
       const worker = new Worker(
         createRequire(import.meta.url).resolve("./helpers.mjs"),
-        { workerData },
+        {
+          workerData,
+          transferList:
+            buffer instanceof ArrayBuffer && !isMarkedAsUntransferable(buffer)
+              ? [buffer]
+              : [],
+        },
       );
       worker.once("message", resolve);
       worker.once("error", reject);
@@ -102,32 +103,14 @@ export async function recordCodexSecurityDiscoveryCandidates(
 
 async function diffCandidateSources(
   context: ArtifactContext,
-  inventory: string,
+  inventory: Buffer,
   candidates: RawDiscoveryCandidate[],
 ): Promise<Map<string, CandidateSource>> {
-  const target = context.targetContract?.diffTarget as
-    Record<string, unknown> | undefined;
-  if (
-    !context.pluginRoot ||
-    !target ||
-    !["working_tree", "commit", "range"].includes(String(target.kind)) ||
-    typeof target.baseRevision !== "string" ||
-    !target.baseRevision ||
-    typeof target.headRevision !== "string" ||
-    !target.headRevision
-  ) {
-    throw new Error(
-      "discovery candidates: the diff scan has no authoritative change set.",
-    );
-  }
+  const { base, head, mode } = inventoryDiff(context, discoveryLabel);
+  const local = mode === "local-patch";
   const nativePath = (value: string) =>
     process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-  const contents = await readFile(inventory);
-  const paths = (
-    process.platform === "win32"
-      ? decodeUtf8(contents)
-      : decodePosixBytes(contents)
-  )
+  const paths = decodeInventory(inventory)
     .split(/\r?\n/u)
     .filter(Boolean)
     .map(nativePath);
@@ -143,38 +126,75 @@ async function diffCandidateSources(
       );
     }
   });
-  const python = context.pythonCommand ?? (await resolvePythonCommand());
-  const output = await runPythonWithInput(
-    python,
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-c",
-      `import json, subprocess, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from workbench_target import candidate_source_lines
-try:
-    json.dump(candidate_source_lines(Path(sys.argv[2]), **json.load(sys.stdin)), sys.stdout)
-except subprocess.CalledProcessError as error:
-    if error.stderr:
-        sys.stderr.buffer.write(error.stderr)
-    raise`,
-      join(context.pluginRoot, "scripts"),
-      context.repoRoot,
-    ],
-    JSON.stringify({
-      diff_target: target,
-      paths,
-      locations,
-      case_insensitive: process.platform === "win32",
-    }),
-    "Diff source reader",
-  );
-  return new Map(
-    Object.entries(JSON.parse(output) as Record<string, CandidateSource>),
-  );
+  return withInventoryToolPaths(async () => {
+    const changes = await changedPaths(context.repoRoot, base, head, mode);
+    const changed = new Map(changes);
+    const read = async (...args: string[]) =>
+      requireSuccess(await git(context.repoRoot, args));
+    const tree = async (...args: string[]) =>
+      decodeGitPath(await read("ls-tree", "-z", ...args))
+        .split("\0")
+        .filter(Boolean);
+    const aliases = new Map<string, string | null>();
+    const names = new Set(changed.keys());
+    if (process.platform === "win32") {
+      if (!local)
+        for (const name of await tree("-r", "-t", "--name-only", head))
+          names.add(name);
+      for (const name of names) {
+        const key = name.toLowerCase();
+        aliases.set(
+          key,
+          aliases.has(key) && aliases.get(key) !== name ? null : name,
+        );
+      }
+    }
+
+    const sources = new Map<string, CandidateSource>();
+    const counts = new Map<string, number>();
+    const anchors = new Set(locations);
+    for (const raw of new Set([...paths, ...anchors])) {
+      const normalized =
+        candidateRelativePath(raw)
+          .split("/")
+          .filter((part) => part && part !== ".")
+          .join("/") || ".";
+      const alias = names.has(normalized)
+        ? normalized
+        : aliases.get(normalized.toLowerCase());
+      if (alias === null) {
+        sources.set(raw, { error: "missing" });
+        continue;
+      }
+      const name = alias ?? normalized;
+      const deleted = changed.get(name) === "D";
+      // Uncommitted edits must be read from the working tree in the normalizer.
+      if (local && !deleted) continue;
+      const revision = deleted ? base : head;
+      if (!changed.has(name)) {
+        const entry = (await tree(revision, "--", name)).find(
+          (row) => row.slice(row.indexOf("\t") + 1) === name,
+        );
+        if (!entry?.startsWith("100")) {
+          sources.set(raw, { error: entry ? "not_file" : "missing" });
+          continue;
+        }
+      }
+      const source: CandidateSource = { path: name };
+      if (anchors.has(raw)) {
+        let count = counts.get(name);
+        if (count === undefined) {
+          count = sourceLineCount(
+            await read("cat-file", "blob", `${revision}:${name}`),
+          );
+          counts.set(name, count);
+        }
+        source.lineCount = count;
+      }
+      sources.set(raw, source);
+    }
+    return sources;
+  });
 }
 
 /** Read the actual compact ledger, including records added by later shared phases. */
@@ -183,11 +203,6 @@ export async function listCodexSecurityCandidates(
   context: ArtifactContext,
 ) {
   // The MCP registry validates paging before invoking this reader.
-  const rows = await readArtifactJsonl(
-    context,
-    [...discoveryComponents, "candidate_ledger.jsonl"],
-    discoveryLabel,
-    compactDiscoveryCandidateSchema,
-  );
-  return paginateArtifactRows(rows, input, discoveryLabel);
+  const rows = await readCandidateLedger(context, discoveryLabel);
+  return paginateArtifactRows([...rows.values()], input, discoveryLabel);
 }

@@ -4,19 +4,18 @@ Maintainers use this backlog to track deterministic plugin test coverage. The [C
 
 ## Covered
 
-- **Python utilities:** unit and CLI tests cover scan contract finalization, diff and scoped-file worklist generation, and report format validation.
-- **Schema validation:** Draft 2020-12 validators and checked-in completed-scan examples are validated with `jsonschema`, including RFC 3339 formats.
-- **Plugin metadata:** the plugin manifest, referenced assets, skill frontmatter, and agent interface YAML are parsed and checked for required fields and file consistency.
-- **Prompt linting:** agent default prompts are required to be non-empty.
-- **CLI and harness dry runs:** Python command entry points support `--help`; major command paths run against temporary repositories and scan bundles without a model call.
-- **Static checks:** Ruff checks the plugin scripts and tests. An isolated Python interpreter imports every module in `scripts/`.
-- **MCP dependencies and templates:** CI installs the MCP package with its frozen lockfile; its deterministic tests exercise Deep Scan prompt-template rendering.
+- **Plugin helper tests** cover scan contract finalization, diff and scoped-file worklist generation, and report format validation.
+- **Schema tests** use Ajv to check Draft 2020-12 schemas and completed-scan examples, including RFC 3339 formats.
+- **Plugin metadata tests** check required fields and file references in the plugin manifest, skill frontmatter, and agent interface YAML.
+- **Prompt linting** requires a non-empty default prompt for each agent.
+- **CLI tests** exercise `--help` and run major commands against temporary repositories and scan bundles without a model call.
+- **Static checks** type-check plugin sources and tests. The build bundles the installed commands for Node.js.
+- **MCP tests** render Deep Scan prompt templates using the dependencies pinned in the frozen lockfile.
 
 ## Deferred
 
 These proposals are open. Each entry describes how to verify completion.
 
-- **Strict mypy hard gate:** the current scripts and tests have pre-existing strict-mypy errors. Enable the gate after reducing that baseline to zero; completion means `mypy scripts tests --strict` passes without suppressing real contract errors.
 - **Full documentation reference validation:** add a checker for internal file paths, Markdown anchors, and documented command invocations. Completion means every plugin-local reference resolves and every documented command has a deterministic smoke test.
 - **Expanded report and SARIF snapshots:** add larger artifact snapshots and platform-specific path portability fixtures. Completion means representative Windows, macOS, and Linux path cases are covered without platform-dependent golden churn.
 - **Automated runtime budget enforcement:** the suite does not track its own historical runtime. Completion means CI records the Layer 1 duration and fails a stable regression threshold before its hard timeout.

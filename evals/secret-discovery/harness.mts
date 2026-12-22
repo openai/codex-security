@@ -1,5 +1,11 @@
-import type { ThreadOptions } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { createHash } from "node:crypto";
+import type {
+  CyberAccessProgram,
+  ThreadEvent,
+  ThreadOptions,
+  TurnCompletedEvent,
+  TurnOptions,
+} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createFixture, writeFixture } from "./fixtures.mts";
@@ -20,21 +26,15 @@ export interface EvalSettings {
   configOverrides: string[];
   apiKey?: string;
 }
-interface EvalEvent {
-  type: string;
-  message?: string;
-  item?: { type: string; text?: string; message?: string };
-  usage?: unknown;
-  error?: { message: string };
-}
-export interface EvalCodex {
+export interface StreamedEvalClient<K extends keyof TurnOptions = never> {
   startThread(settings: ThreadOptions): {
-    runStreamed(
+    runStreamed: (
       prompt: string,
-      options: { outputSchema: unknown; signal: AbortSignal },
-    ): Promise<{ events: AsyncIterable<EvalEvent> }>;
+      options: TurnOptions & Required<Pick<TurnOptions, "signal" | K>>,
+    ) => Promise<{ events: AsyncIterable<ThreadEvent> }>;
   };
 }
+export type EvalCodex = StreamedEvalClient<"outputSchema">;
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security/");
 const text = { type: "string" };
@@ -79,7 +79,7 @@ export const outputSchema = object({
       }),
       locations: array(location),
       rootCause: summary,
-      validation: summary,
+      validation: object({ summary: text, limitations: array(text) }),
       attackPath: object({ dataflow: summary, reachability: summary }),
       codeEvidence: array(
         object({
@@ -118,11 +118,14 @@ export const outputSchema = object({
 
 export async function prepareEval(
   root: string,
-  { corePromptPath = join(pluginRoot, "references/core-scan.md") } = {},
+  {
+    corePromptPath = join(pluginRoot, "references/core-scan.md"),
+    externalTokenScanner = false,
+  } = {},
 ) {
   const repo = join(root, "repository");
   const runtime = join(root, "runtime");
-  const fixture = createFixture();
+  const fixture = createFixture(externalTokenScanner);
   await writeFixture(repo, fixture);
   const policyFiles = (
     await readdir(repo, { recursive: true, withFileTypes: true })
@@ -140,6 +143,7 @@ export async function prepareEval(
   const siblings = new Set(await readdir(referenceDir));
   const auditBriefs = [
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
     "validate-scan-findings.md",
   ].filter((name) => core.includes(name));
@@ -156,7 +160,7 @@ export async function prepareEval(
         : join(pluginRoot, "references");
     const contents = await readFile(join(directory, name));
     await writeFile(join(runtime, "references", name), contents);
-    referenceSha256[name] = createHash("sha256").update(contents).digest("hex");
+    referenceSha256[name] = hash("sha256", contents);
   }
   for (const name of ["schemas", "examples/completed-scan"]) {
     await cp(join(pluginRoot, name), join(runtime, name), { recursive: true });
@@ -167,6 +171,7 @@ export async function prepareEval(
     `Plugin reference directory: ${runtime}. Bare reference filenames are relative to ${join(runtime, "references")}.`,
     `For this generated read-only fixture, the caller handles policy discovery. It checked the root and every nested directory. Apply inherited policy using this complete list of repository-relative SECURITY.md files: ${JSON.stringify(policyFiles)}. The fixture has no plugin helper.`,
     "User security context: none. Supplied threat model: none. Knowledge base: none.",
+    "Use default-severity-rubric.md to grade each finding.",
     "Subagent allowance: 0. Perform the core workflow sequentially, including its baseline audit and final validation.",
     "This caller has no scan tools. Return the final semantic result as JSON matching the provided output schema; do not write artifacts.",
     "Follow the production core workflow below. Inspect source with offline read-only tools; do not execute application code or contact services.",
@@ -177,7 +182,10 @@ export async function prepareEval(
     runtime,
     fixture,
     prompt,
-    promptSha256: createHash("sha256").update(core).digest("hex"),
+    reportingPolicy: externalTokenScanner
+      ? "external-token-scanner"
+      : "default",
+    promptSha256: hash("sha256", core),
     referenceSha256,
   };
 }
@@ -312,7 +320,15 @@ export async function runStructuredTurn(
   codex: EvalCodex,
   prompt: string,
   schema: unknown,
-  { model, signal }: { model?: string; signal?: AbortSignal } = {},
+  {
+    model,
+    signal,
+    cyberAccessProgram,
+  }: {
+    model?: string;
+    signal?: AbortSignal;
+    cyberAccessProgram?: CyberAccessProgram;
+  } = {},
 ) {
   const thread = codex.startThread(threadSettings(prepared, model));
   const controller = new AbortController();
@@ -322,10 +338,10 @@ export async function runStructuredTurn(
   const { events } = await thread.runStreamed(prompt, {
     outputSchema: schema,
     signal: combinedSignal,
+    ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
-  let usage;
-  let completed = false;
+  let completed: TurnCompletedEvent | undefined;
   let failure;
   let streamError;
   try {
@@ -333,8 +349,8 @@ export async function runStructuredTurn(
       const warning =
         event.type === "error"
           ? event.message
-          : event.type === "item.completed" && event.item!.type === "error"
-            ? event.item!.message
+          : event.type === "item.completed" && event.item.type === "error"
+            ? event.item.message
             : undefined;
       const fallback = deepScanPermissionProfileFallbackError(warning);
       if (fallback && !failure) {
@@ -345,14 +361,13 @@ export async function runStructuredTurn(
       if (failure) continue;
       if (
         event.type === "item.completed" &&
-        event.item!.type === "agent_message"
+        event.item.type === "agent_message"
       ) {
-        finalResponse = event.item!.text!;
+        finalResponse = event.item.text;
       } else if (event.type === "turn.completed") {
-        completed = true;
-        usage = event.usage;
+        completed = event;
       } else if (event.type === "turn.failed") {
-        failure = new Error(event.error!.message);
+        failure = new Error(event.error.message);
       } else if (event.type === "error") {
         // Transport retries also emit errors. Retain the diagnostic if the turn never completes.
         streamError = new Error(event.message);
@@ -366,7 +381,7 @@ export async function runStructuredTurn(
   if (!completed)
     throw streamError ?? new Error("Eval stream ended before turn.completed");
   if (!finalResponse) throw new Error("Eval turn completed without an answer");
-  return { finalResponse, usage };
+  return { finalResponse, usage: completed.usage };
 }
 
 export async function runPreparedEval(
@@ -383,6 +398,7 @@ export async function runPreparedEval(
   );
   const semanticResult = JSON.parse(finalResponse);
   const report = {
+    reportingPolicy: prepared.reportingPolicy,
     requestedModel: model ?? null,
     modelSelection: model
       ? "explicit"

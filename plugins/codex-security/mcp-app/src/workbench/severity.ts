@@ -1,49 +1,74 @@
-import { DatabaseSync } from "node:sqlite";
+import * as z from "zod/v4";
+import { renameSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
-import { sqliteFilename } from "../windows-path";
-import { requireSqliteText } from "./database";
-import type { Finding } from "./findings";
+import { requireSqliteText, withReadOnlyDatabase } from "./database";
+import { findingIdentity, findingTable } from "./findings";
+import { tableColumns } from "./sqlite-rows";
 import { transaction } from "./transaction";
 
-const fields = {
-  classificationRuns: "classification_runs",
-  findingId: "finding_id",
-  occurrenceId: "occurrence_id",
-  inputSha256: "input_sha256",
-  rubricSha256: "rubric_sha256",
-  knowledgeBaseSha256: "knowledge_base_sha256",
-  assessedAt: "assessed_at",
-  source: "source",
-  decision: "decision",
-  level: "level",
-  rubricLabel: "rubric_label",
-  rationale: "rationale",
-  confidence: "confidence",
-  reviewTrigger: "review_trigger",
-} as const;
+const nullableText = z.string().nullable();
+const binding = {
+  rubricSha256: nullableText,
+  knowledgeBaseSha256: nullableText,
+  classificationRuns: z.int().nullish(),
+};
+const assessmentSchema = z.object({
+  ...binding,
+  findingId: z.string(),
+  occurrenceId: nullableText.optional(),
+  inputSha256: z.string(),
+  // The workbench assigns its own timestamp on save.
+  assessedAt: nullableText.optional(),
+  source: z.string(),
+  decision: z.string(),
+  level: nullableText.optional(),
+  rubricLabel: nullableText.optional(),
+  rationale: z.string(),
+  confidence: nullableText.optional(),
+  reviewTrigger: nullableText.optional(),
+});
+type Assessment = z.infer<typeof assessmentSchema>;
 
-type Assessment = Record<
-  Exclude<keyof typeof fields, "classificationRuns">,
-  string | null
-> & { classificationRuns?: number | null };
+// The read projection and the write parameters use the same SQLite columns.
+const fields = assessmentSchema.keyof().options.map((key) => {
+  const column = key.replace(/[A-Z]/g, (letter) => "_" + letter.toLowerCase());
+  return [key, column] as const;
+});
 
-export type SeverityCheckpoint =
-  | {
-      action: "begin";
-      scanId: string;
-      findingIds: string[];
-      assessedAt: string;
-      rubricSha256: string | null;
-      rubric?: { sha256: string | null; revision?: number };
-      knowledgeBaseSha256: string | null;
-      classificationRuns?: number;
-    }
-  | {
-      action: "save";
-      scanId: string;
-      finding: Finding;
-      assessment: Assessment;
-    };
+const checkpoint = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("begin"),
+    scanId: z.string(),
+    findingIds: z.array(z.string()),
+    assessedAt: z.string(),
+    reprocess: z.boolean().optional(),
+    rubric: z
+      .object({
+        sha256: nullableText,
+        revision: z.int().optional(),
+        reviewId: z.string().optional(),
+      })
+      .optional(),
+    ...binding,
+  }),
+  z.object({
+    action: z.literal("finish"),
+    reviewId: z.string(),
+    scanId: z.string(),
+    temporary: z.string(),
+  }),
+  z.object({
+    action: z.literal("save"),
+    reviewId: z.string().optional(),
+    scanId: z.string(),
+    finding: findingIdentity,
+    previousInputSha256: nullableText.optional(),
+    assessment: assessmentSchema,
+  }),
+]);
+export type SeverityCheckpoint = z.infer<typeof checkpoint>;
 
 export function assessments(
   database: DatabaseSync,
@@ -57,11 +82,8 @@ export function assessments(
       : "scan_severity_assessments";
   const scope = scanId === undefined ? "" : "WHERE assessment.scan_id = ?";
   // JSON preserves embedded NULs across Node 22 SQLite TEXT results.
-  const hasRunCount = database
-    .prepare(`PRAGMA table_info(${table})`)
-    .all()
-    .some((column) => column.name === "classification_runs");
-  const projection = Object.entries(fields)
+  const hasRunCount = tableColumns(database, table).has("classification_runs");
+  const projection = fields
     .filter(([key]) => key !== "classificationRuns" || hasRunCount)
     .map(([key, column]) => `'${key}', assessment.${column}`)
     .join(", ");
@@ -81,9 +103,12 @@ export function assessments(
 
 export function severityCheckpoint(
   database: DatabaseSync,
-  payload: SeverityCheckpoint,
+  payload: unknown,
   timestamp: string,
 ): { assessments?: Assessment[] } {
+  // Narrow the original document to retain all finding evidence and key order.
+  if (!checkpoint.validate(payload))
+    throw new TypeError("Invalid severity checkpoint request.");
   requireSqliteText([payload.scanId, timestamp]);
   return transaction(database, "BEGIN IMMEDIATE", () => {
     if (payload.action === "begin") {
@@ -93,6 +118,12 @@ export function severityCheckpoint(
         payload.rubricSha256,
         payload.knowledgeBaseSha256,
       ]);
+      const findingIds = stringifyJson(payload.findingIds, 0);
+      // Legacy callers without a review ID have no finish step.
+      const binding =
+        payload.rubric?.reviewId === undefined
+          ? payload.rubric
+          : { ...payload.rubric, pending: true };
       database
         .prepare(
           `INSERT INTO scan_severity_classifications (
@@ -108,14 +139,12 @@ export function severityCheckpoint(
         )
         .run(
           payload.scanId,
-          stringifyJson(payload.findingIds, 0),
+          findingIds,
           payload.assessedAt,
           payload.rubricSha256,
           payload.knowledgeBaseSha256,
           payload.classificationRuns ?? null,
-          payload.rubric === undefined
-            ? null
-            : stringifyJson(payload.rubric, 0),
+          binding === undefined ? null : stringifyJson(binding, 0),
         );
       // Cache hits are not saved again by the classifier. Keep each scan's own assessments.
       database
@@ -127,20 +156,56 @@ export function severityCheckpoint(
            WHERE true
            ON CONFLICT(scan_id, finding_id) DO NOTHING`,
         )
-        .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+        .run(payload.scanId, findingIds);
+      if (payload.reprocess) {
+        // Keep a scan-local row so retries cannot re-seed a stale global vote.
+        // An unrecorded run count is never a cache hit on a new review.
+        database
+          .prepare(
+            `UPDATE scan_severity_assessments SET classification_runs = NULL
+             WHERE scan_id = ? AND finding_id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(payload.scanId, findingIds);
+      }
       return {
         assessments: assessments(database, payload.findingIds, payload.scanId),
       };
     }
-    if (payload.action !== "save")
-      throw new Error("Unknown severity checkpoint action.");
+    const requireCurrentReview = () => {
+      if (
+        !database
+          .prepare(
+            `SELECT 1 FROM scan_severity_classifications
+             WHERE scan_id = ? AND json_extract(rubric_binding_json, '$.reviewId') IS ?`,
+          )
+          .get(payload.scanId, payload.reviewId ?? null)
+      ) {
+        throw new Error(
+          "A newer severity classification superseded this review.",
+        );
+      }
+    };
+    if (payload.action === "finish") {
+      // Hold the same write transaction as begin through the atomic replacement.
+      // Even a cache-only review can be superseded before exporting its result.
+      requireCurrentReview();
+      database
+        .prepare(
+          `UPDATE scan_severity_classifications
+           SET rubric_binding_json = json_remove(rubric_binding_json, '$.pending')
+           WHERE scan_id = ?`,
+        )
+        .run(payload.scanId);
+      renameSync(
+        payload.temporary,
+        join(dirname(payload.temporary), "severity-classification.json"),
+      );
+      return {};
+    }
     const { finding } = payload;
     const assessment = { ...payload.assessment, assessedAt: timestamp };
     const values = Object.fromEntries(
-      Object.entries(fields).map(([key, column]) => [
-        column,
-        assessment[key as keyof Assessment] ?? null,
-      ]),
+      fields.map(([key, column]) => [column, assessment[key] ?? null]),
     );
     requireSqliteText([
       finding.findingId,
@@ -148,29 +213,64 @@ export function severityCheckpoint(
         (value): value is string => typeof value === "string",
       ),
     ]);
+    if (assessment.findingId !== finding.findingId)
+      throw new Error("Severity assessment and finding IDs must match.");
+    // Another request can replace the scan settings while votes are in flight.
+    // Compare the same bindings used for cache hits before updating either cache.
+    if (
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_classifications
+           WHERE scan_id = ? AND classification_runs IS NOT NULL
+             AND (classification_runs IS NOT ? OR rubric_sha256 IS NOT ?
+                  OR knowledge_base_sha256 IS NOT ?)`,
+        )
+        .get(
+          payload.scanId,
+          assessment.classificationRuns ?? null,
+          assessment.rubricSha256,
+          assessment.knowledgeBaseSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity classification settings changed during review.",
+      );
+    }
+    // A concurrent review may have saved different evidence under the
+    // same settings. Leave both caches intact so a retry can resume.
+    if (
+      payload.previousInputSha256 !== undefined &&
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_assessments
+           WHERE scan_id = ? AND finding_id = ?
+             AND input_sha256 IS NOT ? AND input_sha256 IS NOT ?`,
+        )
+        .get(
+          payload.scanId,
+          assessment.findingId,
+          payload.previousInputSha256,
+          assessment.inputSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity evidence changed during review. Retry classification.",
+      );
+    }
+    requireCurrentReview();
     // External scan directories may not have been indexed on this machine.
     if (
       !database
         .prepare("SELECT 1 FROM findings WHERE id = ?")
         .get(finding.findingId)
     ) {
-      requireSqliteText([
-        finding.fingerprints.primary,
-        finding.ruleId,
-        finding.identity.anchor,
-        finding.identity.instance,
-      ]);
+      const identity = findingTable.identity(finding);
+      requireSqliteText(identity);
       database
-        .prepare(
-          `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
-          details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
+        .prepare(findingTable.insert)
         .run(
           finding.findingId,
-          finding.fingerprints.primary,
-          finding.ruleId,
-          finding.identity.anchor,
-          finding.identity.instance ?? null,
+          ...identity,
           stringifyJson(finding, 0),
           timestamp,
           timestamp,
@@ -202,12 +302,8 @@ export function readSeverityClassification(
   scanId: string,
 ): unknown {
   requireSqliteText([scanId]);
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
-    readOnly: true,
-  });
-  try {
-    database.exec("PRAGMA busy_timeout = 5000");
-    return transaction(database, "BEGIN", () => {
+  return withReadOnlyDatabase(databasePath, (database) =>
+    transaction(database, "BEGIN", () => {
       const tables = database
         .prepare(
           `SELECT name FROM sqlite_master WHERE type = 'table'
@@ -216,17 +312,14 @@ export function readSeverityClassification(
         .all()
         .map((row) => row.name);
       if (!tables.includes("scan_severity_classifications")) return {};
-      const columns = database
-        .prepare("PRAGMA table_info(scan_severity_classifications)")
-        .all()
-        .map((column) => column.name);
+      const columns = tableColumns(database, "scan_severity_classifications");
       const row = database
         .prepare(
           `SELECT json_object(
             'findingIds', json(finding_ids_json), 'assessedAt', assessed_at,
             'rubricSha256', rubric_sha256, 'knowledgeBaseSha256', knowledge_base_sha256
-            ${columns.includes("classification_runs") ? ", 'classificationRuns', classification_runs" : ""}
-            ${columns.includes("rubric_binding_json") ? ", 'rubric', json(rubric_binding_json)" : ""}
+            ${columns.has("classification_runs") ? ", 'classificationRuns', classification_runs" : ""}
+            ${columns.has("rubric_binding_json") ? ", 'rubric', json(rubric_binding_json)" : ""}
           ) AS value FROM scan_severity_classifications WHERE scan_id = ?`,
         )
         .get(scanId);
@@ -243,8 +336,6 @@ export function readSeverityClassification(
           tables.includes("scan_severity_assessments") ? scanId : undefined,
         ),
       };
-    });
-  } finally {
-    database.close();
-  }
+    }),
+  );
 }

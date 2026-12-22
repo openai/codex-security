@@ -1,15 +1,34 @@
+import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
 import { isNumberObject } from "node:util/types";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
+  Provider,
   ExternalFindingEvidence,
+  ExternalFindingContracts,
   FindingImportRequest,
-  FindingImportReceipt,
-  ImportRepositoryPage,
-  SourceReportPage,
-  SourceReport,
 } from "./external-import-models.js";
+import { isRecord, wireJson } from "./record.js";
+
+const SCANNER_IMPORT_MEDIA_TYPE =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+
+export function scannerImportMediaType(provider: Provider) {
+  return provider === "crowdstrike" || provider === "tenable"
+    ? SCANNER_IMPORT_MEDIA_TYPE
+    : "application/json";
+}
+
+export function checkScannerImportMedia(response: Response, expected: string) {
+  if (expected !== SCANNER_IMPORT_MEDIA_TYPE) return;
+  const actual = response.headers.get("Content-Type")?.split(";", 1)[0];
+  if (actual?.trim().toLowerCase() !== expected)
+    throw new CodexSecurityError(
+      "Cloud returned an unexpected scanner import representation.",
+    );
+}
 
 const ajv = new Ajv2020({
   strict: false,
@@ -40,6 +59,12 @@ const STRING_BYTE_LIMITS: Readonly<Record<string, number>> = {
   next: 4096,
 };
 
+// GitHub owner and repository names are ASCII. Unicode case folding would
+// equate unrelated paths such as /Kit and /kit. Hosts use normal URL casing.
+function githubCaseKey(value: string): string {
+  return value.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 /** Compare repository URLs without changing the retained vendor evidence.
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
@@ -53,7 +78,7 @@ export function repositoryUrlKey(value: string): string {
   const hostname = authority.replace(/:\d+$/u, "");
   const path =
     hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? parts[3]!.toLowerCase()
+      ? githubCaseKey(parts[3]!)
       : parts[3]!;
   return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
 }
@@ -61,7 +86,7 @@ export function repositoryUrlKey(value: string): string {
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
 // hosts. Match its case-insensitive URL identity without merging schemes or ports.
 export function cloudRepositoryUrlKey(value: string): string {
-  return repositoryUrlKey(value).toLowerCase();
+  return githubCaseKey(repositoryUrlKey(value));
 }
 
 // Cloud ImportModel applies these constraints to both requests and responses.
@@ -122,15 +147,14 @@ function materializeDetailDefaults(
   fieldSchema: ModelSchema,
   target: ExternalImportTarget,
 ): void {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    return;
+  if (!isRecord(value)) return;
   const reference =
     fieldSchema.$ref ?? fieldSchema.anyOf?.find((branch) => branch.$ref)?.$ref;
   if (!reference) return;
   const name = reference.split("/").at(-1)!;
   const modelSchema = target === "local" ? localSchema : schema;
   const definition: ModelSchema =
-    modelSchema.$defs[name as keyof typeof schema.$defs]!;
+    modelSchema.$defs[name as keyof typeof schema.$defs];
   const key = `${target}:${reference}`;
   let check = detailValidators.get(key);
   if (!check) {
@@ -142,90 +166,77 @@ function materializeDetailDefaults(
   for (const [field, childSchema] of Object.entries(
     definition.properties ?? {},
   ))
-    materializeDetailDefaults(
-      (value as Record<string, unknown>)[field],
-      childSchema,
-      target,
-    );
+    materializeDetailDefaults(value[field], childSchema, target);
 }
 
 function normalizeEvidenceDetails(
-  value: unknown,
+  fields: unknown,
   target: ExternalImportTarget,
 ): void {
-  if (value !== null && typeof value === "object") {
-    const fields = value as Record<string, unknown>;
-    // Cloud omits these optional fields when null.
-    if (Array.isArray(fields["packages"]))
-      for (const value of fields["packages"]) {
-        if (
-          value &&
-          typeof value === "object" &&
-          value["vulnerable_version_range"] === null
-        )
-          delete value["vulnerable_version_range"];
-      }
-    if (fields["details"] === null) delete fields["details"];
-    else {
-      const details = fields["details"];
-      if (details && typeof details === "object" && !Array.isArray(details))
-        for (const field of ["repository", "advisory"])
-          if ((details as Record<string, unknown>)[field] === null)
-            delete (details as Record<string, unknown>)[field];
-      materializeDetailDefaults(
-        fields["details"],
-        schema.$defs.ImportedFindingEvidence.properties.details,
-        target,
-      );
+  if (!isRecord(fields)) return;
+  // Cloud omits these optional fields when null.
+  if (Array.isArray(fields["packages"]))
+    for (const value of fields["packages"]) {
+      if (isRecord(value) && value["vulnerable_version_range"] === null)
+        delete value["vulnerable_version_range"];
     }
-  }
+  const details = fields["details"];
+  if (details === null) delete fields["details"];
+  if (!isRecord(details)) return;
+  for (const field of ["repository", "advisory"])
+    if (details[field] === null) delete details[field];
+  materializeDetailDefaults(
+    details,
+    schema.$defs.ImportedFindingEvidence.properties.details,
+    target,
+  );
 }
 
-function validator<T>(
-  name: keyof typeof schema.$defs,
+// The generated contract keys select both the schema reference and its return type.
+type ImportModels = ExternalFindingContracts & {
+  evidence: ExternalFindingEvidence;
+};
+const importModels = {
+  ...schema.properties,
+  evidence: schema.$defs.FindingImportItem.properties.evidence,
+};
+
+function validator<K extends keyof ImportModels>(
+  model: K,
   target: ExternalImportTarget = "cloud",
 ) {
+  type T = ImportModels[K];
+  const { $ref } = importModels[model];
   let check: ValidateFunction<T> | undefined;
   return (input: unknown): T => {
     check ??= ajv.compile<T>({
       $defs: (target === "local" ? localSchema : schema).$defs,
-      $ref: `#/$defs/${name}`,
+      $ref,
     });
-    if (name === "ImportedFindingEvidence")
-      normalizeEvidenceDetails(input, target);
+    if (model === "evidence") normalizeEvidenceDetails(input, target);
     else if (input && typeof input === "object") {
-      if (name === "SourceReport" && "evidence" in input)
+      if (model === "source_report" && "evidence" in input)
         normalizeEvidenceDetails(input.evidence, target);
-      if (
-        name === "FindingImportRequest" &&
-        "items" in input &&
-        Array.isArray(input.items)
-      )
+      if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
           normalizeEvidenceDetails(item?.evidence, target);
     }
     if (!check(input))
-      throw new Error(`${name}: ${ajv.errorsText(check.errors)}`);
+      throw new Error(
+        `${$ref.split("/").at(-1)}: ${ajv.errorsText(check.errors)}`,
+      );
     validateModelStrings(input, target);
     return input;
   };
 }
 
-const evidence = validator<ExternalFindingEvidence>("ImportedFindingEvidence");
-const localEvidence = validator<ExternalFindingEvidence>(
-  "ImportedFindingEvidence",
-  "local",
-);
-const request = validator<FindingImportRequest>("FindingImportRequest");
-export const validateImportReceipt = validator<FindingImportReceipt>(
-  "FindingImportReceipt",
-);
-export const validateRepositories = validator<ImportRepositoryPage>(
-  "ImportRepositoryPage",
-);
-export const validateSourceReports =
-  validator<SourceReportPage>("SourceReportPage");
-export const validateSourceReport = validator<SourceReport>("SourceReport");
+const evidence = validator("evidence");
+const localEvidence = validator("evidence", "local");
+const request = validator("request");
+export const validateImportReceipt = validator("receipt");
+export const validateRepositories = validator("repositories");
+export const validateSourceReports = validator("source_reports");
+export const validateSourceReport = validator("source_report");
 
 // Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
 export function canonicalNumber(token: string, fixedDigits = 21): string {
@@ -267,6 +278,10 @@ export function requireJsonNumber(value: number, label: string): void {
   if (!Number.isFinite(value))
     throw new Error(`${label} must contain finite JSON numbers.`);
   requireSafeJsonInteger(value, label);
+}
+
+export function isCloudImportProvider(provider: string): provider is Provider {
+  return schema.$defs.ImportSource.properties.provider.enum.includes(provider);
 }
 
 /** Report metadata is retained in previews and receipts without Cloud evidence size limits. */
@@ -353,6 +368,8 @@ export function validateExternalEvidenceFields(
     }
     if (
       !authority ||
+      // HTTP parsers can treat a backslash as a slash and select another authority.
+      authority.includes("\\") ||
       authority.includes("@") ||
       /[/?#@:]/u.test(normalizedAuthority) ||
       !validHost
@@ -404,9 +421,6 @@ type ValidateNumber = (value: number) => void;
 const evidenceNumber: ValidateNumber = (value) =>
   requireJsonNumber(value, "Evidence");
 
-const rawJson = JSON as JSON & {
-  isRawJSON?(value: unknown): value is { rawJSON: string };
-};
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
 export function checkEmittedJsonNumber(
   value: unknown,
@@ -416,7 +430,7 @@ export function checkEmittedJsonNumber(
     check(value);
     return value;
   }
-  if (!rawJson.isRawJSON?.(value)) return;
+  if (!wireJson.isRawJSON?.(value)) return;
   const token: unknown = JSON.parse(value.rawJSON);
   if (typeof token !== "number") return;
   check(token);

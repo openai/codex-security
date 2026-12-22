@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { isRecord } from "../record.ts";
 import { executionSummary } from "./rule-config.ts";
 import type {
   TraceEntity,
@@ -20,6 +21,7 @@ interface ResolvedServiceResolution {
   path: string;
   project?: string;
   status?: undefined;
+  complete?: boolean;
   directory?: string;
   services: readonly {
     name: string;
@@ -103,83 +105,96 @@ function staticEntity(entity: TraceEntity) {
 }
 
 // Keep a single model-visible reply within the same observation count as a trace.
-const MAX_ITEMS = 128;
+export const MAX_ITEMS = 128;
 
 // Native MCP output has truncated large profile replies at about 58 KiB.
 // Leave room for the tool envelope as well as bounding the item count.
 export const MAX_GRAPH_RESPONSE_BYTES = 32 * 1024;
 
-/** Omit whole details, never shorten a citation or silently clip a name. */
-export function boundGraphResponse<T extends object>(
-  result: T,
-): T & {
+const detailFields = [
+  "scope",
+  "name",
+  "native_id",
+  "source",
+  "reason",
+  "calleeText",
+  "sourceText",
+  "text",
+] as const;
+type Detail = (typeof detailFields)[number];
+const removable = new Set<string>(detailFields);
+
+// Only detail fields can disappear. Arrays may lose whole items, including
+// citations, but the fields of each retained citation remain intact.
+type Projection<T> = T extends readonly (infer Item)[]
+  ? Projection<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T as K extends Detail ? never : K]: Projection<T[K]>;
+      } & Partial<Pick<T, Extract<keyof T, Detail>>> & {
+          omitted_fields?: Detail[];
+        }
+    : T;
+type Omissions = {
   truncated?: true;
   response_omitted_items?: number;
   response_omitted_fields?: number;
-} {
+};
+
+/** Omit whole details, never shorten a citation or silently clip a name. */
+export function boundGraphResponse<T extends object>(
+  result: T,
+): Projection<T> & Omissions;
+export function boundGraphResponse(result: object) {
   const bytes = (value: unknown) =>
     Buffer.byteLength(JSON.stringify(value) ?? "null");
   if (bytes(result) <= MAX_GRAPH_RESPONSE_BYTES) return result;
-  const bounded = structuredClone(result) as T & {
-    truncated?: true;
-    response_omitted_items?: number;
-    response_omitted_fields?: number;
-  };
+  const bounded: object & Omissions = structuredClone(result);
   bounded.truncated = true;
-  const detailFields = new Set([
-    "scope",
-    "name",
-    "native_id",
-    "source",
-    "reason",
-    "calleeText",
-    "sourceText",
-  ]);
+  function omitItem(items: unknown[]) {
+    items.pop();
+    bounded.response_omitted_items = (bounded.response_omitted_items ?? 0) + 1;
+  }
   while (bytes(bounded) > MAX_GRAPH_RESPONSE_BYTES) {
     let largest = 0;
     let omit: (() => void) | undefined;
     let citationFallback: (() => void) | undefined;
-    function visit(value: unknown) {
-      if (!value || typeof value !== "object") return;
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      const object = value as Record<string, unknown>;
+    function visit(object: unknown) {
+      if (Array.isArray(object)) return object.forEach(visit);
+      if (!isRecord(object)) return;
       for (const [key, child] of Object.entries(object)) {
         if (key === "omitted_fields") continue;
         if (key === "receiptSelections") {
-          const selections = child as CatalogReceiptSelection[];
-          // Only a citation larger than the entire response budget needs this.
-          // Drop the whole selection rather than return an invalid selector.
-          if (selections.length)
-            citationFallback = () => {
-              selections.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-            };
+          // A citation must be retained or dropped as a whole.
+          if (Array.isArray(child) && child.length)
+            citationFallback = () => omitItem(child);
           continue;
         }
-        const size = bytes(child);
-        if (detailFields.has(key) && size > largest) {
+        if (removable.has(key)) {
+          // Scope is opaque producer metadata. Omit it whole, without
+          // interpreting nested keys as graph fields or receipt selections.
+          const size = bytes(child);
+          if (size <= largest) continue;
           largest = size;
           omit = () => {
             delete object[key];
-            ((object.omitted_fields ??= []) as string[]).push(key);
+            const fields = object.omitted_fields;
+            if (Array.isArray(fields)) fields.push(key);
+            else object.omitted_fields = [key];
             bounded.response_omitted_fields =
               (bounded.response_omitted_fields ?? 0) + 1;
           };
+          continue;
         }
         if (Array.isArray(child) && child.length > 1) {
           const size = bytes(child.at(-1));
           if (size > largest) {
             largest = size;
             omit = () => {
-              child.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-              object[`${key}_omitted`] =
-                Number(object[`${key}_omitted`] ?? 0) + 1;
+              omitItem(child);
+              const counter = key + "_omitted";
+              const count = object[counter];
+              object[counter] = typeof count === "number" ? count + 1 : 1;
             };
           }
         }
@@ -306,30 +321,14 @@ export class EvidenceGraph {
         frames: frames.map(({ id }) => id),
         receiptSelections: [selection],
       };
-      const calls = new Map<
-        string,
-        { call: ObservedCall; positions: number[]; isNew: boolean }
-      >();
-      for (let position = 0; position + 1 < frames.length; position++) {
-        const from = frames[position]!;
-        const to = frames[position + 1]!;
-        const key = JSON.stringify([from.id, to.id]);
-        let pending = calls.get(key);
-        if (!pending) {
-          const existing = this.observedCalls.get(key);
-          pending = {
-            call: existing ?? {
-              from,
-              to,
-              relation: "observed_call",
-              witnesses: new Map(),
-            },
-            positions: [],
-            isNew: existing === undefined,
-          };
-          calls.set(key, pending);
-        }
-        pending.positions.push(position);
+      // Positions identify both endpoints. Defer creating edges until the
+      // entire witness fits in the graph.
+      const calls = new Map<string, number[]>();
+      for (let i = 0; i + 1 < frames.length; i++) {
+        const key = JSON.stringify([frames[i].id, frames[i + 1].id]);
+        const positions = calls.get(key);
+        if (positions) positions.push(i);
+        else calls.set(key, [i]);
       }
       const { frames: frameIds, ...metadata } = witness;
       // Charge the witness and its ordered ID references, each new node/edge
@@ -338,8 +337,9 @@ export class EvidenceGraph {
       let bytes = 96 + retainedValueBytes(metadata) + 8 * frameIds.length;
       for (const [key, node] of newNodes)
         bytes += 96 + retainedValueBytes(key) + retainedValueBytes(node);
-      for (const [key, { positions, isNew }] of calls) {
-        if (isNew) bytes += 160 + retainedValueBytes(key);
+      for (const [key, positions] of calls) {
+        if (!this.observedCalls.has(key))
+          bytes += 160 + retainedValueBytes(key);
         bytes += 96 + 8 * positions.length;
       }
       if (!this.reserve(bytes)) {
@@ -351,8 +351,18 @@ export class EvidenceGraph {
         this.runtimeNodes.add(node);
       }
       this.witnesses.set(id, witness);
-      for (const [key, { call, positions, isNew }] of calls) {
-        if (isNew) this.observedCalls.set(key, call);
+      for (const [key, positions] of calls) {
+        let call = this.observedCalls.get(key);
+        if (!call) {
+          const first = positions[0];
+          call = {
+            from: frames[first],
+            to: frames[first + 1],
+            relation: "observed_call",
+            witnesses: new Map(),
+          };
+          this.observedCalls.set(key, call);
+        }
         call.witnesses.set(id, positions);
       }
       retained++;
@@ -378,7 +388,8 @@ export class EvidenceGraph {
     );
   }
 
-  private witnessSummary({ frames, ...witness }: Witness) {
+  private witnessSummary(item: Witness) {
+    const { frames, ...witness } = item;
     return {
       ...witness,
       frame_count: frames.length,
@@ -386,11 +397,7 @@ export class EvidenceGraph {
       // A whole observation can contain thousands of frames. Reviewers should
       // read only metadata and the adjacent frames cited by a graph query.
       receiptSelections: [
-        ...this.witnessSelections({ ...witness, frames }, [
-          ["id"],
-          ["kind"],
-          ["scope"],
-        ]),
+        ...this.witnessSelections(item, [["id"], ["kind"], ["scope"]]),
         ...witness.receiptSelections.map((selection) => ({
           ...selection,
           record: [...selection.record.slice(0, -2), "frame_order"],
@@ -409,7 +416,7 @@ export class EvidenceGraph {
     return true;
   }
 
-  private node(key: string, entity: TraceEntity) {
+  private node(entity: TraceEntity, key = entityKey(entity)) {
     let node = this.nodes.get(key);
     if (!node) {
       const prefix = entity.kind === "service" ? "svc" : "node";
@@ -422,11 +429,9 @@ export class EvidenceGraph {
   private record(
     { from, to, ...observation }: TraceStep,
     source: string,
-    line: number | undefined,
-    reason?: string,
-    receiptSelections?: CatalogReceiptSelection[],
-    match?: NativeMatch,
+    citation: Pick<Fact, "line" | "reason" | "receiptSelections" | "match">,
   ) {
+    const { line, reason, receiptSelections, match } = citation;
     const a = entityKey(from);
     const b = to && entityKey(to);
     const key = JSON.stringify([
@@ -451,9 +456,9 @@ export class EvidenceGraph {
     const bytes = 640 + 8 * key.length;
     if (!this.reserve(bytes)) return;
     const fact: Fact = {
-      from: this.node(a, from),
+      from: this.node(from, a),
       ...observation,
-      ...(b && to && { to: this.node(b, to) }),
+      ...(b && to && { to: this.node(to, b) }),
       source,
       ...(reason === undefined ? {} : { reason }),
       ...(line !== undefined && { line }),
@@ -481,25 +486,20 @@ export class EvidenceGraph {
         this.reserve(retainedValueBytes(ruleExecution))
       )
         this.ruleExecutions.set(ruleExecution.id, ruleExecution);
-      for (const {
-        source,
-        text,
-        line,
-        ruleExecutionId,
-        nativeRuleId,
-      } of textMatches ?? []) {
-        if (ruleExecutionId !== undefined)
-          this.record(
-            {
-              from: { kind: "file", name: source },
-              relation: "unresolved_lead",
-              sourceText: text,
-              ruleExecutionId,
-              nativeRuleId,
-            },
-            source,
-            line,
-          );
+      for (const hit of textMatches ?? []) {
+        const { source, text, line, ruleExecutionId, nativeRuleId } = hit;
+        if (ruleExecutionId === undefined) continue;
+        this.record(
+          {
+            from: { kind: "file", name: source },
+            relation: "unresolved_lead",
+            sourceText: text,
+            ruleExecutionId,
+            nativeRuleId,
+          },
+          source,
+          { line },
+        );
       }
       for (const { step, source, line, match } of evidence) {
         const fact = this.record(
@@ -509,10 +509,7 @@ export class EvidenceGraph {
             to: step.to && staticEntity(step.to),
           },
           source,
-          line,
-          undefined,
-          undefined,
-          match,
+          { line, match },
         );
         if (!fact) continue;
         const candidate =
@@ -521,8 +518,7 @@ export class EvidenceGraph {
         if (candidate) this.paths.add(fact);
         if (candidate || step.relation === "depends_on") {
           // A caller or build may be the subject instead of the cited file.
-          const file = { kind: "file", name: source };
-          this.node(entityKey(file), file);
+          this.node({ kind: "file", name: source });
           if (queueServices) this.requestServices([source]);
         }
       }
@@ -539,35 +535,23 @@ export class EvidenceGraph {
             existing.projects.add(project);
           }
           existing.project = project;
-          if (existing.status !== "pending") {
-            existing.status = "pending";
-            delete existing.reason;
-            delete existing.source;
-          }
-          this.revision++;
-        } else if (retryUnresolved && existing.status === "unresolved") {
-          existing.status = "pending";
-          delete existing.reason;
-          delete existing.source;
-          this.revision++;
+        } else if (!retryUnresolved || existing.status !== "unresolved") {
+          continue;
         }
+        existing.status = "pending";
+        delete existing.reason;
+        delete existing.source;
+        this.revision++;
         continue;
       }
-      if (
-        !this.reserve(
-          384 +
-            8 * path.length +
-            (project === undefined ? 0 : 128 + 8 * project.length),
-        )
-      )
-        continue;
+      const projectBytes = project === undefined ? 0 : 128 + 8 * project.length;
+      if (!this.reserve(384 + 8 * path.length + projectBytes)) continue;
       this.questions.set(path, {
         status: "pending",
         projects: new Set(project === undefined ? [] : [project]),
         ...(project === undefined ? {} : { project }),
       });
-      const file = { kind: "file", name: path };
-      this.node(entityKey(file), file);
+      this.node({ kind: "file", name: path });
       this.revision++;
     }
   }
@@ -587,7 +571,7 @@ export class EvidenceGraph {
       const { directory, services } = answer;
       if (
         directory !== undefined &&
-        (!services.length ||
+        ((!services.length && answer.complete !== false) ||
           !(directory === "." || path.startsWith(directory + "/")))
       ) {
         throw new Error(
@@ -596,7 +580,12 @@ export class EvidenceGraph {
       }
     }
     for (const answer of answers) {
-      const { path, reason, source = "configured service catalog" } = answer;
+      const { path, source = "configured service catalog" } = answer;
+      const partial =
+        answer.status !== "unresolved" && answer.complete === false;
+      const reason =
+        answer.reason ??
+        (partial ? "Catalog coverage is incomplete." : undefined);
       const question = this.questions.get(path)!;
       // A newer hint may arrive during a lookup. Retain older positive evidence,
       // but only the current context can settle the question or its uncertainty.
@@ -631,13 +620,12 @@ export class EvidenceGraph {
       const beforeMappings = this.directoryMappings.size;
       if (services.length === 0) {
         if (
-          !this.record(
-            { from: target, relation: "no_service_found" },
-            source,
+          !partial &&
+          !this.record({ from: target, relation: "no_service_found" }, source, {
             line,
             reason,
-            answer.receiptSelections,
-          )
+            receiptSelections: answer.receiptSelections,
+          })
         )
           continue;
       } else {
@@ -650,84 +638,60 @@ export class EvidenceGraph {
                 to: target,
               },
               citation ?? source,
-              line,
-              reason,
-              receiptSelections,
+              { line, reason: answer.reason, receiptSelections },
             ),
         );
         if (!retained.every((fact): fact is Fact => fact !== undefined))
           continue;
         if (directory !== undefined) {
-          this.coveredDirectories.add(directory);
+          if (!partial) this.coveredDirectories.add(directory);
           for (const fact of retained) this.directoryMappings.add(fact);
         }
       }
-      if (!currentContext) {
-        if (
-          this.facts.size !== before ||
-          this.directoryMappings.size !== beforeMappings
-        )
-          this.revision++;
-        continue;
-      }
-      if (
-        question.status !== "checked" ||
-        changedExplanation ||
+      const changedEvidence =
         this.facts.size !== before ||
-        this.directoryMappings.size !== beforeMappings
+        this.directoryMappings.size !== beforeMappings;
+      const status = partial ? "unresolved" : "checked";
+      if (
+        changedEvidence ||
+        (currentContext && (question.status !== status || changedExplanation))
       )
         this.revision++;
-      question.status = "checked";
+      if (!currentContext) continue;
+      question.status = status;
       if (reason === undefined) delete question.reason;
       else question.reason = reason;
       question.source = source;
     }
   }
 
-  private lookupState(path: string) {
-    const question = this.questions.get(path);
-    if (question === undefined) return undefined;
+  private lookupState(path: string, question: ServiceQuestion) {
     return hasDirectory(path, this.coveredDirectories)
       ? "checked"
       : question.status;
   }
 
   serviceResolution() {
-    let pending = 0;
-    let checked = 0;
-    let unresolved = 0;
+    const counts = { pending: 0, checked: 0, unresolved: 0 };
     const paths: string[] = [];
-    const unresolvedPaths: {
-      path: string;
-      reason: string;
-      source?: string;
-    }[] = [];
+    const unresolvedPaths = [];
     for (const [path, question] of this.questions) {
-      switch (this.lookupState(path)) {
-        case "checked":
-          checked++;
-          break;
-        case "unresolved":
-          unresolved++;
-          if (unresolvedPaths.length < MAX_ITEMS)
-            unresolvedPaths.push({
-              path,
-              reason: question.reason!,
-              ...(question.source === undefined
-                ? {}
-                : { source: question.source }),
-            });
-          break;
-        default:
-          pending++;
-          if (paths.length < MAX_ITEMS) paths.push(path);
+      const status = this.lookupState(path, question);
+      counts[status]++;
+      if (counts[status] > MAX_ITEMS) continue;
+      if (status === "pending") paths.push(path);
+      if (status === "unresolved") {
+        const { reason, source } = question;
+        unresolvedPaths.push({
+          path,
+          reason: reason!,
+          ...(source === undefined ? {} : { source }),
+        });
       }
     }
     return {
       revision: this.revision,
-      pending,
-      checked,
-      unresolved,
+      ...counts,
       paths,
       unresolved_paths: unresolvedPaths,
       ...(this.full && { truncated: true as const }),
@@ -749,6 +713,12 @@ export class EvidenceGraph {
       this.full || size > MAX_ITEMS ? { truncated: true } : {};
     if (options.witness !== undefined && !witness)
       return { matches: [], witness_found: false, ...limit(0) };
+    const witnessPage = (items: Witness[]) => ({
+      witnesses_found: items.length,
+      witnesses: items
+        .slice(0, MAX_ITEMS)
+        .map((item) => this.witnessSummary(item)),
+    });
     const matchingWitnesses = (ids: Set<string>) =>
       [...this.witnesses.values()].filter(({ frames }) =>
         frames.some((id) => ids.has(id)),
@@ -760,27 +730,23 @@ export class EvidenceGraph {
       return boundGraphResponse({
         matches_found: nodes.length,
         matches: nodes.slice(0, MAX_ITEMS),
-        witnesses_found: witnesses.length,
-        witnesses: witnesses
-          .slice(0, MAX_ITEMS)
-          .map((item) => this.witnessSummary(item)),
+        ...witnessPage(witnesses),
         ...limit(Math.max(nodes.length, witnesses.length)),
       });
     }
     if (node === undefined && witness) {
+      const frames = witness.frames.slice(0, MAX_ITEMS);
       return boundGraphResponse({
         witness: this.witnessSummary(witness),
-        frames: witness.frames.slice(0, MAX_ITEMS),
+        frames,
         frame_order: "root_first" as const,
         nodes: nodes.slice(0, MAX_ITEMS),
-        frame_receipts: witness.frames
-          .slice(0, MAX_ITEMS)
-          .map((_, position) => ({
-            position,
-            receiptSelections: this.witnessSelections(witness, [
-              ["frames", position],
-            ]),
-          })),
+        frame_receipts: frames.map((_, position) => ({
+          position,
+          receiptSelections: this.witnessSelections(witness, [
+            ["frames", position],
+          ]),
+        })),
         ...limit(Math.max(witness.frames.length, nodes.length)),
       });
     }
@@ -870,10 +836,7 @@ export class EvidenceGraph {
       const witnesses = matchingWitnesses(new Set([subject.id]));
       return boundGraphResponse({
         ...detail,
-        witnesses_found: witnesses.length,
-        witnesses: witnesses
-          .slice(0, MAX_ITEMS)
-          .map((item) => this.witnessSummary(item)),
+        ...witnessPage(witnesses),
         ...limit(witnesses.length),
       });
     }
@@ -883,8 +846,8 @@ export class EvidenceGraph {
     const directories = new Set<string>();
     const localFile = subject.kind === "file" && subject.scope === undefined;
     const fileParents = localFile ? new Set(parents(subject.name)) : undefined;
-    const lookup = localFile ? this.lookupState(subject.name) : undefined;
     const question = localFile ? this.questions.get(subject.name) : undefined;
+    const lookup = question && this.lookupState(subject.name, question);
     if (localFile) files.add(subject.name);
     for (const fact of this.facts.values()) {
       if (

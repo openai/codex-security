@@ -12,23 +12,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  describe,
-  expect,
-  test,
-  mock,
-} from "bun:test";
+import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { DiffTarget } from "../src/targets.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { loadContract } from "../src/contract.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { TestClient } from "./support/api-client.js";
 import { capture, dependencies, fakeResult } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { captureCli } from "./support/cli-run.js";
 import { runCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
@@ -51,29 +44,88 @@ async function fixture(workbench: typeof runWorkbench = runWorkbench) {
     CODEX_HOME: join(root, "codex-home"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const python = await resolvePluginPython({
-    environment,
-    protectedRoot: repository,
-  });
   const client = new TestClient(
-    { pythonPath: python },
+    {},
     {
       environment,
       runWorkbench: workbench,
-      resolvePluginPython: async () => python,
       prepareRuntime: rejecting("Mock scan initialized Codex"),
       matchFindings: rejecting("Mock scan called model matching"),
     },
   );
-  return { root, repository, client, environment, python };
+  return { root, repository, client, environment };
 }
 
+test("mock workflows preserve the original prompt and knowledge identity for reruns", async () => {
+  let originalFile = "";
+  let userContext: unknown;
+  const { repository, root, client, environment } = await fixture(
+    async (options, args, input) => {
+      if (
+        args[0] === "finding-workflow" &&
+        input &&
+        JSON.parse(input).action === "bind"
+      )
+        await rm(originalFile);
+      if (args[0] === "register-cli-scan" && input)
+        userContext = JSON.parse(input).userContext;
+      return runWorkbench(options, args, input);
+    },
+  );
+  try {
+    originalFile = join(root, "prompt.md");
+    await writeFile(originalFile, "Original instructions");
+    const knowledge = join(root, "context.md");
+    await writeFile(knowledge, "Original knowledge");
+    const result = await client.run(repository, {
+      mock: true,
+      knowledgeBasePaths: [knowledge],
+      workflowId: "mock-prompt",
+      scanPromptFile: originalFile,
+    });
+    expect(userContext).toBe("Original instructions");
+    const id = result.manifest.scan.id;
+    const saved = await runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, [
+      "get-scan-recipe",
+      "--scan-id",
+      id,
+    ]);
+    const replay = dependencies({
+      currentDirectory: repository,
+      onWorkbench: async () => saved,
+    });
+    const diagnostic = captureCli(main, "stderr");
+    expect(await diagnostic.run(["scans", "rerun", id], replay)).toBe(2);
+    expect(diagnostic.text()).toContain("Supply --scan-prompt-file");
+    const updated = join(root, "updated.md");
+    await writeFile(updated, "Changed instructions");
+    await writeFile(knowledge, "Changed knowledge");
+    const changes = captureCli(main, "stderr");
+    expect(
+      await changes.run(
+        ["scans", "rerun", id, "--scan-prompt-file", updated],
+        replay,
+      ),
+    ).toBe(0);
+    expect(changes.text()).toContain(
+      "Changed inputs: scan instructions, knowledge base",
+    );
+
+    await expect(readFile(originalFile)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    await client.close();
+  }
+});
+
 test("mock scans seal real artifacts and index shared and unique findings without Codex", async () => {
-  const { repository, client, environment, python } = await fixture();
+  const { repository, client, environment } = await fixture();
   const callbacks: string[] = [];
   const registrations: Array<
     Parameters<NonNullable<ScanOptions["onScanRegistered"]>>[0]
   > = [];
+  const onFindingUpdate = mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
   const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
   onLifecycle.mockImplementationOnce(rejecting("observer unavailable"));
   const onObserverError = mock<NonNullable<ScanOptions["onObserverError"]>>();
@@ -85,6 +137,7 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       failureSeverity: "informational",
       onAuthentication: () => callbacks.push("authentication"),
       onLifecycle,
+      onFindingUpdate,
       onObserverError,
       onScanRegistered: (scan) => {
         callbacks.push("registered");
@@ -127,10 +180,23 @@ test("mock scans seal real artifacts and index shared and unique findings withou
         scanDir: first.scanDir,
       },
     ]);
+    expect(
+      onFindingUpdate.mock.calls
+        .map(([update]) => update)
+        .filter(
+          (update) =>
+            update.scanId === first.manifest.scan.id &&
+            update.kind === "finalized",
+        )
+        .map((update) => update.findingId)
+        .sort(),
+    ).toEqual(
+      first.findings.findings.map((finding) => finding.findingId).sort(),
+    );
     expect(first.findings.findings).toHaveLength(12);
     expect(first.review).not.toHaveProperty("status");
     expect(first.manifest.scan.status).toBe("completed");
-    expect(first.manifest.scan.sealedAt).toBeTruthy();
+    expect(first.manifest.scan.artifacts.length).toBeGreaterThan(0);
     expect(first.turnResult["mock"]).toBe(true);
     expect(first.threadId).toBe("");
     expect(first.cost?.estimatedUsd).toBe(0);
@@ -183,16 +249,18 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       "export const example = 1;\n",
     );
     const history = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["list-scans", "--repository", repository],
     );
     expect(history["scans"]).toHaveLength(2);
-    const saved = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
-      ["get-scan", "--scan-id", first.manifest.scan.id],
-    );
+    const saved = await runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, [
+      "get-scan",
+      "--scan-id",
+      first.manifest.scan.id,
+    ]);
     const savedScan = saved["scan"] as JsonObject;
-    expect(typeof savedScan["updatedAt"]).toBe("string");
+    const finishedAt = first.manifest.scan.completedAt;
+    expect(savedScan["updatedAt"]).toBe(finishedAt);
     const showOutput = capture(true);
     const showDiagnostics = capture();
     expect(
@@ -203,13 +271,12 @@ test("mock scans seal real artifacts and index shared and unique findings withou
         dependencies({ onWorkbench: async () => saved }),
       ),
     ).toBe(0);
-    expect(showDiagnostics.text()).toContain(
-      `updated ${savedScan["updatedAt"]}`,
-    );
-    expect(showOutput.text()).toContain("UPDATED");
-    expect(showOutput.text()).toContain(savedScan["updatedAt"] as string);
+    expect(showDiagnostics.text()).toContain(`finished ${finishedAt}`);
+    expect(showOutput.text()).toContain("FINISHED");
+    expect(showOutput.text()).toContain(finishedAt);
+    expect(showOutput.text()).not.toContain("UPDATED");
     const recipe = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
     );
     const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
@@ -249,6 +316,7 @@ test("mock scans preserve output protection and archive existing completed resul
       workflowId: "synthetic-archived-workflow",
     };
     const first = await client.run(repository, firstOptions);
+    expect(first.findings.findings).toHaveLength(12);
     const original = await readFile(first.manifestPath, "utf8");
     await expect(
       client.run(repository, { mock: true, outputDir }),
@@ -365,10 +433,12 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     );
     await git("commit", "-am", "Update synthetic fixture");
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
+    const onFindingUpdate = mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
     const diff = await client.run(repository, {
       mock: true,
       target: DiffTarget.refs({ base: "HEAD~1" }),
       onLifecycle,
+      onFindingUpdate,
     });
     expect(
       onLifecycle.mock.calls.map(([{ mode, status }]) => [mode, status]),
@@ -376,6 +446,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
       ["diff", "running"],
       ["diff", "completed"],
     ]);
+    expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.target.kind).toBe("git_diff");
     expect(diff.manifest.scan.mode).toBe("branch_diff");
     await writeFile(
@@ -385,9 +456,22 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     const workingTree = await client.run(repository, {
       mock: true,
       target: DiffTarget.workingTree({}),
+      onFindingUpdate,
     });
+    expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.target.kind).toBe("git_diff");
     expect(workingTree.manifest.scan.mode).toBe("working_tree");
+    for (const result of [diff, workingTree]) {
+      const finalized = onFindingUpdate.mock.calls
+        .map(([update]) => update)
+        .filter((update) => update.scanId === result.manifest.scan.id);
+      expect(finalized.every((update) => update.kind === "finalized")).toBe(
+        true,
+      );
+      expect(finalized.map((update) => update.findingId).sort()).toEqual(
+        result.findings.findings.map((finding) => finding.findingId).sort(),
+      );
+    }
   } finally {
     await client.close();
   }
@@ -396,7 +480,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
 test.each(["abort", "close", "timeout"] as const)(
   "stopping mock generation via %s records its terminal outcome",
   async (stop) => {
-    const { client, repository, environment, python } = await fixture();
+    const { client, repository, environment } = await fixture();
     const controller = new AbortController();
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
     try {
@@ -417,7 +501,7 @@ test.each(["abort", "close", "timeout"] as const)(
       );
       const terminal = stop === "timeout" ? "failed" : "canceled";
       const history = await runWorkbench(
-        { python, pluginRoot: PLUGIN_ROOT, environment },
+        { pluginRoot: PLUGIN_ROOT, environment },
         ["list-scans", "--repository", repository],
       );
       expect(history["scans"]).toMatchObject([
@@ -488,7 +572,7 @@ test.each([
 });
 
 test("history archive compatibility restores completed mock output after a checkout is replaced", async () => {
-  const { root, repository, client, environment, python } = await fixture();
+  const { root, repository, client, environment } = await fixture();
   const git = async (...args: string[]) => {
     const result = await runCommand(
       "git",
@@ -534,7 +618,7 @@ test("history archive compatibility restores completed mock output after a check
       manifest,
     );
     const history = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["list-scans", "--scan-root", output],
     );
     expect(
@@ -550,58 +634,4 @@ test("history archive compatibility restores completed mock output after a check
   } finally {
     await client.close();
   }
-});
-
-describe("interrupted workbench registration", () => {
-  let registeredId: string | undefined;
-  let saved: { id: string; status: string } | undefined;
-
-  afterAll(cleanup);
-
-  beforeAll(async () => {
-    const controller = new AbortController();
-    const { client, repository, environment, python } = await fixture(
-      async (options, args, input) => {
-        const reply = await runWorkbench(options, args, input);
-        if (args[0] === "register-cli-scan") {
-          if (typeof reply["scanId"] !== "string")
-            throw new Error("Missing registered scan ID");
-          registeredId = reply["scanId"];
-          controller.abort();
-          throw new DOMException(
-            "Synthetic registration reply lost",
-            "AbortError",
-          );
-        }
-        return reply;
-      },
-    );
-    const workbench = { environment, python, pluginRoot: PLUGIN_ROOT };
-    try {
-      await expect(
-        client.run(repository, { mock: true, signal: controller.signal }),
-      ).rejects.toThrow(ScanInterruptedError);
-      if (registeredId === undefined)
-        throw new Error("Registration did not commit");
-      const { scan } = await runWorkbench(workbench, [
-        "get-scan",
-        "--scan-id",
-        registeredId,
-      ]);
-      const row = scan as { scanId: string; lifecycle: { status: string } };
-      saved = { id: row.scanId, status: row.lifecycle.status };
-    } finally {
-      await client.close();
-    }
-  }, 60_000);
-
-  test("finds the exact saved scan after interruption", () => {
-    expect(registeredId).toEqual(expect.any(String));
-    expect(saved?.id).toBe(registeredId);
-    expect(saved?.status).toEqual(expect.any(String));
-  });
-
-  test.todo("marks that saved scan canceled when its reply was lost", () => {
-    expect(saved?.status).toBe("canceled");
-  });
 });

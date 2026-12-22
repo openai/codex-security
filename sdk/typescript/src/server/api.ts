@@ -1,6 +1,7 @@
 export { OpenAiFindingEmbedder } from "./embeddings.js";
 export type {
   FindingEmbedder,
+  EmbeddingEndpoint,
   EmbeddingUsageObservation,
   EmbeddingUsageObserver,
 } from "./embeddings.js";

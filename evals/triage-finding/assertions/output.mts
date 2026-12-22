@@ -1,4 +1,38 @@
-import type { TriageResult } from "../types.ts";
+import { asRecord } from "../../../sdk/typescript/src/record.ts";
+
+export function fixHandoffError(finding: Record<string, unknown>) {
+  const handoff = finding.fix_finding_handoff;
+  if (finding.verdict === "confirmed") {
+    if (typeof handoff !== "string" || !handoff.trim()) {
+      return "confirmed finding must include a non-empty fix_finding_handoff";
+    }
+  } else if (handoff !== null) {
+    return "non-confirmed finding must use null for fix_finding_handoff";
+  }
+}
+
+export function readRank(finding: Record<string, unknown>) {
+  const priority = asRecord(finding.exploitability_stack_rank);
+  if (finding.verdict === "not_actionable") {
+    if (
+      priority?.rank !== null ||
+      priority.rank_queue !== null ||
+      !Array.isArray(priority.drivers) ||
+      priority.drivers.length !== 0
+    ) {
+      return "not_actionable finding must use null rank and rank_queue and no drivers";
+    }
+    return null;
+  }
+  if (priority?.rank_queue !== finding.verdict) {
+    return `rank_queue must match verdict ${finding.verdict}`;
+  }
+  const rank = priority?.rank;
+  if (typeof rank !== "number" || !Number.isInteger(rank) || rank < 1) {
+    return "actionable or unresolved finding must use a positive integer rank";
+  }
+  return rank;
+}
 
 export function gradeFailures(failures: string[], successReason: string) {
   const pass = failures.length === 0;
@@ -14,9 +48,12 @@ export function outputText(output: unknown) {
 }
 
 export function hasTriageJson(text: string) {
+  // Consume escaped quotes and backslashes between matches. Retrying a quoted
+  // token at every escaped quote can rescan the entire remaining response.
   for (const [, key, literal] of text.matchAll(
-    /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<=[{,])\s*(?:schema_version|verdict))\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:triage-finding\/v0|confirmed|needs_review|not_actionable)(?=\s*[,}]))/g,
+    /\\["'\\]|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<=[{,])\s*(?:schema_version|verdict))\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:triage-finding\/v0|confirmed|needs_review|not_actionable)(?=\s*[,}]))/g,
   )) {
+    if (key === undefined) continue;
     try {
       const name = /^["']/.test(key)
         ? JSON.parse(key.replace(/^'|'$/g, '"'))
@@ -38,7 +75,7 @@ export function hasTriageJson(text: string) {
   let depth = 0;
   let start = 0;
   for (const match of text.matchAll(
-    /"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g,
+    /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g,
   )) {
     if (match[0] === "{") {
       if (depth++ === 0) start = match.index;
@@ -76,7 +113,7 @@ export function parseExpected(
 
 function parseTriageJson(candidate: string) {
   try {
-    const result = JSON.parse(candidate) as TriageResult;
+    const result = asRecord(JSON.parse(candidate));
     if (result?.schema_version === "triage-finding/v0") return result;
   } catch {
     // The output may contain other text or invalid fenced blocks.

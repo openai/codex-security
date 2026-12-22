@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { format, resolveConfig } from "prettier";
 import { SaxesParser } from "saxes";
+import { isMain } from "./is-main.mjs";
 import type { TestTimings } from "./test-shards.mts";
 
 export function updateTestTimings(
@@ -73,10 +73,7 @@ export function updateTestTimings(
   );
 }
 
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === resolve(process.argv[1])
-) {
+if (isMain(import.meta.url)) {
   const [platform, ...paths] = process.argv.slice(2);
   if (
     !paths.length ||
@@ -91,6 +88,7 @@ if (
   const reports = await Promise.all(
     paths.map((path) => readFile(path, "utf8")),
   );
-  const updated = updateTestTimings(previous, platform, reports);
-  await writeFile(target, `${JSON.stringify(updated, null, 2)}\n`);
+  const json = JSON.stringify(updateTestTimings(previous, platform, reports));
+  const options = await resolveConfig(target);
+  await writeFile(target, await format(json, { ...options, parser: "json" }));
 }

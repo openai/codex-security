@@ -1,7 +1,7 @@
 # Import GitHub code scanning findings
 
-Use the JSON array from `codex-security import github`. It includes each
-alert and the instance GitHub returned for the selected ref.
+`codex-security import github` exports a JSON array containing each alert and
+the instance GitHub returned for the selected ref.
 
 ## Quick start
 
@@ -28,6 +28,9 @@ The command below selects open alerts on the default branch. For a different
 branch, add `--github-ref refs/heads/BRANCH` to the collector command. To
 include fixed and dismissed alerts, add `--github-state all`. For exact
 alerts across states, repeat `--github-alert NUMBER` and omit `--github-state`.
+The collector stops if alert details have a different number or a listed
+instance does not match the requested ref.
+
 Save the complete array without output filters, token limits or `--full-output`.
 Use a private temporary directory outside the checkout.
 
@@ -54,9 +57,9 @@ selected Cloud repository. If the preview matches,
 
 ## Identity and evidence
 
-The host, repository, alert number and ref identify a finding. The same alert
-on two refs keeps separate evidence. The finding URL opens the GitHub alert.
-The file, line and commit come from the selected instance. Severity comes from
+A finding is identified by its host, repository, alert number, and ref. Evidence
+for the same alert on two refs remains separate. Its URL opens the GitHub alert;
+the selected instance supplies the file, line, and commit. Severity comes from
 the rule’s security rating. A SARIF level such as `error` leaves a missing
 security rating `unknown`.
 

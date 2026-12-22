@@ -37,7 +37,7 @@ for argument do
             fi
             ;;
         --config|-c|--output-dir|--workers|--mode|--model|--effort|--provider|\
-            --knowledge-base|--max-attempts|--max-cost|--plugin-path|--python|\
+            --knowledge-base|--max-attempts|--max-cost|--max-total-cost|--plugin-path|--python|\
             --codex|--filter-output|--format|\
             --scan-prompt-file|--post-scan-prompt-file|--validation-prompt-file|\
             --token-limit|--token-offset)

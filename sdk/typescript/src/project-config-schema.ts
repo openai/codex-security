@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { dependencyBoundarySchema } from "./dependency-caller-scope.js";
+import { dependencyScopeSchema } from "./validation/caller-scope.js";
 import {
   DeepScanSettingsSchema,
   FailureSeveritySchema,
@@ -29,38 +29,93 @@ export const ProjectScopeSchema = z.union([
   }),
 ]);
 
-export const ProjectConfigInputSchema = z.strictObject({
+export const dependencyAnalyzersSchema = z
+  .strictObject({
+    repository: z
+      .strictObject({})
+      .optional()
+      .describe("Investigate callers and dependency copies in the checkout."),
+    stacks: z
+      .strictObject({
+        input: nonempty
+          .regex(/\S/u)
+          .optional()
+          .describe(
+            "Stack capture file, directory, or glob relative to the project file.",
+          ),
+      })
+      .optional()
+      .describe("Investigate a captured stack when input is supplied."),
+  })
+  .refine(
+    (value) => Object.keys(value).length > 0,
+    "Select at least one analyzer.",
+  )
+  .meta({ minProperties: 1 });
+
+const validationSettingsSchema = z
+  .strictObject({
+    scope: dependencyScopeSchema,
+    analyzers: dependencyAnalyzersSchema
+      .optional()
+      .describe(
+        "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+      ),
+    evidence_sources: z
+      .array(
+        z.strictObject({
+          server: nonempty.describe("Server name in codex.mcp_servers."),
+          instructions: z
+            .string()
+            .regex(/\S/u)
+            .describe(
+              "When to use this server and what evidence its tools can provide.",
+            ),
+        }),
+      )
+      .optional()
+      .describe(
+        "MCP servers the investigator can query during a reviewed dependency check.",
+      ),
+  })
+  .optional();
+
+const projectConfig = z.strictObject({
   $schema: nonempty
     .optional()
     .describe(
-      "Editor schema URI or relative path. The CLI does not fetch or select a validator from this value.",
+      "Schema URI or path for your editor. The CLI does not fetch it or use it to choose a validator.",
     ),
   auth: ScanSettingsSchema.shape.auth.describe(
-    "Credential-source choice only; never a credential value.",
+    "Choose where to read credentials. Do not put a credential value here.",
   ),
   scan: z
     .strictObject({
       mode: ScanSettingsSchema.shape.mode,
+      inputs: ScanSettingsSchema.shape.leadSources,
+      lead_workers: ScanSettingsSchema.shape.leadWorkers,
+      on_lead_resolution_failure:
+        ScanSettingsSchema.shape.onLeadResolutionFailure,
       max_time_minutes: ScanSettingsSchema.shape.maxTimeMinutes,
       cyber_access_program: ScanSettingsSchema.shape.cyberAccessProgram,
       owner_suggestions: ScanSettingsSchema.shape.ownerSuggestions,
       scope: ProjectScopeSchema.optional().describe(
-        "One scope variant. Omit for the whole repository. Mode compatibility is checked after overrides.",
+        "Choose paths, a committed diff, or working-tree changes. Omit to scan the whole repository. The selected mode must support the scope after overrides.",
       ),
       exclude_paths: ScanSettingsSchema.shape.excludePaths.describe(
         "Literal files or directories relative to the selected repository. Exclusions take precedence over inclusions.",
       ),
       knowledge_base: ScanSettingsSchema.shape.knowledgeBasePaths.describe(
-        "Context files or directories, relative to this file. An empty list selects no additional context.",
+        "Context files or directories relative to the project file. An empty list adds no context.",
       ),
       instructions_file: ScanSettingsSchema.shape.scanPromptFile.describe(
-        "Additional scan instructions, relative to this file.",
+        "File containing additional scan instructions, relative to the project file.",
       ),
       validation_file: ScanSettingsSchema.shape.validationPromptFile.describe(
-        "Custom validation instructions, relative to this file; not supported in active deep scans.",
+        "File containing custom validation instructions, relative to the project file. Not supported in Deep mode.",
       ),
       validation: ValidationProviderSettingsSchema.optional().describe(
-        "Optional host-side follow-up validation provider. Omit to use Codex static validation.",
+        "Host-side validation settings. Configure one or both providers. Omit provider to require an explicit choice for external validation.",
       ),
       deep: z
         .strictObject({
@@ -74,31 +129,18 @@ export const ProjectConfigInputSchema = z.strictObject({
         })
         .optional()
         .describe(
-          "Deep defaults; a valid block may be retained while standard mode is selected.",
+          "Settings for Deep mode. You can keep this block in the file when using standard mode.",
         ),
     })
     .optional(),
-  exploitability: z
-    .strictObject({
-      ...dependencyBoundarySchema.shape,
-      evidence_sources: z
-        .array(
-          z.strictObject({
-            server: nonempty.describe("Server name in codex.mcp_servers."),
-            instructions: z
-              .string()
-              .regex(/\S/u)
-              .describe(
-                "When to use this server and what evidence its tools can provide.",
-              ),
-          }),
-        )
-        .optional()
-        .describe(
-          "MCP servers the investigator can query during a reviewed dependency check.",
-        ),
-    })
-    .optional(),
+  validation: validationSettingsSchema.describe(
+    "Scope, analyzers and evidence sources for cs validate.",
+  ),
+  exploitability: validationSettingsSchema.meta({
+    deprecated: true,
+    description:
+      "Deprecated alias for validation. Specify only one of the two keys.",
+  }),
   codex: z
     .object({
       model: nonempty.optional(),
@@ -108,30 +150,46 @@ export const ProjectConfigInputSchema = z.strictObject({
     .catchall(z.json())
     .optional()
     .describe(
-      "Native Codex overrides. Common key types are checked here; existing native and wrapper restrictions still apply.",
+      "Codex configuration overrides. Common keys are type-checked here; Codex and scan restrictions also apply.",
     ),
   limits: z
     .strictObject({
       max_cost_usd_per_scan: ScanSettingsSchema.shape.maxCostUsd.describe(
-        "Estimated USD limit per launched scan attempt, not a total batch budget. Omit for no limit.",
+        "Estimated cost limit in USD for each scan attempt. This is not a total batch budget. Omit for no limit.",
       ),
     })
     .optional(),
   policy: z
     .strictObject({
       fail_on_severity: FailureSeveritySchema.optional().describe(
-        "Exit threshold; does not filter retained findings. Omit for report-only behavior.",
+        "Fail when a reported finding reaches this severity. All findings are retained. Omit to report without failing on findings.",
       ),
     })
     .optional(),
   output: z
     .strictObject({
       directory: ScanSettingsSchema.shape.outputDir.describe(
-        "Artifact directory relative to this file; existing outside-worktree checks still apply.",
+        "Artifact directory relative to the project file. It must be outside the scan target and enclosing Git worktrees.",
       ),
     })
     .optional(),
 });
+
+export const validationConfigConflict =
+  "Combine validation and exploitability settings under validation.";
+
+export const ProjectConfigInputSchema = projectConfig
+  .refine(
+    (input) =>
+      input.validation === undefined || input.exploitability === undefined,
+    validationConfigConflict,
+  )
+  .meta({
+    not: {
+      properties: { validation: true, exploitability: true },
+      required: ["validation", "exploitability"],
+    },
+  });
 
 export type ProjectConfigInput = z.infer<typeof ProjectConfigInputSchema>;
 export type ProjectScope = z.infer<typeof ProjectScopeSchema>;
@@ -145,7 +203,7 @@ export function projectConfigJsonSchema() {
     }),
     title: "Codex Security project configuration",
     description:
-      "Input schema for explicitly selected YAML or JSON project files. Filesystem, active scan combinations, native configuration, and runtime availability are checked separately.",
+      "Schema for YAML or JSON project files selected by the user. Paths, scan settings, Codex configuration, and runtime availability are checked separately.",
     $comment:
       "Generated from ProjectConfigInputSchema. Defaults are annotations; apply defaults only after merging input layers.",
   };

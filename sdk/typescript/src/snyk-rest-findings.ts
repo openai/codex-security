@@ -28,20 +28,22 @@ import {
 } from "./hosted-git-repository.js";
 import {
   hostedNumberToken,
+  hostedResponseRecord as record,
+  stringifyHostedResponse,
   parseHostedScannerJson,
   stringifyHostedEvidence,
   hostedScannerHttp,
   hostedRepositoryUrl,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
 import { regexes } from "zod/v4/core";
 import {
   array,
+  isGuid,
   normalizeRecords,
-  record as scannerRecord,
   hostedRepositoryPath,
   repositoryFilePath,
   requiredText,
@@ -152,15 +154,8 @@ export interface SnykIssuesExport extends SnykScope {
   pages: { startingAfter: string | null; responseJson: string }[];
 }
 
-function isUuid(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value)
-  );
-}
-
 function uuid(value: unknown, label: string): string {
-  if (!isUuid(value)) throw new Error(`${label} must be a UUID.`);
+  if (!isGuid(value)) throw new Error(`${label} must be a UUID.`);
   return value.toLowerCase();
 }
 
@@ -213,7 +208,7 @@ function jsonApi(input: unknown, label: string) {
   const document = record(input, label);
   if ("errors" in document)
     throw new Error(
-      `${label}: JSON:API errors: ${JSON.stringify(document["errors"])}`,
+      `${label}: JSON:API errors: ${stringifyHostedResponse(document["errors"])}`,
     );
   return document;
 }
@@ -251,15 +246,8 @@ function checkOrganization(
     );
 }
 
-type RepositoryBinding = {
-  url: string;
-  platform?: "github" | "other";
-  gitlab?: boolean;
-  nativeUrl?: string;
-};
-
 function scmUrl(
-  binding: RepositoryBinding,
+  binding: ExternalSourceRepository,
   remote: string,
 ): string | undefined {
   try {
@@ -286,7 +274,7 @@ function scmUrl(
     const url = normalizeHostedGitRepositoryUrl(
       remote,
       binding.url,
-      binding.platform === "github" || binding.gitlab === true,
+      binding.platform === "github" || binding.platform === "gitlab",
     );
     return hostedRepositoryUrl(url, "Snyk target URL");
   } catch {
@@ -295,7 +283,7 @@ function scmUrl(
 }
 
 export function snykRestRepositoryMatches(
-  binding: RepositoryBinding,
+  binding: ExternalSourceRepository,
   remote: string,
 ): boolean {
   const candidate = scmUrl(binding, remote);
@@ -306,107 +294,108 @@ export function snykRestRepositoryMatches(
   )
     return false;
   const key = (url: string) =>
-    hostedRepositoryUrlKey(url, binding.platform === "github", binding.gitlab);
+    hostedRepositoryUrlKey(
+      url,
+      binding.platform === "github",
+      binding.platform === "gitlab",
+    );
   return key(binding.url) === key(candidate);
 }
 
 /** Git's HTTP checkout may use credentials or spell out the default port. */
 export function snykRestCheckoutMatches(
-  binding: RepositoryBinding,
+  binding: ExternalSourceRepository,
   remote: string,
 ): boolean {
   const url = /^https?:\/\//iu.test(remote) ? remote : scmUrl(binding, remote);
   return url !== undefined && hostedRepositoryMatches(binding, url);
 }
 
-function reportedScm(url: string, origin: string) {
-  const host = gitServiceHostname(new URL(url).hostname);
+function trustedScmBinding(
+  url: string,
+  references: readonly ExternalSourceRepository[],
+  allowed: { github: boolean; gitlab: boolean },
+): ExternalSourceRepository {
+  for (const hint of references) {
+    const github = allowed.github && hint.platform === "github";
+    const gitlab = allowed.gitlab && hint.platform === "gitlab";
+    if (!github && !gitlab) continue;
+    const candidate = { url, platform: github ? "github" : "gitlab" } as const;
+    if (snykRestRepositoryMatches(candidate, hint.url)) return candidate;
+  }
+  return { url, platform: undefined };
+}
+
+function checkRemote(
+  remote: unknown,
+  { sourceRepositoryUrl, product }: Scope,
+  { origin, scm }: ReturnType<typeof projectContext>,
+  references: readonly ExternalSourceRepository[],
+): {
+  platform: ExternalSourceRepository["platform"] | "other";
+  nativeUrl?: string;
+} {
+  const hasRemote = remote !== null && remote !== "";
+  const host = gitServiceHostname(new URL(sourceRepositoryUrl).hostname);
   const publicGitHub = isGitHubCloudHost(host);
   const custom =
     !isPublicGitHost(host) &&
     host !== "dev.azure.com" &&
     !/^[a-z\d-]+\.visualstudio\.com$/u.test(host);
+  const github =
+    origin.startsWith("github") && (!hasRemote || custom || publicGitHub);
   const enterprise =
-    (custom || publicGitHub) &&
+    hasRemote &&
+    github &&
     (origin === "github-enterprise" || origin === "github-server-app");
   const gitlab = origin === "gitlab" && (custom || host === "gitlab.com");
-  const github = origin.startsWith("github") && (custom || publicGitHub);
-  return { custom, publicGitHub, enterprise, gitlab, github };
-}
-
-function trustedScmBinding(
-  url: string,
-  references: readonly ExternalSourceRepository[],
-  allowGitHub: boolean,
-  allowGitLab: boolean,
-): RepositoryBinding {
-  for (const hint of references) {
-    const github = allowGitHub && hint.platform === "github";
-    const gitlab = allowGitLab && hint.platform === "gitlab";
-    if (github || gitlab) {
-      const candidate: RepositoryBinding = {
-        url,
-        platform: github ? "github" : undefined,
-        gitlab,
-      };
-      if (snykRestRepositoryMatches(candidate, hint.url)) return candidate;
-    }
-  }
-  return { url };
-}
-
-function checkRemote(
-  remote: unknown,
-  selected: Scope,
-  origin: string,
-  references: readonly ExternalSourceRepository[],
-) {
-  if (remote === null || remote === "") return;
+  const reportedPlatform = enterprise
+    ? "github"
+    : gitlab
+      ? "gitlab"
+      : undefined;
+  const platform = reportedPlatform ?? (scm && !github ? "other" : undefined);
+  if (!hasRemote) return { platform };
   const url = requiredText(remote, "Snyk target URL");
   // Snyk monitor can render a local path and a Git server as the same HTTP target.
-  if (
-    origin === "cli" &&
-    selected.product === "open-source" &&
-    /^http:\/\//iu.test(url)
-  )
+  if (origin === "cli" && product === "open-source" && /^http:\/\//iu.test(url))
     throw new Error(
       "Snyk CLI HTTP target URL cannot verify a repository. Set an explicit HTTPS URL with snyk monitor --remote-repo-url.",
     );
-  const { custom, publicGitHub, enterprise, gitlab, github } = reportedScm(
-    selected.sourceRepositoryUrl,
-    origin,
-  );
-  const platformNeutral = !scmOrigins.has(origin);
-  const binding: RepositoryBinding =
-    custom && (platformNeutral || references.length > 0)
-      ? trustedScmBinding(
-          selected.sourceRepositoryUrl,
-          references,
-          platformNeutral || github,
-          platformNeutral || gitlab,
-        )
+  const binding: ExternalSourceRepository =
+    custom && (!scm || references.length > 0)
+      ? trustedScmBinding(sourceRepositoryUrl, references, {
+          github: !scm || github,
+          gitlab: !scm || gitlab,
+        })
       : {
-          url: selected.sourceRepositoryUrl,
-          platform: publicGitHub || enterprise ? "github" : undefined,
-          gitlab,
+          url: sourceRepositoryUrl,
+          platform: publicGitHub ? "github" : reportedPlatform,
         };
   if (!snykRestRepositoryMatches(binding, url))
     throw new Error(
       "Snyk target URL does not match the selected source repository URL.",
     );
-  return {
-    github,
-    enterprise,
-    gitlab,
-    // Recheck the exact target with the caller's platform mapping at import time.
-    nativeUrl: url,
-  };
+  // Recheck the exact target with the caller's platform mapping at import time.
+  return { platform, nativeUrl: url };
 }
 
-function projectProduct(manager: unknown): SnykIssuesProduct | undefined {
-  if (manager === "sast") return "code";
-  if (typeof manager === "string" && openSourceProjects.has(manager))
-    return "open-source";
+/** A project can omit its target. An SCM target cannot supply a null integration. */
+function projectLink(
+  resource: Resource,
+  kind: "project" | "target",
+  selected: Scope,
+  origin: string,
+) {
+  if (resource["relationships"] === undefined) return;
+  const links = record(resource["relationships"], `Snyk ${kind} relationships`);
+  if (kind === "project" || links["organization"] !== undefined)
+    checkOrganization(links, selected, true);
+  const name = kind === "project" ? "target" : "integration";
+  if (links[name] === undefined) return;
+  const data = record(links[name], `Snyk ${name} relationship`)["data"];
+  if (data === null && (kind === "project" || !scmOrigins.has(origin))) return;
+  return record(data, `Snyk ${name} linkage`);
 }
 
 function projectContext(project: Resource, selected: Scope) {
@@ -418,48 +407,27 @@ function projectContext(project: Resource, selected: Scope) {
   const manager = requiredText(attributes["type"], "Snyk project type");
   const origin = requiredText(attributes["origin"], "Snyk project origin");
   const scm = scmOrigins.has(origin);
-  if (
-    (!scm && origin !== "cli" && origin !== "api") ||
-    projectProduct(manager) !== selected.product
-  )
+  const supported =
+    selected.product === "code"
+      ? manager === "sast"
+      : openSourceProjects.has(manager);
+  if ((!scm && origin !== "cli" && origin !== "api") || !supported)
     throw new Error(
       `Snyk project type ${manager} from ${origin} is not a supported ${selected.product} project.`,
     );
-  const context = {
+  const link = projectLink(project, "project", selected, origin);
+  const expandedUrl =
+    link?.["attributes"] === undefined
+      ? undefined
+      : record(link["attributes"], "Snyk expanded target attributes")["url"];
+  const targetId = link && resourceId(link, "target");
+  return {
     manager,
     scm,
     origin,
     targetFile: scm ? attributes["target_file"] : null,
-  };
-  const relationships =
-    project["relationships"] === undefined
-      ? undefined
-      : record(project["relationships"], "Snyk project relationships");
-  if (relationships) checkOrganization(relationships, selected, true);
-  const target = relationships?.["target"];
-  const linkage =
-    target === undefined
-      ? null
-      : record(target, "Snyk target relationship")["data"];
-  if (linkage === null)
-    return {
-      ...context,
-      targetId: undefined,
-      lookupTargetId: undefined,
-      expandedUrl: undefined,
-      integration: undefined,
-    };
-  const link = record(linkage, "Snyk target linkage");
-  const expandedUrl =
-    link["attributes"] === undefined
-      ? undefined
-      : record(link["attributes"], "Snyk expanded target attributes")["url"];
-  const targetId = resourceId(link, "target");
-  const integration = checkTargetRelationships(link, selected, origin);
-  return {
-    ...context,
     targetId,
-    integration,
+    integration: link && checkTargetRelationships(link, selected, origin),
     lookupTargetId:
       expandedUrl == null || expandedUrl === "" ? targetId : undefined,
     expandedUrl,
@@ -469,48 +437,35 @@ function projectContext(project: Resource, selected: Scope) {
 function checkTarget(
   value: unknown,
   selected: Scope,
-  {
-    expandedUrl,
-    lookupTargetId,
-    origin,
-    integration,
-  }: ReturnType<typeof projectContext>,
+  context: ReturnType<typeof projectContext>,
   references: readonly ExternalSourceRepository[] = [],
 ) {
-  if (lookupTargetId === undefined) {
-    if (value !== null)
+  const { origin, expandedUrl, lookupTargetId, integration } = context;
+  let url: unknown = expandedUrl ?? null;
+  let fetched;
+  if (lookupTargetId !== undefined) {
+    const target = record(value, "Snyk target resource");
+    if (resourceId(target, "target") !== lookupTargetId)
       throw new Error(
-        "Unexpected separate Snyk target without a project target lookup.",
+        "Snyk target does not match the selected project's target.",
       );
-    return {
-      ...checkRemote(expandedUrl ?? null, selected, origin, references),
-      integrationId: integration?.id,
-      deployment: integration?.deployment,
-    };
-  }
-  const target = record(value, "Snyk target resource");
-  if (resourceId(target, "target") !== lookupTargetId)
-    throw new Error(
-      "Snyk target does not match the selected project's target.",
+    fetched = checkTargetRelationships(
+      target,
+      selected,
+      origin,
+      integration?.deployment,
     );
-  const fetched = checkTargetRelationships(
-    target,
-    selected,
-    origin,
-    integration?.deployment,
-  );
-  if (integration?.id && fetched?.id && integration.id !== fetched.id)
+    if (integration?.id && fetched?.id && integration.id !== fetched.id)
+      throw new Error(
+        "The fetched Snyk target names a different integration than the project's target.",
+      );
+    url = record(target["attributes"], "Snyk target attributes")["url"];
+  } else if (value !== null)
     throw new Error(
-      "The fetched Snyk target names a different integration than the project's target.",
+      "Unexpected separate Snyk target without a project target lookup.",
     );
-  const remote = checkRemote(
-    record(target["attributes"], "Snyk target attributes")["url"],
-    selected,
-    origin,
-    references,
-  );
   return {
-    ...remote,
+    ...checkRemote(url, selected, context, references),
     integrationId: fetched?.id ?? integration?.id,
     deployment: fetched?.deployment ?? integration?.deployment,
   };
@@ -522,27 +477,14 @@ function checkTargetRelationships(
   origin: string,
   linkedDeployment?: string,
 ) {
-  if (target["relationships"] === undefined) return;
-  const relationships = record(
-    target["relationships"],
-    "Snyk target relationships",
-  );
-  if (relationships["organization"] !== undefined)
-    checkOrganization(relationships, selected, true);
-  if (relationships["integration"] === undefined) return;
-  const linkage = record(
-    relationships["integration"],
-    "Snyk integration relationship",
-  )["data"];
-  if (linkage === null && !scmOrigins.has(origin)) return;
-  const integration = record(linkage, "Snyk integration linkage");
-  if (integration["type"] !== "integration")
-    throw new Error("Expected a Snyk integration resource.");
+  const integration = projectLink(target, "target", selected, origin);
+  if (!integration) return;
+  const identifier = resourceIdentifier(integration, "integration");
   const attributes = integration["attributes"];
   // The Targets API allows a null ID on an expanded integration.
   const id =
-    attributes === undefined || integration["id"] !== null
-      ? uuid(integration["id"], "Snyk integration ID")
+    attributes === undefined || identifier !== null
+      ? uuid(identifier, "Snyk integration ID")
       : undefined;
   if (attributes === undefined) return { id };
   const type = requiredText(
@@ -672,39 +614,23 @@ function snykIssueId(
   ]);
 }
 
-function verifySnykFindingId(
-  finding: ExternalFinding,
-  attributes: Resource,
-  source: Scope,
-) {
-  const id = snykIssueId(
-    attributes,
-    source,
-    finding.evidence.source_data?.["snykRestIssueKey"],
-  );
-  if (id !== finding.source_finding_id)
-    throw new Error(
-      "The normalized finding ID does not match the original Snyk issue key and project.",
+/** Apply the same scope and cursor checks to live responses and saved pages. */
+function issuePages(selected: Scope) {
+  const base = issuesEndpoint(selected);
+  const seen = new Set<string>();
+  function read(response: Resource, current: string | null) {
+    const issues = array(response["data"], "Snyk issue page data").map(
+      (value) => scopedIssue(value, selected),
     );
-}
-
-function issuePage(
-  response: Resource,
-  selected: Scope,
-  url: URL,
-  seen: Set<string>,
-  current: string | null,
-) {
-  const issues = array(response["data"], "Snyk issue page data").map((value) =>
-    scopedIssue(value, selected),
-  );
-  const next = nextCursor(response["links"], url, current);
-  if (next !== null) {
-    if (seen.has(next))
-      throw new Error("Snyk Issues pagination repeated a cursor.");
-    seen.add(next);
+    const next = nextCursor(response["links"], base, current);
+    if (next !== null) {
+      if (seen.has(next))
+        throw new Error("Snyk Issues pagination repeated a cursor.");
+      seen.add(next);
+    }
+    return { issues, next };
   }
-  return { issues, next };
+  return { base, read };
 }
 
 export async function collectSnykIssues(
@@ -745,8 +671,7 @@ export async function collectSnykIssues(
         );
   checkTarget(target, selected, context, references);
   const pages: SnykIssuesExport["pages"] = [];
-  const base = issuesEndpoint(selected);
-  const cursors = new Set<string>();
+  const { base, read } = issuePages(selected);
   const issueIds = new Set<string>();
   let startingAfter: string | null = null;
   do {
@@ -754,7 +679,7 @@ export async function collectSnykIssues(
     if (startingAfter !== null)
       url.searchParams.set("starting_after", startingAfter);
     const response = await get(url, "Snyk issue page");
-    const page = issuePage(response, selected, base, cursors, startingAfter);
+    const page = read(response, startingAfter);
     for (const issue of page.issues) {
       const { id } = selectedIssue(issue, selected);
       if (issueIds.has(id))
@@ -765,7 +690,7 @@ export async function collectSnykIssues(
     }
     pages.push({
       startingAfter,
-      responseJson: JSON.stringify(response),
+      responseJson: stringifyHostedResponse(response),
     });
     startingAfter = page.next;
   } while (startingAfter !== null);
@@ -774,10 +699,14 @@ export async function collectSnykIssues(
     ...formatVersion,
     ...selected,
     complete: true,
-    projectJson: JSON.stringify(project),
-    targetJson: JSON.stringify(target),
+    projectJson: stringifyHostedResponse(project),
+    targetJson: stringifyHostedResponse(target),
     pages,
   };
+}
+
+function originalJson(document: Resource, kind: string) {
+  return requiredText(document[kind + "Json"], `Snyk original ${kind}`);
 }
 
 function savedContext(
@@ -792,27 +721,18 @@ function savedContext(
       `Expected ${SNYK_REST_ISSUES_FORMAT} for API version ${snykRestApiVersion}.`,
     );
   const selected = scope(document, document["apiOrigin"]);
+  const projectJson = originalJson(document, "project");
   const project = record(
-    parseHostedScannerJson(
-      requiredText(document["projectJson"], "Snyk original project"),
-    ),
+    parseHostedScannerJson(projectJson),
     "Snyk project resource",
   );
   const context = projectContext(project, selected);
-  const target = parseHostedScannerJson(
-    requiredText(document["targetJson"], "Snyk original target"),
-  );
+  const targetJson = originalJson(document, "target");
+  const target = parseHostedScannerJson(targetJson);
   const remote = checkTarget(target, selected, context, references);
-  const nativeUrl = remote.nativeUrl;
-  const gitlab =
-    remote.gitlab ??
-    reportedScm(selected.sourceRepositoryUrl, context.origin).gitlab;
-  const github = remote.github ?? context.origin.startsWith("github");
-  const platform: SnykIssuesFindings["sourceRepositoryPlatform"] =
-    remote.enterprise ? "github" : context.scm && !github ? "other" : undefined;
   return {
-    project,
-    target,
+    projectJson,
+    targetJson,
     source: {
       ...formatVersion,
       ...selected,
@@ -824,143 +744,152 @@ function savedContext(
       scope: selected,
       scm: context.scm,
       targetId: context.targetId,
-      integrationId: remote.integrationId,
-      deployment: remote.deployment,
       url: selected.sourceRepositoryUrl,
-      platform,
-      ...(gitlab && { gitlab: true }),
-      ...(nativeUrl && { nativeUrl }),
+      ...remote,
     },
   };
+}
+
+function savedReport(
+  value: unknown,
+  references: readonly ExternalSourceRepository[],
+) {
+  if (value === undefined) return;
+  const asset = savedContext(record(value, "Snyk report context"), references);
+  const fields = Object.entries({
+    ...asset.source,
+    projectJson: asset.projectJson,
+    targetJson: asset.targetJson,
+  });
+  return { asset, fields };
 }
 
 const snykRestId = /^snyk-rest:[0-9a-f]{64}$/u;
 
 function originalSnykResource(data: Resource, field: string, json: boolean) {
   const value = data[field + (json ? "Json" : "")];
-  if (!json) return isRecord(value) ? value : undefined;
+  if (!json) return asRecord(value);
   if (typeof value !== "string") return;
   try {
-    const parsed = parseHostedScannerJson(value);
-    return isRecord(parsed) ? parsed : undefined;
+    return asRecord(parseHostedScannerJson(value));
   } catch {
     return;
   }
 }
 
 /** A Snyk Issues resource carries its own product and links to both its organization and project. */
-function linkedSnykResources(
-  data: Resource,
-  json: boolean,
-  hosted: boolean,
-): { issue?: Resource } | undefined {
-  const issue = originalSnykResource(data, "issue", json);
-  if (issue?.["type"] === "issue" && (hosted || isUuid(issue["id"]))) {
-    const attributes = issue["attributes"];
-    const links = issue["relationships"];
-    const relationType = (name: string) => {
-      const link = isRecord(links) ? links[name] : undefined;
-      const resource = isRecord(link) ? link["data"] : undefined;
-      return isRecord(resource) && (hosted || isUuid(resource["id"]))
-        ? resource["type"]
-        : undefined;
-    };
-    if (
-      isRecord(attributes) &&
-      "key" in attributes &&
-      (hosted ||
-        attributes["type"] === issueTypes.code ||
-        attributes["type"] === issueTypes["open-source"]) &&
-      relationType("organization") === "organization" &&
-      relationType("scan_item") === "project"
-    )
-      return { issue };
-  }
-  if (!hosted && data["apiVersion"] !== snykRestApiVersion) return;
+function linkedSnykIssue(issue: unknown, hosted: boolean) {
+  if (
+    !isRecord(issue) ||
+    issue["type"] !== "issue" ||
+    (!hosted && !isGuid(issue["id"]))
+  )
+    return false;
+  const attributes = issue["attributes"];
+  const links = issue["relationships"];
+  const relationType = (name: string) => {
+    const link = isRecord(links) ? links[name] : undefined;
+    const resource = isRecord(link) ? link["data"] : undefined;
+    return isRecord(resource) && (hosted || isGuid(resource["id"]))
+      ? resource["type"]
+      : undefined;
+  };
+  return (
+    isRecord(attributes) &&
+    "key" in attributes &&
+    (hosted ||
+      attributes["type"] === issueTypes.code ||
+      attributes["type"] === issueTypes["open-source"]) &&
+    relationType("organization") === "organization" &&
+    relationType("scan_item") === "project"
+  );
+}
+
+function linkedSnykResources(data: Resource, json: boolean, hosted = false) {
+  if (linkedSnykIssue(originalSnykResource(data, "issue", json), hosted))
+    return true;
+  if (!hosted && data["apiVersion"] !== snykRestApiVersion) return false;
   const project = originalSnykResource(data, "project", json);
   const attributes = project?.["attributes"];
   const nativeProject =
     project?.["type"] === "project" &&
-    isUuid(project["id"]) &&
+    isGuid(project["id"]) &&
     isRecord(attributes) &&
     "origin" in attributes &&
     "type" in attributes;
   if (!nativeProject) {
     const target = originalSnykResource(data, "target", json);
-    if (target?.["type"] !== "target" || !isUuid(target["id"])) return;
+    if (target?.["type"] !== "target" || !isGuid(target["id"])) return false;
   }
   if (!hosted) {
     // A project or target alone only identifies an unmarked row with the complete monitor scope.
     try {
       scope(data, data["apiOrigin"]);
     } catch {
-      return;
+      return false;
     }
   }
-  return {};
+  return true;
 }
 
-function snykRowEvidence(finding: ExternalFinding, hostedReport = false) {
-  const retained = finding.evidence.source_data;
-  const marked =
+function markedSnykIssue(finding: ExternalFinding) {
+  return (
     snykRestId.test(finding.source_finding_id) ||
-    isSnykRestFormat(retained?.["format"]);
-  const hosted = hostedReport || marked;
-  const original = retained && linkedSnykResources(retained, true, hosted);
-  const retired = retained && linkedSnykResources(retained, false, hosted);
-  if (original || retired || marked) return { ...original, retired };
+    isSnykRestFormat(finding.evidence.source_data?.["format"])
+  );
 }
 
 export function isSnykRestFinding(finding: ExternalFinding): boolean {
-  return snykRowEvidence(finding) !== undefined;
+  const data = finding.evidence.source_data;
+  if (markedSnykIssue(finding)) return true;
+  return Boolean(
+    data &&
+    (linkedSnykResources(data, true) || linkedSnykResources(data, false)),
+  );
 }
 
 function bindSnykFinding(
   finding: ExternalFinding,
   references: readonly ExternalSourceRepository[],
-  originals: ReturnType<typeof snykRowEvidence>,
-  report?: { fields: Resource; asset: ReturnType<typeof savedContext> },
+  report: ReturnType<typeof savedReport>,
   retain?: (finding: ExternalFinding, source: Resource) => void,
 ) {
   const retained = record(
     finding.evidence.source_data,
     "Original Snyk REST issue evidence",
   );
-  if (originals?.retired)
+  if (
+    linkedSnykResources(retained, false, !!report || markedSnykIssue(finding))
+  )
     throw new Error(
       "A Snyk REST finding must use the current collector's original JSON evidence.",
     );
   const format = retained["format"] ?? SNYK_REST_ISSUES_FORMAT;
   const document: Resource = { ...retained, format };
-  const issue =
-    originals?.issue ??
-    parseHostedScannerJson(
-      requiredText(document["issueJson"], "Snyk original issue"),
-    );
+  const issue = parseHostedScannerJson(originalJson(document, "issue"));
   // A selected issue can retain any of its original monitor fields. Fill only those it omitted.
+  const inherit = report && linkedSnykIssue(issue, true);
   let projected = false;
-  if (report && originals?.issue) {
-    for (const [field, value] of Object.entries(report.fields)) {
-      if (document[field] !== undefined) continue;
+  let asset = report?.asset;
+  for (const [field, value] of report?.fields ?? []) {
+    if (document[field] === undefined && inherit) {
       document[field] = value;
       projected = true;
+    } else if (document[field] !== value) {
+      asset = undefined;
     }
   }
-  // Complete v2 selections normally carry the same verified monitor and native assets on every row.
-  const asset =
-    format === SNYK_REST_ISSUES_FORMAT &&
-    report &&
-    Object.entries(report.fields).every(
-      ([key, value]) => document[key] === value,
-    )
-      ? report.asset
-      : savedContext(document, references);
+  asset ??= savedContext(document, references);
   const { source, repository } = asset;
   const { id: issueId, attributes } = selectedIssue(
     scopedIssue(issue, source),
     source,
   );
-  verifySnykFindingId(finding, attributes, source);
+  const id = snykIssueId(attributes, source, retained["snykRestIssueKey"]);
+  if (id !== finding.source_finding_id)
+    throw new Error(
+      "The normalized finding ID does not match the original Snyk issue key and project.",
+    );
   projectSnykIssue(attributes, asset, { ...retained, format }, "local");
   if (retain) {
     retain(finding, {
@@ -979,26 +908,18 @@ function bindSnykFinding(
 function readIssues(document: Resource, selected: Scope) {
   if (document["complete"] !== true)
     throw new Error("Expected a complete Snyk REST Issues export.");
-  const url = issuesEndpoint(selected);
+  const { read } = issuePages(selected);
   const pages = array(document["pages"], "Snyk issue pages");
   if (!pages.length)
     throw new Error("Incomplete Snyk collection: no issue page.");
-  const seen = new Set<string>();
   let cursor: string | null = null;
   const issues = pages.flatMap((value, index) => {
     const page = record(value, "Snyk saved page");
     if ((index !== 0 && cursor === null) || page["startingAfter"] !== cursor)
       throw new Error("Incomplete or inconsistent Snyk issue page sequence.");
-    const parsed = issuePage(
-      jsonApi(
-        parseHostedScannerJson(
-          requiredText(page["responseJson"], "Snyk original issue page"),
-        ),
-        "Snyk issue page",
-      ),
-      selected,
-      url,
-      seen,
+    const json = requiredText(page["responseJson"], "Snyk original issue page");
+    const parsed = read(
+      jsonApi(parseHostedScannerJson(json), "Snyk issue page"),
       cursor,
     );
     cursor = parsed.next;
@@ -1007,11 +928,6 @@ function readIssues(document: Resource, selected: Scope) {
   if (cursor !== null)
     throw new Error("Incomplete Snyk collection: missing next issue page.");
   return issues;
-}
-
-// Lossless parsing preserves JSON numbers in raw token objects.
-function record(value: unknown, label: string): Resource {
-  return scannerRecord(hostedNumberToken(value) ?? value, label);
 }
 
 function records(parent: Resource, field: string) {
@@ -1195,11 +1111,10 @@ export function normalizeSnykIssues(
     },
     (issue) => {
       const identifier = resourceIdentifier(issue, "issue");
-      const raw = issue["attributes"];
-      const product = isRecord(raw) ? raw["type"] : undefined;
+      const product = asRecord(issue["attributes"])?.["type"];
       // A missing product cannot establish that this resource belongs to another selection.
       if (
-        isUuid(identifier) &&
+        isGuid(identifier) &&
         (!text(product) || product === issueTypes[source.product])
       ) {
         const id = identifier.toLowerCase();
@@ -1213,7 +1128,8 @@ export function normalizeSnykIssues(
     ...result,
     sourceRepositoryUrl: source.sourceRepositoryUrl,
     ...(repository.platform && {
-      sourceRepositoryPlatform: repository.platform,
+      sourceRepositoryPlatform:
+        repository.platform === "gitlab" ? "other" : repository.platform,
     }),
     snykRestContext: source,
   };
@@ -1227,47 +1143,28 @@ export function snykRestImportRepository(
   trustedSources: readonly ExternalSourceRepository[] = [],
   retain?: (finding: ExternalFinding, source: Resource) => void,
   declaredCloudRepository?: string,
-): RepositoryBinding | undefined {
-  const project =
-    input.snykRestContext !== undefined
-      ? savedContext(
-          record(input.snykRestContext, "Snyk report context"),
-          trustedSources,
+): ExternalSourceRepository | undefined {
+  const report = savedReport(input.snykRestContext, trustedSources);
+  const rows =
+    report || input.findings.some(isSnykRestFinding)
+      ? input.findings.map((finding) =>
+          bindSnykFinding(finding, trustedSources, report, retain),
         )
-      : undefined;
-  const rows = input.findings.map((finding) => ({
-    finding,
-    originals: snykRowEvidence(finding, project !== undefined),
-  }));
-  const hosted =
-    project !== undefined || rows.some(({ originals }) => originals);
-  if (!hosted && !declaredCloudRepository) return;
-  const context = project && {
-    asset: project,
-    fields: {
-      ...project.source,
-      projectJson: JSON.stringify(project.project),
-      targetJson: JSON.stringify(project.target),
-    },
-  };
-  const boundRows = hosted
-    ? rows.map(({ finding, originals }) =>
-        bindSnykFinding(finding, trustedSources, originals, context, retain),
-      )
-    : [];
-  const selected = project?.repository.scope ?? boundRows[0]?.scope;
-  const bindings = project ? [...boundRows, project.repository] : boundRows;
-  const repositoryUrl = bindings[0]?.url ?? declaredCloudRepository;
+      : [];
+  const project = report?.asset.repository;
+  const bindings = project ? [...rows, project] : rows;
+  const first = bindings[0];
+  const repositoryUrl = first?.url ?? declaredCloudRepository;
   if (!repositoryUrl) return;
   if (provider !== "snyk")
     throw new Error("Use the snyk provider for Snyk REST issues.");
 
   if (
     project &&
-    boundRows.some(
+    rows.some(
       (row) =>
-        (project.repository.targetId && !row.targetId) ||
-        (project.repository.nativeUrl && !row.nativeUrl),
+        (project.targetId && !row.targetId) ||
+        (project.nativeUrl && !row.nativeUrl),
     )
   )
     throw new Error(
@@ -1282,23 +1179,22 @@ export function snykRestImportRepository(
         "The Snyk project scope names conflicting targets or integrations.",
       );
   }
-  const scopes = boundRows.map(({ scope }) => scope);
-  const claims = new Set(bindings.map((binding) => binding.url));
   if (
-    bindings.some((binding) => binding.scm !== bindings[0]?.scm) ||
-    (selected &&
-      scopes.some(
-        (scope) =>
-          scope.apiOrigin !== selected.apiOrigin ||
-          scope.organizationId !== selected.organizationId ||
-          scope.projectId !== selected.projectId ||
-          scope.product !== selected.product,
-      ))
+    first &&
+    bindings.some(
+      ({ scm, scope }) =>
+        scm !== first.scm ||
+        scope.apiOrigin !== first.scope.apiOrigin ||
+        scope.organizationId !== first.scope.organizationId ||
+        scope.projectId !== first.scope.projectId ||
+        scope.product !== first.scope.product,
+    )
   )
     throw new Error(
       "The normalized finding does not match the retained Snyk project scope.",
     );
 
+  const claims = new Set(bindings.map((binding) => binding.url));
   for (const binding of bindings)
     if (binding.nativeUrl) claims.add(binding.nativeUrl);
   if (input.sourceRepositoryUrl !== undefined)
@@ -1311,26 +1207,18 @@ export function snykRestImportRepository(
     }))
       claims.add(native);
   }
-  if (
-    new Set(boundRows.map(({ issueId }) => issueId)).size !== boundRows.length
-  )
+  if (new Set(rows.map(({ issueId }) => issueId)).size !== rows.length)
     throw new Error(
       "The normalized Snyk selection contains overlapping issue IDs.",
     );
   for (const url of urls) claims.add(url);
   // Saved SCM metadata can contradict a caller's mapping but cannot establish one.
-  const source = trustedScmBinding(
-    repositoryUrl,
-    trustedSources,
-    input.sourceRepositoryPlatform !== "other" &&
-      bindings.every(
-        (binding) => binding.platform !== "other" && !binding.gitlab,
-      ),
-    input.sourceRepositoryPlatform !== "github" &&
-      bindings.every(
-        (binding) => binding.gitlab || binding.platform === undefined,
-      ),
-  );
+  const allows = (platform: "github" | "gitlab") =>
+    bindings.every((row) => !row.platform || row.platform === platform);
+  const source = trustedScmBinding(repositoryUrl, trustedSources, {
+    github: input.sourceRepositoryPlatform !== "other" && allows("github"),
+    gitlab: input.sourceRepositoryPlatform !== "github" && allows("gitlab"),
+  });
   for (const url of claims)
     if (!snykRestRepositoryMatches(source, url))
       throw new Error(

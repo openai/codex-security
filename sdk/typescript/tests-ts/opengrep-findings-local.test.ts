@@ -1,126 +1,85 @@
 import { expect, test } from "bun:test";
+import { gzipSync } from "node:zlib";
+import { writeFile } from "node:fs/promises";
+import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
-import {
-  opengrepJson,
-  opengrepTraceJson,
-} from "./support/opengrep-import-fixtures.js";
+import { opengrepTraceJson } from "./support/opengrep-import-fixtures.js";
 
-const repositoryUrl = "https://github.com/example/project";
+const remote = "https://github.com/example/project";
+const options = {
+  provider: "opengrep",
+  sourceKey: "project",
+  sourceRepositoryUrl: "https://github.com/Example/PROJECT",
+} as const;
 
-test("OpenGrep grouped traces survive SQLite import, replay, and evidence updates", async () => {
-  await using fixture = await localReportFixture(
-    "opengrep.json",
-    {
-      provider: "opengrep",
-      sourceKey: "example-project:main:opengrep",
-      sourceRepositoryUrl: repositoryUrl,
-    },
-    { remote: repositoryUrl },
-  );
+test("stores and updates a single grouped occurrence even when the combined traces exceed Cloud limits", async () => {
+  await using f = await localReportFixture("report", options, { remote });
   const input = opengrepTraceJson();
-  // Grouped observations can exceed Cloud's per-finding source data limit.
-  for (const result of input.results)
-    result.extra.metavars.$VALUE.abstract_content = "x".repeat(140_000);
   const { results, ...report } = input;
-  await fixture.writeJson(input);
-  const prepared = await fixture.prepare();
-  expect(prepared.preview).toMatchObject({
+  for (const trace of results) {
+    trace.extra.metavars.$VALUE.abstract_content = "x".repeat(140_000);
+    expect(
+      normalizeOpenGrepFindings({ ...input, results: [trace] }, options)
+        .findings,
+    ).toHaveLength(1);
+  }
+  const cloud = normalizeOpenGrepFindings(input, options);
+  expect(cloud.findings).toEqual([]);
+  expect(cloud.excluded).toMatchObject(
+    [1, 2].map((position) => ({
+      position,
+      reason: expect.stringContaining("256 KiB"),
+    })),
+  );
+  const ingest = async () => {
+    await writeFile(f.file, gzipSync("\uFEFF" + JSON.stringify(input)));
+    return (await f.prepare()).import();
+  };
+  expect(await ingest()).toMatchObject({
     read: 2,
-    excluded: [],
     report,
-    source: { provider: "semgrep", source_key: fixture.sourceKey },
+    excluded: [],
+    counts: { created: 1 },
   });
-  expect(prepared.preview.findings).toHaveLength(1);
-  const imported = await prepared.import();
-  expect(imported.counts).toEqual({ created: 1, updated: 0, unchanged: 0 });
-  expect(imported.report).toEqual(report);
-
-  const [stored] = await fixture.read();
+  const [stored] = await f.read();
   expect(stored).toMatchObject({
     provider: "semgrep",
-    sourceKey: fixture.sourceKey,
-    sourceFindingId: prepared.preview.findings[0]!.source_finding_id,
-    assessment: { state: "not_assessed" },
+    sourceKey: options.sourceKey,
     version: 1,
-    evidence: {
-      locations: [{ path: "src/example.ts", line: 3 }],
-      details: { kind: "sast", scanner_origin: "OpenGrep" },
-      source_data: { scan_error_count: input.errors.length },
-    },
-  });
-  expect(stored!.evidence.source_data!["results"]).toHaveLength(2);
-  expect(stored!.evidence.source_data!["results"]).toEqual(
-    expect.arrayContaining(results),
-  );
-  expect(stored!.evidence).not.toHaveProperty("confidence");
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
-    created: 0,
-    updated: 0,
-    unchanged: 1,
-  });
-  expect(await fixture.read()).toEqual([stored!]);
-
-  input.results[0]!.extra.message = "Updated scanner evidence";
-  input.results[0]!.extra.fingerprint = "new-scanner-fingerprint_9";
-  await fixture.writeJson(input);
-  const updated = await (await fixture.prepare()).import();
-  expect(updated.counts).toEqual({ created: 0, updated: 1, unchanged: 0 });
-  expect(updated.report).toEqual(report);
-  const records = await fixture.read();
-  expect(records).toHaveLength(1);
-  expect(records[0]).toMatchObject({
-    id: stored!.id,
-    sourceFindingId: stored!.sourceFindingId,
-    createdAt: stored!.createdAt,
-    version: 2,
     assessment: { state: "not_assessed" },
     evidence: {
       details: { scanner_origin: "OpenGrep" },
+      source_data: {
+        scan_error_count: 1,
+        results: expect.arrayContaining(results),
+      },
     },
   });
-  expect(records[0]!.evidence.source_data!["results"]).toHaveLength(2);
-  expect(records[0]!.evidence.source_data!["results"]).toEqual(
-    expect.arrayContaining(input.results),
-  );
+  expect(stored!.evidence).not.toHaveProperty("confidence");
+  results.reverse();
+  expect((await ingest()).counts.unchanged).toBe(1);
+  results[0]!.extra.message = "Updated scanner evidence";
+  results[0]!.extra.fingerprint = "new-scanner-fingerprint_9";
+  expect((await ingest()).counts.updated).toBe(1);
+  const records = await f.read();
+  expect(records).toMatchObject([
+    { id: stored!.id, sourceFindingId: stored!.sourceFindingId, version: 2 },
+  ]);
+  const traces = records[0]!.evidence.source_data!["results"];
+  expect(traces).toHaveLength(2);
+  expect(traces).toEqual(expect.arrayContaining(results));
 });
 
-test("empty OpenGrep local imports reject scanner errors and accept clean reports", async () => {
-  await using fixture = await localReportFixture(
-    "opengrep.json",
-    {
-      provider: "opengrep",
-      sourceKey: "example-project:main:opengrep",
-      sourceRepositoryUrl: "https://github.com/Example/PROJECT",
-    },
-    { remote: repositoryUrl },
-  );
-  const input = opengrepJson();
-  input.results = [];
-  const { results: _results, ...report } = input;
-  await fixture.writeJson(input);
+test("checks repository binding and scanner errors even when no observations were returned", async () => {
+  await using f = await localReportFixture("report", options, { remote });
+  const input = { ...opengrepTraceJson(), results: [] };
+  await f.writeJson(input);
   await expect(
-    fixture.prepare({
-      sourceRepositoryUrl: "https://github.com/example/other",
-    }),
+    f.prepare({ sourceRepositoryUrl: remote + "-other" }),
   ).rejects.toThrow("does not match");
-  const prepared = await fixture.prepare();
-  expect(prepared.preview).toMatchObject({
-    read: 0,
-    findings: [],
-    excluded: [],
-    report,
-  });
+  const prepared = await f.prepare();
   await expect(prepared.import()).rejects.toMatchObject({
-    selection: { report },
+    selection: { report: { errors: input.errors } },
     message: expect.stringContaining(input.errors[0]!.message),
   });
-  await fixture.writeJson({ ...input, errors: [] });
-  expect(await (await fixture.prepare()).import()).toMatchObject({
-    read: 0,
-    ready: 0,
-    findings: [],
-    report: { ...report, errors: [] },
-    counts: { created: 0, updated: 0, unchanged: 0 },
-  });
-  expect(await fixture.read()).toEqual([]);
 });

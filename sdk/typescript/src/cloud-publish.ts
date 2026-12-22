@@ -1,3 +1,4 @@
+import type { PublicationDelivery } from "./publication.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -25,24 +26,28 @@ import {
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { VERSION } from "./version.js";
-import { cloudBaseUrl } from "./cloud-endpoint.js";
-const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = \"file\" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run 'codex-security login', then retry.";
+import { canonicalJson } from "./record.js";
+import { notify } from "./value.js";
+import { CLI_NAME, VERSION } from "./version.js";
+import { cloudPublishUrl } from "./cloud-endpoint.js";
+const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
+
+const cloudTokens = z.object({
+  access_token: z.string().trim().min(1),
+  account_id: z.string().trim().min(1),
+});
+export type CloudCredentials = z.infer<typeof cloudTokens>;
 
 const credentialsSchema = z.object({
   auth_mode: z.literal("chatgpt").optional(),
   OPENAI_API_KEY: z.null().optional(),
-  tokens: z.object({
-    access_token: z.string().trim().min(1),
-    account_id: z.string().trim().min(1),
-  }),
+  tokens: cloudTokens,
 });
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
-  finding_ids: z.array(z.string().min(1)),
-  finding_count: z.number().int().positive(),
+  finding_ids: z.array(z.string().regex(/\S/u)),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {
@@ -54,6 +59,7 @@ export interface CloudPublicationResult {
 }
 
 interface CloudPublicationDependencies {
+  attemptedPayloads?: Set<string>;
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
   signal?: AbortSignal;
@@ -81,7 +87,9 @@ export async function publishScanToCloud(
 
 export async function publishFindingsCsvToCloud(
   csvPath: string,
-  dependencies: CloudPublicationDependencies = {},
+  dependencies: CloudPublicationDependencies & {
+    onRetryHint?: (hint: string) => void;
+  } = {},
 ): Promise<CloudPublicationResult> {
   dependencies.signal?.throwIfAborted();
   let source: string;
@@ -125,7 +133,6 @@ export async function publishFindingsCsvToCloud(
     status: "completed",
     startedAt: timestamp,
     completedAt: timestamp,
-    sealedAt: timestamp,
     target: {
       kind: "directory_snapshot",
       targetId: CSV_TARGET_ID,
@@ -153,14 +160,17 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  return publishCloudPayload(scan, findings, dependencies);
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  return publishCloudPayload(scan, findings, dependencies, retryHint);
 }
 
 async function publishCloudPayload(
   scan: ScanManifest["scan"],
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
-): Promise<CloudPublicationResult> {
+  retryHint = "",
+): Promise<CloudPublicationResult & PublicationDelivery> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
     return {
@@ -172,13 +182,28 @@ async function publishCloudPayload(
     };
   }
   const environment = dependencies.environment ?? process.env;
-  const publishUrl =
-    environment["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim() ||
-    `${cloudBaseUrl(environment)}/cli/findings`;
+  const publishUrl = cloudPublishUrl(environment);
   const credentials = await readCloudCredentials(
     environment,
     dependencies.signal,
   );
+  const payload = {
+    schemaVersion: "1.0",
+    // The v1 publication endpoint includes this legacy member in its payload identity.
+    scan: { ...scan, sealedAt: scan.completedAt },
+    findings,
+  };
+  // Different directories can contain copies of the same sealed report.
+  // A lost response is still an attempt, so record it before sending.
+  if (dependencies.attemptedPayloads) {
+    const digest = sha256(canonicalJson(payload));
+    if (dependencies.attemptedPayloads.has(digest)) {
+      throw new CodexSecurityError(
+        `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
+      );
+    }
+    dependencies.attemptedPayloads.add(digest);
+  }
   const timeout = AbortSignal.timeout(30_000);
   const signal = dependencies.signal
     ? AbortSignal.any([dependencies.signal, timeout])
@@ -193,11 +218,7 @@ async function publishCloudPayload(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({
-        schemaVersion: "1.0",
-        scan,
-        findings,
-      }),
+      body: JSON.stringify(payload),
       redirect: "error",
       signal,
     });
@@ -205,7 +226,7 @@ async function publishCloudPayload(
     dependencies.signal?.throwIfAborted();
     // A lost response does not establish whether the server accepted the POST.
     throw new CodexSecurityError(
-      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.`,
+      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
       { cause: error },
     );
   }
@@ -218,9 +239,11 @@ async function publishCloudPayload(
           ? "The signed-in account is not authorized to publish to Cloud."
           : response.status === 404
             ? "Cloud publication is not available for this account or deployment."
-            : "The request was not retried.";
+            : response.status >= 500
+              ? "The request was not retried. Check whether it was accepted before submitting again."
+              : "The request was not retried.";
     throw new CodexSecurityError(
-      `Cloud publication failed (HTTP ${response.status}). ${detail}`,
+      `Cloud publication failed (HTTP ${response.status}). ${detail}${retryHint}`,
     );
   }
   const receipt = receiptSchema.safeParse(
@@ -240,7 +263,7 @@ async function publishCloudPayload(
     new Set(receipt.data.finding_ids).size !== receipt.data.finding_ids.length
   ) {
     throw new CodexSecurityError(
-      "Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.",
+      `Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.${retryHint}`,
     );
   }
   return {
@@ -248,6 +271,18 @@ async function publishCloudPayload(
     findingIds: receipt.data.finding_ids,
     findingCount: receipt.data.finding_count,
   };
+}
+
+/** @internal Retain the same account and token through approval and upload. */
+export function snapshotCloudCredentials(value: unknown): CloudCredentials {
+  try {
+    return cloudTokens.parse(value);
+  } catch {
+    // Neither parsing errors nor property getters should expose credentials.
+    throw new AuthenticationRequiredError(
+      "Cloud publication requires an access token and account ID.",
+    );
+  }
 }
 
 /** @internal Shared sign-in for local Cloud publishers. */

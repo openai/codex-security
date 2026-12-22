@@ -1,13 +1,8 @@
+import { contextPrices, type Prices } from "./token-prices.js";
 import { bedrockOssPricing } from "./bedrock-oss-pricing.js";
 
 // AWS Bedrock Standard prices, in USD per million tokens. Each route lists
 // the source regions of the request (not cross-region routing destinations).
-type Prices = readonly [
-  input: number,
-  read: number,
-  write: number,
-  output: number,
-];
 type Route = "regional" | "us" | "us-gov" | "in" | "global";
 type Origins = Partial<Record<Route, readonly string[]>>;
 
@@ -16,6 +11,8 @@ const usMantle = [...usEast, "us-west-2"];
 const usGeo = [...usMantle, "us-west-1", "ca-central-1", "ca-west-1"];
 const gov = ["us-gov-east-1", "us-gov-west-1"];
 const india = ["ap-south-1", "ap-south-2"];
+const mantleAndIndia = { regional: usMantle, us: usGeo, in: india };
+const usEast1AndGeo = { regional: ["us-east-1"], us: usGeo };
 const astraGlobal = [
   ...usGeo,
   "eu-central-1",
@@ -63,16 +60,26 @@ function perToken([input, read, write, output]: Prices, scale: number): Prices {
 function offer(
   origins: Origins,
   short: Prices,
-  long?: Prices,
+  longOutput?: number,
   source?: string,
 ) {
-  return { origins, short, long, source };
+  return { origins, ...contextPrices(short, longOutput), source };
 }
 
 function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
     offers,
+  };
+}
+
+const foundationModelPriceList =
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+
+function daybreak6(short: Prices, longOutput: number) {
+  return {
+    source: foundationModelPriceList,
+    offers: [offer({ regional: ["us-east-1"] }, short, longOutput)],
   };
 }
 
@@ -84,129 +91,81 @@ function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
 const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.4": card(
     "54",
-    offer(
-      { regional: usMantle, us: usGeo },
-      [2.75, 0.275, 2.75, 16.5],
-      [5.5, 0.55, 5.5, 24.75],
-    ),
+    offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
     offer({ regional: ["us-gov-west-1"] }, [3.375, 0.3375, 3.375, 20.25]),
     offer(
       { regional: ["us-gov-east-1"] },
       [3.3, 0.33, 3.3, 19.8],
       undefined,
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261102165015/us-gov-east-1/index.json",
+      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261201175412/us-gov-east-1/index.json",
     ),
   ),
   "openai.gpt-5.5": card(
     "55",
-    offer(
-      { regional: usEast, us: usGeo },
-      [5.5, 0.55, 5.5, 33],
-      [11, 1.1, 11, 49.5],
-    ),
+    offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 5.5, 33], 49.5),
   ),
   "openai.gpt-daybreak-blue-5.6-sol": card(
     "daybreak-blue-56-sol",
-    offer(
-      { regional: ["us-east-2"] },
-      [4.4, 0.44, 5.5, 22],
-      [8.8, 0.88, 11, 33],
-    ),
+    offer({ regional: ["us-east-2"] }, [4.4, 0.44, 5.5, 22], 33),
   ),
   "openai.gpt-5.6-cyber": card(
     "56-cyber",
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
     offer({ regional: ["us-gov-east-1"] }, [16.875, 1.6875, 21.09375, 101.25]),
   ),
+  "openai.gpt-daybreak-blue-6-sol": daybreak6([2.2, 0.22, 2.75, 11], 16.5),
+  "openai.gpt-daybreak-blue-6-luna": daybreak6(
+    [0.11, 0.011, 0.1375, 0.55],
+    0.825,
+  ),
+  "openai.gpt-6-cyber": daybreak6([22, 2.2, 27.5, 110], 165),
   "openai.gpt-5.6-luna": card(
     "56-luna",
-    offer(
-      { regional: usMantle, us: usGeo, in: india },
-      [0.22, 0.022, 0.275, 1.32],
-      [0.44, 0.044, 0.55, 1.98],
-    ),
-    offer(
-      { global: gpt56Global },
-      [0.2, 0.02, 0.25, 1.2],
-      [0.4, 0.04, 0.5, 1.8],
-    ),
-    offer(
-      { regional: gov, "us-gov": gov },
-      [0.27, 0.027, 0.3375, 1.62],
-      [0.54, 0.054, 0.675, 2.43],
-    ),
+    offer(mantleAndIndia, [0.22, 0.022, 0.275, 1.32], 1.98),
+    offer({ global: gpt56Global }, [0.2, 0.02, 0.25, 1.2], 1.8),
+    offer({ regional: gov, "us-gov": gov }, [0.27, 0.027, 0.3375, 1.62], 2.43),
   ),
   "openai.gpt-5.6-terra": card(
     "56-terra",
-    offer(
-      { regional: usMantle, us: usGeo, in: india },
-      [2.2, 0.22, 2.75, 13.2],
-      [4.4, 0.44, 5.5, 19.8],
-    ),
-    offer({ global: gpt56Global }, [2, 0.2, 2.5, 12], [4, 0.4, 5, 18]),
-    offer(
-      { regional: gov, "us-gov": gov },
-      [2.7, 0.27, 3.375, 16.2],
-      [5.4, 0.54, 6.75, 24.3],
-    ),
+    offer(mantleAndIndia, [2.2, 0.22, 2.75, 13.2], 19.8),
+    offer({ global: gpt56Global }, [2, 0.2, 2.5, 12], 18),
+    offer({ regional: gov, "us-gov": gov }, [2.7, 0.27, 3.375, 16.2], 24.3),
   ),
-  "openai.gpt-5.6-sol": card(
-    "56-sol",
-    offer(
-      { regional: usEast, us: usGeo },
-      [4.4, 0.44, 5.5, 22],
-      [8.8, 0.88, 11, 33],
-    ),
-    offer({ global: gpt56Global }, [4, 0.4, 5, 20], [8, 0.8, 10, 30]),
-  ),
+  "openai.gpt-5.6-sol": {
+    source: foundationModelPriceList,
+    offers: [
+      offer({ regional: usEast, us: usGeo }, [5.5, 0.55, 6.875, 33], 49.5),
+      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], 45),
+    ],
+  },
   "openai.gpt-6-astra": card(
     "6-astra",
     offer(
       { regional: ["us-east-1", "us-west-2"], us: usGeo },
       [11, 1.1, 13.75, 55],
-      [22, 2.2, 27.5, 82.5],
+      82.5,
     ),
-    offer({ global: astraGlobal }, [10, 1, 12.5, 50], [20, 2, 25, 75]),
+    offer({ global: astraGlobal }, [10, 1, 12.5, 50], 75),
   ),
   "openai.gpt-6-luna": card(
     "6-luna",
-    offer(
-      { regional: ["us-east-1"], us: usGeo },
-      [0.11, 0.011, 0.1375, 0.55],
-      [0.22, 0.022, 0.275, 0.825],
-    ),
-    offer(
-      { global: gpt6Global },
-      [0.1, 0.01, 0.125, 0.5],
-      [0.2, 0.02, 0.25, 0.75],
-    ),
+    offer(usEast1AndGeo, [0.11, 0.011, 0.1375, 0.55], 0.825),
+    offer({ global: gpt6Global }, [0.1, 0.01, 0.125, 0.5], 0.75),
   ),
   "openai.gpt-6-sol": card(
     "6-sol",
-    offer(
-      { regional: ["us-east-1"], us: usGeo },
-      [2.2, 0.22, 2.75, 11],
-      [4.4, 0.44, 5.5, 16.5],
-    ),
-    offer({ global: gpt6Global }, [2, 0.2, 2.5, 10], [4, 0.4, 5, 15]),
+    offer(usEast1AndGeo, [2.2, 0.22, 2.75, 11], 16.5),
+    offer({ global: gpt6Global }, [2, 0.2, 2.5, 10], 15),
   ),
   "openai.gpt-6.1-sol": card(
     "6-1-sol",
-    offer(
-      { regional: ["us-east-1"], us: usGeo },
-      [2.2, 0.11, 2.75, 11],
-      [4.4, 0.22, 5.5, 16.5],
-    ),
-    offer({ global: gpt6Global }, [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]),
+    offer(usEast1AndGeo, [2.2, 0.11, 2.75, 11], 16.5),
+    offer({ global: gpt6Global }, [2, 0.1, 2.5, 10], 15),
   ),
   "openai.gpt-6.1-terra": card(
     "6-1-terra",
-    offer(
-      { regional: ["us-east-1"], us: usGeo },
-      [1.1, 0.055, 1.375, 5.5],
-      [2.2, 0.11, 2.75, 8.25],
-    ),
-    offer({ global: gpt6Global }, [1, 0.05, 1.25, 5], [2, 0.1, 2.5, 7.5]),
+    offer(usEast1AndGeo, [1.1, 0.055, 1.375, 5.5], 8.25),
+    offer({ global: gpt6Global }, [1, 0.05, 1.25, 5], 7.5),
   ),
 };
 
@@ -251,6 +210,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: "2026-11-05",
+    asOf: "2026-12-04",
   };
 }

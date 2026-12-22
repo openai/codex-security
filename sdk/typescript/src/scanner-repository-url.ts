@@ -1,3 +1,6 @@
+import { CodexSecurityError } from "./errors.js";
+import { isGitHubCloudHost } from "./git-remote.js";
+import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
@@ -64,6 +67,54 @@ export function declaredScannerRepositoryUrl(
       `${provider} --source-repository-url requires an HTTP(S) repository path without credentials, query, fragment, or ambiguous path segments.`,
     );
   return source;
+}
+
+export function localScannerRepository(
+  declared: unknown,
+  references: readonly ExternalSourceRepository[],
+  provider: string,
+) {
+  return scannerRepositoryBinding(declared, provider, "local", references);
+}
+
+/** Match local claims using the checkout’s SCM rules and Cloud claims using catalog keys. */
+export function scannerRepositoryBinding(
+  declared: unknown,
+  provider: string,
+  target: ExternalImportTarget,
+  references: readonly ExternalSourceRepository[] = [],
+) {
+  const url = declaredScannerRepositoryUrl(declared, provider, target);
+  const { hostname } = new URL(url);
+  const platform = isGitHubCloudHost(hostname)
+    ? "github"
+    : hostname === "gitlab.com"
+      ? "gitlab"
+      : references.find((ref) => ref.platform)?.platform;
+  const source: ExternalSourceRepository = { url, platform };
+  // A declared GitLab project keeps its case-sensitive path, even on a custom host.
+  const key = platform === "gitlab" ? repositoryUrlKey : cloudRepositoryUrlKey;
+  const expected = target === "cloud" ? key(url) : undefined;
+  function check(claim: unknown) {
+    const retained = declaredScannerRepositoryUrl(claim, provider, target);
+    const matches =
+      expected === undefined
+        ? hostedRepositoryMatches(source, retained)
+        : key(retained) === expected;
+    if (!matches)
+      throw new CodexSecurityError(
+        `${provider} findings name a different repository than --source-repository-url.`,
+      );
+    return retained;
+  }
+  for (const ref of references) {
+    if (ref.platform && ref.platform !== platform)
+      throw new CodexSecurityError(
+        `${provider} findings declare conflicting repository platforms.`,
+      );
+    check(ref.url);
+  }
+  return { source, check };
 }
 
 /** Check the repository declared for each retained native scope. */
