@@ -6,8 +6,10 @@ export const pluginRunning = `scans.mode='deep' AND scans.status='running' AND s
 export const hasSnapshot = `scans.target_snapshot_digest IS NOT NULL
   AND (scans.target_revision='unversioned' OR length(json_extract(scans.source_scopes_json,'$.deepScanGitInventory'))>0)`;
 
-// Use the same test for coordinator state, progress polling and history.
-export const pausedGeneration = `CASE WHEN run.status='interrupted' AND ${pluginRunning}
+// Legacy interruptions are terminal. The pause marker survives resume for
+// log attribution, so require a nonterminal interruption as well.
+export const pausedGeneration = `CASE WHEN run.status='interrupted' AND run.phase!='terminal'
+  AND ${pluginRunning} AND json_type(scans.source_scopes_json,'$.quotaPausedAt')='text'
   AND ${hasSnapshot} THEN run.coordinator_generation END`;
 
 export function pausedProgress(generation: unknown) {

@@ -146,7 +146,7 @@ test("quota interruption requires the owning thread, claim, generation and concu
 
 test("progress and history show a quota pause until explicit resume", async (t) => {
   const f = await createWorkbenchFixture(t);
-  const { pause, start, owner } = await launch(f);
+  const { pause, start, owner, db } = await launch(f);
   const { scanId } = owner;
   const check = async (paused: boolean) => {
     const { scan } = await f.command("get-scan", { scanId });
@@ -176,6 +176,9 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   for (const { deepScan } of replies)
     assert.equal(deepScan.coordinatorGeneration, 3);
   await check(false);
+  // A later terminal interruption retains the historical pause marker.
+  db.exec("UPDATE deep_scan_runs SET status='interrupted',phase='terminal'");
+  assert.equal((await start()).deepScan.resumeAvailable, undefined);
 });
 
 for (const failures of [
@@ -228,6 +231,19 @@ test("a plugin quota pause cannot be converted into a successful seal, and cance
     (await f.command("get-scan", { scanId: owner.scanId })).scan.quotaPausedAt,
   );
   assert.equal((await start(2)).deepScan.status, "canceled");
+});
+
+test("legacy interruptions cannot resume or bypass launch consent", async (t) => {
+  const f = await createWorkbenchFixture(t);
+  const { start, db } = await launch(f);
+  db.exec("UPDATE deep_scan_runs SET status='interrupted'");
+  assert.equal((await start()).deepScan.resumeAvailable, undefined);
+  await assert.rejects(start(2), /Cannot verify/);
+  const other = await f.command("begin-deep-scan", {
+    ...f.request,
+    threadId: "other",
+  });
+  assert.equal(other.confirmationRequired, true);
 });
 
 for (const sdk of [true, false]) {
@@ -285,13 +301,28 @@ gitTest(
   },
 );
 
-for (const flag of ["assume-unchanged", "skip-worktree"]) {
+for (const hidden of ["assume-unchanged", "skip-worktree", "submodule"]) {
   gitTest(
-    "quota resume verifies raw bytes hidden by git " + flag,
+    "resume and takeover verify raw bytes hidden by " + hidden,
     async (f) => {
-      const path = join(f.targetPath, "fixture.py");
+      const submodule = hidden === "submodule";
+      const dir = submodule ? join(f.targetPath, "child") : f.targetPath;
+      if (submodule) {
+        f.git(
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          "-q",
+          f.targetPath,
+          "child",
+        );
+        f.commit("-qm", "pin child");
+      }
+      const path = join(dir, "fixture.py");
       const original = await readFile(path);
-      f.git("update-index", "--" + flag, "fixture.py");
+      const flag = submodule ? "assume-unchanged" : hidden;
+      f.git("-C", dir, "update-index", "--" + flag, "fixture.py");
       await writeFile(path, "scanned");
       const { pause, start, claim, expire } = await launch(f);
       await pause();
@@ -408,40 +439,3 @@ for (const args of [["--cone"], ["--no-cone", "/fixture.py"]]) {
     },
   );
 }
-
-gitTest(
-  "quota resume verifies raw bytes inside a tracked submodule",
-  async (f) => {
-    const child = join(f.targetPath, "child");
-    const file = join(child, "file.txt");
-    await writePrivateFile(file, "original");
-    const git = (...args: string[]) => f.git("-C", child, ...args);
-    git("init", "-q");
-    git("add", "file.txt");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "nested",
-    );
-    const revision = git("rev-parse", "HEAD").trim();
-    f.git(
-      "update-index",
-      "--add",
-      "--cacheinfo",
-      "160000," + revision + ",child",
-    );
-    f.commit("-qm", "pin child");
-    git("update-index", "--assume-unchanged", "file.txt");
-    const { pause, start } = await launch(f);
-    await pause();
-    await writeFile(file, "different");
-    await assert.rejects(start(2), /contents changed/);
-    await writeFile(file, "original");
-    assert.equal((await start(2)).coordinatorDisposition, "adopted");
-  },
-);

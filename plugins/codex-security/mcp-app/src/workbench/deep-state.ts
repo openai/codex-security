@@ -302,7 +302,7 @@ export async function deepScanCommand(
         if (resume) {
           if (!state.resumeAvailable)
             throw new Error(
-              "Cannot verify the original snapshot. Cancel the paused scan before starting a new one.",
+              "Cannot verify the usage-limit pause or original snapshot. Cancel the paused scan before starting a new one.",
             );
           const pending = concurrentConfirmation(
             db,
