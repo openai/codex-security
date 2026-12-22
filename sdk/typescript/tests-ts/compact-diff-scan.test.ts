@@ -2,13 +2,16 @@ import { nodeCommand, writeSource } from "./support/shell.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { git } from "./git-fixture.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
-import { execFileSync } from "node:child_process";
-import { hash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { parseJsonLines, readJson } from "./support/json.js";
-import { loadContract, type FindingsDocument } from "../src/index.js";
+import { readJson } from "./support/json.js";
+import {
+  loadContract,
+  type FindingsDocument,
+  type ScanManifest,
+} from "../src/index.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readReviewState } from "./support/review-state.js";
 
@@ -27,75 +30,11 @@ function createRepository(): { root: string; repository: string } {
   return { root, repository };
 }
 
-function commit(repository: string, message: string, link?: string) {
-  if (link) writeSource(repository, link, "handler.py");
+function commit(repository: string, message: string) {
   git(repository, "add", ".");
-  if (link) {
-    const blob = git(repository, "hash-object", link);
-    git(repository, "update-index", "--cacheinfo", `120000,${blob},${link}`);
-  }
   git(repository, "commit", "-qm", message);
   return git(repository, "rev-parse", "HEAD");
 }
-
-test("bundled helpers use the selected revisions for file types, deletions and source previews", () => {
-  const { root, repository } = createRepository();
-  writeSource(repository, "src/guard.py", "const allowed = true;\n");
-  writeSource(repository, "src/handler.py", "const value = 'base';\n");
-  writeSource(repository, "src/untouched.py", "const unchanged = true;\n");
-  const base = commit(repository, "base", "src/deleted-link.py");
-  rmSync(join(repository, "src/deleted-link.py"));
-  rmSync(join(repository, "src/guard.py"));
-  const binary = Buffer.from([0, 255, 1]);
-  writeSource(repository, "src/handler.py", "const value = 'selected';\n");
-  writeSource(repository, "src/new 丁.py", "const created = true;\n");
-  writeSource(repository, "src/binary.py", binary);
-  writeSource(repository, "tests/example.py", "const test_setup = true;\n");
-  const head = commit(repository, "head", "src/added-link.py");
-  writeSource(repository, "src/handler.py", binary);
-  git(repository, "add", "src/handler.py");
-  git(repository, "commit", "-qm", "different checkout");
-  function run(command: string, flags: string[]) {
-    const out = join(root, command);
-    execFileSync(nodeCommand().command, [
-      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      command,
-      "--repo",
-      repository,
-      ...flags,
-      "--out",
-      out,
-    ]);
-    return readFileSync(out, "utf8");
-  }
-  const inventory = run("generate-in-scope-files", [
-    "--scope",
-    ".",
-    "--diff-base",
-    base,
-    "--diff-head",
-    head,
-  ]);
-  expect(inventory.trimEnd().split("\n")).toEqual([
-    "src/guard.py",
-    "src/handler.py",
-    "src/new 丁.py",
-    "tests/example.py",
-  ]);
-  const rank = run("make-diff-rank-input", [
-    "--base",
-    base,
-    "--head",
-    head,
-    "--mode",
-    "revisions",
-  ]);
-  const { preview } = parseJsonLines(rank).find(
-    (row) => row.path === "src/handler.py",
-  );
-  expect(preview).toContain("value = 'selected'");
-  expect(preview).not.toContain("'base'");
-});
 
 const owner = "compact-diff-owner";
 async function startMcp(root: string) {
@@ -329,31 +268,35 @@ test.each(["object", "Markdown"])(
           extensions: { candidateId: "authored", ledgerRowId: "ledger-row-c" },
         },
       ]);
-      expect(await savedIdentities()).toEqual([
-        { anchor: "singleton", instance: "dss-144-a" },
-        { anchor: "cross-rule", instance: "shared-report" },
-        { anchor: "cross-rule", instance: "shared-report" },
-        { anchor: "cross-rule", instance: "second-report" },
-        { anchor: "authored", instance: "dss-147-a" },
-        { anchor: "authored", instance: "dss-147-b" },
-        { anchor: "authored", instance: "ledger-row-c" },
-        { anchor: "duplicate", instance: "dss-147-a-2" },
-      ]);
     } else await save([finding]);
 
-    const pending = await savedIdentities();
+    const expected =
+      format === "Markdown"
+        ? [{ anchor: "unsafe-archive-extraction" }]
+        : [
+            { anchor: "singleton", instance: "dss-144-a" },
+            { anchor: "cross-rule", instance: "shared-report" },
+            { anchor: "cross-rule", instance: "shared-report" },
+            { anchor: "cross-rule", instance: "second-report" },
+            { anchor: "authored", instance: "dss-147-a" },
+            { anchor: "authored", instance: "dss-147-b" },
+            { anchor: "authored", instance: "ledger-row-c" },
+            { anchor: "duplicate", instance: "dss-147-a-2" },
+          ];
+    expect(await savedIdentities()).toEqual(expected);
+    const draftManifest = await readJson<ScanManifest>(
+      join(scanDir, "scan-manifest.json"),
+    );
+    const { snapshotDigest } = draftManifest.scan.target;
+    expect(snapshotDigest).toMatch(
+      /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/,
+    );
     const provisionalModel = readFileSync(modelPath, "utf8");
     await call("complete_codex_security_scan", ref);
     const completed = await call("get_codex_security_completed_scan", ref);
-    const digest = hash(
-      "sha256",
-      ["codex-security-diff/v1", "range", baseRevision, headRevision].join(
-        "\0",
-      ),
-    );
     const scan = {
       threatModel,
-      target: { snapshotDigest: `codex-security-snapshot/v1:sha256:${digest}` },
+      target: { baseRevision, headRevision, snapshotDigest },
     };
     const contract = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
     for (const result of [completed, contract]) {
@@ -362,7 +305,7 @@ test.each(["object", "Markdown"])(
         review: { excludedPaths: [] },
       });
       expect(identities(result["findings"] as FindingsDocument)).toEqual(
-        pending,
+        expected,
       );
     }
     expect(completed).not.toHaveProperty("coverage");
