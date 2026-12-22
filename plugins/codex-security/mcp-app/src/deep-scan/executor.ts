@@ -1,6 +1,6 @@
 import {
   InvalidWorkerDraft,
-  toolResultText,
+  toolMessages,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -886,13 +886,7 @@ function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    const messages = [
-      ...(isRecord(item.error) ? [item.error.message] : []),
-      ...toolResultText(item.result),
-    ].filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
+    const messages = toolMessages(item.result, item.error);
     const reason = isRecord(item.result)
       ? "returned an error"
       : isRecord(item.error)

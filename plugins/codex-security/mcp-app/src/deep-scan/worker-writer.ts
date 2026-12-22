@@ -9,15 +9,15 @@ import type { DeepScanPermissionProfilePreflightOptions } from "./permission-pro
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
 // A failed MCP call can have an incomplete result.
-export function toolResultText(result: unknown): string[] {
+export function toolMessages(result: unknown, error?: unknown): string[] {
+  const messages = [record(error)?.message];
   const content = record(result)?.content;
-  return Array.isArray(content)
-    ? content.flatMap((block) =>
-        block?.type === "text" && typeof block.text === "string"
-          ? [block.text]
-          : [],
-      )
-    : [];
+  if (Array.isArray(content))
+    for (const block of content)
+      if (block?.type === "text") messages.push(block.text);
+  return messages.filter(
+    (text): text is string => typeof text === "string" && text.length > 0,
+  );
 }
 
 export class InvalidWorkerDraft extends Error {
@@ -25,13 +25,11 @@ export class InvalidWorkerDraft extends Error {
 
   static classify({ result, error }: McpToolCallItem) {
     // MCP rejects schema errors before our handler can attach its error code.
-    const prefix = `-32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
+    const source = result == null ? "Mcp error:" : "MCP error";
+    const prefix = `${source} -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
     return record(result?.structured_content)?.code === this.code ||
-      (result == null &&
-        typeof error?.message === "string" &&
-        error.message.startsWith(`Mcp error: ${prefix}`)) ||
-      toolResultText(result).some((text) =>
-        text.startsWith(`MCP error ${prefix}`),
+      toolMessages(result, result == null ? error : undefined).some((text) =>
+        text.startsWith(prefix),
       )
       ? "rejected"
       : "transport";
