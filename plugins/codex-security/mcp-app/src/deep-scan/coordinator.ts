@@ -1044,18 +1044,20 @@ export class DeepScanCoordinator {
     });
     // Wait for sibling cleanup before publishing a failure or starting another batch.
     const settled = await Promise.allSettled(scans);
-    let stop: DeepScanNonRetryableError | undefined;
+    const { signal } = this.abortController;
+    let stop: unknown = signal.reason;
+    const outcomes: DiscoveryOutcome[] = [];
     for (const scan of settled) {
-      if (scan.status !== "rejected") continue;
-      if (confirmedOwnershipChange(scan.reason, this.state.scanId))
+      if (scan.status === "fulfilled") outcomes.push(scan.value);
+      else if (confirmedOwnershipChange(scan.reason, this.state.scanId))
         throw scan.reason;
-      stop = terminalError(this.state, stop, scan.reason);
+      else if (shouldPauseForUsageLimit(this.state, stop))
+        stop = terminalError(this.state, stop, scan.reason);
     }
-    if (stop) throw stop;
-    return settled.map((scan) => {
-      if (scan.status === "rejected") throw scan.reason;
-      return scan.value;
-    });
+    // Every rejected worker aborts the batch. A later quota error cannot
+    // replace the persistence or execution error that actually stopped it.
+    if (signal.aborted) throw stop;
+    return outcomes;
   }
 
   private async recoverAcceptedDiscoveries(): Promise<AcceptedDiscovery[]> {
