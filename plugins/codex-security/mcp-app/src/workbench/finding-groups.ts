@@ -32,6 +32,7 @@ export class FindingAliases {
 }
 
 type ScanFilter = {
+  allowedScanIds?: readonly string[];
   clause: string;
   values: string[];
   targetId?: string;
@@ -53,8 +54,12 @@ export function indexedScans(scope?: ScanFilter) {
   // Only the requested target can contribute unbound scans. Check all of
   // its generations for uniqueness, even those outside the selected scope.
   const target = scope?.targetId === undefined ? [] : [scope.targetId];
+  // Restrict the input before inferring a generation for unbound scans.
+  // A filter on selected alone would still let excluded history affect it.
+  const allowed = scope?.allowedScanIds;
   const sql = `WITH recorded AS NOT MATERIALIZED (
     SELECT scans.*, ${generation} AS bound_generation FROM scans
+    ${allowed ? "WHERE scans.id IN (SELECT value FROM json_each(?))" : ""}
   ), generations AS (
     SELECT target_id, min(bound_generation) AS generation FROM recorded
     WHERE bound_generation IS NOT NULL ${target.length ? "AND target_id = ?" : ""}
@@ -67,7 +72,15 @@ export function indexedScans(scope?: ScanFilter) {
     FROM recorded scans
     WHERE ${scope?.clause ?? "1"}
   )`;
-  return { sql, values: [...aliases, ...target, ...(scope?.values ?? [])] };
+  return {
+    sql,
+    values: [
+      ...aliases,
+      ...(allowed ? [JSON.stringify(allowed)] : []),
+      ...target,
+      ...(scope?.values ?? []),
+    ],
+  };
 }
 
 export const matchedOccurrences = `FROM scan_comparison_matches m
@@ -320,7 +333,7 @@ function collectGroups<T extends Group>(
   const targets = new Map<string, string>();
   const linked = new Set<string>();
   for (const entry of entries.values()) {
-    if (scope || entry.recorded === null) continue;
+    if ((scope && !scope.allowedScanIds) || entry.recorded === null) continue;
     const key = root(entry.id);
     if (targets.has(key) && targets.get(key) !== entry.targetId)
       linked.add(key);

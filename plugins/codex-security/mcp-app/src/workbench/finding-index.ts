@@ -99,7 +99,6 @@ export async function listGlobalFindings(
     projectionAvailable: true,
   };
   if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
-  const query = caseFold(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     let repository = request.repository;
     if (request.targetId !== undefined) {
@@ -119,6 +118,25 @@ export async function listGlobalFindings(
       throw new Error(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
+    const { total: _total, ...page } = findingProjection(request)(
+      database,
+      decoder,
+      scope,
+    );
+    return page;
+  });
+}
+
+export function findingProjection(request: GlobalFindings) {
+  const limit = Math.min(20, request.limit ?? 20);
+  const offset = request.offset ?? 0;
+  const query = caseFold(stripScanText(request.query ?? ""));
+  return (
+    database: DatabaseSync,
+    decoder: TextDecoder,
+    scope: Parameters<typeof findingGroups>[1],
+  ) => {
+    const singleGeneration = scope && !scope.allowedScanIds;
     const index = findingGroups(database, scope);
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
@@ -138,13 +156,16 @@ export async function listGlobalFindings(
         string,
         string,
       ];
-      latestScan.set(scope ? "" : generation, id);
+      latestScan.set(singleGeneration ? "" : generation, id);
     }
 
     // Load display fields only for the selected occurrence of each component.
     // Queries match the original text before applying preview byte limits.
+    const matchPath = scope?.allowedScanIds
+      ? ""
+      : " OR finding_matches(CAST(t.current_path AS BLOB))";
     const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
+      ? ` AND (${findingSearch(database, decoder, query)}${matchPath})`
       : "";
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
@@ -178,7 +199,7 @@ export async function listGlobalFindings(
       .slice(offset, offset + limit)
       .map(({ group, item = details(group.latest.id)!, status }) => {
         const { latest, decision } = group;
-        const last = latestScan.get(scope ? "" : latest.generation);
+        const last = latestScan.get(singleGeneration ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
             index.compare(a, b) || compareCodePoints(idA, idB),
@@ -209,11 +230,14 @@ export async function listGlobalFindings(
         };
       });
     return {
-      ...empty,
+      limit,
+      offset,
+      projectionAvailable: true,
+      total: selected.length,
       findings,
       nextOffset: offset + limit < selected.length ? offset + limit : null,
     };
-  });
+  };
 }
 
 type Repository = {

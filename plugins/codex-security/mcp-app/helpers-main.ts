@@ -19,6 +19,7 @@ export {
 export { exportScanArtifact } from "./src/artifact-export.js";
 export { sourceReferenceWarnings } from "./src/finding-source.js";
 export { chainReferences } from "./src/lead-citations.js";
+export { readSavedHistory } from "./src/workbench/saved-history.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
 export { preserveProfilePaths } from "./src/helpers/helper-files.js";
