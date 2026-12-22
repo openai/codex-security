@@ -4108,26 +4108,29 @@ counts as a failed patch (exit code 2).
 
 ### Choose a patch model
 
-With the built-in OpenAI provider, standard `patch` and the patch step of
-`scan --patch` prefer `gpt-6.2-astra`. Discovery and validation keep their
-usual settings.
+Use `--model` to choose a model for the whole run. You can also set the
+`model` key with `--codex`. With the built-in OpenAI provider, the default
+depends on the patch mode.
 
-Astra requires access for your login or API project, reasoning effort and
-Cyber access program. If compatibility is unclear, the CLI keeps the usual
-model (default `gpt-5.6-sol`).
+- **Standard mode** prefers `gpt-6.2-astra` for `patch` and the patch step
+  of `scan --patch`. If the CLI can't confirm access for your login or API
+  project, reasoning effort and Cyber access program, it keeps the configured
+  model (default `gpt-5.6-sol`). The CLI prints the model, effort and reason
+  on stderr and uses that model for the batch and `--assess-patch-risk`.
+  Discovery and validation keep their usual settings.
+- **Multi-pass mode** defaults to `gpt-6-sol` for every role. Use
+  `--solver-model`, `--reviewer-model` and `--judge-model` to override the
+  shared model by role. All three reviewers use the same model. Changing a
+  role's model starts a new checkpoint.
 
-- Standard mode prints the model, effort and reason on stderr and uses that
-  model for the batch and `--assess-patch-risk`.
-- Multi-pass defaults to `gpt-6-sol` for all roles. Use `--model` for the
-  whole run. `--solver-model`, `--reviewer-model` (all three reviewers) and
-  `--judge-model` override it by role. Changing a model starts a new checkpoint.
-
-If you have **Daybreak Red** access, we recommend **GPT-6.3 Astra** for
-multi-pass solvers and **GPT-6 Astra** for all three reviewers and the judge.
+For **Daybreak Red**, we recommend GPT-6.3 Astra for multi-pass solvers
+and GPT-6 Astra for reviewers and judges.
 
 ```bash
 codex-security patch finding.md --mode multi-pass \
-  --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra --judge-model gpt-6-astra
+  --solver-model gpt-6.3-astra \
+  --reviewer-model gpt-6-astra \
+  --judge-model gpt-6-astra
 ```
 
 With the built-in OpenAI provider, local `patch` commands use their own
@@ -4155,8 +4158,7 @@ For API keys, check the [required approval and request program](https://develope
 for the model and the project that owns the key. Access checks still apply.
 The CLI won't switch programs or try another model if a request is refused.
 
-An explicit model set with `--model` or `--codex` overrides the default. For
-`scan --patch`, a model set in the scan's project file or selected profile
+For `scan --patch`, a model set in the scan's project file or selected profile
 also applies to both steps, even when it matches the scan default. Setting
 `--effort` alone leaves automatic model selection enabled.
 
@@ -4176,16 +4178,16 @@ codex-security patch "Bind the title parameter in the public catalog query"
 codex-security patch --scan SCAN_ID --codex daybreak=false
 ```
 
-To pin different models, run the commands separately. Replace `SCAN_ID` with
-the completed scan's ID.
+To use different models for scanning and patching, run the commands
+separately. Replace `SCAN_ID` with the completed scan's ID.
 
 ```bash
 codex-security scan . --model gpt-5.6-sol
 codex-security patch --scan SCAN_ID --model gpt-6.2-astra
 ```
 
-These defaults apply to local CLI patching on OpenAI. Custom providers, the
-[SDK](sdk.md#generate-and-verify-a-patch) and the [multi-pass skill](../../../plugins/codex-security/skills/fix-finding-multipass/SKILL.md#model-setup)
+Custom providers, the [SDK](sdk.md#generate-and-verify-a-patch) and the
+[multi-pass skill](../../../plugins/codex-security/skills/fix-finding-multipass/SKILL.md#model-setup)
 have their own model settings.
 
 ### Create or resume a draft pull request

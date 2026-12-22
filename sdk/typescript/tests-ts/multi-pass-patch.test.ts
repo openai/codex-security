@@ -1273,35 +1273,33 @@ test.each([
 );
 
 test.each([
-  ["", "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
-  ["--model shared --reviewer-model review", "shared", "review", "shared"],
+  [[], "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
+  [["--model=shared", "--reviewer-model=review"], "shared", "review", "shared"],
   [
-    "--solver-model solve --reviewer-model review --judge-model score",
+    ["--solver-model=solve", "--reviewer-model=review", "--judge-model=score"],
     "solve",
     "review",
     "score",
   ],
 ] as const)(
-  "multi-pass role models %s",
+  "multi-pass selects the expected model for each role with %j",
   async (flags, solver, reviewer, judge) => {
     const f = await fixture({ automaticModel: true });
-    const { exitCode, stderr } = await f.cli(
-      [finding, ...flags.split(" ").filter(Boolean)],
-      {
-        async runCodex(args, output) {
-          const { patchRole, onAutomaticPatchModel } = output!.appServer!;
-          const model =
-            patchRole === "solver"
-              ? solver
-              : patchRole === "judge"
-                ? judge
-                : reviewer;
-          expect(args).toContain(`model="${model}"`);
-          expect(onAutomaticPatchModel).toBeUndefined();
-          return f.codex(args, output);
-        },
+    const expected = {
+      solver,
+      completeness: reviewer,
+      behavior: reviewer,
+      maintainability: reviewer,
+      judge,
+    };
+    const { exitCode, stderr } = await f.cli([finding, ...flags], {
+      async runCodex(args, output) {
+        const { patchRole, onAutomaticPatchModel } = output!.appServer!;
+        expect(args).toContain(`model="${expected[patchRole!]}"`);
+        expect(onAutomaticPatchModel).toBeUndefined();
+        return f.codex(args, output);
       },
-    );
+    });
     expect(exitCode, stderr).toBe(0);
     expect(f.turns).toHaveLength(5);
   },

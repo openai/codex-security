@@ -9,7 +9,9 @@ Coordinate native Codex subagents for one finding at the requested Git revision 
 
 ## Model setup
 
-Default all roles to `gpt-6-sol`, including Daybreak Blue. For ChatGPT, call `get_codex_security_daybreak_access` once if available. With a fresh Daybreak Red grant, use `gpt-6.3-astra` for solvers and `gpt-6-astra` for reviewers and judges. For each `spawn_agent`, prefer the user’s role-specific model, then their shared model, then the default.
+On ChatGPT, call `get_codex_security_daybreak_access` once if available. With a fresh Daybreak Red grant, default solvers to `gpt-6.3-astra` and reviewers and judges to `gpt-6-astra`. Otherwise, including on Daybreak Blue, default every role to `gpt-6-sol`.
+
+For each `spawn_agent` call, use the model the user chose for that role, then their shared model, then the role's default.
 
 ## Keep assignments independent
 

@@ -273,9 +273,12 @@ describe("scan and patch workflow", () => {
     for (const [options, error] of [
       ["--mode deep", "--mode"],
       ["--candidates 1", "--mode multi-pass"],
-      ["--solver-model solve", "--mode multi-pass"],
-      ["--reviewer-model review", "--mode multi-pass"],
-      ["--judge-model score", "--mode multi-pass"],
+      ["--solver-model solve", "--solver-model requires --mode multi-pass"],
+      [
+        "--reviewer-model review",
+        "--reviewer-model requires --mode multi-pass",
+      ],
+      ["--judge-model score", "--judge-model requires --mode multi-pass"],
       ["--allow-no-patch", "--mode multi-pass"],
       ["--mode multi-pass --allow-no-patch", "--candidates"],
       ["--allow-no-patch --resume-pr branch", "--resume-pr"],

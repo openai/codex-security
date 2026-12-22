@@ -18,8 +18,8 @@ Codex Security is a thin wrapper around Codex and its security plugin.
   let Codex and the selected model/provider validate supplied values. Use
   upstream capability discovery for suggested choices. Preserve credential
   protections, worker permissions, and per-scan configuration isolation.
-- For every model update in this repository, ask, “Should we also change the
-  multi-pass solver, reviewer, or judge defaults in the CLI or the skill?”
+- When updating any model, ask whether the CLI or skill should also change
+  its default models for multi-pass solvers, reviewers, or judges.
 - Mention another `openai/` repository in comments or pull request descriptions
   only after checking that it is public. If you cannot confirm its visibility,
   leave it out.

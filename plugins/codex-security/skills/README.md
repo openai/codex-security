@@ -50,7 +50,7 @@ Use a trusted checkout, a compatible CLI and a disposable Linux Docker executor.
 ## Fix a vulnerability
 
 - [fix-finding](fix-finding/SKILL.md) patches a vulnerability and checks that the fix stops the attack and preserves normal use.
-- [fix-finding-multipass](fix-finding-multipass/SKILL.md) uses native Codex subagents to propose, review and refine a fix for one finding. Optionally name a solver, reviewer or judge model in your request. Select it explicitly to get a diff without changing your checkout.
+- [fix-finding-multipass](fix-finding-multipass/SKILL.md) uses Codex subagents to propose and review a diff for one finding without changing your checkout. Request this skill explicitly. You can choose a model for each role.
 - [verify-fix](verify-fix/SKILL.md) checks an existing fix. Give it the original finding and the current checkout to see whether the fix worked or what evidence is missing.
 - [propose-security-hardening](propose-security-hardening/SKILL.md) compares design changes that could keep the same kind of bug from turning up again.
 
