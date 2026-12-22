@@ -38,10 +38,7 @@ export async function ensureDeepScanDirectories(
   }
 }
 
-export async function writePrivateFile(
-  path: string,
-  content: string,
-): Promise<void> {
+export async function writePrivateFile(path: string, content: string) {
   await fs.mkdir(dirname(path), { recursive: true });
   const handle = await fs.open(path, "wx", 0o600);
   try {
@@ -52,6 +49,7 @@ export async function writePrivateFile(
     await fs.rm(path, { force: true });
     throw error;
   }
+  return path;
 }
 
 // Windows ignores mode 0600. Give the new file a protected DACL for the
@@ -104,6 +102,7 @@ export async function writeWorkerProfile(path: string, content: string) {
       },
     },
   );
+  return path;
 }
 
 const pendingWorkerDrafts = new AsyncLock<string>();

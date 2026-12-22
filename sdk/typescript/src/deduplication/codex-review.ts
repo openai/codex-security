@@ -34,12 +34,12 @@ import {
 import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
-  hasCommandAuth,
   inlineToml,
   modelProviderConfigOverride,
   normalizeLegacyWindowsSandboxOverride,
   resolveCommandAuthConfig,
   resolveCodexProfile,
+  scanProviderAuth,
 } from "../config.js";
 import {
   reviewErrorInstructions,
@@ -255,7 +255,7 @@ export class CodexReviewRunner {
           expandHome(inheritedSqliteHome, environment),
         );
       }
-      if (hasCommandAuth(config)) {
+      if (scanProviderAuth(config, executionConfig).commandAuth) {
         args.push(
           ...modelProviderConfigOverride(
             resolveCommandAuthConfig(config, configuredCodexHome(environment)),

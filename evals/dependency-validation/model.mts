@@ -4,20 +4,17 @@ import {
 } from "../../sdk/typescript/dist/codex-sdk-environment.js";
 import { cp, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import {
-  Codex,
-  type Usage,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import * as auth from "../../sdk/typescript/dist/auth.js";
-import {
-  createIsolatedHome,
-  resolveCodexCommand,
-} from "../../sdk/typescript/dist/runtime.js";
+import { Codex, type Usage } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
 import {
   preflightEval,
   runStructuredTurn,
 } from "../secret-discovery/harness.mts";
-import { inlineToml, withEvalState } from "../secret-discovery/runtime.mts";
+import {
+  configuredCodexHome,
+  inlineToml,
+  withEvalState,
+} from "../secret-discovery/runtime.mts";
 import { routingSettings } from "../workflow-routing/harness.mts";
 
 const plugin = join(import.meta.dirname, "../../plugins/codex-security");
@@ -52,12 +49,8 @@ export async function withModel(
   model: string | undefined,
   execute: (state: ModelState) => Promise<void>,
 ) {
-  const ambientHome = (
-    auth as unknown as typeof import("../../sdk/typescript/src/auth.js")
-  ).configuredCodexHome(process.env);
   await withEvalState(
-    createIsolatedHome,
-    ambientHome,
+    configuredCodexHome(process.env),
     async ({ root, home, signal }) => {
       const codexPath = await realpath(resolveCodexCommand({}).command);
       const settings = routingSettings(home, codexPath);
@@ -105,13 +98,9 @@ export async function runHostedAgent(
   model: string | undefined,
   signal: AbortSignal,
 ) {
-  const ambientHome = (
-    auth as unknown as typeof import("../../sdk/typescript/src/auth.js")
-  ).configuredCodexHome(process.env);
   let usage: Usage | null | undefined;
   await withEvalState(
-    createIsolatedHome,
-    ambientHome,
+    configuredCodexHome(process.env),
     async ({ home, signal: interrupted }) => {
       const codexPath = await realpath(resolveCodexCommand({}).command);
       const { command, environment } = await nativeCodexLaunch(

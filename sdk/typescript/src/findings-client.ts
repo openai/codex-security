@@ -16,7 +16,7 @@ import type { Finding } from "./models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
-} from "./finding-retrieval.js";
+} from "./finding-store.js";
 
 // The service may reorder acknowledgements, but must return every occurrence.
 export function matchesPublishedFindings(

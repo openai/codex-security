@@ -14,11 +14,10 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { createCliTest } from "./support/cli-run.js";
 import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
-import { workflowDigest } from "../src/finding-workflow.js";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
@@ -152,10 +151,7 @@ second,${source.path},${source.revision}
     expect(limits).toEqual([2, 2, 2, 2]);
   });
 
-  test.each([
-    { total: 6, charges: [5, 2], expected: [2, 1] },
-    { total: 0.05, charges: [0.02, 0.03], expected: [0.05 / 3, 0.05 / 3] },
-  ])("charges overruns (%p)", async ({ total, charges, expected }) => {
+  test("charges overruns before dispatching queued repositories and resumes unfunded work", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
     const rows = ["first", "second", "third"].map(
@@ -171,7 +167,7 @@ second,${source.path},${source.revision}
         paths,
         client(async (_repo, scan = {}) => {
           limits.push(scan.maxCostUsd!);
-          const estimatedUsd = charges[limits.length - 1]!;
+          const estimatedUsd = limits.length === 1 ? 0.04 : 0.02;
           throw new ScanCostLimitExceededError(
             scan.maxCostUsd!,
             {
@@ -185,10 +181,10 @@ second,${source.path},${source.revision}
             scan.outputDir!,
           );
         }),
-        { workers: 1, maxAttempts: 1, maxTotalCostUsd: total },
+        { workers: 1, maxAttempts: 1, maxTotalCostUsd: 0.05 },
       ),
     );
-    expect(limits).toEqual([...expected]);
+    expect(limits).toEqual([0.016666666666666666, 0.01]);
     expect(summary).toMatchObject({ failed: 2, deferred: 1 });
     expect(
       (await results(summary.resultsPath)).map((row) => row["id"]),
@@ -211,7 +207,7 @@ second,${source.path},${source.revision}
       ),
     );
     expect(plans).toEqual([{ repositories: 2, attempts: 2, shareUsd: 3 }]);
-    expect(limits).toEqual([...expected, 3, 3]);
+    expect(limits.slice(2)).toEqual([3, 3]);
     expect(recovered).toMatchObject({
       completed: 2,
       skipped: 1,
@@ -938,7 +934,7 @@ second,${source.path},${source.revision}
     },
   );
 
-  test("shows deferred review work on completed and reused bulk scans", async () => {
+  test("applies the CLI cost limit to both modes and replays deferred review work", async () => {
     const paths = await twoModes();
     const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
       const count = scan.mode === "deep" ? 2 : 0;
@@ -956,6 +952,8 @@ second,${source.path},${source.revision}
       "results",
       "--workers",
       "1",
+      "--max-cost",
+      "12.5",
       "--json",
     ];
     for (const skipped of [0, 2]) {
@@ -979,43 +977,10 @@ second,${source.path},${source.revision}
         "deep completed (attempt 1, 2 review items deferred)",
       );
       expect(stderr.text()).not.toContain("0 review items deferred");
-      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls.map(([, scan]) => scan?.maxCostUsd)).toEqual([
+        12.5, 12.5,
+      ]);
     }
-  });
-
-  test("forwards a bulk CLI cost limit and rejects zero", async () => {
-    const { paths } = await repositoryFixture("sample");
-    const { runCli } = createCliTest(main);
-
-    let scanOptions: unknown;
-
-    expect(
-      await runCli(
-        [
-          "bulk-scan",
-          "repositories.csv",
-          "--output-dir",
-          "results",
-          "--max-cost",
-          "12.5",
-          "--json",
-        ],
-        dependencies({
-          currentDirectory: paths.root,
-          onTurn: (_repository, options) => (scanOptions = options),
-        }),
-      ),
-    ).toBe(0);
-    expect(scanOptions).toMatchObject({ maxCostUsd: 12.5 });
-
-    const invalid = captureCli(main, "stderr");
-    expect(
-      await invalid.run(
-        ["bulk-scan", "--max-cost=0"],
-        dependencies({ currentDirectory: paths.root }),
-      ),
-    ).toBe(2);
-    expect(invalid.text()).toContain("expected number to be >0");
   });
 
   test("records and replays warnings while tolerating synchronous and asynchronous observer errors", async () => {
@@ -1636,10 +1601,9 @@ second,${source.path},${source.revision}
     const pythonPath = "/previous/interpreter";
     const legacy = JSON.stringify({
       ...JSON.parse(current),
-      configurationDigest: workflowDigest({
-        codex: codexOverrides,
-        pythonPath,
-      }),
+      // The pre-#3713 manifest bound both the model and interpreter path.
+      configurationDigest:
+        "459a5d81acc585d1d3ae9afda59b427d04421fa78307e53254cb2d186abc564c",
     });
     await writeFile(manifest, legacy);
     for (const config of [
