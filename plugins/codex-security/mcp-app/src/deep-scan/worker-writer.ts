@@ -8,20 +8,28 @@ import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
+// A failed MCP call can have an incomplete result.
+export function toolResultText(result: unknown): string[] {
+  const content = record(result)?.content;
+  return Array.isArray(content)
+    ? content.flatMap((block) =>
+        block?.type === "text" && typeof block.text === "string"
+          ? [block.text]
+          : [],
+      )
+    : [];
+}
+
 export class InvalidWorkerDraft extends Error {
   static readonly code = "invalid_worker_draft";
 
-  static matches({ result }: McpToolCallItem) {
-    if (!result) return false;
-    if (record(result.structured_content)?.code === this.code) return true;
+  static classify({ result }: McpToolCallItem) {
     // MCP rejects schema errors before our handler can attach its error code.
     const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
-    return result.content.some(
-      (block) =>
-        block.type === "text" &&
-        typeof block.text === "string" &&
-        block.text.startsWith(prefix),
-    );
+    return record(result?.structured_content)?.code === this.code ||
+      toolResultText(result).some((text) => text.startsWith(prefix))
+      ? "rejected"
+      : "transport";
   }
 }
 

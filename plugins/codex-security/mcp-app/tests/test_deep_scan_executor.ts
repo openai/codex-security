@@ -2909,6 +2909,11 @@ async function testDraftSubmissionLimit() {
         result: resultWithText("Injected checkpoint write failure"),
       }),
     ]);
+    const incomplete = await run(rejected, {
+      ...failedArtifactTool,
+      result: {},
+    });
+    assert.equal(incomplete.draftSubmissionFailure, "transport");
     assert.equal(failed.draftSubmissionFailure, "rejected");
     assert.equal(failed.draftCall, "failed");
     assert.equal(failed.usage, undefined);

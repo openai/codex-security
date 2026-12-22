@@ -1,5 +1,6 @@
 import {
   InvalidWorkerDraft,
+  toolResultText,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -601,11 +602,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               if (event.type === "item.completed") {
                 if (draftCall === "completed") failures = 0;
                 if (draftCall === "failed" && ++failures === limit) {
-                  draftSubmissionFailure = InvalidWorkerDraft.matches(
+                  draftSubmissionFailure = InvalidWorkerDraft.classify(
                     event.item,
-                  )
-                    ? "rejected"
-                    : "transport";
+                  );
                   await events.return(undefined);
                 }
               }
@@ -889,11 +888,7 @@ function appendItemDiagnostic(
   ) {
     const messages = [
       ...(isRecord(item.error) ? [item.error.message] : []),
-      ...(isRecord(item.result) && Array.isArray(item.result.content)
-        ? item.result.content.flatMap((content) =>
-            isRecord(content) && content.type === "text" ? [content.text] : [],
-          )
-        : []),
+      ...toolResultText(item.result),
     ].filter(
       (message): message is string =>
         typeof message === "string" && message.length > 0,
