@@ -465,6 +465,13 @@ function zippedWheel(version: string, root = "") {
   };
 }
 
+function bundledWheel(version: string, root = "") {
+  const wheel = zippedWheel(version);
+  const path = root + "/bundle.zip";
+  const fullPath = path + "!" + wheel.locations[0]!.fullPath;
+  return { ...wheel, locations: [{ ...file(path), fullPath }] };
+}
+
 function gem(version: string, root = "") {
   const path = `${root}/specifications/nokogiri-${version}-aarch64-linux.gemspec`;
   return { name: "nokogiri", version, type: "gem", locations: [file(path)] };
@@ -481,8 +488,17 @@ const upgrades = [
   [memberJar, "4.1.42.Final", "4.1.86.Final"],
   [wheel, "3.0.8", "3.0.9"],
   [zippedWheel, "1.0.0", "1.0.1"],
+  [bundledWheel, "1.0.0", "1.0.1"],
   [gem, "1.13.6", "1.13.9"],
 ] as const;
+
+test("an invalid path cannot impersonate a versioned installation", () => {
+  const tool = binary("1");
+  const invalid = { ...tool, locations: [{ path: "bin/tool\0" }] };
+  const result = normalizeGrypeFindings(report(match(tool), match(invalid)));
+  expect(result.findings).toHaveLength(1);
+  expect(result.excluded).toMatchObject([{ position: 2 }]);
+});
 
 test("upgrades update versioned installations and replays leave them unchanged", async () => {
   await using fixture = await local();

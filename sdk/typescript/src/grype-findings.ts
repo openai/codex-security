@@ -209,7 +209,8 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
         entry += modernMember(suffix.slice(entry.length));
     }
     const archive = locationId(outer);
-    members.add(entry ? archive + "\0" + locationId(entry) : archive);
+    const chain = entry && entry.split("!/").map(locationId).join("!/");
+    members.add(chain ? archive + "\0" + chain : archive);
   }
   const manifests = [...paths].filter(manifestPath);
   const purl = text(artifact["purl"]);
@@ -241,6 +242,7 @@ function installationKey(artifactName: string, version: string | null) {
   const separators = name.split("-").length - 1;
   const marker = "-" + version;
   return (path: string) => {
+    if (path.includes("\0")) throw new Error("Grype paths cannot contain NUL.");
     if (!version) return path;
     const parts = path.split("/");
     for (const [index, tail] of [
@@ -248,7 +250,6 @@ function installationKey(artifactName: string, version: string | null) {
       [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
     ] as const) {
       const part = parts[index] ?? "";
-      if (part.includes("\0")) continue;
       // Skip separators inside the package name and check just one version boundary.
       const [boundary] = part.matchAll(/[-_.]+/gu).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
