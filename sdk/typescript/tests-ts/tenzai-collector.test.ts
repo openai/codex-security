@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import example from "../../../examples/tenzai/findings.json";
-import { main } from "../src/cli.js";
 import { wireJson } from "../src/hosted-scanner-http.js";
 import { collectTenzaiFindings } from "../src/tenzai-findings.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 const testId = "11111111-2222-4333-8444-555555555555";
 const finding = { ...example[0]!, testId, cvssV4Score: 6.9 };
@@ -43,13 +42,12 @@ function service(...replies: object[]) {
 
 test("import tenzai collects native JSON for all pages", async () => {
   const remote = service(remoteTest, first, last);
-  const cli = createCliTest(main);
-  const status = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     ["import", "tenzai", "0WCfTonfsFCDyJRADVk41d", "--format", "json"],
     { ...dependencies({ environment }), hostedScannerFetch: remote.fetch },
   );
-  expect(status, cli.stderr.text()).toBe(0);
-  expect(JSON.parse(cli.stdout.text())).toEqual([finding, second]);
+  expect(JSON.parse(cli.stdout)).toEqual([finding, second]);
 });
 
 test("collectTenzaiFindings keeps the requested selection while collecting", async () => {
