@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { basename, join, posix, relative, sep } from "node:path";
 import Papa from "papaparse";
@@ -18,7 +19,7 @@ import {
   isExternalSource,
 } from "./dependency-sources.js";
 import { ConfigurationError } from "./errors.js";
-import { pythonName } from "./exploitability/package.js";
+import { pythonName } from "./validation/package.js";
 import { findJavaSource } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
@@ -212,8 +213,7 @@ async function ownsPythonSource(
       if (!rows.errors.length && rows.data.some(([path]) => path === file))
         return true;
     } catch (error) {
-      if (requireRecord || (error as NodeJS.ErrnoException).code !== "ENOENT")
-        continue;
+      if (requireRecord || nodeErrorCode(error) !== "ENOENT") continue;
       // Without a file list only trust a direct name match.
       const name = file.split("/")[0]!.replace(/\.py$/u, "");
       if (pythonName(name) === pythonName(pin.name)) return true;

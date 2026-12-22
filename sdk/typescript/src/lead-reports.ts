@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { DependencyAlert } from "./dependency-leads.js";
-import { cveIdSchema } from "./exploitability/package.js";
+import { cveIdSchema } from "./validation/package.js";
 import { findingGroupRoots } from "./finding-catalogue.js";
 import { isGhsaId } from "./github-identifiers.js";
 import type { SarifLeadContext } from "./sarif-leads.js";
@@ -32,7 +32,7 @@ function normalize(id: string) {
 }
 
 function isAdvisoryId(id: string) {
-  return isGhsaId(id) || cveIdSchema.safeParse(id).success;
+  return isGhsaId(id) || cveIdSchema.validate(id);
 }
 
 /** Resolve staged citations back to input results and known OSV issues. */
@@ -49,9 +49,10 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
   const aliases = Map.groupBy(roots.keys(), (id) => roots.get(id)!);
 
   function issues({ ruleId, context = {} }: LeadResult) {
-    const { aliasGroups = [], citedRules = [] } = context;
+    const { aliasGroups = [], citedRules = [], findingLeadId } = context;
+    const direct = findingLeadId === undefined ? [ruleId] : [];
     const found = new Set<string>();
-    for (const name of [ruleId, ...citedRules, ...aliasGroups.flat()]) {
+    for (const name of [...direct, ...citedRules, ...aliasGroups.flat()]) {
       if (!name) continue;
       const id = normalize(name);
       const root = roots.get(id);
@@ -70,16 +71,25 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
       );
     const { context, ...original } = alert;
     const found = issues(alert);
+    const imported = context?.findingLeadId !== undefined;
+    const label = (imported ? context.findingLeadId : ruleId)?.toUpperCase();
+    const cves = cveIdSchema.validate(label) ? [label] : [];
     // Retain aliases learned from other inputs so the export can stand alone.
-    const ids = [...found].flatMap((id) => aliases.get(id) ?? [id]);
+    const groups = [...found].map((id) => aliases.get(id) ?? [id]);
+    const ids = groups.flat();
+    const advisoryAliasGroups = groups.filter((group) => group.length > 1);
     return {
       citation: {
         report,
         run,
         ...original,
-        ...(ids.length > 0 && { advisoryIds: ids.sort() }),
+        // Explicit empty lists preserve the distinction when re-exported.
+        ...(imported && { cveIds: cves }),
+        ...((imported || ids.length > 0) && { advisoryIds: ids.sort() }),
+        ...(advisoryAliasGroups.length > 0 && { advisoryAliasGroups }),
         ...("sha256" in input && { sha256: input.sha256 }),
       },
+      cves,
       issues: found,
       sites: context?.sites,
       copies:
@@ -110,11 +120,31 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
     return steps;
   }
 
+  // Start only if a dependency issue and a distinct second lead are citable.
+  const id = matches[0]?.ids[0];
+  const first = id && roots.get(normalize(id));
+  const canChain =
+    first !== undefined && results.some((result) => !issues(result).has(first));
   return {
     reports,
     resolveChain,
     hasDependencies: matches.length > 0,
+    canChain,
   };
 }
 
 export type LeadInputs = ReturnType<typeof indexLeadReports>;
+
+export function citeChain(
+  steps: ReturnType<LeadInputs["resolveChain"]>,
+  chainDescription?: string,
+) {
+  const [lead, ...chain] = steps.map((step) => step.citation);
+  if (!chain.length) return lead;
+  return {
+    ...lead,
+    chain,
+    cveIds: [...new Set(steps.flatMap((step) => step.cves))],
+    chainDescription,
+  };
+}

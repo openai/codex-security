@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { renderDependencyCode } from "../src/exploitability/report/audit.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { renderDependencyCode } from "../src/validation/report/audit.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
+} from "../src/validation/report/text.js";
 import {
   repositoryReport,
   report,

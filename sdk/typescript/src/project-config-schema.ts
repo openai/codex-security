@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { dependencyScopeSchema } from "./exploitability/caller-scope.js";
+import { dependencyScopeSchema } from "./validation/caller-scope.js";
 import {
   DeepScanSettingsSchema,
   FailureSeveritySchema,

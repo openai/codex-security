@@ -430,7 +430,8 @@ describe("CodexSecurity finding validation", () => {
               model: "profile-model",
               model_reasoning_effort: "high",
               web_search: "cached",
-              approval_policy: "on-request",
+              // Validation always denies requests, regardless of the scan policy.
+              approval_policy: "nevre",
               analytics: { enabled: false },
               otel: { exporter: "none" },
               responses_api_metadata: {

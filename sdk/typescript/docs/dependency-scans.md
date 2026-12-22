@@ -13,6 +13,17 @@ Each match with readable source becomes a [lead](lead-scans.md). An extra
 reviewer traces calls from your application to the affected code and adds
 findings to your Standard scan report.
 
+With a resolved dependency and a second distinct lead, the CLI saves both reviews and starts one
+fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
+This uses more of the scan's time and cost budget.
+
+On Desktop, enabling **Dependencies** includes this chain check in the
+Standard scan's attack-path review. The report explains how the issues
+connect or why the reviewer ruled out a chain. If a check is blocked, the
+report names the path that remains unverified and what evidence is missing.
+If the scanner can't tell whether an advisory applies to an installed version,
+it saves the version and advisory together so you can check that comparison.
+
 ## Export matches for review
 
 To see which advisories match without calling a model, export them as SARIF.
@@ -54,3 +65,23 @@ To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.m
 independent dependency review for one advisory. Passing the combined
 [`findings.json` to `cs validate`](validation.md#check-first-party-findings)
 runs a first-party assessment of each reported issue.
+
+## Start a scan from an app
+
+In SDK builds, an app can check the input schema of `start_codex_security_scan`
+for `includeDependencies`. Set it to `true` to include dependency review in a
+full-repository Standard scan. Omit it to keep the default scan behavior.
+
+The SDK downloads public OSV archives by ecosystem and matches versions
+locally. The scan reviews matches alongside the code audit. An advisory match
+alone does not establish a finding. Missing source and failed downloads are
+coverage gaps. If one ecosystem's archive is unavailable, the app records
+the gap and keeps matches from the other archives it checked. The code
+audit can still finish. The completed report flags incomplete dependency
+coverage. Check `dependency-review/index.json` in the scan directory for
+the available matches and lookup diagnostics.
+
+Repeated starts of the same scan wait for dependency preparation and reuse
+its saved outcome. If the app cancels the request before that outcome is
+saved, joining the scan retries preparation. Start a new scan to refresh
+completed evidence or retry a recorded download failure.

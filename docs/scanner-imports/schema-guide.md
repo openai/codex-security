@@ -25,7 +25,7 @@ which changes can give an occurrence a different ID.
 | [Amazon Inspector](inspector.md), [Endor Labs](endor.md), [SonarQube Cloud](sonar.md) | Inspector finding ARN, Endor Finding UUID or Sonar issue key. Endor native JSON and SARIF use the same UUID.                                                                             |
 | [ArmorCode](armorcode.md)                                                             | ArmorCode finding ID (`id`) within the source key.                                                                                                                                       |
 | [AWS Continuum](continuum.md)                                                         | Issue ARN for issue exports. For finding exports, a list summary and a detailed response share the finding ARN.                                                                          |
-| [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id` within the local checkout and a stable tenant/asset source key. Use the Code Repository asset UUID in the key.                                                |
+| [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id` within the repository and a stable tenant/asset source key. Use the Code Repository asset UUID in the key.                                                    |
 | [Tenzai](tenzai.md)                                                                   | Native finding `id` UUID within the local checkout and an application/Test source key. Display IDs are not occurrence IDs.                                                               |
 | [Checkmarx SAST](checkmarx.md)                                                        | Checkmarx One uses the similarity ID and result hash. CxSAST scopes the similarity ID and ordered flow to the project and query.                                                         |
 | [CrowdStrike](crowdstrike.md)                                                         | FCS IaC rule UUID, file, line, resource type and name, reason and module path. A detection on a new line gets a new ID.                                                                  |
@@ -80,11 +80,13 @@ readers also apply the Cloud size limit to the evidence they return.
 
 **Local.** Run `codex-security findings imported PATH` with the repository path
 from the preview. In a terminal, the list shows the source key and finding ID,
-severity and title. It also shows the first reported package and location,
-the primary reference, and a distinct file link when available. Installed,
-affected and fixed package versions appear when the scanner supplied them. If the reported
-scanner differs from the stored provider, both appear (for example, OpenGrep
-and `semgrep`). A rule-ID title can include a short scanner message. Pass `--format json` for
+severity and title. It also shows reported packages, the first location,
+the primary reference, and a distinct file link when available. Trivy and
+normalized Grype findings are grouped by primary advisory when it can be
+identified. Installed, affected and fixed package versions appear when the
+scanner supplied them. If the reported scanner differs from the stored
+provider, both appear (for example, OpenGrep and `semgrep`). A rule-ID title
+can include a short scanner message. Pass `--format json` for
 all locations and the complete saved evidence. Each record includes
 `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
 

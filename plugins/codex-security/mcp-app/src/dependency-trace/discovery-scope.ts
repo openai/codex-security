@@ -37,7 +37,7 @@ export async function createDiscoveryScope(
   const paths = [
     ...new Set(
       excludedPaths.map((path) =>
-        safeRelativePath(path, "Exploitability scope exclusion"),
+        safeRelativePath(path, "Validation scope exclusion"),
       ),
     ),
   ];

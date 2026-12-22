@@ -22,8 +22,8 @@ import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
-import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { registeredCampaignResult } from "./support/multiscan.js";
 import {
   createCliTest,
   captureCli,
@@ -420,18 +420,61 @@ test("disabling the only lead source clears its project defaults", async () => {
   expect(options).not.toHaveProperty("onLeadResolutionFailure");
 });
 
+test.each([
+  [{ " approval_policy ": "nevre" }, "Invalid"],
+  [{ approval_policy: "never", " approval_policy": "on-request" }, "Duplicate"],
+  [{ " approval_policy": "on-request", approval_policy: "never" }, "Duplicate"],
+] as const)(
+  "a CLI policy can replace invalid project settings %p",
+  async (codex, reason) => {
+    const input = await fixture({ codex });
+    const error = reason + " approval_policy";
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(["info", "-c", input.config], input.dependencies()),
+    ).toBe(2);
+    expect(stderr.text()).toContain(error);
+    await dryRun(input, [], undefined, error);
+    await dryRun(input, ["--codex", "approval_policy='never'"]);
+  },
+);
+
+test("CLI profile tables replace lower approval policies and reject their own duplicates", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { approval_policy: "nevre" } },
+    },
+  });
+  await dryRun(input, [
+    "--codex",
+    'profiles.review={" approval_policy "="never"}',
+  ]);
+  await dryRun(
+    input,
+    [
+      "--codex",
+      'profiles.review={" approval_policy "="never",approval_policy="on-request"}',
+    ],
+    undefined,
+    "Duplicate approval_policy",
+  );
+});
+
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
   const granular = {
     sandbox_approval: false,
     rules: false,
     mcp_elicitations: false,
+    request_permissions: true,
+    skill_approval: false,
   };
   const input = await fixture({
     codex: {
       approval_policy: "never",
       profile,
-      profiles: { [profile]: { approval_policy: { granular } } },
+      profiles: { [profile]: { "approval_policy ": { granular } } },
     },
   });
   const { runCli, stdout, stderr } = createCliTest(main);
@@ -446,7 +489,7 @@ test("info warns on stderr when scans override a selected approval policy", asyn
 });
 
 test("info returns JSON when the approval warning fails to write", async () => {
-  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const input = await fixture({ codex: { approval_policy: "on-failure" } });
   const { stdout } = createCliTest(main);
   const stderr = failingOutput("async");
   const args = ["info", "-c", input.config, "--json"];
@@ -859,7 +902,12 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     ["deep", "deep"],
   ]);
   const selected: ScanOptions[] = [];
-  const deps = dependencies({ currentDirectory: input.root });
+  const environment = {
+    ...process.env,
+    CODEX_HOME: join(input.root, "codex-home"),
+    CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
+  };
+  const deps = dependencies({ currentDirectory: input.root, environment });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
     expect(native.codexOverrides?.["model_providers"]).toEqual({
@@ -867,7 +915,13 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     });
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      return completeRun(repository, options);
+      return registeredCampaignResult(
+        environment,
+        native,
+        repository,
+        options,
+        "findings",
+      );
     });
   };
   const args = [
@@ -882,8 +936,15 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     "--json",
   ];
   const output = captureCli(main, "stdout");
-  expect(await output.run(args, deps)).toBe(1);
-  expect(JSON.parse(output.text())).toMatchObject({
+  const status = await output.run(args, deps);
+  const summary = JSON.parse(output.text());
+  expect(
+    status,
+    summary.failed
+      ? await readFile(summary.resultsPath, "utf8")
+      : output.text(),
+  ).toBe(1);
+  expect(summary).toMatchObject({
     completed: 2,
     failed: 0,
     policyFailed: true,
@@ -970,6 +1031,7 @@ test.each(["standard", "deep"] as const)(
           input.config,
           "--component",
           "lib",
+          "--no-chaining",
           "--headless",
           "--json",
         ],
@@ -985,6 +1047,7 @@ test.each(["standard", "deep"] as const)(
     expect(selected).toMatchObject({
       mode,
       target: [join(input.repository, "lib")],
+      chaining: false,
       scanPrompt: "Review synthetic boundaries.",
       failureSeverity: "high",
       maxCostUsd: 7,
@@ -1542,6 +1605,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       input,
       [
         "--verbose",
+        "--no-chaining",
         "--subagents",
         "0",
         "--model",
@@ -1555,6 +1619,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     dryRun: true,
     repository: input.repository,
     mode: "deep",
+    chaining: false,
     model: "gpt-5.6-terra",
     reasoningEffort: "medium",
     target: { kind: "paths", paths: ["src"] },

@@ -9,6 +9,7 @@ import { VERSION } from "./version.js";
 import { notify } from "./value.js";
 import {
   hostedExecutionSchema,
+  type HostedExecutionOptions,
   hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
@@ -17,6 +18,7 @@ import {
   type ScanExecutionRequest,
   type ScanExecutionResult,
   type ScanExecutionEvent,
+  ScanExecutionEventSchema,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { realpath } from "node:fs/promises";
@@ -257,7 +259,14 @@ export function runHostedScan(
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
   value: unknown,
-  options: ScanExecutionOptions<unknown> & { diff?: string },
+  options: Pick<HostedScanOptions, "signal" | "onEvent"> & {
+    executor: HostedExecutionOptions<
+      ScanExecutionRequest,
+      unknown,
+      unknown
+    >["executor"];
+    diff?: string;
+  },
 ) {
   const input = HostedScanInputSchema.parse(value);
   const baseRef = options.diff ?? input.baseRevision;
@@ -349,7 +358,13 @@ export async function runHostedScanInternal(
           async run(value, runOptions) {
             pluginVersion = value.runtime.pluginVersion;
             execution = ScanExecutionResultSchema.parse(
-              await options.executor.run(value, runOptions),
+              await options.executor.run(value, {
+                ...runOptions,
+                onEvent(event) {
+                  const parsed = ScanExecutionEventSchema.safeParse(event);
+                  if (parsed.success) runOptions.onEvent?.(parsed.data);
+                },
+              }),
             );
             return execution;
           },
@@ -364,11 +379,7 @@ export async function runHostedScanInternal(
   );
   try {
     const { baseRevision, revision } = context;
-    let targetWarning: string | undefined;
     const result = await client.run(context.repository, {
-      onWarning(warning, details) {
-        if (details?.kind === "target_changed") targetWarning ??= warning;
-      },
       target: baseRevision
         ? DiffTarget.refs({ base: baseRevision, head: revision })
         : context.scope.paths[0] === "."
@@ -401,7 +412,6 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
-    if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {

@@ -11,7 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
+import { packDaybreak } from "./pack-daybreak.mjs";
 import { packageDistFiles } from "./package-dist-files.mjs";
 import {
   assertPublicPackageContents,
@@ -32,6 +34,10 @@ const PACKAGE_SMOKE_PROCESS_TIMEOUT_MS =
 
 const args = process.argv.slice(2);
 if (args[0] === "--") args.shift();
+const daybreak = args[0] === "--daybreak";
+if (daybreak) args.shift();
+const packDirectory =
+  !daybreak && args[0] === "--pack-daybreak" ? args.splice(0, 2)[1] : undefined;
 const [
   archive,
   contractPath = new URL(
@@ -41,11 +47,13 @@ const [
 ] = args;
 if (archive === undefined || args.length > 2) {
   throw new Error(
-    "Usage: node scripts/check-package.mjs <npm-tarball> [plugin-contract]",
+    "Usage: node scripts/check-package.mjs [--daybreak | --pack-daybreak <directory>] <npm-tarball> [plugin-contract]",
   );
 }
 
 const archivePath = resolve(archive);
+if (packDirectory !== undefined && !lstatSync(archivePath).isFile())
+  throw new Error("Expected a regular npm tarball.");
 const compressedArchive = readFileSync(archivePath);
 const archiveBytes = gunzipSync(compressedArchive, {
   maxOutputLength: MAX_EXPANDED_ASSET_BYTES,
@@ -63,7 +71,12 @@ if (!storedArchive.matchesNpm)
 const npmManifest = storedArchive.npmFiles.get("package/package.json");
 const packageJson = JSON.parse(npmManifest.toString("utf8"));
 if (
-  packageJson.name !== "@openai/codex-security" ||
+  packageJson.name !==
+    (daybreak ? "@openai/daybreak" : "@openai/codex-security") ||
+  (daybreak &&
+    !isDeepStrictEqual(packageJson.bin, {
+      daybreak: "./bin/codex-security.mjs",
+    })) ||
   packageJson.license !== "Apache-2.0"
 ) {
   throw new Error("npm package does not contain the expected public metadata.");
@@ -128,8 +141,8 @@ function validatePackagePaths(entries) {
     "package/docs/dependency-scans.md",
     "package/docs/lead-scans.md",
     "package/docs/validation.md",
-    "package/docs/dependency-exploitability.md",
-    "package/docs/dependency-exploitability/SKILL.md",
+    "package/docs/validation-session.md",
+    "package/docs/validation-session/SKILL.md",
     "package/docs/dependency-repository/SKILL.md",
     "package/docs/sdk.md",
     "package/docs/findings-service.md",
@@ -138,6 +151,7 @@ function validatePackagePaths(entries) {
     "package/docs/hosted-scans.md",
     "package/docs/validate-records.md",
     "package/docs/hosted-remediation.md",
+    "package/docs/hosted-multi-pass-patch/SKILL.md",
     "package/docs/telemetry.md",
     "package/schemas/hosted-scan-v2.fixture.json",
     "package/LICENSE",
@@ -146,6 +160,7 @@ function validatePackagePaths(entries) {
     "package/dist/index.d.ts",
     "package/dist/cli.js",
     "package/schemas/dependency-stack-inputs-v2.schema.json",
+    "package/schemas/validation-report.schema.json",
     "package/schemas/exploitability-report.schema.json",
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
@@ -243,7 +258,7 @@ function privateExtractionDirectories(directory) {
   }
 }
 
-function extractedArchiveFiles(remaining) {
+function checkExtractedArchive(remaining) {
   const extractionRoot = mkdtempSync(
     join(tmpdir(), "codex-security-package-check-"),
   );
@@ -302,26 +317,37 @@ function extractedArchiveFiles(remaining) {
     visit(extractionRoot);
 
     if (remaining.size !== 0) invalidTarEntry();
-    return archiveFiles;
+    assertPublicPackageContents(archiveFiles);
+    if (packDirectory !== undefined) {
+      // pnpm checks execute bits even for files outside the manifest's bin map.
+      for (const path of fileNames) {
+        if (storedArchive.modes.get(path) & 0o100)
+          chmodSync(join(extractionRoot, path), 0o700);
+      }
+      packDaybreak(
+        extractionRoot,
+        archiveFiles,
+        storedArchive.modes,
+        packDirectory,
+      );
+    }
   } finally {
     rmSync(extractionRoot, { force: true, recursive: true });
   }
 }
 
-const archiveFiles = extractedArchiveFiles(expectedPaths);
-assertPublicPackageContents(archiveFiles);
 // Keep the separate UTF-8 decoding of headers and padding alongside the raw metadata scan.
 assertPublicText(
   storedArchive.metadata.map((part) => part.toString("utf8")).join(""),
 );
 
+checkExtractedArchive(expectedPaths);
+
 if (args.length === 1) {
+  const smokeScript = daybreak ? "./smoke-daybreak.mjs" : "./smoke-package.mjs";
   const smoke = spawnSync(
     process.execPath,
-    [
-      fileURLToPath(new URL("./smoke-package.mjs", import.meta.url)),
-      archivePath,
-    ],
+    [fileURLToPath(new URL(smokeScript, import.meta.url)), archivePath],
     {
       stdio: "inherit",
       timeout: PACKAGE_SMOKE_PROCESS_TIMEOUT_MS,

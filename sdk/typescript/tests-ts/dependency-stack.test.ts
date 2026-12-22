@@ -6,18 +6,22 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { readRuntimeStackCaptures } from "../src/validation/analyzers/stacks/runtime-receipts.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/validation/attempt-store.js";
 import {
   validateTriggerAnalysis,
   lookupDependencyAdvisory,
-} from "../src/exploitability/advisory.js";
+} from "../src/validation/advisory.js";
 import {
   captureObservations,
   indexStackPacket,
   prepareStackInput,
-} from "../src/exploitability/analyzers/stacks/packet.js";
-import { firstPinnedCaller } from "../src/exploitability/analyzers/stacks/observations.js";
-import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/packet.js";
+import { firstPinnedCaller } from "../src/validation/analyzers/stacks/observations.js";
+import { resolveSink } from "../src/validation/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -31,6 +35,25 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
+
+test("stored runtime receipts still validate the nested stack payload", () => {
+  const store = new DependencyAttemptStore(":memory:");
+  const read = (result: Record<string, unknown>) => {
+    const data = { server: "trace", tool: "read", arguments: {}, result };
+    const sha256 = dependencyRecordHash(data);
+    store.set("evidence", sha256, { ...data, sha256 });
+    return readRuntimeStackCaptures(store, sha256);
+  };
+  try {
+    const captures = [{ query: {}, stacks: [] }];
+    const packet = { format: "codex-security.stacks/v2", captures };
+    expect(read(packet)).toEqual(captures);
+    expect(read({ structuredContent: packet })).toEqual(captures);
+    expect(() => read({ structuredContent: null })).toThrow();
+  } finally {
+    store.close();
+  }
+});
 
 test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
   const sourceRevision = "a".repeat(40);
@@ -309,7 +332,6 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
       return 1;
     },
   });
-  d.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
   for (const [pattern, message] of [
     ["no-such-*.json", /no stack capture files/i],
     ["batch-*.json", /batch-broken.json/],
@@ -445,8 +467,6 @@ test("a glob preserves identical captures from separate files in lexical order",
   ]);
 });
 
-const gate = "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY";
-
 for (const mode of [
   "correct",
   "duplicate",
@@ -528,7 +548,6 @@ for (const mode of [
         expect(argv).toContain("--ignore-user-config");
         expect(argv).toContain("mcp_servers={}");
         expect(out?.investigationServers).toEqual({});
-        expect(argv.some((arg) => arg.includes(gate))).toBe(true);
         const session = JSON.parse(message.split("\n").at(-1)!);
         const { state, command } = session;
         expect(command.slice(-2)).toEqual(["validate", "session"]);
@@ -574,7 +593,6 @@ for (const mode of [
         async function child(verb: string, input?: unknown) {
           const io = createCliTest(main);
           const deps = dependencies({ currentDirectory: repo });
-          deps.environment[gate] = "1";
           if (input !== undefined)
             deps.recordsInput = Readable.from([JSON.stringify(input)]);
           const code = await io.runCli(
@@ -658,7 +676,6 @@ for (const mode of [
         return 0;
       },
     });
-    deps.environment[gate] = "1";
     const io = createCliTest(main);
     const check = [
       "exploitability",

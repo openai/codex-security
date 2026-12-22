@@ -3,7 +3,7 @@ import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
-import { pythonVersionMatches } from "./exploitability/python-version.js";
+import { pythonVersionMatches } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
 const packageNames = {

@@ -3,14 +3,16 @@ import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
-import { parse } from "smol-toml";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  parseCodexSettings,
+  jsonCodexConfig,
   deepMerge,
   modelProviderConfigOverride,
+  removeReplayApprovalPolicy,
   inlineToml,
   writeCodexConfig,
   writePrivateConfig,
@@ -202,6 +204,26 @@ export async function createProviderProfile(
   };
 }
 
+/** Keep no-turn overrides public. Exec also reads the pinned provider and private settings. */
+export async function privateLaunchProfile(
+  home: string,
+  config: Record<string, unknown>,
+  provider?: Omit<ProviderProfile, "cleanup">,
+): Promise<ProviderProfile | undefined> {
+  const native = await nativePermissionPreflight();
+  const settings = native.takePrivateProfile(config);
+  if (!settings) return;
+  const pinned = provider
+    ? parseCodexSettings(await readUtf8File(provider.path))
+    : {};
+  const { name, path } = await native.createTemporaryProfile(
+    home,
+    { ...pinned, ...settings },
+    "parent",
+  );
+  return { ...provider, name, path, cleanup: () => rm(path, { force: true }) };
+}
+
 /** Restore private replay settings from the credential home, never scan artifacts. */
 export async function restoreProviderProfile(
   config: JsonObject,
@@ -234,7 +256,7 @@ export async function restoreProviderProfile(
   const json = await readUtf8File(`${base}.json`).catch(nullIfMissingFile);
   const saved: unknown =
     json === null
-      ? parse(await readUtf8File(`${base}.toml`))
+      ? parseCodexSettings(await readUtf8File(`${base}.toml`))
       : JSON.parse(json);
   if (
     !isRecord(saved) ||
@@ -246,12 +268,13 @@ export async function restoreProviderProfile(
       "The saved provider profile contains no provider configuration.",
     );
   }
-  const { model_providers: providers, ...overrides } = saved;
+  const { model_providers: providers, ...overrides } = jsonCodexConfig(saved);
+  removeReplayApprovalPolicy(overrides, config);
   return {
-    ...deepMerge({ ...config }, overrides as JsonObject),
+    ...deepMerge({ ...config }, overrides),
     ...(providers === null ||
     (isRecord(providers) && Object.keys(providers).length > 0)
-      ? { model_providers: providers as JsonObject | null }
+      ? { model_providers: providers }
       : {}),
   };
 }
@@ -356,22 +379,16 @@ export async function withCodexPreflightLock<T>(
   }
 }
 
-export async function nativePermissionPreflight() {
-  return await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
+async function pluginModule(path: string, root?: string) {
+  return import(
+    pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href
   );
 }
 
-export async function nativeProfileClient() {
-  return await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_profile.mjs"),
-    ).href
-  );
+export function nativePermissionPreflight(root?: string) {
+  return pluginModule("mcp/permission-profile-preflight.mjs", root);
+}
+
+export function nativeProfileClient(root?: string) {
+  return pluginModule("scripts/codex_profile.mjs", root);
 }

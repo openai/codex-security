@@ -7,7 +7,7 @@ description: Optimize an application Dockerfile with multi-stage builds and non-
 
 Produce a reviewable Dockerfile change, reusable functional probes and measured results. Use this workflow in a disposable Linux Docker environment with Node.js 22+. It runs on the selected executor. It does not launch a hosted scan, change a deployment, or publish images.
 
-Only proceed when the user explicitly requests this experimental workflow. For a demo, run `codex-security optimize-container --experimental --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and checks that a non-root service can read orders created by the original service. One rejected candidate tries to rewrite an existing order. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
+Run only on explicit request. For a demo, run `codex-security optimize-container --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and checks that a non-root service can read orders created by the original service. One rejected candidate tries to rewrite an existing order. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
 
 ## Establish the workload
 
@@ -45,7 +45,7 @@ The trusted probe must include /bin/sh for a separate PID observer. Its ENTRYPOI
 Run the following with the reviewed plan.
 
 ```sh
-codex-security optimize-container --experimental --plan plan.json > comparison.json
+codex-security optimize-container --plan plan.json > comparison.json
 ```
 
 Each candidate accepts only app and dev. The helper tests fresh startup and same-image replacement. For stateful services, it also starts the original on new volumes and replaces it with the candidate on those volumes. These deployments have `upgrade: true` and identify the image used. Include read and write checks for every operation needed after an upgrade. Testing synthetic data does not establish compatibility with all existing deployments.

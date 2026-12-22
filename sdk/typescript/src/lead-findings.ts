@@ -168,6 +168,7 @@ export interface LeadDraft {
   scanId: string;
   standalone?: boolean;
   customValidation?: boolean;
+  forChainReview?: boolean;
   leadReview?: {
     status: "completed" | "incomplete" | "skipped";
     reason?: string;
@@ -176,6 +177,21 @@ export interface LeadDraft {
   warn?(message: string): void;
   workbench(args: string[], input?: string): Promise<JsonObject>;
   signal?: AbortSignal;
+}
+
+export async function summarizePriorFindings(findings: DraftFinding[]) {
+  const { chainReferences } = await contractHelper();
+  return findings.map((finding) => {
+    const { title, summary, locations } = finding;
+    const chains = chainReferences(finding);
+    return {
+      title,
+      summary,
+      counterEvidence: finding.validation?.counterEvidence,
+      locations: locations.map(({ path, startLine }) => ({ path, startLine })),
+      ...(chains.length && { chains }),
+    };
+  });
 }
 
 async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
@@ -293,7 +309,7 @@ export async function appendLeadFindings(
 
   let standardInScope = standard;
   if (
-    leads.length &&
+    (leads.length || (options.forChainReview && standard.length)) &&
     (scan.mode !== "repository" || scan.scope?.excludePaths?.length)
   ) {
     // Compare only in-scope findings. Keep the full Standard draft for
@@ -367,5 +383,6 @@ export async function appendLeadFindings(
     };
   }
   helper.parseCanonicalScanDraft({ scanId, ...draft });
-  return writeDraft(options, expectedDraftDigest, draft);
+  if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
+  return [...standardInScope, ...additions];
 }

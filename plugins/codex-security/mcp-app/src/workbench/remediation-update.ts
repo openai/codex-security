@@ -10,18 +10,18 @@ import {
 } from "./remediation-checkout";
 import {
   changed,
-  credential,
+  versionedCredential,
   requireOpen,
   requireRequest,
   type Attempt,
 } from "./remediation-requests";
+import { remediationState } from "./remediation-options";
 import { appliedDigest, readPatch, validateNewPatch } from "./reviewed-patch";
 import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { optionalText, stripScanText } from "./scan-text";
 
-export const workerUpdate = credential.extend({
-  expectedVersion: z.int().positive(),
-  state: z.enum(["generated", "applied", "verifying", "verified", "failed"]),
+export const workerUpdate = versionedCredential.extend({
+  state: remediationState,
   assignedFinding: z.boolean().optional(),
   summary: z.string().optional(),
   verificationSummary: z.string().optional(),
@@ -47,7 +47,9 @@ function transition(current: Attempt, state: Update["state"]) {
       `Finding remediation cannot move from ${current.state} to ${state}.`,
     );
   if (action && current.pending_action === null) {
-    const prior = transitions[current.state as Update["state"]]?.[0];
+    const prior = remediationState.validate(current.state)
+      ? transitions[current.state][0]
+      : undefined;
     if (current.state !== "failed" && action !== prior)
       throw new Error(
         `Request ${action} before recording remediation state ${state}.`,

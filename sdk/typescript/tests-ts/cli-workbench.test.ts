@@ -73,6 +73,131 @@ async function replay(
 }
 
 describe("CLI workbench", () => {
+  test("findings list pages a saved scan without imposing the repository status filter", async () => {
+    const result = await readHistory(
+      [
+        "findings",
+        "list",
+        "--scan",
+        "01234567",
+        "--query",
+        "api",
+        "--severity",
+        "high",
+        "--offset",
+        "4",
+        "--limit",
+        "2",
+      ],
+      {
+        onWorkbench: (args) => {
+          expect(args).toEqual([
+            "list-findings",
+            "--scan-id",
+            "01234567",
+            "--query",
+            "api",
+            "--severity",
+            "high",
+            "--offset",
+            "4",
+            "--limit",
+            "2",
+          ]);
+          return {
+            findingsPage: {
+              scanId: "scan-id",
+              findings: [],
+              offset: 4,
+              limit: 2,
+              nextOffset: null,
+            },
+          };
+        },
+      },
+    );
+    expect(result).toEqual({
+      scanId: "scan-id",
+      findings: [],
+      offset: 4,
+      limit: 2,
+      nextOffset: null,
+    });
+    expect(
+      await historyError(["findings", "list", ".", "--scan", "01234567"], {}),
+    ).toContain("repository argument");
+  });
+
+  test("findings list shows dismissed groups across repositories with a continuation offset", async () => {
+    const tty = captureCli(main, "stdout", true);
+    const deps = dependencies({
+      onWorkbench: (args) => {
+        expect(args).toEqual([
+          "list-global-findings",
+          "--status",
+          "closed",
+          "--limit",
+          "1",
+        ]);
+        return {
+          findings: [
+            {
+              occurrenceId: "occ_a",
+              title: "example",
+              status: "closed",
+              targetPath: "/repo",
+              severity: "medium",
+            },
+          ],
+          limit: 1,
+          nextOffset: 1,
+        };
+      },
+    });
+    expect(
+      await tty.run(
+        [
+          "findings",
+          "list",
+          "--all-repositories",
+          "--status",
+          "closed",
+          "--limit",
+          "1",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    for (const text of ["closed", "/repo", "--offset 1", "occ_a"])
+      expect(tty.text()).toContain(text);
+  });
+
+  test("findings show returns only the requested occurrence and prints its saved decision", async () => {
+    const finding = {
+      title: "Example",
+      occurrenceId: "occ_a",
+      scanId: "scan",
+      targetPath: "/repo",
+      severity: "high",
+      triage: { status: "closed", note: "Reviewed earlier" },
+    };
+    const deps = {
+      onWorkbench: (args: readonly string[]) => {
+        expect(args).toEqual(["get-finding", "--occurrence-id", "occ_a"]);
+        return { finding };
+      },
+    };
+    const args = ["findings", "show", "occ_a"];
+    expect(await readHistory(args, deps)).toEqual({ kind: "scan", finding });
+    const tty = captureCli(main, "stdout", true);
+    expect(await tty.run(args, dependencies(deps))).toBe(0);
+    expect(tty.text()).toContain("Reviewed earlier");
+    expect(
+      await historyError(["findings", "show", "different"], {
+        onWorkbench: () => ({ finding }),
+      }),
+    ).toContain("requested occurrence");
+  });
   test("findings list resolves parent paths for missing checkouts", async () => {
     await using temp = await scopedTemporaryDirectory("missing-checkout-");
     const moved = join(temp.path, "moved");
@@ -226,7 +351,14 @@ describe("CLI workbench", () => {
   const before = [{ occurrenceId: "before" }];
   const after = [{ occurrenceId: "after" }];
   const pair = { matchingInputs: { before, after } };
+  const totals = {
+    repository: "/repo",
+    scanCount: 2,
+    unavailableScans: 0,
+    skippedPairs: 0,
+  };
   const plan = {
+    ...totals,
     findingsByScanId: { before, after },
     batches: [{ afterScanId: "after", beforeScans: [{ scanId: "before" }] }],
   };
@@ -416,6 +548,54 @@ describe("CLI workbench", () => {
     expect(command[0]).toBe("save-scan-comparison");
     expect(JSON.parse(payload!)).toEqual({ matches: [], uncertain: [] });
   });
+
+  const invalidInline = {
+    afterScanId: "after",
+    afterFindings: after,
+    beforeScans: [
+      { scanId: "before", findings: before, crossModeOccurrenceIds: [1] },
+    ],
+  };
+  const invalidInputs: [string, JsonObject][] = [
+    ["scanCount", { ...plan, scanCount: "2" }],
+    ["knownLeadIds", { matchingInputs: { before, after, knownLeadIds: [1] } }],
+    [
+      "knownLeadIds",
+      { ...plan, batches: [{ ...plan.batches[0], knownLeadIds: [1] }] },
+    ],
+    [
+      "knownFindingGroups",
+      { matchingInputs: { before, after, knownFindingGroups: [[1]] } },
+    ],
+    [
+      "findingsByScanId",
+      { ...plan, findingsByScanId: { before, after: [null] } },
+    ],
+    ["crossModeOccurrenceIds", { ...totals, batches: [invalidInline] }],
+    [
+      "globally unique",
+      {
+        ...plan,
+        findingsByScanId: { before: [...before, ...before], after: [] },
+      },
+    ],
+  ];
+  test.each(invalidInputs)(
+    "rejects malformed matching input before matching or saving (%s)",
+    async (diagnostic, reply) => {
+      const args = "matchingInputs" in reply ? ["before", "after"] : ["--all"];
+      const onWorkbench = mock(() => reply);
+      const onMatch = mock(rejecting("unexpected model call"));
+      expect(
+        await historyError(["scans", "match", ...args], {
+          onWorkbench,
+          onMatch,
+        }),
+      ).toContain(diagnostic);
+      expect(onMatch).not.toHaveBeenCalled();
+      expect(onWorkbench).toHaveBeenCalledTimes(1);
+    },
+  );
 
   test("rejects a missing scan before matching or saving any part of its batch", async () => {
     const onWorkbench = mock(() => ({
