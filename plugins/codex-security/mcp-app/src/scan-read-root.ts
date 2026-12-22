@@ -296,7 +296,12 @@ function mutateFromDirectory(
   contents?: Buffer | ScanFile,
   expected?: string,
 ) {
-  const script = `(() => {
+  // An uncaught error would print this script and its stack to the user.
+  const script = `process.once("uncaughtException", (error) => {
+    process.stderr.write(error.message);
+    process.exitCode = 1;
+  });
+  (() => {
     const fs = require("node:fs");
     const {root, parts, op, fields, expected, copy} = JSON.parse(process.argv[1]);
     const version = info => info ? fields.map(key => info[key]).join(":") : "";
@@ -322,14 +327,14 @@ function mutateFromDirectory(
     const existing = stat(leaf);
     if (expected !== undefined && version(existing) !== expected) return changed();
     if (existing && !existing.isFile() && !(op.type === "remove" && existing.isSymbolicLink()))
-      throw Error("Expected a regular non-symlink file");
+      throw Error("expected a regular non-symlink file");
     if (op.type === "remove") {
       if (existing) fs.unlinkSync(leaf);
       return;
     }
     if (op.type === "rename") {
       const from = stat(op.source);
-      if (!from?.isFile()) throw Error("Expected a regular non-symlink file");
+      if (!from?.isFile()) throw Error("expected a regular non-symlink file");
       fs.renameSync(op.source, leaf);
       check(from, stat(leaf));
       return;
@@ -399,7 +404,7 @@ function mutateFromDirectory(
   if (result.error) throw result.error;
   if (result.status !== 0)
     throw new Error(
-      result.stderr.toString().trim() || "Could not publish the scan artifact.",
+      `${parts.join("/")}: ${result.stderr.toString().trim() || "could not publish the scan artifact"}`,
     );
   return result.stdout.toString();
 }
