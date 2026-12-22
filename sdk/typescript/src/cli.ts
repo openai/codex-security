@@ -37,6 +37,7 @@ import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
 import { investigationSkill } from "./validation/instructions.js";
 import {
+  nativePermissionPreflight,
   preflightConfigOverrides,
   providerPreflightCommand,
   withCodexPreflightLock,
@@ -3081,21 +3082,13 @@ async function skillStartupConfigOverrides(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
   );
-  const native = await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
-  );
+  const native = await nativePermissionPreflight();
   // A private user-file layer applies consent before native startup without
   // sharing it across scans or overriding native project/CLI precedence.
   const preflightHome = await mkdtemp(
     join(configuredCodexHome(environment), ".startup-"),
   );
-  let response: JsonObject;
+  let response: unknown;
   try {
     const preflightConfig: NativeCodexConfig =
       await readNativeCodexHomeConfig(environment);
@@ -3109,7 +3102,7 @@ async function skillStartupConfigOverrides(
       ...nativeEnvironment,
       CODEX_HOME: preflightHome,
     };
-    response = (await withCodexPreflightLock(preflightEnvironment, signal, () =>
+    response = await withCodexPreflightLock(preflightEnvironment, signal, () =>
       native.readDeepScanRuntimeConfigWithOrigins({
         codexPath: command.command,
         appServerArgs: args,
@@ -3119,12 +3112,11 @@ async function skillStartupConfigOverrides(
         signal,
         context: "helper",
       }),
-    )) as JsonObject;
+    );
   } finally {
     await rm(preflightHome, { recursive: true, force: true });
   }
-  const origins = response["origins"];
-  const layers = response["layers"];
+  const { origins, layers } = asRecord(response) ?? {};
   const malformed = () =>
     new CodexSecurityError(
       "Codex did not return configuration origins for inherited startup settings.",
@@ -3171,6 +3163,7 @@ async function skillStartupConfigOverrides(
         continue;
       const override = layer["config"][key];
       if (override !== undefined) {
+        if (!isJsonSetting(override)) throw malformed();
         inherited = deepMerge(inherited, { [key]: override });
       }
     }
