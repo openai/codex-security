@@ -422,6 +422,7 @@ export function readSessionEvent(
   // A later legacy snapshot can correct earlier writes only if the native
   // record for those counters omitted them.
   const measured =
+    session.responseUsage !== null &&
     ownUsage !== null &&
     shouldReplaceUsage(session.usage, ownUsage) &&
     shouldReplaceUsage(session.nativeUsage, ownUsage, true);

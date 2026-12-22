@@ -1977,13 +1977,13 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    const receiptUsd = this.#estimateCost(subtotal ?? null)?.estimatedUsd ?? 0;
+    if (subtotal === undefined) return this.#updateCost(measured);
+    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
     const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
     if (
       subtotal === null ||
-      (subtotal &&
-        (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-          receiptUsd > indexedUsd))
+      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+      receiptUsd > indexedUsd
     ) {
       const useIndex = subtotal === null || indexedUsd > receiptUsd;
       this.#updateCost({
@@ -2144,6 +2144,7 @@ export class ScanCostTracker {
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
+    const overflowed = new Set<string>();
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2194,6 +2195,8 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
+      // A shorter copy or fallback receipt cannot cover an overflowed thread.
+      if (session.responseUsage === null) overflowed.add(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2327,12 +2330,13 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (incomplete.has(threadId)) missingThreadCount += 1;
+      if (incomplete.has(threadId) || overflowed.has(threadId))
+        missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && !!usage && !interrupted;
+    const complete = missingThreadCount === 0 && usage != null && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(

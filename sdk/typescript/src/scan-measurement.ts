@@ -59,6 +59,7 @@ export function combineMeasurements(
   for (const stage of values) {
     if (stage.usage === null) continue;
     usage = addTokenUsage(usage, stage.usage);
+    if (usage === null) break;
     // Repricing the combined tokens would treat known inputs in every stage
     // as possible cache writes if just one stage lacked write counts.
     if (stage.cost === null) unpriced = true;
@@ -71,11 +72,12 @@ export function combineMeasurements(
     usage: usage ?? null,
     cost: unpriced || !usage ? null : cost,
     ...(warnings.length ? { warnings } : {}),
-    coverage: !usage
-      ? "unavailable"
-      : values.every((value) => value.coverage === "complete")
-        ? "complete"
-        : "partial",
+    coverage:
+      usage == null
+        ? "unavailable"
+        : values.every((value) => value.coverage === "complete")
+          ? "complete"
+          : "partial",
     observedAt:
       values.length === 0
         ? new Date().toISOString()

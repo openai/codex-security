@@ -119,20 +119,12 @@ test.each([false, true])(
   "receipts past the safe integer range leave the total unmeasured (index=%p)",
   async (indexed) => {
     const usage = basicUsage(100, 10);
-    const tracker = costTracker(
-      await codexHome(),
-      indexed
-        ? {
-            // Without a price, only token counts show that the index is stale.
-            model: "synthetic-unpriced-model",
-            readBudgetUsage: async () => ({
-              usage: tokenUsage(usage),
-              complete: true,
-              coverageScope: ["thread:standard"],
-            }),
-          }
-        : {},
-    );
+    const tracker = costTracker(await codexHome(), {
+      model: "synthetic-unpriced-model",
+      readBudgetUsage: indexed
+        ? async () => ({ usage: tokenUsage(usage), complete: true })
+        : undefined,
+    });
     tracker.start("standard");
     tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 0), "standard");
     tracker.recordUsage(basicUsage(2, 0), "leads");
@@ -1460,11 +1452,18 @@ describe("live scan cost tracking", () => {
         basicUsage(input, 0),
       ),
     );
-    await appendRecords(rollout, responses);
+    const stale = basicUsage(101, 20);
+    await appendRecords(rollout, [...responses, legacyUsageRecord(stale)]);
     const { measurement } = await startCostTracker(home).stop();
     expect(measurement).toMatchObject({
       usage: null,
       coverage: "unavailable",
+      missingThreadCount: 1,
+    });
+    const fallback = await startCostTracker(home).stop(stale);
+    expect(fallback.measurement).toMatchObject({
+      usage: stale,
+      coverage: "partial",
       missingThreadCount: 1,
     });
   });
