@@ -27,14 +27,22 @@ function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
   let root = directory ? (text(target) ?? "") : "";
-  const windows = windowsPath.test(root);
+  const windows = windowsPath.test(root) || /^\/\/[^/]+\/[^/]/u.test(root);
   if (windows) root = root.replaceAll("\\", "/");
   const checkout =
     windows || root.startsWith("/") ? root.replace(/\/?$/u, "/") : "";
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
-  return { directory, windows, checkout, imageID };
+  const prefix = windows ? checkout.toLowerCase() : checkout;
+  function unroot(path: string) {
+    // Fold only a Windows root. Preserve the spelling of the file and members.
+    const start = path.slice(0, checkout.length);
+    return (windows ? start.toLowerCase() : start) === prefix
+      ? path.slice(checkout.length)
+      : path;
+  }
+  return { directory, windows, unroot, imageID };
 }
 
 type Source = ReturnType<typeof parseSource>;
@@ -142,7 +150,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const version = text(artifact["version"]);
   const locationId = installationKey(artifactName, version);
-  const { directory, checkout } = source;
+  const { directory, unroot } = source;
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     // Backslashes can be literal POSIX characters. Translate only Windows sources.
@@ -153,9 +161,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
     function native(value: unknown, rooted = true) {
       let path = text(value) ?? "";
       if (windows) path = path.replaceAll("\\", "/");
-      return rooted && path.startsWith(checkout)
-        ? path.slice(checkout.length)
-        : path;
+      return rooted ? unroot(path) : path;
     }
     const raw = native(path);
     const full = native(fullPath);

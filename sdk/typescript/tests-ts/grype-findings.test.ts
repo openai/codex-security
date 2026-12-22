@@ -282,12 +282,19 @@ test("directory locations resolve relative to the scan root and identify the loc
   const rooted = files({ path: "/checkout" + accessPath, accessPath }, bin);
   expect(rooted.source_finding_id).toBe(initial.source_finding_id);
   expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
-  for (const target of ["/checkout", "C:\\checkout"]) {
+  for (const [target, root] of [
+    ["/checkout", "/checkout"],
+    ["C:\\Checkout", "c:\\checkout"],
+    ["\\\\Host\\Share\\Project", "//host/share/PROJECT"],
+    ["//host/share/project", "\\\\HOST\\Share\\Project"],
+  ] as const) {
     const at = (path: string) =>
       project({ locations: [bin, { path }] }, target);
-    const row = at(target + accessPath);
+    const row = at(root + accessPath);
     expect(row.source_finding_id).toBe(initial.source_finding_id);
     expect(row.evidence.packages![0]!.manifest_path).toBe(path);
+    if (target === "/checkout")
+      expect(at("/CHECKOUT" + accessPath).evidence.locations).toHaveLength(1);
     for (const outside of ["-old", "/.."])
       expect(at(target + outside + accessPath).evidence.locations).toHaveLength(
         1,
