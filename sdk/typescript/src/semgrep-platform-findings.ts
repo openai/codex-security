@@ -114,10 +114,6 @@ export function semgrepPlatformReportScope(
   };
 }
 
-export function semgrepPlatformReportRepository(input: ExternalFindings) {
-  return semgrepPlatformReportScope(input)?.url;
-}
-
 export interface SemgrepPlatformScope {
   deployment: string;
   project: { id: string; name: string; url: string };
@@ -897,15 +893,6 @@ export function storedSemgrepCloudEvidence(
   if (title("local") !== evidence.title) return;
   const cloud = title("cloud");
   if (cloud && cloud !== evidence.title) return { ...evidence, title: cloud };
-}
-
-/** Recheck the source repository when an SDK caller supplies normalized evidence directly. */
-export function semgrepPlatformFindingRepository(
-  finding: ExternalFinding,
-  provider: string,
-  references: SemgrepRepositoryReference = [],
-): string | undefined {
-  return semgrepPlatformFindingBinding(finding, provider, references)?.url;
 }
 
 export function platformLocationPath(value: unknown) {
