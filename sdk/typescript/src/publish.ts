@@ -269,15 +269,12 @@ async function publishScanAttempt(
       ];
     }
   }
-  // A newer acknowledgment takes precedence over a previous successful publication.
   const pending = await linearAcknowledgments(preparedScan, environment);
   if (options.skipExisting) {
     const recordedIssues = await (
       dependencies.inspectPublicationStore ?? inspectPublicationStore
     )(preparedScan, environment, options.signal, handoffKeys);
-    result.skipped = recordedIssues.filter(
-      ({ findingId }) => !pending.get(findingId)?.id,
-    );
+    result.skipped = skippableLinearIssues(recordedIssues, pending);
     result.counts.skipped = result.skipped.length;
     telemetry.counts.reused = result.skipped.length;
     const recorded = new Set(result.skipped.map((issue) => issue.findingId));
@@ -664,9 +661,11 @@ export async function checkScanPublicationInternal(
     { ...options, environment },
   );
   options.signal?.throwIfAborted();
-  const recorded = await (
+  const pending = await linearAcknowledgments(prepared, environment);
+  const recordedIssues = await (
     dependencies.inspectPublicationStore ?? inspectPublicationStore
   )(prepared, environment, options.signal);
+  const recorded = skippableLinearIssues(recordedIssues, pending);
   options.signal?.throwIfAborted();
   const result: CheckScanPublicationResult = {
     scanId: prepared.scanId,
@@ -825,6 +824,14 @@ type LinearAcknowledgment = {
   id: string | null;
   saved: boolean;
 };
+
+function skippableLinearIssues(
+  recorded: PublishedScanIssue[],
+  pending: ReadonlyMap<string, LinearAcknowledgment>,
+) {
+  // A newer acknowledgment takes precedence over a previous successful publication.
+  return recorded.filter(({ findingId }) => !pending.get(findingId)?.id);
+}
 
 function linearPublicationDirectory(environment: NodeJS.ProcessEnv) {
   return join(

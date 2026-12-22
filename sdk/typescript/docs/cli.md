@@ -2906,6 +2906,8 @@ issue ID before fetching the issue key and URL. If that lookup fails, retry
 with the API key and `--skip-existing` in the same state directory. For that
 scan, occurrence, team and project, the CLI resumes the lookup. The issue
 remains pending until the returned identity is verified and saved in history.
+Both `publish check` and `--skip-existing --dry-run` count it as pending even
+if an older issue for that finding was successfully recorded.
 If Linear confirmed a create without a usable ID, reconcile the finding in
 Linear before removing the pending record named in the diagnostic.
 

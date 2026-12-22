@@ -34,6 +34,7 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { requestMetadata } from "./support/request-metadata.js";
 import { VERSION } from "../src/version.js";
 import {
+  checkScanPublicationInternal,
   forceTerminatePublicationProcesses,
   publishScanInternal,
   terminatePublicationProcessGroup,
@@ -700,6 +701,18 @@ describe("direct Linear API publication", () => {
     identifier: "SEC-1",
     url: "https://linear.app/example/issue/SEC-1",
   };
+  function checkHistory({
+    environment,
+    prepare,
+    inspectPublicationStore,
+  }: PublishScanDependencies) {
+    return checkScanPublicationInternal("scan", OPTIONS, {
+      environment,
+      prepare,
+      inspectPublicationStore,
+    });
+  }
+
   function interruptedCreate() {
     return mock(async () => ({
       success: true,
@@ -804,6 +817,17 @@ describe("direct Linear API publication", () => {
       created: 0,
       acknowledged: 1,
     });
+    const preview = await publishScanInternal(
+      "scan",
+      { ...options, skipExisting: true, dryRun: true },
+      injected,
+    );
+    expect(preview.skipped).toEqual([]);
+    expect(preview.issues).toHaveLength(1);
+    await expect(checkHistory(injected)).resolves.toMatchObject({
+      recorded: [],
+      counts: { findings: 1, recorded: 0, pending: 1 },
+    });
     await expect(
       publishScanInternal("scan", OPTIONS, injected),
     ).rejects.toThrow("already acknowledged");
@@ -889,6 +913,9 @@ describe("direct Linear API publication", () => {
       await expect(
         publishScanInternal("scan", options, injected),
       ).rejects.toThrow("without a usable issue ID");
+      await expect(checkHistory(injected)).rejects.toThrow(
+        "without a usable issue ID",
+      );
       expect(receipts.at(-1)?.telemetry?.counts.acknowledged).toBe(1);
       expect(createIssue).toHaveBeenCalledTimes(1);
     },
