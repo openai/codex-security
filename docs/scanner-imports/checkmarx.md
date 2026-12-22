@@ -7,6 +7,10 @@ self-managed CxSAST scan (XML). Both formats support gzip. If you need the repor
 
 ## Preview, import and verify
 
+The [Codex Security CLI](../../sdk/typescript/README.md#install) can preview and
+import saved reports without Checkmarx tools. If you use one Node.js installation
+for both collection and import, choose a version supported by the CLI.
+
 From the matching checkout, preview the report with its verified Git URL.
 Choose a source key for the product, tenant or instance, project and ref.
 Reuse it for later exports from that stream.
@@ -28,14 +32,9 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 ## Collect an existing scan with Codex
 
 In a trusted Codex session with the Codex Security plugin enabled, ask
-`$publish-findings` to collect the full scan. Use a native Node.js runtime that
-meets the [installation requirements](../../sdk/typescript/README.md#install),
-and install vendor tools outside the scanned source tree.
-On POSIX the collector launcher requires the verified absolute Node.js path
-in `CODEX_MCP_NODE_PATH`.
-
-Automation can run `node "$plugin_dir/mcp/helpers.mjs" collect-checkmarx`
-with the same collector flags using the installed plugin's directory.
+`$publish-findings` to collect the full scan. Install native Node.js 22.13+
+and the vendor tools outside the scanned source tree. On POSIX, the standalone
+collector needs `/bin/bash` with Node.js 22.13–22.14 or non-UTF-8 arguments.
 
 > Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.
 > Its repository is `https://github.com/example/project`.
@@ -52,7 +51,26 @@ with the same collector flags using the installed plugin's directory.
 If you need a subset or your tools differ from the collector requirements
 above, supply a native export from your usual environment. Keep reports in
 a private directory outside the checkout.
-[Supported sign-in and collection settings](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md).
+
+### Automate collection
+
+Follow the [collector setup instructions](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md#before-launching-a-vendor-tool),
+including the PowerShell steps on Windows.
+
+On POSIX, set `node_path` and `plugin_dir` to the verified absolute paths of
+the native Node.js executable and installed plugin. From a private directory
+outside the checkout, list both products’ options without contacting Checkmarx.
+
+```sh
+CODEX_MCP_NODE_PATH="$node_path" \
+  "$plugin_dir/scripts/launch_codex_security_mcp" --helper collect-checkmarx --help
+```
+
+To collect a scan, follow the [Checkmarx One](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md#checkmarx-one)
+or [CxSAST](../../plugins/codex-security/skills/publish-findings/references/checkmarx-import.md#self-managed-cxsast)
+example. For local source, pass `--source-root` with its absolute path before
+`one` or `cxsast` so the collector can exclude tools and profiles in that tree.
+Use the printed report path for the [preview](#preview-import-and-verify).
 
 ## Export one scan manually
 
