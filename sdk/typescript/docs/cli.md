@@ -4318,12 +4318,18 @@ A temporary installation such as an `npx` cache may be removed.
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
 settings on that server entry before replacing it. Codex and Amp settings
-files must be valid UTF-8. For Codex, an unchanged
+files must be valid UTF-8. JSON settings must have unique keys in each object.
+For project registration in Claude Code or Copilot CLI, put existing servers
+under `mcpServers` before running the command. For Codex, an unchanged
 launcher leaves the file untouched. A new launcher keeps enablement, tool
 preferences, and timeouts. Reapply any environment or HTTP settings the new
-launcher needs. Writing the updated TOML can remove comments and reformat
-the file. Project configurations with absolute paths are specific to the
-machine where you created them.
+launcher needs. Registration preserves unrelated entries and comments when
+editing Codex TOML or an existing JSONC server map. If the Codex server
+is inside a TOML layout that cannot be edited safely, move it to its own
+`[mcp_servers.codex-security]` table and retry.
+
+Project configurations with absolute paths are specific to the machine
+where you created them.
 
 To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
