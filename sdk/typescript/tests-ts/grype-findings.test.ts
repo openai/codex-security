@@ -407,14 +407,20 @@ function gem(version: string, root = "") {
   return { name: "nokogiri", version, type: "gem", locations: [file(path)] };
 }
 
+function binary(version: string, root = "") {
+  const path = root + "/bin/tool-" + version;
+  return { name: "tool", version, type: "binary", locations: [file(path)] };
+}
+
 const upgrades = [
+  [binary, "1.0.0", "1.0.1"],
   [installedJar, "2.9.7", "2.9.10"],
   [memberJar, "4.1.42.Final", "4.1.86.Final"],
   [wheel, "3.0.8", "3.0.9"],
   [gem, "1.13.6", "1.13.9"],
 ] as const;
 
-test("upgrades update the four versioned installations and replays leave them unchanged", async () => {
+test("upgrades update versioned installations and replays leave them unchanged", async () => {
   await using fixture = await local();
   const previous = upgrades.map(([install, before]) => match(install(before)));
   const latest = upgrades.map(([install, , after]) => match(install(after)));

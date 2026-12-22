@@ -228,7 +228,7 @@ function installationKey(artifactName: string, version: string | null) {
     if (!version) return path;
     const parts = path.split("/");
     for (const [index, tail] of [
-      [parts.length - 1, /^(?:-|\.\D)/u],
+      [parts.length - 1, /^(?:$|-|\.\D)/u],
       [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
     ] as const) {
       const part = parts[index] ?? "";
