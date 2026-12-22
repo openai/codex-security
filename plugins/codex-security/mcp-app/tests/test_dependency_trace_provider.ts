@@ -12,6 +12,7 @@ import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
 import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 function localProvider(root: string) {
   const provider = createProvider(root);
@@ -184,12 +185,7 @@ test("manifest fingerprints and declarations need no external tool", async (t) =
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-manifest-");
   const provider = localProvider(root);
-  const originalPath = process.env.PATH;
-  process.env.PATH = "";
-  t.after(() => {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-  });
+  t.after(replaceEnvironment({ PATH: "" }));
   const manifest = { ...file, path: "package.json", symbol: undefined };
   await writeFile(
     join(root, manifest.path),

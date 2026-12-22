@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { writeJson, writeJsonLine } from "./support/json.ts";
@@ -18,6 +18,13 @@ const { collectScanUsage } = await importSource("src/workbench/scan-usage.ts");
 const { stateDatabase, rolloutLines } = await importSource(
   "src/workbench/rollout-files.ts",
 );
+const { mergeScanUsageFields } = await importSource(
+  "src/workbench/usage-merge.ts",
+);
+const { scanThreadFields } = await importSource("src/workbench/scan-thread.ts");
+const dirs = createTemporaryDirectories(true);
+after(() => dirs.cleanup());
+
 const skip = process.platform !== "linux";
 const id = "abcdef01-0001-4000-8000-000000000001";
 const begin = "2026-05-01T00:00:00.100001Z";
@@ -53,13 +60,11 @@ function writeReceipt(
   });
 }
 
-test("attempt names do not decide between partial worker cache counts", async (t) => {
+test("attempt names do not decide between partial worker cache counts", async () => {
   const { usageReceipts } = await importSource(
     "src/workbench/usage-receipts.ts",
   );
   const { timestamp } = await importSource("src/workbench/usage-values.ts");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
   const state = await dirs.create("worker-usage-");
   const files = join(state, "codex-home", "worker-usage", id);
   await mkdir(files, { recursive: true });
@@ -194,8 +199,6 @@ test(
   "usage includes worker attempts, ownership, inherited sessions and validation",
   { skip },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
     const state = await dirs.create("usage-");
     const db = open(t, join(state, "workbench.sqlite3"));
     db.exec(
@@ -339,9 +342,7 @@ test(
 test(
   "compressed usage verifies every frame even after the bound turn ends",
   { skip },
-  async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+  async () => {
     const root = await dirs.create("usage-zst-");
     const path = join(root, "session.jsonl.zst");
     const data = Buffer.concat([
@@ -359,9 +360,7 @@ test(
   },
 );
 
-test("state discovery selects numeric versions and literal explicit paths", async (t) => {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+test("state discovery selects numeric versions and literal explicit paths", async () => {
   const home = await dirs.create("usage-state-");
   const nested = join(home, "sqlite");
   await mkdir(nested);
@@ -492,9 +491,6 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
 });
 
 test("worker attempts resolve saved receipt directory gaps", async () => {
-  const { mergeScanUsageFields } = await importSource(
-    "src/workbench/usage-merge.ts",
-  );
   const saved = {
     usage: {
       coverage: "partial",
@@ -522,7 +518,6 @@ async function sessionUsage(
   mode: string,
   encoding: "UTF-8" | "UTF-16le" | "UTF-16be" = "UTF-8",
 ) {
-  const dirs = createTemporaryDirectories(true);
   const state = await dirs.create("session-usage-");
   const db = openRaw(t, join(state, "workbench.sqlite3"));
   db.exec(`PRAGMA encoding = '${encoding}'`);
@@ -560,20 +555,12 @@ async function sessionUsage(
       attemptId: "session-" + attempt,
     });
   }
-  return { db, state, index, collect, receipt, cleanup: () => dirs.cleanup() };
+  return { db, state, index, collect, receipt };
 }
 
 test("saved session threads use the SQLite filename encoding", async (t) => {
-  const { scanThreadFields } = await importSource(
-    "src/workbench/scan-thread.ts",
-  );
   for (const encoding of ["UTF-16le", "UTF-16be"] as const) {
-    const { db, receipt, cleanup } = await sessionUsage(
-      t,
-      "standard",
-      encoding,
-    );
-    t.after(cleanup);
+    const { db, receipt } = await sessionUsage(t, "standard", encoding);
     await receipt("review", "review", 50);
     assert.deepEqual(scanThreadFields(db, id).executionThreadIds, [
       "scan-parent",
@@ -644,7 +631,6 @@ function indexedSessions(
 async function indexedUsage(t: TestContext, mode: string) {
   const fixture = await sessionUsage(t, mode);
   const sessions = indexedSessions(t, fixture.state, fixture.index);
-  t.after(fixture.cleanup);
   await sessions.rollout("scan-parent", 10);
   return { ...fixture, ...sessions };
 }
@@ -772,7 +758,6 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
     const { scanId, contract } = registration;
     const owner = { scanId, threadId: "scan-parent" };
     await command("set-scan-thread", owner);
-    const dirs = createTemporaryDirectories(true);
     const index = join(await dirs.create("lead-usage-"), "state.sqlite");
     t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
     const { graph, rollout } = indexedSessions(
@@ -781,7 +766,6 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       index,
       new Date().toISOString(),
     );
-    t.after(() => dirs.cleanup());
     const review = join(state, "lead-review-" + scanId);
     await rollout("scan-parent", 10);
     await rollout("first", 20, { cwd: review });
@@ -829,9 +813,6 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
 
 for (const mode of ["standard", "deep"]) {
   test(`${mode} reconciles cumulative session receipts with indexed turns`, async (t) => {
-    const { scanThreadFields } = await importSource(
-      "src/workbench/scan-thread.ts",
-    );
     const { db, collect, receipt, rollout } = await indexedUsage(t, mode);
     await rollout("review", 20);
     await rollout("child", 5, { parent: "review" });
@@ -863,9 +844,6 @@ for (const mode of ["standard", "deep"]) {
 }
 
 test("an excluded fork cannot clear missing session coverage on retry", async (t) => {
-  const { mergeScanUsageFields } = await importSource(
-    "src/workbench/usage-merge.ts",
-  );
   const { collect, receipt, rollout } = await indexedUsage(t, "standard");
   await receipt("review", "review", null);
   const initial = await collect();
@@ -883,11 +861,7 @@ test("an excluded fork cannot clear missing session coverage on retry", async (t
 });
 
 test("receipts without an index only reopen coverage for new usage", async (t) => {
-  const { mergeScanUsageFields } = await importSource(
-    "src/workbench/usage-merge.ts",
-  );
-  const { collect, receipt, cleanup } = await sessionUsage(t, "standard");
-  t.after(cleanup);
+  const { collect, receipt } = await sessionUsage(t, "standard");
   const saved = {
     usage: {
       coverage: "complete",
@@ -922,11 +896,9 @@ test("worker directory matching follows Windows case and separator rules only on
   const { discoverRollouts } = await importSource(
     "src/workbench/usage-graph.ts",
   );
-  const dirs = createTemporaryDirectories(true);
   const state = await dirs.create("worker-cwd-");
   const graph = join(state, "state.sqlite");
   const db = openSessionIndex(t, graph);
-  t.after(() => dirs.cleanup());
   const cwd = "C:\\Project\\worker";
   const variants = [
     cwd,

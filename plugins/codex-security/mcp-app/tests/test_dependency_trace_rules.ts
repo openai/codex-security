@@ -204,17 +204,16 @@ test(
         assert.match(reason, /patterns/);
         assert.match(reason, /mutually exclusive|only one|one of/i);
       }
-      assert.equal(traceResponse(result).ruleExecutions!.length, 1);
-      assert.ok(
-        traceResponse(result).coverage.partial.every(
-          (scope) => !("rules" in scope) && "ruleConfigSha256" in scope,
-        ),
-      );
-      assert.equal(
-        JSON.stringify(boundTraceResponse(traceResponse(result))).includes(
-          '"pattern"',
-        ),
-        false,
+      const response = traceResponse(result);
+      assert.equal(response.ruleExecutions!.length, 1);
+      assert.ok(response.coverage.partial.length > 0);
+      for (const scope of response.coverage.partial) {
+        assert.ok(!("rules" in scope));
+        assert.ok("ruleConfigSha256" in scope);
+      }
+      assert.doesNotMatch(
+        JSON.stringify(boundTraceResponse(response)),
+        /"pattern"/,
       );
     }
   },
