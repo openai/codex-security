@@ -4,7 +4,6 @@ import { createDiscoveryScope } from "./discovery-scope.js";
 import {
   EvidenceGraph,
   boundGraphResponse,
-  requireFileAnswer,
   type ServiceResolution,
 } from "./graph.js";
 import { localProvider, openTraceCheckout } from "./provider.js";
@@ -94,9 +93,7 @@ export async function createDependencyGraphSession(
     } else if ("paths" in entry) {
       graph.requestServices(entry.paths, entry.project, true);
     } else if ("answer" in entry) {
-      requireFileAnswer(entry.answer);
-      graph.requestServices([entry.answer.path], entry.answer.project, true);
-      graph.resolveServices([entry.answer]);
+      graph.recordCatalogResolution(entry.answer);
     } else return graph.recordObservations(...entry.observations);
   }
   function update(entry: GraphChange) {

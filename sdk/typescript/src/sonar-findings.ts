@@ -381,8 +381,12 @@ export function normalizeSonarFindings(
       const rule = requiredText(issue["rule"], "Sonar issue rule");
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
-      const updated = text(issue["updateDate"]);
       const severity = securitySeverity(issue);
+      const updated = text(issue["updateDate"]);
+      // Date.parse rolls impossible days into the next month. Check the
+      // reported day before applying Sonar's offset, which can cross midnight.
+      if (updated && !z.regexes.date.test(updated.trimStart().slice(0, 10)))
+        throw new Error("Invalid Sonar updateDate.");
       return {
         title: name ?? rule,
         severity,

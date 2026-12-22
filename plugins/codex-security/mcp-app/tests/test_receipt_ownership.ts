@@ -17,7 +17,6 @@ import path from "node:path";
 import test from "node:test";
 import { importSource } from "./import-module.ts";
 import {
-  iterationInputs,
   FakeExecutor,
   FakeStore,
   fixtureRun,
@@ -403,16 +402,7 @@ for (const [fileScope, localReceipt] of [
     };
     try {
       for (const resume of [false, true]) {
-        if (resume) {
-          store.run = {
-            ...store.run,
-            status: "running",
-            terminalReason: undefined,
-            manifestPath: undefined,
-            workers: structuredClone([...store.workers.values()]),
-            dedupInputs: store.iterations.flatMap(iterationInputs),
-          };
-        }
+        if (resume) await store.reopen();
         const activeExecutor = resume ? new FakeExecutor() : executor;
         const receiptRefs: unknown[] = [];
         const terminal = await runCoordinator(fixture, store, activeExecutor, {

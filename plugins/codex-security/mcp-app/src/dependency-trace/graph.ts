@@ -32,7 +32,7 @@ export interface ServiceResolution {
   source?: string;
 }
 
-export function requireFileAnswer(answer: ServiceResolution) {
+function requireFileAnswer(answer: ServiceResolution) {
   if ("directory" in answer)
     throw new Error("Service catalog answers cannot specify a directory.");
   if (
@@ -532,6 +532,17 @@ export class EvidenceGraph {
       this.node({ kind: "file", name: path });
       this.revision++;
     }
+  }
+
+  recordCatalogResolution(answer: ServiceResolution) {
+    requireFileAnswer(answer);
+    const question = this.questions.get(answer.path);
+    // A receipt can introduce a lookup, but a late answer must not replace
+    // the explicit project of a pending request.
+    if (question?.status !== "pending" || question.project === undefined) {
+      this.requestServices([answer.path], answer.project, true);
+    }
+    this.resolveServices([answer]);
   }
 
   resolveServices(answers: readonly ServiceResolution[]) {

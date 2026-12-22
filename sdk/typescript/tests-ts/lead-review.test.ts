@@ -261,7 +261,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
             finding: { ...finding, summary: "Caller: host:8080" },
           },
         ),
-      ).toBe(true);
+      ).toMatchObject({ accepted: 4 });
     },
   });
   expect(rows[0]).toMatchObject({
@@ -347,7 +347,7 @@ test("standalone chains need source evidence for every located SARIF step", asyn
       await save({ ...read, startLine: read.startLine - 1 });
       await expect(submit(write, read)).rejects.toThrow(read.path);
       await save(read);
-      expect(await submit(write, read)).toBe(true);
+      await submit(write, read);
     },
   });
 });
@@ -503,13 +503,11 @@ test.each([false, true])(
           await expect(
             submit(caller.path, [onlyOne], explained),
           ).rejects.toThrow("implementation");
-        expect(
-          await submit(
-            external ? "./" + caller.path : caller.path,
-            [implementation, signer],
-            explained,
-          ),
-        ).toBe(true);
+        await submit(
+          external ? "./" + caller.path : caller.path,
+          [implementation, signer],
+          explained,
+        );
         throw new Error("lost connection");
       },
     });

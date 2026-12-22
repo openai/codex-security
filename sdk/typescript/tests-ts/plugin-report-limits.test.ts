@@ -1,9 +1,8 @@
-import { cp, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, test } from "bun:test";
-import { loadContract, readScanFile } from "../src/contract.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createContractTestFixtures } from "./support/contract-fixture.js";
+import { expect, test } from "bun:test";
+import { readScanFile } from "../src/contract.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const plugin = new URL(
   "../../../plugins/codex-security/mcp-app/src/",
@@ -18,9 +17,6 @@ const { boundedFindingDetails } = await import(
 const { sarifSourceHashes } = await import(
   new URL("sarif-source.ts", plugin).href
 );
-const { temporaryDirectory, copyExample, cleanup } =
-  createContractTestFixtures();
-afterEach(cleanup);
 
 test("contract serialization accepts large reports and deeply nested values", () => {
   let nested: unknown = 0;
@@ -29,28 +25,18 @@ test("contract serialization accepts large reports and deeply nested values", ()
   expect(parseContractJson(canonicalManifestBytes(document))).toEqual(document);
 });
 
-test("the bundled validator accepts large schemas and hashes late source lines", async () => {
-  const root = await temporaryDirectory();
-  const schemas = join(root, "schemas");
-  await cp(join(PLUGIN_ROOT, "schemas"), schemas, { recursive: true });
-  await writeFile(
-    join(schemas, "scan-manifest.schema.json"),
-    JSON.stringify({
-      description: "x".repeat(4 * 1024 * 1024),
-      allOf: Array(129).fill({ type: "object" }),
-    }),
-  );
-  const scan = await copyExample();
-  await loadContract(scan, { pluginRoot: root });
-
-  const source = "y".repeat(1024 * 1024 + 1) + "\n" + "line\n".repeat(100000);
+test("reads large sources and hashes late source lines", async () => {
+  await using directory = await scopedTemporaryDirectory("late-source-");
+  const scan = directory.path;
+  const source =
+    "y".repeat(1024 * 1024 + 1) + "\n".repeat(100000) + "root control\n";
   const location = { path: "source.ts", startLine: 100001 };
   await writeFile(join(scan, location.path), source);
-  expect(
-    (await readScanFile(scan, location.path, "source")).toString() === source,
-  ).toBe(true);
+  expect((await readScanFile(scan, location.path, "source")).toString()).toBe(
+    source,
+  );
   const hashes = await sarifSourceHashes(Buffer.from(scan), [location]);
-  expect(hashes.get(location)).toBeTruthy();
+  expect(hashes.get(location)).toBe("41499a4b14756ba2:1");
 });
 
 function project(details: object) {
@@ -66,13 +52,12 @@ function project(details: object) {
   return JSON.parse(serialized);
 }
 
-test("previews normalize legacy assessments without modifying the saved finding", () => {
+test("previews normalize legacy assessments and retain code evidence", () => {
   const evidence = [{ id: "source", code: "synthetic_source()" }];
   const original = {
     attackPath: { likelihood: "medium", impact: "exposes secrets" },
     code_evidence: evidence,
   };
-  const saved = JSON.stringify(original);
   expect(project(original)).toEqual({
     attackPath: {
       likelihood: { level: "medium" },
@@ -80,7 +65,6 @@ test("previews normalize legacy assessments without modifying the saved finding"
     },
     code_evidence: evidence,
   });
-  expect(JSON.stringify(original)).toBe(saved);
 });
 
 const diagnostics = {

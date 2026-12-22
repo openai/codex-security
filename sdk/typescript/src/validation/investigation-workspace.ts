@@ -8,7 +8,6 @@ import {
   type DependencyEvidenceGraph,
 } from "./graph-evidence.js";
 import {
-  createInvestigationNotes,
   openInvestigationGraph,
   auditTools,
   toolRegistry,
@@ -21,6 +20,7 @@ function journal<E>(
   store: DependencyAttemptStore,
   get: (id: string) => E | undefined,
   set: (id: string, entry: E) => void,
+  signal?: AbortSignal,
 ) {
   let cursor = 0;
   return <R>(apply: (entry: E) => R, entry?: E): R | undefined => {
@@ -37,7 +37,7 @@ function journal<E>(
       return;
     }
     let result: R | undefined;
-    store.transaction(() => {
+    store.write(signal, () => {
       sync();
       set(String(cursor), entry);
       // Use the stored JSON on the first application too. Some graph keys
@@ -55,7 +55,6 @@ export function createInvestigationWorkspace(options: {
   repository: string;
   revision: string;
   signal?: AbortSignal;
-  assertWritable?: () => void;
   getRecord: (id: string) => DependencyEvidenceRecord | undefined;
   seedGraph?: (
     graph: Pick<DependencyEvidenceGraph, "recordObservations">,
@@ -63,19 +62,21 @@ export function createInvestigationWorkspace(options: {
 }) {
   const { store, signal, getRecord } = options;
   const work = createDependencySourceWorkTools(
+    options,
     journal(
       store,
       (id) => store.get("source-work", id),
       (id, entry) => store.set("source-work", id, entry),
+      signal,
     ),
   );
-  const notes = createInvestigationNotes(options);
   let graph: ReturnType<typeof openInvestigationGraph> | undefined;
   async function loadGraph() {
     const changes = journal(
       store,
       (id) => store.get("graph-change", id),
       (id, entry) => store.set("graph-change", id, entry),
+      signal,
     );
     let seeding = true;
     const g = await openInvestigationGraph(options, true, {
@@ -131,7 +132,6 @@ export function createInvestigationWorkspace(options: {
           },
         ),
         false,
-        notes,
       );
       tools.push({
         name: "update-plan",
@@ -139,9 +139,9 @@ export function createInvestigationWorkspace(options: {
         description:
           "Replace the shared investigation plan with the supplied steps and statuses.",
         inputSchema: z.toJSONSchema(planSchema),
-        run: (input) => store.transaction(() => updatePlan(input)),
+        run: (input) => store.write(signal, () => updatePlan(input)),
       });
-      return toolRegistry(tools, signal, options.assertWritable);
+      return toolRegistry(tools, signal, () => store.assertWritable(signal));
     },
     async close() {
       await (await graph)?.close();
