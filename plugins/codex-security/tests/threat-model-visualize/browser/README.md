@@ -1,6 +1,6 @@
 # Browser export smoke test
 
-Run this explicit browser check from the repository root with [a Node.js version supported by the SDK](../../../../../sdk/typescript/README.md#install) and an installed Chrome or Chromium. Install the SDK and plugin dependencies before building the bundled plugin. [SDK testing guide](../../../../../sdk/typescript/TESTING.md)
+Run this explicit browser check from the repository root with [a Node.js version supported by the SDK](https://github.com/openai/codex-security/blob/main/sdk/typescript/README.md#install) and an installed Chrome or Chromium. Install the SDK and plugin dependencies before building the bundled plugin. [SDK testing guide](https://github.com/openai/codex-security/blob/main/sdk/typescript/TESTING.md)
 
 The environment must allow launching the browser, listening on loopback, and DevTools automation. If managed Chrome disables remote debugging, use an environment where automation is permitted. The runner reports browser startup failures.
 
