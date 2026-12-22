@@ -556,7 +556,7 @@ jobs:
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
-      - name: Test MCP app with long saved patch paths on Windows
+      - name: Test MCP exclusions and long saved patch paths on Windows
         if: matrix.shard == 4
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
@@ -571,6 +571,8 @@ jobs:
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           $env:PATH = (Join-Path $env:RUNNER_TEMP $ripgrep) + ";" + $env:PATH
+          node --experimental-strip-types --test --test-reporter=tap --test-name-pattern="inventory excludes directories|failed remediation retries" tests/test_scan_exclusions.ts tests/test_remediation_publication.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $deepTemp = Join-Path $env:TEMP 'remediation-smoke\local-app-workspace\temporary-files'
           New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
           $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
