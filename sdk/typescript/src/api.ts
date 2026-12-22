@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type * as CodexSession from "../../../plugins/codex-security/scripts/codex_session.mjs";
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -986,21 +987,16 @@ export class CodexSecurity {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
         // Sealing can finish before the workflow has bound an artifact digest.
         // Authenticate recovery against the seal of the original registered scan.
-        if (typeof scan["sealManifestDigest"] === "string")
-          expectedManifestDigest = scan["sealManifestDigest"];
+        expectedManifestDigest = scan.sealManifestDigest ?? undefined;
         notifyScanLifecycle(options, scan, true);
-        const { progress, continuationThreadId } = scan;
-        completed = isRecord(progress) && progress["status"] === "complete";
+        completed = scan.progress?.status === "complete";
         if (completed)
           metadata ??= {
-            threadId:
-              typeof continuationThreadId === "string"
-                ? continuationThreadId
-                : "",
+            threadId: scan.continuationThreadId ?? "",
             turnResult: { status: "completed" },
             requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
-        else local.retryRecipe = isRecord(recipe) ? recipe : {};
+        else local.retryRecipe = recipe ?? {};
       }
       if (completed) {
         const contract = await loadContract(state.scanDir, {
@@ -2630,7 +2626,7 @@ export class CodexSecurity {
             );
       if (customDiscovery !== undefined)
         session.sessionConfig = await customValidationConfig(
-          resolveCodexProfile(session.sessionConfig),
+          session.sessionConfig,
           runtime.plugin.installedRoot,
         );
       const skillPath = join(shellPluginRoot, "skills", skillName, "SKILL.md");
@@ -6626,18 +6622,13 @@ async function readCodexTurn(options: {
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
-}): Promise<{
-  threadId: string | null;
-  status: "in_progress" | "completed";
-  finalResponse: string;
-  usage: unknown;
-  lastStreamError: string | null;
-}> {
-  const { readCodexSessionTurn, isPolicyRefusal } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+}) {
+  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
+    await import(
+      pathToFileURL(
+        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+      ).href
+    );
   async function* transportEvents() {
     try {
       yield* options.events;

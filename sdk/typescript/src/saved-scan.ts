@@ -91,8 +91,8 @@ export async function resolveCompletedScan(
   dependencies: SavedScanDependencies,
   scope: LatestScope = "repository",
 ): Promise<SavedScan> {
-  if (scanId === "latest")
-    scanId = await latestCompletedScanId(dependencies, scope);
+  const lookup = scanId !== "latest";
+  if (!lookup) scanId = await latestCompletedScanId(dependencies, scope);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId }),
   );
@@ -100,6 +100,7 @@ export async function resolveCompletedScan(
   if (!isJsonObject(scan) || typeof scan["scanId"] !== "string") {
     throw new CodexSecurityError(`Could not read saved scan ${scanId}.`);
   }
+  requireSelectedScan(scanId, scan["scanId"], lookup);
   scanId = scan["scanId"];
   const progress = scan["progress"];
   if (!isJsonObject(progress) || progress["status"] !== "complete") {
