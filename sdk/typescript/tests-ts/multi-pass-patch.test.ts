@@ -615,13 +615,7 @@ test.each([
       await writeFile(guard, contents);
       await utimes(guard, stamp, stamp);
     } else await writeFile(guard, contents);
-    const { result, exitCode, stderr } = await f.cli([finding, "--create-pr"], {
-      async runRepositoryCommand(command, args, cwd, options) {
-        if (command !== "git")
-          return args[1] === "list" ? "" : "https://example.test/review/1";
-        return runRepositoryCommand(command, args, cwd, options);
-      },
-    });
+    const { result, exitCode, stderr } = await runPatch(f, true);
     if (change === "clean") {
       expect(exitCode, stderr).toBe(0);
       expect(git(f.repository, "show", "HEAD:value")).toBe("fix 1");
