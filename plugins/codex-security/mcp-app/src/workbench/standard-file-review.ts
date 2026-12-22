@@ -3,7 +3,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { safeRelativePath } from "../contract-values";
 import { ancestors, isSourceMetadata } from "../helpers/inventory-paths";
-import { openScanReadRoot, sameVersion } from "../scan-read-root";
+import {
+  openScanReadRoot,
+  sameVersion,
+  type FileVersions,
+} from "../scan-read-root";
 import { checkoutGit, directoryContentDigest } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
 import { scanCheckoutScope, setupTools } from "./repository-scope";
@@ -81,7 +85,7 @@ async function matchingDigest(
       identity.update(pending).digest("hex") === blob &&
       sameVersion(before, file.stat())
     )
-      return content.digest("hex");
+      return { digest: content.digest("hex"), version: before };
   } finally {
     file.close();
   }
@@ -196,7 +200,8 @@ export async function reviewFileDigests(
       saved.scopes.map((scope) => scope.canonicalPath),
       excludes.map((path) => select(path)?.canonicalPath ?? path),
     );
-    const reader = openScanReadRoot(target, true);
+    const versions: FileVersions = new Map();
+    const reader = openScanReadRoot(target, true, versions);
     try {
       for (const path of files.keys()) {
         const entry = select(path);
@@ -206,20 +211,22 @@ export async function reviewFileDigests(
               path,
           );
         const blob = entry.objectId;
-        let digest = await matchingDigest(reader, path, blob);
-        if (!digest && permitsCrlf(git, target, path)) {
+        let match = await matchingDigest(reader, path, blob);
+        if (!match && permitsCrlf(git, target, path)) {
           const size = BigInt(
             tree.read("cat-file", "-s", blob).toString().trim(),
           );
-          digest = await matchingDigest(reader, path, blob, size);
+          match = await matchingDigest(reader, path, blob, size);
         }
-        if (!digest)
+        if (!match)
           throw new Error(
             "Reviewed file no longer matches its registered Git blob: " + path,
           );
-        files.set(path, digest);
+        versions.set(path, match.version);
+        files.set(path, match.digest);
       }
-      reader.verify();
+      // Earlier paths can change while the rest of the batch is hashing.
+      reader.verifyOutputs();
     } finally {
       reader.close();
     }

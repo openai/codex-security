@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -11,9 +11,9 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importPluginSource } from "./import-module.ts";
+import { importPluginSource, syncBuiltinMocks } from "./import-module.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
@@ -123,6 +123,26 @@ test("a Standard receipt requires a canonical in-scope path and the registered G
     await symlink(outside, source);
     await assert.rejects(review([selected]));
   }
+});
+
+test("a Git review rejects a batch when an earlier file changes during a later read", async (t) => {
+  const f = await setup(t);
+  const first = join(f.src, "first.py");
+  f.git("config", "core.autocrlf", "true");
+  await writeFile(first, "original\r\n");
+  await writeFile(join(f.src, "later.py"), "later");
+  const review = await f.register();
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (basename(String(args[0])) === "later.py")
+      fs.writeFileSync(first, "modified\r\n");
+    return open(...args);
+  });
+  syncBuiltinMocks(t);
+  await assert.rejects(
+    review(["src/first.py", "src/later.py"]),
+    /first\.py.*changed/,
+  );
 });
 
 for (const git of [true, false])
