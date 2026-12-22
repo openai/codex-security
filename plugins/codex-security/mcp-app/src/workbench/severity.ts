@@ -1,60 +1,74 @@
+import * as z from "zod/v4";
 import { renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { requireSqliteText, withReadOnlyDatabase } from "./database";
-import { findingTable, type Finding } from "./findings";
+import { findingIdentity, findingTable } from "./findings";
 import { tableColumns } from "./sqlite-rows";
 import { transaction } from "./transaction";
 
-const fields = {
-  classificationRuns: "classification_runs",
-  findingId: "finding_id",
-  occurrenceId: "occurrence_id",
-  inputSha256: "input_sha256",
-  rubricSha256: "rubric_sha256",
-  knowledgeBaseSha256: "knowledge_base_sha256",
-  assessedAt: "assessed_at",
-  source: "source",
-  decision: "decision",
-  level: "level",
-  rubricLabel: "rubric_label",
-  rationale: "rationale",
-  confidence: "confidence",
-  reviewTrigger: "review_trigger",
-} as const;
+const nullableText = z.string().nullable();
+const binding = {
+  rubricSha256: nullableText,
+  knowledgeBaseSha256: nullableText,
+  classificationRuns: z.int().nullish(),
+};
+const assessmentSchema = z.object({
+  ...binding,
+  findingId: z.string(),
+  occurrenceId: nullableText.optional(),
+  inputSha256: z.string(),
+  // The workbench assigns its own timestamp on save.
+  assessedAt: nullableText.optional(),
+  source: z.string(),
+  decision: z.string(),
+  level: nullableText.optional(),
+  rubricLabel: nullableText.optional(),
+  rationale: z.string(),
+  confidence: nullableText.optional(),
+  reviewTrigger: nullableText.optional(),
+});
+type Assessment = z.infer<typeof assessmentSchema>;
 
-type Assessment = Record<
-  Exclude<keyof typeof fields, "classificationRuns">,
-  string | null
-> & { classificationRuns?: number | null };
+// The read projection and the write parameters use the same SQLite columns.
+const fields = assessmentSchema.keyof().options.map((key) => {
+  const column = key.replace(/[A-Z]/g, (letter) => "_" + letter.toLowerCase());
+  return [key, column] as const;
+});
 
-export type SeverityCheckpoint =
-  | {
-      action: "begin";
-      scanId: string;
-      findingIds: string[];
-      assessedAt: string;
-      rubricSha256: string | null;
-      reprocess?: boolean;
-      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
-      knowledgeBaseSha256: string | null;
-      classificationRuns?: number;
-    }
-  | {
-      action: "finish";
-      reviewId: string;
-      scanId: string;
-      temporary: string;
-    }
-  | {
-      action: "save";
-      reviewId?: string;
-      scanId: string;
-      finding: Finding;
-      previousInputSha256?: string | null;
-      assessment: Assessment;
-    };
+const checkpoint = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("begin"),
+    scanId: z.string(),
+    findingIds: z.array(z.string()),
+    assessedAt: z.string(),
+    reprocess: z.boolean().optional(),
+    rubric: z
+      .object({
+        sha256: nullableText,
+        revision: z.int().optional(),
+        reviewId: z.string().optional(),
+      })
+      .optional(),
+    ...binding,
+  }),
+  z.object({
+    action: z.literal("finish"),
+    reviewId: z.string(),
+    scanId: z.string(),
+    temporary: z.string(),
+  }),
+  z.object({
+    action: z.literal("save"),
+    reviewId: z.string().optional(),
+    scanId: z.string(),
+    finding: findingIdentity,
+    previousInputSha256: nullableText.optional(),
+    assessment: assessmentSchema,
+  }),
+]);
+export type SeverityCheckpoint = z.infer<typeof checkpoint>;
 
 export function assessments(
   database: DatabaseSync,
@@ -69,7 +83,7 @@ export function assessments(
   const scope = scanId === undefined ? "" : "WHERE assessment.scan_id = ?";
   // JSON preserves embedded NULs across Node 22 SQLite TEXT results.
   const hasRunCount = tableColumns(database, table).has("classification_runs");
-  const projection = Object.entries(fields)
+  const projection = fields
     .filter(([key]) => key !== "classificationRuns" || hasRunCount)
     .map(([key, column]) => `'${key}', assessment.${column}`)
     .join(", ");
@@ -89,9 +103,12 @@ export function assessments(
 
 export function severityCheckpoint(
   database: DatabaseSync,
-  payload: SeverityCheckpoint,
+  payload: unknown,
   timestamp: string,
 ): { assessments?: Assessment[] } {
+  // Narrow the original document to retain all finding evidence and key order.
+  if (!checkpoint.validate(payload))
+    throw new TypeError("Invalid severity checkpoint request.");
   requireSqliteText([payload.scanId, timestamp]);
   return transaction(database, "BEGIN IMMEDIATE", () => {
     if (payload.action === "begin") {
@@ -185,15 +202,10 @@ export function severityCheckpoint(
       );
       return {};
     }
-    if (payload.action !== "save")
-      throw new Error("Unknown severity checkpoint action.");
     const { finding } = payload;
     const assessment = { ...payload.assessment, assessedAt: timestamp };
     const values = Object.fromEntries(
-      Object.entries(fields).map(([key, column]) => [
-        column,
-        assessment[key as keyof Assessment] ?? null,
-      ]),
+      fields.map(([key, column]) => [column, assessment[key] ?? null]),
     );
     requireSqliteText([
       finding.findingId,
@@ -201,6 +213,8 @@ export function severityCheckpoint(
         (value): value is string => typeof value === "string",
       ),
     ]);
+    if (assessment.findingId !== finding.findingId)
+      throw new Error("Severity assessment and finding IDs must match.");
     // Another request can replace the scan settings while votes are in flight.
     // Compare the same bindings used for cache hits before updating either cache.
     if (
@@ -250,12 +264,13 @@ export function severityCheckpoint(
         .prepare("SELECT 1 FROM findings WHERE id = ?")
         .get(finding.findingId)
     ) {
-      requireSqliteText(findingTable.identity(finding));
+      const identity = findingTable.identity(finding);
+      requireSqliteText(identity);
       database
         .prepare(findingTable.insert)
         .run(
           finding.findingId,
-          ...findingTable.identity(finding),
+          ...identity,
           stringifyJson(finding, 0),
           timestamp,
           timestamp,

@@ -221,8 +221,10 @@ test.each([
   ['{"error":', undefined],
   ["null", undefined],
   ['{"error":"constructor","message":"private"}', undefined],
+  ['{"error":"unknown","message":"private"}', undefined],
   ['{"error":"finding_conflict","message":123}', undefined],
   ['{"error":"finding_conflict"}', "finding_conflict"],
+  ['{"error":"finding_conflict","extra":"private"}', "finding_conflict"],
 ])(
   "uses the HTTP diagnostic for JSON without a valid message (%s)",
   async (body, code) => {

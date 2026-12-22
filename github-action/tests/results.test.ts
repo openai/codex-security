@@ -97,6 +97,12 @@ test('required reports must match the CLI scan and parse as JSON', async t => {
     ['findings.json', '{"findings":['],
     ['findings.json', JSON.stringify({...value.findings, scanId: 'different'})],
     ['findings.json', JSON.stringify({...value.findings, findings: []})],
+    ['findings.json', JSON.stringify({...value.findings, findings: [
+      {...value.findings.findings[0], severity: {level: 'critical'}},
+    ]})],
+    ['findings.json', JSON.stringify({...value.findings, findings: [
+      {...value.findings.findings[0], locations: [{path: 'other.py', startLine: 1}]},
+    ]})],
     ['findings.json', JSON.stringify({...value.findings, findings: [null]})],
     ['findings.json', JSON.stringify({...value.findings, findings: [
       {...value.findings.findings[0], locations: [{path: '../secret', startLine: 1}]},
