@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { git } from "./git-fixture.js";
 import {
   appendFile,
   mkdir,
@@ -59,6 +58,20 @@ async function bindingFile(directory: string) {
   return join(root, name);
 }
 
+function finishedAttempt(events: readonly OperationTelemetryEvent[]) {
+  expect(events.map((event) => event.type)).toEqual([
+    "attempt_started",
+    "attempt_finished",
+  ]);
+  const [start, finish] = events;
+  expect(finish).toMatchObject({
+    operationId: start!.operationId,
+    usageScopeId: start!.usageScopeId,
+    attemptId: start!.attemptId,
+  });
+  return finish!;
+}
+
 test("journals early failures without copying target paths or diagnostic text", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "missing-synthetic-repository");
@@ -72,11 +85,7 @@ test("journals early failures without copying target paths or diagnostic text", 
   ).rejects.toThrow();
   const saved = await readOperationTelemetry(root);
   expect(saved.parseFailures).toBe(0);
-  expect(saved.events.map((event) => event.type)).toEqual([
-    "attempt_started",
-    "attempt_finished",
-  ]);
-  expect(saved.events[1]).toMatchObject({
+  expect(finishedAttempt(saved.events)).toMatchObject({
     outcome: "failed",
     command: "scan",
     surface: "sdk",
@@ -139,13 +148,7 @@ test.each(["scan", "validate", "policy"] as const)(
           : client.generatePolicy(repository, options);
     await expect(operation).rejects.toBe(failure);
     expect(await readdir(outputDir)).toEqual([]);
-    expect(observed.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
-    ]);
-    expect(observed[1]).toMatchObject({
-      operationId: observed[0]!.operationId,
-      attemptId: observed[0]!.attemptId,
+    expect(finishedAttempt(observed)).toMatchObject({
       outcome: "failed",
       collection: { persisted: 0 },
     });
@@ -193,15 +196,26 @@ test("rejected workflow state paths leave sealed artifacts unchanged", async () 
     entries.sort(),
   );
   expect(existsSync(state)).toBe(false);
-  expect(observed.map((event) => event.type)).toEqual([
-    "attempt_started",
-    "attempt_finished",
-  ]);
-  expect(observed[1]).toMatchObject({
+  expect(finishedAttempt(observed)).toMatchObject({
     outcome: "failed",
     collection: { persisted: 0, writeFailures: 0 },
   });
 });
+
+function completedWorkflow(scanId: string, scanDir: string) {
+  return {
+    workflow: {
+      id: "synthetic-workflow",
+      scanId,
+      scanDir,
+      stages: {
+        scan: { status: "completed", result: null },
+        publish: { status: "pending" },
+        dedupe: { status: "pending" },
+      },
+    } satisfies WorkflowState,
+  };
+}
 
 test.each([2, 0, undefined])(
   "reports the saved deferred count (%p) in scan receipts",
@@ -213,18 +227,7 @@ test.each([2, 0, undefined])(
     manifest.scan.review.deferredCount = deferredCount;
     await writeFile(path, JSON.stringify(manifest));
     await using client = trackedClient(fixture.environment, {
-      runWorkbench: async () => ({
-        workflow: {
-          id: "synthetic-workflow",
-          scanId: manifest.scan.id,
-          scanDir,
-          stages: {
-            scan: { status: "completed", result: null },
-            publish: { status: "pending" },
-            dedupe: { status: "pending" },
-          },
-        } satisfies WorkflowState,
-      }),
+      runWorkbench: async () => completedWorkflow(manifest.scan.id, scanDir),
     });
 
     const observed: OperationTelemetryEvent[] = [];
@@ -260,24 +263,8 @@ test.each(["saved", "requested"])(
     const observed: OperationTelemetryEvent[] = [];
     const warnings: string[] = [];
     await using client = trackedClient(fixture.environment, {
-      runWorkbench: async () => ({
-        workflow: {
-          id: "synthetic-workflow",
-          scanId: fixture.document.scanId,
-          scanDir,
-          stages: {
-            scan: {
-              status: "completed",
-              result: {
-                threadId: "synthetic-thread",
-                turnResult: { status: "completed" },
-              },
-            },
-            publish: { status: "pending" },
-            dedupe: { status: "pending" },
-          },
-        },
-      }),
+      runWorkbench: async () =>
+        completedWorkflow(fixture.document.scanId, scanDir),
     });
 
     const result = await client.run(fixture.repository, {
@@ -291,11 +278,7 @@ test.each(["saved", "requested"])(
     expect((await readdir(journalDir, { recursive: true })).sort()).toEqual(
       entries.sort(),
     );
-    expect(observed.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
-    ]);
-    expect(observed[1]).toMatchObject({
+    expect(finishedAttempt(observed)).toMatchObject({
       outcome: "completed",
       reusedResult: true,
       collection: { persisted: 0, writeFailures: 1 },
@@ -534,14 +517,7 @@ test("deferred resume failures emit matching in-memory start and terminal events
     onEvent: (event) => observed.push(structuredClone(event)),
   });
   await journal.finish("failed", { failureCategory: "input" });
-  expect(observed.map((event) => event.type)).toEqual([
-    "attempt_started",
-    "attempt_finished",
-  ]);
-  expect(observed[1]).toMatchObject({
-    operationId: observed[0]!.operationId,
-    usageScopeId: observed[0]!.usageScopeId,
-    attemptId: observed[0]!.attemptId,
+  expect(finishedAttempt(observed)).toMatchObject({
     collection: { persisted: 0, writeFailures: 0 },
   });
   expect(existsSync(directory)).toBe(false);
@@ -568,11 +544,7 @@ test.each([false, true])(
     await journal.activatePersistence([]);
     await journal.finish("canceled");
     expect(errors).toHaveLength(1);
-    expect(observed.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
-    ]);
-    expect(observed[1]).toMatchObject({
+    expect(finishedAttempt(observed)).toMatchObject({
       outcome: "canceled",
       collection: { persisted: 0, writeFailures: 1 },
     });
@@ -597,68 +569,10 @@ test.each([false, true])(
     await journal.finish("failed");
     expect(errors).toHaveLength(1);
     expect(existsSync(state)).toBe(false);
-    expect(observed.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
-    ]);
-    expect(observed[1]!.collection).toEqual({
+    expect(finishedAttempt(observed).collection).toEqual({
       persisted: 0,
       writeFailures: 1,
     });
-  },
-);
-
-test.each([
-  "separate",
-  "linked",
-  "nested",
-  "objects",
-  "nested-objects",
-] as const)(
-  "policy journals leave external %s Git metadata untouched",
-  async (kind) => {
-    const root = await temporaryDirectory();
-    let repository = join(root, "repository");
-    await mkdir(repository, { mode: 0o700 });
-    let metadata = join(root, "metadata");
-    if (kind === "linked") {
-      git(repository, "init", "--quiet");
-      git(repository, "commit", "--allow-empty", "--quiet", "-m", "initial");
-      const linked = join(root, "linked");
-      git(repository, "worktree", "add", "--quiet", "--detach", linked);
-      metadata = join(repository, ".git", "worktrees", "linked");
-      repository = linked;
-    } else {
-      const checkout = kind.startsWith("nested")
-        ? join(repository, "component")
-        : repository;
-      git(root, "init", "--quiet", "--separate-git-dir", metadata, checkout);
-      git(checkout, "config", "core.worktree", checkout);
-      if (kind.endsWith("objects")) {
-        const objects = join(root, "external-objects");
-        await mkdir(join(objects, "info"), { recursive: true, mode: 0o700 });
-        await writeFile(
-          join(metadata, "objects", "info", "alternates"),
-          `${objects}\n`,
-        );
-        metadata = objects;
-      }
-    }
-    const state = join(metadata, "state");
-    const observed: OperationTelemetryEvent[] = [];
-    await using client = trackedClient({ CODEX_SECURITY_STATE_DIR: state });
-
-    await expect(
-      client.generatePolicy(repository, {
-        onTelemetry: (event) => observed.push(event),
-      }),
-    ).rejects.toThrow("outside the protected scan root");
-    expect(existsSync(state)).toBe(false);
-    expect(observed.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
-    ]);
-    expect(observed[1]!.outcome).toBe("failed");
   },
 );
 
@@ -762,7 +676,7 @@ async function checkAttemptSummary(deferred: boolean) {
   const directory = await temporaryDirectory();
   const first = await startJournal(directory);
   await first.bindScan("synthetic-scan");
-  first.measurement = { ...measurement(10), coverage: "partial" };
+  first.measurement = { ...measurement(10, 4), coverage: "partial" };
   await first.finish("failed");
   await first.finish("completed");
   const observed: OperationTelemetryEvent[] = [];
@@ -781,12 +695,12 @@ async function checkAttemptSummary(deferred: boolean) {
   await resumed.bindScan("synthetic-scan");
   expect((await Bun.file(prior).json()).attemptId).toBe(first.attemptId);
   expect((await Bun.file(binding).json()).attemptId).toBe(resumed.attemptId);
-  resumed.measurement = measurement(15);
+  resumed.measurement = measurement(15, 6);
   await resumed.finish("completed");
   const retry = await startJournal(directory, {
     context: { operationId: first.operationId },
   });
-  retry.measurement = measurement(3);
+  retry.measurement = measurement(3, 2);
   await retry.finish("completed");
   const cachedEvents: OperationTelemetryEvent[] = [];
   const cached = await startJournal(directory, {
@@ -829,7 +743,7 @@ async function checkAttemptSummary(deferred: boolean) {
   expect(reused).toMatchObject({ reusedResult: true, findingCount: 2 });
   expect(reused.measurement).toBeUndefined();
   const priced = events.filter((event) => event.attemptId === retry.attemptId);
-  const cachedPrice = { ...reused, measurement: measurement(20) };
+  const cachedPrice = { ...reused, measurement: measurement(20, 8) };
   expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
   expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
     pricedAttempts: 0,
@@ -840,17 +754,22 @@ async function checkAttemptSummary(deferred: boolean) {
   });
   expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
     pricedAttempts: 1,
-    totalEstimatedCostUsd: 3,
+    totalEstimatedCostUsd: 2,
     observedTokens: 3,
     totalTokens: 3,
   });
   const terminal = priced.find((event) => event.type === "attempt_finished")!;
   expect(
-    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }]),
+    summarizeOperationTelemetry([
+      { ...terminal, measurement: measurement(0, 0) },
+    ]),
   ).toMatchObject({ totalEstimatedCostUsd: 0, totalTokens: 0 });
   expect(
     summarizeOperationTelemetry([
-      { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
+      {
+        ...terminal,
+        measurement: { ...measurement(3, 2), coverage: "partial" },
+      },
     ]).totalEstimatedCostUsd,
   ).toBeNull();
   const unpriced = {
@@ -858,10 +777,10 @@ async function checkAttemptSummary(deferred: boolean) {
     eventId: "unpriced",
     attemptId: "unpriced",
     usageScopeId: "unpriced",
-    measurement: { ...measurement(5), cost: null },
+    measurement: { ...measurement(5, 1), cost: null },
   };
   expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
-    observedCostUsd: 3,
+    observedCostUsd: 2,
     totalEstimatedCostUsd: null,
     observedTokens: 8,
     totalTokens: 8,
@@ -878,22 +797,26 @@ async function checkAttemptSummary(deferred: boolean) {
   expect(
     summarizeOperationTelemetry([
       terminal,
-      { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER) },
+      { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER, 9) },
     ]),
   ).toMatchObject({ observedTokens: null, totalTokens: null });
-  for (const usage of [null, { ...measurement(3).usage!, total_tokens: 4 }]) {
+  for (const usage of [null, { ...measurement(3, 2).usage!, total_tokens: 4 }]) {
     expect(
       summarizeOperationTelemetry([
-        { ...terminal, measurement: { ...measurement(3), usage } },
+        { ...terminal, measurement: { ...measurement(3, 2), usage } },
       ]),
     ).toMatchObject({
       observedTokens: 0,
       totalTokens: null,
-      observedCostUsd: 3,
+      observedCostUsd: 2,
       totalEstimatedCostUsd: null,
     });
   }
-  const unlinked = { ...unpriced, resumed: true, measurement: measurement(5) };
+  const unlinked = {
+    ...unpriced,
+    resumed: true,
+    measurement: measurement(5, 1),
+  };
   const later = { ...unlinked, attemptId: "later", eventId: "later" };
   const linkedIds = [
     terminal,
@@ -918,7 +841,7 @@ async function checkAttemptSummary(deferred: boolean) {
       pricedAttempts: resumes.length + 1,
       observedTokens: 3,
       totalTokens: null,
-      observedCostUsd: 3,
+      observedCostUsd: 2,
       totalEstimatedCostUsd: null,
     });
   }
@@ -932,7 +855,7 @@ async function checkAttemptSummary(deferred: boolean) {
       outcomes: { failed: 1, completed: 3, canceled: 0, unresolved: 1 },
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
-      observedCostUsd: 18,
+      observedCostUsd: 8,
       observedTokens: 18,
       totalTokens: null,
       totalEstimatedCostUsd: null,

@@ -104,31 +104,40 @@ const observedUsage: ScanTokenUsage = {
 };
 
 test.each([
-  { writes: 0, reported: false },
-  { writes: 25, reported: false },
-  { writes: 0, reported: true },
-])(
-  "verbose cost updates show cache writes ($writes, reported: $reported)",
-  async ({ writes, reported }) => {
+  [0, false],
+  [25, false],
+  [0, true],
+  [180, undefined],
+] as const)(
+  "verbose cost updates show cache writes (%i, reported: %p)",
+  async (writes, reported) => {
     const scan = fakeResult([], "complete", {
-      ...observedUsage,
+      input_tokens: 200,
+      cached_input_tokens: 20,
       cache_write_input_tokens: writes,
       cache_write_input_tokens_reported: reported,
+      output_tokens: 0,
     });
-    const stderr = captureCli(main, "stderr");
+    const { stdout, stderr, runCli } = createCliTest(main);
     expect(
-      await stderr.run(
-        ["scan", "--verbose"],
+      await runCli(
+        ["scan", "--verbose", "--json"],
         dependencies({ result: scan, costUpdates: [scan.cost!] }),
       ),
     ).toBe(0);
+    expect(JSON.parse(stdout.text())).toEqual(scan.toJSON());
     const update = stderr
       .text()
       .split("\n")
       .find((line) => line.includes("debug: cost.updated "));
-    expect(update).toContain(`cache_write_input_tokens=${writes} `);
-    expect(update).toContain(`cache_write_input_tokens_reported=${reported}`);
-    expect(update).not.toContain("estimated_usd=");
+    expect(update).toContain(
+      `input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=${writes} `,
+    );
+    expect(update).toContain(
+      `cache_write_input_tokens_reported=${reported ?? true}`,
+    );
+    expect(stderr.text()).not.toContain("estimated_usd=");
+    expect(stderr.text()).not.toContain("cost_estimate=");
   },
 );
 
