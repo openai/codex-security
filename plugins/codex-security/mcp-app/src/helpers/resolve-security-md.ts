@@ -395,7 +395,13 @@ export function resolveSecurityMd(
   repo: string,
   scope: string,
   posixHome: string | undefined,
-  { requireResolvedLinks = false }: { requireResolvedLinks?: boolean } = {},
+  {
+    requireResolvedLinks = false,
+    readResolvedFile,
+  }: {
+    requireResolvedLinks?: boolean;
+    readResolvedFile?: (path: string) => Buffer;
+  } = {},
 ): string {
   const root = resolveRoot(repo, posixHome);
   const expandedScope = parsedPath(expandHome(scope, posixHome));
@@ -442,8 +448,10 @@ export function resolveSecurityMd(
     }
     if (!metadata?.isFile()) continue;
     const resolvedPolicy = resolvedPath(policy);
-    inside(resolvedPolicy, root, "SECURITY.md");
-    const bytes = readFileSync(resolvedPolicy);
+    const resolved = inside(resolvedPolicy, root, "SECURITY.md");
+    const bytes = readResolvedFile
+      ? readResolvedFile(decodePath(resolved).split(sep).join("/"))
+      : readFileSync(resolvedPolicy);
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)
       .join("/");
