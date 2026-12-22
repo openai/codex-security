@@ -1,6 +1,6 @@
 import { parse as parseToml } from "smol-toml";
-import { expect, mock, spyOn, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { expect, mock, test } from "bun:test";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
@@ -10,7 +10,6 @@ import {
 } from "./support/dependency-report-fixtures.js";
 import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
-import { initGitFixture } from "./git-fixture.js";
 import {
   answer,
   checkPackage,
@@ -111,78 +110,41 @@ test("check rejects invalid analyzer options before launching an investigation",
   expect(launches).toBe(0);
 });
 
-test("check rejects an unknown evidence source before a stack investigation launches", async () => {
-  await using dir = await scopedTemporaryDirectory("evidence-source-order-");
-  const repo = join(dir.path, "target");
-  await mkdir(repo);
-  initGitFixture(repo, {
-    "app.js": "export function request(b) {\n  return decode(b);\n}\n",
-  });
-  await writeJson(join(dir.path, "stacks.json"), {
+test("validate rejects an unknown evidence source before launching the stack analyzer", async () => {
+  await using repo = await scopedTemporaryDirectory("dependency-stack-");
+  await using home = await scopedTemporaryDirectory("dependency-config-");
+  preparePackage(repo.path);
+  await writeJson(join(home.path, "stacks.json"), {
     format: "codex-security.stacks/v2",
-    captures: [
-      {
-        origin: "debugger backtrace",
-        stacks: [
-          {
-            frames: [
-              {
-                name: "decode",
-                package: {
-                  name: "sample-codec",
-                  version: "1.0.0",
-                  provenance: "p",
-                },
-              },
-              { name: "request", location: "app.js", line: 2 },
-            ],
-          },
+    captures: [{ stacks: [{ frames: [{ name: "decode" }] }] }],
+  });
+  const config = join(home.path, "project.json");
+  const args = ["validate", "--package", "npm:sample", "Decoder issue"];
+  const onCodex = mock(() => 1);
+  for (const builds of [
+    undefined,
+    { command: "fixture-server", enabled: false },
+  ]) {
+    await writeJson(config, {
+      codex: { mcp_servers: { builds } },
+      validation: {
+        analyzers: { stacks: { input: "./stacks.json" }, repository: {} },
+        evidence_sources: [
+          { server: "builds", instructions: "Check deployments." },
         ],
       },
-    ],
-  });
-  const config = join(dir.path, "project.json");
-  await writeJson(config, {
-    validation: {
-      analyzers: { stacks: { input: "./stacks.json" }, repository: {} },
-      evidence_sources: [
-        {
-          server: "service_catalog",
-          instructions: "Identify deployed revisions.",
-        },
-      ],
-    },
-  });
-  using _lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json({
-      id: "CVE-2099-0001",
-      details: "Caller controls decoder input.",
-      affected: [
-        {
-          package: { name: "sample-codec", ecosystem: "npm" },
-          versions: ["1.0.0"],
-        },
-      ],
-    }),
-  );
-  let launches = 0;
-  const deps = dependencies({
-    currentDirectory: repo,
-    onCodex() {
-      launches++;
-      return 1;
-    },
-  });
-  const { stdout, stderr, runCli } = createCliTest(main);
-  const code = await runCli(
-    ["validate", "CVE-2099-0001", "--config", config, "--json"],
-    deps,
-  );
-  expect(code).not.toBe(0);
-  expect(stderr.text() + stdout.text()).toContain(
-    "needs an enabled server in codex.mcp_servers",
-  );
-  expect(launches).toBe(0);
+    });
+    const { stderr, runCli } = createCliTest(main);
+    const status = await runCli(
+      [...args, "-c", config, "--json"],
+      dependencies({ currentDirectory: repo.path, onCodex }),
+    );
+    expect(onCodex).not.toHaveBeenCalled();
+    expect(status).toBe(2);
+    expect(stderr.text()).toContain(
+      'Evidence source "builds" needs an enabled server',
+    );
+  }
 });
 
 test.each([

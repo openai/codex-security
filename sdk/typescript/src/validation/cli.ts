@@ -46,9 +46,10 @@ import {
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
 import type { ScanTokenUsage } from "../cost-model.js";
-import type {
-  DependencyEvidenceRecord,
-  DependencyEvidenceFailure,
+import {
+  selectDependencyEvidenceServers,
+  type DependencyEvidenceRecord,
+  type DependencyEvidenceFailure,
 } from "./evidence-sources.js";
 import { investigationSkill } from "./instructions.js";
 
@@ -327,20 +328,19 @@ export async function runInvestigation(
             runAgent,
           });
         }
-        // Analyzers run in configured order, so check evidence servers before any launch.
-        if (enabled.includes("repository") && check?.evidence_sources?.length) {
-          const { selectDependencyEvidenceServers } =
-            await import("./evidence-sources.js");
-          selectDependencyEvidenceServers(
-            check.evidence_sources,
-            project?.input.codex?.["mcp_servers"],
-          );
-        }
         const endpoints = endpointScope(options);
         const plans: PreparedAnalyzer[] = [];
         const skipped: AnalyzerName[] = [];
         for (const name of enabled) {
           if (name === "repository") {
+            // The repository launch checks its servers. If another analyzer
+            // would run first, catch the configuration error before it starts.
+            const evidenceSources = check?.evidence_sources;
+            if (plans.length && evidenceSources?.length)
+              selectDependencyEvidenceServers(
+                evidenceSources,
+                project?.input.codex?.["mcp_servers"],
+              );
             const { runReviewedDependencyCheck } =
               await import("./analyzers/repository/check.js");
             plans.push({
@@ -354,7 +354,7 @@ export async function runInvestigation(
                     scope: scope?.instructions,
                     excludePaths: scope?.exclude_paths,
                     endpointScope: endpoints,
-                    evidenceSources: check?.evidence_sources,
+                    evidenceSources,
                     onProgress,
                     signal,
                     ...settings,
