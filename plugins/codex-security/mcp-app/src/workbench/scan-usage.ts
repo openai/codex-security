@@ -54,11 +54,8 @@ export async function collectScanUsage(
   // Live usage includes later validation. For a retry, bound rollout events
   // by the saved end time except for the identified completion turn.
   let ended = timestamp(completedAt) ?? observed;
-  const runtime = usageReceipts(state, scan, started, ended);
-  const { sessionLinks } = request;
-  if (sessionLinks)
-    for (const id of [...runtime.sessionIds, ...runtime.workerIds])
-      sessionLinks.set(id, null);
+  const links = request.sessionLinks;
+  const runtime = usageReceipts(state, scan, started, ended, false, links);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
     scan.roots.add(id);
@@ -150,8 +147,8 @@ export async function collectScanUsage(
     if (
       recorded &&
       recorded !== id &&
-      sessionLinks &&
-      (sessionLinks.has(id) ||
+      links &&
+      (links.has(id) ||
         (session.parentThreadId === recorded &&
           !scan.sharedOwners.includes(recorded)))
     ) {
@@ -175,9 +172,9 @@ export async function collectScanUsage(
 
   // Directory matches may precede their parents. Visit only children
   // reachable from a registered thread or receipt, including newly added IDs.
-  if (sessionLinks)
-    for (const parent of sessionLinks.keys())
-      for (const id of children.get(parent) ?? []) sessionLinks.set(id, parent);
+  if (links)
+    for (const parent of links.keys())
+      for (const id of children.get(parent) ?? []) links.set(id, parent);
 
   // A missing or rejected owner rollout never reaches the turn check in
   // readRolloutUsage. Worker receipts alone cannot establish completion.

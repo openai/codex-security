@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { readReceipt, rolloutPath } from "./rollout-files";
+import type { SessionLinks } from "./scan-thread";
 import { compareTokenQuality } from "./usage-merge";
 import { usageCounts } from "./rollout-snapshots";
 import {
@@ -28,13 +29,13 @@ export function usageReceipts(
   begin: bigint,
   end: bigint,
   sessionsOnly = false,
+  sessionLinks?: SessionLinks,
 ) {
   const receipts = new Map<string, Receipt>();
   const missing = new Set<string>();
   const scope = new Set<string>();
   const sessionIds = new Set<string>();
-  const workerIds = new Set<string>();
-  const result = { receipts, missing, scope, sessionIds, workerIds };
+  const result = { receipts, missing, scope, sessionIds };
   if (basename(scan.id) !== scan.id || scan.id === "." || scan.id === "..")
     throw new Error("Invalid scan identifier for worker usage receipts.");
   const directory = join(state, "codex-home", "worker-usage", scan.id);
@@ -100,7 +101,8 @@ export function usageReceipts(
         missing.add(`worker-attempt:${attempt}`);
         continue;
       }
-      (session ? sessionIds : workerIds).add(id);
+      if (session) sessionIds.add(id);
+      sessionLinks?.set(id, null);
       if (sessionsOnly) continue;
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {

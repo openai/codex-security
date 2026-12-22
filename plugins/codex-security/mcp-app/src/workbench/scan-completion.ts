@@ -157,6 +157,7 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
+  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -176,7 +177,6 @@ async function measuredCost(
   const threadId = completed
     ? String(completion?.threadId ?? "")
     : (req.threadId ?? "");
-  const sessionLinks: SessionLinks = new Map();
   const measured = await collectScanUsage(
     db,
     state,
@@ -200,7 +200,7 @@ async function measuredCost(
       ].sort();
     }
   }
-  return { cost: encodeScanCost(fields), sessionLinks };
+  return encodeScanCost(fields);
 }
 
 export async function completeLocked(
@@ -257,7 +257,7 @@ export async function completeLocked(
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
-  let sessionLinks: SessionLinks | undefined;
+  const links: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
@@ -423,9 +423,7 @@ export async function completeLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    const measured = await measuredCost(db, state, scan, req, receipt, time);
-    cost = measured.cost;
-    sessionLinks = measured.sessionLinks;
+    cost = await measuredCost(db, state, scan, req, receipt, time, links);
   }
   const current = () => {
     authorize(db, req);
@@ -520,7 +518,7 @@ export async function completeLocked(
           );
         });
         // A retry reuses this cost receipt without measuring the sessions again.
-        saveScanSessions(db, id, sessionLinks);
+        saveScanSessions(db, id, links);
         checkpoint = name;
       }
     : undefined;
@@ -617,7 +615,7 @@ export async function completeLocked(
     }
     draft.verify();
   });
-  if (!stop) saveScanSessions(db, id, sessionLinks);
+  if (!stop) saveScanSessions(db, id, links);
   return completionContext(db, id, warnings);
 }
 

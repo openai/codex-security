@@ -117,6 +117,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     throw new Error("Codex Security Deep Scan orchestration state not found.");
   const state = parseJson(decode.decode(row.state as Uint8Array)) as {
     schemaVersion: number;
+    completedAt: string | null;
     workflowVersion: string;
     updatedAt: string;
     terminalReason: string | null;
@@ -407,24 +408,16 @@ export async function deepScanCommand(
       const result = plan
         ? deferPublication(db, scanId, plan, response)
         : response();
-      // A resumed coordinator can fail without a subsequent fail-scan.
-      // Defer collection until commit, before publishing any stopped drafts.
-      if (command !== "fail-deep-scan") return result;
+      // A resumed coordinator may fail without fail-scan. A pause has no
+      // completion timestamp. Collect after commit, before draft publication.
+      const end =
+        plan?.kind === "stopped" ? plan.completedAt : state.completedAt;
+      if (command !== "fail-deep-scan" || !end) return result;
       return async () => {
-        try {
-          const end = db
-            .prepare(
-              "SELECT completed_at FROM scans WHERE id=? AND status='failed'",
-            )
-            .get(scanId)?.completed_at;
-          if (typeof end === "string")
-            await collectTerminalUsage(db, stateDirectory, scanId, end);
-        } catch (error) {
-          console.error(
-            "Could not collect stopped scan sessions:",
-            (error as Error).message,
-          );
-        }
+        await collectTerminalUsage(db, stateDirectory, scanId, end).catch(
+          (error: Error) =>
+            console.error("Session collection failed:", error.message),
+        );
         return typeof result === "function" ? result() : result;
       };
     };

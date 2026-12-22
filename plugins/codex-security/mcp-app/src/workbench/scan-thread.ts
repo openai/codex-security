@@ -140,9 +140,9 @@ export type SessionLinks = Map<string, string | null>;
 export function saveScanSessions(
   db: DatabaseSync,
   scanId: string,
-  links: SessionLinks | undefined,
+  links: SessionLinks,
 ) {
-  if (!links?.size) return;
+  if (!links.size) return;
   try {
     db.prepare(
       `INSERT INTO scan_session_links(scan_id, thread_id, parent_thread_id)
