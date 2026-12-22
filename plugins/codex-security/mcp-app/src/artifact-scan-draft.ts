@@ -39,6 +39,7 @@ import type {
   RunArtifactWorkbench,
 } from "./artifact-context.js";
 import {
+  type WorkerFindingScope,
   artifactDestination,
   artifactSource,
   ArtifactUnavailable,
@@ -570,10 +571,6 @@ function draftResult(
   };
 }
 
-type WorkerFindingScope = Pick<
-  ArtifactContext,
-  "includePaths" | "scope" | "excludePaths" | "filePaths"
->;
 function workerFindingScope(context: WorkerFindingScope) {
   return {
     includePaths: context.includePaths ?? [context.scope || "."],

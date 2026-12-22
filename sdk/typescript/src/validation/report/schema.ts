@@ -136,6 +136,7 @@ export const findingAssessmentSchema = z.union(
     }),
   ),
 );
+const notReviewed = z.strictObject({ status: z.literal("not_reviewed") });
 const reportedFindingSchema = z.union(
   findingVariants.map(({ verdict, questions, evidence }) =>
     z.strictObject({
@@ -147,7 +148,7 @@ const reportedFindingSchema = z.union(
         verdict,
         questions,
         findingRefs: exploitabilityResultSchema.shape.findingRefs.max(0),
-        review: z.strictObject({ status: z.literal("not_reviewed") }),
+        review: notReviewed,
       }),
       coverage,
       evidence,
@@ -191,3 +192,63 @@ export type ExploitabilityReportDraft = Omit<
 > & {
   vulnerabilities: ExploitabilityVulnerabilityDraft[];
 };
+
+// A hosted investigation reports every use before independent review and
+// multi-analyzer synthesis. Its verdict follows directly from these uses.
+export function hostedVerdict(
+  uses: readonly Pick<ExploitabilityFinding, "verdict">[],
+  limitations: readonly string[],
+): ExploitabilityResult["verdict"] {
+  if (uses.some((u) => u.verdict === "exploitable")) return "exploitable";
+  if (uses.some((u) => u.verdict === "potentially_exploitable"))
+    return "potentially_exploitable";
+  if (
+    !uses.length ||
+    limitations.length ||
+    uses.some((u) => u.verdict === "unknown")
+  )
+    return "unknown";
+  return "ruled_out";
+}
+
+const hostedAnalysis = exploitabilityAnalysisSchema.extend({
+  status: complete.status,
+  audit: exploitabilityAnalysisSchema.shape.audit.unwrap(),
+  coverage: exploitabilityAnalysisSchema.shape.coverage.unwrap().extend({
+    dispositions: z.array(
+      reachability.dependencyCoverageDispositionSchema.required({
+        conclusionClaim: true,
+      }),
+    ),
+  }),
+});
+const hostedComplete = {
+  status: complete.status,
+  result: exploitabilityResultSchema.extend({ review: notReviewed }),
+  analyses: z.tuple([hostedAnalysis]),
+  findings: z.array(
+    exploitabilityFindingSchema.safeExtend({
+      conclusionClaim:
+        exploitabilityFindingSchema.shape.conclusionClaim.unwrap(),
+    }),
+  ),
+};
+const hostedVulnerability = z
+  .discriminatedUnion("kind", [
+    advisory.extend(hostedComplete),
+    hypothesis.extend(hostedComplete),
+  ])
+  .refine(
+    ({ analyses: [analysis], findings, result }) =>
+      findings.every((finding) => finding.analyzer === analysis.analyzer) &&
+      result.verdict ===
+        hostedVerdict(findings, analysis.coverage.limitations) &&
+      result.findingRefs.length === findings.length &&
+      result.findingRefs.every((index, i) => index === i),
+    "Investigation result contradicts its findings.",
+  );
+export const hostedReportSchema = exploitabilityReportSchema.extend({
+  target: dependencyTargetSchema,
+  status: complete.status,
+  vulnerabilities: z.tuple([hostedVulnerability]),
+});

@@ -154,7 +154,7 @@ function materializeDetailDefaults(
   const name = reference.split("/").at(-1)!;
   const modelSchema = target === "local" ? localSchema : schema;
   const definition: ModelSchema =
-    modelSchema.$defs[name as keyof typeof schema.$defs]!;
+    modelSchema.$defs[name as keyof typeof schema.$defs];
   const key = `${target}:${reference}`;
   let check = detailValidators.get(key);
   if (!check) {

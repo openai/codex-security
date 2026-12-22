@@ -18,6 +18,7 @@ import {
   createProviderProfile,
   nativePermissionPreflight,
   nativeProfileClient,
+  privateReplayOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
 } from "../src/provider-profile.js";
@@ -50,6 +51,21 @@ const config = {
   model_provider: "synthetic.gateway",
   model_providers: { "synthetic.gateway": provider },
 };
+
+test("private replay retains omitted nested settings and explicit resets", () => {
+  const omitted = ["lookup"];
+  const selected = {
+    tools: { disabled: omitted, enabled: true },
+    model: null,
+  };
+  const saved = { tools: { enabled: false }, model: "previous" };
+  const overrides = privateReplayOverrides(selected, saved);
+  omitted.push("another");
+  expect(overrides).toEqual({
+    tools: { disabled: ["lookup"] },
+    model: null,
+  });
+});
 
 const startupProvider = {
   ...provider,

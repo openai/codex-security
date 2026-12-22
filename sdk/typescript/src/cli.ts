@@ -37,6 +37,7 @@ import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
 import { investigationSkill } from "./validation/instructions.js";
 import {
+  nativePermissionPreflight,
   preflightConfigOverrides,
   providerPreflightCommand,
   withCodexPreflightLock,
@@ -161,6 +162,8 @@ import {
   initialCredentialsAvailable,
   scanCodexHome,
   findingPages,
+  readFindingPage,
+  type FindingQuery,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
@@ -287,6 +290,7 @@ import {
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScanDependencies,
+  requireResumeContext,
 } from "./saved-scan.js";
 import {
   publishFindingsCsvToCloud,
@@ -3078,21 +3082,13 @@ async function skillStartupConfigOverrides(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
   );
-  const native = await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
-  );
+  const native = await nativePermissionPreflight();
   // A private user-file layer applies consent before native startup without
   // sharing it across scans or overriding native project/CLI precedence.
   const preflightHome = await mkdtemp(
     join(configuredCodexHome(environment), ".startup-"),
   );
-  let response: JsonObject;
+  let response: unknown;
   try {
     const preflightConfig: NativeCodexConfig =
       await readNativeCodexHomeConfig(environment);
@@ -3106,7 +3102,7 @@ async function skillStartupConfigOverrides(
       ...nativeEnvironment,
       CODEX_HOME: preflightHome,
     };
-    response = (await withCodexPreflightLock(preflightEnvironment, signal, () =>
+    response = await withCodexPreflightLock(preflightEnvironment, signal, () =>
       native.readDeepScanRuntimeConfigWithOrigins({
         codexPath: command.command,
         appServerArgs: args,
@@ -3116,12 +3112,11 @@ async function skillStartupConfigOverrides(
         signal,
         context: "helper",
       }),
-    )) as JsonObject;
+    );
   } finally {
     await rm(preflightHome, { recursive: true, force: true });
   }
-  const origins = response["origins"];
-  const layers = response["layers"];
+  const { origins, layers } = asRecord(response) ?? {};
   const malformed = () =>
     new CodexSecurityError(
       "Codex did not return configuration origins for inherited startup settings.",
@@ -3168,6 +3163,7 @@ async function skillStartupConfigOverrides(
         continue;
       const override = layer["config"][key];
       if (override !== undefined) {
+        if (!isJsonSetting(override)) throw malformed();
         inherited = deepMerge(inherited, { [key]: override });
       }
     }
@@ -3756,8 +3752,9 @@ export async function main(
           offset !== undefined ||
           limit !== undefined
         ) {
-          const response = await dependencies.runWorkbench(
-            workbenchArgs(scan ? "list-findings" : "list-global-findings", {
+          const result = await readFindingPage(
+            dependencies.runWorkbench,
+            {
               scanId: scan,
               repository: requestedRepository,
               query,
@@ -3765,18 +3762,14 @@ export async function main(
               status: status ?? (scan ? undefined : "open"),
               offset,
               limit,
-            }),
+            },
+            true,
           );
-          const page = scan ? response["findingsPage"] : response;
-          if (
-            !isJsonObject(page) ||
-            !Array.isArray(page["findings"]) ||
-            page["projectionAvailable"] === false
-          )
+          if (!result)
             throw new CodexSecurityError("Saved findings are unavailable.");
           return presentHistory(
             {
-              ...page,
+              ...result.page,
               ...(requestedRepository
                 ? { repository: requestedRepository }
                 : {}),
@@ -4007,10 +4000,10 @@ export async function main(
             if (fullOutput && scan["findingsTruncated"]) {
               scan["findings"] = await Array.fromAsync(
                 workbenchFindings(
-                  workbenchArgs("list-findings", {
+                  {
                     scanId: scan.scanId,
                     limit: z.number().optional().parse(scan["findingCount"]),
-                  }),
+                  },
                   dependencies,
                 ),
               );
@@ -4110,14 +4103,7 @@ export async function main(
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-cli-scan-resume", { scanId: args.scanId }),
           );
-          if (
-            typeof saved["scanId"] !== "string" ||
-            typeof saved["scanDir"] !== "string"
-          ) {
-            throw new CodexSecurityError(
-              "The workbench returned invalid scan resume context.",
-            );
-          }
+          const { scanId, scanDir } = requireResumeContext(saved, args.scanId);
           const directory = dependencies.currentDirectory();
           const { scanInputs, ...replay } =
             await prepareScanArgumentsFromRecipe(
@@ -4127,10 +4113,10 @@ export async function main(
               dependencies.environment,
               options,
             );
-          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          const outputDir = resolveCliPath(directory, scanDir);
           scanArguments = {
             ...replay,
-            resumeScanId: saved["scanId"],
+            resumeScanId: scanId,
             outputDir,
             knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
               ? await restoreScanKnowledge(
@@ -4212,6 +4198,8 @@ export async function main(
             throw new CodexSecurityError(
               "The workbench returned invalid scan rerun context.",
             );
+          if (parentScanId !== undefined)
+            requireSelectedScan(scanId, parentScanId, localScan === undefined);
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -7685,6 +7673,7 @@ export async function main(
                       );
                       return undefined;
                     }
+                    requireResumeContext(saved, scan.scanId, scanDir);
                     const session =
                       typeof saved["threadId"] === "string"
                         ? await findScanSession(
@@ -10724,12 +10713,13 @@ const scoredOccurrence = z
   });
 
 async function* workbenchFindings(
-  arguments_: readonly string[],
+  query: FindingQuery,
   dependencies: CliDependencies,
 ) {
   for await (const page of findingPages(
     dependencies.runWorkbench,
-    arguments_,
+    query,
+    false,
   )) {
     if (!page) throw new CodexSecurityError("Could not read saved findings.");
     yield* page;
@@ -10776,7 +10766,7 @@ async function selectSavedOccurrences(
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
     for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
-      ["list-global-findings", "--status", "open"],
+      { status: "open" },
       dependencies,
     )) {
       for (const id of [occurrenceId, findingId])
@@ -10824,10 +10814,7 @@ async function selectSavedOccurrences(
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
     rows = await Array.fromAsync(
-      workbenchFindings(
-        ["list-findings", "--scan-id", scan.scanId],
-        dependencies,
-      ),
+      workbenchFindings({ scanId: scan.scanId }, dependencies),
     );
     // Recovery can replace a failed scan between pages. An empty selection
     // skips the artifact digest check below, so verify the seal before filtering.
@@ -11105,10 +11092,13 @@ async function capturePatchTarget(
     );
   return {
     digest: initial.digest,
-    hasOrigin: initial.origin !== false,
     publisher(run: RunPatchReviewCommand) {
+      if (initial.destinations === false)
+        throw new CodexSecurityError(
+          "Publishing a patch requires an origin remote. Local edits were kept for review.",
+        );
       return resolvePatchReviewPublisher(
-        initial.destinations ? initial.destinations.replace(/\r?\n$/u, "") : "",
+        initial.destinations.replace(/\r?\n$/u, ""),
         dependencies.environment,
         run,
         initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
@@ -11128,17 +11118,12 @@ async function capturePatchTarget(
   };
 }
 
-async function publishPatchBranch(
+function preparePatchPublisher(
   repository: string,
-  branch: string,
-  commit: string,
-  status: PatchApproval,
-  body: string,
-  stderr: Writable,
   dependencies: CliDependencies,
   target: Awaited<ReturnType<typeof capturePatchTarget>>,
   signal?: AbortSignal,
-): Promise<{ branch: string; url: string }> {
+) {
   const run = async (
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -11150,8 +11135,18 @@ async function publishPatchBranch(
     }
     return dependencies.runRepositoryCommand(command, args, repository);
   };
+  return { publisher: target.publisher(run), run };
+}
+
+async function publishPatchBranch(
+  { publisher, run }: ReturnType<typeof preparePatchPublisher>,
+  branch: string,
+  commit: string,
+  status: PatchApproval,
+  body: string,
+  stderr: Writable,
+): Promise<{ branch: string; url: string }> {
   try {
-    const publisher = target.publisher(run);
     const url = await publishPatchReview({
       branch,
       commit,
@@ -11220,20 +11215,19 @@ async function resumePatchPullRequest(
     patchPullRequestBodyKey(branch),
     status === "verified" ? PATCH_PR_BODY : undefined,
   );
-  return publishPatchBranch(
+  const target = await capturePatchTarget(
     repository,
+    dependencies,
+    true,
+    await saved(patchTargetKey(branch), ""),
+  );
+  return publishPatchBranch(
+    preparePatchPublisher(repository, dependencies, target),
     branch,
     commit,
     status,
     body,
     stderr,
-    dependencies,
-    await capturePatchTarget(
-      repository,
-      dependencies,
-      true,
-      await saved(patchTargetKey(branch), ""),
-    ),
   );
 }
 
@@ -11393,10 +11387,6 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
-      if (!target.hasOrigin)
-        throw new CodexSecurityError(
-          "Publishing a patch requires an origin remote. Local edits were kept for review.",
-        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -11480,6 +11470,13 @@ async function createPatchPullRequest(
     return;
   }
 
+  // A saved commit is bound to these settings, so resolve them before committing.
+  const publication = preparePatchPublisher(
+    repository,
+    dependencies,
+    selection.target,
+    signal,
+  );
   const branch = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const body =
     patchRisk === undefined
@@ -11505,17 +11502,7 @@ async function createPatchPullRequest(
       `Could not save publication details for ${commit} on ${branch}: ${diagnosticValue(error)}`,
     );
   }
-  return publishPatchBranch(
-    repository,
-    branch,
-    commit,
-    status,
-    body,
-    stderr,
-    dependencies,
-    selection.target,
-    signal,
-  );
+  return publishPatchBranch(publication, branch, commit, status, body, stderr);
 }
 
 async function capturePatchChanges(

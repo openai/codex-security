@@ -527,7 +527,7 @@ export function createValidationSessionCli(
           const subject =
             tool.name === "init"
               ? investigationSubject(
-                  args.subject!,
+                  args.subject,
                   "vulnDescription" in opts &&
                     typeof opts.vulnDescription === "string"
                     ? opts.vulnDescription

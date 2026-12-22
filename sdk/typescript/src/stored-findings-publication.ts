@@ -119,6 +119,18 @@ function receiptRecorder(
       { id, version },
     ]),
   );
+  if (pins.size !== rows.length)
+    throw new CodexSecurityError(
+      "Stored findings from the same source must have unique source finding IDs.",
+    );
+  function pin(cloudId: string) {
+    const version = pins.get(localId(cloudId));
+    if (!version)
+      throw new CodexSecurityError(
+        "The publication receipt refers to a finding outside the stored selection.",
+      );
+    return version;
+  }
   return async (
     { accountId, cloudApiUrl, destination, findings },
     receipts,
@@ -128,7 +140,7 @@ function receiptRecorder(
     if (privateJobId) {
       for (const finding of findings)
         entries.push({
-          ...pins.get(localId(finding.source_finding_id))!,
+          ...pin(finding.source_finding_id),
           receiptId: privateJobId,
           outcome: "private_job",
         });
@@ -136,7 +148,7 @@ function receiptRecorder(
     for (const { receipt, saved } of receipts)
       for (const item of saved)
         entries.push({
-          ...pins.get(localId(item.expected.source_finding_id))!,
+          ...pin(item.expected.source_finding_id),
           receiptId: receipt.id,
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,

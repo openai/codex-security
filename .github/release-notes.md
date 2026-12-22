@@ -134,6 +134,14 @@
 - share inventory selection and size previews before rendering ([#3940](https://github.com/openai/codex-security/pull/3940))
 - simplify catalogue requests and group matches in selection order ([#3939](https://github.com/openai/codex-security/pull/3939))
 - account for shared layers and updates in container optimization ([#4187](https://github.com/openai/codex-security/pull/4187))
+- bind publication receipts to unambiguous stored findings ([#4189](https://github.com/openai/codex-security/pull/4189))
+- validate retained Tenable fields against the native schema ([#4190](https://github.com/openai/codex-security/pull/4190))
+- resolve the publication destination before committing ([#4191](https://github.com/openai/codex-security/pull/4191))
+- validate SQLite registrations before recovery ([#4193](https://github.com/openai/codex-security/pull/4193))
+- validate saved reports against their investigation and findings ([#4194](https://github.com/openai/codex-security/pull/4194))
+- bind replays and finding pages to the selected scan ([#4195](https://github.com/openai/codex-security/pull/4195))
+- reuse native preflight and remove redundant assertions ([#4196](https://github.com/openai/codex-security/pull/4196))
+- share worker scope, checkpoint fields and external finding types ([#4197](https://github.com/openai/codex-security/pull/4197))
 
 </details>
 
