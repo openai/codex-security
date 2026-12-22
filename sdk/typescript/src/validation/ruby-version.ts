@@ -1,0 +1,34 @@
+const release =
+  /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+// Gemfile.lock appends the platform of a native gem, as in 1.16.2-x86_64-linux.
+const platform = /-(?:\w+-)?(?:java|linux|darwin|mingw|mswin|freebsd)[\w.-]*$/u;
+
+function parse(version: string) {
+  const text = version.trim().replace(platform, "");
+  if (!release.test(text)) return;
+  const segments = Array.from(
+    text.replaceAll("-", ".pre.").matchAll(/\d+|[A-Za-z]+/gu),
+    ([part]) => (/^\d/u.test(part) ? BigInt(part) : part),
+  );
+  // Zeros before the first letter and at the end do not count.
+  const letter = segments.findIndex((part) => typeof part === "string");
+  const split = letter < 0 ? segments.length : letter;
+  return [segments.slice(0, split), segments.slice(split)].flatMap((part) =>
+    part.slice(0, part.findLastIndex((segment) => segment !== 0n) + 1),
+  );
+}
+
+export function compareRubyVersions(left: string, right: string) {
+  const a = parse(left);
+  const b = parse(right);
+  if (!a || !b) return;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0n;
+    const y = b[i] ?? 0n;
+    if (x === y) continue;
+    // Letters mark a prerelease and sort before any number.
+    if (typeof x !== typeof y) return typeof x === "string" ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}

@@ -14,7 +14,10 @@ import {
   pythonRangeMatches,
   pythonVersionMatches,
 } from "./python-version.js";
+import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
+import { compareNugetVersions } from "./nuget-version.js";
+import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
@@ -626,6 +629,14 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+const releaseOrder = new Map([
+  ["Maven", compareMavenVersions],
+  ["NuGet", compareNugetVersions],
+  ["Packagist", compareComposerVersions],
+  ["PyPI", comparePythonVersions],
+  ["RubyGems", compareRubyVersions],
+]);
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -636,10 +647,9 @@ function inRange(
   function compare(left: string, right: string) {
     if (range.type === "SEMVER") return compareVersions("semver", left, right);
     if (range.type !== "ECOSYSTEM") return;
-    if (ecosystem === "Maven") return compareMavenVersions(left, right);
-    if (ecosystem === "PyPI") return comparePythonVersions(left, right);
     if (["npm", "Go", "crates.io"].includes(ecosystem))
       return compareVersions("semver", left, right);
+    return releaseOrder.get(ecosystem)?.(left, right);
   }
   if (compare(version, version) === undefined) return;
   const later = (current: string | undefined, next: string) =>
