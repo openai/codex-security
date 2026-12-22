@@ -300,23 +300,12 @@ describe("one-shot scan events", () => {
     expect(statuses).toEqual(["granted"]);
   });
 
-  test("captures warning observers before payload evaluation and isolates failures", async () => {
-    const scanDir = await completedScan();
+  test("captures observers before evaluating a warning and isolates their failures", async () => {
     const observerErrors: Array<[ScanObserverName, string]> = [];
+    const receivers: unknown[] = [];
     const replacement = mock();
     let warningPending = false;
-    let onWarning: () => void = function (this: void) {
-      expect(this).toBeUndefined();
-      throw new Error("TAC warning observer failed");
-    };
-    let onObserverError = function (
-      this: void,
-      observer: ScanObserverName,
-      error: unknown,
-    ) {
-      expect(this).toBeUndefined();
-      observerErrors.push([observer, (error as Error).message]);
-    };
+    // Pass the getter directly so it runs during the scan, not during fixture setup.
     const result = await runScanEvents({
       thread: { id: null },
       events: completedEvents(
@@ -324,7 +313,7 @@ describe("one-shot scan events", () => {
         tacEvents([tacToolCall("not_granted")]),
       ),
       signal: new AbortController().signal,
-      scanDir,
+      scanDir: await completedScan(),
       scanId: "scan_example_001",
       pluginRoot: PLUGIN_ROOT,
       expectation: {
@@ -336,54 +325,31 @@ describe("one-shot scan events", () => {
       },
       get onTrustedAccessStatus() {
         warningPending = true;
-        return undefined;
+        return throwing("TAC status observer failed");
       },
       get authentication() {
         if (warningPending) {
-          onWarning = replacement;
-          onObserverError = replacement;
+          this.onWarning = replacement;
+          this.onObserverError = replacement;
         }
         return undefined;
       },
-      get onWarning() {
-        return onWarning;
-      },
-      get onObserverError() {
-        return onObserverError;
-      },
-    });
-    expect(result.turnResult.status).toBe("completed");
-    expect(observerErrors).toEqual([
-      ["onWarning", "TAC warning observer failed"],
-    ]);
-    expect(replacement).not.toHaveBeenCalled();
-  });
-
-  test("calls observers without a receiver and isolates their failures", async () => {
-    const observerErrors: Array<[ScanObserverName, string]> = [];
-    const collect = collectObserverErrors(observerErrors);
-    const receivers: unknown[] = [];
-    await runTacEvents([tacToolCall("not_granted")], {
-      onObserverError(this: unknown, name, error) {
-        receivers.push(this);
-        collect(name, error);
-      },
-      onTrustedAccessStatus: throwing("TAC status observer failed"),
       onWarning(this: unknown) {
         receivers.push(this);
         throw new Error("TAC warning observer failed");
       },
+      onObserverError(this: unknown, name, error) {
+        receivers.push(this);
+        observerErrors.push([name, (error as Error).message]);
+      },
     });
+    expect(result.turnResult.status).toBe("completed");
     expect(receivers).toEqual([undefined, undefined, undefined]);
-    expect(observerErrors).toHaveLength(2);
-    expect(observerErrors).toContainEqual([
-      "onTrustedAccessStatus",
-      "TAC status observer failed",
+    expect(observerErrors).toEqual([
+      ["onTrustedAccessStatus", "TAC status observer failed"],
+      ["onWarning", "TAC warning observer failed"],
     ]);
-    expect(observerErrors).toContainEqual([
-      "onWarning",
-      "TAC warning observer failed",
-    ]);
+    expect(replacement).not.toHaveBeenCalled();
   });
 
   test("lets the workbench seal the report before validating the result", async () => {

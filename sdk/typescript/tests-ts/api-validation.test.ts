@@ -636,6 +636,7 @@ describe("CodexSecurity finding validation", () => {
 
   test.each([
     ["incomplete", JSON.stringify(assessment), false, "did not complete"],
+    ["non-JSON", "not JSON", true, "invalid result"],
     [
       "empty report",
       '{"disposition":"reportable","report":" "}',
@@ -654,6 +655,12 @@ describe("CodexSecurity finding validation", () => {
     [
       "model-authored provider failure",
       JSON.stringify({ ...assessment, unavailable: "No AWS connection" }),
+      true,
+      "invalid result",
+    ],
+    [
+      "unknown disposition",
+      '{"disposition":"valid","report":"Evidence"}',
       true,
       "invalid result",
     ],
