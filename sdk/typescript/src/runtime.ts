@@ -1115,12 +1115,24 @@ export async function runWorkbench(
 ): Promise<JsonObject> {
   const { signal, environment } = options;
   signal?.throwIfAborted();
-  const requestPages =
-    args[0] === "list-global-findings" && args[1] === "--all-pages";
+  const globalFindings = args[0] === "list-global-findings";
+  const requestPages = globalFindings && args[1] === "--all-pages";
+  if (requestPages) args = [args[0]!, ...args.slice(2)];
+  // External workbenches still take offsets. Keep the bundled filter out of
+  // their requests on every page, including retries and the triage recheck.
+  const identifiers: string[] = [];
+  if (globalFindings && args.includes("--identifier")) {
+    args = args.filter((arg, index) => {
+      if (args[index - 1] === "--identifier") {
+        identifiers.push(arg);
+        return false;
+      }
+      return arg !== "--identifier";
+    });
+  }
   const bundle = requestPages ? await findBundledPluginRoot() : undefined;
   const streamPages =
     bundle !== undefined && (await sameFile(options.pluginRoot, bundle));
-  if (requestPages) args = [args[0]!, ...args.slice(2)];
   const findings: JsonObject[] = [];
   let lastPage: JsonObject | undefined;
   function readPage(line: string) {
@@ -1212,6 +1224,8 @@ export async function runWorkbench(
         input,
         confirmOutput: registrationHandshake,
         streamFindingPages: streamPages || undefined,
+        findingIdentifiers:
+          streamPages && identifiers.length ? identifiers : undefined,
       });
     }
     signal?.throwIfAborted();

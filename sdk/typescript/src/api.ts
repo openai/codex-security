@@ -6205,6 +6205,7 @@ export class CodexSecurity {
 type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
 
 export type FindingQuery = {
+  identifier?: readonly string[];
   scanId?: string;
   repository?: string;
   targetId?: string;

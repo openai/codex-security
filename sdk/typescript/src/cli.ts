@@ -10774,15 +10774,25 @@ async function selectSavedOccurrences(
       "No saved scan was found for this repository.",
     );
 
+  const pendingRecurring = new Set<string>();
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
-    for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
-      { status: "open" },
+    for await (const finding of workbenchFindings(
+      { status: "open", identifier: identifiers },
       dependencies,
     )) {
-      for (const id of [occurrenceId, findingId])
-        if (typeof id === "string" && remaining.delete(id)) scanIds.add(scanId);
+      const { occurrenceId, findingId, scanId, occurrenceCount } = finding;
+      for (const id of [occurrenceId, findingId]) {
+        if (typeof id !== "string" || !remaining.delete(id)) continue;
+        scanIds.add(scanId);
+        if (
+          typeof occurrenceId === "string" &&
+          typeof occurrenceCount === "number" &&
+          occurrenceCount > 1
+        )
+          pendingRecurring.add(occurrenceId);
+      }
       if (!remaining.size) break;
     }
     if (remaining.size > 0) {
@@ -10849,12 +10859,25 @@ async function selectSavedOccurrences(
   }
 
   const findings = savedOccurrences.parse(rows);
+  // A scan only records local triage. A decision on an earlier occurrence
+  // can also close the selected finding while we read the scan.
+  if (pendingRecurring.size > 0) {
+    for await (const { occurrenceId, scanId } of workbenchFindings(
+      { status: "open", identifier: [...pendingRecurring] },
+      dependencies,
+    )) {
+      if (scanId !== scan.scanId || typeof occurrenceId !== "string") continue;
+      pendingRecurring.delete(occurrenceId);
+      if (!pendingRecurring.size) break;
+    }
+  }
   const requested = new Set(identifiers);
   const meetsThreshold = severity && atOrAboveSeverity(severity);
   const selected = findings.filter(
     (finding) =>
       (purpose === "history" ||
         asRecord(finding["triage"])?.["status"] !== "closed") &&
+      !pendingRecurring.has(finding.occurrenceId) &&
       (!requested.size ||
         requested.has(finding.occurrenceId) ||
         (finding.findingId && requested.has(finding.findingId))) &&

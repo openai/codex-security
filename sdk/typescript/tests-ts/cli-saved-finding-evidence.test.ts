@@ -8,6 +8,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
+import { runWorkbench } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -410,4 +411,226 @@ test("patch rechecks files against the workbench's identity and digest before st
   await writeFile(manifest, original);
   await rm(findingsPath);
   await reject("findings.json");
+});
+
+test("patch limits the global lookup to the requested finding", async () => {
+  await patchAfterClose(false);
+});
+
+test("patch reads both pages and rejects the whole request if one selected finding closes", async () => {
+  await patchAfterClose(true);
+});
+
+async function runSavedPatch(
+  fixture: Awaited<ReturnType<typeof savedEvidence>>,
+  ids: string[],
+  onWorkbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
+  rejectedId?: string,
+) {
+  const received: string[] = [];
+  const current = fixture.saved({
+    onWorkbench,
+    onRepositoryCommand: runRepositoryCommand,
+    onCodex: async (_args, output) => {
+      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
+      received.push(
+        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
+      );
+      return 0;
+    },
+  });
+  const { stderr } = await expectCliExit(
+    rejectedId ? 2 : 0,
+    ["patch", ...ids, "--json"],
+    current,
+  );
+  if (rejectedId) {
+    expect(stderr).toContain(rejectedId);
+    for (const id of ids) {
+      if (id !== rejectedId) expect(stderr).not.toContain(id);
+    }
+  }
+  return received;
+}
+
+async function patchAfterClose(requestBoth: boolean) {
+  const fixture = await savedEvidence();
+  const { workbench } = fixture;
+  await workbench([
+    "set-finding-triage",
+    "--occurrence-id",
+    fixture.canonical.findings[1]!.occurrenceId,
+    "--status",
+    "open",
+  ]);
+  const page = await workbench(["list-global-findings", "--status", "open"]);
+  const [first, second] = page["findings"] as { occurrenceId: string }[];
+  const requested = requestBoth ? [first!, second!] : [second!];
+  let globalCalls = 0;
+  const received = await runSavedPatch(
+    fixture,
+    requested.map((finding) => finding.occurrenceId),
+    async (args, input) => {
+      if (args[0] !== "list-global-findings") return workbench(args, input);
+      globalCalls++;
+      const result = await workbench([...args, "--limit", "1"], input);
+      expect(result["findings"]).toEqual(requested);
+      if (!args.includes("--offset")) {
+        await workbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          first!.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          "--note",
+          "Reviewed the first finding.",
+        ]);
+      }
+      return result;
+    },
+    requestBoth ? first!.occurrenceId : undefined,
+  );
+  expect(globalCalls).toBe(1);
+  expect(received).toEqual(requestBoth ? [] : [second!.occurrenceId]);
+}
+
+test("patch finds a saved ID on the second page of an older external workbench", async () => {
+  await patchWithExternalPages(false);
+});
+
+test("patch stops both external lookups after confirming a recurring ID on page one", async () => {
+  await patchWithExternalPages(true);
+});
+
+async function patchWithExternalPages(recurring: boolean) {
+  const fixture = await savedEvidence();
+  const finding = fixture.canonical.findings[0]!;
+  const scripts = join(fixture.root, "mcp");
+  await mkdir(scripts);
+  await writeFile(
+    join(scripts, "helpers.mjs"),
+    `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const { args, streamFindingPages, findingIdentifiers } = JSON.parse(readFileSync(0, "utf8"));
+assert.equal(streamFindingPages, undefined);
+assert.equal(findingIdentifiers, undefined);
+assert.deepEqual(args.slice(0, 3), ["list-global-findings", "--status", "open"]);
+const finding = JSON.parse(readFileSync(new URL("finding.json", import.meta.url), "utf8"));
+if (finding.occurrenceCount === 2) {
+  assert.equal(args.length, 3);
+  console.log(JSON.stringify({findings: [finding], nextOffset: 1}));
+} else if (args.length === 3) {
+  console.log(JSON.stringify({findings: [{occurrenceId: "occ_unrelated"}], nextOffset: 1}));
+} else {
+  assert.deepEqual(args.slice(3), ["--offset", "1"]);
+  console.log(JSON.stringify({findings: [finding]}));
+}
+`,
+  );
+  await writeJson(join(scripts, "finding.json"), {
+    occurrenceId: finding.occurrenceId,
+    scanId: fixture.scanId,
+    ...(recurring ? { occurrenceCount: 2 } : {}),
+  });
+  let globalCalls = 0;
+  const received = await runSavedPatch(
+    fixture,
+    [finding.occurrenceId],
+    async (args, input) => {
+      if (args[0] !== "list-global-findings")
+        return fixture.workbench(args, input);
+      globalCalls++;
+      return runWorkbench(
+        {
+          pluginRoot: fixture.root,
+          environment: { PATH: process.env["PATH"] },
+        },
+        args,
+        input,
+      );
+    },
+  );
+  expect(globalCalls).toBe(2);
+  expect(received).toEqual([finding.occurrenceId]);
+}
+
+test("global ID lookup keeps closed findings out of mixed selections", async () => {
+  const { workbench, canonical } = await savedEvidence();
+  const [open, closed] = canonical.findings;
+  const result = await workbench([
+    "list-global-findings",
+    "--all-pages",
+    "--status",
+    "open",
+    "--identifier",
+    open!.findingId,
+    "--identifier",
+    closed!.occurrenceId,
+  ]);
+  expect(result["findings"]).toEqual([
+    expect.objectContaining({ occurrenceId: open!.occurrenceId }),
+  ]);
+});
+
+test("patch skips a recurring finding dismissed on an older occurrence after selection", async () => {
+  const fixture = await savedEvidence();
+  const { root, repository, workbench } = fixture;
+  const older = fixture.canonical.findings[0]!;
+  const scanDir = join(root, "rescan");
+  await mkdir(scanDir, { mode: 0o700 });
+  const registered = await workbench(
+    scanRegistrationArguments(repository, scanDir),
+  );
+  const scanId = registered["scanId"] as string;
+  await copyRegisteredDraft(scanDir, scanId);
+  const path = join(scanDir, "findings.json");
+  const document = await readJson<FindingsDocument>(path);
+  document.findings[0]!.identity = older.identity;
+  await writeJson(path, document);
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  const newer = (await readJson<FindingsDocument>(path)).findings[0]!;
+  expect(newer.occurrenceId).not.toBe(older.occurrenceId);
+
+  let dismissed = false;
+  const received = await runSavedPatch(
+    fixture,
+    [older.findingId],
+    async (args, input) => {
+      const result = await workbench(args, input);
+      if (args[0] === "list-global-findings" && !dismissed) {
+        expect(result["findings"]).toEqual([
+          expect.objectContaining({ scanId, occurrenceCount: 2 }),
+        ]);
+        await workbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          older.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          "--note",
+          "Reviewed the earlier occurrence.",
+        ]);
+        dismissed = true;
+      }
+      return result;
+    },
+    older.findingId,
+  );
+  expect(dismissed).toBe(true);
+  expect(received).toEqual([]);
+
+  await workbench([
+    "set-finding-triage",
+    "--occurrence-id",
+    older.occurrenceId,
+    "--status",
+    "open",
+  ]);
+  expect(await runSavedPatch(fixture, [older.findingId], workbench)).toEqual([
+    newer.occurrenceId,
+  ]);
 });

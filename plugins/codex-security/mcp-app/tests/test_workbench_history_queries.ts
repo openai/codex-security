@@ -503,6 +503,24 @@ test("a standard dismissal follows a moved line in a scan with leads", async (t)
   assert.deepEqual(page.findings[0].knownScanIds, ids.slice(0, 2));
 });
 
+test("filtering by a newer finding ID preserves a matched dismissal and scan history", async (t) => {
+  const { db, findings } = await history(t, true);
+  match(db, 0, 1);
+  db.exec(`INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+    VALUES('occurrence-0','closed','false_positive','Reviewed','2026-01-01T00:00:00Z')`);
+
+  const identifiers = ["finding-1"];
+  assert.deepEqual(
+    (await findings({ identifiers, status: "open" })).findings,
+    [],
+  );
+  const closed = await findings({ identifiers, status: "closed" });
+  assert.equal(closed.findings.length, 1);
+  assert.equal(closed.findings[0].occurrenceId, "occurrence-1");
+  assert.equal(closed.findings[0].status, "closed");
+  assert.deepEqual(closed.findings[0].knownScanIds, ids.slice(0, 2));
+});
+
 test("a comparison cannot link occurrences owned by different scans", async (t) => {
   const { db, findings } = await history(t, "all");
   const link = saveComparison(db, ids[0], ids[1]);
