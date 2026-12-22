@@ -55,8 +55,16 @@ test("a real partial share survives repeated measurements and small budgets", ()
 });
 
 test("two measured overruns can exhaust a fractional budget", () => {
-  const pool = new BatchCostPool(0.4, 43);
-  pool.tryReserve()!.record(cost(0.29));
-  pool.tryReserve()!.record(cost(0.11));
-  expect(pool.tryReserve()).toBeUndefined();
+  for (const [total, slots, firstCost, secondCost] of [
+    [0.05, 3, 0.02, 0.03],
+    [0.4, 43, 0.29, 0.11],
+  ] as const) {
+    const pool = new BatchCostPool(total, slots);
+    const first = pool.tryReserve()!;
+    first.record(cost(firstCost));
+    const second = pool.tryReserve()!;
+    expect(second.maxCostUsd).toBe(first.maxCostUsd);
+    second.record(cost(secondCost));
+    expect(pool.tryReserve()).toBeUndefined();
+  }
 });

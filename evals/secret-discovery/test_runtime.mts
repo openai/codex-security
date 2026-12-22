@@ -8,7 +8,6 @@ import {
   chmod,
   copyFile,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
   rename,
@@ -17,7 +16,6 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -34,7 +32,6 @@ const tomlUrl = new URL(
   "../../sdk/typescript/node_modules/smol-toml/dist/index.js",
   import.meta.url,
 ).href;
-const createHome = (root = tmpdir()) => mkdtemp(join(root, "eval-home-test-"));
 
 async function temp(t: TestContext) {
   const dir = await temporaryDirectory("eval-test-", true);
@@ -49,7 +46,7 @@ test("a temporary home shares login refreshes and keeps ambient configuration pr
   if (process.platform !== "win32") await chmod(auth, 0o640);
   const { mode } = await stat(auth);
   await writeFile(join(ambient, "config.toml"), "private");
-  await withEvalState(createHome, ambient, async ({ home }) => {
+  await withEvalState(ambient, async ({ home }) => {
     assert.equal(dirname(home), ambient);
     assert.deepEqual(await readdir(home), ["auth.json"]);
     assert.equal((await stat(join(home, "auth.json"))).mode, mode);
@@ -67,7 +64,7 @@ test("a temporary home shares login refreshes and keeps ambient configuration pr
 
 test("missing file login creates an empty temporary home", async (t) => {
   const ambient = await temp(t);
-  await withEvalState(createHome, ambient, async ({ home }) => {
+  await withEvalState(ambient, async ({ home }) => {
     assert.deepEqual(await readdir(home), []);
   });
 });
@@ -81,7 +78,7 @@ test(
     const auth = join(store, "saved");
     await writeFile(auth, "saved");
     await symlink(auth, join(ambient, "auth.json"));
-    await withEvalState(createHome, ambient, async ({ home }) => {
+    await withEvalState(ambient, async ({ home }) => {
       assert.equal(dirname(home), store);
       await writeFile(join(home, "auth.json"), "refresh");
     });
@@ -93,7 +90,7 @@ test("a concurrent replacement login survives a refresh of the old file", async 
   const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
   await writeFile(auth, "original");
-  await withEvalState(createHome, ambient, async ({ home }) => {
+  await withEvalState(ambient, async ({ home }) => {
     await rename(auth, join(ambient, "old-auth.json"));
     await writeFile(auth, "replacement");
     await writeFile(join(home, "auth.json"), "refresh");
@@ -297,15 +294,10 @@ async function launch(t: TestContext, mode = "complete") {
   const sdk = join(directory, "sdk/typescript");
   const source = new URL("../../sdk/typescript/", import.meta.url);
   await mkdir(join(sdk, "dist"), { recursive: true });
-  for (const name of ["node_modules", "dist/auth.js"]) {
-    await symlink(new URL(name, source), join(sdk, name));
-  }
+  await symlink(new URL("node_modules", source), join(sdk, "node_modules"));
   await writeFile(
     join(sdk, "dist/runtime.js"),
-    `
-export { createIsolatedHome } from ${JSON.stringify(new URL("dist/runtime.js", source).href)};
-export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });
-`,
+    `export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });`,
   );
   for (const name of ["runtime.mts", "harness.mts"]) {
     await symlink(join(import.meta.dirname, name), join(base, name));

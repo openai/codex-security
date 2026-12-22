@@ -2,18 +2,14 @@ import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import * as auth from "../../sdk/typescript/dist/auth.js";
-import {
-  createIsolatedHome,
-  resolveCodexCommand,
-} from "../../sdk/typescript/dist/runtime.js";
+import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
 import {
   codexSettings,
   preflightEval,
   prepareEval,
   runPreparedEval,
 } from "./harness.mts";
-import { withEvalState } from "./runtime.mts";
+import { configuredCodexHome, withEvalState } from "./runtime.mts";
 
 const { values, positionals } = parseArgs({
   options: { "external-token-scanner": { type: "boolean", default: false } },
@@ -25,10 +21,7 @@ await mkdir(reports, { recursive: true });
 const reportDirectory = await mkdtemp(join(reports, "run-"));
 console.log(`Eval artifacts: ${reportDirectory}`);
 await withEvalState(
-  createIsolatedHome,
-  (
-    auth as unknown as typeof import("../../sdk/typescript/src/auth.js")
-  ).configuredCodexHome(process.env),
+  configuredCodexHome(process.env),
   async ({ root, home, signal }) => {
     const prepared = await prepareEval(root, {
       externalTokenScanner: values["external-token-scanner"],

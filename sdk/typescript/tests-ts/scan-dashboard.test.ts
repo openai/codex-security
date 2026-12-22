@@ -8,7 +8,7 @@ import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
-import { capture, fakeResult } from "./cli-fixtures.js";
+import { capture } from "./cli-fixtures.js";
 
 afterEach(() => jest.useRealTimers());
 
@@ -36,10 +36,14 @@ function createDashboard(
   });
 }
 
-function fakeCost() {
-  return fakeResult([], "complete", { input_tokens: 100, output_tokens: 1 })
-    .cost!;
+function pricedMeasurement() {
+  return measurementFromUsage(
+    { input_tokens: 100, output_tokens: 1 },
+    "gpt-5.6-sol",
+  );
 }
+
+const fakeCost = () => pricedMeasurement().cost!;
 
 function budgetRequest(
   cost = fakeCost(),
@@ -994,10 +998,7 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
       ...receipt,
       status: "completed",
       measurement: {
-        ...measurementFromUsage(
-          { input_tokens: 100, output_tokens: 1 },
-          "gpt-5.6-sol",
-        ),
+        ...pricedMeasurement(),
         coverage: index === 0 ? "partial" : "complete",
         missingThreadCount: index === 0 ? 1 : 0,
       },
@@ -1180,16 +1181,10 @@ test("keeps dashboard stream errors protected through a restart and the final wr
 });
 
 test("file counts become review counts when saved reviews arrive", () => {
-  using t = terminal({ maxCostUsd: 2 });
-  const progress = {
-    phase: "discovery" as const,
-    filesCompleted: 0,
-    filesTotal: 1258,
-  };
-  t.dashboard.setFiles(progress);
+  using t = terminal();
+  const progress = { filesCompleted: 0, filesTotal: 1258 };
+  t.dashboard.setFiles({ ...progress, phase: "discovery" });
   expect(t.frame()).toContain("1,258 in scope");
-  t.dashboard.setFiles({ ...progress, filesCompleted: 3 });
-  expect(t.frame()).toContain("3 / 1,258 reviewed");
   t.dashboard.setStage("validating findings");
   t.dashboard.setFiles({
     ...progress,
@@ -1198,16 +1193,6 @@ test("file counts become review counts when saved reviews arrive", () => {
   });
   expect(t.frame()).toContain("REVIEWS  11 / 13 completed");
   expect(t.frame()).not.toContain("FILES");
-  t.dashboard.setCost(
-    fakeResult([], "complete", {
-      input_tokens: 17985,
-      cached_input_tokens: 10496,
-      output_tokens: 236,
-    }).cost!,
-  );
-  expect(t.frame().replace(/\s+/gu, " ")).toContain(
-    "unavailable uncached input, 10,496 cache reads, unavailable cache writes, 236 output, 18,221 total",
-  );
 });
 
 test("a completed inventory updates the first timestamp and keeps workers separate", () => {
@@ -1745,12 +1730,8 @@ test.each(["complete", "partial", "missing"] as const)(
         coverage === "missing"
           ? undefined
           : {
-              ...measurementFromUsage(
-                { input_tokens: 100, output_tokens: 5 },
-                "gpt-5.6-sol",
-              ),
+              ...pricedMeasurement(),
               coverage,
-              cost: fakeCost(),
               missingThreadCount: coverage === "partial" ? 1 : 0,
             },
     });

@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { runCommand } from "./support/shell.js";
+import { writeCompactJson } from "./support/json.js";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -24,14 +25,11 @@ async function installedFixture(
   const bin = join(consumer, "node_modules", ".bin");
   await mkdir(installedRoot, { recursive: true });
   await mkdir(bin);
-  await writeFile(
-    join(installedRoot, "package.json"),
-    JSON.stringify({
-      name: "@openai/" + name,
-      version: "99.1.2",
-      bin: { [name]: "bin/codex-security.mjs" },
-    }),
-  );
+  await writeCompactJson(join(installedRoot, "package.json"), {
+    name: "@openai/" + name,
+    version: "99.1.2",
+    bin: { [name]: "bin/codex-security.mjs" },
+  });
   const shim = join(bin, process.platform === "win32" ? name + ".cmd" : name);
   await writeFile(
     shim,
@@ -182,21 +180,16 @@ test.each(["node", "./scripts/launch_codex_security_mcp"])(
     );
     await mkdir(join(pluginRoot, "mcp"));
     await mkdir(join(pluginRoot, "scripts"));
-    await writeFile(
-      join(pluginRoot, ".mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          "codex-security": {
-            command,
-            args:
-              command === "node"
-                ? ["./mcp/server.mjs", "--stdio"]
-                : ["--stdio"],
-            cwd: ".",
-          },
+    await writeCompactJson(join(pluginRoot, ".mcp.json"), {
+      mcpServers: {
+        "codex-security": {
+          command,
+          args:
+            command === "node" ? ["./mcp/server.mjs", "--stdio"] : ["--stdio"],
+          cwd: ".",
         },
-      }),
-    );
+      },
+    });
     await writeFile(
       join(pluginRoot, "mcp", "server.mjs"),
       `import assert from "node:assert/strict";

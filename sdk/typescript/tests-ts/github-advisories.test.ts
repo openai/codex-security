@@ -3,9 +3,8 @@ import {
   importGitHubAdvisories,
   type GitHubAdvisoryImportOptions,
 } from "../src/github-advisories.js";
-import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   importedAdvisory,
   githubClient,
@@ -123,7 +122,6 @@ test("invalid advisory selectors fail before GitHub authentication", async () =>
 
 test("advisory CLI selects each exact public ID once", async () => {
   const expected = importedAdvisory("global");
-  const { runCli, stdout } = createCliTest(main);
   const requests: string[] = [];
   const flags = [
     "--github-advisory-source",
@@ -141,20 +139,18 @@ test("advisory CLI selects each exact public ID once", async () => {
         return Response.json(expected.advisory);
       }, options),
   });
-  expect(await runCli([...argv, ...flags], sdk)).toBe(0);
+  const { stdout } = await expectCliExit(0, [...argv, ...flags], sdk);
   expect(requests).toEqual(["/advisories/" + id]);
-  expect(JSON.parse(stdout.text())).toEqual([expected]);
+  expect(JSON.parse(stdout)).toEqual([expected]);
 });
 
 test("advisory CLI documents repository list defaults", async () => {
-  const { runCli, stdout } = createCliTest(main);
-  expect(
-    await runCli(
-      ["import", "github-advisories", "--schema", "--json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text()).options.properties).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    ["import", "github-advisories", "--schema", "--json"],
+    dependencies(),
+  );
+  expect(JSON.parse(stdout).options.properties).toMatchObject({
     githubAdvisorySource: { default: "repository" },
     githubState: { default: "published" },
   });
@@ -168,7 +164,6 @@ test.each([
   "advisory CLI reports %s and releases signal handlers",
   async (message, code, flags) => {
     const signals = new FakeSignals();
-    const { stdout, stderr, runCli } = createCliTest(main);
     const sdk = dependencies({
       signals,
       importGitHubAdvisories: async ({ signal }) => {
@@ -180,11 +175,15 @@ test.each([
         throw new Error(message);
       },
     });
-    expect(await runCli([...argv, ...flags], sdk)).toBe(code);
+    const { stdout, stderr } = await expectCliExit(
+      code,
+      [...argv, ...flags],
+      sdk,
+    );
     if (message === "SIGINT")
-      expect(stderr.text()).toContain("GitHub advisory import canceled");
+      expect(stderr).toContain("GitHub advisory import canceled");
     else
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         ok: false,
         error: { code: "GITHUB_IMPORT_FAILED", message },
       });

@@ -8,7 +8,6 @@ import { canonicalJson } from "./record.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import {
   scanActivitiesFromEvent,
-  scanActivityFromEvent,
   scanActivityFromSessionEvent,
   type ScanActivity,
   type sameWindowsActivityDirectory,
@@ -52,7 +51,7 @@ export class ActivityObservations {
     // Only reasoning can produce multiple activities. It never has paths.
     const [activity] = activities;
     if (verified && threadId && activity?.paths.length) {
-      const lexical = scanActivityFromEvent(event, repository);
+      const [lexical] = scanActivitiesFromEvent(event, repository);
       if (!isDeepStrictEqual(activity.paths, lexical?.paths))
         await saveLiveActivityPaths(codexHome, scanId, threadId, activity);
     }

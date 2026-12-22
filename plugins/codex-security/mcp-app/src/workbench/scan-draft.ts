@@ -54,6 +54,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { phaseSchema } from "./progress-phases";
+import { recordFileReviews } from "./standard-file-review";
 import { resumeCliScan } from "./scan-resume";
 import { transaction } from "./transaction";
 
@@ -366,11 +367,12 @@ async function writeDraft(
     if (!original) return { scanId: id, status: "checkpoint_conflict" };
     coverage = { ...original, ...coverage };
   }
+  const now = timestamp();
   const bound = bindScanDraft(
     manifest,
     findings,
     coverage,
-    workbenchCompletionBinding(scan, timestamp()),
+    workbenchCompletionBinding(scan, now),
   );
   const projected = encode(bound);
   const projectedName = checkpointName(projected);
@@ -426,6 +428,15 @@ async function writeDraft(
     throw new Error(
       "scan_draft_conflict: canonical scan results changed; reconcile the saved checkpoint again.",
     );
+  // File declarations belong to this submission only. Never replay them
+  // from a saved checkpoint, even if the receipt transaction fails.
+  const review =
+    scan.mode === "standard" ? asRecord(input?.reviewState) : undefined;
+  const reviewedFiles = review?.reviewedFiles;
+  if (review && reviewedFiles !== undefined) {
+    delete review.reviewedFiles;
+    bytes = encode(input);
+  }
   if (deep && input)
     bytes = await admitDeepInput(root, id, input, projectedName);
   const existing = await read(root, "checkpoints/" + projectedName);
@@ -456,6 +467,17 @@ async function writeDraft(
       "UPDATE deep_scan_runs SET manifest_path=? WHERE scan_id=? AND status='running'",
     ).run(join(dir, manifestName), id);
   const warnings: string[] = [];
+  let recorded = false;
+  if (reviewedFiles !== undefined) {
+    try {
+      recorded = await recordFileReviews(db, scan, reviewedFiles, now);
+    } catch (error) {
+      warnings.push(
+        "Skipped this batch of file review receipts: " +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
   publishScanModel(root, manifest, warnings);
   const diagnostic = warnings.length ? { warnings } : {};
   if (acceptance) {
@@ -478,7 +500,8 @@ async function writeDraft(
     !!manifest.scan.threatModel &&
     !findings.findings.length &&
     !coverage.surfaces?.length &&
-    !coverage.deferred?.length;
+    !coverage.deferred?.length &&
+    !recorded;
   if (!modelOnly && (!deep || complete !== false))
     recordCheckpointUpdates(db, scan, bound);
   if (scan.mode === "standard" && !modelOnly)

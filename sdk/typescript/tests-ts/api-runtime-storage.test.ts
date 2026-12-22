@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as os from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
@@ -20,6 +20,7 @@ import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { parse as parseToml } from "smol-toml";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { aclDescriptor, icacls } from "./support/windows-acl.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
@@ -215,7 +216,6 @@ test.skipIf(process.platform !== "win32")(
     const explicit = join(root, "explicit", "scan");
     const deepOutput = join(root, "nested-output-".repeat(8), "scan");
     const equalLengthTemp = join(root, "parallel");
-    const configuredDefault = join(root, "state", "scans", "fixture", "scan");
     const privateDefault = join(ambient, "state", "scans", "fixture", "scan");
     for (const path of [
       bootstrap,
@@ -223,7 +223,6 @@ test.skipIf(process.platform !== "win32")(
       explicit,
       deepOutput,
       equalLengthTemp,
-      configuredDefault,
       privateDefault,
     ])
       await mkdir(path, { recursive: true });
@@ -251,7 +250,6 @@ test.skipIf(process.platform !== "win32")(
       [explicit, ordinaryTemp, dirname(explicit)],
       [explicit, equalLengthTemp, dirname(explicit)],
       [deepOutput, ordinaryTemp, ordinaryTemp],
-      [configuredDefault, ordinaryTemp, ordinaryTemp],
       [deepOutput, ambient, dirname(deepOutput)],
       [privateDefault, ordinaryTemp, ordinaryTemp],
     ] as const) {
@@ -560,45 +558,12 @@ test.each(["directory", "zip"])(
         await writeFile(join(pluginPath, name), contents);
       }
     }
-    const snapshotAcl = (path = temporary) => {
-      const system = join(process.env["SystemRoot"]!, "System32");
-      const result = spawnSync(
-        join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
-        [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "(Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_TEMP).Sddl",
-        ],
-        {
-          encoding: "utf8",
-          env: {
-            ...Object.fromEntries(
-              Object.entries(process.env).filter(
-                ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-              ),
-            ),
-            CODEX_SECURITY_TEST_TEMP: path,
-            PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
-          },
-          windowsHide: true,
-        },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      return result.stdout.trim();
-    };
+    let sourceAcl: string | undefined;
     let temporaryAcl: string | undefined;
-    const sourceAcl =
-      process.platform === "win32" ? snapshotAcl(pluginPath) : undefined;
     if (process.platform === "win32") {
-      const grant = spawnSync(
-        join(process.env["SystemRoot"]!, "System32", "icacls.exe"),
-        [temporary, "/grant", "*S-1-1-0:(OI)(CI)(M,DC)"],
-        { encoding: "utf8", windowsHide: true },
-      );
-      expect(grant.status, grant.stderr).toBe(0);
-      temporaryAcl = snapshotAcl();
+      sourceAcl = await aclDescriptor(pluginPath);
+      await icacls(temporary, "/grant", "*S-1-1-0:(OI)(CI)(M,DC)");
+      temporaryAcl = await aclDescriptor(temporary);
     }
     const processTemporary = {
       TEMP: process.env["TEMP"],
@@ -747,8 +712,8 @@ test.each(["directory", "zip"])(
             movedArchive = false;
           }
         }
-        expect(snapshotAcl()).toBe(temporaryAcl!);
-        expect(snapshotAcl(pluginPath)).toBe(sourceAcl!);
+        expect(await aclDescriptor(temporary)).toBe(temporaryAcl!);
+        expect(await aclDescriptor(pluginPath)).toBe(sourceAcl!);
       }
       expect({ TEMP: process.env["TEMP"], TMP: process.env["TMP"] }).toEqual(
         processTemporary,

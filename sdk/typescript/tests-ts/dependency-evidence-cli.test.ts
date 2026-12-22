@@ -18,7 +18,7 @@ import {
   promptPacket,
 } from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { writeJson } from "./support/json.js";
+import { writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -92,8 +92,7 @@ test("check rejects invalid analyzer options before launching an investigation",
     ],
   ] as const) {
     const { stdout, stderr, runCli } = createCliTest(main);
-    if (project)
-      await writeFile(config, JSON.stringify({ validation: project }));
+    if (project) await writeCompactJson(config, { validation: project });
     const code = await runCli(
       [
         "exploitability",
@@ -141,7 +140,7 @@ test.each([
             profile: "review",
             profiles: { review },
           };
-    await writeFile(config, JSON.stringify({ codex }));
+    await writeCompactJson(config, { codex });
     await writeFile(
       join(repo.path, "config.toml"),
       '[model_providers.gateway]\nbase_url="https://ambient.invalid/"',
@@ -284,27 +283,24 @@ async function checkReviewed(source: "inline" | "native") {
       'model = "fixture-model"\n[model_providers.unused]\nexperimental_bearer_token = "synthetic-private-value"\n',
     );
   }
-  await writeFile(
-    config,
-    JSON.stringify({
-      codex: {
-        profile: "review",
-        ...(source === "inline" && {
-          profiles: { review: { model: "fixture-model" } },
-        }),
-        agents: {
-          max_concurrent_threads_per_session: 7,
-          default_subagent_reasoning_effort: "xhigh",
-        },
-        mcp_servers: { builds: server, unused: { command: "unselected" } },
+  await writeCompactJson(config, {
+    codex: {
+      profile: "review",
+      ...(source === "inline" && {
+        profiles: { review: { model: "fixture-model" } },
+      }),
+      agents: {
+        max_concurrent_threads_per_session: 7,
+        default_subagent_reasoning_effort: "xhigh",
       },
-      validation: {
-        evidence_sources: [
-          { server: "builds", instructions: "Look up the deployed build." },
-        ],
-      },
-    }),
-  );
+      mcp_servers: { builds: server, unused: { command: "unselected" } },
+    },
+    validation: {
+      evidence_sources: [
+        { server: "builds", instructions: "Look up the deployed build." },
+      ],
+    },
+  });
   let reviewed = false;
   const { stdout, stderr, runCli } = createCliTest(main);
   const reportPath = join(repo.path, "report.json");

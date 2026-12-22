@@ -2,7 +2,6 @@ import { describe, expect, mock, test } from "bun:test";
 import { shellEnvironmentReference } from "../src/codex-prompt.js";
 import {
   scanActivitiesFromEvent,
-  scanActivityFromEvent,
   scanActivityFromSessionEvent,
 } from "../src/scan-activity.js";
 
@@ -14,13 +13,14 @@ function live(
   item: Payload,
   repository = repo,
   type = "item.started",
-  verify?: Parameters<typeof scanActivityFromEvent>[2],
+  verify?: Parameters<typeof scanActivitiesFromEvent>[2],
 ) {
-  return scanActivityFromEvent(
+  const [activity] = scanActivitiesFromEvent(
     { type, item: { id: "live", ...item } },
     repository,
     verify,
   );
+  return activity ?? null;
 }
 
 function command(cmd: string, shell?: string, repository = repo) {

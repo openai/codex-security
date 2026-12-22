@@ -741,14 +741,12 @@ esac
           SONAR_BIN: bin,
         },
       });
-    const current = spyOn(process, "cwd").mockReturnValue(root);
-    try {
+    {
+      using _current = spyOn(process, "cwd").mockReturnValue(root);
       expect((await collect("synthetic")).pages).toEqual([issues]);
       await expect(collect("expired")).rejects.toThrow(
         /token_expired.*sonar auth login/s,
       );
-    } finally {
-      current.mockRestore();
     }
     await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
   },
@@ -768,22 +766,18 @@ test.each(["checkout", "metadata"])(
       await copyFile(process.execPath, join(bin, "git.exe"));
     else
       await writeFile(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    const current = spyOn(process, "cwd").mockReturnValue(caller);
-    try {
-      const session = sonarSession(f);
-      const capture = await collectSonarIssues(
-        {
-          cwd: f.repository,
-          environment: {
-            ...f.environment,
-            PATH: [bin, process.env["PATH"]].join(delimiter),
-          },
+    using _current = spyOn(process, "cwd").mockReturnValue(caller);
+    const session = sonarSession(f);
+    const capture = await collectSonarIssues(
+      {
+        cwd: f.repository,
+        environment: {
+          ...f.environment,
+          PATH: [bin, process.env["PATH"]].join(delimiter),
         },
-        session.run,
-      );
-      expect(capture.repositoryUrl).toBe(repositoryUrl);
-    } finally {
-      current.mockRestore();
-    }
+      },
+      session.run,
+    );
+    expect(capture.repositoryUrl).toBe(repositoryUrl);
   },
 );
