@@ -35,7 +35,7 @@ On Node.js 22.x, use a UTF-8 destination path for `snapshot-sqlite`. The SQLite 
 
 ## Saved history
 
-Run `node --experimental-strip-types --test tests/test_saved_history.ts` from this directory. The tests use temporary journals, synthetic linked checkouts and an in-process policy decision.
+Run `node --experimental-strip-types --test tests/test_saved_history_native.ts` from this directory. The tests use temporary journals, synthetic linked checkouts and an in-process policy decision.
 
 The bundled helper `readSavedHistory(currentAccess, request)` reads indexed results from a closed journal under the active `CODEX_HOME`. A trusted caller must supply an independent, current decision for this profile, including a revision, expiry and a check of workspace policy and user consent for each scan. Revisions must change when the decision changes. A target ID, directory match or linked checkout does not confer access. Never construct the decision from a tool request or from the journal itself.
 
