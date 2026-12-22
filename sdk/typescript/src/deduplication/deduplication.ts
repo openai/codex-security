@@ -3,7 +3,7 @@ import { SCAN_SEVERITIES } from "../scan-settings.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
 import type { Finding } from "../models.js";
 import type { DedupeResult } from "../workflow-receipts.js";
-import type { FindingNeighborhood } from "../finding-retrieval.js";
+import type { FindingNeighborhood } from "../finding-store.js";
 import { CodexSecurityError, DeduplicationReviewError } from "../errors.js";
 import {
   pairKey,

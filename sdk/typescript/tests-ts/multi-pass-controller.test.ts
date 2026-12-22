@@ -16,10 +16,9 @@ import {
   type MultiPassProgress,
 } from "../src/multi-pass/controller.js";
 import { flow } from "../src/multi-pass/prompts.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch controller ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch controller ");
 
 function proposal(patch: string): Candidate {
   return {
@@ -49,7 +48,7 @@ async function fixture(
     "routes" | "reviewers" | "allowNoPatch"
   > = {},
 ) {
-  const checkpoint = await fixtures.temporaryDirectory();
+  const checkpoint = await temporaryDirectory();
   const path = join(checkpoint, "state.json");
   const events: MultiPassProgress[] = [];
   const input = {

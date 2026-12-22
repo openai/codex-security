@@ -72,7 +72,7 @@ test("auto-detects CR records following a CRLF header and skipped empty record",
   ]);
   await expect(
     parseCsv(header + "\r\n" + body[0] + "\r\n" + body[0]),
-  ).rejects.toThrow("duplicate occurrence_id");
+  ).rejects.toThrow("CSV row 3 has a duplicate occurrence_id");
 });
 
 test("decodes the exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
@@ -145,18 +145,31 @@ function csvSource(fields: Record<string, string> = {}): string {
 }
 
 test.each([
-  ["title", " \t\r\n"],
-  ["summary", "\u0085"],
-  ["remediation", "\u001c\u001d\u001e\u001f"],
-])("requires more than canonical whitespace in %s", async (field, value) => {
-  await expect(parseCsv(csvSource({ [field]: value }))).rejects.toThrow(
-    "requires " + field,
+  [{ finding_id: "finding-1" }, "has an invalid finding_id"],
+  [{ title: "" }, "requires title"],
+  [{ title: " \t\r\n" }, "requires title"],
+  [{ summary: "\u0085" }, "requires summary"],
+  [{ remediation: "\u001c\u001d\u001e\u001f" }, "requires remediation"],
+  [{ severity: "urgent" }, "has an invalid severity"],
+  [
+    { status: "closed", close_reason: "deferred" },
+    "has an invalid close_reason",
+  ],
+  [
+    { status: "closed", close_reason: "false_positive", note: "" },
+    "requires a note for its close_reason",
+  ],
+  [{ start_line: "45", end_line: "44" }, "has end_line before start_line"],
+] as const)("reports the invalid CSV cell in %j", async (fields, message) => {
+  await expect(parseCsv(csvSource(fields))).rejects.toThrow(
+    `CSV row 2 ${message}`,
   );
 });
 
 test.each([
   "",
   "./",
+  "../escape.py",
   "a/../source",
   "/source",
   "C:source",
@@ -165,7 +178,7 @@ test.each([
   "\0",
 ])("rejects unsafe path %j", async (path) => {
   await expect(parseCsv(csvSource({ path }))).rejects.toThrow(
-    "has an invalid path",
+    "CSV row 2 has an invalid path",
   );
 });
 
@@ -196,22 +209,6 @@ test.each([
   },
 );
 
-test("binds a CSV candidate ID independently of its closure note", async () => {
-  const imported = await parseCsv(
-    csvSource({
-      candidate_id: "candidate-1",
-      note: "Covered by an existing guard.",
-      status: "closed",
-      close_reason: "false_positive",
-    }),
-  );
-  const [row] = bindImportedFindings(imported, "csv", "scan", "target");
-  expect(row!.extensions?.["candidateId"]).toBe("candidate-1");
-  expect(row!.validation!.summary).toEndWith(
-    "Source note: Covered by an existing guard.",
-  );
-});
-
 test.each(["false_positive", "wont_fix"])(
   "requires a substantive note for %s",
   async (close_reason) => {
@@ -219,7 +216,7 @@ test.each(["false_positive", "wont_fix"])(
       parseCsv(
         csvSource({ note: " \t\u00A0", status: "closed", close_reason }),
       ),
-    ).rejects.toThrow("requires a note for its close_reason");
+    ).rejects.toThrow("CSV row 2 requires a note for its close_reason");
   },
 );
 

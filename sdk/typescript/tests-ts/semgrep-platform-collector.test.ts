@@ -9,7 +9,7 @@ import {
   normalizeSelectedSemgrepPlatformFindings,
   normalizeSemgrepPlatformFindings,
   selectSemgrepPlatformFindings,
-  semgrepPlatformFindingRepository,
+  semgrepPlatformFindingBinding,
 } from "../src/semgrep-platform-findings.js";
 import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
@@ -134,7 +134,7 @@ test.each([
       locations: [{ path: "src/app.ts", line: 2 }],
       source_data: { format: fullFormat },
     });
-    expect(semgrepPlatformFindingRepository(finding!, "semgrep")).toBe(repo);
+    expect(semgrepPlatformFindingBinding(finding!, "semgrep")?.url).toBe(repo);
   },
 );
 
@@ -144,9 +144,9 @@ test("an opaque bulk finding ID still requires the original native occurrence ID
   );
   const row = normalizeSemgrepFindings(report, {}, "local").findings[0]!;
   row.source_finding_id = "assigned-id";
-  expect(semgrepPlatformFindingRepository(row, "semgrep")).toBe(url);
+  expect(semgrepPlatformFindingBinding(row, "semgrep")?.url).toBe(url);
   row.evidence.source_data!["semgrepPlatformFindingJson"] = "{}";
-  expect(() => semgrepPlatformFindingRepository(row, "semgrep")).toThrow(
+  expect(() => semgrepPlatformFindingBinding(row, "semgrep")).toThrow(
     /exact, positive Semgrep Platform ID/,
   );
 });
@@ -579,7 +579,7 @@ test("GitHub path comparisons ignore casing while independent project and displa
     { ...named("Prod"), id: 2 },
   ]);
   const [row] = normalizeSemgrepPlatformFindings(saved).findings;
-  expect(semgrepPlatformFindingRepository(row!, "semgrep")).toBe(project.url);
+  expect(semgrepPlatformFindingBinding(row!, "semgrep")?.url).toBe(project.url);
   expect(row!.evidence.source_data).not.toHaveProperty("repositoryWitnessJson");
   const proof = { id: 2, repository: { name: "Prod", url: project.url } };
   await expect(capture([proof, named("prod")])).rejects.toThrow(/repository/);
