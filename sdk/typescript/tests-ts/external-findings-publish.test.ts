@@ -4247,31 +4247,46 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expectInterrupted();
 });
 
-test.each(["write", "sync"])(
+test.each(["write", "sync", "collision"])(
   "does not submit a partially staged request after %s failure",
   async (fault) => {
     const f = await fixture();
     const open = fs.open;
+    let foreign: string | undefined;
     const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (!path.endsWith(".tmp")) return open(...args);
+      if (fault === "collision") {
+        foreign = path;
+        await writeFile(path, "other writer", { flag: "wx" });
+        expect(args[1]).toBe("wx");
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      }
       const handle = await open(...args);
-      if (String(args[0]).endsWith(".tmp")) {
-        if (fault === "write") {
-          const write = handle.writeFile.bind(handle);
-          handle.writeFile = async () => {
-            await write("{");
-            throw new Error("Disk failure");
-          };
-        } else
-          handle.sync = async () => {
-            throw new Error("Disk failure");
-          };
+      if (fault === "write") {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async () => {
+          await write("{");
+          throw new Error("Disk failure");
+        };
+      } else {
+        handle.sync = async () => {
+          throw new Error("Disk failure");
+        };
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw new Error("Cleanup failure");
+        };
       }
       return handle;
     });
     try {
-      await expect((await f.prepareFile()).publish()).rejects.toThrow(
-        "Disk failure",
-      );
+      const attempt = (await f.prepareFile()).publish();
+      if (fault === "collision") {
+        await expect(attempt).rejects.toThrow("EEXIST");
+        expect(await readFile(foreign!, "utf8")).toBe("other writer");
+      } else await expect(attempt).rejects.toThrow("Disk failure");
     } finally {
       spy.mockRestore();
     }
@@ -4282,7 +4297,7 @@ test.each(["write", "sync"])(
       files.filter(
         (name) => name.endsWith(".tmp") || name.endsWith(".pending.json"),
       ),
-    ).toEqual([]);
+    ).toEqual(foreign ? [basename(foreign)] : []);
     expect(f.posts).toHaveLength(0);
     expect((await (await f.prepareFile()).publish()).counts.created).toBe(1);
   },
