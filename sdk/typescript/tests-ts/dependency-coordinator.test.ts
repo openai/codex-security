@@ -336,7 +336,10 @@ test.each([
     expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual(
       stale ? [5, 0, 0, 0, 0] : [5, 0, writes, 0],
     );
-    const total = deltas.reduce<ScanTokenUsage | null>(addTokenUsage, null);
+    const total = deltas.reduce<ScanTokenUsage | null | undefined>(
+      addTokenUsage,
+      undefined,
+    );
     expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
       input_tokens: 16,
       output_tokens: 5,

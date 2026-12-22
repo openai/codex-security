@@ -1966,7 +1966,7 @@ export class ScanCostTracker {
     // The workbench reconciles individual threads. An older workbench or
     // an in-flight index read may still return less than the SDK alone saw.
     // A subtotal can stop a scan, but cannot prove complete worker coverage.
-    let subtotal: ScanTokenUsage | null = null;
+    let subtotal: ScanTokenUsage | null | undefined;
     let threadCount = 0;
     const scope = new Set(measured.coverageScope);
     for (const { usage, threadId } of this.#receipts.values()) {
@@ -1977,14 +1977,15 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
+    const receiptUsd = this.#estimateCost(subtotal ?? null)?.estimatedUsd ?? 0;
     const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
     if (
-      subtotal &&
-      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-        receiptUsd > indexedUsd)
+      subtotal === null ||
+      (subtotal &&
+        (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+          receiptUsd > indexedUsd))
     ) {
-      const useIndex = indexedUsd > receiptUsd;
+      const useIndex = subtotal === null || indexedUsd > receiptUsd;
       this.#updateCost({
         usage: useIndex ? measured.usage : subtotal,
         complete: false,
@@ -2317,7 +2318,7 @@ export class ScanCostTracker {
       }
       this.#reportedSessionPositions.set(eventStream, reported);
     }
-    let usage: ScanTokenUsage | null = null;
+    let usage: ScanTokenUsage | null | undefined;
     let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
@@ -2331,12 +2332,12 @@ export class ScanCostTracker {
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
+    const complete = missingThreadCount === 0 && !!usage && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage,
+          usage: usage ?? null,
           complete,
           threadCount,
           missingThreadCount,

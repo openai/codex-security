@@ -208,7 +208,7 @@ Trace the input through relevant callers, controls and the sensitive operation t
 Assess every zero-based array index exactly once. Use potentially_exploitable for a source-supported path, ruled_out when evidence defeats a necessary condition across the applicable paths, or unknown with a concrete open question when proof is missing. Cite evidence for every decisive verdict. Keep answers concise.
 ${instructions ? instructions + "\n" : ""}Findings (zero-based):\n${claims}`,
   );
-  let usage: ScanTokenUsage | null = null;
+  let usage: ScanTokenUsage | null | undefined;
   emit("stage", undefined, { stage: "investigate", analyzer: "repository" });
   let raw: string;
   let schemaDirectory: string | undefined;
@@ -275,5 +275,5 @@ ${instructions ? instructions + "\n" : ""}Findings (zero-based):\n${claims}`,
       coverage,
     });
   }
-  return firstPartyReportSchema.parse({ ...report, usage });
+  return firstPartyReportSchema.parse({ ...report, usage: usage ?? null });
 }

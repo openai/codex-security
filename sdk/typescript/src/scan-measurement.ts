@@ -53,7 +53,7 @@ export function addScanCosts(
 export function combineMeasurements(
   values: readonly Readonly<ScanUsageMeasurement>[],
 ): ScanUsageMeasurement {
-  let usage: ScanTokenUsage | null = null;
+  let usage: ScanTokenUsage | null | undefined;
   let cost: ScanCost | null = null;
   let unpriced = false;
   for (const stage of values) {
@@ -68,15 +68,14 @@ export function combineMeasurements(
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
-    usage,
-    cost: unpriced ? null : cost,
+    usage: usage ?? null,
+    cost: unpriced || !usage ? null : cost,
     ...(warnings.length ? { warnings } : {}),
-    coverage:
-      usage === null
-        ? "unavailable"
-        : values.every((value) => value.coverage === "complete")
-          ? "complete"
-          : "partial",
+    coverage: !usage
+      ? "unavailable"
+      : values.every((value) => value.coverage === "complete")
+        ? "complete"
+        : "partial",
     observedAt:
       values.length === 0
         ? new Date().toISOString()

@@ -115,6 +115,37 @@ test.each(["index", "receipt"])(
   },
 );
 
+test.each([false, true])(
+  "receipts past the safe integer range leave the total unmeasured (index=%p)",
+  async (indexed) => {
+    const usage = basicUsage(100, 10);
+    const tracker = costTracker(
+      await codexHome(),
+      indexed
+        ? {
+            // Without a price, only token counts show that the index is stale.
+            model: "synthetic-unpriced-model",
+            readBudgetUsage: async () => ({
+              usage: tokenUsage(usage),
+              complete: true,
+              coverageScope: ["thread:standard"],
+            }),
+          }
+        : {},
+    );
+    tracker.start("standard");
+    tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 0), "standard");
+    tracker.recordUsage(basicUsage(2, 0), "leads");
+    tracker.recordUsage(basicUsage(3, 0), "validation");
+    const { measurement } = await tracker.stop();
+    expect(measurement).toMatchObject(
+      indexed
+        ? { usage, coverage: "partial", warnings: ["usage_scope_incomplete"] }
+        : { usage: null, coverage: "unavailable", threadCount: 3 },
+    );
+  },
+);
+
 test("a partial owned subtotal includes spending absent from local session logs", async () => {
   const home = await codexHome();
   const observed: Array<[number, boolean]> = [];
@@ -1418,6 +1449,25 @@ describe("live scan cost tracking", () => {
       expect(snapshot.cost).not.toHaveProperty("cacheWriteInputTokensReported");
     },
   );
+
+  test("leaves a thread unmeasured when its responses pass the safe integer range", async () => {
+    const home = await codexHome();
+    const rollout = await writeSession(home, scanThreadId, basicUsage(100, 10));
+    const responses = [Number.MAX_SAFE_INTEGER, 2, 3].map((input, index) =>
+      nativeUsageRecord(
+        scanThreadId,
+        `response-${index}`,
+        basicUsage(input, 0),
+      ),
+    );
+    await appendRecords(rollout, responses);
+    const { measurement } = await startCostTracker(home).stop();
+    expect(measurement).toMatchObject({
+      usage: null,
+      coverage: "unavailable",
+      missingThreadCount: 1,
+    });
+  });
 
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
