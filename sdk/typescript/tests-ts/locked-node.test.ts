@@ -76,6 +76,85 @@ snapshots:
   ).toBeUndefined();
 });
 
+test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
+  const rows = [
+    "other@2.0.0: {}",
+    "codec@1.0.0: {resolution: {integrity: sha512-test}, dev: true}",
+    "'codec@1.0.0': {resolution: {integrity: sha512-test, tarball: https://registry.npmjs.org/codec/-/codec-1.0.0.tgz}}",
+    "fork@3.0.0: {}",
+    "fork@3.0.0: {resolution: {directory: ../local}}",
+    "changed@4.0.0: {resolution: {integrity: sha512-one}}",
+    "changed@4.0.0: {}",
+    "changed@4.0.0: {resolution: {integrity: sha512-two}}",
+    "invalid@5.0.0: {resolution: 'file:../archive.tgz'}",
+    "invalid@5.0.0: {}",
+  ];
+  for (const lines of [rows, rows.toReversed()]) {
+    for (const [path, text] of [
+      ["pnpm-lock.yaml", "packages:\n  " + lines.join("\n  ")],
+      ["pnpm-lock/shards/packages/c.yaml", lines.join("\n")],
+    ] as const) {
+      expect(() => lockfileParser(path)!(text)).toThrow(/duplicate/i);
+      const warnings: string[] = [];
+      const parse = lockfileParser(path, (message) => warnings.push(message))!;
+      expect(
+        parse(text)
+          .map((pin) => pin.name)
+          .sort(),
+      ).toEqual(["codec", "other"]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(path);
+      expect(warnings[0]).toMatch(/4 duplicate.*3 skipped/i);
+    }
+  }
+});
+
+test("pnpm compares registry origins while preserving distinct tarball paths", () => {
+  const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
+  const text = `packages:
+  codec@1.0.0: {resolution: {registry: https://example.org, tarball: https://EXAMPLE.org:443/codec/-/codec.tgz}}
+  codec@1.0.0: {resolution: {registry: https://example.org/, tarball: https://example.org/codec/-/codec.tgz}}`;
+  expect(parse(text).map((pin) => pin.name)).toEqual(["codec"]);
+  for (const different of [
+    "mirror.example.org:443",
+    "example.org:8443",
+    "example.org/mirror",
+  ])
+    expect(parse(text.replace("EXAMPLE.org:443", different))).toEqual([]);
+  expect(parse(text.replace("codec.tgz", "Codec.tgz"))).toEqual([]);
+});
+
+test("pnpm refuses to mix records from multiple package maps", () => {
+  const parse = lockfileParser("pnpm-lock.yaml", () => {})!;
+  const strict = lockfileParser("pnpm-lock.yaml")!;
+  const escaped = '"packag\\u0065s"';
+  const local = "packages:\n  codec@1.0.0: {resolution: {directory: ../local}}";
+  const ambiguous = /multiple pnpm package maps/i;
+  for (const key of [
+    "packages",
+    "'packages'",
+    '"packages"',
+    "\uFEFFpackages",
+    escaped,
+  ]) {
+    const single = `${key}:\n  codec@1.0.0: {}`;
+    expect(parse(single)).toHaveLength(1);
+    const repeated = `${single}\n  codec@1.0.0: {}\n${local}`;
+    expect(() => parse(repeated)).toThrow(ambiguous);
+    expect(() => strict(`${single}\n${local}`)).toThrow(ambiguous);
+  }
+  expect(() => parse(`${local}\n${escaped}: {}`)).toThrow(ambiguous);
+  const lastHasDuplicates = `{packages: {codec@1.0.0: {}}, packages: {codec@1.0.0: {resolution: {directory: ../local}}, codec@1.0.0: {}}}`;
+  expect(() => strict(lastHasDuplicates)).toThrow();
+});
+
+test("pnpm ignores package text inside a YAML block scalar", () => {
+  const parse = lockfileParser("pnpm-lock.yaml")!;
+  expect(
+    parse("description: |\n  note\u2028packages:\n  fake@1.0.0: {}"),
+  ).toEqual([]);
+});
+
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
   for (const [path, text] of [
     ["package-lock.json", "{invalid"],

@@ -17,10 +17,15 @@ const parsers = new Map<string, Parser>([
 ]);
 export const lockfileNames = [...parsers.keys()];
 
-export function lockfileParser(path: string): Parser | undefined {
-  if (/(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path))
-    return (text) => pnpmPackages(text, true);
-  return parsers.get(posix.basename(path));
+export function lockfileParser(
+  path: string,
+  warn?: (message: string) => void,
+): Parser | undefined {
+  const parser = parsers.get(posix.basename(path));
+  const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
+  if (!shard && parser !== pnpmPackages) return parser;
+  const report = warn && ((message: string) => warn(`${path}: ${message}`));
+  return (text) => pnpmPackages(text, shard, report);
 }
 
 export function isLockfile(path: string): boolean {
