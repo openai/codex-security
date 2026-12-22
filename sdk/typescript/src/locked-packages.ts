@@ -46,7 +46,9 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
       const registry = asRecord(source)?.["registry"];
       if (
         registry !== "https://pypi.org/simple" &&
-        registry !== "https://pypi.org/simple/"
+        registry !== "https://pypi.org/simple/" &&
+        registry !== "https://pypi.python.org/simple" &&
+        registry !== "https://pypi.python.org/simple/"
       )
         continue;
     } else if (
