@@ -206,7 +206,7 @@ export async function resolveSecurityPolicyTarget(
 ): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
   const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
-  const directory = await realpath(join(selectedRoot, normalized.paths[0]!));
+  const directory = await realpath(join(selectedRoot, normalized.paths[0]));
   if (!(await stat(directory)).isDirectory()) {
     throw new InvalidTargetError(
       "A security policy target must be a directory.",
@@ -312,7 +312,7 @@ export async function readSecurityPolicySnapshot(
         [path],
         signal,
       );
-      const canonical = join(target.repository, normalized.paths[0]!);
+      const canonical = join(target.repository, normalized.paths[0]);
       requirePolicyEvidenceScope(path, canonical, target);
       await reader.checkGit(canonical);
       const content = await readPolicyFile(canonical);
@@ -694,12 +694,58 @@ export async function resolveSecurityPolicyGuidance(
   return stdout;
 }
 
+// Keep the original directory open across callbacks and model turns. On Linux,
+// resolve new files relative to that descriptor even if a rename races a write.
+export async function bindPolicyOutput(directory: string) {
+  const root =
+    process.platform === "win32"
+      ? undefined
+      : await open(directory, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const original = root
+      ? await root.stat({ bigint: true })
+      : await lstat(directory, { bigint: true });
+    const descriptor =
+      process.platform === "linux" && root
+        ? `/proc/self/fd/${root.fd}`
+        : undefined;
+    const path =
+      descriptor && (await realpath(descriptor).catch(() => null))
+        ? descriptor
+        : directory;
+    const verify = async () => {
+      const current = await lstat(directory, { bigint: true }).catch(
+        nullIfMissingPath,
+      );
+      if (
+        !current?.isDirectory() ||
+        current.dev !== original.dev ||
+        current.ino !== original.ino ||
+        relative(directory, await realpath(path)) !== ""
+      )
+        throw new CodexSecurityError(
+          "Policy output directory changed during generation.",
+        );
+    };
+    await verify();
+    const identity = [
+      directory,
+      String(BigInt.asUintN(64, original.dev)),
+      String(BigInt.asUintN(64, original.ino)),
+    ] as const;
+    return { path, identity, verify, close: () => root?.close() };
+  } catch (error) {
+    await root?.close();
+    throw error;
+  }
+}
+
 export async function runSecurityPolicyStages(options: {
+  output: Awaited<ReturnType<typeof bindPolicyOutput>>;
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
   gitMetadataPaths: readonly string[];
-  outputDir: string;
   pluginRoot: string;
   pluginPath?: string;
   guidance: string;
@@ -718,7 +764,8 @@ export async function runSecurityPolicyStages(options: {
   ): Promise<SecurityPolicyStageResult>;
   cost(): Readonly<ScanCost> | null;
 }): Promise<SecurityPolicyDraft> {
-  const { target, outputDir, signal } = options;
+  const { target, signal, output } = options;
+  const [outputDir] = output.identity;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
   const reader = policyReader(target, signal, options.gitMetadataPaths);
   const readGuidance = async () => {
@@ -735,8 +782,9 @@ export async function runSecurityPolicyStages(options: {
     return sections;
   };
   const sections = await readGuidance();
+  await output.verify();
   await writePolicyArtifact(
-    join(outputDir, ORIGINAL_NAME),
+    join(output.path, ORIGINAL_NAME),
     previousContent ?? "",
     signal,
   );
@@ -772,8 +820,11 @@ export async function runSecurityPolicyStages(options: {
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
+    await output.verify();
+    signal.throwIfAborted();
     const result = await options.run(stage, `${common}\n\n${instructions}`);
     signal.throwIfAborted();
+    await output.verify();
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
       validatePolicyContent(result.markdown, stage);
@@ -798,7 +849,12 @@ export async function runSecurityPolicyStages(options: {
       "Use the provided policy guidance, listed policies, and relevant ownership or deployment documents. Follow supporting code only to explain an in-scope boundary. Distinguish production and privileged workflows from tests and examples. Do not enumerate final threats or assign severity yet.",
       `Return every owner question whose answer materially changes exposure, scope, or security policy. The host asks them in groups of at most ${OWNER_QUESTION_BATCH_SIZE}. Do not ask the user to restate facts available in source.`,
     ].join("\n"),
-    ({ markdown }) => writePolicyArtifact(specificationPath, markdown, signal),
+    ({ markdown }) =>
+      writePolicyArtifact(
+        join(output.path, "project-spec.md"),
+        markdown,
+        signal,
+      ),
   );
   const answers: { questions: string[]; answer: string }[] = [];
   const answerQuestions = options.answerQuestions;
@@ -849,22 +905,30 @@ export async function runSecurityPolicyStages(options: {
     reviewNotes: notes(architecture),
   };
   const saveManifest = async (): Promise<void> => {
-    const temporary = join(outputDir, `.policy-draft-${randomUUID()}.json`);
+    await output.verify();
+    const temporary = join(output.path, `.policy-draft-${randomUUID()}.json`);
     try {
       await writePolicyArtifact(
         temporary,
         `${JSON.stringify(manifest, null, 2)}\n`,
         signal,
       );
-      await rename(temporary, join(outputDir, MANIFEST_NAME));
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
+      await output.verify();
+      await rename(temporary, join(output.path, MANIFEST_NAME));
+    } catch (error) {
+      try {
+        // Without a pinned descriptor, cleanup could target a replacement.
+        if (output.path === outputDir) await output.verify();
+        await rm(temporary, { force: true });
+      } catch {}
+      throw error;
     }
   };
   const saveModelDocument = async (): Promise<string | null> => {
+    await output.verify();
     let warning: string;
     try {
-      warning = await writeThreatModel(outputDir, signal);
+      warning = await writeThreatModel(output.identity, signal);
     } catch (error) {
       signal.throwIfAborted();
       warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;
@@ -875,6 +939,7 @@ export async function runSecurityPolicyStages(options: {
       } catch {}
     }
     signal.throwIfAborted();
+    await output.verify();
     return warning ? null : threatModelPath;
   };
   const threatModel = await run(
@@ -912,7 +977,11 @@ export async function runSecurityPolicyStages(options: {
         manifest.reviewNotes.push(result.blockedReason, ...notes(result));
         await saveManifest();
       }
-      await writePolicyArtifact(draftPath, result.markdown, signal);
+      await writePolicyArtifact(
+        join(output.path, "SECURITY.md"),
+        result.markdown,
+        signal,
+      );
     },
   );
   const reviewNotes = [...new Set([...notes(policy), ...manifest.reviewNotes])];

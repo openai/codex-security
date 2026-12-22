@@ -590,6 +590,13 @@
     ]
   },
   {
+    "version": 78,
+    "name": "retain explicitly reviewed Standard scan files",
+    "statements": [
+      "CREATE TABLE IF NOT EXISTS standard_reviewed_files (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    relative_path TEXT NOT NULL,\n    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),\n    closed_at TEXT NOT NULL,\n    PRIMARY KEY (scan_id, relative_path)\n) WITHOUT ROWID;"
+    ]
+  },
+  {
     "version": 81,
     "name": "retain native investigation time allowances",
     "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
@@ -622,6 +629,13 @@
     ]
   },
   {
+    "version": 86,
+    "name": "remember native dependency review opt-in",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));"
+    ]
+  },
+  {
     "version": 87,
     "name": "Standard scan reviewed finding updates",
     "statements": [
@@ -630,8 +644,39 @@
     ]
   },
   {
+    "version": 89,
+    "name": "retain fixed revisions for finding triage decisions",
+    "statements": [
+      "ALTER TABLE finding_triage ADD COLUMN fixed_revision TEXT;",
+      "ALTER TABLE finding_decisions ADD COLUMN fixed_revision TEXT;"
+    ]
+  },
+  {
+    "version": 90,
+    "name": "keep triage revisions consistent with recorded decisions",
+    "statements": [
+      "UPDATE finding_triage\nSET fixed_revision = (\n    SELECT fixed_revision FROM finding_decisions\n    WHERE occurrence_id = finding_triage.occurrence_id\n    ORDER BY rowid DESC LIMIT 1\n);",
+      "CREATE TRIGGER retain_finding_decision_revision\nAFTER INSERT ON finding_decisions\nBEGIN\n    UPDATE finding_triage SET fixed_revision = NEW.fixed_revision\n    WHERE occurrence_id = NEW.occurrence_id;\nEND;"
+    ]
+  },
+  {
     "version": 91,
     "name": "stabilize macOS repository generations",
     "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
+  },
+  {
+    "version": 92,
+    "name": "record scan and worker instruction digests",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN instruction_digest TEXT;",
+      "ALTER TABLE deep_scan_workers ADD COLUMN instruction_digest TEXT;"
+    ]
+  },
+  {
+    "version": 93,
+    "name": "retain the last observed phase of stopped Standard scans",
+    "statements": [
+      "ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;"
+    ]
   }
 ]

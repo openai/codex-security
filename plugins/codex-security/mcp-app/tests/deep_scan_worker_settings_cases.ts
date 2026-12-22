@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { stringify } from "smol-toml";
+import * as z from "zod/v4";
 import {
   CodexSdkWorkerExecutor,
   captureWorkerLaunches,
@@ -14,6 +15,12 @@ import { replaceEnvironment, restoreEnv } from "./support/fake-codex-source.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
+
+const launchSchema = z.object({
+  argv: z.array(z.string()),
+  requests: z.array(z.object({ method: z.string() })).optional(),
+  openaiAuthentication: z.object({ CODEX_API_KEY: z.string() }).optional(),
+});
 
 export async function testWorkerCyberAccessSettings() {
   const fixture = await fakeCodexFixture();
@@ -26,7 +33,7 @@ export async function testWorkerCyberAccessSettings() {
   );
   await writeFile(path.join(root, "private.config.toml"), "");
   const turn = { threadId: "thread", turnId: "active" };
-  function saveProgram(program: string) {
+  function saveProgram(program?: string) {
     return writeFile(
       path.join(root, "thread.jsonl"),
       [
@@ -64,8 +71,38 @@ export async function testWorkerCyberAccessSettings() {
       name: "no settings",
     },
     {
+      name: "no matching parent turn keeps the runner defaults",
+      parentTurn: { ...turn, turnId: "missing" },
+    },
+    {
+      name: "inherit server selection across worker start and resume",
+      parentTurn: turn,
+      serverDefault: true,
+    },
+    {
+      name: "keep an explicit scan program when the parent omitted it",
+      parentTurn: turn,
+      config: { codex_security: { cyber_access_program: "daybreak_blue" } },
+      program: "daybreak_blue",
+    },
+    {
+      name: "respect a worker opt-out when the parent omitted the program",
+      parentTurn: turn,
+      config: { daybreak: false },
+      daybreak: false,
+    },
+    {
+      name: "inherit explicit Standard over a scan program",
+      parentTurn: turn,
+      parentProgram: "standard",
+      config: { codex_security: { cyber_access_program: "daybreak_blue" } },
+      program: "standard",
+      gate: true,
+    },
+    {
       name: "inherit program and enable gate over native home",
       parentTurn: turn,
+      parentProgram: "daybreak_red",
       program: "daybreak_red",
       gate: true,
     },
@@ -83,6 +120,7 @@ export async function testWorkerCyberAccessSettings() {
     {
       name: "respect disabled gate and parent speed across retry and resume",
       parentTurn: turn,
+      parentProgram: "daybreak_red",
       config: base,
       snapshot: {
         native_profile: "private",
@@ -115,8 +153,8 @@ export async function testWorkerCyberAccessSettings() {
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(original, fixture);
   try {
-    await saveProgram("daybreak_red");
     for (const c of cases) {
+      await saveProgram(c.parentProgram);
       restoreEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
       restoreEnv(
         "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
@@ -148,12 +186,14 @@ export async function testWorkerCyberAccessSettings() {
         launches.length = 0;
         await executor.run({ ...request, resumeThreadId });
         const records = await Promise.all(
-          launches.map((l) => readJson(l.markerPath)),
+          launches.map(async ({ markerPath }) =>
+            launchSchema.parse(await readJson(markerPath)),
+          ),
         );
-        const requested = (record: Record<string, any>, method: string) =>
-          record.requests?.some(
-            (req: { method: string }) => req.method === method,
-          );
+        const requested = (
+          record: z.infer<typeof launchSchema>,
+          method: string,
+        ) => record.requests?.some((req) => req.method === method);
         const preflight = records.find((r) => requested(r, "config/read"));
         const worker = records.find((r) => r.argv[0] === "exec");
         assert.ok(preflight, c.name);
@@ -163,11 +203,12 @@ export async function testWorkerCyberAccessSettings() {
           Boolean(c.parentTurn && !resumeThreadId),
           c.name,
         );
-        for (const { argv } of [worker, preflight]) {
-          assertConfigOverrides(argv, {
+        for (const launch of [worker, preflight]) {
+          assertConfigOverrides(launch.argv, {
             daybreak: c.daybreak,
             service_tier: c.tier,
-            "features.cli_daybreak": c.cli,
+            "features.cli_daybreak":
+              c.serverDefault && launch === worker ? false : c.cli,
             "features.api_key_model_discovery": c.discovery,
             "features.api_key_cyber_access_programs": c.gate,
           });
@@ -176,16 +217,18 @@ export async function testWorkerCyberAccessSettings() {
           assertFlagPair(worker.argv, "--cyber-access-program", c.program);
         else assert.ok(!worker.argv.includes("--cyber-access-program"));
         assert.equal(
-          worker.openaiAuthentication.CODEX_API_KEY,
+          worker.openaiAuthentication?.CODEX_API_KEY,
           "synthetic-worker-api-key",
         );
       }
 
       await check();
-      if (c.snapshot) {
+      if (c.serverDefault || c.snapshot) {
         await saveProgram("standard");
-        await writeFile(deepPath, "[worker_runtime]\ndaybreak=true");
-        await writeFile(configPath, "");
+        if (c.snapshot) {
+          await writeFile(deepPath, "[worker_runtime]\ndaybreak=true");
+          await writeFile(configPath, "");
+        }
         await check("resumed");
       }
     }

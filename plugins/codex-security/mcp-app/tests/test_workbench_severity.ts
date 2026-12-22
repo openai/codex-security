@@ -128,21 +128,45 @@ test("severity checkpoints retain external findings and each scan's cached asses
   ]);
 });
 
-test("failed assessment writes roll back external finding insertion and preserve the cache", (t) => {
+test("malformed checkpoints cannot overwrite or invalidate another finding", (t) => {
   const database = open(t);
-  severityCheckpoint(database, begin("scan", ["saved", "new"]), "started");
-  severityCheckpoint(database, save("saved"), "first");
+  const settings = {
+    ...begin("scan", ["saved", "new"]),
+    classificationRuns: 3,
+  };
+  severityCheckpoint(database, settings, "started");
+  const first = save("saved");
+  first.assessment.classificationRuns = 3;
+  delete first.assessment.assessedAt;
+  severityCheckpoint(database, first, "first");
+  const before = assessments(database, ["saved"]);
   const invalid = save("new");
-  invalid.assessment.findingId = "missing";
+  invalid.assessment.classificationRuns = 3;
+  for (const id of ["saved", "missing"]) {
+    invalid.assessment.findingId = id;
+    assert.throws(
+      () => severityCheckpoint(database, invalid, "second"),
+      /IDs must match/,
+    );
+  }
+  const retry = { ...settings, reprocess: "false" };
+  assert.throws(
+    () => severityCheckpoint(database, retry, "retry"),
+    /Invalid severity checkpoint/,
+  );
+  // A database failure must also roll back the external finding insertion.
+  invalid.assessment.findingId = "new";
+  invalid.assessment.level = null;
   assert.throws(
     () => severityCheckpoint(database, invalid, "second"),
-    /FOREIGN KEY/,
+    /CHECK constraint/,
   );
   assert.equal(
     database.prepare("SELECT 1 FROM findings WHERE id = 'new'").get(),
     undefined,
   );
-  assert.equal(assessments(database, ["saved"])[0].assessedAt, "first");
+  assert.deepEqual(assessments(database, ["saved"]), before);
+  assert.deepEqual(assessments(database, ["saved"], "scan"), before);
   invalid.finding.findingId = "saved\ud800";
   assert.throws(
     () => severityCheckpoint(database, invalid, "third"),

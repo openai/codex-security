@@ -1,19 +1,15 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import type { Finding as CliFinding, FindingLocation, SeverityLevel } from '../../sdk/typescript/src/models.ts';
 import type { Target } from './targets.ts';
 import { asRecord, isRecord } from './json.ts';
 import { safeSourcePath, parseSarif } from './sarif.ts';
 
-export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 } satisfies Record<SeverityLevel, number>;
 export type Severity = keyof typeof SEVERITY_RANK;
-export interface Finding {
+export interface Finding extends Pick<CliFinding, 'title' | 'summary'>, Partial<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>> {
   severity: Severity;
-  title: string;
-  summary: string;
-  path?: string;
-  startLine?: number;
-  endLine?: number;
 }
 export interface ResultOptions extends Pick<Target, 'scannedSha' | 'diffBase' | 'publishable'> {
   stdout: string;
@@ -33,6 +29,7 @@ export function reportPaths(resultsDirectory = '', coverage = false) {
 
 export interface ScanResults {
   reportIdentity?: {id: string; status: string; target: Record<string, unknown>};
+  sarifBytes?: Buffer;
   scanStatus: 'completed' | 'failed';
   policyStatus: 'passed' | 'failed' | 'not-evaluated';
   reportStatus: 'ready' | 'partial' | 'failed';
@@ -98,8 +95,8 @@ export function readReportFile(root: string, name: string) {
   return processReportFile(root, name);
 }
 
-async function prepareSarif(root: string, scanId: string): Promise<void> {
-  await processReportFile(root, 'exports/results.sarif', (bytes) => {
+function prepareSarif(root: string, scanId: string): Promise<Buffer> {
+  return processReportFile(root, 'exports/results.sarif', (bytes) => {
     const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
     let changed = false;
@@ -117,7 +114,7 @@ async function prepareSarif(root: string, scanId: string): Promise<void> {
       const id = properties.codexSecurityScanId;
       if (id !== undefined && id !== scanId) throw new Error('SARIF scan ID does not match the manifest.');
     }
-    if (changed) return Buffer.from(JSON.stringify(sarif));
+    return changed ? Buffer.from(JSON.stringify(sarif)) : undefined;
   });
 }
 
@@ -133,7 +130,7 @@ function isAmount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-function readFinding(value: unknown): Finding {
+export function readFinding(value: unknown): Finding {
   if (!isRecord(value) || typeof value.title !== 'string' || typeof value.summary !== 'string' ||
       !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
     throw new Error('CLI returned an invalid finding.');
@@ -209,7 +206,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      await prepareSarif(options.resultsDirectory, id);
+      result.sarifBytes = await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch { result.errors.push('SARIF report is missing, unsafe, unreadable, or from a different scan.'); }
   }

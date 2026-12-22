@@ -1,9 +1,53 @@
 /* Generated from plugin finding-store.ts. Run `pnpm generate:models`. */
+import { z } from "zod";
 import type { Finding } from "./models.js";
+
+export const VALIDATION_DISPOSITIONS = [
+  "reportable",
+  "suppressed",
+  "not_applicable",
+  "deferred",
+] as const;
+export type ValidationDisposition = (typeof VALIDATION_DISPOSITIONS)[number];
 
 export type FindingSearchScope =
   | { repositoryId: string; allRepositories?: never }
   | { allRepositories: true; repositoryId?: never };
+
+export const workflowSourceSchema = z.looseObject({
+  repository: z.string(),
+  revision: z.string(),
+  refsDigest: z.string(),
+  content: z.string(),
+  privateStatePaths: z.array(z.string()).optional(),
+});
+export type WorkflowSource = z.infer<typeof workflowSourceSchema>;
+
+export const workflowReviewBindingSchema = z.object({
+  version: z.int().positive(),
+  codexVersion: z.string(),
+  source: workflowSourceSchema,
+  // Scan validation has no repository scope. Older single-repository
+  // requests explicitly set allRepositories to false.
+  scope: z.union([
+    z.strictObject({
+      repositoryId: z.string().min(1).optional(),
+      allRepositories: z.literal(false).optional(),
+    }),
+    z.strictObject({
+      repositoryId: z.never().optional(),
+      allRepositories: z.literal(true),
+    }),
+  ]),
+  scanId: z.string().nullable().optional(),
+  stage: z.string().optional(),
+  model: z.string(),
+  effort: z.string(),
+  settingsDigest: z.string().optional(),
+  promptDigest: z.string(),
+  contractDigest: z.string(),
+});
+export type WorkflowReviewBinding = z.infer<typeof workflowReviewBindingSchema>;
 
 export interface FindingSourceSnapshot {
   repositoryId: string | null;

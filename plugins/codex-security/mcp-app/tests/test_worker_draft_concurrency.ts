@@ -44,6 +44,7 @@ async function worker(
   });
   return {
     output,
+    client,
     draft: (id: string) =>
       client.callTool({
         name: "record_codex_security_scan_draft",
@@ -121,7 +122,20 @@ test("a failed worker write releases the next registered draft", async (t) => {
   });
   const ids = ["first", "second"];
   const replies = await Promise.all(ids.map((id) => w.draft(id)));
-  assert.equal(replies.filter((reply) => reply.isError).length, 1);
+  const failures = replies.filter((reply) => reply.isError);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].structuredContent, undefined);
+  const wrongScan = await w.client.callTool({
+    name: "record_codex_security_scan_draft",
+    arguments: {
+      ...workerDraft([]),
+      scanId: "11111111-1111-4111-8111-111111111111",
+    },
+  });
+  assert.equal(wrongScan.isError, true);
+  assert.deepEqual(wrongScan.structuredContent, {
+    code: "invalid_worker_draft",
+  });
   const accepted = replies.findIndex((reply) => !reply.isError);
   assert.deepEqual(await w.findings(), [ids[accepted]]);
 });

@@ -1,9 +1,9 @@
 import { createInterface } from "node:readline";
-import { isErrored, type Readable, Writable } from "node:stream";
+import { isErrored, type Readable, Transform, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
 
-const rpcId = z.union([z.string(), z.number().int()]);
+const rpcId = z.union([z.string(), z.int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
 const request = envelope.extend({
   id: rpcId,
@@ -28,7 +28,7 @@ const response = z.union([
   envelope.extend({
     id: rpcId,
     error: z.strictObject({
-      code: z.number().int(),
+      code: z.int(),
       message: z.string(),
       data: z.unknown().optional(),
     }),
@@ -114,8 +114,33 @@ export async function runHostProtocol(
     complete(2);
     stream?.destroy();
   };
+  // readline alone silently substitutes U+FFFD in request IDs and paths.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const decode = (chunk?: Buffer) => {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      fail(-32700, "Invalid UTF-8.");
+      return "";
+    }
+  };
+  const decoded = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      // Deliver each complete record before decoding the next. An invalid
+      // suffix must not discard a receipt that arrived in the same read.
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
+        this.push(decode(chunk.subarray(start, i + 1)));
+        start = i + 1;
+      }
+      done(null, decode(chunk.subarray(start)));
+    },
+    flush: (done) => done(null, decode()),
+  });
+  let activeRun: Promise<void> | undefined;
   const lines = createInterface({
-    input,
+    input: decoded,
     crlfDelay: Infinity,
     terminal: false,
   });
@@ -159,8 +184,9 @@ export async function runHostProtocol(
       return;
     }
     terminalCode = 2;
-    controller.abort(new Error(message));
-    pending?.reject(new Error(message));
+    const error = new Error(message);
+    controller.abort(error);
+    pending?.reject(error);
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
@@ -233,7 +259,7 @@ export async function runHostProtocol(
         return;
       }
       runId = run.data.id;
-      void operation
+      activeRun = operation
         .run(
           run.data.params,
           (id, params, onProgress, method = operation.requestMethod) => {
@@ -270,17 +296,13 @@ export async function runHostProtocol(
           },
         )
         .then(
-          async (result) => {
+          (result) => {
             if (terminalCode !== undefined) return;
             const code = result.status === "completed" ? 0 : 1;
             terminalCode = code;
-            try {
-              await send({ jsonrpc: "2.0", id: runId, result }, () =>
-                complete(code),
-              );
-            } catch {
-              complete(2);
-            }
+            void send({ jsonrpc: "2.0", id: runId, result }, () =>
+              complete(code),
+            ).catch(() => complete(2));
           },
           (error: unknown) =>
             fail(
@@ -330,14 +352,30 @@ export async function runHostProtocol(
     else execution.resolve(reply.data.result);
   });
   if (signal?.aborted) interrupted();
+  else input.pipe(decoded);
   if (input.readableEnded || input.destroyed) disconnected();
   try {
-    return await completion;
+    const code = await completion;
+    // A rejected execution can still be saving terminal status and usage.
+    // Give it the same grace period as CLI child termination, even if the
+    // operation ignores cancellation or the host has stopped reading.
+    if (code === 2 && activeRun) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const deadline = setTimeout(resolve, 1_000);
+      try {
+        await Promise.race([activeRun, promise]);
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+    return code;
   } finally {
     lines.removeAllListeners("line");
     lines.removeListener("close", disconnected);
     lines.removeListener("error", inputError);
     lines.close();
+    input.unpipe(decoded);
+    decoded.destroy();
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);

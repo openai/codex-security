@@ -9,6 +9,8 @@ import {
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
+import { exportEnvironment } from "../src/artifact-export.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import {
   main,
   runCodexSkillCommand,
@@ -23,6 +25,8 @@ import {
 import { git as gitIn } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
+import { PatchScript } from "./support/multi-pass.js";
+import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 type FixtureOptions = NonNullable<Parameters<typeof dependencies>[0]>;
 
@@ -59,6 +63,7 @@ async function repositoryFixture(
       dependencies({
         currentDirectory: directory,
         environment: {
+          ...exportEnvironment(),
           CODEX_HOME: join(temp.path, "home"),
           CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
           CODEX_API_KEY: "sk-proj-SYNTHETIC_KEY",
@@ -128,6 +133,8 @@ async function sandboxPatch(flags: string[], response?: unknown) {
       ),
   });
   const requests = await readJsonLines(log);
+  const { events } = await readOperationTelemetry(fixture.path("../state"));
+  expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
   return {
     ...outcome,
     source: await readFile(fixture.path("app.ts"), "utf8"),
@@ -137,6 +144,34 @@ async function sandboxPatch(flags: string[], response?: unknown) {
 }
 
 describe("patch outcomes", () => {
+  test.each(["direct", "saved"])(
+    "retains the worker diagnostic and changed files on a failed %s patch",
+    async (mode) => {
+      await using fixture = await repositoryFixture();
+      const detail = "Worker could not start.\nSign in again and retry.";
+      const result = resultWithFindings(["high"]);
+      result.findings.findings[0]!.locations[0]!.path = "app.ts";
+      const outcome = await fixture.patch(
+        mode === "saved" ? ["--scan", "scan-1"] : ["text:Example issue."],
+        {
+          result,
+          onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+          onCodex: async (_args, output) => {
+            await fixture.write("app.ts");
+            output?.onFailure?.(detail);
+            return 1;
+          },
+        },
+      );
+      if (mode === "saved")
+        expect(outcome.result.patches).toMatchObject([
+          { status: "failed", reason: detail },
+        ]);
+      else expect(outcome.result.error.message).toBe(detail);
+      expect(outcome.result.files).toContain("app.ts");
+      expect(outcome.stderr.split("Sign in again and retry.")).toHaveLength(2);
+    },
+  );
   test("explicit external sandbox applies to the preflight and model turn and prints a warning", async () => {
     const result = await sandboxPatch(["--external-sandbox"]);
     expect(result.status, result.stderr).toBe(0);
@@ -180,16 +215,77 @@ describe("patch outcomes", () => {
     },
   );
 
-  test("a no-op preserves staged, unstaged and untracked edits", async () => {
-    await using f = await repositoryFixture();
-    await f.write("app.ts", "staged");
-    f.git("add", "app.ts");
-    await f.write("app.ts", "unstaged");
-    await f.write("local.txt", "untracked");
-    await f.expectChanges([], async () => {});
-    expect(await readFile(f.path("app.ts"), "utf8")).toBe("unstaged");
-    expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
-  });
+  test.each([
+    ["standard", 0],
+    ["multi-pass", 0],
+    ["standard", 2], // No edit.
+    ["multi-pass", 1], // Judge rejected the edit.
+  ] as const)(
+    "%s preserves local work and reports the applied diff (exit %i)",
+    async (mode, status) => {
+      await using f = await repositoryFixture();
+      f.git("config", "core.autocrlf", "false");
+      const edited = mode === "standard" ? "app.ts" : "unrelated.ts";
+      await f.write(edited, "staged");
+      f.git("add", edited);
+      await f.write(edited, "unstaged");
+      await f.write("local.txt", "untracked");
+      const index = await readFile(f.path(".git/index"));
+      const objects = f.git("count-objects", "-v");
+      const script = new PatchScript("app.ts");
+      const applied = status === 0;
+      const args = ["issue", "--mode", mode];
+      if (mode === "multi-pass") {
+        args.push("--candidates", "1", "--max-rounds", "1");
+        script.scores = [applied ? 9 : 6];
+      }
+      const outcome = await f.patch(args, {
+        onCodex: async (childArgs, output) => {
+          expect(requestMetadata(childArgs)).toMatchObject({
+            codex_security_command: "patch",
+            codex_security_patch_mode: mode,
+          });
+          const { directory, patchSchema } = output!.appServer!;
+          if (mode === "standard") {
+            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+              "unstaged",
+            );
+            expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
+              "untracked",
+            );
+          } else if (patchSchema!["title"] === "SolverReport") {
+            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+              "original\n",
+            );
+            for (const name of [edited, "local.txt"])
+              await expect(
+                readFile(join(directory, name)),
+              ).rejects.toMatchObject({
+                code: "ENOENT",
+              });
+          }
+          if (mode === "multi-pass") return script.reply(output!);
+          if (applied) await script.apply(directory);
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stderr).toBe(status);
+      expect(outcome.result).toMatchObject({
+        applied,
+        filesChanged: applied ? 1 : 0,
+        files: applied ? ["app.ts"] : [],
+      });
+      if (!applied) expect(outcome.result.error.code).toBe("NO_PATCH_APPLIED");
+      expect(await readFile(f.path("app.ts"), "utf8")).toBe(
+        applied ? "fix 1\n" : mode === "standard" ? "unstaged" : "original\n",
+      );
+      if (mode === "multi-pass")
+        expect(await readFile(f.path(edited), "utf8")).toBe("unstaged");
+      expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
+      expect(await readFile(f.path(".git/index"))).toEqual(index);
+      expect(f.git("count-objects", "-v")).toBe(objects);
+    },
+  );
 
   test("local patch snapshots leave untracked contents out of the Git object store", async () => {
     await using f = await repositoryFixture();

@@ -1,0 +1,9 @@
+Independently verify each already_fixed report against the common base at
+repository_root. Inspect the affected paths even when no solver submitted
+a patch. Explain the evidence and resolve disagreements in justification.
+Set nothing_to_patch to true only if the base already prevents the reported
+vulnerability and no submitted patch qualifies. Never infer an existing fix
+from a failed reproduction, a rejected patch, or agreement among solvers.
+Otherwise set nothing_to_patch to false and explain the remaining repair.
+Score every submitted patch. With no patches, return empty ratings and null
+for selected_patch_id.

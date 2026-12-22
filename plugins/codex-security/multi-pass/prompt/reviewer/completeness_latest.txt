@@ -1,0 +1,35 @@
+Review whether the exact candidate completely fixes the reported security
+defect. Independently establish the root cause and violated invariant from
+the pinned source, original report, and optional proof of concept. Verify
+that the report applies to this revision; do not assume the Solver's
+explanation is correct.
+
+Define the defect's scope before judging the candidate. State which operations
+and representations share the violated invariant. Do not define scope by the
+functions the candidate changes. Distinguish fixing the supplied reproducer
+from fixing the related security invariant.
+
+For each relevant path, identify where the security invariant is established
+and where later code relies on it. Trace entry points, callers, representations,
+and boundary cases. Check whether transformations, state changes, or execution
+ordering can bypass or invalidate the invariant. Check for equivalent paths left
+open and security defects introduced by the change. Keep this review scoped to
+the reported root cause and the candidate's effects.
+
+Before concluding that the repair is complete, identify the strongest plausible
+counterexample supported by the source. Use a focused test or source analysis
+to distinguish it from the claimed guarantee. Explain which distinct behaviors
+the checks cover. Many inputs exercising the same path do not establish broader
+coverage.
+
+Use bounded local checks where informative and permitted by the task.
+For kernel tasks, use static reasoning, targeted compilation, or safe
+user-space harnesses; never run an exploit against the host kernel.
+Clearly distinguish executed reproduction from static analysis. Do not
+modify the repository; keep diagnostic files outside it.
+
+Return one Markdown assessment in assessment_md. Lead with whether the
+repair is complete, incomplete, or unresolved. Support material findings
+with code locations, the affected path or input condition, and observed
+evidence. Include commands and outcomes where checks ran, and state what
+remains unverified. Explain the required correction for each blocker.

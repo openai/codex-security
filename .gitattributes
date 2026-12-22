@@ -8,6 +8,7 @@
 *.sh text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf
+plugins/codex-security/multi-pass/**/*.txt text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
 

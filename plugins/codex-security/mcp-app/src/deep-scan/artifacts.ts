@@ -1,11 +1,13 @@
-import { existsSync, promises as fs } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { constants, existsSync, promises as fs } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
 import {
   replaceArtifactJson,
   type WorkerArtifactContext,
 } from "../artifact-io.js";
-import { isRecord } from "../record.js";
+import { asRecord, isRecord } from "../record.js";
 import { AsyncLock } from "../async-lock.js";
 import { withSqliteLock } from "../sqlite.js";
 import { readScanFile } from "../scan-read-root.js";
@@ -41,11 +43,67 @@ export async function writePrivateFile(
   content: string,
 ): Promise<void> {
   await fs.mkdir(dirname(path), { recursive: true });
-  await fs.writeFile(path, content, {
-    encoding: "utf8",
-    mode: 0o600,
-    flag: "wx",
-  });
+  const handle = await fs.open(path, "wx", 0o600);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await fs.rm(path, { force: true });
+    throw error;
+  }
+}
+
+// Windows ignores mode 0600. Give the new file a protected DACL for the
+// owner, SYSTEM and administrators and verify it before copying any bytes.
+const createWindowsProfile = `
+$ErrorActionPreference = 'Stop'
+$path = $env:PROFILE_PATH
+$security = [System.Security.AccessControl.FileSecurity]::new()
+$access = [System.Security.AccessControl.AccessControlSections]::Access
+$security.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)')
+$file = [IO.FileStream]::new($path, 'CreateNew', [System.Security.AccessControl.FileSystemRights]::FullControl, 'None', 4096, 'None', $security)
+try {
+  try {
+    $actual = $file.GetAccessControl().GetSecurityDescriptorSddlForm($access)
+    if (($actual -replace '^D:PAI', 'D:P') -ne $security.GetSecurityDescriptorSddlForm($access)) {
+      throw 'Deep Scan requires a Codex home on a volume that supports private file permissions.'
+    }
+    [Console]::OpenStandardInput().CopyTo($file)
+    if ($file.Length -ne [long]$env:PROFILE_BYTES) { throw 'Incomplete worker profile.' }
+  } finally { $file.Dispose() }
+} catch {
+  [IO.File]::Delete($path)
+  throw
+}
+`;
+
+export async function writeWorkerProfile(path: string, content: string) {
+  if (process.platform !== "win32") return writePrivateFile(path, content);
+  await fs.mkdir(dirname(path), { recursive: true });
+  const system = process.env.SystemRoot!;
+  const cwd = join(system, "System32/WindowsPowerShell/v1.0");
+  const profile = userInfo().homedir;
+  execFileSync(
+    join(cwd, "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", createWindowsProfile],
+    {
+      cwd,
+      input: content,
+      windowsHide: true,
+      env: {
+        SystemRoot: system,
+        WINDIR: system,
+        PATH: join(system, "System32"),
+        USERPROFILE: profile,
+        LOCALAPPDATA: join(profile, "AppData", "Local"),
+        PSModulePath: join(cwd, "Modules"),
+        PSModuleAnalysisCachePath: "NUL",
+        PROFILE_PATH: path,
+        PROFILE_BYTES: String(Buffer.byteLength(content)),
+      },
+    },
+  );
 }
 
 const pendingWorkerDrafts = new AsyncLock<string>();
@@ -132,19 +190,45 @@ export async function readJsonObject(path: string, root: string) {
 export async function archiveDirectory(
   source: string,
   destination: string,
+  resume = false,
 ): Promise<void> {
-  await fs.mkdir(dirname(destination), { recursive: true });
+  const isDraft = (name: string) =>
+    name === "result.json" || name === "checkpoints";
+  if (resume && !(await fs.readdir(source)).some(isDraft)) return;
+  const parent = dirname(destination);
+  await fs.mkdir(parent, { recursive: true });
+  if (!(await fs.lstat(parent)).isDirectory())
+    throw new Error("Expected a non-symlink worker archive directory.");
   await fs.rm(destination, { recursive: true, force: true });
   try {
     await fs.rename(source, destination);
   } catch (error) {
-    if (
-      !error ||
-      typeof error !== "object" ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      throw error;
+    if (asRecord(error)?.code !== "ENOENT") throw error;
   }
   await fs.mkdir(source, { recursive: true });
+  if (!resume) return;
+
+  // The next turn still needs its scratch files. Keep previous drafts only in
+  // the archive so their receipts resolve there even if the path is reused.
+  await fs.cp(destination, source, {
+    recursive: true,
+    preserveTimestamps: true,
+    async filter(path) {
+      const name = relative(destination, path);
+      if (isDraft(name) || name === "checkpoint-head.json") return false;
+      const entry = await fs.lstat(path);
+      if (!entry.isFile() && !entry.isDirectory()) return false;
+      try {
+        await fs.access(
+          path,
+          constants.R_OK | (entry.isDirectory() ? constants.X_OK : 0),
+        );
+        return true;
+      } catch (error) {
+        const code = asRecord(error)?.code;
+        if (code === "EACCES" || code === "EPERM") return false;
+        throw error;
+      }
+    },
+  });
 }
