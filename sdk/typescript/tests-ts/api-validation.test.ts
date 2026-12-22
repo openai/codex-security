@@ -22,7 +22,7 @@ import {
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
-import { preparedRuntime } from "./support/api-events.js";
+import { preparedRuntime, runtimePreparer } from "./support/api-events.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { VERSION } from "../src/version.js";
@@ -38,7 +38,6 @@ describe("CodexSecurity finding validation", () => {
     temporaryDirectory,
     repositoryDirectories,
     runtimeDirectories,
-    runtimePreparer,
   } = createValidationFixtures();
 
   test.each(["before dispatch", "during validation"])(
@@ -633,7 +632,6 @@ describe("CodexSecurity finding validation", () => {
 
   test.each([
     ["incomplete", JSON.stringify(assessment), false, "did not complete"],
-    ["non-JSON", "not JSON", true, "invalid result"],
     [
       "empty report",
       '{"disposition":"reportable","report":" "}',

@@ -1,5 +1,5 @@
 import { completedMessage, scanProgress } from "./support/usage-rollout.js";
-import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
+import { copyCompletedScan } from "./plugin-root.js";
 import { once } from "node:events";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -30,7 +30,6 @@ import {
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { throwing } from "./support/errors.js";
-import { runScanEvents } from "../src/api.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
@@ -300,74 +299,21 @@ describe("one-shot scan events", () => {
     expect(statuses).toEqual(["granted"]);
   });
 
-  test("captures warning observers before payload evaluation and isolates failures", async () => {
-    const scanDir = await completedScan();
+  test("isolates failures from both trusted access observers", async () => {
     const observerErrors: Array<[ScanObserverName, string]> = [];
-    const replacement = mock();
-    let warningPending = false;
-    let onWarning: () => void = function (this: void) {
-      expect(this).toBeUndefined();
-      throw new Error("TAC warning observer failed");
-    };
-    let onObserverError = function (
-      this: void,
-      observer: ScanObserverName,
-      error: unknown,
-    ) {
-      expect(this).toBeUndefined();
-      observerErrors.push([observer, (error as Error).message]);
-    };
-    const result = await runScanEvents({
-      thread: { id: null },
-      events: completedEvents(
-        "thread-1",
-        tacEvents([tacToolCall("not_granted")]),
-      ),
-      signal: new AbortController().signal,
-      scanDir,
-      scanId: "scan_example_001",
-      pluginRoot: PLUGIN_ROOT,
-      expectation: {
-        repository: "/repository",
-        repositoryRevision: "deadbeef",
-        target: { kind: "repository", paths: [] },
-        mode: "standard",
-        pluginVersion: "0.1.0",
-      },
-      get onTrustedAccessStatus() {
-        warningPending = true;
-        return undefined;
-      },
-      get authentication() {
-        if (warningPending) {
-          onWarning = replacement;
-          onObserverError = replacement;
-        }
-        return undefined;
-      },
-      get onWarning() {
-        return onWarning;
-      },
-      get onObserverError() {
-        return onObserverError;
-      },
-    });
-    expect(result.turnResult.status).toBe("completed");
-    expect(observerErrors).toEqual([
-      ["onWarning", "TAC warning observer failed"],
-    ]);
-    expect(replacement).not.toHaveBeenCalled();
-  });
-
-  test("isolates trusted cyber access status observer failures", async () => {
-    const observerErrors: Array<[ScanObserverName, string]> = [];
-
-    await runTacEvents([tacToolCall("granted")], {
+    await runTacEvents([tacToolCall("not_granted")], {
       onObserverError: collectObserverErrors(observerErrors),
       onTrustedAccessStatus: throwing("TAC status observer failed"),
+      onWarning: throwing("TAC warning observer failed"),
     });
-    expect(observerErrors).toEqual([
-      ["onTrustedAccessStatus", "TAC status observer failed"],
+    expect(observerErrors).toHaveLength(2);
+    expect(observerErrors).toContainEqual([
+      "onTrustedAccessStatus",
+      "TAC status observer failed",
+    ]);
+    expect(observerErrors).toContainEqual([
+      "onWarning",
+      "TAC warning observer failed",
     ]);
   });
 

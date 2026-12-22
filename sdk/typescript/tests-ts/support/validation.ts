@@ -17,31 +17,12 @@ import { createApiTestFixtures } from "./temporary-directories.js";
 import { FindingWorkflow } from "../../src/finding-workflow.js";
 
 export function createValidationFixtures() {
-  const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-  async function repositoryDirectories() {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    await mkdir(repository);
-    return { root, repository };
-  }
-
-  async function runtimeDirectories() {
-    const { root, repository } = await repositoryDirectories();
-    const codexHome = join(root, "codex-home");
-    await mkdir(codexHome);
-    return { root, repository, codexHome };
-  }
-
-  function runtimePreparer(
-    codexHome: string,
-    overrides: () => Partial<ReturnType<typeof preparedRuntime>>,
-  ) {
-    return async () => ({
-      ...preparedRuntime(codexHome),
-      ...overrides(),
-    });
-  }
+  const {
+    cleanup,
+    temporaryDirectory,
+    repositoryDirectories,
+    runtimeDirectories,
+  } = createApiTestFixtures();
   const actualLstat = fsPromises.lstat;
   let systemConfig: string | undefined;
   let guidanceLookup: ReturnType<typeof spyOn<typeof fsPromises, "lstat">>;
@@ -219,6 +200,5 @@ export function createValidationFixtures() {
     temporaryDirectory,
     repositoryDirectories,
     runtimeDirectories,
-    runtimePreparer,
   };
 }
