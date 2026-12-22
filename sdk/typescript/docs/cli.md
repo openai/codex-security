@@ -3781,15 +3781,19 @@ or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/exa
 
 ### Local pre-commit checks
 
-The generated hook runs a `--working-tree` scan and blocks the commit on scan
-failure or findings at or above its threshold (`high` by default). Before the
-scan, the hook checks for unstaged changes to a staged path, including a missing
-file or an untracked replacement for a staged deletion. If Git reports such a
+The generated hook scans the repository root (`--path .`) before the first
+commit and uses `--working-tree` once a base commit exists. It blocks the
+commit on scan failure or findings at or above its threshold (`high` by
+default). The hook checks staged paths for unstaged changes, including missing
+files and untracked replacements for staged deletions. If Git reports such a
 change, stage or stash the remaining edits to that path and retry. Unstaged
 changes to other paths can still be scanned.
 
-The hook uses the checkout's normal index, so it can include changes outside
-a partial commit and miss content staged only in a separate index.
+The hook checks the index Git prepared for the commit, including `-a`,
+`--only` and alternate indexes. It verifies staged files in a private index,
+including files marked `assume-unchanged` or `skip-worktree`. The scan uses
+the normal working tree and may include edits outside a partial commit.
+Rerun `install-hook` to update earlier generated hooks.
 Use required CI for enforcement because local hooks are optional.
 
 Install the CLI outside the target repository and run that copy directly. `npx`
@@ -4048,8 +4052,9 @@ scan saves the findings and skips the interactive patch offer. Use
 and add instructions. Headless runs use the severity threshold. The interactive finding browser lists critical, high,
 medium, then low findings, preserving scan order within each severity.
 Press Space to toggle a finding, `n` to select none, or `i` to edit instructions.
-While editing, Enter saves and Esc discards the edit. Ctrl+C skips patching,
-including while editing. `--create-pr` starts the draft pull or merge request
+While editing, Enter saves and Esc discards the edit. Press `q` in the browser to skip patching.
+Ctrl+C interrupts review with exit status 130, including while editing, and
+keeps the saved scan results. `--create-pr` starts the draft pull or merge request
 checkbox checked. Press `r` to toggle it. Enter in the browser applies the
 current selection and checkbox state. Selecting none skips patching.
 Patch results are `verified`, `no_change`, `blocked`, or

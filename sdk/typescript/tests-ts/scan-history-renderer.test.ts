@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
@@ -519,4 +520,22 @@ describe("scan history renderer", () => {
       /RELATED SCAN 87654321\s+↳ Reader\s+Independent fixes/,
     );
   });
+});
+
+test("narrow history wraps wide names but keeps scan IDs copyable", () => {
+  const scans = [
+    {
+      ...scan,
+      targetPath: "界".repeat(100),
+      findingCount: 5,
+      startedAt: "2026-07-24",
+    },
+  ];
+  for (const columns of [24, 32, 37, 40]) {
+    const list = renderScanHistory({ scans }, "list", { columns });
+    expect(list).toContain(scan.scanId);
+    for (const line of list.split("\n"))
+      if (line !== scan.scanId)
+        expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+  }
 });

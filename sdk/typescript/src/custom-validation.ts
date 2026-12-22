@@ -1,14 +1,6 @@
 import type { ValidationDisposition } from "./finding-store.js";
-import { randomUUID } from "node:crypto";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import Ajv2020, { _ } from "ajv/dist/2020.js";
 import {
   DEFERRED_PATH_LOCATION,
@@ -19,7 +11,10 @@ import {
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { CoverageDocument, FindingsDocument } from "./models.js";
 import { isRecord } from "./record.js";
-import { requireOutputDirectoryOwnership } from "./runtime.js";
+import {
+  requireOutputDirectoryOwnership,
+  type ScanArtifactRestorer,
+} from "./runtime.js";
 import {
   severityRubricInstructions,
   type SeverityRubricSnapshot,
@@ -80,47 +75,46 @@ interface DraftManifest {
   };
 }
 
+export interface CustomValidationInput {
+  prompt: string;
+  scanDir: string;
+  writer: ScanArtifactRestorer;
+}
+
 async function writeJson(
-  scanDir: string,
+  { scanDir, writer }: CustomValidationInput,
   name: string,
   value: unknown,
   signal?: AbortSignal,
 ) {
-  let directory = scanDir;
-  const root = await lstat(directory);
+  signal?.throwIfAborted();
+  const root = await lstat(scanDir);
   if (!root.isDirectory())
     throw new IncompleteScanError(
       "The scan directory is no longer a real directory.",
     );
-  requireOutputDirectoryOwnership(root, directory);
-  for (const part of name.split("/").slice(0, -1)) {
-    directory = join(directory, part);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (!(await lstat(directory)).isDirectory())
-      throw new IncompleteScanError(
-        "Custom validation output must stay inside the scan directory.",
-      );
-  }
-  const path = join(scanDir, name);
-  const temporary = join(dirname(path), `.${randomUUID()}.${basename(path)}`);
+  requireOutputDirectoryOwnership(root, scanDir);
+  const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+  // Let each atomic publication finish cleanup before honoring cancellation.
+  signal?.throwIfAborted();
   try {
-    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-      signal,
-    });
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
+    await writer.restore(name, bytes);
+  } catch (error) {
+    const detail = error instanceof Error ? (error.cause ?? error) : error;
+    throw new IncompleteScanError(
+      `Could not write ${name} inside the scan directory: ${errorMessage(detail)}`,
+      { cause: error },
+    );
   }
+  signal?.throwIfAborted();
 }
 
-export async function writeCustomValidationStatus(
-  scanDir: string,
+export function writeCustomValidationStatus(
+  output: CustomValidationInput,
   status: unknown,
   signal?: AbortSignal,
 ): Promise<void> {
-  await writeJson(scanDir, RESULTS, status, signal);
+  return writeJson(output, RESULTS, status, signal);
 }
 
 async function readSchema(pluginRoot: string, name: string): Promise<Schema> {
@@ -190,18 +184,20 @@ function customValidationSchema(
   };
 }
 
-export async function runCustomValidation(options: {
+interface CustomValidationOptions extends CustomValidationInput {
   repository: string;
   target: NormalizedTarget;
-  scanDir: string;
   scanId: string;
   pluginRoot: string;
-  prompt: string;
   severityRubric?: SeverityRubricSnapshot;
   falsePositives?: readonly unknown[];
   signal: AbortSignal;
   run(prompt: string, outputSchema: unknown): Promise<string>;
-}): Promise<void> {
+}
+
+export async function runCustomValidation(
+  options: CustomValidationOptions,
+): Promise<void> {
   const { scanDir, scanId, signal } = options;
   const directory = join(scanDir, DIRECTORY);
   const documents = await Promise.all(
@@ -348,7 +344,7 @@ export async function runCustomValidation(options: {
     );
   }
   await writeJson(
-    scanDir,
+    options,
     CANDIDATES,
     {
       scanId,
@@ -419,7 +415,7 @@ export async function runCustomValidation(options: {
     }
   } catch (error) {
     for (const [index, name] of documentNames.entries())
-      await writeJson(scanDir, name, documents[index]);
+      await writeJson(options, name, documents[index]);
     throw new IncompleteScanError(
       `Custom validation is incomplete: ${errorMessage(error)}`,
       { cause: error },
@@ -508,6 +504,6 @@ export async function runCustomValidation(options: {
   manifest.scan.scope.validationMode = "custom";
   // Rewrite the captured draft, not any canonical-file edits made during validation.
   for (const [index, name] of documentNames.entries())
-    await writeJson(scanDir, name, documents[index], signal);
-  await writeCustomValidationStatus(scanDir, { scanId, ...result }, signal);
+    await writeJson(options, name, documents[index], signal);
+  await writeCustomValidationStatus(options, { scanId, ...result }, signal);
 }

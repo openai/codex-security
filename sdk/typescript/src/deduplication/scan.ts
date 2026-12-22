@@ -4,7 +4,7 @@ import type { CodexSecuritySurface } from "../api.js";
 import { environmentEntry } from "../auth.js";
 import {
   bundledPluginRoot,
-  runWorkbench,
+  type runWorkbench,
   codexSecurityStateDirectory,
   canonicalizeModelSafePath,
 } from "../runtime.js";

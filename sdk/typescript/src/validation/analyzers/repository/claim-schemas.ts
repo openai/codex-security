@@ -140,6 +140,7 @@ const premiseSchema = submitPremisesSchema.shape.claims.element
   })
   .extend({
     kind: z.literal("premise"),
+    receiptHashes: z.record(digest, digest).optional(),
     sources: z.array(capturedCitationSchema),
     boundReceipts: z.array(boundSelectionSchema).optional(),
   });

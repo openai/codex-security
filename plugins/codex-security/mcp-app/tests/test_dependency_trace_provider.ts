@@ -1,19 +1,23 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { promisify } from "node:util";
 
-import {
-  findProjectReferences,
-  localProvider,
-} from "../src/dependency-trace/provider.ts";
+import { localProvider as createProvider } from "../src/dependency-trace/provider.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
 import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
+
+function localProvider(root: string) {
+  const provider = createProvider(root);
+  after(provider.close);
+  return provider;
+}
 
 const rg = await available("rg");
 const opengrep = await available("opengrep");
@@ -33,6 +37,7 @@ test("project references cite launch and CI records without assigning ownership"
   if (!rg) return t.skip("rg required");
   const dirs = traceDirectories(t);
   const root = await dirs.create("project-references-");
+  const { findProjectReferences } = localProvider(root);
 
   await writeSources(root, {
     "modules/render/Dockerfile": "FROM scratch\n",
@@ -40,14 +45,11 @@ test("project references cite launch and CI records without assigning ownership"
       "services:\n  gallery:\n    build: ../modules/render/Dockerfile\n  successor:\n    build: ../modules/render-next/Dockerfile",
     ".github/workflows/test.yaml": "run: test -d modules/render\n",
   });
-  assert.deepEqual(
-    await findProjectReferences(root, "modules/render/Dockerfile"),
-    {
-      references: [{ path: "runtime/launch.yaml", line: 3 }],
-      complete: true,
-    },
-  );
-  const result = await findProjectReferences(root, "modules/render");
+  assert.deepEqual(await findProjectReferences("modules/render/Dockerfile"), {
+    references: [{ path: "runtime/launch.yaml", line: 3 }],
+    complete: true,
+  });
+  const result = await findProjectReferences("modules/render");
   assert.equal(result.complete, true, result.reason ?? "incomplete search");
   assert.deepEqual(
     result.references.sort((a, b) => a.path.localeCompare(b.path)),
@@ -60,7 +62,7 @@ test("project references cite launch and CI records without assigning ownership"
     join(root, "runtime", "launch.yaml"),
     ("# modules/render " + "x".repeat(512) + "\n").repeat(700),
   );
-  const all = await findProjectReferences(root, "modules/render");
+  const all = await findProjectReferences("modules/render");
   assert.equal(all.complete, true, all.reason ?? "incomplete references");
   assert.equal(all.references.length, 701);
   assert(
@@ -69,7 +71,7 @@ test("project references cite launch and CI records without assigning ownership"
     ),
   );
   await assert.rejects(
-    findProjectReferences(root, "modules/render", AbortSignal.abort()),
+    findProjectReferences("modules/render", AbortSignal.abort()),
   );
 });
 
@@ -110,12 +112,7 @@ test("a checkout alias cannot resolve to another directory through UTF-8 replace
   await writeSources(root, {
     "\uFFFD/package.json": '{"dependencies":{"codec":"1"}}',
   });
-  const result = await localProvider(alias).run(
-    { kind: "file", package: "codec", path: "package.json" },
-    signal,
-  );
-  assert.equal(result.complete, false);
-  assert.match(result.reason ?? "", /UTF-8/iu);
+  assert.throws(() => localProvider(alias), /UTF-8/iu);
 });
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
@@ -703,3 +700,115 @@ test("scoped traces return a nearby declared Backstage component and system", as
   );
   assert.ok(!observations.some(({ step }) => step.relation === "part_of"));
 });
+
+async function checkoutPair(t: TestContext) {
+  const base = await traceDirectories(t).create("trace-checkout-");
+  const root = join(base, "checkout");
+  const other = join(base, "other");
+  for (const [dir, name] of [
+    [root, "original"],
+    [other, "outside-marker"],
+  ]) {
+    await writeSources(dir, {
+      "app/package.json": '{"dependencies":{"codec":"1"}}',
+      "app/catalog-info.yaml": `apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: ${name}\nspec:\n  type: service\n`,
+      [`app/${name}.js`]: "codec",
+      [`${name}.yaml`]: "build: app",
+    });
+  }
+  return { root, other, moved: join(base, "moved") };
+}
+
+test("a replaced checkout cannot supply graph evidence, cached results, or service references", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const { root, other, moved } = await checkoutPair(t);
+  const { createDependencyGraphSession } = await importSource(
+    "src/dependency-trace/session.ts",
+  );
+  const session = await createDependencyGraphSession(root, false, {
+    fullTraceReply: true,
+    productionDiscovery: true,
+  });
+  t.after(session.close);
+  const request = { package: "codec", time_budget_ms: 5000, max_hops: 2 };
+  const discover = () =>
+    session.call("trace-code", { ...request, paths: ["app"] });
+  const exact = () =>
+    session.call("trace-code", { ...request, files: ["app/package.json"] });
+  const references = () => session.call("resolve-services", { project: "app" });
+  assert.match(JSON.stringify((await discover()).trace), /original/);
+  assert.equal((await exact()).coverage.complete, true);
+  assert.deepEqual((await references()).references, [
+    { path: "original.yaml", line: 1 },
+  ]);
+
+  async function checkReplacement() {
+    for (const trace of [discover, exact]) {
+      const reply = await trace();
+      assert.equal(reply.coverage.complete, false);
+      assert.deepEqual(reply.trace, []);
+    }
+    const reply = await references();
+    assert.equal(reply.complete, false);
+    assert.deepEqual(reply.references, []);
+    const graph = await session.call("query-graph", {
+      search: "outside-marker",
+    });
+    assert.equal(graph.matches_found, 0);
+  }
+
+  await rename(root, moved);
+  await symlink(other, root, "junction");
+  await checkReplacement();
+  await rm(root);
+  await rename(other, root);
+  await checkReplacement();
+});
+
+for (const [kind, path, replacement] of [
+  ["catalog", "app/catalog-info.yaml", "symlink"],
+  ["search", "app", "symlink"],
+  ["search", "app", "directory"],
+  ["search", ".", "symlink"],
+] as const) {
+  test(`a directory swapped for a ${replacement} during ${kind} cannot supply results for ${path}`, async (t) => {
+    if (kind === "search" && !rg) return t.skip("rg required");
+    const { root, other, moved } = await checkoutPair(t);
+    const target = path === "." ? "app/original.js" : path;
+    if (path === ".") {
+      if (!(await available("git"))) return t.skip("git required");
+      await writeFile(join(root, ".gitignore"), "app/\n");
+      await writeFile(join(other, target), "codec");
+      execFileSync("git", ["-C", root, "init", "-q"]);
+      execFileSync("git", ["-C", root, "add", "-f", target]);
+    }
+    const provider = localProvider(root);
+    const run = () => provider.run({ kind, path, package: "codec" }, signal);
+    assert.match(JSON.stringify(await run()), /original/);
+
+    const realpath = fs.realpath;
+    let swapped = false;
+    async function swap(...args: Parameters<typeof realpath>) {
+      const result = await realpath(...args);
+      if (!swapped && args[0] === join(root, target)) {
+        const app = join(root, "app");
+        await rename(app, moved);
+        if (replacement === "symlink")
+          await symlink(join(other, "app"), app, "junction");
+        else await rename(join(other, "app"), app);
+        swapped = true;
+      }
+      return result;
+    }
+    t.mock.method(fs, "realpath", swap);
+    syncBuiltinMocks(t);
+
+    const result = await run();
+    assert.ok(swapped);
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.evidence, []);
+    assert.deepEqual(result.next, []);
+    assert.deepEqual(result.textMatches ?? [], []);
+    assert.doesNotMatch(JSON.stringify(result), /outside-marker/);
+  });
+}

@@ -1,5 +1,7 @@
 import { readUsage } from "./usage.mts";
-import type { CompletedRunRecord, RunRecord, Variant } from "./experiment.mts";
+import type { SummaryRecord, Variant } from "./experiment.mts";
+
+type CompletedSummaryRecord = Extract<SummaryRecord, { status: "completed" }>;
 
 const variants = ["baseline", "time-aware"] as const;
 const usageFields = [
@@ -9,10 +11,9 @@ const usageFields = [
 ] as const;
 type UsageField = (typeof usageFields)[number];
 
-function mean(values: number[]) {
-  return values.length
-    ? values.reduce((total, value) => total + value, 0) / values.length
-    : null;
+function mean(values: (number | null)[]) {
+  const total = sumKnown(values);
+  return total === null ? null : total / values.length;
 }
 
 function byUsageField(read: (field: UsageField) => number | null) {
@@ -23,20 +24,20 @@ function byUsageField(read: (field: UsageField) => number | null) {
   };
 }
 
-function usageValue(record: RunRecord, field: UsageField, known = false) {
+function usageValue(record: SummaryRecord, field: UsageField, known = false) {
   const { partial, counters, subtotal } = readUsage(record.usage);
   if (partial && !known) return null;
   const value = (known ? subtotal : counters)?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function totalTokens(record: RunRecord) {
+function totalTokens(record: SummaryRecord) {
   const input = usageValue(record, "input_tokens");
   const output = usageValue(record, "output_tokens");
   return input === null || output === null ? null : input + output;
 }
 
-function knownTokens(records: RunRecord[]) {
+function knownTokens(records: SummaryRecord[]) {
   let subtotal: number | null = null;
   for (const record of records) {
     // Cached input is already included in input_tokens.
@@ -57,7 +58,7 @@ function sumKnown(values: (number | null)[]) {
     : null;
 }
 
-function reportQuality(records: RunRecord[]) {
+function reportQuality(records: SummaryRecord[]) {
   const counts = {
     reports: 0,
     needsAdjudication: 0,
@@ -78,9 +79,9 @@ function reportQuality(records: RunRecord[]) {
   return counts.reports ? counts : null;
 }
 
-function summarizeArm(records: RunRecord[]) {
+function summarizeArm(records: SummaryRecord[]) {
   const completed = records.filter(
-    (record): record is CompletedRunRecord => record.status === "completed",
+    (record): record is CompletedSummaryRecord => record.status === "completed",
   );
   const quality = reportQuality(completed);
   const delivered = records.reduce(
@@ -133,8 +134,8 @@ function summarizeArm(records: RunRecord[]) {
   };
 }
 
-export function summarizeRuns(records: RunRecord[]) {
-  const pairs = new Map<number, Partial<Record<Variant, RunRecord>>>();
+export function summarizeRuns(records: SummaryRecord[]) {
+  const pairs = new Map<number, Partial<Record<Variant, SummaryRecord>>>();
   for (const record of records) {
     const variant = record.variant;
     const pair = pairs.get(record.pair) ?? {};
@@ -147,11 +148,11 @@ export function summarizeRuns(records: RunRecord[]) {
     pairs.set(record.pair, pair);
   }
   const completedPairs = [...pairs.values()].filter(
-    (pair): pair is Record<Variant, CompletedRunRecord> =>
+    (pair): pair is Record<Variant, CompletedSummaryRecord> =>
       variants.every((variant) => pair[variant]?.status === "completed"),
   );
   const meanDelta = (
-    getValue: (record: CompletedRunRecord) => number | null,
+    getValue: (record: CompletedSummaryRecord) => number | null,
   ) => {
     const deltas = completedPairs.map((pair) => {
       const baseline = getValue(pair.baseline);
@@ -160,9 +161,7 @@ export function summarizeRuns(records: RunRecord[]) {
         ? null
         : timeAware - baseline;
     });
-    return deltas.every((delta): delta is number => delta !== null)
-      ? mean(deltas)
-      : null;
+    return mean(deltas);
   };
   return {
     arms: Object.fromEntries(
@@ -198,7 +197,7 @@ export function summarizeRuns(records: RunRecord[]) {
 }
 
 export function summarizeExperiment(
-  records: RunRecord[],
+  records: SummaryRecord[],
   plannedPairs: number,
 ) {
   const summary = summarizeRuns(records);

@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import type * as CodexSession from "../../../plugins/codex-security/scripts/codex_session.mjs";
 import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -207,6 +208,7 @@ import {
 import {
   runCustomValidation,
   writeCustomValidationStatus,
+  type CustomValidationInput,
 } from "./custom-validation.js";
 import {
   customDiscoveryPrompt,
@@ -304,6 +306,7 @@ import { codexSecurityRequestContext } from "./request-metadata.js";
 import {
   OperationTelemetry,
   type OperationTelemetryEvent,
+  type OperationTelemetryOptions,
 } from "./operation-telemetry.js";
 import {
   CLI_NAME,
@@ -343,6 +346,7 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
+  expandHomeForLookup,
   type importAmbientAuth,
   importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
@@ -786,7 +790,7 @@ interface CodexSecurityRuntimeOptions {
 
 interface ClientDependencies {
   createOperationTelemetry?: (
-    options: ConstructorParameters<typeof OperationTelemetry>[0],
+    options: OperationTelemetryOptions,
   ) => OperationTelemetry | null;
   /** Explicit hosted execution; never falls back to createCodex. */
   hostedScan?: {
@@ -916,6 +920,8 @@ export class CodexSecurity {
             command: "scan",
             repository,
             options,
+            deferPersistence:
+              options.workflowId === undefined ? undefined : "workflow",
             mode: options.mode ?? DEFAULT_SCAN_MODE,
           },
     );
@@ -976,7 +982,9 @@ export class CodexSecurity {
       request,
     );
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
-    await this.#operationTelemetry?.activatePersistence(toolRoots);
+    await this.#operationTelemetry?.activatePersistence(toolRoots, {
+      bindingId: state.scanId,
+    });
     if (state.scanId && state.scanDir) {
       let metadata = state.stages.scan.result ?? undefined;
       let completed = state.stages.scan.status === "completed";
@@ -985,21 +993,16 @@ export class CodexSecurity {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
         // Sealing can finish before the workflow has bound an artifact digest.
         // Authenticate recovery against the seal of the original registered scan.
-        if (typeof scan["sealManifestDigest"] === "string")
-          expectedManifestDigest = scan["sealManifestDigest"];
+        expectedManifestDigest = scan.sealManifestDigest ?? undefined;
         notifyScanLifecycle(options, scan, true);
-        const { progress, continuationThreadId } = scan;
-        completed = isRecord(progress) && progress["status"] === "complete";
+        completed = scan.progress?.status === "complete";
         if (completed)
           metadata ??= {
-            threadId:
-              typeof continuationThreadId === "string"
-                ? continuationThreadId
-                : "",
+            threadId: scan.continuationThreadId ?? "",
             turnResult: { status: "completed" },
             requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
-        else local.retryRecipe = isRecord(recipe) ? recipe : {};
+        else local.retryRecipe = recipe ?? {};
       }
       if (completed) {
         const contract = await loadContract(state.scanDir, {
@@ -1056,11 +1059,20 @@ export class CodexSecurity {
 
   /** Assess a supplied finding against the repository, with optional supplemental validation. */
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
+    const workflow = options.workflowId !== undefined;
+    const knowledge =
+      options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths?.length;
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
       validationDisposition: (assessment) => assessment.disposition,
       repository: options.repositoryPath,
       options,
+      deferPersistence:
+        workflow && options.validationProvider === undefined
+          ? "workflow"
+          : workflow || knowledge
+            ? "paths"
+            : undefined,
     });
   }
 
@@ -1072,10 +1084,21 @@ export class CodexSecurity {
       const provider = isValidationProvider(configured)
         ? configured
         : validationProviderFromConfiguration(configured);
+      // Capture the finding before yielding for optional journal I/O. External
+      // providers skip workflow lookup, so prior evidence paths are unknown.
+      const snapshot = options.knowledgeBaseSnapshot;
+      const sources = snapshot?.sources ?? options.knowledgeBasePaths;
+      const persistence =
+        options.workflowId === undefined &&
+        this.#operationTelemetry?.activatePersistence(
+          snapshot?.protectedRoots ?? [],
+          { sources },
+        );
       const assessment = await assessFinding(provider, options.finding, {
         repositoryPath: options.repositoryPath,
         signal,
       });
+      await persistence;
       throwIfAborted(signal);
       return { ...assessment, outputDir: "", threadId: null };
     }
@@ -1313,22 +1336,28 @@ export class CodexSecurity {
           };
           const reviewKey = workflowDigest(binding);
           const saved = await workflow.getReview(reviewKey);
+          const savedOutput = validationEvidenceDirectory(saved);
+          // A different explicit destination requests a separate assessment.
+          await this.#operationTelemetry?.activatePersistence(
+            inputs.protectedRoots,
+            {
+              output: savedOutput,
+              bindingId: validationBinding(
+                workflow.id,
+                reviewKey,
+                inputs.outputDir ?? savedOutput,
+              ),
+            },
+          );
           if (saved !== null) {
             let reusable: ValidationResult | undefined;
-            const cached = cachedValidationSchema.safeParse(saved);
-            if (cached.success) {
-              await this.#operationTelemetry?.activatePersistence(
-                inputs.protectedRoots,
-                cached.data.assessment.outputDir,
-              );
-            }
+            const cached = cachedValidationSchema.safeParse(saved).data;
             if (
-              cached.success &&
+              cached &&
               (inputs.outputDir === null ||
-                inputs.outputDir === cached.data.assessment.outputDir)
+                inputs.outputDir === cached.assessment.outputDir)
             ) {
-              let cachedOutput: string | null =
-                cached.data.assessment.outputDir;
+              let cachedOutput: string | null = cached.assessment.outputDir;
               if (inputs.outputDir === null) {
                 try {
                   cachedOutput = await prepareScanOutputDir(
@@ -1350,9 +1379,9 @@ export class CodexSecurity {
                     });
               if (
                 evidence !== null &&
-                workflowDigest(evidence) === cached.data.evidenceDigest
+                workflowDigest(evidence) === cached.evidenceDigest
               )
-                reusable = cached.data.assessment;
+                reusable = cached.assessment;
             }
             await checkTarget();
             const current = await workflow.sourceSnapshot(inputs.repository, {
@@ -1380,9 +1409,6 @@ export class CodexSecurity {
           };
         }
       }
-      await this.#operationTelemetry?.activatePersistence(
-        inputs.protectedRoots,
-      );
       outputDir = await prepareOutputDir(
         inputs.outputDir ?? undefined,
         basename(inputs.repository),
@@ -1517,13 +1543,19 @@ export class CodexSecurity {
               "Repository changed during validation.",
             );
           }
-          if (evidence !== null)
+          if (evidence !== null) {
+            // Make the generated destination joinable before the cache becomes visible.
+            if (inputs.outputDir === null)
+              await this.#operationTelemetry?.bindReview(
+                validationBinding(workflow.id, key, outputDir),
+              );
             await workflow.saveReview(
               key,
               binding,
               { assessment, evidenceDigest: workflowDigest(evidence) },
               { replace },
             );
+          }
         }
       }
       return assessment;
@@ -1891,7 +1923,7 @@ export class CodexSecurity {
   ): Promise<SecurityPolicyDraft> {
     return await this.#trackOperation(
       () => this.#generatePolicy(repository, options),
-      { command: "policy", repository, options },
+      { command: "policy", repository, options, deferPersistence: "paths" },
     ).catch(rethrowPolicyOutputError);
   }
 
@@ -2296,6 +2328,7 @@ export class CodexSecurity {
     let scanSession: PreparedSession | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
+    let validationInput: CustomValidationInput | undefined;
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
@@ -2629,7 +2662,7 @@ export class CodexSecurity {
             );
       if (customDiscovery !== undefined)
         session.sessionConfig = await customValidationConfig(
-          resolveCodexProfile(session.sessionConfig),
+          session.sessionConfig,
           runtime.plugin.installedRoot,
         );
       const skillPath = join(shellPluginRoot, "skills", skillName, "SKILL.md");
@@ -3348,6 +3381,14 @@ export class CodexSecurity {
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
       activeScan = { id: scanId, options: workbenchOptions };
+      if (options.validationPrompt !== undefined) {
+        // Bind after registration, which can archive the previous scan directory.
+        validationInput = {
+          prompt: options.validationPrompt,
+          scanDir,
+          writer: await prepareArtifactRestorer(scanDir, workbenchOptions),
+        };
+      }
       await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
@@ -3535,9 +3576,9 @@ export class CodexSecurity {
         });
         scanProgressTracker.start();
       }
-      if (options.validationPrompt !== undefined) {
+      if (validationInput) {
         await writeCustomValidationStatus(
-          scanDir,
+          validationInput,
           { scanId, status: "pending" },
           signal,
         );
@@ -4130,22 +4171,21 @@ export class CodexSecurity {
               scanDir,
               scanId,
               signal,
-              customValidation: options.validationPrompt !== undefined,
+              customValidation: validationInput !== undefined,
               workbench: (args, input) =>
                 workbench(workbenchOptions, args, input),
             });
             checkOpen();
           }
-          if (options.validationPrompt !== undefined) {
+          if (validationInput) {
             await tracker.refresh().catch(reportTrackingError);
             checkOpen();
             await runCustomValidation({
               repository: repo,
               target: normalized,
-              scanDir,
+              ...validationInput,
               scanId,
               pluginRoot: runtime.plugin.installedRoot,
-              prompt: options.validationPrompt,
               severityRubric,
               falsePositives: falsePositiveExamples,
               signal,
@@ -4611,11 +4651,8 @@ export class CodexSecurity {
         (options.resumeScanId === undefined ||
           releaseStandardScan !== undefined)
       ) {
-        if (
-          options.validationPrompt !== undefined &&
-          customValidation.status !== "complete"
-        ) {
-          await writeCustomValidationStatus(scanDir, {
+        if (validationInput && customValidation.status !== "complete") {
+          await writeCustomValidationStatus(validationInput, {
             scanId: activeScan.id,
             status: "incomplete",
             reason: errorMessage(failure),
@@ -4929,8 +4966,9 @@ export class CodexSecurity {
   async #trackOperation<T>(
     operation: () => Promise<T>,
     telemetry?: {
+      command: OperationTelemetryOptions["command"];
+      deferPersistence?: OperationTelemetryOptions["deferPersistence"];
       validationDisposition?: (result: T) => ValidationResult["disposition"];
-      command: OperationTelemetryEvent["command"];
       repository: string;
       options: Omit<ScanOptions, "validationProvider">;
       mode?: ScanMode;
@@ -4955,11 +4993,9 @@ export class CodexSecurity {
     try {
       callerSignal = this.#operationSignal(telemetry?.options.signal);
       if (telemetry !== undefined) {
-        const warn = (error: unknown) =>
-          notifyObserver(
-            telemetry.options,
-            "onWarning",
-          )(`Could not start operation telemetry: ${errorMessage(error)}`);
+        const warn = notifyObserver(telemetry.options, "onWarning");
+        const startFailed = (error: unknown) =>
+          warn(`Could not start operation telemetry: ${errorMessage(error)}`);
         try {
           active.journal = (
             this.#dependencies.createOperationTelemetry ??
@@ -4968,36 +5004,29 @@ export class CodexSecurity {
             directory: codexSecurityStateDirectory(
               this.#dependencies.environment,
             ),
-            protectedRepository: expandHome(
+            protectedRepository: expandHomeForLookup(
               telemetry.repository,
               this.#dependencies.environment,
             ),
             protectedOutput:
               telemetry.options.outputDir === undefined
                 ? undefined
-                : expandHome(telemetry.options.outputDir),
+                : expandHomeForLookup(telemetry.options.outputDir),
             command: telemetry.command,
-            deferPersistence:
-              telemetry.command === "policy" ||
-              (telemetry.command === "scan" &&
-                telemetry.options.workflowId !== undefined) ||
-              (telemetry.command === "validate" &&
-                (telemetry.options.workflowId !== undefined ||
-                  Boolean(telemetry.options.knowledgeBasePaths?.length))),
+            deferPersistence: telemetry.deferPersistence,
             surface: this.#surface,
             mode: telemetry.mode,
             resumeScanId: telemetry.options.resumeScanId,
             context: telemetry.options.telemetryContext,
             onEvent: notifyObserver(telemetry.options, "onTelemetry"),
             onError: (error) =>
-              notifyObserver(
-                telemetry.options,
-                "onWarning",
-              )(`Could not save operation telemetry: ${errorMessage(error)}`),
+              warn(
+                `Could not save operation telemetry: ${errorMessage(error)}`,
+              ),
           });
-          active.journalStarted = active.journal?.start().catch(warn);
+          active.journalStarted = active.journal?.start().catch(startFailed);
         } catch (error) {
-          warn(error);
+          startFailed(error);
         }
       }
       // Preserve synchronous serialization and operation-slot registration.
@@ -6593,18 +6622,13 @@ async function readCodexTurn(options: {
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
-}): Promise<{
-  threadId: string | null;
-  status: "in_progress" | "completed";
-  finalResponse: string;
-  usage: unknown;
-  lastStreamError: string | null;
-}> {
-  const { readCodexSessionTurn, isPolicyRefusal } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+}) {
+  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
+    await import(
+      pathToFileURL(
+        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+      ).href
+    );
   async function* transportEvents() {
     try {
       yield* options.events;
@@ -7292,6 +7316,21 @@ function notifyScanLifecycle(
   const snapshot = scanLifecycleSchema.safeParse(saved["lifecycle"]);
   if (snapshot.success && !(terminalOnly && snapshot.data.status === "running"))
     notifyObserver(options, "onLifecycle")(snapshot.data);
+}
+
+// Even an incomplete review can identify evidence that the journal must protect.
+function validationEvidenceDirectory(saved: unknown): string | undefined {
+  const review = asRecord(saved);
+  const output = (asRecord(review?.["assessment"]) ?? review)?.["outputDir"];
+  return typeof output === "string" ? output : undefined;
+}
+
+function validationBinding(
+  workflowId: string,
+  reviewKey: string,
+  output?: string,
+): string {
+  return JSON.stringify(["validation", workflowId, reviewKey, output]);
 }
 
 interface ObservedScanPhase {

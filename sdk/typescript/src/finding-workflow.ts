@@ -22,6 +22,8 @@ import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
+import { savedScanSource, scanLogSource } from "./scan-logs.js";
+import { requireSelectedScan } from "./saved-scan.js";
 import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
@@ -36,6 +38,10 @@ import {
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
 export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
+
+const registeredScanSource = savedScanSource.extend({
+  continuationThreadId: scanLogSource.shape.continuationThreadId,
+});
 
 interface SourceSnapshotOptions {
   optional?: boolean;
@@ -170,19 +176,25 @@ export class FindingWorkflow {
         options.knowledgeBaseSnapshot ||
         telemetryContext) &&
       (await this.get())?.scanRequestDigest;
-    const matchesLegacy =
-      saved &&
-      ([config, current].some(
-        (config) => saved === workflowDigest({ config, options: request }),
-      ) ||
+    const matchesLegacy = (options: ScanOptions) => {
+      const context = options.telemetryContext;
+      return (
+        (pythonPath !== undefined &&
+          saved === workflowDigest({ config, options })) ||
+        (context && saved === workflowDigest({ config: current, options })) ||
         (options.knowledgeBaseSnapshot &&
-          saved ===
-            scanRequestDigest(config, options, undefined, telemetryContext)));
+          saved === scanRequestDigest(config, options, undefined, context))
+      );
+    };
+    // A retry can add telemetry to a request that originally had none.
+    if (
+      saved &&
+      (matchesLegacy(inputs) || (telemetryContext && matchesLegacy(request)))
+    )
+      return this.bind({ repositoryPath, scanRequestDigest: saved });
     return this.bind({
       repositoryPath,
-      scanRequestDigest: matchesLegacy
-        ? saved
-        : workflowDigest({ config: current, options: inputs }),
+      scanRequestDigest: workflowDigest({ config: current, options: inputs }),
     });
   }
 
@@ -251,8 +263,12 @@ export class FindingWorkflow {
 
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
-    if (!isRecord(scan))
+    if (
+      !registeredScanSource.validate(scan) ||
+      (recipe != null && !isRecord(recipe))
+    )
       throw new CodexSecurityError("Invalid registered workflow scan.");
+    requireSelectedScan(scanId, scan.scanId, false);
     return { scan, recipe };
   }
 
