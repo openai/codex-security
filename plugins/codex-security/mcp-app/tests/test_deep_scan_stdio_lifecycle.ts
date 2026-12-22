@@ -747,7 +747,12 @@ lifecycle(
     };
     const model = "gpt-5.6-sol";
     const later = {
-      [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
+      [turnMetadata]: {
+        model: "gpt-6.1-sol",
+        reasoning_effort: "max",
+        thread_source: "security_scan",
+        turn_id: "resume",
+      },
     };
     const { scanId } = await first.success(
       startTool,
@@ -824,6 +829,8 @@ lifecycle(
     assert.equal(resumed.completion.scan.reportAvailable, true);
     assert.equal(resumed.completedAudits, 2);
     const scan = await fixture.scan(scanId);
+    assert.equal(scan.usage.coverage, "partial");
+    assert.equal(scan.usage.completion, undefined);
     assert.deepEqual(scan.findings, []);
     assert.match(
       resumed.completion.scan.warnings.join(" "),
