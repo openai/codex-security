@@ -106,7 +106,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Errors, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -3276,12 +3276,36 @@ export async function main(
         message: string;
       }
     | undefined;
-  let unfilteredFailure: Record<string, unknown> | undefined;
+  let failureData: Record<string, unknown> | undefined;
   const includeFailureResults = (
     format: string,
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
     fullOutput &&
     (isJsonFormat(format) || format === "toon" || format === "yaml");
+  // Incur uses the last --filter-output when the flag is repeated.
+  const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
+  // Batch handlers can return useful results after a failure. Keep Incur's
+  // field selection and add the original outcome and totals for JSON callers.
+  function recordBatchFailure(
+    format: string,
+    code: string,
+    message: string,
+    result: object,
+  ) {
+    if (includeFailureResults(format))
+      failedResultOutput = { format, code, message };
+    if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
+    const paths = outputPaths();
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    const selected = Filter.apply(result, paths);
+    if (isJsonObject(selected)) failureData = selected;
+  }
   function recordValidationFailure(format: string) {
     if (exitCode !== 0 && includeFailureResults(format))
       failedResultOutput = {
@@ -3319,7 +3343,7 @@ export async function main(
     if (isJsonFormat(format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
-        if (frameworkFlags.filters.length) unfilteredFailure = failure;
+        if (frameworkFlags.filters.length) failureData = failure;
         return failure;
       }
       // Incur would wrap returned data in an ok: true envelope.
@@ -4596,6 +4620,19 @@ export async function main(
               "--workflow-id is only supported with --to custom.",
             );
           }
+          if (
+            options.to === "linear" &&
+            !options.dryRun &&
+            outputPaths().some(
+              ([root]) =>
+                root &&
+                "key" in root &&
+                (root.key === "issues" || root.key === "dryRun"),
+            )
+          )
+            throw new CodexSecurityError(
+              "--filter-output issues and dryRun require --dry-run for Linear publication.",
+            );
           const destination =
             options.to === "linear"
               ? publicationDestination(
@@ -4989,7 +5026,15 @@ export async function main(
           } finally {
             progress.stop();
           }
-          if (result.failed.length > 0) exitCode = 2;
+          if (result.failed.length > 0) {
+            exitCode = 2;
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              `${result.failed.length} issue publication(s) failed.`,
+              result,
+            );
+          }
           if ("warnings" in result && Array.isArray(result.warnings)) {
             for (const warning of result.warnings) {
               if (typeof warning !== "string") continue;
@@ -5032,6 +5077,14 @@ export async function main(
           return cloudBatch;
         } finally {
           removeSignalListeners?.();
+          if (cloudBatch && exitCode !== 0) {
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              `Cloud publication failed for ${cloudBatch.failed.length} scans, with ${cloudBatch.notAttempted.length} not attempted.`,
+              cloudBatch,
+            );
+          }
         }
       });
     },
@@ -5429,7 +5482,15 @@ export async function main(
               return { published: false, importId, preview };
             }
             const result = await prepared.publish();
-            if (result.status === "partial") exitCode = 1;
+            if (result.status === "partial") {
+              exitCode = 1;
+              recordBatchFailure(
+                format,
+                "IMPORT_FAILED",
+                "Some findings could not be published.",
+                result,
+              );
+            }
             if (humanSummary)
               renderedOutput = renderExternalPublicationSummary(result);
             else if (!structured)
@@ -5463,14 +5524,14 @@ export async function main(
               };
             }
             const message = diagnosticValue(noFindings?.summary ?? error);
-            if (fullOutput && machineFormat)
-              failedResultOutput = {
-                format,
-                code: "IMPORT_FAILED",
-                message,
-              };
             reportPublicationError(message, signal.reason);
             if (error instanceof ExternalPublicationError) {
+              recordBatchFailure(
+                format,
+                "IMPORT_FAILED",
+                message,
+                error.result,
+              );
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
               return { ...error.result, importId };
@@ -5488,12 +5549,13 @@ export async function main(
                   report: selection.report,
                 }),
             };
-            if (
-              machineFormat &&
-              (!fullOutput || selection !== undefined) &&
-              frameworkFlags.filters.length
-            )
-              unfilteredFailure = failure;
+            if (fullOutput && machineFormat && !selection)
+              failedResultOutput = {
+                format,
+                code: "IMPORT_FAILED",
+                message,
+              };
+            else recordBatchFailure(format, "IMPORT_FAILED", message, failure);
             return structured ? failure : undefined;
           } finally {
             removeSignals();
@@ -7155,7 +7217,7 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
@@ -7397,6 +7459,13 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Component scan or finding matching failed.",
+              result,
+            );
           return { ...result };
         } catch (error) {
           stopDashboard();
@@ -7474,7 +7543,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7714,6 +7783,13 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Bulk scan has failed or deferred repositories.",
+              result,
+            );
           return { ...result };
         } catch (error) {
           exitCode =
@@ -8816,8 +8892,13 @@ export async function main(
           if (!selected && publication && git) {
             // Supplied issues select the changes under the current directory,
             // including both sides of a rename, from the completed snapshot.
-            const reason = await publication.record(["."], git.base, git.head);
-            if (reason) throw new CodexSecurityError(reason);
+            const recorded = await publication.record(
+              ["."],
+              git.base,
+              git.head,
+            );
+            if (typeof recorded === "string")
+              throw new CodexSecurityError(recorded);
           }
 
           let patchRisk: PatchRiskAssessment | undefined;
@@ -8891,7 +8972,7 @@ export async function main(
           ) {
             failedResultOutput = { format, ...failure };
             if (multiPass && frameworkFlags.filters.length)
-              unfilteredFailure = patchResult;
+              failureData = patchResult;
             return patchResult;
           }
           if (jsonOutput && !fullOutput)
@@ -9527,6 +9608,17 @@ export async function main(
     if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
     }
+    if (!inspection && frameworkFlags.filters.length) {
+      if (command === "export")
+        return "--filter-output is not supported for exported artifacts.";
+      if (
+        command === "init" &&
+        frameworkFlags.filters.some((filter) =>
+          filter?.split(",").some((field) => field !== "path"),
+        )
+      )
+        return "--filter-output must select path for init.";
+    }
     if (command === "scan" && !inspection) {
       if (frameworkFlags.filters.length) {
         return "--filter-output is not supported for scan results.";
@@ -9971,7 +10063,7 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
-    unfilteredFailure === undefined &&
+    failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
@@ -10002,7 +10094,7 @@ export async function main(
           frameworkOutput = `${JSON.stringify(
             {
               ...envelope,
-              ...(unfilteredFailure && { data: unfilteredFailure }),
+              ...(failureData && { data: failureData }),
               ...failure,
             },
             null,
@@ -10032,8 +10124,8 @@ export async function main(
           jsonFormat,
         ) + "\n";
     }
-    if (jsonFormat && unfilteredFailure && !failedResultOutput)
-      response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
+    if (jsonFormat && failureData && !failedResultOutput)
+      response = Formatter.format(failureData, jsonFormat) + "\n";
     const { formats, reportFormat, transformFlag, tokenView } = frameworkFlags;
     if (reportFormat && !jsonFormat && transformFlag) {
       // The internal envelope must not turn a diagnostic into raw JSON.
@@ -11259,6 +11351,7 @@ async function prepareSavedPatchPublication(
     get hasChanges() {
       return tree !== parentTree;
     },
+    diff,
     async record(paths: string[], before: string, after: string) {
       const changes = paths.length
         ? await diff(before, after, paths)
@@ -11294,7 +11387,9 @@ async function prepareSavedPatchPublication(
       )
         return "The selected changes also replace an unreported path. Local edits were kept for review.";
       tree = next;
-      return undefined;
+      // Preserve the exact Git paths, including deletions and every leaf of
+      // a reported directory, without conflating non-UTF-8 filenames.
+      return changed;
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
@@ -11994,8 +12089,24 @@ async function runFindingPatches(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
-  const reviewed: { finding: Finding; patch: FindingPatch; tree: string }[] =
-    [];
+  type PatchBase = Awaited<ReturnType<typeof snapshotPatchState>>;
+  const reviewed: {
+    finding: Finding;
+    patch: FindingPatch;
+    base: PatchBase;
+    tree?: string;
+    paths: Set<string>;
+    overlap: boolean;
+  }[] = [];
+  async function localChanges(base: PatchBase) {
+    const { files } = await capturePatchChanges(
+      repository,
+      base,
+      dependencies,
+      ["--relative", "--no-renames"],
+    );
+    return new Set(files.map((file) => resolve(repository, file)));
+  }
   // A turn can rely on a local helper that a later turn removes. Remember
   // omitted inputs seen at the start or after any turn, even on equal trees.
   const localInputs = { present: false };
@@ -12016,8 +12127,9 @@ async function runFindingPatches(
     let workerFailure: string | undefined;
     let status: number;
     let changes: Set<string> | { before: string; after: string };
+    let base: PatchBase;
     try {
-      const base =
+      base =
         publication && !reviewed.length
           ? await snapshot()
           : await snapshotPatchState(repository, dependencies);
@@ -12047,14 +12159,7 @@ async function runFindingPatches(
       if (publication && typeof base === "string") {
         changes = { before: base, after: await snapshot() };
       } else {
-        // Compare against this turn only, including both sides of a rename.
-        const { files } = await capturePatchChanges(
-          repository,
-          base,
-          dependencies,
-          ["--relative", "--no-renames"],
-        );
-        changes = new Set(files.map((file) => resolve(repository, file)));
+        changes = await localChanges(base);
       }
     } finally {
       progress.stop();
@@ -12095,6 +12200,7 @@ async function runFindingPatches(
       }
     }
 
+    let verified = new Set<string>();
     if (patch.status === "no_change" && changed) {
       patch = failed("The patch reported no change, but files changed.");
     } else if (patch.status === "verified") {
@@ -12105,21 +12211,40 @@ async function runFindingPatches(
           "The verified patch did not identify any changed files.",
         );
       } else if (changes instanceof Set) {
-        if (
-          patch.files.some((file) => !changes.has(resolve(repository, file)))
-        ) {
+        const paths = new Set(
+          patch.files.map((file) => resolve(repository, file)),
+        );
+        if (!paths.isSubsetOf(changes)) {
           patch = failed(
             "The patch reported files that did not change for this finding.",
             patch.files,
           );
-        }
+        } else verified = paths;
       } else if (publication) {
-        const reason = await publication.record(
+        const recorded = await publication.record(
           verifiedPatchFiles(selected, [patch]),
           changes.before,
           changes.after,
         );
-        if (reason) patch = failed(reason);
+        if (typeof recorded === "string") patch = failed(recorded);
+        else verified = new Set(recorded);
+      }
+    }
+    if (reviewed.length && changed) {
+      const touched =
+        changes instanceof Set
+          ? changes
+          : await publication!.diff(changes.before, changes.after);
+      for (const earlier of reviewed) {
+        const overlap = earlier.paths.intersection(touched);
+        if (!overlap.size) continue;
+        earlier.overlap = true;
+        if (!overlap.isSubsetOf(verified))
+          invalidatePatch(
+            earlier.patch,
+            "A later patch changed a verified file without verifying the replacement.",
+            stderr,
+          );
       }
     }
     const title = safePatchText(finding.title);
@@ -12127,34 +12252,72 @@ async function runFindingPatches(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
     patches.push(patch);
-    if (!(changes instanceof Set))
-      reviewed.push({ finding, patch, tree: changes.after });
+    reviewed.push({
+      finding,
+      patch,
+      base,
+      tree: changes instanceof Set ? undefined : changes.after,
+      paths: verified,
+      overlap: false,
+    });
   }
-  if (patches.some(({ status }) => status === "failed")) return 2;
-  if (patches.some(({ status }) => status === "blocked")) return 1;
-  if (!publication?.hasChanges) return 0;
-  // A later edit or an omitted local change can invalidate a verdict
-  // even when the finding's own files have not changed.
-  const affected = localInputs.present
-    ? reviewed
-    : reviewed.filter(({ tree }) => tree !== publication.tree);
-  if (!affected.length) return 0;
+  // A second verified turn can restore an earlier file while changing others.
+  for (const { patch, base, paths, overlap } of reviewed) {
+    if (!overlap || patch.status !== "verified") continue;
+    const remaining =
+      publication && typeof base === "string"
+        ? await publication.diff(base, publication.tree)
+        : await localChanges(base);
+    if (!paths.isSubsetOf(remaining))
+      invalidatePatch(
+        patch,
+        "A verified file was restored to its pre-patch state.",
+        stderr,
+      );
+  }
+  const patchExit = patches.some(({ status }) => status === "failed")
+    ? 2
+    : patches.some(({ status }) => status === "blocked")
+      ? 1
+      : 0;
+  if (publication && !publication.hasChanges) return patchExit;
+  // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
+  const affected = reviewed.filter(({ patch, tree, overlap }) =>
+    publication && !patchExit
+      ? localInputs.present || tree !== publication.tree
+      : overlap && patch.status === "verified",
+  );
+  if (!affected.length) return patchExit;
 
-  return verifySavedPatchTree(
+  const verificationExit = await verifySavedPatchTree(
     affected,
     repository,
-    publication.tree,
+    publication?.tree,
     configuration,
     options,
     stderr,
     dependencies,
+  );
+  return verificationExit || patchExit;
+}
+
+function invalidatePatch(
+  patch: FindingPatch,
+  reason: string,
+  stderr?: Writable,
+) {
+  patch.status = "failed";
+  delete patch.verification;
+  patch.reason = reason;
+  stderr?.write(
+    `${safePatchText(patch.occurrenceId)}: ${safePatchText(reason)}\n`,
   );
 }
 
 async function verifySavedPatchTree(
   affected: { finding: Finding; patch: FindingPatch }[],
   repository: string,
-  tree: string,
+  tree: string | undefined,
   configuration: SkillConfiguration,
   options: SkillRunOptions,
   stderr: Writable,
@@ -12164,14 +12327,11 @@ async function verifySavedPatchTree(
   const removeSignals = listenForAbort(dependencies, controller);
   const { signal } = controller;
   let exit = 0;
-  function invalidate(patch: FindingPatch, reason: string) {
-    patch.status = "failed";
-    delete patch.verification;
-    patch.reason = reason;
-  }
+  const target =
+    tree === undefined ? "the final checkout" : "the tree to publish";
   try {
     stderr.write(
-      `Rechecking ${formatItemCount(affected.length, "finding")} on the tree to publish.\n`,
+      `Rechecking ${formatItemCount(affected.length, "finding")} on ${target}.\n`,
     );
     const batches = await verificationBatches(
       affected.map(({ finding }) => finding),
@@ -12207,32 +12367,33 @@ async function verifySavedPatchTree(
       }
       return results;
     }
-    const { withFinalPatch } = await import("./multi-pass/patch.js");
-    const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
-    // Leave gitlinks uninitialized as in a fresh clone. Standard patches
-    // may update them, so copying local dependency contents would be unsafe.
-    const submodules = await snapshotSubmodules(repository, "", signal);
-    const source = { repository, signal, submodules };
-    const results = await withPatchIndex(repository, dependencies, (git) =>
-      withFinalPatch(source, tree, git, dependencies.environment, verify),
-    );
+    let results: FindingVerification[];
+    if (tree === undefined) results = await verify(repository);
+    else {
+      const { withFinalPatch } = await import("./multi-pass/patch.js");
+      const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
+      // Leave gitlinks uninitialized as in a fresh clone. Standard patches
+      // may update them, so copying local dependency contents would be unsafe.
+      const submodules = await snapshotSubmodules(repository, "", signal);
+      const source = { repository, signal, submodules };
+      results = await withPatchIndex(repository, dependencies, (git) =>
+        withFinalPatch(source, tree, git, dependencies.environment, verify),
+      );
+    }
     signal.throwIfAborted();
     for (const [index, { patch }] of affected.entries()) {
       const { status, evidence } = results[index]!;
       if (status === "fixed") patch.verification = evidence;
       else {
         const reason = `Final verification (${status}): ${evidence}`;
-        invalidate(patch, reason);
-        stderr.write(
-          `${safePatchText(patch.occurrenceId)}: ${safePatchText(reason)}\n`,
-        );
+        invalidatePatch(patch, reason, stderr);
         exit = 2;
       }
     }
     return exit;
   } catch (error) {
-    const reason = `Could not verify the tree to publish. ${errorMessage(error)}`;
-    for (const { patch } of affected) invalidate(patch, reason);
+    const reason = `Could not verify ${target}. ${errorMessage(error)}`;
+    for (const { patch } of affected) invalidatePatch(patch, reason);
     stderr.write(`${safePatchText(reason)}\n`);
     return interruptedExitCode(signal) ?? (isInterruptedExit(exit) ? exit : 2);
   } finally {
@@ -13076,10 +13237,10 @@ async function runMultiPassPatches(
     notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
-      const reason = await publication.record(["."], before, after);
-      if (reason)
+      const recorded = await publication.record(["."], before, after);
+      if (typeof recorded === "string")
         throw new CodexSecurityError(
-          "Patch accepted and applied locally. " + reason,
+          "Patch accepted and applied locally. " + recorded,
         );
     }
   }

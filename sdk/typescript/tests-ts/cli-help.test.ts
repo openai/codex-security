@@ -553,13 +553,18 @@ describe("CLI help", () => {
     expect(await readdir(temp.path)).toEqual([]);
   });
 
-  test("the equals form keeps a dash-leading filter value literal", async () => {
+  test("init treats --filter-output=-h as a literal invalid field before writing", async () => {
     await using temp = await scopedTemporaryDirectory("cli-explicit-filter-");
-    await expectCliExit(
-      0,
+    const deps = dependencies({ currentDirectory: temp.path });
+    const { stderr } = await expectCliExit(
+      2,
       ["--filter-output=-h", "init", "new.yaml"],
-      dependencies({ currentDirectory: temp.path }),
+      deps,
     );
+    expect(stderr).toContain("--filter-output must select path for init.");
+    expect(await readdir(temp.path)).toEqual([]);
+
+    await expectCliExit(0, ["--filter-output=path", "init", "new.yaml"], deps);
     expect(await readdir(temp.path)).toEqual(["new.yaml"]);
   });
 

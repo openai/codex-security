@@ -880,11 +880,31 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(terminal.stderr.text()).toContain("Showing 5 of 500 exclusions");
   expect(terminal.stderr.text()).not.toContain("Excluded item 6:");
   expect(terminal.stderr.text()).not.toContain("\x1b");
+  for (const full of [false, true]) {
+    const filtered = await runJson(
+      [
+        ...f.command,
+        "--dry-run",
+        "--filter-output=read",
+        ...(full ? ["--full-output"] : []),
+      ],
+      f.cliDeps,
+      2,
+    );
+    if (full)
+      expect(filtered).toMatchObject({ ok: false, error: output.error });
+    expect(full ? filtered.data : filtered).toEqual({
+      status: "failed",
+      error: output.error.message,
+      read: 500,
+      ready: 0,
+    });
+  }
   const flags = [
     ...f.command.slice(0, -1),
     "jsonl",
     "--full-output",
-    "--filter-output=findings",
+    "--filter-output=excluded",
   ];
   const failure = await runJson(flags, f.cliDeps, 2);
   expect(failure.data.excluded).toEqual(output.data.excluded);
@@ -4551,6 +4571,18 @@ test("Cloud row failures produce partial results with or without local exclusion
   });
   await writeFile(f.file, JSON.stringify([row]));
   expect(await submit()).toMatchObject({ ...expected, excluded: [] });
+  const filtered = await runJson(
+    [...f.command, "--yes", "--filter-output=counts"],
+    f.cliDeps,
+    1,
+  );
+  expect(filtered).toMatchObject({
+    status: "partial",
+    counts: { error: 1 },
+    verified: 0,
+  });
+  expect(filtered).not.toHaveProperty("receipts");
+  expect(filtered).not.toHaveProperty("cloudApiUrl");
 });
 
 test("a restarted CLI resumes at the rate-limited batch and submits the remaining tail", async () => {

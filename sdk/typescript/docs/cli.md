@@ -1019,6 +1019,13 @@ retains its error code and message. If the failure carries result data,
 For invalid `scan` arguments, stderr still explains the error in full even
 when you request only a token count or a short excerpt.
 
+When `bulk-scan`, `scan-components` or publication fails, filtered JSON and
+JSONL retain the available status and totals alongside selected fields.
+With `--full-output`, check `ok` and `error` before using `data`.
+Exported artifacts do not support `--filter-output`. For `init` the only
+selectable field is `path`.
+The Linear preview fields `issues` and `dryRun` require `--dry-run`.
+
 Always check the exit code before using scan results in automation. If the
 target changes during a scan, the command exits with code 2 because the results
 no longer represent the current checkout. When sealed results are available,
@@ -1262,12 +1269,15 @@ can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
 Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
-`occurrenceId` in JSON) must be unique within the file.
+`occurrenceId` in JSON) must be unique within the file. JSON keys must also
+be unique within each object, including escaped spellings of the same key.
 
 Import creates a completed scan in local history and retains the file under
 `artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
-The original IDs remain in `extensions.import`. Referenced writeup paths are
-metadata only.
+The original IDs remain in `extensions.import`. SARIF exports include the
+original JSON rule ID in each result's `properties.sourceRuleId`. The stored
+rule ID and fingerprints stay unchanged. CSV has no source rule ID.
+Referenced writeup paths are metadata only.
 
 Import runs no security analysis and needs no model calls or authentication.
 `--dry-run` validates without saving. `--output-dir` and `--archive-existing`
@@ -2284,6 +2294,7 @@ Bulk checkout, scan, and recovery processes select host tools outside every loca
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
 worktrees, tool selection excludes the worktree and its shared Git storage.
+This includes the destinations of linked `objects` and `refs` directories.
 Inventory uses an external ripgrep executable or the copy shipped with the
 selected Codex installation.
 
@@ -2927,7 +2938,15 @@ Each finding becomes an issue with severity, source, evidence, and remediation.
 Choose a destination authorized to receive that content. Local history records
 successful issue IDs separately from sealed artifacts. The CLI and the plugin's
 finding-tracking workflow share these records when using the same Codex Security
-state directory. Accepted writes remain recorded even if a later issue read fails.
+state directory. For direct API publication the CLI saves the acknowledged
+issue ID before fetching the issue key and URL. If that lookup fails, retry
+with the API key and `--skip-existing` in the same state directory. For that
+scan, occurrence, team and project, the CLI resumes the lookup. The issue
+remains pending until the returned identity is verified and saved in history.
+Both `publish check` and `--skip-existing --dry-run` count it as pending even
+if an older issue for that finding was successfully recorded.
+If Linear confirmed a create without a usable ID, reconcile the finding in
+Linear before removing the pending record named in the diagnostic.
 
 When the connected app provides an issue key only through the publication
 handoff, the CLI warns you to verify the key in Linear. The publisher keeps
@@ -2936,14 +2955,16 @@ creating duplicate issues. The warning also appears in partial receipts
 and when the CLI skips one of those keys on a later attempt. Older history
 does not distinguish handoff-only keys.
 
-By default, publishing the same scan again creates new issues. With
-`--skip-existing`, the CLI skips occurrences with a recorded success for the
+By default, publishing a fully recorded scan again creates new issues.
+Pending acknowledgments always resume verification. With `--skip-existing`,
+the CLI also skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
-The CLI checks local history only. After an interrupted or concurrent run,
-check Linear for an existing issue before retrying. If the publisher reports
-a replaced or missing handoff, review the recovery file at the path in the
-diagnostic alongside the connector events. Verified issues may already be
-recorded even when publication returns an indeterminate outcome.
+The CLI checks local history only. Two concurrent publishers can create
+duplicate issues before either receives an acknowledgment. After an interrupted
+or concurrent run, check Linear for an existing issue before retrying. If the
+publisher reports a replaced or missing handoff, review the recovery file at
+the path in the diagnostic alongside the connector events. Verified issues may
+already be recorded even when publication returns an indeterminate outcome.
 
 If the CLI and plugin share a database from an older installation, upgrade
 both together. The shared history preserves existing Linear receipts, but
@@ -4018,6 +4039,11 @@ or publication. For local patches, every file listed in a verified result must
 have changed during that finding's patch turn. A mismatch also exits with code 2
 and leaves the finding unresolved. Inspect the local edits before retrying.
 
+When a later patch edits the same file, the CLI rechecks the earlier finding
+against the final checkout. Restoring the original content, failing to report
+an overlapping edit, or failing the final check leaves the earlier finding
+unresolved and prevents publication.
+
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
@@ -4315,12 +4341,18 @@ A temporary installation such as an `npx` cache may be removed.
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
 settings on that server entry before replacing it. Codex and Amp settings
-files must be valid UTF-8. For Codex, an unchanged
+files must be valid UTF-8. JSON settings must have unique keys in each object.
+For project registration in Claude Code or Copilot CLI, put existing servers
+under `mcpServers` before running the command. For Codex, an unchanged
 launcher leaves the file untouched. A new launcher keeps enablement, tool
 preferences, and timeouts. Reapply any environment or HTTP settings the new
-launcher needs. Writing the updated TOML can remove comments and reformat
-the file. Project configurations with absolute paths are specific to the
-machine where you created them.
+launcher needs. Registration preserves unrelated entries and comments when
+editing Codex TOML or an existing JSONC server map. If the Codex server
+is inside a TOML layout that cannot be edited safely, move it to its own
+`[mcp_servers.codex-security]` table and retry.
+
+Project configurations with absolute paths are specific to the machine
+where you created them.
 
 To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
