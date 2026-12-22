@@ -1,4 +1,5 @@
 import { workflowBashCommand, writeSource } from "./support/shell.js";
+import { runCliInstallation } from "./support/workflow-script.js";
 import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { spawnSync } from "node:child_process";
@@ -42,7 +43,8 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
   const result = pin("1.2.3");
   expect(result.status, result.stderr).toBe(0);
   expect(readFileSync(env, "utf8").trim()).toBe("CODEX_SECURITY_VERSION=1.2.3");
-  const version = expression(workflow.jobs["target"]!.outputs!["version"]!, {
+  const target = workflow.jobs["target"]!;
+  const version = expression(target.outputs!["version"]!, {
     steps: { pin: result },
   });
   expect(
@@ -50,6 +52,13 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
       needs: { target: { outputs: { version } } },
     }),
   ).toBe("1.2.3");
+  const populate = target.steps!.find(
+    (step) => step.name === "Populate CLI package download cache",
+  )!;
+  const install = steps.find((step) => step.id === "install")!;
+  expect(install.run).toBe(populate.run);
+  const installed = runCliInstallation(directory, install.run!, false);
+  expect(installed.status, installed.stderr).toBe(0);
   expect(pin("latest").status).not.toBe(0);
 });
 
