@@ -54,8 +54,11 @@ export async function collectScanUsage(
   // Live usage includes later validation. For a retry, bound rollout events
   // by the saved end time except for the identified completion turn.
   let ended = timestamp(completedAt) ?? observed;
+  const runtime = usageReceipts(state, scan, started, ended);
   const { sessionLinks } = request;
-  const runtime = usageReceipts(state, scan, started, ended, { sessionLinks });
+  if (sessionLinks)
+    for (const id of [...runtime.sessionIds, ...runtime.workerIds])
+      sessionLinks.set(id, null);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
     scan.roots.add(id);

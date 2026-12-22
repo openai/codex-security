@@ -525,34 +525,30 @@ const counts = (total: number) => ({
   total_tokens: total,
 });
 
-async function sessionReceipts(
+async function terminalReceipts(
   state: string,
   scanId: string,
-  startedAt: string,
-  observedAt = startedAt,
+  at = new Date().toISOString(),
 ) {
-  const receipts = join(state, "codex-home", "worker-usage", scanId);
-  await mkdir(receipts, { recursive: true });
-  function receipt(
-    kind: string,
+  const directory = join(state, "codex-home", "worker-usage", scanId);
+  await mkdir(directory, { recursive: true });
+  const receipt = (
     threadId: string,
-    total: number | null,
-    attempt = 1,
-  ) {
-    const attemptId =
-      (["discovery", "compare", "dedup"].includes(kind)
-        ? "worker-"
-        : "session-") + attempt;
-    return writeReceipt(receipts, total === null ? null : counts(total), {
+    fields: Parameters<typeof writeReceipt>[2] = {},
+    total?: number,
+  ) =>
+    writeReceipt(directory, total === undefined ? null : counts(total), {
       scanId,
-      kind,
-      attemptId,
+      kind: "validation",
+      attemptId: ["compare", "discovery"].includes(fields.kind ?? "")
+        ? threadId
+        : "session-" + threadId,
       threadId,
-      startedAt,
-      observedAt,
+      startedAt: at,
+      observedAt: at,
+      ...fields,
     });
-  }
-  return { directory: receipts, receipt };
+  return { directory, receipt };
 }
 
 async function sessionUsage(
@@ -574,7 +570,8 @@ async function sessionUsage(
     VALUES (?, 'w', ?, 'complete','reporting','/synthetic','r','.',?,?,'t','t','scan-parent','{}',?)
   `,
   ).run(id, mode, join(state, "scan"), begin, end);
-  const { receipt } = await sessionReceipts(state, id, begin, end);
+  const receipts = join(state, "codex-home", "worker-usage", id);
+  await mkdir(receipts, { recursive: true });
   const index = join(state, "state_10.sqlite");
   const collect = () =>
     collectScanUsage(
@@ -584,6 +581,18 @@ async function sessionUsage(
       { CODEX_STATE_DB: index },
       BigInt(Date.parse(end)) * 1000n,
     );
+  function receipt(
+    kind: string,
+    threadId: string,
+    total: number | null,
+    attempt = 1,
+  ) {
+    return writeReceipt(receipts, total === null ? null : counts(total), {
+      kind,
+      threadId,
+      attemptId: "session-" + attempt,
+    });
+  }
   return { db, state, index, collect, receipt };
 }
 
@@ -671,16 +680,14 @@ test("terminal history retains registered and verified descendants after cleanup
   await rollout("worker", 5, { parent: "owner" });
   await rollout("verifier", 3, { parent: "worker" });
   await rollout("unregistered", 5);
-  const { directory, receipt } = await sessionReceipts(state, scanId, at);
-  await receipt("validation", "validator", null);
-  const stale = await sessionReceipts(state, scanId, "2020-01-01T00:00:00Z");
-  await stale.receipt("validation", "earlier-scan", null, 2);
-  const foreign = await sessionReceipts(state, "other-scan", at);
-  await foreign.receipt("validation", "foreign", null, 3);
-  await rename(
-    join(foreign.directory, "session-3.json"),
-    join(directory, "session-3.json"),
-  );
+  const { directory, receipt } = await terminalReceipts(state, scanId, at);
+  await receipt("validator");
+  await receipt("earlier-scan", {
+    startedAt: "2020-01-01T00:00:00Z",
+  });
+  await receipt("foreign", {
+    scanId: "other-scan",
+  });
   await command("read-scan-usage", {
     ...owner,
     validationThreadId: "unregistered",
@@ -737,8 +744,8 @@ test("a coordinator failure saves worker descendants but excludes other Desktop 
       message: "interrupted",
       deepStatus: "interrupted",
     });
-  const { directory, receipt } = await sessionReceipts(state, scanId, at);
-  await receipt("compare", "comparison", 5);
+  const { directory, receipt } = await terminalReceipts(state, scanId, at);
+  await receipt("comparison", { kind: "compare" }, 5);
   const saved = async () =>
     (await command("get-scan", { scanId })).scan.rolloutSessions;
   const initial = [
@@ -750,11 +757,11 @@ test("a coordinator failure saves worker descendants but excludes other Desktop 
     { threadId: "verifier", parentThreadId: "worker" },
   ];
   await fail();
-  await unlink(join(directory, "worker-1.json"));
+  await unlink(join(directory, "comparison.json"));
   assert.deepEqual(await saved(), initial);
   // Replaying the stop preserves expired links and adds late receipts.
   await unlink(join(state, "verifier.jsonl"));
-  await receipt("discovery", "worker-retry", null, 2);
+  await receipt("worker-retry", { kind: "discovery" });
   await fail();
   await rm(directory, { recursive: true });
   assert.deepEqual(await saved(), [
@@ -780,12 +787,8 @@ test("an unavailable session index cannot roll back scan completion", async (t) 
 
 test("saved Deep worker receipts never become validator roots on retry", async (t) => {
   const { scanId, state, command } = await createDeepScan(t);
-  const { directory, receipt } = await sessionReceipts(
-    state,
-    scanId,
-    new Date().toISOString(),
-  );
-  await receipt("discovery", "worker", 5);
+  const { directory, receipt } = await terminalReceipts(state, scanId);
+  await receipt("worker", { kind: "discovery" }, 5);
   const stop = () => command("cancel-scan", { scanId, threadId: "owner" });
   await stop();
   await stop();

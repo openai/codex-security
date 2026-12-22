@@ -4,7 +4,6 @@ import { basename, join } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { readReceipt, rolloutPath } from "./rollout-files";
-import type { SessionLinks } from "./scan-thread";
 import { compareTokenQuality } from "./usage-merge";
 import { usageCounts } from "./rollout-snapshots";
 import {
@@ -28,16 +27,14 @@ export function usageReceipts(
   scan: { id: string; mode: string; warnings: Set<string> },
   begin: bigint,
   end: bigint,
-  {
-    sessionsOnly,
-    sessionLinks,
-  }: { sessionsOnly?: boolean; sessionLinks?: SessionLinks } = {},
+  sessionsOnly = false,
 ) {
   const receipts = new Map<string, Receipt>();
   const missing = new Set<string>();
   const scope = new Set<string>();
   const sessionIds = new Set<string>();
-  const result = { receipts, missing, scope, sessionIds };
+  const workerIds = new Set<string>();
+  const result = { receipts, missing, scope, sessionIds, workerIds };
   if (basename(scan.id) !== scan.id || scan.id === "." || scan.id === "..")
     throw new Error("Invalid scan identifier for worker usage receipts.");
   const directory = join(state, "codex-home", "worker-usage", scan.id);
@@ -103,9 +100,8 @@ export function usageReceipts(
         missing.add(`worker-attempt:${attempt}`);
         continue;
       }
-      if (session) sessionIds.add(id);
+      (session ? sessionIds : workerIds).add(id);
       if (sessionsOnly) continue;
-      sessionLinks?.set(id, null);
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
         if (!session) missing.add(`thread:${id}`);

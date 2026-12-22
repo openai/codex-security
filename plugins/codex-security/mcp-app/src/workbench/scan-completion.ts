@@ -157,7 +157,6 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
-  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -177,6 +176,7 @@ async function measuredCost(
   const threadId = completed
     ? String(completion?.threadId ?? "")
     : (req.threadId ?? "");
+  const sessionLinks: SessionLinks = new Map();
   const measured = await collectScanUsage(
     db,
     state,
@@ -200,7 +200,7 @@ async function measuredCost(
       ].sort();
     }
   }
-  return encodeScanCost(fields);
+  return { cost: encodeScanCost(fields), sessionLinks };
 }
 
 export async function completeLocked(
@@ -257,7 +257,7 @@ export async function completeLocked(
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
-  const sessionLinks: SessionLinks = new Map();
+  let sessionLinks: SessionLinks | undefined;
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
@@ -423,15 +423,9 @@ export async function completeLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    cost = await measuredCost(
-      db,
-      state,
-      scan,
-      req,
-      receipt,
-      time,
-      sessionLinks,
-    );
+    const measured = await measuredCost(db, state, scan, req, receipt, time);
+    cost = measured.cost;
+    sessionLinks = measured.sessionLinks;
   }
   const current = () => {
     authorize(db, req);
