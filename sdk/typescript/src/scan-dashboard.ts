@@ -190,6 +190,7 @@ export class ScanDashboard {
     source: "all" | "main" | number;
     count: number;
     lines: DashboardActivityLine[];
+    rowStarts: number[];
     summaries: Map<string, Set<string>>;
   } | null = null;
   #stage = "Preparing scan";
@@ -722,6 +723,23 @@ export class ScanDashboard {
     const index = this.#details.findLastIndex(
       (event) => event.recordedAt <= entry.recordedAt,
     );
+    const before = this.#detailsCache;
+    const offset = this.#scrollOffset;
+    // For an out-of-order event, anchor the first visible row to its event.
+    let anchor = -1;
+    if (previousRows !== undefined && index + 1 < this.#details.length) {
+      const { footer, details } = this.#usageLayout();
+      const anchorRow = Math.max(
+        0,
+        previousRows +
+          details.length -
+          this.#activityRows(footer.length) -
+          offset,
+      );
+      if (anchorRow < previousRows)
+        anchor =
+          before?.rowStarts.findLastIndex((start) => start <= anchorRow) ?? -1;
+    }
     this.#details.splice(index + 1, 0, entry);
     if (index + 1 < (this.#detailsCache?.count ?? 0)) {
       this.#detailsCache = null;
@@ -729,8 +747,23 @@ export class ScanDashboard {
     if (previousRows !== undefined) {
       const change = detailRows() - previousRows;
       // Formatting an event can switch the view or return it to live.
-      if (this.#view === "details" && this.#scrollOffset !== 0)
-        this.#scrollOffset += Math.max(0, change);
+      if (this.#view === "details" && this.#scrollOffset !== 0) {
+        const after = this.#detailsCache;
+        const oldStart = before?.rowStarts[anchor];
+        const newStart = after?.rowStarts[anchor + (index < anchor ? 1 : 0)];
+        if (
+          oldStart !== undefined &&
+          newStart !== undefined &&
+          before?.width === after?.width &&
+          before?.source === after?.source &&
+          offset === this.#scrollOffset
+        ) {
+          const rowsBefore = newStart - oldStart;
+          this.#scrollOffset = Math.max(0, offset + change - rowsBefore);
+        } else {
+          this.#scrollOffset += Math.max(0, change);
+        }
+      }
     }
     if (this.#view === "details") this.#scheduleRefresh();
   }
@@ -1194,10 +1227,12 @@ export class ScanDashboard {
           source: this.#source,
           count: 0,
           lines: [],
+          rowStarts: [],
           summaries: new Map(),
         };
       }
       while (cache.count < this.#details.length) {
+        cache.rowStarts[cache.count] = cache.lines.length;
         const { threadId, worker, event, recordedAt } =
           this.#details[cache.count++]!;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {

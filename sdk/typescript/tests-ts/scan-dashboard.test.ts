@@ -1744,3 +1744,42 @@ test.each(["complete", "partial", "missing"] as const)(
     expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
   },
 );
+
+test("a late earlier worker event does not move the scrolled Details viewport", () => {
+  using t = terminal({}, 100, 10);
+  const event = (second: number, label: string, worker = 1) =>
+    t.dashboard.recordDetails({
+      threadId: String(worker),
+      parentThreadId: null,
+      worker,
+      event: {
+        type: "response_item",
+        payload: { type: "function_call_output", output: label },
+        timestamp: new Date(STARTED_AT + second * 1_000).toISOString(),
+      },
+    });
+  for (let i = 0; i < 12; i++) event(i * 2, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  const visible = () => t.frame().match(/row \d+/gu);
+  const before = visible();
+  expect(before).toContain("row 6");
+  // A worker's older output arrives after the user has scrolled back.
+  event(1, "late earlier worker output\nsecond line", 2);
+  expect(visible()).toEqual(before);
+  // An out-of-order event below the viewport also keeps the same anchor.
+  event(19, "late later worker output", 2);
+  expect(visible()).toEqual(before);
+  // So does a normal append at the end.
+  event(23, "late newest worker output", 2);
+  expect(visible()).toEqual(before);
+  t.send("\u001B[F");
+  expect(t.frame()).toContain("late newest worker output");
+  t.send("1");
+  t.dashboard.scroll(3);
+  const filtered = visible();
+  event(3, "hidden worker output", 2);
+  expect(visible()).toEqual(filtered);
+  event(5, "visible worker output", 1);
+  expect(visible()).toEqual(filtered);
+});
