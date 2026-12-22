@@ -80,7 +80,6 @@ export function createInvestigationWorkspace(options: {
     let seeding = true;
     const g = await openInvestigationGraph(options, true, {
       productionDiscovery: false,
-      fullTraceReply: true,
       // Rebuild immutable inputs once, before replaying any journal entries.
       journal: (apply, entry) =>
         seeding && entry !== undefined ? apply(entry) : changes(apply, entry),

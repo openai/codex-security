@@ -60,7 +60,6 @@ export interface InvestigationHelpers {
     catalog: boolean,
     options: {
       productionDiscovery: boolean;
-      fullTraceReply: boolean;
       traceScopeChanged?: (
         paths: string[],
         signal?: AbortSignal,
@@ -481,7 +480,6 @@ export function createInvestigationSession(options: {
   function openGraph() {
     return (graph ??= openInvestigationGraph(options, options.evidenceSources, {
       productionDiscovery: options.productionDiscovery,
-      fullTraceReply: true,
       excludedSourcePaths: options.excludedSourcePaths,
     }));
   }
