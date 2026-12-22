@@ -1019,6 +1019,13 @@ retains its error code and message. If the failure carries result data,
 For invalid `scan` arguments, stderr still explains the error in full even
 when you request only a token count or a short excerpt.
 
+When `bulk-scan`, `scan-components` or publication fails, filtered JSON and
+JSONL retain the available status and totals alongside selected fields.
+With `--full-output`, check `ok` and `error` before using `data`.
+Exported artifacts do not support `--filter-output`. For `init` the only
+selectable field is `path`.
+The Linear preview fields `issues` and `dryRun` require `--dry-run`.
+
 Always check the exit code before using scan results in automation. If the
 target changes during a scan, the command exits with code 2 because the results
 no longer represent the current checkout. When sealed results are available,

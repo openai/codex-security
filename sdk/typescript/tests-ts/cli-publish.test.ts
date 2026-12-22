@@ -44,6 +44,23 @@ const publicationDirectory = useTestDirectory(
   false,
 );
 
+test.each(["issues[0,1].title", "scanId,.dryRun"])(
+  "rejects preview-only filter %s before publishing to Linear",
+  async (filter) => {
+    const cli = createCliTest(main);
+    const deps = dependencies();
+    deps.publishScan = mock(rejecting("must not publish"));
+    expect(
+      await cli.runCli(
+        linearPublishArgs("--json", "--filter-output=" + filter),
+        deps,
+      ),
+    ).toBe(2);
+    expect(cli.stderr.text()).toContain("--dry-run");
+    expect(deps.publishScan).not.toHaveBeenCalled();
+  },
+);
+
 const CUSTOM_DESTINATION = [
   "--to",
   "custom",
@@ -259,6 +276,28 @@ function publicationResult(
     },
   };
 }
+
+test("retains failed issue totals with a scalar output filter", async () => {
+  const { runCli, stdout } = createCliTest(main);
+  const deps = dependencies();
+  deps.publishScan = async () =>
+    publicationResult([
+      { findingId: "second", error: "Issue creation failed" },
+    ]);
+  expect(
+    await runCli(
+      linearPublishArgs("--json", "--full-output", "--filter-output=scanId"),
+      deps,
+    ),
+  ).toBe(2);
+  const envelope = JSON.parse(stdout.text());
+  expect(envelope).toMatchObject({
+    ok: false,
+    data: { scanId: "scan-123", counts: { created: 1, failed: 1 } },
+    error: { code: "PUBLICATION_FAILED" },
+  });
+  expect(envelope.data).not.toHaveProperty("created");
+});
 
 describe("optional publication diagnostics", () => {
   test.each([
