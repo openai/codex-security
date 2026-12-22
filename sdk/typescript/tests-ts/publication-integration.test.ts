@@ -17,7 +17,7 @@ import { nodeCommand } from "./support/shell.js";
 import { Database } from "bun:sqlite";
 import { appendFile, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { prepareScanPublication } from "../src/publication.js";
 import { recordPublishedIssues } from "../src/publication-store.js";
@@ -234,9 +234,15 @@ describe("database-backed Linear publication integration", () => {
     await track("record", [{ ...issue, operation: "create", readback }]);
 
     const titles: string[] = [];
+    const updates: PublishScanProgress[] = [];
     const published = await publishScanInternal(
       scanDirectory,
-      { ...OPTIONS, linearApiKey: key, skipExisting: true },
+      {
+        ...OPTIONS,
+        linearApiKey: key,
+        skipExisting: true,
+        onProgress: (event) => updates.push(event),
+      },
       {
         environment,
         linearClient: directClient((input) => {
@@ -254,6 +260,26 @@ describe("database-backed Linear publication integration", () => {
     expect(titles).toEqual([expect.stringContaining(second!.title)]);
     expect(published.skipped).toEqual([issue]);
     expect(published.created).toEqual([expected]);
+    expect(published.telemetry).toMatchObject({
+      destination: "linear",
+      outcome: "completed",
+      attempted: true,
+      counts: {
+        selected: 2,
+        submitted: 1,
+        reused: 1,
+        created: 1,
+        acknowledged: 1,
+        failed: 0,
+      },
+    });
+    expect(updates[0]).toEqual({ type: "started", scanId: SCAN_ID, total: 1 });
+    expect(updates.at(-1)).toEqual({
+      type: "completed",
+      created: 1,
+      failed: 0,
+      total: 1,
+    });
     expect((await track("inspect"))["receipts"]).toEqual([
       { ...issue, scanId: SCAN_ID, operation: "create", readback },
       { ...expected, scanId: SCAN_ID, operation: "create" },
@@ -610,13 +636,38 @@ describe("database-backed Linear publication integration", () => {
     expect(await Bun.file(receiptPath(completed)).exists()).toBe(false);
     completed.environment["CODEX_SECURITY_LINEAR_PROJECT"] =
       "  project-example  ";
+    const unexpected = mock(throwing("Nothing needs publication."));
     const retry = connectedCli(completed, {
-      runCodex: throwing("Unexpected retry"),
+      preparePublicationStore: unexpected,
+      resolveCodex: unexpected,
+      linearClient: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
     expect(await retry.run("--skip-existing")).toBe(0);
-    expect(JSON.parse(retry.stdout.text()).warnings).toEqual([
-      expect.stringContaining("SEC-801"),
-    ]);
+    expect(unexpected).not.toHaveBeenCalled();
+    const skipped = JSON.parse(retry.stdout.text()) as PublishScanResult;
+    expect(skipped.warnings).toEqual([expect.stringContaining("SEC-801")]);
+    expect(skipped.created).toEqual([]);
+    expect(skipped.skipped).toEqual(result.created);
+    expect(skipped.counts).toEqual({
+      findings: 1,
+      created: 0,
+      failed: 0,
+      skipped: 1,
+    });
+    expect(skipped.telemetry).toMatchObject({
+      outcome: "completed",
+      attempted: false,
+      counts: {
+        selected: 1,
+        submitted: 0,
+        reused: 1,
+        created: 0,
+        acknowledged: 0,
+        failed: 0,
+      },
+    });
     expect(calls).toBe(1);
   });
 

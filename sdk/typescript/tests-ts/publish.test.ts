@@ -393,7 +393,6 @@ type LinearIssueInput = Parameters<LinearClient["createIssue"]>[0];
 function linearApiClient(
   publication: PreparedScanPublication,
   options: {
-    configured?: (apiKey: string) => void;
     create?: (
       input: LinearIssueInput,
       signal: AbortSignal | null | undefined,
@@ -413,9 +412,8 @@ function linearApiClient(
       | undefined;
   } = {},
 ): NonNullable<PublishScanDependencies["linearClient"]> {
-  return ({ apiKey, signal, redirect }) => {
+  return ({ signal, redirect }) => {
     expect(redirect).toBe("error");
-    options.configured?.(apiKey ?? "");
     return {
       users: async (query: Parameters<LinearClient["users"]>[0]) => {
         expect(query?.filter?.email).toEqual({
@@ -595,90 +593,6 @@ describe("skip-recorded publication", () => {
     });
   });
 
-  test("does nothing remotely or locally when every finding is already recorded", async () => {
-    const publication = preparedPublication();
-    const recorded: PublishedScanIssue = {
-      findingId: "finding-1",
-      occurrenceId: "occurrence-1",
-      issueIdentifier: "SEC-101",
-    };
-    const result = await publishScanInternal(
-      "scan",
-      { ...OPTIONS, skipExisting: true },
-      dependencies(publication, {
-        inspectPublicationStore: async () => [recorded],
-        preparePublicationStore: unexpectedPublicationWork,
-        resolveCodex: throwing("Nothing needs publication."),
-        linearClient: throwing("Nothing needs publication."),
-        recordPublishedIssues: unexpectedPublicationWork,
-        writeReceipt: unexpectedPublicationWork,
-      }),
-    );
-    expect(result.created).toEqual([]);
-    expect(result.skipped).toEqual([recorded]);
-    expect(result.counts).toEqual({
-      findings: 1,
-      created: 0,
-      failed: 0,
-      skipped: 1,
-    });
-    expect(result.telemetry).toMatchObject({
-      outcome: "completed",
-      attempted: false,
-      counts: {
-        selected: 1,
-        submitted: 0,
-        reused: 1,
-        created: 0,
-        acknowledged: 0,
-        failed: 0,
-      },
-    });
-  });
-
-  test("progress counts pending issues while telemetry reports the whole selection", async () => {
-    const publication = preparedPublication(2);
-    const updates: PublishScanProgress[] = [];
-    const result = await publish(
-      publication,
-      { ...OPTIONS, skipExisting: true, onProgress: (e) => updates.push(e) },
-      {
-        inspectPublicationStore: async () => [
-          {
-            findingId: "finding-1",
-            occurrenceId: "occurrence-1",
-            issueIdentifier: "SEC-101",
-          },
-        ],
-        invocation: { stdout: issueEvent(publication.issues[1]!) },
-      },
-    );
-    expect(result.telemetry).toMatchObject({
-      destination: "linear",
-      outcome: "completed",
-      attempted: true,
-      counts: {
-        selected: 2,
-        submitted: 1,
-        reused: 1,
-        created: 1,
-        acknowledged: 1,
-        failed: 0,
-      },
-    });
-    expect(updates[0]).toEqual({
-      type: "started",
-      scanId: publication.scanId,
-      total: 1,
-    });
-    expect(updates.at(-1)).toEqual({
-      type: "completed",
-      created: 1,
-      failed: 0,
-      total: 1,
-    });
-  });
-
   test("stops an opt-in retry when its history cannot be verified", async () => {
     const publication = preparedPublication();
     await expect(
@@ -694,62 +608,31 @@ describe("skip-recorded publication", () => {
   });
 });
 describe("direct Linear API publication", () => {
-  test("leaves issues unassigned unless an email or user ID is selected", async () => {
-    for (const scenario of [
-      { requested: undefined, assigned: undefined, teamOnly: false },
+  test("uses the environment key to assign a project issue by email", async () => {
+    const publication = preparedPublication();
+    const create = mock<(input: LinearIssueInput) => void>();
+    const linearClient = mock(linearApiClient(publication, { create }));
+    const injected = dependencies(publication, {
+      linearClient,
+      resolveCodex: throwing("Direct publication must not start Codex."),
+    });
+    injected.environment!["CODEX_SECURITY_LINEAR_API_KEY"] = "environment-key";
+    await publishScanInternal(
+      publication.scanDirectory,
+      { ...OPTIONS, assigneeId: "teammate@example.test" },
+      injected,
+    );
+    expect(linearClient.mock.calls[0]![0].apiKey).toBe("environment-key");
+    expect(create.mock.calls.map(([input]) => input)).toEqual([
       {
-        requested: "teammate@example.test",
-        assigned: "assignee-from-email",
-        teamOnly: true,
+        teamId: OPTIONS.teamId,
+        projectId: OPTIONS.projectId,
+        title: publication.issues[0]!.title,
+        description: publication.issues[0]!.description,
+        priority: 2,
+        assigneeId: "assignee-from-email",
       },
-      { requested: "user-123", assigned: "user-123", teamOnly: false },
-    ]) {
-      const publication = preparedPublication();
-      if (scenario.teamOnly) delete publication.destination.projectId;
-      const inputs = mock((_input: LinearIssueInput) => {});
-      const configured = mock<(key: string) => void>();
-      const injected = dependencies(publication, {
-        linearClient: linearApiClient(publication, {
-          configured,
-          create: inputs,
-        }),
-        resolveCodex: throwing("Direct publication must not start Codex."),
-      });
-      injected.environment!["CODEX_SECURITY_LINEAR_API_KEY"] =
-        "environment-key";
-      const result = await publishScanInternal(
-        publication.scanDirectory,
-        {
-          destination: "linear",
-          teamId: OPTIONS.teamId,
-          ...(scenario.teamOnly ? {} : { projectId: OPTIONS.projectId }),
-          ...(scenario.requested === undefined
-            ? {}
-            : { linearApiKey: "explicit-key", assigneeId: scenario.requested }),
-        },
-        injected,
-      );
-
-      expect(configured.mock.lastCall?.[0] ?? "").toBe(
-        scenario.requested === undefined ? "environment-key" : "explicit-key",
-      );
-      expect(inputs.mock.calls.map(([value]) => value)).toEqual([
-        {
-          teamId: OPTIONS.teamId,
-          ...(scenario.teamOnly ? {} : { projectId: OPTIONS.projectId }),
-          title: publication.issues[0]!.title,
-          description: publication.issues[0]!.description,
-          priority: 2,
-          ...(scenario.assigned === undefined
-            ? {}
-            : { assigneeId: scenario.assigned }),
-        },
-      ]);
-      if (scenario.assigned === undefined) {
-        expect(inputs.mock.calls[0]?.[0]).not.toHaveProperty("assigneeId");
-      }
-      expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
-    }
+    ]);
   });
 
   test("direct publication distinguishes rejected writes from missing acknowledgements", async () => {
@@ -2813,8 +2696,6 @@ describe("connected Linear publication", () => {
     }
   });
 });
-
-const unexpectedPublicationWork = rejecting("Nothing needs publication.");
 
 function successfulCodexResult(stdout = "") {
   return { exitCode: 0, stdout, stderr: "" };

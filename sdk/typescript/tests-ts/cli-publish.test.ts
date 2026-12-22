@@ -777,7 +777,13 @@ describe("publish scan", () => {
     deps.publishScan = async (_, options) => {
       if (options.dryRun) {
         expect(options.onProgress).toBeUndefined();
-        return { ...publicationResult(), dryRun: true, issues: [] };
+        const issue = {
+          findingId: "finding-1",
+          occurrenceId: "occurrence-1",
+          title: "before\u009d0;test\u009cafter",
+          description: "Preview",
+        };
+        return { ...publicationResult(), dryRun: true, issues: [issue] };
       }
       return publicationResult();
     };
@@ -789,8 +795,10 @@ describe("publish scan", () => {
       const stdout = captureCli(main, "stdout");
       expect(await stdout.run(linearPublishArgs(...args), deps)).toBe(0);
       expect(stdout.text()).toContain("scanId: scan-123");
-      if (args[0] === "--dry-run")
+      if (args[0] === "--dry-run") {
         expect(stdout.text()).toContain("dryRun: true");
+        expect(stdout.text()).toContain('"before\\u009d0;test\\u009cafter"');
+      }
     }
   });
 

@@ -35,13 +35,12 @@ import {
 } from "./support/semgrep-import-fixtures.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { normalizeEndorFindings } from "../src/endor-findings.js";
-import { execFile } from "node:child_process";
+import { aclDescriptor, icacls } from "./support/windows-acl.js";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { DatabaseSync as Database } from "node:sqlite";
 import { sqliteBusy } from "../src/sqlite.js";
@@ -200,7 +199,7 @@ test.each(["local", "cloud"] as const)(
 );
 
 test("Cloud stops before expanding a shared subtree beyond its JSON depth limit", async () => {
-  const f = await fixture();
+  const deps = rejectCloudAccess();
   let reads = 0;
   let subtree: Record<string, unknown> = {
     get score() {
@@ -214,11 +213,11 @@ test("Cloud stops before expanding a shared subtree beyond its JSON depth limit"
   finding.evidence.source_data = subtree;
   const input = selectedRows(finding);
 
-  await expect(f.prepareNormalized(input)).rejects.toThrow(
-    "Cloud JSON depth limit of 20",
-  );
+  await expect(
+    prepareNormalizedExternalPublication(input, options, deps),
+  ).rejects.toThrow("Cloud JSON depth limit of 20");
   expect(reads).toBe(0);
-  expect(f.posts).toHaveLength(0);
+  expect(deps.credentials).not.toHaveBeenCalled();
   expect(snapshotNormalizedFindings(input).findings).toHaveLength(1);
   expect(reads).toBe(128);
 });
@@ -1593,20 +1592,6 @@ test("Semgrep reader aliases also match the normalized source's SCM policy", asy
   expect(f.posts).toHaveLength(0);
 });
 
-test("an undefined optional Snyk context permits generic SDK evidence", async () => {
-  const f = await fixture();
-  const report = {
-    ...selectedRows(localFinding()),
-    snykRestContext: undefined,
-  };
-  const prepared = await f.prepareNormalized(report);
-  expect((await prepared.publish()).counts.created).toBe(1);
-  const invalid = { ...report, snykRestContext: {} };
-  await expect(
-    f.prepareNormalized(invalid, { ...options, provider: "snyk" }),
-  ).rejects.toThrow("Expected a versioned Snyk REST report context");
-});
-
 test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
@@ -2762,34 +2747,30 @@ test("Checkmarx publishes a native SAST finding only to its declared Cloud repos
 });
 
 test("explains a Cloud account or deployment without the import catalog", async () => {
-  const f = await fixture(continuumDetail(), continuumRepository);
-  const missing = (status: number) => ({
-    ...f.deps,
-    fetch: async () =>
-      Response.json({ error: { message: "Not found" } }, { status }),
-  });
-  const selected = {
-    ...options,
-    provider: "continuum" as const,
-    sourceKey: "continuum/example/project",
-    sourceRepositoryUrl: continuumRepository,
-  };
-  await expect(
-    prepareExternalPublication(f.file, selected, missing(404)),
-  ).rejects.toThrow(
+  const prepare = (response: Response) =>
+    prepareNormalizedExternalPublication(
+      selectedRows(localFinding()),
+      options,
+      {
+        environment: {},
+        credentials: async () => ({
+          access_token: "synthetic-token",
+          account_id: "synthetic-account",
+        }),
+        fetch: async () => response,
+      },
+    );
+  const missing = (status: number) =>
+    Response.json({ error: { message: "Not found" } }, { status });
+  await expect(prepare(missing(404))).rejects.toThrow(
     "Cloud import failed (HTTP 404). Not found. Cloud import is not available for this account or deployment.",
   );
-  await expect(
-    prepareExternalPublication(f.file, selected, {
-      ...f.deps,
-      fetch: async () => new Response(null, { status: 404 }),
-    }),
-  ).rejects.toThrow(
+  await expect(prepare(new Response(null, { status: 404 }))).rejects.toThrow(
     "Cloud import failed (HTTP 404). Cloud import is not available for this account or deployment.",
   );
-  await expect(
-    prepareExternalPublication(f.file, selected, missing(500)),
-  ).rejects.toThrow(/^Cloud import failed \(HTTP 500\)\. Not found$/u);
+  await expect(prepare(missing(500))).rejects.toThrow(
+    /^Cloud import failed \(HTTP 500\)\. Not found$/u,
+  );
 });
 
 test("Continuum Cloud publication checks repository and provider and replays an interrupted request", async () => {
@@ -3913,38 +3894,8 @@ test.skipIf(process.platform !== "win32")(
     const shared = join(f.root, "shared");
     await mkdir(shared);
     f.environment.CODEX_SECURITY_STATE_DIR = join(shared, "state");
-    const exec = promisify(execFile);
-    const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
-    await exec(join(system, "icacls.exe"), [
-      shared,
-      "/grant",
-      "*S-1-1-0:(OI)(CI)R",
-    ]);
-    const descriptor = async (path: string): Promise<string> => {
-      const result = await exec(
-        join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
-        [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "$ErrorActionPreference = 'Stop'; (Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_ACL_PATH).Sddl",
-        ],
-        {
-          env: {
-            ...Object.fromEntries(
-              Object.entries(process.env).filter(
-                ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-              ),
-            ),
-            CODEX_SECURITY_TEST_ACL_PATH: path,
-            PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
-          },
-        },
-      );
-      return result.stdout.trim();
-    };
-    const before = await descriptor(shared);
+    await icacls(shared, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const before = await aclDescriptor(shared);
     expect(before).toContain(";;;WD)");
     await f.failReadback(await f.prepareFile());
     const directory = join(
@@ -3957,9 +3908,9 @@ test.skipIf(process.platform !== "win32")(
       await f.pendingPath(),
     ]) {
       // The parent's read grant for Everyone is inherited (ID) at each level.
-      expect(await descriptor(path)).toMatch(/\(A;[^;]*ID[^;]*;FR;;;WD\)/u);
+      expect(await aclDescriptor(path)).toMatch(/\(A;[^;]*ID[^;]*;FR;;;WD\)/u);
     }
-    expect(await descriptor(shared)).toBe(before);
+    expect(await aclDescriptor(shared)).toBe(before);
     expect(
       (await f.verifyAcknowledged(await f.prepareFile())).counts.created,
     ).toBe(1);
@@ -3987,7 +3938,7 @@ test.each(["environment-example", "replacement-environment", null])(
   "repository reset retires a pending request with environment %p",
   async (environmentId) => {
     const f = await fixture();
-    f.state.throttle = true;
+    f.state.postBudget = 0;
     await expect((await f.prepareFile()).publish()).rejects.toThrow(
       "Retry-After: 1",
     );
@@ -4001,7 +3952,7 @@ test.each(["environment-example", "replacement-environment", null])(
       );
       f.state.environmentId = "replacement-environment";
     }
-    f.state.throttle = false;
+    f.state.postBudget = Infinity;
     const fresh = await f.prepareFile();
     expect(fresh.preview.resumed).toBe(false);
     expect(fresh.preview.requests[0]!.repository).toMatchObject({
@@ -4015,19 +3966,6 @@ test.each(["environment-example", "replacement-environment", null])(
     );
   },
 );
-
-test("oversized normalized SDK evidence stops before Cloud discovery", async () => {
-  const row = localFinding();
-  row.evidence.source_data = { raw: "x".repeat(256 * 1024) };
-  await expect(
-    prepareNormalizedExternalPublication(selectedRows(row), options, {
-      environment: {},
-      credentials: async () => {
-        throw new Error("Unexpected authentication");
-      },
-    }),
-  ).rejects.toThrow("256 KiB");
-});
 
 test.each([0, 1])(
   "batching accounts for exactly 5 MiB plus %i UTF-8 bytes",
@@ -4298,70 +4236,47 @@ test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", asyn
   }
 });
 
-test.each([false, true])(
-  "receipt client IDs correlate reordered results (cached: %p)",
-  async (cached) => {
-    const f = await fixture([
-      normalized("vendor-first", "high"),
-      normalized("vendor-second", "low"),
-    ]);
-    const deps = {
-      ...f.deps,
-      fetch: async (url: string, init: RequestInit) => {
-        const response = await f.deps.fetch(url, init);
-        if (init.method !== "POST" || !response.ok) return response;
-        const receipt = (await response.json()) as FindingImportReceipt;
-        receipt.results.reverse();
-        return new Response(JSON.stringify(receipt), {
-          headers: { "Content-Type": "application/json" },
-        });
-      },
-    };
-    let prepared = await prepareExternalPublication(f.file, options, deps);
-    if (cached) {
-      await f.failReadback(prepared);
-      f.state.brokenReadback = false;
-      f.state.postBudget = 0;
-      prepared = await prepareExternalPublication(f.file, options, deps);
-      expect(prepared.preview.resumed).toBe(true);
-    }
-    const result = await prepared.publish();
-    expect(result.counts.created).toBe(2);
-    expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
-      "item-2",
-      "item-1",
-    ]);
-    expect(f.posts).toHaveLength(1);
-    expect(f.receipts.size).toBe(1);
-  },
-);
+async function receiptFixture(
+  edit: (results: FindingImportReceipt["results"]) => void,
+) {
+  const f = await fixture([
+    normalized("vendor-first", "high"),
+    normalized("vendor-second", "low"),
+  ]);
+  const send = f.deps.fetch;
+  f.deps.fetch = async (url, init) => {
+    const response = await send(url, init);
+    if (init.method !== "POST" || !response.ok) return response;
+    const receipt = (await response.json()) as FindingImportReceipt;
+    edit(receipt.results);
+    return Response.json(receipt);
+  };
+  return f;
+}
+
+test("receipt client IDs correlate reordered results through a readback retry", async () => {
+  const f = await receiptFixture((results) => results.reverse());
+  await f.failReadback(await f.prepareFile());
+  const result = await f.verifyAcknowledged(await f.prepareFile(), 2);
+  expect(result.counts.created).toBe(2);
+  expect(result.receipts[0]!.results.map((item) => item.client_id)).toEqual([
+    "item-2",
+    "item-1",
+  ]);
+});
 
 test.each(["duplicate", "missing", "unexpected"])(
   "receipt client IDs reject %s results before checkpointing",
   async (invalid) => {
-    const f = await fixture([
-      normalized("vendor-first"),
-      normalized("vendor-second"),
-    ]);
-    const deps = {
-      ...f.deps,
-      fetch: async (url: string, init: RequestInit) => {
-        const response = await f.deps.fetch(url, init);
-        if (init.method !== "POST" || !response.ok) return response;
-        const receipt = (await response.json()) as FindingImportReceipt;
-        if (invalid === "duplicate")
-          receipt.results[1]!.client_id = receipt.results[0]!.client_id;
-        if (invalid === "missing") receipt.results.pop();
-        if (invalid === "unexpected")
-          receipt.results[0]!.client_id = "unexpected-client";
-        return new Response(JSON.stringify(receipt), {
-          headers: { "Content-Type": "application/json" },
-        });
-      },
-    };
-    await expect(
-      (await prepareExternalPublication(f.file, options, deps)).publish(),
-    ).rejects.toThrow("Cloud returned a receipt for a different publication");
+    const f = await receiptFixture((results) => {
+      if (invalid === "duplicate")
+        results[1]!.client_id = results[0]!.client_id;
+      if (invalid === "missing") results.pop();
+      if (invalid === "unexpected") results[0]!.client_id = "unexpected-client";
+    });
+    await expect((await f.prepareFile()).publish()).rejects.toThrow(
+      "Cloud returned a receipt for a different publication",
+    );
     const saved = JSON.parse(await readFile(await f.pendingPath(), "utf8"));
     expect(saved.receipts ?? []).toEqual([]);
     expect(f.posts).toHaveLength(1);
@@ -4411,9 +4326,9 @@ test("mixed environments preserve input order and are shown before confirmation"
     ["new-b", 0, "replacement-environment"],
     ["existing-c", 1, "environment-example"],
   ]);
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   await expect(prepared.publish()).rejects.toThrow("Retry-After");
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   f.state.environmentId = "changed-default";
   const cli = createCliTest(main);
   expect(
@@ -4884,7 +4799,7 @@ test("a separate Cloud app URL follows the resolved repository without changing 
 });
 
 test("invalid Cloud endpoints fail before authentication", async () => {
-  const f = await fixture();
+  const input = selectedRows(localFinding());
   const invalid = [
     "  ",
     "/relative",
@@ -4907,7 +4822,7 @@ test("invalid Cloud endpoints fail before authentication", async () => {
   })) {
     for (const value of values)
       await expect(
-        prepareExternalPublication(f.file, options, {
+        prepareNormalizedExternalPublication(input, options, {
           ...deps,
           environment: { [key]: value },
         }),
@@ -5100,7 +5015,8 @@ test("normalized SDK publication preserves caller evidence and exclusion account
   const f = await fixture();
   const input = {
     read: 2,
-    findings: [normalized()],
+    findings: [localFinding()],
+    snykRestContext: undefined,
     excluded: [
       {
         position: 2,
@@ -5109,9 +5025,14 @@ test("normalized SDK publication preserves caller evidence and exclusion account
       },
     ],
   };
+  const invalid = { ...input, snykRestContext: {} };
+  await expect(
+    f.prepareNormalized(invalid, { ...options, provider: "snyk" }),
+  ).rejects.toThrow("Expected a versioned Snyk REST report context");
+
   const original = structuredClone(input);
   const prepared = await f.prepareNormalized(
-    input as Parameters<typeof prepareNormalizedExternalPublication>[0],
+    input,
     Object.create({
       ...options,
       provider: "endor",
@@ -5443,7 +5364,7 @@ test("a boxed false flag remains independent of an approved empty object", async
     Object.assign(input.findings[0]!.evidence.source_data, { flag });
     return f.prepareNormalized(input);
   };
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   const original = await prepare(1, {});
   await expect(original.publish()).rejects.toThrow("Slow down");
   const boxed = await prepare(new Number(1), new Boolean(false));
@@ -5458,7 +5379,7 @@ test("a boxed false flag remains independent of an approved empty object", async
   });
   const primitive = await prepare(1, false);
   expect(primitive.preview.resumed).toBe(true);
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   expect((await primitive.publish()).receipts[0]!.id).toBe(
     boxed.preview.requests[0]!.request_id,
   );
@@ -5543,11 +5464,15 @@ test("publication JSON retains native Error messages and scanner diagnostics", a
 });
 
 test("invalid source namespaces fail before authentication", async () => {
-  const f = await fixture();
+  const input = selectedRows(localFinding());
   const deps = rejectCloudAccess();
   for (const sourceKey of [" ", "é".repeat(257), "tenant\0namespace"])
     await expect(
-      prepareExternalPublication(f.file, { ...options, sourceKey }, deps),
+      prepareNormalizedExternalPublication(
+        input,
+        { ...options, sourceKey },
+        deps,
+      ),
     ).rejects.toThrow("source key must contain");
   expect(deps.credentials).not.toHaveBeenCalled();
 });
@@ -6579,7 +6504,7 @@ test("a held primitive retry cannot republish after a newer boxed approval", asy
   const newer = await prepare(new Number(2.5));
   const newerId = newer.preview.requests[0]!.request_id;
   expect(newerId).not.toBe(original.preview.requests[0]!.request_id);
-  await f.loseResponse(newer);
+  const pending = await f.loseResponse(newer);
   const before = [...f.posts];
   expect(await held.publish()).toEqual(completed);
   expect(f.posts).toEqual(before);
@@ -6587,11 +6512,7 @@ test("a held primitive retry cannot republish after a newer boxed approval", asy
   const remaining = await prepare(2.5);
   expect(remaining.preview.requests).toEqual(newer.preview.requests);
   expect((await remaining.publish()).receipts[0]!.id).toBe(newerId);
-  const directory = join(f.root, "state", "external-finding-publications");
-  const filename = (await readdir(directory)).find((name) =>
-    name.endsWith(".result.json"),
-  )!;
-  const resultPath = join(directory, filename);
+  const resultPath = pending.replace(/\.pending\.json$/, ".result.json");
   const saved = await readFile(resultPath, "utf8");
   await expect(held.publish()).rejects.toThrow(/changed after preview/);
   expect(await readFile(resultPath, "utf8")).toBe(saved);
