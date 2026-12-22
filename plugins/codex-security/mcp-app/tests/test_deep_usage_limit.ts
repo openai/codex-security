@@ -235,8 +235,11 @@ test("a plugin quota pause cannot be converted into a successful seal, and cance
 
 test("legacy interruptions cannot resume or bypass launch consent", async (t) => {
   const f = await createWorkbenchFixture(t);
-  const { start, db } = await launch(f);
-  db.exec("UPDATE deep_scan_runs SET status='interrupted'");
+  const { start, db, pause } = await launch(f);
+  db.prepare(
+    "UPDATE deep_scan_runs SET status='interrupted',error_message=?",
+  ).run(quota);
+  await assert.rejects(pause(), /immutable/);
   assert.equal((await start()).deepScan.resumeAvailable, undefined);
   await assert.rejects(start(2), /Cannot verify/);
   const other = await f.command("begin-deep-scan", {

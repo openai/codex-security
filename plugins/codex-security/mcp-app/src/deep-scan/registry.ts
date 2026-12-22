@@ -25,26 +25,32 @@ type RegistryOptions = Omit<CoordinatorOptions, "executor"> & {
 
 /** Owns the live coordinators in this MCP server process. */
 export class DeepScanCoordinatorRegistry {
-  private readonly coordinators = new Map<string, DeepScanCoordinator>();
-  private readonly observers = new Set<DeepScanCoordinator>();
+  // Only the current owner has a scan ID. Keep replaced coordinators and
+  // observers reachable by shutdown until their workers finish cleanup.
+  private readonly live = new Map<DeepScanCoordinator, string | undefined>();
   private closed = false;
 
   get(scan: string | DeepScanRunState): DeepScanCoordinator | undefined {
-    if (typeof scan === "string") return this.coordinators.get(scan);
-    const coordinator = this.coordinators.get(scan.scanId);
-    return coordinator?.generation === scan.coordinatorGeneration
-      ? coordinator
-      : undefined;
+    const id = typeof scan === "string" ? scan : scan.scanId;
+    for (const [coordinator, owner] of this.live)
+      if (
+        owner === id &&
+        (typeof scan === "string" ||
+          coordinator.generation === scan.coordinatorGeneration)
+      )
+        return coordinator;
   }
 
   start(
     options: RegistryOptions,
     initiatingThread?: string,
   ): DeepScanCoordinator {
-    const existing = this.get(options.run);
-    if (existing) return existing;
-    if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
     const { run } = options;
+    const owner = this.get(run.scanId);
+    // A delayed claim must never displace a newer local owner.
+    if (owner && (owner.generation ?? 1) >= (run.coordinatorGeneration ?? 1))
+      return owner;
+    if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
     const modelSettings =
       !initiatingThread || run.quotaResumed
         ? { model: run.model, reasoningEffort: run.reasoningEffort }
@@ -54,34 +60,23 @@ export class DeepScanCoordinatorRegistry {
         ? options.executor(modelSettings)
         : options.executor;
     if (initiatingThread) executor.watchParentTurn?.(initiatingThread);
-    let coordinator!: DeepScanCoordinator;
-    coordinator = new DeepScanCoordinator({
+    const coordinator = new DeepScanCoordinator({
       ...options,
       modelSettings,
       executor,
-      observeReplacement: async (run, signal) => {
-        if (this.coordinators.get(run.scanId) === coordinator) {
-          this.coordinators.delete(run.scanId);
-        }
-        this.observers.add(coordinator);
-        try {
-          return await new DeepScanRemoteCoordinator({
-            run,
-            registry: this,
-            options,
-          }).wait(signal);
-        } finally {
-          this.observers.delete(coordinator);
-        }
+      observeReplacement: (run, signal) => {
+        this.live.set(coordinator, undefined);
+        return new DeepScanRemoteCoordinator({
+          run,
+          registry: this,
+          options,
+        }).wait(signal);
       },
     });
-    this.coordinators.set(options.run.scanId, coordinator);
-    const removeCoordinator = (): void => {
-      if (this.coordinators.get(options.run.scanId) === coordinator) {
-        this.coordinators.delete(options.run.scanId);
-      }
-    };
-    void coordinator.settled().then(removeCoordinator, removeCoordinator);
+    if (owner) this.live.set(owner, undefined);
+    this.live.set(coordinator, run.scanId);
+    const settled = () => this.live.delete(coordinator);
+    void coordinator.settled().then(settled, settled);
     options.onStart?.(coordinator);
     coordinator.start();
     return coordinator;
@@ -89,9 +84,7 @@ export class DeepScanCoordinatorRegistry {
 
   shutdown(reason: string): void {
     this.closed = true;
-    for (const coordinator of this.coordinators.values())
-      coordinator.cancel(reason);
-    for (const coordinator of this.observers) coordinator.cancel(reason);
+    for (const coordinator of this.live.keys()) coordinator.cancel(reason);
   }
 }
 

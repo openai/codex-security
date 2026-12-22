@@ -416,12 +416,7 @@ export class DeepScanCoordinator {
         reason: loopResult.reason,
       });
     } catch (error) {
-      if (this.canceled || this.externallyFailed) {
-        return;
-      }
-      if (await this.stopAfterOwnershipChange(this.options.threadId, error)) {
-        return;
-      }
+      if (this.canceled || (await this.stopAfterOwnershipChange(error))) return;
       const stop = this.abortController.signal.reason;
       if (
         stop instanceof DeepScanNonRetryableError &&
@@ -463,13 +458,15 @@ export class DeepScanCoordinator {
           }
         } while (persistence !== this.cancellationPersistence?.promise);
         if (unconfirmedPause && current) await this.reconcileOwnership(current);
-        if (current?.status === "failed" || current?.status === "canceled") {
+        const stopped =
+          current?.status === "failed" || current?.status === "canceled";
+        if (current && stopped) {
           this.state = current;
           this.failurePersisted = current.status === "failed";
         }
         if (
           current &&
-          (current.status === "failed" || current.status === "canceled") &&
+          stopped &&
           current.coordinatorGeneration === this.generation
         ) {
           try {
@@ -526,11 +523,10 @@ export class DeepScanCoordinator {
     const message = deepScanErrorMessage(failure);
     const pause = shouldPauseForUsageLimit(this.state, failure);
     const reason = pause ? "usage_limit" : "failed";
-    const { store, threadId } = this.options;
     const { scanId } = this.state;
     for (let attempt = 1; ; attempt++) {
       try {
-        const state = await store.fail(scanId, message, reason);
+        const state = await this.options.store.fail(scanId, message, reason);
         if (this.canceled || this.externallyFailed) return;
         this.state = state;
         this.failurePersisted ||= state.status === "failed";
@@ -539,7 +535,7 @@ export class DeepScanCoordinator {
         if (this.canceled || this.externallyFailed) return;
         if (
           (pause || confirmedOwnershipChange(error, scanId)) &&
-          (await this.stopAfterOwnershipChange(threadId, error))
+          (await this.stopAfterOwnershipChange(error))
         )
           return;
         if (this.canceled) return;
@@ -639,7 +635,7 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange(threadId);
+    const ownershipCheck = this.stopAfterOwnershipChange();
     this.ownershipCheck = ownershipCheck;
     try {
       if (!(await ownershipCheck)) await this.checkParentRefusal();
@@ -649,10 +645,8 @@ export class DeepScanCoordinator {
     }
   }
 
-  private async stopAfterOwnershipChange(
-    threadId: string | undefined,
-    error?: unknown,
-  ): Promise<boolean> {
+  private async stopAfterOwnershipChange(error?: unknown): Promise<boolean> {
+    const { threadId } = this.options;
     if (this.externallyFailed || this.terminal || !threadId)
       return this.externallyFailed;
     let current = confirmedOwnershipChange(error, this.state.scanId)?.run;

@@ -878,6 +878,31 @@ async function testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess() {
   );
 }
 
+test("shutdown reaches both generations when a replacement starts before cleanup", async () => {
+  const { fixture, store } = await coordinatorFixture();
+  const registry = new DeepScanCoordinatorRegistry();
+  const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+  const start = (coordinatorGeneration: number) =>
+    registry.start({
+      ...fixture,
+      run: { ...fixture.run, coordinatorGeneration },
+      store,
+      executor,
+    });
+  const first = start(2);
+  await executor.discoveryStarted.promise;
+  const replacement = start(3);
+  assert.equal(start(2), replacement);
+  registry.shutdown("mcp_transport_closed");
+  try {
+    assert.equal((await first.wait(undefined, 5000))?.status, "canceled");
+    assert.equal((await replacement.settled()).status, "canceled");
+  } finally {
+    first.cancel("test cleanup");
+    await first.settled();
+  }
+});
+
 test("external failure stops the worker and evicts its coordinator without repeating the write", async () => {
   const { fixture, store } = await coordinatorFixture();
   const registry = new DeepScanCoordinatorRegistry();

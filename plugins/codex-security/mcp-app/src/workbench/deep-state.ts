@@ -171,10 +171,12 @@ export async function deepScanCommand(
   if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   const request = parsed.data;
   const writing = command !== "get-deep-scan";
+  const resumeGeneration =
+    command === "begin-deep-scan" && "coordinatorGeneration" in request
+      ? request.coordinatorGeneration
+      : undefined;
   const locked =
-    (command === "begin-deep-scan" &&
-      "coordinatorGeneration" in request &&
-      request.coordinatorGeneration !== undefined) ||
+    resumeGeneration !== undefined ||
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
@@ -291,12 +293,12 @@ export async function deepScanCommand(
       // A stale resume generation only observes the current state.
       const resume =
         "workflowVersion" in request &&
-        request.coordinatorGeneration === state.coordinatorGeneration &&
+        resumeGeneration === state.coordinatorGeneration &&
         state.status === "interrupted" &&
         Boolean(row.running);
       if (
-        resume ||
-        (command === "claim-deep-scan-coordinator" && "threadId" in request)
+        "threadId" in request &&
+        (resume || command === "claim-deep-scan-coordinator")
       ) {
         const lease: z.infer<typeof claim> = request;
         if (resume) {

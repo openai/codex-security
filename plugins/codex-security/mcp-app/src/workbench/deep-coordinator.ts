@@ -180,12 +180,6 @@ function recover(
   const restore = inspect(dir, (root) => ledgerRecovery(root, db, scanId, dir));
   const stopped = `(status IN ('queued','running') OR (status='canceled' AND (error_message GLOB 'coordinator_shutdown:*'
     OR (?=1 AND error_message IS NULL))))`;
-  const interrupted = db
-    .prepare(
-      `SELECT COUNT(*) AS count FROM deep_scan_workers
-    WHERE scan_id=? AND kind='discovery' AND ${stopped}`,
-    )
-    .get(scanId, Number(legacy))!.count;
   db.prepare(
     `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=?
     WHERE scan_id=? AND merge_state='merging' AND id IN (
@@ -193,14 +187,16 @@ function recover(
       JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
       WHERE r.scan_id=? AND kind='dedup' AND (status='failed' OR ${stopped}))`,
   ).run(now, scanId, scanId, Number(legacy));
+  // Count the same abandoned attempts before marking them recovered.
+  db.prepare(
+    `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-(
+      SELECT count(*) FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND ${stopped}),
+     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
+  ).run(scanId, Number(legacy), scanId);
   db.prepare(
     `UPDATE deep_scan_workers SET status='canceled',error_message=?,
     completed_at=COALESCE(completed_at,?),updated_at=? WHERE scan_id=? AND ${stopped}`,
   ).run(replacedAttempt, now, now, scanId, Number(legacy));
-  db.prepare(
-    `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
-    phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
-  ).run(interrupted, scanId);
   return restore;
 }
 
@@ -244,7 +240,7 @@ export function claimCoordinator(
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  const resume = state.status === "interrupted";
+  const resume = Boolean(state.resumeAvailable);
   const renewing = !resume && requested !== undefined;
   if (renewing) requireGeneration(generation, requested);
   else {
@@ -417,7 +413,7 @@ export function failDeepScan(
     quota &&
     scan.running &&
     scan.snapshot &&
-    (state.status === "running" || state.status === "interrupted") &&
+    (state.status === "running" || state.resumeAvailable) &&
     !permanent &&
     !manifestPath &&
     !state.manifestPath &&

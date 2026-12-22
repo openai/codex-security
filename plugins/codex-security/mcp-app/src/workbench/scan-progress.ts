@@ -18,6 +18,7 @@ import { resolveScanId } from "./scan-thread";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases";
 import { transaction } from "./transaction";
 
+const phases = phaseSchema.options;
 const count = z.int().nonnegative().optional();
 const update = z.strictObject({
   scanId: z.string(),
@@ -219,15 +220,11 @@ function authorize(
       .get(args.scanId);
     if (coordinator?.status === "interrupted")
       throw new Error("Resume the paused Deep Scan before updating progress.");
-    if (
-      coordinator?.status === "running" &&
-      args.modelUpdate &&
-      !scan.row.cli
-    ) {
+    const running = coordinator?.status === "running";
+    if (running && args.modelUpdate && !scan.row.cli) {
       if (
         args.phase &&
-        phaseSchema.options.indexOf(args.phase) >
-          phaseSchema.options.indexOf("discovery")
+        phases.indexOf(args.phase) > phases.indexOf("discovery")
       )
         throw new Error(
           "Wait for Deep Scan discovery to finish before advancing.",
@@ -235,11 +232,7 @@ function authorize(
       args.model = undefined;
       args.reasoningEffort = undefined;
     }
-    if (
-      coordinator &&
-      (coordinator.status === "running" ||
-        args.coordinatorGeneration !== undefined)
-    ) {
+    if (coordinator && (running || args.coordinatorGeneration !== undefined)) {
       requireGeneration(
         Number(coordinator.coordinator_generation),
         args.coordinatorGeneration,
@@ -277,7 +270,6 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
     const row = current(database, scanId);
     const old = phaseSchema.parse(row.phase);
     const phase = args.phase ?? old;
-    const phases = phaseSchema.options;
     if (phases.indexOf(phase) < phases.indexOf(old))
       throw new Error("Scan progress cannot move to an earlier phase.");
     const changed = phase !== old;
