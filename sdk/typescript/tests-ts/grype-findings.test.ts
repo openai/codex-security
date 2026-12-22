@@ -84,13 +84,7 @@ test("separate image keys keep upgrades and replays local to each image", async 
   };
   async function save(image: string, version: string) {
     const imageID = image + "-" + version;
-    const target = {
-      imageID,
-      manifest: "m",
-      config: "c",
-      layers: [],
-      extra: 1,
-    };
+    const target = { imageID, layers: [], extra: 1 };
     const imageSource = { type: "image", target, extra: 2 };
     const purl = "pkg:npm/%40example/parser@" + version;
     const artifact = { ...first.artifact, version, purl };
@@ -215,7 +209,8 @@ test.each([
   ["dist/x:one.jar", "/checkout/dist/x:one.jar"],
   ["dist!/app.jar", "C:\\checkout\\dist!\\app.jar"],
   ["app.jar-backup!/app.jar", "/checkout/app.jar-backup!/app.jar"],
-  ["app.jar!/app.jar", "/app.jar!/root/app.jar!/app.jar"],
+  ["app.jar!/app.jar!/app.jar", "/app.jar!/root/app.jar!/app.jar!/app.jar"],
+  ["dist/app.jar", "/build!/dist/app.jar"],
 ] as const)(
   "Syft separators in the outer filename %s stay literal",
   (path, resolved) => {
@@ -312,6 +307,7 @@ test("nested Java members keep their identity across Syft path formats and point
     jar({ path: "/build/actual.war", accessPath: "/" + fullPath }),
     jar({ path: "actual.war", accessPath: "/" + fullPath }),
     jar({ path: "b.jar", accessPath: "/" + fullPath }),
+    jar({ path: "lib/a.jar", accessPath: "/" + fullPath, fullPath }),
     jar({ path: "/build/actual.war", accessPath: "/" + legacy }),
     jar({ path: "/build/actual.war", accessPath: "/" + path, fullPath }),
     jar({

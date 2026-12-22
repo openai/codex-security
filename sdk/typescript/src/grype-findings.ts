@@ -93,27 +93,37 @@ function imageIdentifier(source?: Record<string, unknown>) {
 
 // A Syft path can be checkout-relative or resolved. Skip literal delimiters
 // in the outer filename, and the drive prefix in Windows paths such as C:lib.
-function archiveSuffix(path: string, raw: string, java: boolean, known = "") {
+function archiveSuffix(
+  path: string,
+  raw: string,
+  java: boolean,
+  { access, member }: { access?: string; member?: string } = {},
+) {
   if (!path || path === raw) return "";
   const prefix = /^(?:\.?\/)?(?:[a-z]:\/?)?/iu;
   const name = "/" + path.replace(prefix, "");
   // Syft may access the same member through a symlink with a different name.
-  if (known && name.endsWith(known)) return known;
+  if (member && name.endsWith(member)) return member;
   const resolved = "/" + raw.replace(prefix, "");
   let nested = name;
-  const separator = java ? /!\/|:/u : /!\//u;
-  if (separator.test(resolved)) {
+  const separator = java ? /!\/|:/gu : /!\//gu;
+  if (
+    resolved.search(separator) >= 0 ||
+    (raw && access?.startsWith(resolved))
+  ) {
     // Either path can include the checkout root. Match the whole outer
     // pathname, since its basename can also be a directory or a member.
     const index = name.indexOf(resolved);
     if (index >= 0) nested = name.slice(index + resolved.length);
+    else if (resolved.endsWith(name)) return "";
     else {
-      const head = name.slice(0, name.search(separator) + 1);
-      const offsets = [resolved.indexOf(head), resolved.lastIndexOf(head)];
-      const start = offsets.find(
-        (i) => i >= 0 && name.startsWith(resolved.slice(i)),
-      );
-      if (start !== undefined) nested = name.slice(resolved.length - start);
+      // If the first separator is literal, the outer pathname contains
+      // at least the first two segments. Verify its entire resolved suffix.
+      const [, next] = name.matchAll(separator);
+      const head = name.slice(0, next?.index);
+      const start = resolved.indexOf(head);
+      if (start >= 0 && name.startsWith(resolved.slice(start)))
+        nested = name.slice(resolved.length - start);
     }
   }
   const start =
@@ -174,8 +184,8 @@ function artifactPaths(
     const full = native(location["fullPath"]);
     const access = native(location["accessPath"]);
     const outerPath = unroot(raw);
-    const member = archiveSuffix(unroot(full), outerPath, java);
-    const tail = archiveSuffix(access, outerPath, java, member);
+    const member = archiveSuffix(unroot(full), outerPath, java, { access });
+    const tail = archiveSuffix(access, outerPath, java, { member });
     const file = access.slice(0, access.length - tail.length);
     const path = directory
       ? (relative(file.replace(/^\//u, "")) ?? relative(raw))
