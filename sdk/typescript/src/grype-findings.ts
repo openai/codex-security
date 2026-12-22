@@ -248,11 +248,12 @@ function installationKey(artifactName: string, version: string | null) {
       // Skip separators inside the package name and check just one version boundary.
       const [boundary] = part.matchAll(/[-_.]+/gu).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
-      if (packageKey(part.slice(0, boundary.index)) !== name) continue;
+      const prefix = part.slice(0, boundary.index);
+      if (packageKey(prefix) !== name) continue;
       const end = part.slice(boundary.index + marker.length);
       if (!tail.test(end)) continue;
       // A versioned installation remains distinct from a literal x.jar.
-      parts[index] = name + "\0" + end;
+      parts[index] = (index === parts.length - 1 ? prefix : name) + "\0" + end;
       return parts.slice(0, index + 1).join("/");
     }
     return path;

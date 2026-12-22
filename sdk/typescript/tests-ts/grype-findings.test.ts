@@ -516,6 +516,7 @@ test("versions outside the package's own file or metadata directory keep the ful
   for (const [a, b] of [
     [jar("lib/x-1.0.jar", "2.0"), jar("lib/x-2.0.jar", "2.0")],
     [jar("lib/x-1.0.jar", "1.0"), jar("lib/x.jar", "1.0")],
+    [jar("lib/x-1.0.jar", "1.0"), jar("lib/X-1.0.jar", "1.0")],
     [jar("lib/x-1.2.3.jar", "1.2"), jar("lib/x-1.3.3.jar", "1.3")],
     [jar("lib/y-1.0.jar", "1.0"), jar("lib/y-2.0.jar", "2.0")],
     [jar("x-1.0/x.jar", "1.0"), jar("x-2.0/x.jar", "2.0")],
