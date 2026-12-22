@@ -2699,6 +2699,28 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test("finding selection rejects another scan before requesting a findings page", async () => {
+    const calls: (string | undefined)[] = [];
+    const outcome = await runWorkflow(
+      ["patch", "--scan", "aaaaaaaa-aaaa-4000-8000-aaaaaaaaaaaa", "--json"],
+      {
+        onWorkbench: (args) => {
+          calls.push(args[0]);
+          return {
+            scan: {
+              scanId: "bbbbbbbb-bbbb-4000-8000-bbbbbbbbbbbb",
+              targetPath: CURRENT_REPOSITORY,
+              findingsTruncated: true,
+            },
+          };
+        },
+      },
+    );
+    expect(outcome.exitCode).toBe(2);
+    expect(outcome.stderr).toContain("different scan");
+    expect(calls).toEqual(["get-scan"]);
+  });
+
   test.each(["patch", "verify-fix"])(
     "%s asks for a retry when recovery moves a requested finding across pages",
     async (command) => {

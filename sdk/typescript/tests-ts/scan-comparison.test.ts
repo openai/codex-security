@@ -23,6 +23,7 @@ import * as providerProfiles from "../src/provider-profile.js";
 import {
   comparisonsForScans,
   comparisonEnvironment,
+  disabledMcpServers,
   matchCompletedScan,
   matchScanFindings,
   matchScanFindingsInternal,
@@ -2213,4 +2214,37 @@ test("a new lead can explicitly match earlier Standard sites", async () => {
     },
     [confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller")],
   );
+});
+
+test("read-only helpers require valid MCP names and preserve server settings", async () => {
+  const disable = (servers: unknown, config: JsonObject = {}) =>
+    disabledMcpServers(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "console.log(" + JSON.stringify(JSON.stringify(servers)) + ")",
+          "--",
+        ],
+      },
+      config,
+      {},
+      {},
+    );
+  for (const reply of [[{}], [{ name: 42 }], [{ name: "" }], {}])
+    await expect(disable(reply)).rejects.toThrow("Invalid MCP server list");
+  await expect(disable([], { mcp_servers: { bad: "bad" } })).rejects.toThrow(
+    "Invalid MCP server settings",
+  );
+  expect(
+    await disable(
+      [{ name: "__proto__" }, { name: "configured", extra: true }],
+      {
+        mcp_servers: { configured: { command: "mcp-server", enabled: true } },
+      },
+    ),
+  ).toEqual({
+    ["__proto__"]: { enabled: false },
+    configured: { command: "mcp-server", enabled: false },
+  });
 });
