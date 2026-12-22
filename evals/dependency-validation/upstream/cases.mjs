@@ -13,6 +13,8 @@ import {
   required,
   webpDecoder,
 } from "./case-data.mjs";
+import { thumborCases } from "./thumbor/cases.mjs";
+import { zulipCases } from "./zulip-cases.mjs";
 import { sanitizerCases } from "./sanitizer-cases.mjs";
 import { serviceCases } from "./service-cases.mjs";
 import { rolloutCases } from "./rollout-cases.mjs";
@@ -439,4 +441,6 @@ export const cases = [
     ],
   },
   ...challengeCases,
+  ...thumborCases,
+  ...zulipCases,
 ];

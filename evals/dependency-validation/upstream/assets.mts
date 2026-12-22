@@ -26,6 +26,7 @@ type Source = { repository: string; revision: string };
 type Stage = { destination: string } & (
   | { kind: "json"; value: unknown }
   | ({ kind: "git"; source: string } & Source)
+  | ({ kind: "src" } & Source)
   | { kind: "fixture"; source: string }
   | { kind: "npm"; archive: string; member: string }
 );
@@ -179,6 +180,23 @@ export async function materialize(
           ),
         );
         break;
+      case "src": {
+        const archive = await cached(
+          cache,
+          file.repository + "@" + file.revision,
+        );
+        const temp = await mkdtemp(join(destination, "dependency-"));
+        try {
+          const root = await extractSource(archive, join(temp, "tree"));
+          const src = join(root, "src");
+          if (!(await lstat(src)).isDirectory())
+            throw Error("Expected an upstream src directory");
+          await rename(src, dest);
+        } finally {
+          await rm(temp, { recursive: true, force: true });
+        }
+        continue;
+      }
       case "fixture":
         content = await readFile(
           join(import.meta.dirname, ...relativeParts(file.source)),
