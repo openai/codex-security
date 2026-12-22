@@ -130,11 +130,9 @@ export class SessionUsage {
   progress: SessionProgress[] = [];
   position = 0;
   completions: SessionCompletion[] = [];
-  latestWorkerProgress: OrderedProgress | null = null;
+  latestProgress: OrderedProgress | null = null;
   pendingWorkerProgress = new Map<number, OrderedProgress>();
   messages = createMessageProjections();
-  filesCompleted = 0;
-  filesTotal: number | null = null;
   prose = new Set<string>();
   reasoning: SessionReasoning | null = null;
   reasoningCount = 0;
@@ -240,7 +238,7 @@ export function readSessionEvent(
   const primary = session.threadId === observers?.parent;
   const repository = primary ? undefined : observers?.repository;
   if (event["type"] === "response_item") {
-    readResponseProgress(session, payload);
+    if (observers?.progress) readResponseProgress(session, payload);
     if (primary) return;
     const aliases = observers?.aliases;
     const activityRepository =
@@ -379,7 +377,7 @@ export function readSessionEvent(
     return;
   }
   if (payload["type"] === "agent_message") {
-    if (typeof payload["message"] === "string") {
+    if (observers?.progress && typeof payload["message"] === "string") {
       const signature = progressSignature("message", payload["message"]);
       const updates = scanProgressUpdatesFromText(payload["message"]);
       const duplicate = repeatedMessageProjection(
@@ -392,7 +390,6 @@ export function readSessionEvent(
       // item. It provides the same compact output signature for live matching.
       if (
         primary &&
-        observers?.progress &&
         !repeatedMessageCompletion(session, signature.outputDigest, "event")
       )
         session.completions.push({
