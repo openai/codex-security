@@ -345,7 +345,13 @@ function sectionBody(section: model.Section, heading: string) {
     );
   const { incomplete } = section;
   const blocked =
-    incomplete && `**${incomplete.heading}** — ${prose(incomplete.reason)}`;
+    incomplete &&
+    blocks(
+      `**${incomplete.heading}** — ${prose(incomplete.reason)}`,
+      ...section.analyses
+        .flatMap(model.blockMetadata)
+        .map(([label, value]) => `${label}: ${prose(value)}`),
+    );
   if (
     incomplete &&
     (incomplete.status === "pending" ||

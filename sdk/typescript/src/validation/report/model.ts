@@ -360,6 +360,26 @@ export function captureFields(
   ];
 }
 
+export function blockMetadata(
+  analysis: ExploitabilityAnalysis,
+): [string, string][] {
+  const block = analysis.audit?.block;
+  if (analysis.status !== "blocked" || !block) return [];
+  // Older reports can contain just the reason. Other block fields are optional.
+  const { affectedScope, evidenceReferences } = block;
+  const fields: [string, string][] = [];
+  if (typeof affectedScope === "string" && affectedScope)
+    fields.push(["Affected scope", affectedScope]);
+  if (Array.isArray(evidenceReferences)) {
+    const references = evidenceReferences.filter(
+      (id) => typeof id === "string",
+    );
+    if (references.length)
+      fields.push(["Evidence references", references.join(" · ")]);
+  }
+  return fields;
+}
+
 export function searchMetadata(s: DependencySearch): [string, string | null][] {
   return [
     ["Started", s.startedAt],
