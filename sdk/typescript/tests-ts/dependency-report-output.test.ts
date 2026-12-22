@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   assembleExploitabilityReport,
   completedVulnerability,
+  incompleteVulnerability,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
@@ -150,6 +151,50 @@ test("failed synthesis retains completed searches and its reason when another an
     expect(saved).toContain(reason);
     expect(saved).toContain(searchDetail);
     expect(saved).toContain("receipt:lookup");
+  }
+});
+
+test("only the blocked advisory shows its escaped scope and evidence", () => {
+  const block = {
+    status: "blocked" as const,
+    code: "INVESTIGATION_BLOCKED" as const,
+    reason: "Lookup unavailable.",
+    affectedScope: "<worker>",
+    evidenceReferences: ["<receipt>", "record-2"],
+  };
+  const raw = reviewedBatch("npm:fixture-parser", {
+    status: "blocked",
+    reason: block.reason,
+    vulnerabilities: [
+      incompleteVulnerability(
+        { kind: "advisory", id: "issue-a" },
+        "repository",
+        { block },
+      ),
+      incompleteVulnerability(
+        { kind: "advisory", id: "issue-b" },
+        "repository",
+        { pending: "Not started." },
+      ),
+    ],
+  });
+  const html = renderDependencyReport(raw).split(/<section class="advisory" /u);
+  const markdown = renderDependencyReportMarkdown(raw).split(/^## /mu);
+  for (const [sections, scope, receipt] of [
+    [html, "&lt;worker&gt;", "&lt;receipt&gt;"],
+    [markdown, "\\<worker\\>", "\\<receipt\\>"],
+  ] as const) {
+    expect(sections).toHaveLength(3);
+    for (const value of [
+      "Affected scope",
+      scope,
+      "Evidence references",
+      receipt,
+      "record-2",
+    ]) {
+      expect(sections[1]).toContain(value);
+      expect(sections[2]).not.toContain(value);
+    }
   }
 });
 
