@@ -148,7 +148,9 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   }
   const java = artifact["type"] === "java-archive" || !!virtual;
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
-  const version = text(artifact["version"]);
+  // Binary metadata can include bytes past a NUL terminator.
+  const installed = text(artifact["version"]);
+  const version = installed?.includes("\0") ? null : installed;
   const locationId = installationKey(artifactName, version);
   const { directory, unroot } = source;
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {

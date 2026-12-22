@@ -134,6 +134,23 @@ test("large report metadata stays outside individual matches", () => {
     expect(JSON.stringify(evidence)).not.toContain(metadata);
 });
 
+test("binary versions with embedded NUL stay in native evidence only", async () => {
+  await using fixture = await local();
+  const version = "17.0.10+7\0-J-ms8m";
+  const purl = "pkg:generic/java@" + version;
+  const artifact = { name: "java", type: "binary", version, purl };
+  const matches = ["/opt/jdk/bin/java", "/usr/bin/java"].map((path) =>
+    match({ ...artifact, locations: [{ path }] }),
+  );
+  await fixture.writeJson({ matches, source: { type: "image" } });
+  expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
+  for (const { evidence } of await fixture.read())
+    expect(evidence).toMatchObject({
+      packages: [{ name: "java", installed_version: null }],
+      source_data: { match: { artifact: { version } } },
+    });
+});
+
 test("separate manifests in a versioned source directory survive grouped and separate imports", async () => {
   await using fixture = await local();
   const paths = ["x-1.0.0.src/package-lock.json", "x-1.0.0.src/yarn.lock"];
