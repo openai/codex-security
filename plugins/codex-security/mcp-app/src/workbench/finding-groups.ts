@@ -34,6 +34,7 @@ export class FindingAliases {
 type ScanFilter = {
   clause: string;
   values: string[];
+  targetId?: string;
   generation?: string;
   aliases?: Set<string>;
 };
@@ -49,19 +50,24 @@ export function indexedScans(scope?: ScanFilter) {
   const generation = aliases.length
     ? "CASE WHEN repository_generation IN (SELECT value FROM json_each(?)) THEN ? ELSE repository_generation END"
     : "repository_generation";
+  // Only the requested target can contribute unbound scans. Check all of
+  // its generations for uniqueness, even those outside the selected scope.
+  const target = scope?.targetId === undefined ? [] : [scope.targetId];
   const sql = `WITH recorded AS NOT MATERIALIZED (
     SELECT scans.*, ${generation} AS bound_generation FROM scans
   ), generations AS (
     SELECT target_id, min(bound_generation) AS generation FROM recorded
-    WHERE bound_generation IS NOT NULL GROUP BY target_id
+    WHERE bound_generation IS NOT NULL ${target.length ? "AND target_id = ?" : ""}
+    GROUP BY target_id
     HAVING count(DISTINCT bound_generation) = 1
   ), selected AS (
-    SELECT scans.*, coalesce(scans.bound_generation, generations.generation,
+    SELECT scans.*, coalesce(scans.bound_generation,
+      (SELECT generation FROM generations WHERE target_id = scans.target_id),
       'target:' || scans.target_id) AS group_key
-    FROM recorded scans LEFT JOIN generations USING(target_id)
+    FROM recorded scans
     WHERE ${scope?.clause ?? "1"}
   )`;
-  return { sql, values: [...aliases, ...(scope?.values ?? [])] };
+  return { sql, values: [...aliases, ...target, ...(scope?.values ?? [])] };
 }
 
 export const matchedOccurrences = `FROM scan_comparison_matches m
@@ -199,9 +205,6 @@ type Occurrence = {
 type Group = {
   latest: Occurrence;
   decision?: Occurrence;
-  count: number;
-  findingIds: Set<string>;
-  scans: Map<string, string>;
 };
 
 export const leadFlag = `CASE WHEN json_valid(s.recipe_json) THEN
@@ -261,6 +264,37 @@ export function preservedLeadIds(
 }
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
+  return collectGroups(
+    database,
+    scope,
+    (latest) => ({
+      latest,
+      count: 0,
+      findingIds: new Set<string>(),
+      scans: new Map<string, string>(),
+    }),
+    (group, entry) => {
+      group.count++;
+      group.findingIds.add(entry.finding);
+      group.scans.set(entry.scanId, entry.started);
+    },
+  );
+}
+
+export function openFindingCount(database: DatabaseSync, scope: ScanFilter) {
+  const index = collectGroups(database, scope, (latest) => ({ latest }));
+  let count = 0;
+  for (const group of index.groups.values())
+    if (index.status(group) === "open") count++;
+  return count;
+}
+
+function collectGroups<T extends Group>(
+  database: DatabaseSync,
+  scope: ScanFilter | undefined,
+  create: (latest: Occurrence) => T,
+  include?: (group: T, entry: Occurrence) => void,
+) {
   const index = indexedScans(scope);
   const times = new Map<string, string>();
   const compare = (a: string, b: string) => {
@@ -268,7 +302,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     const right = times.get(b)!;
     return left === right ? 0 : left < right ? -1 : 1;
   };
-  const groups = new Map<string, Group>();
+  const groups = new Map<string, T & Group>();
   const rows = database.prepare(`
     ${index.sql} SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.group_key,'recorded',s.bound_generation,'targetId',s.target_id,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
@@ -316,17 +350,10 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
       : component;
     let group = groups.get(key);
     if (!group) {
-      group = {
-        latest: entry,
-        count: 0,
-        findingIds: new Set(),
-        scans: new Map(),
-      };
+      group = create(entry);
       groups.set(key, group);
     }
-    group.count++;
-    group.findingIds.add(entry.finding);
-    group.scans.set(entry.scanId, entry.started);
+    include?.(group, entry);
     const { latest, decision } = group;
     if (
       (compare(entry.created, latest.created) ||
