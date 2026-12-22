@@ -273,6 +273,28 @@ describe("scan navigation", () => {
       };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
       deps.publishScan = async () => preview;
+      const severity = {
+        schemaVersion: 1 as const,
+        assessedAt: startedAt,
+        scanId: completedId,
+        rubricSha256: null,
+        knowledgeBaseSha256: null,
+        assessments: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            inputSha256: "a".repeat(64),
+            source: "rubric" as const,
+            decision: "assessed" as const,
+            level: "high" as const,
+            rubricLabel: null,
+            rationale: title,
+            confidence: "high" as const,
+            reviewTrigger: summary,
+          },
+        ],
+      };
+      deps.classifyScanSeverity = async () => severity;
       const publish = ["publish", "scan", "completed-scan", "--dry-run"];
       for (const [command, result] of [
         [["scans", "show", completedId], scan],
@@ -281,6 +303,7 @@ describe("scan navigation", () => {
           { scan },
         ],
         [[...publish, "--to", "linear", "--linear-team", "team"], preview],
+        [["classify-severity", "--scan", "latest"], severity],
       ] as const) {
         const args = [...command, "--format", format];
         const cli = await expectCliExit(0, args, deps, { stdout: true });

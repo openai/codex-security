@@ -331,7 +331,7 @@ async function prepareDependencies(
   expect(await readJson(path)).toEqual([{ ...match, source: null }]);
   if (existsSync(source))
     await writeJson(path, [{ ...match, source: prefix + codecSource }]);
-  expect(await call("check_sources")).toBe(true);
+  await call("check_sources");
 }
 
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
@@ -395,11 +395,7 @@ async function campaign(
                 review: prompt,
                 reports: await readReports(index, overrides),
               };
-              expect(
-                await investigation("submit_lead_findings", {
-                  findings: [],
-                }),
-              ).toBe(true);
+              await investigation("submit_lead_findings", { findings: [] });
               submitted.resolve();
             } catch (error) {
               submitted.reject(error);
@@ -592,13 +588,11 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
           "features.multi_agent_v2.max_concurrent_threads_per_session=1",
         );
         const call = toolServer(configOverrides!)!;
-        expect(
-          await call("submit_lead_findings", {
-            findings: [
-              { report: "report.sarif", run: 0, result: 0, ruleId, finding },
-            ],
-          }),
-        ).toBe(true);
+        await call("submit_lead_findings", {
+          findings: [
+            { report: "report.sarif", run: 0, result: 0, ruleId, finding },
+          ],
+        });
         await recordTurnUsage(home, "reviewer", scanDir);
         return { events: completedEvents("reviewer") };
       }),
@@ -704,9 +698,9 @@ async function scanBanner({
   withSarif?: boolean;
   expireBefore?: "dependency" | "chain";
   chain?: (
-    submit: (...findings: object[]) => Promise<boolean>,
+    submit: (...findings: object[]) => Promise<unknown>,
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
-  ) => Promise<boolean | void>;
+  ) => Promise<unknown>;
   maxCostUsd?: number;
 } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();

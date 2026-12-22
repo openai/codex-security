@@ -38,7 +38,10 @@ test("resolves exported findings against the selected Git checkout and reports l
   report.findings.push({
     ...finding,
     ...other,
-    locations: [{ ...finding.locations[0]!, path: "lost.py" }],
+    locations: [
+      { ...finding.locations[0]!, path: "lost.py" },
+      { ...finding.locations[0]!, path: "missing\u009d.py" },
+    ],
   });
   const bytes = JSON.stringify(report);
   await writeFile(input, bytes);
@@ -75,6 +78,8 @@ test("resolves exported findings against the selected Git checkout and reports l
     ],
     dependencies({ currentDirectory: directory, environment }),
   );
+  expect(result.stdout).toContain("missing\\u009d.py");
+  expect(result.stdout).not.toContain("\u009d");
   expect(JSON.parse(result.stdout)).toMatchObject({
     revision,
     model: "selected-model",

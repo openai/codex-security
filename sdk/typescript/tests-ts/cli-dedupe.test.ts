@@ -4,7 +4,7 @@ import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { rejecting } from "./support/errors.js";
 
 import { expectCliExit } from "./support/cli-expect.js";
-import { failingOutput } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 
 const args = [
   "dedupe",
@@ -42,7 +42,7 @@ test.each(["plain", "debug", "sync", "async"] as const)(
           decision: "NO_DECISION" as const,
           stage: "pair-review" as const,
           model: "gpt-5.6-sol",
-          findingIds: ["finding-one", "finding-two"],
+          findingIds: ["finding-one", "finding-two\u001b]0;test\u0007\u009d"],
           reason: "The model refused the deduplication review.",
         },
       ],
@@ -84,6 +84,7 @@ test.each(["plain", "debug", "sync", "async"] as const)(
       kind === "sync" || kind === "async" ? failingOutput(kind) : capture();
     expect(await main(args, stdout.stream, stderr.stream, deps)).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual(result);
+    expect(stdout.text()).not.toContain("\u009d");
     if ("check" in stderr) return await stderr.check();
     expect(stderr.text()).toContain("review.started");
     expect(stderr.text()).toContain("synthetic-model");
@@ -91,11 +92,37 @@ test.each(["plain", "debug", "sync", "async"] as const)(
     expect(stderr.text().includes("thread-example")).toBe(debug);
     expect(stderr.text().includes("Command failed")).toBe(debug);
     expect(stderr.text()).toContain("pair-review refused by gpt-5.6-sol");
-    expect(stderr.text()).toContain("finding-one, finding-two");
+    expect(stderr.text()).toContain("finding-one, finding-two ]0;test  ");
     expect(stderr.text()).toContain("No decision was made");
     expect(stderr.text()).toContain("kept separate");
   },
 );
+
+test("escapes filtered TOON strings without changing the selected token window", async () => {
+  const scanId = 'a\\name\u009d, "b": c and more words past the limit';
+  const deps = dependencies();
+  deps.deduplicateScan = async () => emptyDedupeResult(scanId);
+  const args = ["dedupe", "--scan", "latest"];
+  for (const view of [
+    ["--filter-output=scanId"],
+    ["--filter-output=.scanId", "--format=toon", "--token-limit=100"],
+  ]) {
+    const cli = createCliTest();
+    expect(await cli.runCli([...args, ...view], deps)).toBe(0);
+    expect(cli.stdout.text()).not.toContain("\u009d");
+    expect(JSON.parse(cli.stdout.text())).toBe(scanId);
+  }
+  const page = createCliTest();
+  expect(
+    await page.runCli(
+      [...args, "--filter-output=scanId", "--token-limit=5"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(page.stdout.text()).toStartWith("a\\name\\u009d");
+  expect(page.stdout.text()).toContain("[truncated:");
+  expect(page.stdout.text()).not.toContain("past the limit");
+});
 
 test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
   const onWorkbench = mock((_args: readonly string[], _input?: string) => ({
@@ -144,13 +171,15 @@ test("resolves a saved workflow and passes explicit service, scope and concurren
   });
   expect(JSON.parse(cli.stdout).scanId).toBe("exact-scan");
 
-  await expectCliExit(
+  const view = ["--format=toon", "--filter-output=scanId", "--token-limit=10"];
+  const { stdout } = await expectCliExit(
     0,
-    ["dedupe", "--scan", "latest", "--workflow-id", "selected", "--json"],
+    ["dedupe", "--scan", "latest", "--workflow-id", "selected", ...view],
     deps,
   );
   const [selector, defaults] = deduplicate.mock.lastCall!;
   expect(selector).toBe("latest");
+  expect(stdout).toBe("latest\n");
   expect(defaults.findingsUrl).toBeUndefined();
   expect(defaults).toMatchObject({
     allRepositories: false,

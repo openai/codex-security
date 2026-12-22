@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -24,6 +24,12 @@ test("dependency alerts exports locked releases without inference or source gran
   await writeJson(join(repository, "sub project", "package-lock.json"), {
     packages: { "node_modules/decoder": { version: "1.0.0" } },
   });
+  await writeFile(
+    join(repository, "sub project", "pnpm-lock.yaml"),
+    `packages:
+  decoder@1.0.0: {resolution: {integrity: sha512-test}}
+  decoder@1.0.0: {resolution: {integrity: sha512-test}, dev: true}`,
+  );
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.createSecurity = throwing("Unexpected inference");
   deps.requestLeadData = async (url) => {
@@ -43,6 +49,9 @@ test("dependency alerts exports locked releases without inference or source gran
     await runCli(["dependency", "alerts", "repo"], deps),
     stderr.text(),
   ).toBe(0);
+  expect(stderr.text()).toContain(
+    "sub project/pnpm-lock.yaml: 1 duplicate pnpm package ID",
+  );
   const report = JSON.parse(stdout.text());
   expect(report.version).toBe("2.1.0");
   const [alert] = report.runs[0].results;
@@ -54,7 +63,10 @@ test("dependency alerts exports locked releases without inference or source gran
     {
       version: "1.0.0",
       locations: [],
-      lockfiles: ["sub project/package-lock.json"],
+      lockfiles: [
+        "sub project/package-lock.json",
+        "sub project/pnpm-lock.yaml",
+      ],
     },
   ]);
 });
