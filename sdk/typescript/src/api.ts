@@ -426,13 +426,16 @@ interface CodexClientLike {
   resumeThread?(threadId: string, options: ThreadOptions): CodexThreadLike;
 }
 
-interface PreparedRuntime {
+interface RuntimePaths {
   codexHome: string;
   bootstrapWorkspace?: string;
-  pluginZipSource?: PluginZipSource;
-  configPath?: string;
   deepScanConfigDirectory?: string;
   deepScanConfigPath?: string;
+}
+
+interface PreparedRuntime extends RuntimePaths {
+  pluginZipSource?: PluginZipSource;
+  configPath?: string;
   providerProfile?: ProviderProfile;
   plugin: PluginInstall;
   environment: Record<string, string>;
@@ -4877,17 +4880,7 @@ export class CodexSecurity {
     } catch (error) {
       cleanupErrors.push(error);
     }
-    for (const directory of [
-      runtime?.deepScanConfigDirectory,
-      runtime?.bootstrapWorkspace,
-    ]) {
-      if (directory === undefined) continue;
-      try {
-        await cleanupSdkDirectory(directory);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
+    if (runtime) await cleanupRuntimePaths(runtime, cleanupErrors);
     if (cleanupErrors.length === 1) throw cleanupErrors[0];
     if (cleanupErrors.length > 1) {
       throw new AggregateError(
@@ -5742,20 +5735,7 @@ export class CodexSecurity {
       CODEX_HOME: runtime.codexHome,
       CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(environment),
     };
-    if (
-      runtime.bootstrapWorkspace !== undefined &&
-      (await pluginSupportsIsolatedDeepScanConfig(runtime.plugin.pluginRoot))
-    ) {
-      runtime.deepScanConfigDirectory ??= await mkdtemp(
-        join(runtime.codexHome, "codex-security-worker-"),
-      );
-      runtime.deepScanConfigPath = join(
-        runtime.deepScanConfigDirectory,
-        "deep-scan-config.toml",
-      );
-    } else {
-      runtime.deepScanConfigPath = undefined;
-    }
+    await configureDeepScanWorker(runtime, runtime.plugin.pluginRoot);
   }
 
   async #validatePolicyInputs(
@@ -6171,16 +6151,16 @@ export class CodexSecurity {
     requestedConfig: JsonObject,
     authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
-    let bootstrapWorkspace: string | undefined;
-    let deepScanConfigDirectory: string | undefined;
+    const paths: RuntimePaths = { codexHome };
     try {
       throwIfAborted(signal);
-      bootstrapWorkspace = await createIsolatedHome(
+      const bootstrapWorkspace = await createIsolatedHome(
         // Windows sandboxes can grant replacement rights on TEMP. Keep private
         // staging beside the validated home, outside it so ZIP plugins are readable.
         process.platform === "win32" ? dirname(codexHome) : temporaryRoot,
         validateLocation,
       );
+      paths.bootstrapWorkspace = bootstrapWorkspace;
       const { root: pluginRoot, zip: pluginZipSource } =
         await resolvePluginSource(
           this.config.pluginPath,
@@ -6204,15 +6184,7 @@ export class CodexSecurity {
         environment: withoutCodexHome(processEnvironment),
         signal,
       });
-      if (await pluginSupportsIsolatedDeepScanConfig(plugin.pluginRoot)) {
-        deepScanConfigDirectory = await mkdtemp(
-          join(codexHome, "codex-security-worker-"),
-        );
-      }
-      const deepScanConfigPath =
-        deepScanConfigDirectory === undefined
-          ? undefined
-          : join(deepScanConfigDirectory, "deep-scan-config.toml");
+      await configureDeepScanWorker(paths, plugin.pluginRoot);
       const credentialsAvailable =
         authentication.method === "stored_credentials"
           ? await initialCredentialsAvailable(
@@ -6222,12 +6194,9 @@ export class CodexSecurity {
             )
           : null;
       return {
-        codexHome,
-        bootstrapWorkspace,
+        ...paths,
         pluginZipSource,
         configPath,
-        deepScanConfigDirectory,
-        deepScanConfigPath,
         plugin,
         environment: {
           ...withoutCodexHome(processEnvironment),
@@ -6239,14 +6208,7 @@ export class CodexSecurity {
       };
     } catch (error) {
       const cleanupErrors: unknown[] = [];
-      for (const directory of [deepScanConfigDirectory, bootstrapWorkspace]) {
-        if (directory === undefined) continue;
-        try {
-          await cleanupSdkDirectory(directory);
-        } catch (cleanupError) {
-          cleanupErrors.push(cleanupError);
-        }
-      }
+      await cleanupRuntimePaths(paths, cleanupErrors);
       if (cleanupErrors.length > 0) {
         throw new AggregateError(
           [error, ...cleanupErrors],
@@ -8045,32 +8007,54 @@ async function readInstalledDeepScanPluginServers(
   }
 }
 
-async function readDeepScanPluginServers(
-  pluginRoot: string,
-): Promise<Record<string, unknown> | undefined> {
-  try {
-    const configuration: unknown = JSON.parse(
-      await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
-    );
-    const servers = isRecord(configuration)
-      ? configuration["mcpServers"]
-      : undefined;
-    return isRecord(servers) ? servers : undefined;
-  } catch {
-    return undefined;
+async function cleanupRuntimePaths(paths: RuntimePaths, errors: unknown[]) {
+  for (const directory of [
+    paths.deepScanConfigDirectory,
+    paths.bootstrapWorkspace,
+  ]) {
+    if (directory === undefined) continue;
+    try {
+      await cleanupSdkDirectory(directory);
+    } catch (error) {
+      errors.push(error);
+    }
   }
 }
 
-async function pluginSupportsIsolatedDeepScanConfig(
+async function pluginSupportsIsolatedDeepScanConfig(pluginRoot: string) {
+  try {
+    const config = asRecord(
+      JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8")),
+    );
+    const servers = asRecord(config?.["mcpServers"]);
+    const variables = asRecord(servers?.["codex-security"])?.["env_vars"];
+    return (
+      Array.isArray(variables) &&
+      variables.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function configureDeepScanWorker(
+  paths: RuntimePaths,
   pluginRoot: string,
-): Promise<boolean> {
-  const server = (await readDeepScanPluginServers(pluginRoot))?.[
-    "codex-security"
-  ];
-  const environment = isRecord(server) ? server["env_vars"] : undefined;
-  return (
-    Array.isArray(environment) &&
-    environment.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+) {
+  // Keep ownership across refreshes even if the plugin drops support.
+  if (
+    paths.bootstrapWorkspace === undefined ||
+    !(await pluginSupportsIsolatedDeepScanConfig(pluginRoot))
+  ) {
+    paths.deepScanConfigPath = undefined;
+    return;
+  }
+  paths.deepScanConfigDirectory ??= await mkdtemp(
+    join(paths.codexHome, "codex-security-worker-"),
+  );
+  paths.deepScanConfigPath = join(
+    paths.deepScanConfigDirectory,
+    "deep-scan-config.toml",
   );
 }
 
