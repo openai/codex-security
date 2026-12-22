@@ -5,8 +5,7 @@ import {
   scanPhaseLabel,
   scanPhaseSchema,
   type ScanProgress,
-  scanProgressUpdatesFromEvent,
-  workerStatusFromEvent,
+  scanProgressFromEvent,
 } from "../src/worker-progress.js";
 
 test("each scan and worker phase has a visible progress label", () => {
@@ -92,8 +91,9 @@ test("ignores incomplete and unrelated events", () => {
         'CODEX_SECURITY_WORKER_STATUS {"phase":"discovery","started":1,"planned":2,"filesCompleted":1,"filesTotal":2}',
     ),
   ]) {
-    expect(workerStatusFromEvent(event)).toBeNull();
-    expect(scanProgressUpdatesFromEvent(event)).toEqual([]);
+    const { updates, workerStatus } = scanProgressFromEvent(event);
+    expect(workerStatus).toBeNull();
+    expect(updates).toEqual([]);
   }
 });
 
@@ -114,7 +114,7 @@ test.each([
     const marker = message(
       `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
     );
-    expect(scanProgressUpdatesFromEvent(marker)).toEqual(valid ? [files] : []);
+    expect(scanProgressFromEvent(marker).updates).toEqual(valid ? [files] : []);
     expect(
       ScanExecutionEventSchema.safeParse({ type: "progress", progress })
         .success,
@@ -133,7 +133,7 @@ test("only the host validates and reports completed review counts", () => {
     const marker = message(
       `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
     );
-    expect(scanProgressUpdatesFromEvent(marker)).toEqual([files]);
+    expect(scanProgressFromEvent(marker).updates).toEqual([files]);
     const hosted = { type: "progress", progress } as const;
     const event = ScanExecutionEventSchema.safeParse(hosted);
     expect(event.success).toBe(completed === 2);
@@ -151,11 +151,12 @@ test("reports valid progress in order through mixed command output, ignoring dis
       `50%\r   \r${progress(2)}`,
     ].join("\r\n"),
   );
-  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+  const { updates, workerStatus } = scanProgressFromEvent(event);
+  expect(updates).toEqual([
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
-  expect(workerStatusFromEvent(event)).toBeNull();
+  expect(workerStatus).toBeNull();
 });
 
 test("reads multiple updates, extra fields and large worker counts after verbose output", () => {
@@ -167,11 +168,12 @@ test("reads multiple updates, extra fields and large worker counts after verbose
       progress(2),
     ].join("\n"),
   );
-  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+  const { updates, workerStatus } = scanProgressFromEvent(event);
+  expect(updates).toEqual([
     { phase: "discovery", filesCompleted: 1, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
-  expect(workerStatusFromEvent(event)).toEqual({
+  expect(workerStatus).toEqual({
     kind: "dispatch",
     phase: "ranking",
     planned: 2048,
@@ -192,7 +194,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
       progress(2),
     ].join("\n"),
   );
-  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+  expect(scanProgressFromEvent(event).updates).toEqual([
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
 });
@@ -210,10 +212,11 @@ test("reports only the live progress and dispatch after fenced and inline exampl
       dispatch(2),
     ].join("\n"),
   );
-  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+  const { updates, workerStatus } = scanProgressFromEvent(event);
+  expect(updates).toEqual([
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
   ]);
-  expect(workerStatusFromEvent(event)).toEqual({
+  expect(workerStatus).toEqual({
     kind: "dispatch",
     phase: "ranking",
     planned: 2,
@@ -222,12 +225,12 @@ test("reports only the live progress and dispatch after fenced and inline exampl
 });
 
 test("requires a single live dispatch marker", () => {
-  expect(
-    workerStatusFromEvent(message(["```text", dispatch(1), "```"].join("\n"))),
-  ).toBeNull();
-  for (const count of [0, 1]) {
-    expect(
-      workerStatusFromEvent(message(`${dispatch(1)}\n${dispatch(count)}`)),
-    ).toBeNull();
+  for (const text of [
+    ["```text", dispatch(1), "```"].join("\n"),
+    `${dispatch(1)}\n${dispatch(0)}`,
+    `${dispatch(1)}\n${dispatch(1)}`,
+    `${dispatch(1)}\nCODEX_SECURITY_WORKER_STATUS malformed`,
+  ]) {
+    expect(scanProgressFromEvent(message(text)).workerStatus).toBeNull();
   }
 });

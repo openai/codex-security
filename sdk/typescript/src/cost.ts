@@ -158,18 +158,13 @@ type ProgressOccurrenceQueues = Map<
   { indexes: number[]; next: number }
 >;
 
-interface UnresolvedParentCommand {
-  live: StreamedProgressItem;
-  after: number;
-}
-
 export type ParentProgressSource =
   | {
       event: Readonly<Record<string, unknown>>;
-      reconciled?: false;
+      worker?: never;
       inventory?: never;
     }
-  | { reconciled: true; inventory?: true; worker?: true };
+  | { event?: never; worker: boolean; inventory?: true };
 
 type WorkerReceipt = {
   threadId: string | null;
@@ -187,6 +182,8 @@ interface SessionReceipt {
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
 export interface ScanCostTrackerOptions {
+  /** Validated resume session. Null identifies an undated log. */
+  parentStartedAt?: number | null;
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
@@ -205,14 +202,13 @@ export interface ScanCostTrackerOptions {
     threadId: string,
     additionalThreadIds: readonly string[],
   ) => ReturnType<typeof readScanBudgetUsage>;
-  expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
   onCost?: (cost: Readonly<ScanCost>, complete: boolean) => void;
   onUsage?: (usage: Readonly<ScanTokenUsage>) => void;
   onMeasurement?: (measurement: Readonly<ScanUsageMeasurement>) => void;
   onUsageObservation?: (observation: ScanUsageObservation) => void;
   onActivity?: (activity: ScanActivity) => void;
-  onProgress?: (progress: ScanProgress, source?: ParentProgressSource) => void;
+  onProgress?: (progress: ScanProgress, source: ParentProgressSource) => void;
   onSessionEvent?: (event: ScanSessionEvent) => void;
   onWorkerEvent?: (event: ScanWorkerEvent) => void;
   onError?: (error: unknown) => void;
@@ -345,8 +341,6 @@ export class ScanCostTracker {
 
   public constructor(options: ScanCostTrackerOptions) {
     this.#options = options;
-    if (options.expectedFilesTotal !== undefined)
-      this.setExpectedFilesTotal(options.expectedFilesTotal);
   }
 
   public setExpectedFilesTotal(filesTotal: number): void {
@@ -377,17 +371,12 @@ export class ScanCostTracker {
       // omit projection kinds emitted by the new turn.
       this.#parentSession.messages = createMessageProjections();
       this.#parentSession.progress.length = 0;
-    }
-    for (const completion of this.#parentSession?.completions ?? []) {
-      completion.item = null;
-      delete completion.kind;
-      delete completion.lastCommandProgress;
-      delete completion.projection;
+      this.#parentSession.completions.length = 0;
     }
     this.#readyParentMarkers.clear();
     this.#matchedParentItems = 0;
-    this.#parentCompletionCursor = this.#parentSession?.completions.length ?? 0;
-    this.#indexedParentCompletions = this.#parentCompletionCursor;
+    this.#parentCompletionCursor = 0;
+    this.#indexedParentCompletions = 0;
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
     this.#parentItemKeys.clear();
@@ -395,8 +384,9 @@ export class ScanCostTracker {
     this.#liveParentProgress.clear();
   }
 
-  /** Observe every supported completion so repeated output keeps its occurrence. */
+  /** Match repeated live output by occurrence only when tracking saved progress. */
   public recordParentItem(event: Readonly<Record<string, unknown>>): void {
+    if (this.#options.onProgress === undefined) return;
     const item = event["item"];
     if (
       event["type"] !== "item.completed" ||
@@ -801,7 +791,7 @@ export class ScanCostTracker {
   }
 
   #recordParentSourceBoundaries(
-    command?: UnresolvedParentCommand,
+    acceptedAtStart: StreamedProgressItem | null,
   ): InventoryEvidence | undefined {
     const session = this.#parentSession;
     if (session === null) return;
@@ -993,11 +983,7 @@ export class ScanCostTracker {
         // Native current-turn review rows have their own source evidence. Their
         // eligibility does not depend on the provisional display frontier.
         (nativeOccurrence && progress.filesCompleted > 0) ||
-        (this.#savedParentProgressIsCurrent(saved) &&
-          (command === undefined ||
-            command.live !== this.#acceptedParent ||
-            command.live.position !== null ||
-            saved.position >= command.after)) ||
+        this.#savedParentProgressIsCurrent(saved, acceptedAtStart) ||
         (saved.kind !== "receipt" &&
           progress.filesCompleted > 0 &&
           this.#liveParentProgress.has(progressKey(progress)))
@@ -1071,17 +1057,6 @@ export class ScanCostTracker {
         position: at.position,
         markerIndex: at.markerIndex,
       };
-  }
-
-  #unresolvedParentCommand(): UnresolvedParentCommand | undefined {
-    const live = this.#acceptedParent;
-    if (
-      live?.position !== null ||
-      live.after === undefined ||
-      !live.markers.some((marker) => marker.accepted)
-    )
-      return undefined;
-    return { live, after: live.after };
   }
 
   #boundParentCommands(
@@ -1388,7 +1363,7 @@ export class ScanCostTracker {
         compareMarkers(saved, review) < 0 &&
         this.#parentInventoryAdmission(
           saved,
-          undefined,
+          null,
           { live: pending, after },
           inventoryWitness,
         ) !== "retained",
@@ -1422,11 +1397,10 @@ export class ScanCostTracker {
     }
     if (this.#parentSession !== null)
       this.#boundParentCommands(this.#parentSession);
-    const unresolvedCommand = this.#unresolvedParentCommand();
+    const acceptedAtStart = this.#acceptedParent;
     // Source proof and its eligible review cutoff precede inventory admission.
     // A count-rejected review can invalidate a later provisional inventory.
-    const sourceInventory =
-      this.#recordParentSourceBoundaries(unresolvedCommand);
+    const sourceInventory = this.#recordParentSourceBoundaries(acceptedAtStart);
     let witnessParent = this.#acceptedParent;
     let inventoryWitness = this.#parentInventoryWitness();
     if (
@@ -1507,7 +1481,7 @@ export class ScanCostTracker {
     ) {
       const admission = this.#parentInventoryAdmission(
         sourceInventory.source,
-        unresolvedCommand,
+        acceptedAtStart,
         undefined,
         inventoryWitness,
       );
@@ -1525,54 +1499,46 @@ export class ScanCostTracker {
     let workerCoverage: number;
     if (inventoryReconciled) {
       let retainedWorker: OrderedProgress | null = null;
-      // Reconsider compact worker receipts under the proven inventory. Keep an
-      // oversized receipt available without counting it as reviewed coverage.
+      // Rebuild per thread. A generation without an eligible marker must not
+      // erase another generation's coverage for the same worker.
+      this.#workerProgress.clear();
       for (const {
         source: session,
       } of this.#reportedSessionPositions.values()) {
         if (session.threadId === null || session.threadId === this.#threadId)
           continue;
         for (const [total, pending] of session.pendingWorkerProgress) {
-          const progress = pending.progress;
+          const latest = session.latestProgress?.progress;
           if (
             total > this.#expectedFilesTotal! ||
-            (session.filesTotal !== null && total !== session.filesTotal) ||
-            progress.filesCompleted < session.filesCompleted
+            (latest &&
+              (total !== latest.filesTotal ||
+                pending.progress.filesCompleted < latest.filesCompleted))
           )
             continue;
-          session.filesTotal = total;
-          session.filesCompleted = progress.filesCompleted;
-          const latest = session.latestWorkerProgress;
-          if (
-            latest === null ||
-            progress.filesCompleted > latest.progress.filesCompleted ||
-            pending.order > latest.order
-          )
-            session.latestWorkerProgress = pending;
+          if (preferProgress(pending, session.latestProgress))
+            session.latestProgress = pending;
           session.pendingWorkerProgress.delete(total);
           if (corrected === null || pending.order > corrected.order)
             corrected = { ...pending, owner: "worker" };
         }
-        if (
-          session.filesTotal !== null &&
-          session.filesTotal <= this.#expectedFilesTotal!
-        ) {
-          this.#workerProgress.set(session.threadId, session.filesCompleted);
-          const latest = session.latestWorkerProgress;
-          if (
-            latest !== null &&
-            (retainedWorker === null || latest.order > retainedWorker.order)
-          )
+        const latest = session.latestProgress;
+        if (latest && latest.progress.filesTotal <= this.#expectedFilesTotal!) {
+          this.#workerProgress.set(
+            session.threadId,
+            latest.progress.filesCompleted,
+          );
+          if (retainedWorker === null || latest.order > retainedWorker.order)
             retainedWorker = latest;
           if (
             parentIneligible &&
-            latest !== null &&
             (corrected === null || latest.order > corrected.order)
           )
             corrected = { ...latest, owner: "worker" };
-        } else this.#workerProgress.delete(session.threadId);
+        }
       }
-      const parentCount = this.#parentCoverage();
+      const parent = parentIneligible ? null : this.#parentProgress;
+      const parentCount = parent?.progress.filesCompleted ?? 0;
       // Project the phase from the greatest eligible coverage. A zero-count
       // inventory establishes scope but cannot mask restored worker progress.
       workerCoverage = this.#workerCoverage;
@@ -1585,10 +1551,11 @@ export class ScanCostTracker {
       )
         corrected = { ...retainedWorker, owner: "worker" };
       this.#highestFilesCompleted = Math.max(parentCount, workerCoverage);
-      if (this.#parentSession !== null) {
-        this.#parentSession.filesCompleted = parentCount;
-        this.#parentSession.filesTotal = this.#expectedFilesTotal!;
-      }
+      if (this.#parentSession !== null)
+        this.#parentSession.latestProgress = parent && {
+          progress: parent.progress,
+          order: parent.order,
+        };
     } else workerCoverage = this.#workerCoverage;
     // Compare a parent against aggregate worker coverage, not the last shard's count.
     const preferCorrection = (candidate: OrderedProgress) =>
@@ -1710,7 +1677,7 @@ export class ScanCostTracker {
     const pending = history?.find((saved) => {
       const admission = this.#parentInventoryAdmission(
         saved,
-        unresolvedCommand,
+        acceptedAtStart,
         undefined,
         inventoryWitness,
       );
@@ -1733,11 +1700,11 @@ export class ScanCostTracker {
         workerCoverage,
         eligible.progress.filesCompleted,
       );
-      if (this.#parentSession !== null) {
-        this.#parentSession.filesCompleted = eligible.progress.filesCompleted;
-        this.#parentSession.filesTotal =
-          this.#expectedFilesTotal ?? eligible.progress.filesTotal;
-      }
+      if (this.#parentSession !== null)
+        this.#parentSession.latestProgress = {
+          progress: eligible.progress,
+          order: eligible.order,
+        };
       if (preferCorrection(eligible))
         corrected = { ...eligible, owner: "parent" };
     }
@@ -1804,8 +1771,7 @@ export class ScanCostTracker {
     };
     if (duplicate) return inventoryWitness;
     this.#options.onProgress?.(progress, {
-      reconciled: true,
-      ...(displaySource?.owner === "worker" ? { worker: true } : {}),
+      worker: displaySource?.owner === "worker",
       // Recovered prefix scope can invalidate coverage even when a later
       // inventory restores the same total. Synchronize the API's count too.
       ...(inventoryReconciled ? { inventory: true } : {}),
@@ -1813,16 +1779,25 @@ export class ScanCostTracker {
     return inventoryWitness;
   }
 
-  #savedParentProgressIsCurrent(saved: SessionProgress): boolean {
+  #savedParentProgressIsCurrent(
+    saved: SessionProgress,
+    acceptedAtStart: StreamedProgressItem | null,
+  ): boolean {
     if (compareMarkers(saved, this.#parentFrontier) <= 0) return false;
+    const live = this.#acceptedParent;
+    if (live === null) return true;
     // An outer tool result has its own completion order. Native output does not
     // identify whether its text was copied from a nested command or emitted
     // directly, so text equality and call-start time cannot establish a copy.
     // Treat it as a receipt; a copied truncated preview can consequently hide
     // omitted same-count phases from its earlier command. This is best effort.
-    if (saved.kind === "receipt") return true;
-    const live = this.#acceptedParent;
-    if (live === null) return true;
+    // Only a live item already accepted at the start of this pass can bound
+    // an independent receipt behind its unresolved, lossy command output.
+    if (
+      saved.kind === "receipt" &&
+      (live !== acceptedAtStart || live.position !== null)
+    )
+      return true;
     // A later saved occurrence may legitimately repeat an earlier live tuple,
     // including progress recovered only from the original multipart response.
     if (live.position !== null) return saved.position > live.position;
@@ -1877,20 +1852,6 @@ export class ScanCostTracker {
     if (this.#threadId !== null) return;
     this.#threadId = threadId ?? null;
     if (this.#timer !== null) return;
-    if (
-      this.#options.maxCostUsd === undefined &&
-      this.#options.onCost === undefined &&
-      this.#options.onUsage === undefined &&
-      this.#options.onMeasurement === undefined &&
-      this.#options.onUsageObservation === undefined &&
-      this.#options.onActivity === undefined &&
-      this.#options.activityObservations?.verifyDirectory === undefined &&
-      this.#options.onProgress === undefined &&
-      this.#options.onSessionEvent === undefined &&
-      this.#options.onWorkerEvent === undefined
-    ) {
-      return;
-    }
     let polling = false;
     let rerun = false;
     const poll = () => {
@@ -2085,13 +2046,22 @@ export class ScanCostTracker {
     const usages = new Map<string, ScanTokenUsage | null>();
     if (this.#threadId !== null) usages.set(this.#threadId, null);
     for (const [id, receipt] of this.#receipts) usages.set(id, receipt.usage);
-    const workerReceipts = await readWorkerReceipts(
+    await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
       usages,
+      collectionErrors,
     );
-    collectionErrors.push(...workerReceipts.errors);
-    for (const [threadId, receipt] of workerReceipts.usages)
+    // Retained attempts survive a failed read and can acquire a thread ID later.
+    // A native rollout must confirm the cumulative total for each known worker.
+    let missingThreadCount = 0;
+    const pendingWorkers = new Map<string, ScanTokenUsage | null>();
+    for (const { threadId, usage } of this.#workerReceipts.values()) {
+      if (threadId === null) missingThreadCount++;
+      else retainThreadUsage(pendingWorkers, threadId, usage);
+    }
+    const hasWorkerReceipt = pendingWorkers.size > 0;
+    for (const [threadId, receipt] of pendingWorkers)
       retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
@@ -2142,7 +2112,6 @@ export class ScanCostTracker {
 
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
-    const incomplete = new Set(workerReceipts.usages.keys());
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2196,13 +2165,14 @@ export class ScanCostTracker {
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
-          (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
+          (pendingWorkers.get(threadId)?.total_tokens ?? 0)
       )
-        incomplete.delete(threadId);
+        pendingWorkers.delete(threadId);
       retainThreadUsage(usages, threadId, session.usage);
       if (!observe) continue;
+      const parent = threadId === this.#threadId;
       let worker: number | undefined;
-      if (threadId !== this.#threadId) {
+      if (!parent) {
         worker = this.#workers.get(threadId);
         if (worker === undefined) {
           worker = this.#workers.size + 1;
@@ -2265,31 +2235,45 @@ export class ScanCostTracker {
           session.eventPosition,
         );
       }
-      if (session === reported.source || session.position > reported.progress) {
-        if (session !== reported.source) {
-          // An archive can continue an existing rollout. Keep admitted marker
-          // state and process only the suffix unique to this copy.
-          const prior = reported.source;
+      const prior = reported.source;
+      const parentStartedAt = this.#parentSession
+        ? this.#parentSession.startedAt
+        : this.#options.parentStartedAt;
+      if (
+        parent &&
+        parentStartedAt !== undefined &&
+        session.startedAt !== parentStartedAt
+      ) {
+        // Live matches belong to one parent rollout. Other generations of the
+        // same thread still contribute usage and events, but have their own positions.
+        session.progress.length = 0;
+        session.completions.length = 0;
+      } else if (session === prior || session.position > reported.progress) {
+        if (session !== prior) {
+          // A live event can index parsed completions before file.close settles.
+          // Keep that prefix even when a failed close delayed reporting it.
+          const indexed =
+            prior.completions[this.#indexedParentCompletions - 1]?.position ??
+            0;
+          if (session.position < indexed) continue;
+          const through = Math.max(indexed, reported.progress);
           const continueAfter = <T extends { position: number }>(
             previous: T[],
             next: T[],
           ) =>
             previous
-              .filter((item) => item.position <= reported.progress)
-              .concat(next.filter((item) => item.position > reported.progress));
+              .filter((item) => item.position <= through)
+              .concat(next.filter((item) => item.position > through));
           session.progress = continueAfter(prior.progress, session.progress);
           session.completions = continueAfter(
             prior.completions,
             session.completions,
           );
-          session.latestWorkerProgress = prior.latestWorkerProgress;
+          session.latestProgress = prior.latestProgress;
           session.pendingWorkerProgress = prior.pendingWorkerProgress;
-          session.filesCompleted = prior.filesCompleted;
-          session.filesTotal = prior.filesTotal;
           reported.source = session;
         }
         reported.progress = session.position;
-        const parent = threadId === this.#threadId;
         let inventoryWitness: ProgressOrder | undefined;
         if (parent) {
           this.#parentSession = session;
@@ -2299,9 +2283,14 @@ export class ScanCostTracker {
           this.#matchParentCompletions();
           inventoryWitness = this.#reconcileParentProgress();
         }
-        const command = parent ? this.#unresolvedParentCommand() : undefined;
+        const acceptedAtStart = this.#acceptedParent;
         const reviewed = this.#parentInventoryBoundary?.reviewed === true;
-        this.#reportSessionProgress(session, parent, command, inventoryWitness);
+        this.#reportSessionProgress(
+          session,
+          parent,
+          acceptedAtStart,
+          inventoryWitness,
+        );
         if (parent) {
           // A newly admitted review locates inventories parked earlier in this
           // batch. Reconsider them before the final refresh returns.
@@ -2309,7 +2298,7 @@ export class ScanCostTracker {
             this.#reportSessionProgress(
               session,
               true,
-              command,
+              acceptedAtStart,
               inventoryWitness,
             );
           this.#reconcileParentProgress();
@@ -2318,7 +2307,6 @@ export class ScanCostTracker {
       this.#reportedSessionPositions.set(eventStream, reported);
     }
     let usage: ScanTokenUsage | null = null;
-    let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
       if (value === null) {
@@ -2326,7 +2314,7 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (incomplete.has(threadId)) missingThreadCount += 1;
+      if (pendingWorkers.has(threadId)) missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
     if (collectionErrors.length > 0)
@@ -2346,7 +2334,7 @@ export class ScanCostTracker {
               ? [
                   ...Array.from(usages.keys(), (id) => `thread:${id}`),
                   ...Array.from(
-                    workerReceipts.attemptIds,
+                    this.#workerReceipts.keys(),
                     (id) => `worker-attempt:${id}`,
                   ),
                 ].sort()
@@ -2355,7 +2343,7 @@ export class ScanCostTracker {
         // A blocking read leaves a native-only subtotal unconfirmed until the retry.
         blockingReadError === undefined ||
           this.#receipts.size > 0 ||
-          workerReceipts.usages.size > 0,
+          hasWorkerReceipt,
       );
     // Preserve measured usage and every diagnostic when several logs fail together.
     if (collectionErrors.length === 1) throw collectionErrors[0];
@@ -2466,7 +2454,7 @@ export class ScanCostTracker {
 
   #parentInventoryAdmission(
     saved: SessionProgress,
-    command?: UnresolvedParentCommand,
+    acceptedAtStart: StreamedProgressItem | null,
     corroboration?: { live: StreamedProgressItem; after: ProgressOrder },
     inventoryWitness?: ProgressOrder,
   ): "current" | "proven" | "retained" | undefined {
@@ -2501,13 +2489,7 @@ export class ScanCostTracker {
       return "proven";
     if (
       this.#parentCoverage() > 0 ||
-      !this.#savedParentProgressIsCurrent(saved) ||
-      (command !== undefined &&
-        command.live === this.#acceptedParent &&
-        command.live.position === null &&
-        this.#parentProgress !== null &&
-        saved.position < command.after &&
-        compareMarkers(saved, this.#parentFrontier) > 0)
+      !this.#savedParentProgressIsCurrent(saved, acceptedAtStart)
     )
       return "retained";
     return "current";
@@ -2523,19 +2505,12 @@ export class ScanCostTracker {
   #reportSessionProgress(
     session: SessionUsage,
     parent: boolean,
-    command?: UnresolvedParentCommand,
+    acceptedAtStart: StreamedProgressItem | null,
     inventoryWitness?: ProgressOrder,
   ): void {
     if (this.#options.onProgress === undefined || session.threadId === null) {
       return;
     }
-    const live = this.#acceptedParent;
-    const current = this.#parentProgress;
-    const unresolvedCommandState =
-      parent &&
-      command?.live === live &&
-      live?.position === null &&
-      current !== null;
     // Parent rows are source evidence, not a notification queue. Admission or
     // temporary scope exclusion cannot discard an unresolved occurrence.
     // Worker receipts are independent and retain their compact summaries below.
@@ -2546,7 +2521,7 @@ export class ScanCostTracker {
       const inventory = parent
         ? this.#parentInventoryAdmission(
             saved,
-            command,
+            acceptedAtStart,
             undefined,
             inventoryWitness,
           )
@@ -2568,21 +2543,10 @@ export class ScanCostTracker {
         this.#rememberParentFact(savedProgress(saved));
       }
       if (
-        unresolvedCommandState &&
-        saved.position < (command?.after ?? Infinity) &&
-        compareMarkers(saved, this.#parentFrontier) > 0 &&
-        !provenInventory &&
-        progress.filesCompleted <= this.#highestFilesCompleted
-      ) {
-        // Keep lossy-output ambiguity across marker-free anchors; a current
-        // state or greater coverage must supply the missing progress evidence.
-        continue;
-      }
-      if (
         parent &&
         !provenInventory &&
         !greaterCoverage &&
-        !this.#savedParentProgressIsCurrent(saved)
+        !this.#savedParentProgressIsCurrent(saved, acceptedAtStart)
       )
         continue;
       if (saved.kind === "duplicate") {
@@ -2592,11 +2556,11 @@ export class ScanCostTracker {
       const expectedFilesTotal = this.#expectedFilesTotal;
       const parentInventory = inventoryMarker;
       const order = (saved.order ??= ++this.#progressOrder);
+      const latest = session.latestProgress?.progress;
       if (
-        (!parent &&
-          session.filesTotal !== null &&
-          progress.filesTotal !== session.filesTotal) ||
-        (!parentInventory && progress.filesCompleted < session.filesCompleted)
+        latest &&
+        ((!parent && progress.filesTotal !== latest.filesTotal) ||
+          (!parentInventory && progress.filesCompleted < latest.filesCompleted))
       )
         continue;
       if (
@@ -2622,9 +2586,7 @@ export class ScanCostTracker {
         }
         continue;
       }
-      session.filesTotal = progress.filesTotal;
-      session.filesCompleted = progress.filesCompleted;
-      if (!parent) session.latestWorkerProgress = { progress, order };
+      session.latestProgress = { progress, order };
       if (parentInventory && this.#highestFilesCompleted > 0) {
         // An inventory behind admitted review changes scope without replaying
         // its earlier phase. At zero coverage it follows normal source-ordered
@@ -2717,10 +2679,7 @@ export class ScanCostTracker {
             };
       // Distinct equal-valued receipts still advance source ownership/order.
       if (displayed !== null && progressKey(displayed.update) === key) continue;
-      this.#options.onProgress(
-        update,
-        parent ? { reconciled: true } : undefined,
-      );
+      this.#options.onProgress(update, { worker: !parent });
     }
   }
 }
@@ -2774,21 +2733,10 @@ async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
   sessions: Map<string, ScanTokenUsage | null>,
-): Promise<{
-  usages: Map<string, ScanTokenUsage | null>;
-  unknownAttempts: number;
-  attemptIds: Set<string>;
-  errors: unknown[];
-}> {
-  const usages = new Map<string, ScanTokenUsage | null>();
+  errors: unknown[],
+): Promise<void> {
+  if (store === undefined) return;
   const attempts = new Set<string>();
-  const result = {
-    usages,
-    unknownAttempts: 0,
-    attemptIds: attempts,
-    errors: new Array<unknown>(),
-  };
-  if (store === undefined) return result;
   const { directory, scanId } = store;
   try {
     const directoryInfo = await lstat(directory);
@@ -2809,7 +2757,7 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (!isMissingFile(error)) result.errors.push(error);
+        if (!isMissingFile(error)) errors.push(error);
         continue;
       }
       if (
@@ -2834,19 +2782,8 @@ async function readWorkerReceipts(
       retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
-    if (!isMissingFile(error)) result.errors.push(error);
+    if (!isMissingFile(error)) errors.push(error);
   }
-  // As with native sessions, a later read failure cannot erase observed usage.
-  // Keep attempts separate so a worker's initial unknown identity can resolve.
-  for (const [attemptId, { threadId, usage }] of retained) {
-    attempts.add(attemptId);
-    if (threadId === null) {
-      result.unknownAttempts += 1;
-      continue;
-    }
-    retainThreadUsage(usages, threadId, usage);
-  }
-  return result;
 }
 
 export async function* sessionFiles(directory: string): AsyncGenerator<string> {

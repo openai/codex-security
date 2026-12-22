@@ -96,39 +96,36 @@ export type ScanWorkerStatus = {
   kind: "dispatch";
 } & z.infer<typeof dispatchSchema>;
 
-export function workerStatusFromEvent(
+export function scanProgressFromEvent(
   event: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return null;
-  }
-  const item = event["item"];
-  if (item["type"] === "agent_message") return dispatchStatus(item);
-  return null;
-}
-
-export function scanProgressUpdatesFromEvent(
-  event: Readonly<Record<string, unknown>>,
-): ScanProgress[] {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return [];
-  }
-  const item = event["item"];
-  const output =
-    item["type"] === "agent_message"
-      ? item["text"]
-      : item["type"] === "command_execution"
-        ? item["aggregated_output"]
-        : null;
-  return typeof output === "string" ? scanProgressUpdatesFromText(output) : [];
+): { updates: ScanProgress[]; workerStatus: ScanWorkerStatus | null } {
+  const item = event["type"] === "item.completed" ? event["item"] : null;
+  if (!isRecord(item)) return { updates: [], workerStatus: null };
+  const agent = item["type"] === "agent_message";
+  const output = agent
+    ? item["text"]
+    : item["type"] === "command_execution"
+      ? item["aggregated_output"]
+      : null;
+  const lines = typeof output === "string" ? linesOutsideFences(output) : [];
+  return {
+    updates: progressUpdates(lines),
+    workerStatus: agent ? dispatchStatus(lines) : null,
+  };
 }
 
 export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
+  return progressUpdates(linesOutsideFences(output));
+}
+
+function progressUpdates(lines: string[]): ScanProgress[] {
   const updates: ScanProgress[] = [];
-  for (const line of linesOutsideFences(output)) {
+  for (const line of lines) {
     if (!line.startsWith(SCAN_PROGRESS_PREFIX)) continue;
-    const progress = scanProgressFromMarker(line);
-    if (progress !== null) updates.push(progress);
+    const parsed = scanProgressSchema.safeParse(
+      parseJson(() => line.slice(SCAN_PROGRESS_PREFIX.length)),
+    );
+    if (parsed.success) updates.push(parsed.data);
   }
   return updates;
 }
@@ -159,20 +156,8 @@ function linesOutsideFences(text: string): string[] {
   return lines;
 }
 
-function scanProgressFromMarker(marker: string): ScanProgress | null {
-  const parsed = scanProgressSchema.safeParse(
-    parseJson(() => marker.slice(SCAN_PROGRESS_PREFIX.length)),
-  );
-  return parsed.success ? parsed.data : null;
-}
-
-function dispatchStatus(
-  item: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (typeof item["text"] !== "string") return null;
-  const markers = linesOutsideFences(item["text"]).filter((line) =>
-    line.startsWith(WORKER_STATUS_PREFIX),
-  );
+function dispatchStatus(lines: string[]): ScanWorkerStatus | null {
+  const markers = lines.filter((line) => line.startsWith(WORKER_STATUS_PREFIX));
   const marker = markers[0];
   if (markers.length !== 1 || marker === undefined) return null;
   const parsed = dispatchSchema.safeParse(
