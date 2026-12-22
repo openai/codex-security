@@ -132,7 +132,6 @@ describe("offline artifact export", () => {
       // Legacy steps can be a single string, including a spreadsheet formula.
       doc.findings[0].attackPath.steps = "=verify";
       const findings = JSON.stringify(doc)
-        .replace('"startLine":41', '"startLine":41.0')
         .replace('"run":2,', '"run":2.0,')
         .replace('"result":3,', '"result":3e0,');
       await writeFile(path, findings);

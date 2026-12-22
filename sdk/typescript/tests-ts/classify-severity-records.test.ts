@@ -77,13 +77,8 @@ test.each([
       requests.push(request);
       expect(request.model).toBe(original.model);
       expect(request.effort).toBe(original.effort);
-      expect(JSON.parse(request.prompt).rubric).toEqual([
-        original.rubric.markdown,
-      ]);
       expect(request.trustedInstructions).toContain("Do not use tools");
       expect(request.schema).toHaveProperty("required");
-      expect(request.prompt).toContain(original.records[0]!.findingJson);
-      expect(JSON.parse(request.prompt).finding.severity.level).toBe("low");
       return { ...answer(request), level: votes[requests.length - 1] };
     });
     expect(result).toMatchObject({
@@ -104,6 +99,11 @@ test.each([
     expect(requests).toHaveLength(3);
     expect(new Set(requests.map(({ requestId }) => requestId)).size).toBe(3);
     expect(new Set(requests.map(({ prompt }) => prompt)).size).toBe(1);
+    const prompt = requests[0]!.prompt;
+    const { rubric, finding } = JSON.parse(prompt);
+    expect(rubric).toEqual([original.rubric.markdown]);
+    expect(finding.severity.level).toBe("low");
+    expect(prompt).toContain(original.records[0]!.findingJson);
     expect(result.assessments[0]).not.toHaveProperty("findingId");
   },
 );

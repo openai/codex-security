@@ -1082,14 +1082,17 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  const competingKeys = {
+    OPENAI_API_KEY: "competing",
+    CODEX_API_KEY: "competing",
+  };
   test.each([
     ["amazon-bedrock", {}],
-    [
-      "amazon-bedrock-runtime",
-      { OPENAI_API_KEY: "competing", CODEX_API_KEY: "competing" },
-    ],
+    ["amazon-bedrock", competingKeys],
+    ["amazon-bedrock-runtime", {}],
+    ["amazon-bedrock-runtime", competingKeys],
   ] as const)(
-    "planning with %s uses AWS credentials without OpenAI credentials or a Cyber program",
+    "planning with %s and %j uses only AWS credentials and no Cyber program",
     async (provider, keys) => {
       const home = await temporaryDirectory();
       const repo = await temporaryDirectory();

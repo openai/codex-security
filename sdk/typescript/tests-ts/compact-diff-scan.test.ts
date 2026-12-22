@@ -2,7 +2,7 @@ import { nodeCommand, writeSource } from "./support/shell.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { git } from "./git-fixture.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
@@ -287,10 +287,14 @@ test.each(["object", "Markdown"])(
     const draftManifest = await readJson<ScanManifest>(
       join(scanDir, "scan-manifest.json"),
     );
-    const { snapshotDigest } = draftManifest.scan.target;
-    expect(snapshotDigest).toMatch(
-      /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/,
+    const digest = hash(
+      "sha256",
+      ["codex-security-diff/v1", "range", baseRevision, headRevision].join(
+        "\0",
+      ),
     );
+    const snapshotDigest = `codex-security-snapshot/v1:sha256:${digest}`;
+    expect(draftManifest.scan.target.snapshotDigest).toBe(snapshotDigest);
     const provisionalModel = readFileSync(modelPath, "utf8");
     await call("complete_codex_security_scan", ref);
     const completed = await call("get_codex_security_completed_scan", ref);
