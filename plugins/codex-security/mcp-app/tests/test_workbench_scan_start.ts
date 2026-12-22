@@ -65,7 +65,7 @@ test(
 );
 
 test(
-  "prompt and headless launches join the same selection as the CLI",
+  "prompt and headless launches only join an existing scan for the same thread and selection",
   linux,
   async (t) => {
     const { state, command, targetPath, scanRoot, openDatabase } =
@@ -96,10 +96,9 @@ test(
       )
         await writeFile(join(targetPath, "new.py"), "changes");
       const args = { ...fields, ...settings };
-      const start = (joinOnly: boolean) =>
-        startScan(dbPath, name, { ...args, joinOnly });
-      assert.deepEqual(await start(true), { newScanTarget: targetPath });
-      const created = await start(false);
+      const joinExisting = () => command(name, { ...args, joinOnly: true });
+      assert.deepEqual(await joinExisting(), { newScanTarget: targetPath });
+      const created = await startScan(dbPath, name, args);
       assert.equal(created.startDisposition, "created");
       if (
         "diffTargetKind" in settings &&
@@ -113,11 +112,10 @@ test(
       assert.equal(created.scan.model, "model");
       assert.equal(Boolean(created.scan.handoffClaimToken), name === headless);
       assert.equal((await stat(created.scan.scanDir)).mode & 0o777, 0o700);
-      const joined = await start(true);
-      assert.equal(joined.startDisposition, "joined");
-      const expected = await command(name, { ...args, joinOnly: true });
-      assert.deepEqual(joined, expected);
-      assert.deepEqual(created, { ...expected, startDisposition: "created" });
+      assert.deepEqual(await joinExisting(), {
+        ...created,
+        startDisposition: "joined",
+      });
       assert.deepEqual(
         await startScan(dbPath, name, {
           ...args,
@@ -239,7 +237,6 @@ test(
     const created = await start();
     assert.equal(created.results.handoffStatus, "pending");
     assert.deepEqual(created.validationProviderConfiguration, validation);
-    assert.deepEqual(await start(), created);
     assert.deepEqual(await command("start-scan", args), created);
   },
 );
@@ -319,9 +316,10 @@ test(
         ...args,
         ...more,
       });
-    const pending = await start();
+    const pending = await command("start-scan", args);
     assert.equal(pending.confirmationRequired, true);
-    assert.deepEqual(pending, await command("start-scan", args));
+    assert.equal(pending.otherRunningDeepScans.length, 1);
+    assert.equal(pending.otherRunningDeepScans[0].scanId, scanId);
     const consent = {
       confirmedConcurrentScanId: [scanId],
       workspaceVersion: pending.workspaceVersion,
@@ -329,12 +327,10 @@ test(
     await command("save-workspace", { ...fields, userContext: "updated" });
     await assert.rejects(start(consent), /current workspace setup/);
     consent.workspaceVersion = (await start()).workspaceVersion;
-    const launched = await start(consent);
-    assert.ok(launched.results.scanId);
-    assert.deepEqual(
-      await start(consent),
-      await command("start-scan", { ...args, ...consent }),
-    );
+    const launched = await command("start-scan", { ...args, ...consent });
+    assert.ok(launched.results?.scanId);
+    assert.notEqual(launched.results.scanId, scanId);
+    assert.deepEqual(await start(consent), launched);
     await rm(heartbeat);
     const { otherRunningDeepScans } = await importSource(
       "src/workbench/deep-admission.ts",
@@ -383,6 +379,17 @@ test(
     assert.equal((await start()).results.progress.status, "running");
   },
 );
+
+async function assertNoLaunch(
+  db: DatabaseSync,
+  scanRoot: string,
+  targetPath: string,
+) {
+  assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+  await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+    code: "ENOENT",
+  });
+}
 
 test(
   "concurrent prompt launches join the winner without a duplicate workspace",
@@ -445,10 +452,7 @@ test(
       }),
       /changed/,
     );
-    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
-    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
-      code: "ENOENT",
-    });
+    await assertNoLaunch(db, scanRoot, targetPath);
   },
 );
 
@@ -477,10 +481,7 @@ test(
       });
     count.run(9007199254740992n);
     await assert.rejects(start(), /maxDiscoveryRuns/);
-    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
-    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
-      code: "ENOENT",
-    });
+    await assertNoLaunch(db, scanRoot, targetPath);
     await command("save-workspace", fields);
     count.run(9007199254740991n);
     const created = await start();
@@ -508,10 +509,7 @@ test(
     );
     const start = () => command("start-scan", { workspaceId, scanRoot });
     await assert.rejects(start(), /max_discovery_runs/);
-    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
-    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
-      code: "ENOENT",
-    });
+    await assertNoLaunch(db, scanRoot, targetPath);
 
     await command("save-workspace", {
       ...fields,
