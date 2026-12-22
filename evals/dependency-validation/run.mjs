@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
-import {
-  cp,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { hostedCommand, invokeCli, writeCliLogs } from "./cli.mjs";
+import {
+  hostedCommand,
+  invokeCli,
+  runPaths,
+  startRun,
+  writeCliLogs,
+} from "./cli.mjs";
 import { gradeMixed, gradeStack } from "./grade.mjs";
 import {
   git,
@@ -70,20 +68,9 @@ if (
 }
 const selected =
   values.case && values.case !== "all" ? [values.case] : allCases;
-const cli = values.cli && (await realpath(resolve(values.cli)));
-const out = values.out
-  ? resolve(values.out)
-  : await mkdtemp(join(tmpdir(), "dependency-results-"));
-if (values.out) await mkdir(out, { mode: 0o700 });
+const { cli, out } = await runPaths(values, "dependency-results-");
 const scratch = await mkdtemp(join(tmpdir(), "dependency-samples-"));
-const abort = new AbortController();
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.once(signal, () => {
-    process.exitCode = signal === "SIGTERM" ? 143 : 130;
-    abort.abort();
-  });
-}
-console.log("Results: " + out);
+const signal = startRun(out);
 
 async function runJson(repo, args, input) {
   const result = await invokeCli(
@@ -92,7 +79,7 @@ async function runJson(repo, args, input) {
     [...hostedCommand, ...args, "--json"],
     {
       input,
-      signal: abort.signal,
+      signal,
     },
   );
   if (result.code !== 0)
@@ -300,7 +287,7 @@ try {
   if (mode === "live") {
     const results = [];
     for (const id of selected) {
-      if (abort.signal.aborted) break;
+      if (signal.aborted) break;
       const runDir = join(out, id);
       await mkdir(runDir, { mode: 0o700 });
       const mixed = id.startsWith("mixed-");
@@ -372,7 +359,7 @@ try {
       const start = performance.now();
       try {
         const processResult = await invokeCli(cli, fixture.repo, args, {
-          signal: abort.signal,
+          signal,
         });
         result.elapsedMs = Math.round(performance.now() - start);
         await writeCliLogs(runDir, processResult);

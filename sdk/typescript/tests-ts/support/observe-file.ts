@@ -41,7 +41,7 @@ export function observeFile(
     get closed() {
       return closed;
     },
-    restore() {
+    [Symbol.dispose]() {
       open.mockRestore();
       read.mockRestore();
       close.mockRestore();

@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { validationSummary } from "../src/validation-provider-report.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   ValidationProviderSettingsSchema,
   type ValidationProviderSettings,
@@ -24,8 +24,7 @@ const token = { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" };
 const org = "50000000-0000-4000-8000-000000000001";
 const appId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const settings = { target_url: target, application_id: appId };
-const { temporaryDirectory, cleanup } = createApiTestFixtures("tenzai-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "tenzai-");
 
 function finding(index = 1) {
   const id = String(index).padStart(24, "0");

@@ -1,4 +1,4 @@
-import { workbenchPath } from "./support/commands.ts";
+import { viaCli, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
@@ -585,7 +585,7 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
     child.child.stdin.end(input);
     return JSON.parse((await child).stdout) as Record<string, unknown>;
   };
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const run = await store.begin({
     targetPath,
     scope: ".",
@@ -892,7 +892,7 @@ for (const [change, error] of [
         await f.publish();
       } else if (change === "coordinator") {
         f.setTime(120);
-        const replacement = new WorkbenchDeepScanStore(f.runWorkbench);
+        const replacement = new WorkbenchDeepScanStore(viaCli(f.runWorkbench));
         const { run } = await replacement.claimCoordinator({
           scanId: f.run.scanId,
           threadId: owner,

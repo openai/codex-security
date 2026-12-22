@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { viaCli } from "./support/commands.ts";
 import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import {
   assertWorkerPermissionProfile,
@@ -118,7 +119,7 @@ export async function testDeepScanContextSnapshots() {
       owner,
     ]);
     await update(scanId, original);
-    const init = new WorkbenchDeepScanStore(runWorkbench);
+    const init = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const scans = [
       await init.begin({ scanId, threadId: owner, scanRoot }),
       await init.begin({
@@ -142,7 +143,7 @@ export async function testDeepScanContextSnapshots() {
           index === 0 ? "../../../../sdk/typescript/_bundled_plugin" : "../..",
         );
         await update(scanId, later);
-        const store = new WorkbenchDeepScanStore(runWorkbench);
+        const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
         const run = await store.begin({ scanId, threadId: owner, scanRoot });
         assert.ok(createdAt);
         assert.equal(run.createdAt, createdAt);
