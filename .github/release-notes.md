@@ -177,6 +177,7 @@
 - reject evidence writes after an investigation closes ([#4226](https://github.com/openai/codex-security/pull/4226))
 - preserve existing files on write failures and verify exports ([#4228](https://github.com/openai/codex-security/pull/4228))
 - restore explicit reviews when upgrading Standard previews ([#4234](https://github.com/openai/codex-security/pull/4234))
+- speed up repository listing ([#4156](https://github.com/openai/codex-security/pull/4156))
 
 </details>
 
