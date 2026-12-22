@@ -27,7 +27,7 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type { FindingSearchScope } from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-store.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,

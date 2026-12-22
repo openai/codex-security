@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { SCAN_SEVERITIES, ScanSettingsSchema } from "./scan-settings.js";
 import { recoveredScanCost } from "./scan-cost-schema.js";
-import type { FindingSearchScope } from "./finding-retrieval.js";
+import type { FindingSearchScope } from "./finding-store.js";
 import type { CustomPublicationResult } from "./custom-publish.js";
 
 const ids = z.array(z.string());
