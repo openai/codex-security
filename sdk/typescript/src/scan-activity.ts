@@ -199,7 +199,7 @@ function unwrapCommand(command: string) {
     }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?[a-z]+(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
+    /^((?:\/[\w./+-]+|[a-z]+)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
   const argv = match?.[1]?.split(/\s+/u);
