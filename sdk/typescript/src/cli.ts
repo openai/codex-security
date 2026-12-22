@@ -133,6 +133,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import {
+  escapeFindingOutput,
   escapeReportOutput,
   formatOutputView,
   type TokenView,
@@ -3402,13 +3403,16 @@ export async function main(
       removeSignals();
     }
   }
+  let findingResult: unknown;
   async function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const { signal, removeSignals } = commandSignal(dependencies);
     try {
-      return await run(signal);
+      const result = await run(signal);
+      if (frameworkFlags.filters.length) findingResult = result;
+      return result;
     } catch (error) {
       errorOutput.write(
         `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
@@ -7116,13 +7120,11 @@ export async function main(
               },
             );
             for (const refusal of result.refusals ?? []) {
-              try {
-                errorOutput.write(
-                  `${CLI_NAME}: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
-                );
-              } catch {
-                // Optional diagnostics must not discard the completed result.
-              }
+              const message = `${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.`;
+              writeOptionalDiagnostic(
+                errorOutput,
+                `${CLI_NAME}: ${diagnosticValue(message)}\n`,
+              );
             }
             return result;
           });
@@ -10142,6 +10144,17 @@ export async function main(
           tokenView,
           !!reportFormat,
         );
+    }
+    if (
+      !inspection &&
+      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
+    ) {
+      response = escapeFindingOutput(
+        response,
+        formats.at(-1) ?? "toon",
+        findingResult,
+        fullOutput ? undefined : frameworkFlags.filters.at(-1),
+      );
     }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
