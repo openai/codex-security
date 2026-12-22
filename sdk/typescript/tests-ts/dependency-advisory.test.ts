@@ -535,8 +535,10 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("2.1+cpu", "==2.1")).toBe(true);
   expect(affected("2.1+cpu", ">=2.1+cpu")).toBeUndefined();
   expect(affected("1.0rc2", ">1.0rc1,<1.1")).toBe(true);
-  expect(affected("1.0+cpu", ">1.0rc1")).toBe(true);
-  expect(affected("1.0.post1", ">1.0rc1")).toBe(true);
+  for (const suffix of ["+cpu", ".post1"]) {
+    expect(affected("1.0rc1" + suffix, ">1.0rc1")).toBe(false);
+    expect(affected("1.0" + suffix, ">1.0rc1")).toBe(true);
+  }
   expect(affected("1.0rc2", "<1.0")).toBe(false);
   expect(affected("1.0.post1", ">1.0")).toBe(false);
   expect(affected("1.0.poſt1", ">1.0")).toBeUndefined();
