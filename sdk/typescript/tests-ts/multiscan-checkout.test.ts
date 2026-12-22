@@ -261,9 +261,7 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("stubborn");
     const checkout = join(paths.output, "checkouts", "stubborn");
     const run = mock(completeRun);
-    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
-      () => {},
-    );
+    const progress = mock();
     const configured = options(paths, client(run), { onProgress: progress });
     {
       using _remove = failRemoval(checkout);
@@ -455,9 +453,7 @@ describe("multiscan", () => {
     const run = mock(completeRun).mockRejectedValueOnce(
       new Error("Original scan failure"),
     );
-    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
-      () => {},
-    );
+    const progress = mock();
     const summary = await runMultiscan(
       options(paths, client(run), { onProgress: progress }),
     );
