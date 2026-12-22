@@ -873,14 +873,14 @@ test.each(["named collection", "normalized JSONL"])(
 test("failed CLI preparations keep diagnostics with output filters and full output", async () => {
   const f = await cloudFixture();
   await rm(f.file);
-  const fail = async (...flags: string[]) => {
-    const cli = await expectCliExit(
-      2,
-      [...f.command.slice(0, -2), ...flags, "--yes"],
-      f.cliDeps,
-    );
-    return cli.stdout || cli.stderr;
-  };
+  const fail = async (...flags: string[]) =>
+    (
+      await expectCliExit(
+        2,
+        [...f.command.slice(0, -2), ...flags, "--yes"],
+        f.cliDeps,
+      )
+    ).stdout;
   expect(
     JSON.parse(await fail("--format", "json", "--filter-output", "counts")),
   ).toMatchObject({
@@ -907,10 +907,8 @@ test("interrupted full output preserves acknowledged receipts and resumes", asyn
   const f = await cloudFixture(envelope("sastFindings", [sast]));
   f.state.brokenReadback = true;
   const command = [...f.command, "--full-output", "--yes"];
-  const run = async (exit: number) => {
-    const cli = await expectCliExit(exit, command, f.cliDeps);
-    return JSON.parse(cli.stdout);
-  };
+  const run = async (exit: number) =>
+    JSON.parse((await expectCliExit(exit, command, f.cliDeps)).stdout);
   const first = await run(2);
   expect(first).toMatchObject({
     ok: false,

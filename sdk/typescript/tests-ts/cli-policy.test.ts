@@ -158,7 +158,7 @@ test("file profiles with command authentication and automated calls skip the cre
       'command = "synthetic-auth"',
     ].join("\n"),
   );
-  const { stderr, runCli } = createCliTest({ stderr: true });
+  const { stderr, runCli } = createCliTest(main, { stderr: true });
   for (const flags of [
     ["--codex", 'profile="review"'],
     ["--headless"],

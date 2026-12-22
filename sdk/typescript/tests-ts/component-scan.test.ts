@@ -25,6 +25,7 @@ import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import type { ScanOptions } from "../src/api.js";
 import { writeThreatModel } from "../src/artifact-export.js";
+import { main } from "../src/cli.js";
 import {
   componentPlanningBatches,
   normalizeComponentPlan,
@@ -219,7 +220,7 @@ async function cli(
   overrides: Partial<ReturnType<typeof dependencies>> = {},
   tty = false,
 ) {
-  const { stdout, stderr, runCli } = createCliTest({ stderr: tty });
+  const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
 
   const code = await runCli(
     [

@@ -9,6 +9,7 @@ import {
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
+import { main } from "../src/cli.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { dependencies, fakeSecurity } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -123,7 +124,7 @@ test("failed scan, rerun and resume expose sealed results through the requested 
         throw new Error(message);
       });
     const args = command === "scan" ? ["scan"] : ["scans", command, f.scanId];
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     expect(await cli.runCli([...args, ...flags], deps)).toBe(2);
     expect(cli.stderr.text()).toContain(message);
     return JSON.parse(cli.stdout.text());
@@ -168,7 +169,7 @@ test("failed scans never attach unsealed, unregistered, mismatched or tampered o
         if (scanId) options?.onScanRegistered?.({ ...f, scanId });
         throw new Error(message);
       });
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     expect(await cli.runCli(["scan", "--json", "--full-output"], deps)).toBe(2);
     const envelope = JSON.parse(cli.stdout.text());
     expect(envelope).toMatchObject({

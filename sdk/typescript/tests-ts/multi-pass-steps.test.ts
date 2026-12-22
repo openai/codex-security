@@ -5,6 +5,7 @@ import { writeCompactJson } from "./support/json.js";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
+import { main } from "../src/cli.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { remediationInput } from "./support/hosted-remediation.mjs";
@@ -42,7 +43,7 @@ async function fixture({
     ...settings,
   });
   async function cli(action: string, ...args: string[]) {
-    const { runCli, stdout, stderr } = createCliTest();
+    const { runCli, stdout, stderr } = createCliTest(main);
     const code = await runCli(
       ["patch", "run", action, "--state", state, ...args],
       undefined,

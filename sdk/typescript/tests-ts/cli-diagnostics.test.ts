@@ -4,6 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseYaml } from "yaml";
+import { main } from "../src/cli.js";
 import { readCodexHomeConfig } from "../src/auth.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import { dependencies, fakeResult, savedRecipe } from "./cli-fixtures.js";
@@ -34,7 +35,7 @@ describe("CLI diagnostics", () => {
     "rejects conflicting %s before starting work",
     async (flag, args) => {
       const start = mock(throwing("unexpected scan or lookup"));
-      const { runCli, stderr } = createCliTest();
+      const { runCli, stderr } = createCliTest(main);
       const deps = dependencies({ onWorkbench: start, onConfig: start });
       expect(await runCli([...args], deps)).toBe(2);
       expect(start).not.toHaveBeenCalled();
@@ -43,7 +44,7 @@ describe("CLI diagnostics", () => {
   );
 
   test("accepts equivalent dry-run flags without running a scan", async () => {
-    const { runCli } = createCliTest();
+    const { runCli } = createCliTest(main);
     const run = mock(throwing("unexpected scan"));
     expect(
       await runCli(

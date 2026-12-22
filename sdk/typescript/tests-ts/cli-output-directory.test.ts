@@ -2,6 +2,7 @@ import { chmod, mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
+import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -46,7 +47,7 @@ describe("CLI output directory permissions", () => {
     if (kind === "file") await writeFile(output, "existing file");
     else await symlink(join(root, "missing"), output, "junction");
     const requested = [output, ...suffix.split("/")].join(sep);
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     expect(
       await cli.runCli(
         ["scan", repository, "--dry-run", "--output-dir", requested],
@@ -64,7 +65,7 @@ describe("CLI output directory permissions", () => {
       const { repository, output, deps } = await scanFixture();
       await mkdir(output);
       await chmod(output, 0o775);
-      const cli = createCliTest();
+      const cli = createCliTest(main);
       expect(
         await cli.runCli(
           ["scan", repository, "--json", "--dry-run", "--output-dir", output],

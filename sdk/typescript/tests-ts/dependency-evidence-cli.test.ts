@@ -8,7 +8,7 @@ import {
   synthesisAnswer,
   checkReportSchema,
 } from "./support/dependency-report-fixtures.js";
-import { readSkillCommandOutput } from "../src/cli.js";
+import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
   answer,
@@ -33,7 +33,7 @@ test.each([
   "exploitability run finalize --json --full-output",
   "--json --full-output -- exploitability run finalize",
 ])("names the missing option in the nested command for %s", async (command) => {
-  const { stdout, runCli } = createCliTest();
+  const { stdout, runCli } = createCliTest(main);
   const argv = command.split(" ");
   expect(await runCli(argv, dependencies())).toBe(2);
   expect(JSON.parse(stdout.text())).toMatchObject({
@@ -91,7 +91,7 @@ test("check rejects invalid analyzer options before launching an investigation",
       /missing-capture|does not exist/,
     ],
   ] as const) {
-    const { stdout, stderr, runCli } = createCliTest();
+    const { stdout, stderr, runCli } = createCliTest(main);
     if (project) await writeCompactJson(config, { validation: project });
     const code = await runCli(
       [
@@ -145,7 +145,7 @@ test.each([
       join(repo.path, "config.toml"),
       '[model_providers.gateway]\nbase_url="https://ambient.invalid/"',
     );
-    const { stdout, stderr, runCli } = createCliTest();
+    const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       [
         "exploitability",
@@ -203,7 +203,7 @@ test.each(["stdio", "remote"])(
         "A parser issue",
       ],
     ]) {
-      const { runCli, stdout, stderr } = createCliTest();
+      const { runCli, stdout, stderr } = createCliTest(main);
       const status = await runCli(
         [...args, "-c", config, "--json"],
         dependencies({
@@ -233,7 +233,7 @@ test.each([
     preparePackage(repo.path);
     const config = join(repo.path, "project.json");
     await writeJson(config, { scan: { cyber_access_program: program } });
-    const { runCli, stderr, stdout } = createCliTest();
+    const { runCli, stderr, stdout } = createCliTest(main);
     const programs = new Set<string | undefined>();
     const status = await runCli(
       [
@@ -302,7 +302,7 @@ async function checkReviewed(source: "inline" | "native") {
     },
   });
   let reviewed = false;
-  const { stdout, stderr, runCli } = createCliTest();
+  const { stdout, stderr, runCli } = createCliTest(main);
   const reportPath = join(repo.path, "report.json");
   const eventsPath = join(repo.path, "progress.jsonl");
   const status = await runCli(

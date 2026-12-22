@@ -254,8 +254,8 @@ describe("CLI", () => {
     };
     const args = ["export", scan, "--export-format", format];
     const [first, second] = await Promise.all([
-      createCliTest().runCli(args, deps),
-      createCliTest().runCli(args, deps),
+      createCliTest(main).runCli(args, deps),
+      createCliTest(main).runCli(args, deps),
     ]);
     expect([first, second].sort()).toEqual([0, 2]);
     const path = join(directory, "findings." + format);

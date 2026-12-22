@@ -15,7 +15,6 @@ import {
   legacyUsageRecord,
   appendRecord,
 } from "./support/usage-rollout.js";
-import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
@@ -42,6 +41,7 @@ import {
   OperationTelemetry,
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { measuredScanUsage, TestClient } from "./support/api-client.js";
@@ -287,7 +287,7 @@ async function interruptedScan({
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
     : ["scans", "resume", scanId, "--json"];
   async function resume(deps: Parameters<typeof main>[3], ...flags: string[]) {
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const code = await cli.runCli([...args, ...flags], deps);
     return { code, output: cli.stdout.text(), error: cli.stderr.text() };
   }

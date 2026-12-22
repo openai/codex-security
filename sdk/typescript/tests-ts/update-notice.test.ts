@@ -349,8 +349,8 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
   const check = mock(async () => notice);
   const deps = dependencies({ onUpdateCheck: check });
   await using dir = await scopedTemporaryDirectory("offline-init-");
-  await createCliTest().runCli(info, deps);
-  const cli = createCliTest({ stderr: true });
+  await createCliTest(main).runCli(info, deps);
+  const cli = createCliTest(main, { stderr: true });
   for (const args of [
     ["--help"],
     ["--version"],

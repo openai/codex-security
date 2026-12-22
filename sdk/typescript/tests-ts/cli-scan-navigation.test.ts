@@ -93,7 +93,7 @@ describe("scan navigation", () => {
   test.each(["patch", "verify-fix", "publish scan"])(
     "%s --scan latest refuses to fall back to a sibling worktree",
     async (command) => {
-      const cli = createCliTest();
+      const cli = createCliTest(main);
       const args = [...command.split(" "), "--scan", "latest"];
       if (command === "publish scan")
         args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");

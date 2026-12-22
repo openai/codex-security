@@ -3089,7 +3089,7 @@ test("noninteractive Continuum approval requires the previewed revision and evid
     continuumRepository,
   );
   const invoke = (option: string) =>
-    createCliTest().runCli([...f.commandFor("continuum"), option], {
+    createCliTest(main).runCli([...f.commandFor("continuum"), option], {
       ...f.cliDeps,
       cloudFetch: deps.fetch,
     });
@@ -3626,7 +3626,7 @@ test("interactive publication summarizes the input and confirms exclusions befor
     source_data: { detail: "Original vendor detail" },
   });
   const f = await fixture([normalized("unsupported", "unsupported"), selected]);
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   const confirm = mock(async (question: string, defaultValue: boolean) => {
     expect(question).toBe("Publish this finding and skip 1 excluded record?");
     expect(defaultValue).toBe(false);
@@ -3809,7 +3809,7 @@ test.each(["receipt", "readback"] as const)(
     await using active = await pauseAtPublication(f, stage);
     const path = await f.pendingPath();
     const before = await readFile(path, "utf8");
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const { result: exit } = await startWaiting(() =>
       cli.runCli([...f.command, "--yes"], f.cliDeps),
     );
@@ -4438,7 +4438,7 @@ test("mixed environments preserve input order and are shown before confirmation"
   await expect(prepared.publish()).rejects.toThrow("Retry-After");
   f.state.postBudget = Infinity;
   f.state.environmentId = "changed-default";
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   expect(
     await cli.runCli(f.command, {
       ...f.cliDeps,
@@ -5774,7 +5774,7 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     ".",
     "--yes",
   ];
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   expect(await cli.runCli(args, cloud.cliDeps)).toBe(0);
   const request = JSON.parse(cloud.posts[0]!);
   expect(request.source.provider).toBe("trivy");

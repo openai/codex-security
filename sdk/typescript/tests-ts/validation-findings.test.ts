@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -30,7 +31,7 @@ async function fixture() {
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
   ) {
-    const { stdout, stderr, runCli } = createCliTest();
+    const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       args,
       dependencies({ currentDirectory: repo, onCodex, environment }),

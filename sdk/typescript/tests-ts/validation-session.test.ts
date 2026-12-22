@@ -27,6 +27,7 @@ import {
   investigationSkill,
   repositorySkill,
 } from "../src/validation/instructions.js";
+import { main } from "../src/cli.js";
 import {
   exploitabilityReportSchema,
   hostedReportSchema,
@@ -125,7 +126,7 @@ async function fixture(
       },
     });
     if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
-    const io = createCliTest();
+    const io = createCliTest(main);
     const code = await io.runCli(
       [
         command,
@@ -237,7 +238,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
 });
 
 test("validate session skill includes self-review but omits repository-only roles", async () => {
-  const io = createCliTest();
+  const io = createCliTest(main);
   const code = await io.runCli(
     ["validate", "session", "skill"],
     dependencies(),

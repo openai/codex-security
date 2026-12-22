@@ -162,7 +162,7 @@ async function runWorkflow(
     configure?: (value: ReturnType<typeof dependencies>) => void;
   } = {},
 ) {
-  const { stdout, stderr, runCli } = createCliTest({
+  const { stdout, stderr, runCli } = createCliTest(main, {
     stderr: options.interactive,
   });
 
@@ -516,7 +516,7 @@ describe("scan and patch workflow", () => {
   test("shows each patch and live activity before it finishes, with clean JSON output", async () => {
     const args = savedPatch;
     const result = resultWithFindings(["high", "high"]);
-    const { stdout, stderr, runCli } = createCliTest({ stderr: true });
+    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
 
     const wide = "界".repeat(100);
     result.findings.findings[1]!.title = wide;

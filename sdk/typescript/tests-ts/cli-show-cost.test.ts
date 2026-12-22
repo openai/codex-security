@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { main } from "../src/cli.js";
 import {
   ScanResult,
   type ScanOptions,
@@ -11,7 +12,7 @@ import {
   savedRecipe,
 } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest } from "./support/cli-run.js";
+import { createCliTest, captureCli } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
   input_tokens: 1250,
@@ -30,7 +31,7 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
       ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
       dependencies({
         result,
-        reportCost: true,
+        costUpdates: [result.cost!],
       }),
       { stderr: tty },
     );
@@ -56,7 +57,7 @@ test.each(["resume", "rerun"])(
         ["scans", command, "scan-original", ...flags],
         dependencies({
           result,
-          reportCost: true,
+          costUpdates: [result.cost!],
           onWorkbench: () => ({
             ...savedRecipe(),
             scanDir: "/tmp/scan",
@@ -75,13 +76,15 @@ test.each(["resume", "rerun"])(
 test.each([false, true])(
   "missing pricing follows cost visibility: %j",
   async (showCost) => {
-    const { stderr } = await expectCliExit(
-      0,
-      ["scan", ...(showCost ? ["--show-cost"] : [])],
-      dependencies(),
-    );
+    const stderr = captureCli(main, "stderr");
     expect(
-      stderr.includes("unavailable (model pricing or usage missing)"),
+      await stderr.run(
+        ["scan", ...(showCost ? ["--show-cost"] : [])],
+        dependencies(),
+      ),
+    ).toBe(0);
+    expect(
+      stderr.text().includes("unavailable (model pricing or usage missing)"),
     ).toBe(showCost);
   },
 );
@@ -108,12 +111,15 @@ test.each([
       cache_write_input_tokens: writes,
       cache_write_input_tokens_reported: reported,
     });
-    const { stderr } = await expectCliExit(
-      0,
-      ["scan", "--verbose"],
-      dependencies({ result: scan, reportCost: true }),
-    );
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scan", "--verbose"],
+        dependencies({ result: scan, costUpdates: [scan.cost!] }),
+      ),
+    ).toBe(0);
     const update = stderr
+      .text()
       .split("\n")
       .find((line) => line.includes("debug: cost.updated "));
     expect(update).toContain(`cache_write_input_tokens=${writes} `);
@@ -123,7 +129,7 @@ test.each([
 );
 
 test("headless scan reports account limits independently of token receipts", async () => {
-  const { stdout, stderr, runCli } = createCliTest();
+  const { stdout, stderr, runCli } = createCliTest(main);
   const deps = dependencies();
   deps.createSecurity = () =>
     fakeSecurity(async (_repository, options = {}) => {
@@ -189,7 +195,7 @@ async function runProgress(
   finalResult = result,
   flags: readonly string[] = ["--show-cost"],
 ) {
-  const { stderr, runCli } = createCliTest();
+  const { stderr, runCli } = createCliTest(main);
   const deps = dependencies();
   deps.createSecurity = () =>
     fakeSecurity(async (_repository, options = {}) => {

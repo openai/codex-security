@@ -3,23 +3,43 @@ import { EventEmitter, getEventListeners } from "node:events";
 import { Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import type { BulkScanPrompt } from "../../src/bulk-scan-discovery.js";
-import { main } from "../../src/cli.js";
+import type { main as cliMain } from "../../src/cli.js";
 import { capture } from "../cli-fixtures.js";
 
-export function createCliTest({
-  stdout = false,
-  stderr = false,
-}: { stdout?: boolean | null; stderr?: boolean | null } = {}) {
+type Main = typeof cliMain;
+
+export function createCliTest(
+  main: Main,
+  {
+    stdout = false,
+    stderr = false,
+  }: { stdout?: boolean | null; stderr?: boolean | null } = {},
+) {
   const output = capture(stdout);
   const error = capture(stderr);
   return {
     stdout: output,
     stderr: error,
-    runCli: (
-      args: Parameters<typeof main>[0],
-      dependencies: Parameters<typeof main>[3],
-    ) => main(args, output.stream, error.stream, dependencies),
+    runCli: (args: Parameters<Main>[0], dependencies: Parameters<Main>[3]) =>
+      main(args, output.stream, error.stream, dependencies),
   };
+}
+
+export function captureCli(
+  main: Main,
+  channel: "stdout" | "stderr",
+  isTTY: boolean | null = false,
+) {
+  const cli = createCliTest(main, { [channel]: isTTY });
+  return Object.assign(cli[channel], { run: cli.runCli });
+}
+
+export function runCapturedCli(
+  main: Main,
+  args: Parameters<Main>[0],
+  dependencies: Parameters<Main>[3],
+) {
+  return createCliTest(main).runCli(args, dependencies);
 }
 
 export function selectionPrompt(

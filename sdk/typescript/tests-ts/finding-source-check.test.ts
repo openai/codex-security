@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -44,7 +45,7 @@ async function fixture(count = 1) {
     })),
   );
   async function validate(onCodex: OnCodex, ...flags: string[]) {
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const status = await cli.runCli(
       ["validate", "findings.json", "--json", ...flags],
       dependencies({ currentDirectory: root, onCodex }),

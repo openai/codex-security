@@ -107,12 +107,12 @@ test("escapes filtered TOON strings without changing the selected token window",
     ["--filter-output=scanId"],
     ["--filter-output=.scanId", "--format=toon", "--token-limit=100"],
   ]) {
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     expect(await cli.runCli([...args, ...view], deps)).toBe(0);
     expect(cli.stdout.text()).not.toContain("\u009d");
     expect(JSON.parse(cli.stdout.text())).toBe(scanId);
   }
-  const page = createCliTest();
+  const page = createCliTest(main);
   expect(
     await page.runCli(
       [...args, "--filter-output=scanId", "--token-limit=5"],

@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
+import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { asRecord } from "../src/record.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
@@ -356,7 +357,7 @@ async function campaign(
       inventoryFailure?: (id: string) => ReturnType<typeof completedEvents>;
     } = {},
   ) {
-    const { runCli, stdout, stderr } = createCliTest();
+    const { runCli, stdout, stderr } = createCliTest(main);
     let launch!: Launch;
     const sourceFlag = args.indexOf("--dependency-source");
     const sourceRoot = sourceFlag < 0 ? repository : args[sourceFlag + 1]!;
@@ -1347,7 +1348,7 @@ test.each([
     await rm(promptPath);
     let replayedPrompt: string | undefined;
     let config: JsonObject | undefined;
-    const { stderr, runCli } = createCliTest();
+    const { stderr, runCli } = createCliTest(main);
     const status = await runCli(
       ["scans", "rerun", id, "--json"],
       dependencies({

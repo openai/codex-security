@@ -21,7 +21,7 @@ import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
-async function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
+function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
   return expectCliExit(expectedExit, args, dependencies(options));
 }
 
@@ -284,7 +284,7 @@ describe("scan argument errors", () => {
   test.each(["sync", "async"] as const)(
     "keeps the argument exit status when stderr fails (%s)",
     async (kind) => {
-      const { stdout } = createCliTest();
+      const { stdout } = createCliTest(main);
       const stderr = failingOutput(kind);
       const code = await main(
         ["scan", "--dry-run", "--mode", "bogus", "--json", "--full-output"],

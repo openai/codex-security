@@ -68,7 +68,7 @@ function answer(...results: unknown[]): OnCodex {
 }
 
 async function verify(args: string[], options: FixtureOptions, tty = false) {
-  const cli = createCliTest({ stderr: tty });
+  const cli = createCliTest(main, { stderr: tty });
   const status = await cli.runCli(
     ["verify-fix", ...args],
     dependencies(options),
@@ -437,7 +437,7 @@ describe("read-only finding verification", () => {
         output!.stdout.write(verdicts({ ...fixed, id: "occ_0" }));
         return workerExit;
       });
-      const cli = createCliTest();
+      const cli = createCliTest(main);
       expect(
         await cli.runCli(["verify-fix", "--scan", "scan", "--json"], {
           ...dependencies({ ...largeScan(), signals, onCodex: agent }),

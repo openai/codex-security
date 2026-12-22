@@ -11,6 +11,7 @@ import type {
   FindingsDocument,
   JsonObject,
   ScanActivity,
+  ScanCost,
   ScanManifest,
   ScanOptions,
   ScanPreflight,
@@ -252,7 +253,7 @@ export function dependencies(
     signals?: FakeSignals;
     result?: ScanResult;
     activities?: ScanActivity[];
-    reportCost?: boolean;
+    costUpdates?: ScanCost[];
     scanProgress?: ScanProgress[];
     workerStatuses?: ScanWorkerStatus[];
   } = {},
@@ -274,16 +275,16 @@ export function dependencies(
         for (const activity of options.activities ?? []) {
           runOptions.onActivity?.(activity);
         }
-        if (options.reportCost && result.cost) {
+        for (const cost of options.costUpdates ?? []) {
           const { usage, pricingContext } = result.turnResult;
           const measurement = measurementFromUsage(
             usage,
-            result.cost.model,
+            cost.model,
             pricingContext,
           );
           runOptions.onMeasurement?.(measurement);
           if (measurement.usage) runOptions.onUsage?.(measurement.usage);
-          runOptions.onCost?.(result.cost);
+          runOptions.onCost?.(cost);
         }
         for (const progress of options.scanProgress ?? []) {
           runOptions.onProgress?.(progress);

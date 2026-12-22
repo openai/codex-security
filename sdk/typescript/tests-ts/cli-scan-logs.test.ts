@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { scanLogsJson } from "../src/cli-scan-logs-json.js";
 import { capture, dependencies, installStaleSkill } from "./cli-fixtures.js";
-import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
 import { runCommand } from "./support/shell.js";
@@ -63,13 +63,13 @@ async function fixture(archived = false, continuation = true) {
   });
   deps.createSecurity = throwing("Reading logs must not start Codex");
   const run = async (...flags: string[]) => {
-    const cli = await expectCliExit(
-      0,
-      ["scans", "logs", scanId, ...flags],
-      deps,
-    );
-    expect(cli.stderr).toBe("");
-    return cli.stdout;
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(["scans", "logs", scanId, ...flags], deps),
+      cli.stderr.text(),
+    ).toBe(0);
+    expect(cli.stderr.text()).toBe("");
+    return cli.stdout.text();
   };
   return { logs, sessions, deps, run };
 }
@@ -87,8 +87,9 @@ test("reads the archived Desktop owner without a continuation and excludes unrel
   ]);
   expect(JSON.parse(await f.run("--json"))).toEqual(f.logs);
   await rm(f.sessions, { recursive: true });
-  const cli = await expectCliExit(2, ["scans", "logs", scanId], f.deps);
-  expect(cli.stderr).toContain("No saved session logs");
+  const cli = createCliTest(main);
+  expect(await cli.runCli(["scans", "logs", scanId], f.deps)).toBe(2);
+  expect(cli.stderr.text()).toContain("No saved session logs");
 });
 
 test("includes the stale installed-skills CTA in the streamed document", async () => {

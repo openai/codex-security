@@ -46,7 +46,11 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
 import { expectCliExit } from "./support/cli-expect.js";
-import { selectionPrompt, createCliTest } from "./support/cli-run.js";
+import {
+  selectionPrompt,
+  createCliTest,
+  captureCli,
+} from "./support/cli-run.js";
 
 const STORED_KEY_JSON = JSON.stringify({
   auth_mode: "apikey",
@@ -106,41 +110,41 @@ async function createCredentialHome() {
 test.each(["update", "logout"])(
   "%s exposes an inspectable empty schema",
   async (name) => {
-    const { stdout } = await expectCliExit(
-      0,
-      [name, "--schema"],
-      dependencies(),
-    );
-    expect(stdout).toContain("options");
+    const { runCli, stdout } = createCliTest(main);
+    expect(await runCli([name, "--schema"], dependencies())).toBe(0);
+    expect(stdout.text()).toContain("options");
   },
 );
 
 test("separate feedback boolean suggests supported syntax before any scan lookup", async () => {
-  const { stderr } = await expectCliExit(
-    2,
-    ["feedback", "--reason", "test", "--include-logs", "false"],
-    dependencies(),
-  );
-  expect(stderr).toContain("--include-logs=false");
+  const { runCli, stderr } = createCliTest(main);
+  expect(
+    await runCli(
+      ["feedback", "--reason", "test", "--include-logs", "false"],
+      dependencies(),
+    ),
+  ).toBe(2);
+  expect(stderr.text()).toContain("--include-logs=false");
 });
 
 describe("CLI authentication", () => {
   test("login status JSON uses an isolated home and returns the effective authentication source", async () => {
+    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
     const environment = {
       HOME: stateDirectory,
       USERPROFILE: stateDirectory,
       CODEX_API_KEY: "synthetic-fixture-key",
     };
-    const { stdout, stderr } = await expectCliExit(
-      0,
-      ["login", "status", "--json"],
-      dependencies({ environment }),
-      { stderr: true },
-    );
-    expect(stderr).toStartWith(
+    expect(
+      await runCli(
+        ["login", "status", "--json"],
+        dependencies({ environment }),
+      ),
+    ).toBe(0);
+    expect(stderr.text()).toStartWith(
       "API key configured via CODEX_API_KEY (offline check).\nStored sign-in status:\n",
     );
-    expect(JSON.parse(stdout)).toEqual({
+    expect(JSON.parse(stdout.text())).toEqual({
       authenticated: true,
       method: "api_key",
       source: "CODEX_API_KEY",
@@ -295,7 +299,7 @@ describe("CLI authentication", () => {
     const run = mock<typeof deps.runCodex>(resolving(0));
     deps.createSecurity = throwing("must not initialize Codex Security");
     deps.runCodex = run;
-    const { runCli, stderr } = createCliTest();
+    const { runCli, stderr } = createCliTest(main);
     for (const argv of [
       ["login", "status"],
       ["logout"],
@@ -333,7 +337,7 @@ describe("CLI authentication", () => {
     const deps = dependencies();
     const run = mock<typeof deps.runCodex>(resolving(0));
     deps.runCodex = run;
-    const { runCli } = createCliTest();
+    const { runCli } = createCliTest(main);
     for (const args of [["login", "status"], ["logout"]]) {
       expect(await runCli(args, deps)).toBe(0);
       expect(run.mock.lastCall?.[0]).toEqual(args);
@@ -732,6 +736,7 @@ describe("CLI authentication", () => {
   ] as const)(
     "avoids sign-in discovery during %s",
     async (command, expectedAuth) => {
+      const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
       const onTurn = mock((_repository: string, { auth }: ScanOptions) => auth);
       const recipe = savedRecipe();
       const deps = dependencies({
@@ -747,17 +752,12 @@ describe("CLI authentication", () => {
       deps.scanAuthenticationPrompt = selectionPrompt(
         throwing("unexpected sign-in prompt"),
       );
-      const { stdout, stderr } = await expectCliExit(
-        0,
-        command.split(" "),
-        deps,
-        { stderr: true },
-      );
+      expect(await runCli(command.split(" "), deps), stderr.text()).toBe(0);
       expect(hasStored).not.toHaveBeenCalled();
       expect(onTurn.mock.results.at(-1)?.value).toBe(expectedAuth);
       if (command.includes("json")) {
-        expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
-        expect(stderr).not.toMatch(/\x1b\[/u);
+        expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
+        expect(stderr.text()).not.toMatch(/\x1b\[/u);
       }
     },
   );
@@ -1178,7 +1178,7 @@ describe("CLI authentication", () => {
       expect(environment?.["CODEX_HOME"]).toBe(home);
       return existsSync(imported) ? 0 : 1;
     };
-    const { runCli } = createCliTest();
+    const { runCli } = createCliTest(main);
     expect(await runCli(["login", "status"], deps)).toBe(0);
     expect(await readFile(imported, "utf8")).toBe(STORED_KEY_JSON);
     await rm(imported);
@@ -1365,7 +1365,7 @@ describe("skill authentication", () => {
       initGitFixture(skillDirectory, {
         "example.ts": "export const value = 1;\n",
       });
-    const { runCli, stderr } = createCliTest();
+    const { runCli, stderr } = createCliTest(main);
     await runCli(
       [command, "Synthetic issue", "--model", "gpt-test", ...flags],
       dependencies({
@@ -1431,7 +1431,7 @@ describe("skill authentication", () => {
           'trust_level="trusted"',
         ].join("\n"),
       );
-      const { runCli } = createCliTest();
+      const { runCli } = createCliTest(main);
       await runCli(
         ["validate", "Synthetic issue", "--model", "gpt-test"],
         dependencies({
@@ -2272,8 +2272,8 @@ if (status && process.env.TEST_STORED) {
       ["patch", join(alias, "component")],
       ["verify-fix", nestedRepository],
     ] as const) {
-      const { stderr, runCli } = createCliTest();
-      const status = await runCli(
+      const stderr = captureCli(main, "stderr");
+      const status = await stderr.run(
         [command, "Synthetic issue", "--auth", "chatgpt"],
         dependencies({
           currentDirectory: target,
@@ -2307,7 +2307,7 @@ test("login requires a single sign-in mode", async () => {
   const deps = dependencies();
   const run = mock<typeof deps.runCodex>(resolving(0));
   deps.runCodex = run;
-  const { runCli, stderr } = createCliTest();
+  const { runCli, stderr } = createCliTest(main);
   for (const flags of [
     ["--with-api-key", "--device-auth"],
     ["--device-auth", "--with-access-token"],
@@ -2336,8 +2336,9 @@ test("invalid sign-in options point to stdin", async () => {
     "--no-with-access-token",
   ]) {
     for (const args of [[flag + "=invalid"], [flag, "invalid"]]) {
-      const { stderr } = await expectCliExit(2, ["login", ...args], deps);
-      expect(stderr).toContain("stdin");
+      const { runCli, stderr } = createCliTest(main);
+      expect(await runCli(["login", ...args], deps)).toBe(2);
+      expect(stderr.text()).toContain("stdin");
     }
   }
 });

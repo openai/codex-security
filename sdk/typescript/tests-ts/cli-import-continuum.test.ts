@@ -1,6 +1,7 @@
 import { expect, mock, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, join } from "node:path";
+import { main } from "../src/cli.js";
 import { prepareContinuumAws } from "../src/continuum-aws.js";
 import {
   collectContinuumFinding,
@@ -268,7 +269,7 @@ function awsFixture({
 }
 
 async function collect(aws: Aws, args: readonly string[] = [], expected = 0) {
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   const code = await cli.runCli([...command, ...args], {
     ...dependencies(),
     collectContinuumIssues: (options) => collectContinuumIssues(options, aws),
@@ -665,7 +666,7 @@ test("import continuum rejects inconsistent finding options before collecting", 
       "--single-repository",
     ],
   ] as const) {
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     expect(
       await cli.runCli([...command, ...args], {
         ...dependencies(),
@@ -675,7 +676,7 @@ test("import continuum rejects inconsistent finding options before collecting", 
     ).not.toBe(0);
     expect(cli.stderr.text()).toContain(message);
   }
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   const arn = "arn:aws:continuum:us-east-1:000000000000:environments/example";
   expect(
     await cli.runCli(command.with(2, arn), {

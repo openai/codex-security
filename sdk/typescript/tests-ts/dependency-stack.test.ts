@@ -4,7 +4,7 @@ import { expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { runCodexSkillCommand } from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
 import { investigationServer } from "../src/validation/evidence-sources.js";
 import { readRuntimeStackCaptures } from "../src/validation/analyzers/stacks/runtime-receipts.js";
@@ -335,7 +335,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
     ["link*.json", /symlink|symbolic link|regular file/i],
     ["../", /Supply at least one sink/],
   ] as const) {
-    const io = createCliTest();
+    const io = createCliTest(main);
     const code = await io.runCli(
       [
         "exploitability",
@@ -487,7 +487,7 @@ test.each([
         codex: { mcp_servers: servers },
         validation: { analyzers, evidence_sources: [source] },
       });
-      const { stdout, stderr, runCli } = createCliTest();
+      const { stdout, stderr, runCli } = createCliTest(main);
       const code = await runCli([...args, "-c", config, "--json"], deps);
       expect(onCodex).not.toHaveBeenCalled();
       expect(code, stderr.text()).toBe(2);
@@ -627,7 +627,7 @@ for (const mode of [
         }
         investigations++;
         async function child(verb: string, input?: unknown) {
-          const io = createCliTest();
+          const io = createCliTest(main);
           const deps = dependencies({ currentDirectory: repo });
           if (input !== undefined)
             deps.recordsInput = Readable.from([JSON.stringify(input)]);
@@ -712,7 +712,7 @@ for (const mode of [
         return 0;
       },
     });
-    const io = createCliTest();
+    const io = createCliTest(main);
     const check = [
       "exploitability",
       "check",

@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "smol-toml";
-import { runCodexSkillCommand } from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
 import { resolveSkillAuthentication } from "../src/skill-authentication.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
@@ -20,7 +20,7 @@ test("package lookup requires a commit even when no advisories match", async () 
   using lookup = spyOn(globalThis, "fetch");
   for (const vulns of [[], [{ id: "CVE-2019-10744" }]]) {
     lookup.mockResolvedValue(Response.json({ vulns }));
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const status = await cli.runCli(
       ["validate", "--package", "npm:sample", "--json"],
       dependencies({ currentDirectory: repo, onCodex }),
@@ -47,7 +47,7 @@ test.each(["project", "auto", "api-key"] as const)(
       codex: { model: "initial-model" },
     });
     const environment = { CODEX_HOME: home, OPENAI_API_KEY: "synthetic-key" };
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const methods: string[] = [];
     const status = await cli.runCli(
       [
@@ -142,7 +142,7 @@ test.each([
       console.log(JSON.stringify({type:"item.completed",item:{id:"r",type:"agent_message",text:${JSON.stringify(JSON.stringify(result))}}}));
       console.log(JSON.stringify({type:"turn.completed"}));
     `;
-    const cli = createCliTest();
+    const cli = createCliTest(main);
     const status = await cli.runCli(
       [
         command,

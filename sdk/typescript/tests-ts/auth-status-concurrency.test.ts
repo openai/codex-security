@@ -6,7 +6,7 @@ import * as timers from "node:timers/promises";
 import { expect, mock, spyOn, test } from "bun:test";
 import type { JsonObject } from "../src/index.js";
 import * as auth from "../src/auth.js";
-import { runCodexSkillCommand } from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
 import * as runtime from "../src/runtime.js";
 import * as targets from "../src/targets.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
@@ -90,7 +90,7 @@ for (const surface of ["CLI", "SDK"] as const) {
           if (operation === "status") return statusClient.account();
           return logoutClient.logout();
         }
-        const cli = createCliTest();
+        const cli = createCliTest(main);
         const code = await cli.runCli(
           operation === "status" ? ["login", "status"] : ["logout"],
           {
@@ -225,7 +225,7 @@ test(verificationAbort, async () => {
       ),
   });
   const runCodex = mock(deps.runCodex);
-  const { stdout, stderr, runCli } = createCliTest();
+  const { stdout, stderr, runCli } = createCliTest(main);
   const exit = await runCli(
     ["verify-fix", "--scan", "scan", "--auth", "chatgpt", "--json"],
     {

@@ -84,55 +84,50 @@ test.each([
   const deps = dependencies();
   const publish = mock(async () => publicationResult());
   deps.publishScan = publish;
-  const { runCli, stderr } = createCliTest();
-  expect(await runCli([...args], deps)).toBe(2);
+  const { stderr } = await expectCliExit(2, args, deps);
   expect(publish).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
+  expect(stderr).toContain(`Conflicting values for ${flag}`);
 });
 
 test("negating a finding selector cannot erase earlier selections", async () => {
   const deps = dependencies();
   const publish = mock(async () => publicationResult());
   deps.publishScan = publish;
-  const { runCli, stderr } = createCliTest();
-  expect(
-    await runCli(
-      linearPublishArgs(
-        "--finding-id=one",
-        "--no-finding-id",
-        "--finding-id=two",
-      ),
-      deps,
+  const { stderr } = await expectCliExit(
+    2,
+    linearPublishArgs(
+      "--finding-id=one",
+      "--no-finding-id",
+      "--finding-id=two",
     ),
-  ).toBe(2);
+    deps,
+  );
   expect(publish).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain("--finding-id cannot be negated");
+  expect(stderr).toContain("--finding-id cannot be negated");
 });
 
 test("keeps identical publication flags and repeated finding selectors", async () => {
   const deps = dependencies();
   const publish = mock(async () => publicationResult());
   deps.publishScan = publish;
-  const { runCli } = createCliTest();
-  expect(
-    await runCli(
-      [
-        "publish",
-        "scan",
-        ...DESTINATION_OPTIONS,
-        "--to=linear",
-        "--no-dry-run",
-        "--dry-run=false",
-        "--finding-id",
-        "one",
-        "--finding-id",
-        "two",
-        "--",
-        "--dry-run",
-      ],
-      deps,
-    ),
-  ).toBe(0);
+  await expectCliExit(
+    0,
+    [
+      "publish",
+      "scan",
+      ...DESTINATION_OPTIONS,
+      "--to=linear",
+      "--no-dry-run",
+      "--dry-run=false",
+      "--finding-id",
+      "one",
+      "--finding-id",
+      "two",
+      "--",
+      "--dry-run",
+    ],
+    deps,
+  );
   expect(publish).toHaveBeenCalledWith(
     expect.stringContaining("--dry-run"),
     expect.objectContaining({ dryRun: false, findingIds: ["one", "two"] }),
@@ -559,7 +554,7 @@ describe("publish check", () => {
       [["check"], "SIGINT", 130],
       [["scan", "--dry-run", "--skip-existing"], "SIGTERM", 143],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest();
+      const { stdout, stderr, runCli } = createCliTest(main);
 
       const signals = new FakeSignals();
       const deps = dependencies({
@@ -621,7 +616,7 @@ describe("publish scan", () => {
   test.each(["SIGINT", "SIGTERM"] as const)(
     "restores the terminal before aborting and waits for Linear recovery until a later %s",
     async (later) => {
-      const { runCli, stdout, stderr } = createCliTest({ stderr: true });
+      const { runCli, stdout, stderr } = createCliTest(main, { stderr: true });
       const signals = new FakeSignals();
       const deps = dependencies({
         signals,
@@ -810,13 +805,11 @@ describe("publish scan", () => {
       ["--full-output"],
       ["--dry-run"],
     ]) {
-      const { stdout } = await expectCliExit(
-        0,
-        linearPublishArgs(...args),
-        deps,
-      );
-      expect(stdout).toContain("scanId: scan-123");
-      if (args[0] === "--dry-run") expect(stdout).toContain("dryRun: true");
+      const { stdout, runCli } = createCliTest(main);
+      expect(await runCli(linearPublishArgs(...args), deps)).toBe(0);
+      expect(stdout.text()).toContain("scanId: scan-123");
+      if (args[0] === "--dry-run")
+        expect(stdout.text()).toContain("dryRun: true");
     }
   });
 
@@ -1027,7 +1020,7 @@ describe("publish scan", () => {
       );
       const publish = mock(async () => publicationResult());
       deps.publishScan = publish;
-      const { stderr, runCli } = createCliTest({ stderr: true });
+      const { stderr, runCli } = createCliTest(main, { stderr: true });
       Object.assign(stderr.stream, { columns });
       expect(
         await runCli(
@@ -1228,18 +1221,21 @@ describe("publish scan", () => {
   });
 
   test("uses the default Linear team only when --linear-team is omitted", async () => {
-    const { runCli, stderr } = createCliTest();
     const deps = dependencies({
       environment: { CODEX_SECURITY_LINEAR_TEAM: "default-team" },
     });
     const publish = mock(async () => publicationResult());
     deps.publishScan = publish;
     const args = ["publish", "scan", "completed-scan", "--to", "linear"];
-    expect(await runCli([...args, "--linear-team", "   "], deps)).toBe(2);
-    expect(stderr.text()).toContain("--linear-team");
+    const { stderr } = await expectCliExit(
+      2,
+      [...args, "--linear-team", "   "],
+      deps,
+    );
+    expect(stderr).toContain("--linear-team");
     expect(publish).not.toHaveBeenCalled();
 
-    expect(await runCli(args, deps)).toBe(0);
+    await expectCliExit(0, args, deps);
     expect(publish).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ teamId: "default-team" }),
@@ -1386,20 +1382,19 @@ for (const [selection, expectedCommand, signalName, expectedCode] of [
     const publish = mock(rejecting("Unexpected publication"));
     deps.publishScan = publish;
     deps.publishScanToCustom = publish;
-    const { runCli, stdout } = createCliTest();
     const destination =
       selection[0] === "--workflow-id"
         ? ["--to", "custom", "--findings-url", "https://example.invalid"]
         : ["--to", "linear", "--linear-team", "synthetic-team"];
-    const exitCode = await runCli(
+    const { stdout } = await expectCliExit(
+      expectedCode,
       ["publish", "scan", ...selection, ...destination, "--json"],
       deps,
     );
     expect(command).toBe(expectedCommand);
     expect(signal?.reason).toBe(signalName);
-    expect(exitCode).toBe(expectedCode);
     expect(publish).not.toHaveBeenCalled();
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });

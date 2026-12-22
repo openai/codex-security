@@ -5,6 +5,7 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
+import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   prepareNormalizedLocalImport,
@@ -212,7 +213,7 @@ test("a local preview, declined confirmation or excluded batch does not open the
     ],
   });
   expect((await f.run(f.command, 2)).stderr).toContain("needs confirmation");
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   const confirm = mock(async (question: string, defaultValue: boolean) => {
     expect(question).toBe("Store this finding locally?");
     expect(defaultValue).toBe(false);
@@ -237,7 +238,7 @@ test("a local preview, declined confirmation or excluded batch does not open the
 
 test("a partial local import stores only accepted findings and updates their existing identities", async () => {
   const f = await fixture();
-  const first = createCliTest();
+  const first = createCliTest(main);
   await f.write([
     f.record,
     { ...f.record, id: "excluded", vendorSeverity: "not-a-severity" },

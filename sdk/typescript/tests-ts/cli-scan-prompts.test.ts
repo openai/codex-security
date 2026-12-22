@@ -1,6 +1,7 @@
 import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test, mock } from "bun:test";
+import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { dependencies, savedRecipe } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
@@ -201,7 +202,7 @@ describe("CLI scan prompts", () => {
       onTurn,
     });
     const cli = (...args: string[]) => {
-      const { stderr, runCli } = createCliTest();
+      const { stderr, runCli } = createCliTest(main);
       return runCli([...args, "--json"], deps).then((code) => ({
         code,
         text: stderr.text(),

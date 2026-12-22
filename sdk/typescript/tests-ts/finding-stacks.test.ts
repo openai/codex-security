@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { main } from "../src/cli.js";
 import { prepareFindingStacks } from "../src/validation/analyzers/repository/finding-stacks.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
@@ -64,7 +65,7 @@ test("validate shares stack evidence across findings in one turn and honors invo
     [["--config", config], missing],
     [["--config", config, ...explicit], observed],
   ] as const) {
-    const { runCli, stdout, stderr } = createCliTest();
+    const { runCli, stdout, stderr } = createCliTest(main);
     let calls = 0;
     const coverage = [
       capture === observed ? "captures/0/stacks/0" : "captures/0",

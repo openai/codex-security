@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { join } from "node:path";
+import { main } from "../src/cli.js";
 import { collectContinuumFinding } from "../src/continuum-collector.js";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
@@ -27,7 +28,7 @@ async function validate(document: unknown, onCodex: OnCodex) {
   initGitFixture(repo, { "src/example.ts": "export const example = 1;\n" });
   const input = join(await temporaryDirectory(), "capture.json");
   await writeJson(input, document);
-  const cli = createCliTest();
+  const cli = createCliTest(main);
   const status = await cli.runCli(
     ["validate", input, "--json"],
     dependencies({ currentDirectory: repo, onCodex }),
@@ -63,7 +64,7 @@ test("rejects a truncated scan preview before investigation and accepts an expli
     findingCount: 2,
     findingsTruncated: true,
   };
-  const show = createCliTest();
+  const show = createCliTest(main);
   const status = await show.runCli(
     ["scans", "show", scan.scanId, "--json"],
     dependencies({ onWorkbench: () => ({ scan }) }),
