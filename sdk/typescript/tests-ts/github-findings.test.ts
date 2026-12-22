@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
@@ -90,7 +91,7 @@ test("an exported summary hides its repeated subgraph", () => {
 test.each(["cloud", "local"] as const)(
   "checks exported JSON numbers and isolates invalid siblings on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const score = Object.assign(new Number(2 ** 53), {
       toJSON: (key: string) => (key === "score" ? "9007199254740992" : 7),
     });

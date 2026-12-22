@@ -100512,6 +100512,7 @@ async function analyzeResults(options) {
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
 var import_node_util4 = require("node:util");
+var annotation = ({ severity, path: path6, startLine, endLine }) => [severity, path6, startLine, endLine];
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
   const expected = result.reportIdentity;
@@ -100523,16 +100524,17 @@ async function collectReports(result) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
     let document2;
+    let annotations;
     try {
       document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
       if (name === "findings.json" && Array.isArray(document2?.findings))
-        document2.findings.forEach(readFinding);
+        annotations = document2.findings.map((item) => annotation(readFinding(item)));
     } catch (error2) {
       throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
     }
-    const { findings, scanId, documentType } = document2 ?? {};
+    const { scanId, documentType } = document2 ?? {};
     const scan = asRecord(document2?.scan);
-    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? Array.isArray(findings) && findings.length === result.findings.length : documentType === "codex-security.coverage");
+    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? (0, import_node_util4.isDeepStrictEqual)(annotations, result.findings.map(annotation)) : documentType === "codex-security.coverage");
     if (!expected || !valid)
       throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     reports.set(name, data);

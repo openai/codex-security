@@ -1,5 +1,8 @@
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import { prepareCrowdStrikeCloudReport } from "./external-findings-local.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import {
+  checkNativeProvider,
+  prepareCrowdStrikeCloudReport,
+} from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
@@ -49,7 +52,6 @@ import {
   fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
-  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -153,7 +155,7 @@ export interface NormalizedExternalPublicationOptions {
   repository: string;
   provider: Provider;
   sourceKey: string;
-  /** Verified source repository URL for a CrowdStrike report. */
+  /** Verified source repository URL for a CrowdStrike or Tenable report. */
   sourceRepositoryUrl?: string;
   /** Full Inspector project ARNs mapped to independently verified repository URLs. */
   inspectorProjectMap?: ReadonlyMap<string, string>;
@@ -216,19 +218,21 @@ export class ExternalPublicationError extends CodexSecurityError {
   }
 }
 
-const savedSeverities = z.array(z.string()).optional();
-
-interface SavedSubmission {
-  accountId: string;
-  trivyRepositoryUrl?: string;
-  requests: FindingImportRequest[];
-  receipts?: FindingImportReceipt[];
-  repositorySeverities?: z.infer<typeof savedSeverities>;
-  semgrepPartialScopeDigest?: string;
+const savedMetadata = z.object({
+  accountId: z.string(),
+  trivyRepositoryUrl: z.string().min(1).optional(),
+  // Match each receipt to its request under the publication lock.
+  receipts: z.array(z.unknown()).optional(),
+  repositorySeverities: z.array(z.string()).optional(),
+  semgrepPartialScopeDigest: z.string().optional(),
   /** Catalog URL when this source selection was approved, before any repository rename. */
-  approvedRepositoryUrl?: string;
-  approvedRepositoryPlatform?: "other";
-  inspectorProjectMapRequired?: true;
+  approvedRepositoryUrl: z.string().min(1).optional(),
+  approvedRepositoryPlatform: z.literal("other").optional(),
+  inspectorProjectMapRequired: z.literal(true).optional(),
+});
+
+interface SavedSubmission extends z.infer<typeof savedMetadata> {
+  requests: FindingImportRequest[];
 }
 
 export interface ExternalPublicationPreview extends ExternalFindings {
@@ -634,12 +638,7 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === crowdstrikeReportFormat && provider !== "crowdstrike")
-      throw new CodexSecurityError(
-        "Retained CrowdStrike evidence requires the crowdstrike provider.",
-      );
-    for (const reader of localOnlyReaders)
-      if (format === reader.format) requireCloudReader(reader);
+    checkNativeProvider(format, provider, "cloud");
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -775,7 +774,7 @@ export async function prepareNormalizedPublication(
     dependencies,
     snapshotSourceRepositories(dependencies.sourceRepositories),
     workbench,
-    settings.provider === "crowdstrike"
+    settings.provider === "crowdstrike" || settings.provider === "tenable"
       ? settings.sourceRepositoryUrl
       : undefined,
   );
@@ -1189,6 +1188,16 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
+  const tenable =
+    provider === "tenable" && typeof supplied !== "function"
+      ? tenableSourceRepository(
+          "cloud",
+          supplied.current,
+          declaredUrl,
+          readerSources,
+        )
+      : undefined;
+  const verifiedSource = crowdstrike?.source ?? tenable;
   progress("discovering");
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
@@ -1410,21 +1419,19 @@ async function preparePublicationInput(
       ),
     );
   }
-  function readSaved(
-    content: SavedSubmission | null | undefined,
-  ): SavedSubmission {
+  function readSaved(input: unknown): SavedSubmission {
     if (
-      !content ||
-      content.accountId !== credentials.account_id ||
-      !Array.isArray(content.requests) ||
-      content.requests.length === 0
+      !isRecord(input) ||
+      input["accountId"] !== credentials.account_id ||
+      !Array.isArray(input["requests"]) ||
+      input["requests"].length === 0
     )
       throw new Error("Saved import account or requests do not match.");
-    content.requests = content.requests.map(validateImportRequest);
-    const actual = submissionFindings(content.requests);
+    const requests = input["requests"].map(validateImportRequest);
+    const actual = submissionFindings(requests);
     for (const finding of actual) checkRetainedTrivyProvider(provider, finding);
     if (
-      content.requests.some(
+      requests.some(
         (batch) =>
           batch.repository.id !== destination.id ||
           batch.repository.repo_connector_id !==
@@ -1434,10 +1441,15 @@ async function preparePublicationInput(
     )
       throw new Error("Saved import destination does not match.");
     checkFindingProvider({ ...parsed, findings: actual }, provider);
-    if (!savedSeverities.validate(content.repositorySeverities))
+    if (!savedMetadata.validate(input))
       throw new CodexSecurityError(
-        "Saved repository severities must be an array of strings.",
+        savedMetadata.shape.repositorySeverities.validate(
+          input["repositorySeverities"],
+        )
+          ? "Saved publication metadata is invalid."
+          : "Saved repository severities must be an array of strings.",
       );
+    const content = { ...input, requests };
     const expected = repositoryFindings(parsed, content.repositorySeverities);
     if (canonicalJson(actual) !== canonicalJson(expected.map(wireFinding)))
       throw new CodexSecurityError(
@@ -1614,6 +1626,9 @@ async function preparePublicationInput(
     );
   if (
     readerSources.some(({ platform, url }) => {
+      // Stored Tenable URLs on custom hosts have no local SCM hint.
+      if (tenable && platform === undefined)
+        return catalogKey(url) !== catalogKey(approvedUrl);
       const source = normalizeHostedGitRepositoryUrl(
         url,
         approvedUrl,
@@ -1696,11 +1711,11 @@ async function preparePublicationInput(
         );
     }
     if (
-      crowdstrike &&
-      catalogKey(crowdstrike.source.url) !== catalogKey(approvedUrl)
+      verifiedSource &&
+      catalogKey(verifiedSource.url) !== catalogKey(approvedUrl)
     )
       throw new CodexSecurityError(
-        "CrowdStrike's source repository does not match the selected Cloud repository.",
+        "The source repository does not match the selected Cloud repository.",
       );
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
@@ -2152,7 +2167,7 @@ async function preparePublicationInput(
       semgrepPartialScopeDigest: bindSemgrepScope
         ? suppliedSemgrepScopeDigest()
         : saved?.semgrepPartialScopeDigest,
-      approvedRepositoryUrl: hosted || crowdstrike ? approvedUrl : undefined,
+      approvedRepositoryUrl: hosted || verifiedSource ? approvedUrl : undefined,
     };
     if (
       saved?.approvedRepositoryPlatform ||
@@ -2266,11 +2281,7 @@ async function preparePublicationInput(
           !current.approvedRepositoryPlatform;
         if (adoptStrictRepository) current.approvedRepositoryPlatform = "other";
         // Validate the entire saved envelope before resuming any uploads.
-        const cached = (current.receipts ?? []).map(validateImportReceipt);
-        if (cached.length > requests.length)
-          throw new CodexSecurityError(
-            "Saved publication has more receipts than requests.",
-          );
+        const cached = acknowledgedReceipts(requests, current.receipts);
         if (importScope && cached.length < requests.length)
           await confirmDestination();
         const acknowledged: AcknowledgedBatch[] = [];
@@ -2283,13 +2294,14 @@ async function preparePublicationInput(
           progress("uploading", 0, ready);
           let acknowledgedCount = 0;
           for (const [batchIndex, batch] of requests.entries()) {
-            const checked = matchPublicationReceipt(
+            const checked =
               cached[batchIndex] ??
+              matchPublicationReceipt(
                 validateImportReceipt(
                   await request(`${importPrefix}/finding_imports`, batch),
                 ),
-              batch,
-            );
+                batch,
+              );
             acknowledged.push(checked);
             acknowledgedCount += checked.receipt.item_count;
             progress("uploading", acknowledgedCount, ready);

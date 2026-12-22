@@ -322,6 +322,7 @@ export async function readThreatModelExport(
 }
 
 type ContractOptions = {
+  validateRecoveryCoverage?: boolean;
   pluginRoot?: string;
   schemaDirectory?: string;
   expectedScanId?: string;
@@ -583,7 +584,13 @@ async function readSealedContract(
         `Scan artifacts do not match selected scan ${options.expectedScanId}.`,
       );
     }
-    validateCanonicalContract(manifest, findings, coverage, profile);
+    validateCanonicalContract(
+      manifest,
+      findings,
+      coverage,
+      profile,
+      options.validateRecoveryCoverage,
+    );
     original?.findings.forEach(normalizeFindingLines);
 
     await validateSeal(
@@ -826,6 +833,7 @@ function validateCanonicalContract(
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
   profile: AdmissionProfile,
+  recovery = false,
 ): void {
   if (
     findings.scanId !== manifest.scan.id ||
@@ -924,7 +932,7 @@ function validateCanonicalContract(
     }
     resolvedDeferredIds.add(resolved.id);
   }
-  validateFindingRows(manifest.scan, findings.findings, profile);
+  validateFindingRows(manifest.scan, findings.findings, profile, recovery);
 }
 
 function requirePath(path: string, context: string, allowDot = false) {
@@ -972,6 +980,7 @@ export function validateFindingRows(
   },
   rows: FindingsDocument["findings"],
   profile: AdmissionProfile,
+  recovery = false,
 ) {
   const requireText = textValidator(profile);
   const occurrenceIds = new Set<string>();
@@ -1000,11 +1009,13 @@ export function validateFindingRows(
       validateSourceRange(location, `${context}.locations[${index}]`);
     // Publication can display historical snippets with repeated IDs or blank
     // text. Tracking must bind each reference to one nonempty snippet.
-    const evidenceIds = profile === "tracking" ? new Set<string>() : undefined;
+    const evidenceIds =
+      recovery || profile === "tracking" ? new Set<string>() : undefined;
     for (const [index, evidence] of (finding.codeEvidence ?? []).entries()) {
       const evidenceContext = `${context}.codeEvidence[${index}]`;
       if (evidenceIds) {
-        requireText(evidence.code, `${evidenceContext}.code`);
+        if (profile === "tracking")
+          requireText(evidence.code, `${evidenceContext}.code`);
         if (evidenceIds.has(evidence.id))
           throw new ContractValidationError(
             `${evidenceContext}.id: duplicate code-evidence id.`,

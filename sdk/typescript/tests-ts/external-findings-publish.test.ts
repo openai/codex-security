@@ -1,3 +1,8 @@
+import { wireJson } from "../src/record.js";
+import {
+  row as tenableFinding,
+  selection as tenableSelection,
+} from "./support/tenable.js";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
@@ -167,7 +172,7 @@ function selectedRows(
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const capture = (metric: unknown, inReport = false) => {
       const data = selectedRows(localFinding());
       if (inReport) data.report = { metric };
@@ -185,6 +190,8 @@ test.each(["local", "cloud"] as const)(
     expect(capture(raw("12.50E-1")).findings[0]?.evidence.source_data).toEqual({
       metric: 1.25,
     });
+    const ordinary = { rawJSON: "1e400" };
+    expect(capture(ordinary, true).report).toEqual({ metric: ordinary });
     expect(capture(1e-7, true).report).toEqual({ metric: 1e-7 });
     expect(capture(raw('"1.0000000000000001"'), true).report).toEqual({
       metric: "1.0000000000000001",
@@ -3847,18 +3854,35 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
-test("a saved severity string cannot admit findings by substring", async () => {
+test("rejects malformed saved metadata before preview and again before upload", async () => {
   const f = await fixture();
-  await f.loseResponse(await f.prepareFile());
-  const path = await f.pendingPath();
-  const bytes = JSON.stringify({
-    ...JSON.parse(await readFile(path, "utf8")),
-    repositorySeverities: "not-high",
-  });
-  await writeFile(path, bytes);
-  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
-  expect(await readFile(path, "utf8")).toBe(bytes);
+  const path = await f.loseResponse(await f.prepareFile());
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const retry = await f.prepareFile();
+  for (const invalid of [
+    { approvedRepositoryPlatform: "github" },
+    { approvedRepositoryUrl: 17 },
+    { trivyRepositoryUrl: [] },
+    { inspectorProjectMapRequired: false },
+    { semgrepPartialScopeDigest: {} },
+    { receipts: null },
+    { receipts: {} },
+    { repositorySeverities: "not-high" },
+  ]) {
+    const message =
+      "repositorySeverities" in invalid
+        ? "Saved repository severities"
+        : "Saved publication metadata";
+    const bytes = JSON.stringify({ ...saved, ...invalid });
+    await writeFile(path, bytes);
+    await expect(f.prepareFile()).rejects.toThrow(message);
+    await expect(retry.publish()).rejects.toThrow(message);
+    expect(await readFile(path, "utf8")).toBe(bytes);
+  }
   expect(f.posts).toHaveLength(1);
+  await writeFile(path, JSON.stringify(saved));
+  expect((await retry.publish()).status).toBe("complete");
+  expect(f.posts[1]).toBe(f.posts[0]);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {
@@ -7593,4 +7617,71 @@ test("a CrowdStrike readback cannot resume an interrupted replacement upload aft
   await expect(readback.publish()).rejects.toThrow(/unavailable/);
   expect(uploads).toHaveLength(2);
   expect(jobs).toHaveLength(1);
+});
+
+const tenableReport = {
+  ...tenableSelection,
+  repository_url: exampleRepository,
+  findings: [tenableFinding],
+};
+test(`Tenable uses the verified enterprise remote for stored rows after the file is removed`, async () => {
+  const url = "https://git.example.com/Org/Repo";
+  const cloud = await fixture({ ...tenableReport, repository_url: url }, url);
+  cloud.state.mediaType = scannerMedia;
+  cloud.state.catalogHeaders[scopeHeader] = "personal";
+  await using local = await storedPublicationFixture(cloud);
+  const { repository, deps } = local;
+  const prepared = await prepareLocalExternalImport(
+    cloud.file,
+    { ...options, provider: "tenable", repository, sourceRepositoryUrl: url },
+    deps,
+  );
+  await prepared.import();
+  const [row] = await listLocalExternalFindings({ repository }, deps);
+  const selection = {
+    repository,
+    findings: [{ id: row!.id, version: row!.version }],
+  };
+  await rm(cloud.file);
+
+  cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
+  await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
+  cloud.state.repositoryUrl = url.toLowerCase();
+  await expect(
+    prepareStoredFindingsPublication(selection, options, {
+      ...deps,
+      sourceRepositories: [{ url, platform: "gitlab" }],
+    }),
+  ).rejects.toThrow(/repository/i);
+  expect(cloud.posts).toHaveLength(0);
+  const group = await local.group(selection);
+  expect((await group.publish(group.reviewId)).verified).toBe(1);
+  expect(cloud.reports.get(row!.sourceFindingId)?.evidence.source_data).toEqual(
+    row!.evidence.source_data,
+  );
+});
+
+test(`Tenable requires workspace enrollment and uploads the reviewed native evidence`, async () => {
+  const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
+    tenableReport,
+    "tenable",
+    exampleRepository,
+  );
+  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders = { [scopeHeader]: "workspace" };
+  await expect(prepare()).rejects.toThrow("unavailable");
+  expect(f.posts).toHaveLength(0);
+  expect(uploads).toHaveLength(0);
+  f.state.catalogHeaders[privateProvidersHeader] = "tenable";
+  inbox.interruptUpload = false;
+  const prepared = await prepare();
+  expect((await prepared.publish()).privateJob?.status).toBe("completed");
+  expect(jobs[0]).toMatchObject({
+    source: { provider: "tenable" },
+    input: { format: "security.findings.v1" },
+  });
+  expect(
+    JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
+  ).toEqual(tenableFinding);
 });

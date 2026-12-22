@@ -11,19 +11,34 @@ import { requireSqliteText } from "./database";
 import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
 export type { DedupeGroup };
 
-function normalizedVector(vector: number[]): number[] {
-  const maximum = vector.reduce(
-    (maximum, value) => Math.max(maximum, Math.abs(value)),
-    0,
-  );
+function storedVector(json: unknown): unknown[] {
+  const value: unknown = typeof json === "string" ? JSON.parse(json) : null;
+  if (!Array.isArray(value))
+    throw new RangeError("A stored embedding must be an array.");
+  return value;
+}
+
+function normalizedVector(components: unknown[], local: boolean): number[] {
+  let maximum = 0;
+  // Local embeddings historically preserve boolean components in SQLite.
+  const vector = components.map((component) => {
+    const value =
+      local && typeof component === "boolean" ? Number(component) : component;
+    if (typeof value !== "number" || !Number.isFinite(value))
+      throw new RangeError("A stored embedding cannot be compared.");
+    maximum = Math.max(maximum, Math.abs(value));
+    return value;
+  });
   // Binary scaling keeps ratios exact; 1023 is the largest finite Number exponent.
   const scale = 2 ** Math.min(Math.floor(Math.log2(maximum)), 1023);
-  const norm =
-    scale *
-    Math.sqrt(vector.reduce((sum, value) => sum + (value / scale) ** 2, 0));
-  if (!vector.every(Number.isFinite) || norm === 0 || !Number.isFinite(norm))
+  // Keep the norm scaled. Rounding it back to subnormal units can change the ranking.
+  const norm = Math.sqrt(
+    vector.reduce((sum, value) => sum + (value / scale) ** 2, 0),
+  );
+  if (!scale || !Number.isFinite(scale * norm))
     throw new RangeError("A stored embedding cannot be compared.");
-  return vector.map((value) => value / norm);
+  for (let i = 0; i < vector.length; i++) vector[i] = vector[i] / scale / norm;
+  return vector;
 }
 
 export function findPotentialDuplicates(
@@ -39,10 +54,8 @@ export function findPotentialDuplicates(
       !embeddingsMatch(database, expectedCacheKeys)
     )
       return { error: "finding_changed" as const };
-    const table =
-      expectedCacheKeys === undefined
-        ? "finding_embeddings"
-        : "local_finding_embeddings";
+    const local = expectedCacheKeys !== undefined;
+    const table = local ? "local_finding_embeddings" : "finding_embeddings";
     const source =
       repositoryId === undefined
         ? `${table} AS embeddings`
@@ -67,7 +80,7 @@ export function findPotentialDuplicates(
     );
     const ranked: { id: string; similarity: number }[] = [];
     try {
-      const vector = normalizedVector(JSON.parse(anchor.vector_json as string));
+      const vector = normalizedVector(storedVector(anchor.vector_json), local);
       for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
         const id: string = JSON.parse(row.finding_id_json as string);
         if (
@@ -75,18 +88,14 @@ export function findPotentialDuplicates(
           !Object.hasOwn(expectedCacheKeys, id)
         )
           continue;
-        const candidate: number[] = JSON.parse(row.vector_json as string);
+        const candidate = storedVector(row.vector_json);
         if (candidate.length !== vector.length) continue;
-        const other = normalizedVector(candidate);
+        const other = normalizedVector(candidate, local);
         const similarity = vector.reduce(
           (total, value, index) => total + value * other[index],
           0,
         );
-        if (similarity >= 0.55)
-          ranked.push({
-            id,
-            similarity,
-          });
+        if (similarity >= 0.55) ranked.push({ id, similarity });
       }
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof RangeError)
