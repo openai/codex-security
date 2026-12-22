@@ -257,6 +257,15 @@ describe("CLI help", () => {
     }
   });
 
+  test.each(["scan", "patch"])(
+    "%s explains the TOML restrictions on --codex",
+    async (command) => {
+      const description = option(await help([command, "--help"]), "--codex");
+      expect(description).toContain("JSON-compatible TOML");
+      expect(description).toMatch(/quote.*dates/iu);
+    },
+  );
+
   test("keeps TOML string quotes when a help example is copied into a shell", async () => {
     const text = await help(["scan", "--help"]);
     const example = option(text, "--codex").match(/--codex ("[^"]+")/u)?.[1];
@@ -544,13 +553,18 @@ describe("CLI help", () => {
     expect(await readdir(temp.path)).toEqual([]);
   });
 
-  test("the equals form keeps a dash-leading filter value literal", async () => {
+  test("init treats --filter-output=-h as a literal invalid field before writing", async () => {
     await using temp = await scopedTemporaryDirectory("cli-explicit-filter-");
-    await expectCliExit(
-      0,
+    const deps = dependencies({ currentDirectory: temp.path });
+    const { stderr } = await expectCliExit(
+      2,
       ["--filter-output=-h", "init", "new.yaml"],
-      dependencies({ currentDirectory: temp.path }),
+      deps,
     );
+    expect(stderr).toContain("--filter-output must select path for init.");
+    expect(await readdir(temp.path)).toEqual([]);
+
+    await expectCliExit(0, ["--filter-output=path", "init", "new.yaml"], deps);
     expect(await readdir(temp.path)).toEqual(["new.yaml"]);
   });
 

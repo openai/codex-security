@@ -6,21 +6,28 @@ import {
 import { sha256Text } from "./contract-values.js";
 import {
   workflowReceipt,
+  type WorkflowBinding,
+  type WorkflowState,
   type WorkflowStages,
   type WorkflowReceipts,
   type DedupePendingWrite,
   type ScanMetadata,
 } from "./workflow-receipts.js";
 import { isWithin } from "./trusted-executable.js";
-import type { JsonObject } from "./config.js";
+import type { CodexSecurityConfig, JsonObject } from "./config.js";
+import { resolve } from "node:path";
+import { resolveTargetPath } from "./targets.js";
+import type { ScanOptions } from "./api.js";
+import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
-import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
-import type { FindingSearchScope } from "./finding-retrieval.js";
+import { savedScanSource, scanLogSource } from "./scan-logs.js";
+import { requireSelectedScan } from "./saved-scan.js";
 import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
+  expandHome,
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
@@ -30,20 +37,11 @@ import {
 
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
-export interface WorkflowBinding {
-  repositoryPath?: string;
-  scanRequestDigest?: string;
-  scanId?: string;
-  scanDir?: string;
-  artifactDigest?: string;
-  destination?: string;
-  scope?: FindingSearchScope;
-}
-export interface WorkflowState extends WorkflowBinding {
-  id: string;
-  recordedCost?: ScanCost | null;
-  stages: WorkflowStages;
-}
+export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
+
+const registeredScanSource = savedScanSource.extend({
+  continuationThreadId: scanLogSource.shape.continuationThreadId,
+});
 
 interface SourceSnapshotOptions {
   optional?: boolean;
@@ -64,6 +62,54 @@ export function scanArtifactDigest({
   review,
 }: ScanArtifacts): string {
   return workflowDigest({ manifest, findings, review });
+}
+
+// Workflow bindings hash the caller's prepared options, including its resolved output path.
+function workflowOptions(options: ScanOptions) {
+  return {
+    ...options,
+    target: options.target ?? "repository",
+    mode: options.mode ?? DEFAULT_SCAN_MODE,
+    workflowId: undefined,
+    severityRubric: undefined,
+    rubricPath: undefined,
+    signal: undefined,
+    auth: undefined,
+    archiveExisting: undefined,
+  };
+}
+
+/** Registered scans identify prepared knowledge by staged names and text. */
+export function scanRequestDigest(
+  config: CodexSecurityConfig,
+  options: ScanOptions,
+  repository?: string,
+  legacyTelemetryContext?: ScanOptions["telemetryContext"],
+): string {
+  // The retired interpreter no longer selects a runtime or changes the scan.
+  const { pythonPath: _, ...current } = config;
+  const { target, outputDir, knowledgeBaseSnapshot } = options;
+  return workflowDigest({
+    config: current,
+    options: {
+      ...workflowOptions(options),
+      telemetryContext: legacyTelemetryContext,
+      ...(repository !== undefined &&
+        Array.isArray(target) && {
+          target: {
+            paths: target.map((path) =>
+              resolveTargetPath(expandHome(path), repository),
+            ),
+          },
+        }),
+      ...(knowledgeBaseSnapshot && {
+        knowledgeBasePaths: undefined,
+        knowledgeBaseSnapshot: { documents: knowledgeBaseSnapshot.documents },
+      }),
+      outputDir:
+        outputDir === undefined ? undefined : resolve(expandHome(outputDir)),
+    },
+  });
 }
 
 export function workflowDestination(url: string): string {
@@ -114,6 +160,42 @@ export class FindingWorkflow {
 
   bind(binding: WorkflowBinding): Promise<WorkflowState> {
     return this.command("bind", { binding });
+  }
+
+  async bindScan(
+    repositoryPath: string,
+    config: CodexSecurityConfig,
+    options: ScanOptions,
+  ): Promise<WorkflowState> {
+    // Only reuse an older binding when this request reproduces its original digest.
+    const { pythonPath, ...current } = config;
+    const request = workflowOptions(options);
+    const { telemetryContext, ...inputs } = request;
+    const saved =
+      (pythonPath !== undefined ||
+        options.knowledgeBaseSnapshot ||
+        telemetryContext) &&
+      (await this.get())?.scanRequestDigest;
+    const matchesLegacy = (options: ScanOptions) => {
+      const context = options.telemetryContext;
+      return (
+        (pythonPath !== undefined &&
+          saved === workflowDigest({ config, options })) ||
+        (context && saved === workflowDigest({ config: current, options })) ||
+        (options.knowledgeBaseSnapshot &&
+          saved === scanRequestDigest(config, options, undefined, context))
+      );
+    };
+    // A retry can add telemetry to a request that originally had none.
+    if (
+      saved &&
+      (matchesLegacy(inputs) || (telemetryContext && matchesLegacy(request)))
+    )
+      return this.bind({ repositoryPath, scanRequestDigest: saved });
+    return this.bind({
+      repositoryPath,
+      scanRequestDigest: workflowDigest({ config: current, options: inputs }),
+    });
   }
 
   begin(stage: WorkflowStage): Promise<WorkflowState> {
@@ -181,8 +263,12 @@ export class FindingWorkflow {
 
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
-    if (!isRecord(scan))
+    if (
+      !registeredScanSource.validate(scan) ||
+      (recipe != null && !isRecord(recipe))
+    )
       throw new CodexSecurityError("Invalid registered workflow scan.");
+    requireSelectedScan(scanId, scan.scanId, false);
     return { scan, recipe };
   }
 

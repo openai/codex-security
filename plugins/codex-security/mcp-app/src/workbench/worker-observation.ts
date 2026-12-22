@@ -15,6 +15,7 @@ import { getWorkerOutputs } from "./worker-archives";
 import { hasFindingLocations, type LocatedFinding } from "../finding-scope";
 import { selectWorkerCheckpoint } from "./worker-checkpoint";
 import { prepareWorkerReview } from "./worker-review";
+import { onlyDraftFields } from "./parent-checkpoints";
 import { readWorkerDraft } from "./deep-worker-history";
 
 type Fields = Record<string, unknown>;
@@ -129,21 +130,7 @@ export function observeWorkers(
         if (!payload) continue;
         // A published reducer or a partial result with revision history
         // cannot be treated as this worker's independent observation.
-        if (
-          payload.scanId !== scan.id ||
-          Object.keys(payload).some(
-            (key) =>
-              ![
-                "scanId",
-                "findings",
-                "reviewState",
-                "coverage",
-                "complete",
-                "scope",
-                "threatModel",
-              ].includes(key),
-          )
-        )
+        if (payload.scanId !== scan.id || !onlyDraftFields(payload, "coverage"))
           return;
         const draft = readWorkerDraft(
           payload,

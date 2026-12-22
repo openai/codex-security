@@ -1023,7 +1023,10 @@ test("verified coverage is intersected with the exact frozen selection", async (
     "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) VALUES ('occurrence-0','closed','already_fixed',?)",
   ).run(now);
   assert.equal(compare("diff", { diffPaths: ["tests/test.ts"] }), "unknown");
-  assert.equal(compare("diff", { diffPaths: ["src/handler.ts"] }), "resolved");
+  assert.equal(
+    compare("diff", { diffPaths: ["src/handler.ts"] }),
+    "not_observed",
+  );
 });
 
 test("lead identity follows indirect matches before inferring caller links", async (t) => {

@@ -70,6 +70,7 @@ import type {
   WorkerTelemetryOptions,
   DeepScanConfig,
 } from "./types.js";
+import type { WorkerFindingScope } from "../artifact-io.js";
 
 export interface CodexSdkWorkerModelSettings {
   model?: string;
@@ -82,14 +83,10 @@ export interface CodexSdkWorkerModelSettings {
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
-export interface CodexSdkWorkerArtifactContext {
+export interface CodexSdkWorkerArtifactContext extends WorkerFindingScope {
   pluginRoot: string;
   repoRoot: string;
   scanId: string;
-  scope?: string;
-  includePaths?: readonly string[];
-  excludePaths?: readonly string[];
-  filePaths?: readonly string[];
 }
 
 interface BoundCodexExecutable {

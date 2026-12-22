@@ -8,6 +8,7 @@ import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
 import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -128,7 +129,7 @@ export async function runBulkScanWizard(
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      `Interactive repository selection requires a terminal. Provide a CSV with '${CLI_NAME} bulk-scan repositories.csv --output-dir ./security-scans'.`,
     );
   }
   signal?.throwIfAborted();

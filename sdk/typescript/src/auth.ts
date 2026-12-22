@@ -4,9 +4,14 @@ import { isIP } from "node:net";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { parse } from "smol-toml";
+import { parse, type TomlTable } from "smol-toml";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
+import {
+  CODEX_AUTH_CONFIG_KEYS,
+  jsonCodexConfig,
+  type JsonObject,
+  type NativeCodexConfig,
+} from "./config.js";
 import {
   CodexSecurityError,
   PluginBootstrapError,
@@ -87,19 +92,16 @@ export function configuredCodexHome(environment: ProcessEnvironment): string {
 }
 
 /** @internal */
-export async function readCodexHomeConfig(
+export async function readNativeCodexHomeConfig(
   environment: ProcessEnvironment,
   signal?: AbortSignal,
-): Promise<JsonObject> {
+): Promise<TomlTable> {
   const path = join(configuredCodexHome(environment), "config.toml");
   try {
-    return parse(
-      await readFile(path, {
-        encoding: "utf8",
-        signal,
-      }),
-      { integersAsBigInt: "asNeeded" },
-    ) as JsonObject;
+    // Provider diagnostics include the parser's source excerpt. The CLI escapes terminal controls.
+    return parse(await readFile(path, { encoding: "utf8", signal }), {
+      integersAsBigInt: "asNeeded",
+    });
   } catch (error) {
     signal?.throwIfAborted();
     if (nodeErrorCode(error) === "ENOENT") return {};
@@ -108,6 +110,14 @@ export async function readCodexHomeConfig(
       { cause: error },
     );
   }
+}
+
+/** @internal Read settings for SDK consumers that merge and serialize JSON. */
+export async function readCodexHomeConfig(
+  environment: ProcessEnvironment,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  return jsonCodexConfig(await readNativeCodexHomeConfig(environment, signal));
 }
 
 export interface LoginResult extends Awaited<
@@ -370,7 +380,9 @@ export async function prepareLoginConfig(
   credentialHome: string,
   requested: JsonObject,
 ): Promise<void> {
-  const config = await readCodexHomeConfig({ CODEX_HOME: credentialHome });
+  const config: NativeCodexConfig = await readNativeCodexHomeConfig({
+    CODEX_HOME: credentialHome,
+  });
   let changed = false;
   for (const key of CODEX_AUTH_CONFIG_KEYS) {
     const value = requested[key];
@@ -386,11 +398,14 @@ export async function prepareLoginConfig(
 }
 
 /** @internal Shared login recovery guidance for model commands. */
-export const NO_CREDENTIALS_MESSAGE =
-  "No credentials were found. Run 'codex-security login'. On a remote or headless " +
-  "machine, use 'codex-security login --device-auth' if your workspace allows it. " +
-  "If device auth is disabled, see 'codex-security login --help' for browser login over SSH. " +
-  "For CI, set OPENAI_API_KEY or CODEX_API_KEY.";
+export function noCredentialsMessage(cliName: string) {
+  return (
+    `No credentials were found. Run '${cliName} login'. On a remote or headless ` +
+    `machine, use '${cliName} login --device-auth' if your workspace allows it. ` +
+    `If device auth is disabled, see '${cliName} login --help' for browser login over SSH. ` +
+    "For CI, set OPENAI_API_KEY or CODEX_API_KEY."
+  );
+}
 
 function preferredAuthUrl(value: string): string | null {
   for (const match of plainTerminalText(value).matchAll(

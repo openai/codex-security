@@ -290,6 +290,13 @@ test("rejects incompatible metadata, noncanonical shapes and repeated JSON occur
   ).rejects.toThrow("duplicate occurrenceId");
 });
 
+test("rejects escaped duplicate source rules before importing findings", async () => {
+  const duplicate = String.raw`{"findings":[{"ruleId":"first","rule\u0049d":"other"}]}`;
+  await expect(parseJson(duplicate)).rejects.toThrow(
+    'Duplicate JSON key "ruleId"',
+  );
+});
+
 test("reports the malformed JSON diagnostic with the original syntax error", async () => {
   const error = await parseJson('{"findings": [],}').catch((e: Error) => e);
   expect(error).toBeInstanceOf(Error);

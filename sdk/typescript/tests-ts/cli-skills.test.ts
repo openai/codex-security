@@ -1279,6 +1279,45 @@ process.stdout.write(JSON.stringify({
     expect(result.error).toBe(retry);
   });
 
+  test("malformed RPC and sandbox replies fail without starting a turn", async () => {
+    async function reply(value: object) {
+      let sent = "";
+      const input = new Writable({
+        write(chunk, _encoding, callback) {
+          sent += String(chunk);
+          callback();
+        },
+      });
+      async function* events() {
+        yield JSON.stringify(value) + "\n";
+      }
+      const result = await readSkillCommandOutput(events(), {
+        prompt: "Fix the finding",
+        threadSource: "security_remediation",
+        input,
+      });
+      expect(sent).not.toContain("turn/start");
+      return result;
+    }
+    expect(await reply({ id: 1, error: { message: 42 } })).toMatchObject({
+      error: "Invalid Codex RPC error.",
+    });
+    for (const result of [
+      null,
+      {},
+      { exitCode: 1.5 },
+      { exitCode: 0, stdout: 42 },
+      { exitCode: 1, stderr: 42 },
+    ])
+      expect(await reply({ id: 5, result })).toMatchObject({
+        sandboxUnavailable: true,
+        error: "Invalid Codex sandbox preflight result.",
+      });
+    expect(
+      await reply({ id: 5, result: { exitCode: 1, stderr: "denied" } }),
+    ).toMatchObject({ error: "denied", sandboxUnavailable: true });
+  });
+
   const unavailable =
     "The selected model is unavailable for the current credentials.";
   const authentication = "Authentication failed.";

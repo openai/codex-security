@@ -1,15 +1,28 @@
 import { isDeepStrictEqual as equal } from "node:util";
 import { isRecord } from "../record";
+import type { ScanDraftInput } from "../artifact-scan-draft";
 
 type Document = Record<string, unknown>;
-const fields = [
-  "scanId",
-  "findings",
-  "reviewState",
-  "scope",
-  "complete",
-  "threatModel",
-];
+const draftFields: Record<
+  Exclude<keyof ScanDraftInput, "handoffClaimToken">,
+  true
+> = {
+  scanId: true,
+  findings: true,
+  reviewState: true,
+  scope: true,
+  complete: true,
+  threatModel: true,
+};
+
+export function onlyDraftFields(
+  row: Document,
+  extra?: "publication" | "coverage",
+) {
+  return Object.keys(row).every(
+    (key) => key === extra || Object.hasOwn(draftFields, key),
+  );
+}
 
 // Binding a draft fills omitted path lists from the registered scan. Every
 // explicitly submitted path list and all other scope metadata must still match.
@@ -42,7 +55,7 @@ export function matchesParentCheckpoints(
       !Array.isArray(canonical.findings) ||
       !isRecord(canonical.reviewState) ||
       row.scanId !== canonical.scanId ||
-      Object.keys(row).some((key) => !fields.includes(key)) ||
+      !onlyDraftFields(row) ||
       (current && row.complete !== canonical.complete) ||
       (!current && row.complete !== false && canonical.complete === false) ||
       !equal(row.scope, canonical.scope) ||
@@ -70,9 +83,7 @@ export function matchesParentCheckpoints(
       seen.has(name) ||
       !row ||
       row.scanId !== canonical.scanId ||
-      Object.keys(row).some(
-        (key) => !fields.includes(key) && !(linked && key === "publication"),
-      ) ||
+      !onlyDraftFields(row, linked ? "publication" : undefined) ||
       (row.complete !== (projection.complete !== false) &&
         !(
           linked &&

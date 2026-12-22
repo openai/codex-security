@@ -93,7 +93,9 @@ async function request<T>(
   stage: string,
   schema: z.ZodType<T>,
   instructions: string,
-  input: Record<string, unknown>,
+  input: ReturnType<typeof evidenceFor> & {
+    proposal?: z.infer<typeof proposalSchema>;
+  },
 ): Promise<T> {
   const { runAgent, ...settings } = options;
   let raw: string;

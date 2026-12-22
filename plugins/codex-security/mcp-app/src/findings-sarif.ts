@@ -193,6 +193,12 @@ function result(
   ruleIndex: number,
   primaryLocationLineHash?: string,
 ) {
+  // Imported rules describe individual results. The stored rule ID and
+  // fingerprints still identify the existing alert.
+  const sourceRuleId =
+    finding.provenance?.source === "json_import"
+      ? asRecord(finding.extensions?.["import"])?.["sourceRuleId"]
+      : undefined;
   return {
     ruleId: finding.ruleId,
     ruleIndex,
@@ -211,6 +217,7 @@ function result(
       severity: finding.severity.level,
       candidateId: explicitCandidateId(finding),
       leads: sarifLeads(finding),
+      sourceRuleId: typeof sourceRuleId === "string" ? sourceRuleId : undefined,
     },
   };
 }

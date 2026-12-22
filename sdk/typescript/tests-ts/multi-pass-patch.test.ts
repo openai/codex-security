@@ -20,11 +20,8 @@ import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
-import {
-  main,
-  runCodexSkillCommand,
-  runRepositoryCommand,
-} from "../src/cli.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
+import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import {
   capture,
   dependencies,
@@ -1696,11 +1693,14 @@ test.each(["commit", "before push"] as const)(
       cwd,
       options,
     ) => {
-      if (cmd !== "git")
+      if (cmd !== "git") {
+        if (stage === "before push" && args[1] === "list")
+          f.signals.emit("SIGINT");
         return args[1] === "list" ? "" : "https://example.test/review/1";
+      }
       if (args[0] === "push") pushes++;
       const result = await runRepositoryCommand(cmd, args, cwd, options);
-      if (args[0] === (stage === "commit" ? "update-ref" : "remote"))
+      if (stage === "commit" && args[0] === "update-ref")
         f.signals.emit("SIGINT");
       return result;
     };

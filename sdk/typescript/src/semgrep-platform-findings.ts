@@ -778,7 +778,7 @@ function readScope(
     );
   if (mapping && projectUrl != null) {
     const key = native && repositoryContext(native, references, target).key;
-    if (key ? key(native!) !== key(mapping) : projectUrl !== mapping)
+    if (key ? key(native) !== key(mapping) : projectUrl !== mapping)
       throw new Error(
         "Semgrep project does not match its recorded source repository URL.",
       );

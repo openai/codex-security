@@ -14,6 +14,35 @@ const { findingAction } = await importSource(
   { define: bundledMcpDefine("helpers") },
 );
 
+test("finding actions reject payloads for other commands before opening the database", async () => {
+  const request = {
+    occurrenceId: "finding",
+    requestId: randomUUID(),
+    actionToken: randomUUID(),
+  };
+  const update = { ...request, expectedVersion: 1, state: "failed" };
+  const mismatches = {
+    "set-finding-triage": request,
+    "request-finding-remediation": update,
+    "request-finding-remediation-action": update,
+    "claim-finding-remediation-resend": update,
+    "mark-finding-remediation-delivered": update,
+    "release-finding-remediation-claim": update,
+    "cancel-finding-remediation-request": update,
+    "set-finding-remediation": {
+      ...request,
+      expectedVersion: 1,
+      action: "apply",
+    },
+  };
+  for (const [command, payload] of Object.entries(mismatches))
+    await assert.rejects(
+      findingAction("", command, payload),
+      { name: "ZodError" },
+      command,
+    );
+});
+
 test(
   "finding decisions and remediation ownership agree between the CLI and direct writes",
   { skip: process.platform !== "linux" },
@@ -48,7 +77,7 @@ test(
         );
       }
       for (const sql of [
-        "SELECT status,close_reason,note FROM finding_decisions ORDER BY rowid",
+        "SELECT status,close_reason,note,fixed_revision FROM finding_decisions ORDER BY rowid",
         "SELECT request_id,state,version,base_revision,base_content_digest,pending_action,pending_action_claim_token FROM finding_remediation_attempts ORDER BY rowid",
       ])
         assert.deepEqual(
@@ -100,6 +129,28 @@ test(
       );
 
     try {
+      const fixed = {
+        ...closed,
+        closeReason: "already_fixed",
+        fixedRevision: "a".repeat(64),
+      };
+      await compare(
+        triage,
+        { ...closed, fixedRevision: fixed.fixedRevision },
+        /already_fixed/,
+      );
+      await compare(
+        triage,
+        { ...fixed, note: " " },
+        /how the fix was verified/,
+      );
+      await compare(
+        triage,
+        { ...fixed, fixedRevision: "abcd" },
+        /full Git commit ID/,
+      );
+      await compare(triage, fixed);
+      await compare(triage, { ...fixed, fixedRevision: "b".repeat(40) });
       await compare(triage, { ...closed, note: " " }, /Explain why/);
       await compare(triage, closed);
       await compare(triage, closed);

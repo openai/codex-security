@@ -805,7 +805,19 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string, parentThreadId?: string) {
+    draft(
+      threadId?: string,
+      {
+        parentThreadId,
+        complete,
+        ...tasks
+      }: {
+        parentThreadId?: string;
+        complete?: boolean;
+        deferred?: { id: string; reason: string }[];
+        resolvedDeferred?: { id: string; reason: string }[];
+      } = {},
+    ) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
         _meta: {
@@ -814,6 +826,7 @@ async function hostedDraftTool(
         },
         arguments: {
           scanId,
+          complete,
           findings: [],
           reviewState: {
             surfaces: [
@@ -824,6 +837,7 @@ async function hostedDraftTool(
             ],
             explicitExclusions: [],
             deferred: [],
+            ...tasks,
           },
         },
       });
@@ -858,9 +872,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
-            expect(await tool.draft("subagent", owner)).toMatchObject({
-              isError: true,
-            });
+            expect(
+              await tool.draft("subagent", { parentThreadId: owner }),
+            ).toMatchObject({ isError: true });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -878,10 +892,9 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(
-            owner,
-            prebound ? "supervisor" : undefined,
-          );
+          const saved = await tool.draft(owner, {
+            parentThreadId: prebound ? "supervisor" : undefined,
+          });
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
@@ -898,6 +911,81 @@ test.each([false, true])(
     expect((await hostedHistory(input, result.scanId!))["scan"]).toMatchObject({
       scanId: result.scanId,
       continuationThreadId: owner,
+    });
+  },
+);
+
+test.each([".", "service-a"])(
+  "a hosted scan of %s finishes reopened work in the original turn",
+  async (path) => {
+    const input = await fixture();
+    input.scope = { paths: [path] };
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      const id = "late-review";
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: false },
+      });
+      expect(await tool.draft(owner, { complete: true })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      // Repeating progress without new work leaves the final draft intact.
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id, reason: "Check an additional caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: false, deferredCount: 1 },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: true,
+          resolvedDeferred: [{ id, reason: "Reviewed the caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: true, deferredCount: 0 },
+      });
+      return receipt(request);
+    });
+    const result = await runHostedScan(input, { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result.status, JSON.stringify(result)).toBe("completed");
+    expect(result.artifacts.filter((a) => a.path === "report.md")).toHaveLength(
+      1,
+    );
+  },
+);
+
+test.each([false, true])(
+  "a blocked hosted review publishes nothing (previous final=%p)",
+  async (previousFinal) => {
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      if (previousFinal)
+        expect(await tool.draft(owner, { complete: true })).toMatchObject({
+          structuredContent: { complete: true },
+        });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id: "blocked", reason: "Source unavailable." }],
+        }),
+      ).toMatchObject({ structuredContent: { complete: false } });
+      return receipt(request);
+    });
+    const result = await runHostedScan(await fixture(), { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      execution: { status: "completed" },
+      error: expect.stringContaining("latest saved scan draft is incomplete"),
+      artifacts: [],
     });
   },
 );
@@ -1070,9 +1158,12 @@ test("a frozen diff base is sufficient and cannot be narrowed or overridden", as
   expect((await protocolError(params, "HEAD")).data).toEqual({
     reason: "revision_mismatch",
   });
-  expect(
-    await runHostedScan(params, { executor: draftExecutor() }),
-  ).toMatchObject({
+  const executor = draftExecutor(({ runtime }) => {
+    expect(runtime.environment["CODEX_SECURITY_POLICY_BASE"]).toBe(
+      params.baseRevision,
+    );
+  });
+  expect(await runHostedScan(params, { executor })).toMatchObject({
     status: "completed",
     baseRevision: params.baseRevision,
   });
@@ -1992,3 +2083,110 @@ test("ordinary SDK rejects the removed hosted option instead of using local infe
     }),
   ).rejects.toThrow("Use runHostedScan with an executor");
 });
+
+const hostRequest = { id: "run", method: "run", params: {} };
+function hostOperation(run: Parameters<typeof runHostProtocol>[2]["run"]) {
+  return { label: "Scan", requestMethod: "execution.run", run };
+}
+
+test.each(["invalid", "truncated", "valid"])(
+  "decodes %s UTF-8 across host writes",
+  async (variant) => {
+    const input = new PassThrough();
+    const output = capture();
+    const run = mock(async () => ({ status: "completed" }));
+    const finished = runHostProtocol(input, output.stream, hostOperation(run));
+    input.write('{"jsonrpc":"2.0","id":"');
+    input.write(Buffer.from([0xc3]));
+    if (variant === "truncated") input.end();
+    else {
+      input.write(Buffer.from([variant === "valid" ? 0xa9 : 0xff]));
+      input.write('","method":"run","params":{}}\r\n');
+    }
+    expect(await finished).toBe(variant === "valid" ? 0 : 2);
+    expect(run).toHaveBeenCalledTimes(variant === "valid" ? 1 : 0);
+    expect(JSON.parse(output.text())).toMatchObject(
+      variant === "valid" ? { id: "é" } : { error: { code: -32700 } },
+    );
+    input.destroy();
+  },
+);
+
+test("an already interrupted host never starts a buffered run", async () => {
+  const input = new PassThrough();
+  const run = mock(async () => ({ status: "completed" }));
+  send(input, hostRequest);
+  const code = await runHostProtocol(
+    input,
+    capture().stream,
+    hostOperation(run),
+    AbortSignal.abort(),
+  );
+  expect(code).toBe(2);
+  expect(run).not.toHaveBeenCalled();
+  input.destroy();
+});
+
+async function startHost(run: Parameters<typeof runHostProtocol>[2]["run"]) {
+  const input = new PassThrough();
+  const started = Promise.withResolvers<AbortSignal>();
+  const finished = runHostProtocol(
+    input,
+    capture().stream,
+    hostOperation((params, execute, signal, progress) => {
+      started.resolve(signal);
+      return run(params, execute, signal, progress);
+    }),
+  );
+  send(input, hostRequest);
+  return { input, finished, signal: await started.promise };
+}
+
+test("a disconnected host releases a scan that never settles", async () => {
+  const { input, finished, signal } = await startHost(
+    () => new Promise<never>(() => {}),
+  );
+  input.end();
+  expect(await finished).toBe(2);
+  expect(signal.aborted).toBe(true);
+});
+
+test("a disconnected host waits for local execution cleanup", async () => {
+  let cleaned = false;
+  const { input, finished } = await startHost(async (_params, execute) => {
+    try {
+      await execute("worker", {});
+      return { status: "completed" };
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      cleaned = true;
+    }
+  });
+  input.end();
+  expect(await finished).toBe(2);
+  expect(cleaned).toBe(true);
+});
+
+test.each(["joined", "split"])(
+  "keeps a receipt before malformed UTF-8 in %s reads",
+  async (variant) => {
+    let receipt: unknown;
+    const { input, finished } = await startHost(async (_params, execute) => {
+      receipt = await execute("worker", {});
+      return { status: "failed" };
+    });
+    const result = { status: "failed", usage: { tokens: 27 } };
+    const reply = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: "worker", result }) + "\r\n",
+    );
+    const invalid = Buffer.from([0xff]);
+    if (variant === "joined") input.write(Buffer.concat([reply, invalid]));
+    else {
+      input.write(reply);
+      input.write(invalid);
+    }
+    expect(await finished).toBe(2);
+    expect(receipt).toEqual(result);
+    input.destroy();
+  },
+);

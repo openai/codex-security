@@ -3,6 +3,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { OwnerFinding } from "./suggest-owners.js";
 import {
   nullIfMissingFile,
@@ -214,7 +215,10 @@ export async function collectOwnerEvidence(
   const add = (item: Omit<OwnerEvidence, "id">) => {
     context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
   };
-  const locationsByPath = Map.groupBy(finding.locations, ({ path }) => path);
+  const locationsByPath = Map.groupBy(
+    finding.locations,
+    ({ path }) => normalizedScanRelativePath(path) ?? path,
+  );
   const codeowners = await repository.codeowners();
   if (codeowners !== null) {
     if (codeowners.rules === null) {

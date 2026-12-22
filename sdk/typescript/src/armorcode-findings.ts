@@ -32,7 +32,8 @@ export function isArmorCodeFinding(row: ArmorCodeFinding): boolean {
   );
 }
 
-function armorCodeId(finding: ArmorCodeFinding): string {
+function armorCodeId(row: unknown): string {
+  const finding = record(row, "ArmorCode finding");
   for (const key of idFields) {
     const value = finding[key];
     if (value == null) continue;
@@ -126,9 +127,10 @@ export function normalizeArmorCodeFindings(
     sourceRepositoryUrl === undefined
       ? undefined
       : declaredScannerRepositoryUrl(sourceRepositoryUrl, "ArmorCode", target);
-  return normalizeRecords(
-    raw as ArmorCodeFinding[],
-    (finding) => {
+  return normalizeRecords<unknown>(
+    raw,
+    (value) => {
+      const finding = record(value, "ArmorCode finding");
       const description = text(
         finding["description"] ??
           finding["details"] ??
