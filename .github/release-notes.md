@@ -115,6 +115,7 @@
 - publish saved scanner imports by ID with receipts ([#3076](https://github.com/openai/codex-security/pull/3076))
 - verify saved results before reusing them on resume ([#466](https://github.com/openai/codex-security/pull/466))
 - validate scan decisions, saved evidence and reporting inputs ([#4188](https://github.com/openai/codex-security/pull/4188))
+- validate JSON keys in project settings and patch assessments ([#3695](https://github.com/openai/codex-security/pull/3695))
 
 </details>
 
