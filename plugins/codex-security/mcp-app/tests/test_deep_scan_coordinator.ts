@@ -1544,6 +1544,7 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 }
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
+const policy = "The input was rejected by the content policy.";
 
 for (const source of [
   "callback",
@@ -1561,7 +1562,7 @@ for (const source of [
     const permanent =
       source === "writer"
         ? new ConfirmedWriterUnavailableError("Draft writer denied.")
-        : codexWorkerTurnError("The input was rejected by the content policy.");
+        : codexWorkerTurnError(policy);
     if (source === "failed write") {
       const update = store.updateWorker.bind(store);
       store.updateWorker = async (worker) => {
@@ -1621,14 +1622,17 @@ const submitReview: CodexWorkerExecutor["run"] = async ({
   return { threadId: randomUUID() };
 };
 
-for (const quotaFirst of [true, false]) {
-  test(`comparison policy refusals beat quota stops (quota first: ${quotaFirst})`, async () => {
+for (const [first, second, expected] of [
+  [usageLimit, policy, policy],
+  [policy, usageLimit, policy],
+  [usageLimit, "You’ve hit your usage limit for this model.", usageLimit],
+]) {
+  test(`concurrent comparison failures preserve the first terminal cause: ${first} / ${second}`, async () => {
     const { fixture, store } = await coordinatorFixture({
       workers: 3,
       maxDiscoveryRuns: 3,
     });
-    const policy = "The input was rejected by the content policy.";
-    const failures = quotaFirst ? [usageLimit, policy] : [policy, usageLimit];
+    const failures = [first, second];
     const ready = Promise.withResolvers<void>();
     // Keep receipt I/O from reordering the two concurrent responses.
     store.run.workerUsageDirectory = undefined;
@@ -1648,9 +1652,13 @@ for (const quotaFirst of [true, false]) {
       },
       { run: store.run },
     );
-    assert.equal(terminal?.status, "failed");
-    assert.equal(terminal.error, policy);
-    assert.equal(store.iterations[0].workerIds.length, 3);
+    const pause = expected === usageLimit;
+    assert.equal(terminal?.status, pause ? "interrupted" : "failed");
+    assert.equal(terminal.error, expected);
+    assert.deepEqual(
+      store.iterations.map((row) => row.workerIds.length),
+      pause ? [] : [3],
+    );
   });
 }
 

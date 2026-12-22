@@ -41,7 +41,7 @@ import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
   shouldPauseForUsageLimit,
-  supersedesUsageLimit,
+  terminalError,
   codexWorkerTurnError,
 } from "./errors.js";
 import type {
@@ -416,13 +416,11 @@ export class DeepScanCoordinator {
         reason: loopResult.reason,
       });
     } catch (error) {
-      if (this.canceled || (await this.stopAfterOwnershipChange(error))) return;
+      if (this.canceled) return;
+      const change = confirmedOwnershipChange(error, this.state.scanId);
+      if (await this.lostOwnership(change?.run)) return;
       const stop = this.abortController.signal.reason;
-      if (
-        stop instanceof DeepScanNonRetryableError &&
-        !supersedesUsageLimit(this.state, stop, error)
-      )
-        error = stop;
+      error = terminalError(this.state, stop, error) ?? error;
       // The native parent may have refused while quota stopped discovery.
       if (shouldPauseForUsageLimit(this.state, error)) {
         const refusal = await this.options.executor.readParentRefusal?.();
@@ -457,7 +455,7 @@ export class DeepScanCoordinator {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
         } while (persistence !== this.cancellationPersistence?.promise);
-        if (unconfirmedPause && current) await this.reconcileOwnership(current);
+        if (unconfirmedPause && current) await this.lostOwnership(current);
         const stopped =
           current?.status === "failed" || current?.status === "canceled";
         if (current && stopped) {
@@ -533,10 +531,8 @@ export class DeepScanCoordinator {
         return;
       } catch (error) {
         if (this.canceled || this.externallyFailed) return;
-        if (
-          (pause || confirmedOwnershipChange(error, scanId)) &&
-          (await this.stopAfterOwnershipChange(error))
-        )
+        const change = confirmedOwnershipChange(error, scanId);
+        if ((pause || change) && (await this.lostOwnership(change?.run)))
           return;
         if (this.canceled) return;
         // A pause may have succeeded even if its reply was lost. Retry once
@@ -635,7 +631,7 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange();
+    const ownershipCheck = this.lostOwnership();
     this.ownershipCheck = ownershipCheck;
     try {
       if (!(await ownershipCheck)) await this.checkParentRefusal();
@@ -645,11 +641,10 @@ export class DeepScanCoordinator {
     }
   }
 
-  private async stopAfterOwnershipChange(error?: unknown): Promise<boolean> {
+  private async lostOwnership(current?: DeepScanRunState): Promise<boolean> {
     const { threadId } = this.options;
     if (this.externallyFailed || this.terminal || !threadId)
       return this.externallyFailed;
-    let current = confirmedOwnershipChange(error, this.state.scanId)?.run;
     try {
       current ??= await this.options.store.get(this.state.scanId, threadId);
       this.failurePersisted ||= current.status === "failed";
@@ -657,12 +652,6 @@ export class DeepScanCoordinator {
       this.logFailure("coordinator_ownership_read_failed", readError);
       return this.externallyFailed;
     }
-    return this.reconcileOwnership(current);
-  }
-
-  private async reconcileOwnership(
-    current: DeepScanRunState,
-  ): Promise<boolean> {
     if (this.externallyFailed || this.terminal) return this.externallyFailed;
     const replacementConfirmed =
       current.status === "running" &&
@@ -910,12 +899,7 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema, read);
         } catch (error) {
-          // A terminal sibling failure takes precedence over a quota pause.
-          if (
-            error instanceof DeepScanNonRetryableError &&
-            (!stop || shouldPauseForUsageLimit(this.state, stop))
-          )
-            stop = error;
+          stop = terminalError(this.state, stop, error);
           throw error;
         }
       },
@@ -1060,16 +1044,14 @@ export class DeepScanCoordinator {
     });
     // Wait for sibling cleanup before publishing a failure or starting another batch.
     const settled = await Promise.allSettled(scans);
-    const stop = this.abortController.signal.reason;
-    let permanent: Error | undefined;
+    let stop: DeepScanNonRetryableError | undefined;
     for (const scan of settled) {
       if (scan.status !== "rejected") continue;
       if (confirmedOwnershipChange(scan.reason, this.state.scanId))
         throw scan.reason;
-      if (supersedesUsageLimit(this.state, stop, scan.reason))
-        permanent ??= scan.reason;
+      stop = terminalError(this.state, stop, scan.reason);
     }
-    if (permanent) throw permanent;
+    if (stop) throw stop;
     return settled.map((scan) => {
       if (scan.status === "rejected") throw scan.reason;
       return scan.value;

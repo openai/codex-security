@@ -25,15 +25,13 @@ export function shouldPauseForUsageLimit(
   return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
 }
 
-export function supersedesUsageLimit(
-  run: DeepScanRunState,
-  stop: unknown,
-  error: unknown,
-): boolean {
+// Keep the first terminal cause unless a sibling denial rules out a pause.
+export function terminalError(run: DeepScanRunState, ...errors: unknown[]) {
+  const stops = errors.filter(
+    (error) => error instanceof DeepScanNonRetryableError,
+  );
   return (
-    shouldPauseForUsageLimit(run, stop) &&
-    error instanceof DeepScanNonRetryableError &&
-    !(error instanceof DeepScanUsageLimitError)
+    stops.find((error) => !shouldPauseForUsageLimit(run, error)) ?? stops.at(0)
   );
 }
 
