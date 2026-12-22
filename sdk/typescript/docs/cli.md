@@ -2294,6 +2294,7 @@ Bulk checkout, scan, and recovery processes select host tools outside every loca
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
 worktrees, tool selection excludes the worktree and its shared Git storage.
+This includes the destinations of linked `objects` and `refs` directories.
 Inventory uses an external ripgrep executable or the copy shipped with the
 selected Codex installation.
 
