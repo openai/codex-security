@@ -2,6 +2,7 @@ import { tenableSourceRepository } from "./tenable-findings.js";
 import {
   checkNativeProvider,
   prepareCrowdStrikeCloudReport,
+  type StoredFindingVersion,
 } from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
@@ -257,7 +258,7 @@ export interface ExternalPublicationPreview extends ExternalFindings {
 export function cloudReviewDigest(
   preview: ExternalPublicationPreview,
   checkout: string,
-  findings?: readonly { id: string; version: number }[],
+  findings?: readonly StoredFindingVersion[],
 ) {
   return hash(
     "sha256",
@@ -330,7 +331,7 @@ type RecordPublicationReceipts = (
 /** @internal Keep a stored submission scoped to the finding versions that were approved. */
 export interface WorkbenchPublication {
   checkout: string;
-  findings: readonly { id: string; version: number }[];
+  findings: readonly StoredFindingVersion[];
   /** Original IDs by projected Cloud ID, for local exclusions and receipts. */
   localSourceIds: Map<string, string>;
   record: RecordPublicationReceipts;

@@ -166,6 +166,11 @@ export interface StoredExternalFinding extends z.infer<typeof storedFinding> {
   provenance?: ExternalFindingProvenance;
 }
 
+export type StoredFindingVersion = Pick<
+  StoredExternalFinding,
+  "id" | "version"
+>;
+
 type LocalFindingPins =
   | {
       importId: string;
@@ -174,7 +179,7 @@ type LocalFindingPins =
       ifCurrent?: boolean;
     }
   | {
-      findings: readonly Pick<StoredExternalFinding, "id" | "version">[];
+      findings: readonly StoredFindingVersion[];
       importId?: never;
     };
 
