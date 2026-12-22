@@ -234,15 +234,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }),
   ) {
     const discovery = request.kind === "discovery" ? request : undefined;
-    const includePaths = this.modelSettings.artifactContext?.includePaths;
-    const includePathsFile =
-      !discovery || includePaths === undefined
-        ? undefined
-        : resolve(dirname(discovery.promptPath), `scope-${randomUUID()}.json`);
-    const deepConfigFile =
-      !discovery || this.modelSettings.deepScanConfig === undefined
-        ? undefined
-        : resolve(dirname(discovery.promptPath), `limits-${randomUUID()}.toml`);
+    const { deepScanConfig: config, artifactContext } = this.modelSettings;
+    const includePaths = artifactContext?.includePaths;
+    let deepConfigFile: string | undefined;
+    let includePathsFile: string | undefined;
     let overlayPath: string | undefined;
     try {
       request.signal.throwIfAborted();
@@ -257,14 +252,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.workerUsageDirectory,
       );
       const originalCwd = process.cwd();
+      // Bind inputs beside the prompt, outside worker output, before the cwd can change.
+      const promptDir = discovery && resolve(dirname(discovery.promptPath));
       const { childEnv, runtimeSettings } =
         await this.workerEnvironment(parentSandbox);
-      if (deepConfigFile !== undefined) {
-        const config = this.modelSettings.deepScanConfig!;
+      if (promptDir && config !== undefined) {
         // The saved run owns these limits, including after a coordinator restart.
         // Runtime/provider inheritance was read above; workers only need the limits.
-        await writePrivateFile(
-          deepConfigFile,
+        deepConfigFile = await writePrivateFile(
+          join(promptDir, `limits-${randomUUID()}.toml`),
           stringifyToml({
             deep_scan: Object.fromEntries(
               DEEP_SCAN_SETTINGS.filter(
@@ -279,21 +275,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         childEnv.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepConfigFile;
       }
-      if (includePathsFile !== undefined) {
-        // Keep host-bound inputs beside the prompt, outside the worker's output root.
-        await writePrivateFile(
-          includePathsFile,
-          JSON.stringify({
-            paths: includePaths,
-            filePaths: this.modelSettings.artifactContext?.filePaths ?? [],
-            excludePaths:
-              this.modelSettings.artifactContext?.excludePaths ?? [],
-          }),
+      const excludePaths = artifactContext?.excludePaths ?? [];
+      if (promptDir && includePaths !== undefined) {
+        const filePaths = artifactContext?.filePaths ?? [];
+        includePathsFile = await writePrivateFile(
+          join(promptDir, `scope-${randomUUID()}.json`),
+          JSON.stringify({ paths: includePaths, filePaths, excludePaths }),
         );
       }
-      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(
-        this.modelSettings.artifactContext?.excludePaths ?? [],
-      );
+      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(excludePaths);
       // Resolve worker approvals separately so each launch has one policy.
       const {
         approval_policy: _policy,
@@ -309,19 +299,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const operationId =
         typeof inheritedMetadata.codex_security_operation_id === "string"
           ? inheritedMetadata.codex_security_operation_id
-          : this.modelSettings.artifactContext?.scanId;
+          : artifactContext?.scanId;
       const parentAttemptId =
         typeof inheritedMetadata.codex_security_attempt_id === "string"
           ? inheritedMetadata.codex_security_attempt_id
           : undefined;
-      const pluginRootForVersion =
-        this.modelSettings.artifactContext?.pluginRoot;
+      const pluginRoot = artifactContext?.pluginRoot;
       const pluginVersion =
-        pluginRootForVersion === undefined
+        pluginRoot === undefined
           ? undefined
           : await (this.pluginVersion ??= fs
               .readFile(
-                join(pluginRootForVersion, ".codex-plugin", "plugin.json"),
+                join(pluginRoot, ".codex-plugin", "plugin.json"),
                 "utf8",
               )
               .then((text) => {
@@ -559,7 +548,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const workerPrompt = discovery?.resumeThreadId
         ? (discovery.continuationPrompt ?? prompt)
         : prompt;
-      const pluginRoot = this.modelSettings.artifactContext?.pluginRoot;
       const input =
         discovery && pluginRoot
           ? `${workerPrompt}\n\nFor a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name and read <skill-name>/SKILL.md beneath ${JSON.stringify(join(pluginRoot, "skills"))}. Follow that file and resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow; this does not expand the worker's assigned role.`
@@ -696,11 +684,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      if (overlayPath !== undefined) await fs.rm(overlayPath, { force: true });
-      if (includePathsFile !== undefined)
-        await fs.rm(includePathsFile, { force: true });
-      if (deepConfigFile !== undefined)
-        await fs.rm(deepConfigFile, { force: true });
+      for (const path of [overlayPath, includePathsFile, deepConfigFile]) {
+        if (path !== undefined) await fs.rm(path, { force: true });
+      }
     }
   }
 

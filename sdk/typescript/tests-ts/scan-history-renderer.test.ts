@@ -23,6 +23,40 @@ describe("scan history renderer", () => {
     );
   });
 
+  test("uses the UTC day of a compact timestamp for linked findings", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "earlier" }],
+      knownSince: "20260616T015959.999999+0200",
+    };
+    expect(show({ findings: [entry] })).toContain("Known since Jun 15, 2026");
+  });
+
+  test("keeps saved activity timestamps intact at the 24-hour cutoff", () => {
+    const running = {
+      ...scan,
+      progress: { status: "running" },
+      startedAt: "20260720T120000Z",
+      findingCount: 0,
+      recipeAvailable: true,
+      handoffStatus: "delivered",
+      continuationThreadId: "saved",
+    };
+    const list = (updatedAt: string) =>
+      renderScanHistory({ scans: [{ ...running, updatedAt }] }, "list", {
+        ...plain,
+        now: Date.parse("2026-07-24T12:00:00.000Z"),
+      });
+    const older = "20260723T105959.999999-0100";
+    const inactive = list(older);
+    expect(inactive).toContain(`Last activity: ${older}\n`);
+    expect(inactive).toContain(`scans resume ${scan.scanId}`);
+    expect(inactive).toMatch(/20260720\s/);
+    expect(list("20260723T140000.000001+0200")).not.toContain("Last activity:");
+    expect(list("2026-07-23T12:00:00.000001Z")).not.toContain("Last activity:");
+  });
+
   test("incomplete historical evidence still shows the finding", () => {
     const matches: JsonObject[] = [
       { title: "Earlier" },
@@ -347,7 +381,12 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       sourceFileCountEstimated: true,
       coverage: {
@@ -400,6 +439,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3 (recorded paths only)",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -433,7 +473,12 @@ describe("scan history renderer", () => {
       progress: {
         status: "failed",
         phase: "threat_model",
-        coverage: { filesTotal: 3, closedRows: 0, worklistRows: 0 },
+        coverage: {
+          filesTotal: 3,
+          filesReviewed: 0,
+          closedRows: 0,
+          worklistRows: 0,
+        },
         lastObservedPhase: {
           phase: "discovery",
           observedAt: "2026-01-02T12:01:00Z",
@@ -442,6 +487,7 @@ describe("scan history renderer", () => {
     });
     expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
     expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).not.toContain("FILES REVIEWED");
     expect(failed).toContain("3 files");
     expect(failed).toContain(
       "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",

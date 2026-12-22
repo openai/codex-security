@@ -347,7 +347,6 @@ import {
   executablePathForSpawn,
   expandHome,
   expandHomeForLookup,
-  type importAmbientAuth,
   importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
@@ -425,13 +424,16 @@ interface CodexClientLike {
   resumeThread?(threadId: string, options: ThreadOptions): CodexThreadLike;
 }
 
-interface PreparedRuntime {
+interface RuntimePaths {
   codexHome: string;
   bootstrapWorkspace?: string;
-  pluginZipSource?: PluginZipSource;
-  configPath?: string;
   deepScanConfigDirectory?: string;
   deepScanConfigPath?: string;
+}
+
+interface PreparedRuntime extends RuntimePaths {
+  pluginZipSource?: PluginZipSource;
+  configPath?: string;
   providerProfile?: ProviderProfile;
   plugin: PluginInstall;
   environment: Record<string, string>;
@@ -1827,7 +1829,7 @@ export class CodexSecurity {
     }
     const configuration = await mergedCodexConfig(
       this.config,
-      scanCodexHome(this.#dependencies.environment),
+      configuredCodexHome(this.#dependencies.environment),
       localScan ? "scan" : undefined,
     );
     if (localScan)
@@ -2050,7 +2052,7 @@ export class CodexSecurity {
       const ambientHome =
         process.platform === "win32"
           ? await canonicalConfigPath(
-              scanCodexHome(this.#dependencies.environment),
+              configuredCodexHome(this.#dependencies.environment),
             )
           : undefined;
       const ambientCredentials =
@@ -2588,7 +2590,7 @@ export class CodexSecurity {
             runtimeHome,
             ...(runtime.bootstrapWorkspace ? [runtime.bootstrapWorkspace] : []),
             await canonicalConfigPath(
-              scanCodexHome(this.#dependencies.environment),
+              configuredCodexHome(this.#dependencies.environment),
             ),
           ],
           (path) =>
@@ -4784,7 +4786,7 @@ export class CodexSecurity {
       }
       const authentication = await this.#authentication();
       this.#requireOpen();
-      const ambientHome = scanCodexHome(this.#dependencies.environment);
+      const ambientHome = configuredCodexHome(this.#dependencies.environment);
       await withCredentialHomeLock(
         authentication.codexHome,
         () =>
@@ -4815,7 +4817,7 @@ export class CodexSecurity {
           const command = await this.#providerPreflightCommand();
           await logoutCredentialHome(
             codexHome,
-            scanCodexHome(this.#dependencies.environment),
+            configuredCodexHome(this.#dependencies.environment),
             (store) => codexLogout(command, environment, signal, store),
             () => {
               if (this.#runtime !== null)
@@ -4858,17 +4860,7 @@ export class CodexSecurity {
     } catch (error) {
       cleanupErrors.push(error);
     }
-    for (const directory of [
-      runtime?.deepScanConfigDirectory,
-      runtime?.bootstrapWorkspace,
-    ]) {
-      if (directory === undefined) continue;
-      try {
-        await cleanupSdkDirectory(directory);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
+    if (runtime) await cleanupRuntimePaths(runtime, cleanupErrors);
     if (cleanupErrors.length === 1) throw cleanupErrors[0];
     if (cleanupErrors.length > 1) {
       throw new AggregateError(
@@ -4904,7 +4896,7 @@ export class CodexSecurity {
     const authentication = await this.#authentication();
     const config = await mergedCodexConfig(
       this.config,
-      scanCodexHome(this.#dependencies.environment),
+      configuredCodexHome(this.#dependencies.environment),
       "login",
     );
     const command = await this.#providerPreflightCommand(config);
@@ -5459,7 +5451,7 @@ export class CodexSecurity {
       throwIfAborted(signal);
     };
     try {
-      const ambientHome = scanCodexHome(environment);
+      const ambientHome = configuredCodexHome(environment);
       const requestedConfig = resolveCommandAuthConfig(
         await mergedCodexConfig(
           this.config,
@@ -5605,12 +5597,9 @@ export class CodexSecurity {
           throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
       }
       if (authentication.method === "stored_credentials")
-        authentication = await runtimeScanAuthentication(
-          environment,
+        authentication = await withStoredCredentialType(
+          authentication,
           runtime.codexHome,
-          options.auth,
-          modelProvider,
-          providerEnvKey,
         );
       if (
         options.safetyIdentifier !== undefined &&
@@ -5696,7 +5685,7 @@ export class CodexSecurity {
       config ??
         (await mergedCodexConfig(
           this.config,
-          scanCodexHome(this.#dependencies.environment),
+          configuredCodexHome(this.#dependencies.environment),
         )),
     );
   }
@@ -5723,20 +5712,7 @@ export class CodexSecurity {
       CODEX_HOME: runtime.codexHome,
       CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(environment),
     };
-    if (
-      runtime.bootstrapWorkspace !== undefined &&
-      (await pluginSupportsIsolatedDeepScanConfig(runtime.plugin.pluginRoot))
-    ) {
-      runtime.deepScanConfigDirectory ??= await mkdtemp(
-        join(runtime.codexHome, "codex-security-worker-"),
-      );
-      runtime.deepScanConfigPath = join(
-        runtime.deepScanConfigDirectory,
-        "deep-scan-config.toml",
-      );
-    } else {
-      runtime.deepScanConfigPath = undefined;
-    }
+    await configureDeepScanWorker(runtime, runtime.plugin.pluginRoot);
   }
 
   async #validatePolicyInputs(
@@ -5749,7 +5725,7 @@ export class CodexSecurity {
     policyCodexConfig(
       await mergedCodexConfig(
         this.config,
-        scanCodexHome(this.#dependencies.environment),
+        configuredCodexHome(this.#dependencies.environment),
       ),
     );
     const sources = await inspectSecurityPolicySources(target, signal);
@@ -5849,7 +5825,7 @@ export class CodexSecurity {
       const revision = await repositoryRevision(local.repository, signal);
       const config = await mergedCodexConfig(
         this.config,
-        scanCodexHome(this.#dependencies.environment),
+        configuredCodexHome(this.#dependencies.environment),
       );
       const { model } = scanModelConfiguration(config);
       const pricingContext = scanPricingContext(
@@ -6132,7 +6108,7 @@ export class CodexSecurity {
             deepScanConfiguration: await resolveDeepScanConfig(
               deep,
               join(
-                scanCodexHome(this.#dependencies.environment),
+                configuredCodexHome(this.#dependencies.environment),
                 "codex-security",
                 "config.toml",
               ),
@@ -6152,16 +6128,16 @@ export class CodexSecurity {
     requestedConfig: JsonObject,
     authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
-    let bootstrapWorkspace: string | undefined;
-    let deepScanConfigDirectory: string | undefined;
+    const paths: RuntimePaths = { codexHome };
     try {
       throwIfAborted(signal);
-      bootstrapWorkspace = await createIsolatedHome(
+      const bootstrapWorkspace = await createIsolatedHome(
         // Windows sandboxes can grant replacement rights on TEMP. Keep private
         // staging beside the validated home, outside it so ZIP plugins are readable.
         process.platform === "win32" ? dirname(codexHome) : temporaryRoot,
         validateLocation,
       );
+      paths.bootstrapWorkspace = bootstrapWorkspace;
       const { root: pluginRoot, zip: pluginZipSource } =
         await resolvePluginSource(
           this.config.pluginPath,
@@ -6169,7 +6145,7 @@ export class CodexSecurity {
           signal,
           process.platform === "win32",
         );
-      const ambientHome = scanCodexHome(processEnvironment);
+      const ambientHome = configuredCodexHome(processEnvironment);
       await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
@@ -6185,15 +6161,7 @@ export class CodexSecurity {
         environment: withoutCodexHome(processEnvironment),
         signal,
       });
-      if (await pluginSupportsIsolatedDeepScanConfig(plugin.pluginRoot)) {
-        deepScanConfigDirectory = await mkdtemp(
-          join(codexHome, "codex-security-worker-"),
-        );
-      }
-      const deepScanConfigPath =
-        deepScanConfigDirectory === undefined
-          ? undefined
-          : join(deepScanConfigDirectory, "deep-scan-config.toml");
+      await configureDeepScanWorker(paths, plugin.pluginRoot);
       const credentialsAvailable =
         authentication.method === "stored_credentials"
           ? await initialCredentialsAvailable(
@@ -6203,12 +6171,9 @@ export class CodexSecurity {
             )
           : null;
       return {
-        codexHome,
-        bootstrapWorkspace,
+        ...paths,
         pluginZipSource,
         configPath,
-        deepScanConfigDirectory,
-        deepScanConfigPath,
         plugin,
         environment: {
           ...withoutCodexHome(processEnvironment),
@@ -6220,14 +6185,7 @@ export class CodexSecurity {
       };
     } catch (error) {
       const cleanupErrors: unknown[] = [];
-      for (const directory of [deepScanConfigDirectory, bootstrapWorkspace]) {
-        if (directory === undefined) continue;
-        try {
-          await cleanupSdkDirectory(directory);
-        } catch (cleanupError) {
-          cleanupErrors.push(cleanupError);
-        }
-      }
+      await cleanupRuntimePaths(paths, cleanupErrors);
       if (cleanupErrors.length > 0) {
         throw new AggregateError(
           [error, ...cleanupErrors],
@@ -6350,7 +6308,6 @@ export async function initialCredentialsAvailable(
   environment: ProcessEnvironment,
   ambientHome: string,
   isolatedHome: string,
-  importer: typeof importAmbientAuth = importManagedAmbientAuth,
 ): Promise<boolean> {
   if (environmentApiKey(environment) !== null) return false;
   if (!(await codexSecurityCredentialAllowsAmbientImport(isolatedHome))) {
@@ -6364,7 +6321,7 @@ export async function initialCredentialsAvailable(
     return false;
   if (await codexSecurityHasStoredFileCredentials(isolatedHome)) return true;
   if (!(await credentialHomeUsesFileStorage(ambientHome))) return false;
-  return await importer(ambientHome, isolatedHome);
+  return await importManagedAmbientAuth(ambientHome, isolatedHome);
 }
 
 // Reports a cleanup failure without letting it decide the result of the scan. Only the
@@ -7231,19 +7188,10 @@ export function formatEnvironmentVariableRemovalGuidance(
 }
 
 /** @internal */
-export async function runtimeScanAuthentication(
-  environment: ProcessEnvironment,
+export async function withStoredCredentialType(
+  authentication: Extract<ScanAuthentication, { method: "stored_credentials" }>,
   codexHome: string,
-  auth: ScanAuthMode = "auto",
-  modelProvider?: unknown,
-  providerEnvKey?: string,
-): Promise<ScanAuthentication> {
-  const authentication = scanAuthentication(environment, auth, {
-    modelProvider,
-    providerEnvKey,
-  });
-  if (authentication.method !== "stored_credentials") return authentication;
-
+): Promise<typeof authentication> {
   try {
     const stored = JSON.parse(
       await readFile(join(codexHome, "auth.json"), "utf8"),
@@ -8029,32 +7977,54 @@ async function readInstalledDeepScanPluginServers(
   }
 }
 
-async function readDeepScanPluginServers(
-  pluginRoot: string,
-): Promise<Record<string, unknown> | undefined> {
-  try {
-    const configuration: unknown = JSON.parse(
-      await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
-    );
-    const servers = isRecord(configuration)
-      ? configuration["mcpServers"]
-      : undefined;
-    return isRecord(servers) ? servers : undefined;
-  } catch {
-    return undefined;
+async function cleanupRuntimePaths(paths: RuntimePaths, errors: unknown[]) {
+  for (const directory of [
+    paths.deepScanConfigDirectory,
+    paths.bootstrapWorkspace,
+  ]) {
+    if (directory === undefined) continue;
+    try {
+      await cleanupSdkDirectory(directory);
+    } catch (error) {
+      errors.push(error);
+    }
   }
 }
 
-async function pluginSupportsIsolatedDeepScanConfig(
+async function pluginSupportsIsolatedDeepScanConfig(pluginRoot: string) {
+  try {
+    const config = asRecord(
+      JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8")),
+    );
+    const servers = asRecord(config?.["mcpServers"]);
+    const variables = asRecord(servers?.["codex-security"])?.["env_vars"];
+    return (
+      Array.isArray(variables) &&
+      variables.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function configureDeepScanWorker(
+  paths: RuntimePaths,
   pluginRoot: string,
-): Promise<boolean> {
-  const server = (await readDeepScanPluginServers(pluginRoot))?.[
-    "codex-security"
-  ];
-  const environment = isRecord(server) ? server["env_vars"] : undefined;
-  return (
-    Array.isArray(environment) &&
-    environment.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+) {
+  // Keep ownership across refreshes even if the plugin drops support.
+  if (
+    paths.bootstrapWorkspace === undefined ||
+    !(await pluginSupportsIsolatedDeepScanConfig(pluginRoot))
+  ) {
+    paths.deepScanConfigPath = undefined;
+    return;
+  }
+  paths.deepScanConfigDirectory ??= await mkdtemp(
+    join(paths.codexHome, "codex-security-worker-"),
+  );
+  paths.deepScanConfigPath = join(
+    paths.deepScanConfigDirectory,
+    "deep-scan-config.toml",
   );
 }
 
@@ -8104,10 +8074,6 @@ function bindRuntimeEnvironment(
 }
 
 export { definedEnvironment, environmentValue, type ScanAuthentication };
-
-export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome(environment);
-}
 
 /** @internal */
 export {

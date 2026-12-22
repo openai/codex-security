@@ -256,7 +256,10 @@ export class ScanCostTracker {
   readonly #receipts = new Map<string, SessionReceipt>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
   readonly #workers = new Map<string, number>();
-  readonly #workerProgress = new Map<string, number>();
+  readonly #workerProgress = new Map<
+    string,
+    { startedAt: number; latest: OrderedProgress }
+  >();
   readonly #reportedSessionPositions = new Map<
     string,
     {
@@ -1499,8 +1502,9 @@ export class ScanCostTracker {
     let workerCoverage: number;
     if (inventoryReconciled) {
       let retainedWorker: OrderedProgress | null = null;
-      // Rebuild per thread. A generation without an eligible marker must not
-      // erase another generation's coverage for the same worker.
+      // Rebuild from eligible receipts before choosing a phase. A newly
+      // admitted marker can still lose to another rollout of the same worker.
+      const admitted = new Set<OrderedProgress>();
       this.#workerProgress.clear();
       for (const {
         source: session,
@@ -1519,23 +1523,24 @@ export class ScanCostTracker {
           if (preferProgress(pending, session.latestProgress))
             session.latestProgress = pending;
           session.pendingWorkerProgress.delete(total);
-          if (corrected === null || pending.order > corrected.order)
-            corrected = { ...pending, owner: "worker" };
+          admitted.add(pending);
         }
         const latest = session.latestProgress;
-        if (latest && latest.progress.filesTotal <= this.#expectedFilesTotal!) {
-          this.#workerProgress.set(
+        if (latest && latest.progress.filesTotal <= this.#expectedFilesTotal!)
+          this.#retainWorkerProgress(
             session.threadId,
-            latest.progress.filesCompleted,
+            session.startedAt,
+            latest,
           );
-          if (retainedWorker === null || latest.order > retainedWorker.order)
-            retainedWorker = latest;
-          if (
-            parentIneligible &&
-            (corrected === null || latest.order > corrected.order)
-          )
-            corrected = { ...latest, owner: "worker" };
-        }
+      }
+      for (const { latest } of this.#workerProgress.values()) {
+        if (retainedWorker === null || latest.order > retainedWorker.order)
+          retainedWorker = latest;
+        if (
+          (parentIneligible || admitted.has(latest)) &&
+          (corrected === null || latest.order > corrected.order)
+        )
+          corrected = { ...latest, owner: "worker" };
       }
       const parent = parentIneligible ? null : this.#parentProgress;
       const parentCount = parent?.progress.filesCompleted ?? 0;
@@ -1726,11 +1731,21 @@ export class ScanCostTracker {
       corrected?.owner === "worker"
         ? workerCoverage
         : (corrected?.progress.filesCompleted ?? 0);
+    // A scope change can make an earlier-observed rollout win. The
+    // superseded worker receipt no longer owns the phase, even at a tie.
+    const supersededWorker =
+      inventoryReconciled &&
+      displayed?.owner === "worker" &&
+      corrected?.owner === "worker" &&
+      !this.#workerProgress
+        .values()
+        .some(({ latest }) => latest.order === displayed.order);
     const replacePhase =
       corrected !== null &&
       correctedCoverage >= this.#highestFilesCompleted &&
       (displayed === null ||
         displayedParentIneligible ||
+        supersededWorker ||
         correctedCoverage > displayed.update.filesCompleted ||
         compareProgressOrder(corrected, displayed) >= 0);
     const selected = replacePhase ? corrected : displayed;
@@ -2495,10 +2510,31 @@ export class ScanCostTracker {
     return "current";
   }
 
+  // A thread contributes its greatest eligible coverage exactly once. For
+  // equal counts, use the newer rollout's phase regardless of poll order.
+  #retainWorkerProgress(
+    threadId: string,
+    started: number | null,
+    latest: OrderedProgress,
+  ): boolean {
+    const startedAt = started ?? -Infinity;
+    const prior = this.#workerProgress.get(threadId);
+    if (prior) {
+      const delta =
+        latest.progress.filesCompleted - prior.latest.progress.filesCompleted;
+      if (delta < 0 || (delta === 0 && startedAt < prior.startedAt))
+        return false;
+    }
+    this.#workerProgress.set(threadId, { startedAt, latest });
+    return true;
+  }
+
   get #workerCoverage(): number {
     return Math.min(
       this.#expectedFilesTotal ?? Number.MAX_SAFE_INTEGER,
-      this.#workerProgress.values().reduce((sum, count) => sum + count, 0),
+      this.#workerProgress
+        .values()
+        .reduce((sum, { latest }) => sum + latest.progress.filesCompleted, 0),
     );
   }
 
@@ -2612,8 +2648,15 @@ export class ScanCostTracker {
       }
       // Parent markers already describe global coverage, including its workers.
       // Only worker-local counts belong in the delegated shard sum.
-      if (!parent)
-        this.#workerProgress.set(session.threadId, progress.filesCompleted);
+      if (
+        !parent &&
+        !this.#retainWorkerProgress(
+          session.threadId,
+          session.startedAt,
+          session.latestProgress,
+        )
+      )
+        continue;
       const filesCompleted = parent
         ? progress.filesCompleted
         : this.#workerCoverage;

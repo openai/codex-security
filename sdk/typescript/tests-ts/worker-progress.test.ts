@@ -81,6 +81,9 @@ test("ignores incomplete and unrelated events", () => {
       item: { type: "reasoning", text, aggregated_output: text },
     },
     { type: "item.completed", item: { type: "agent_message", text: null } },
+    message(
+      '{"phase":"validation","filesCompleted":1,"filesTotal":2,"started":1,"planned":2}',
+    ),
     message(`Example: ${progress(1)}\nExample: ${dispatch(1)}`),
     message(["~~~example with `ticks`", text, "~~~"].join("\n")),
     message(
@@ -229,6 +232,7 @@ test("requires a single live dispatch marker", () => {
     ["```text", dispatch(1), "```"].join("\n"),
     `${dispatch(1)}\n${dispatch(0)}`,
     `${dispatch(1)}\n${dispatch(1)}`,
+    `${dispatch(1)}\n${dispatch(3)}`,
     `${dispatch(1)}\nCODEX_SECURITY_WORKER_STATUS malformed`,
   ]) {
     expect(scanProgressFromEvent(message(text)).workerStatus).toBeNull();

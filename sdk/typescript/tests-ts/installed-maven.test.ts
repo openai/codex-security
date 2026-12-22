@@ -49,6 +49,19 @@ test("reads exploded and shaded Maven descriptors without guessing from jar name
   ]);
 });
 
+test("inventories bundled JARs in downloaded and installed Jenkins plugins", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-");
+  const plugin = zipSync({
+    "WEB-INF/lib/codec.jar": zipSync({ [descriptor]: metadata }),
+  });
+  const locations = ["plugin.hpi", "plugin.jpi"];
+  for (const name of [...locations, "plugin.zip"])
+    await writeFile(join(tmp.path, name), plugin);
+  expect(
+    await installedPackages({ repository: tmp.path, excludePaths: [], signal }),
+  ).toEqual([{ ...codec, locations }]);
+});
+
 test("keeps packaged libraries beside broken nested archives", async () => {
   const jar = zipSync({ [descriptor]: metadata });
   for (const [name, directory] of [

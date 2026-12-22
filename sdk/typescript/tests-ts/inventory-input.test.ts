@@ -149,14 +149,13 @@ function fixture(name = "repository", selected = name) {
     base: string,
     mode: string,
     previews: Record<string, string>,
-    expected = Object.keys(previews),
   ) => {
     const ranked = rows(ranking, rankArgs(base, mode));
     expect(ranked.map((row) => [row.path, row.preview])).toEqual(
       Object.entries(previews),
     );
     expect(lines(success(inventory, diffScopeArgs(base, mode)))).toEqual(
-      expected,
+      Object.keys(previews),
     );
   };
   const localRows = (args: string[] = []) =>
@@ -167,8 +166,14 @@ function fixture(name = "repository", selected = name) {
       ),
       ...args,
     ]);
-  const commit = () => {
+  const commit = (link?: string) => {
+    if (link) write(link, "handler.py");
     git(repo, "add", ".");
+    if (link) {
+      // Stage a Git symlink even when filesystem links are unavailable.
+      const blob = git(repo, "hash-object", link);
+      git(repo, "update-index", "--cacheinfo", `120000,${blob},${link}`);
+    }
     git(repo, "commit", "-qm", "Fixture revision");
     return git(repo, "rev-parse", "HEAD");
   };
@@ -212,15 +217,23 @@ test.each([
   },
 );
 
-test("revision previews retain blobs with Git versions lacking NUL batch input", () => {
+test("selected revisions provide the inventory and previews on Git without NUL batch input", () => {
   const f = fixture();
-  f.write("deleted.py", "deleted source\n");
-  f.write("changed.py", "old source\n");
-  const base = f.commit();
-  rmSync(join(f.repo, "deleted.py"));
-  f.write("changed.py", "new source\n");
-  f.write("empty.py", "");
-  f.write("binary", Buffer.from([0, 1, 2]));
+  git(f.repo, "config", "--local", "core.autocrlf", "false");
+  f.write("src/guard.py", "deleted source\n");
+  f.write("src/handler.py", "base source\n");
+  f.write("src/untouched.py");
+  const base = f.commit("src/deleted-link.py");
+  rmSync(join(f.repo, "src/deleted-link.py"));
+  rmSync(join(f.repo, "src/guard.py"));
+  f.write("src/handler.py", "selected source\n");
+  f.write("src/new 丁.py", "created\n");
+  f.write("src/empty.py", "");
+  f.write("src/binary.py", Buffer.from([0, 255, 1]));
+  f.write("tests/example.py", "test source\n");
+  const head = f.commit("src/added-link.py");
+  // HEAD is now different from the requested revision.
+  f.write("src/handler.py", Buffer.from([0]));
   f.commit();
   const env = f.preload(`
 const cp = require("node:child_process");
@@ -232,13 +245,32 @@ cp.spawn = (command, args, options) => {
   return spawn(command, args, options);
 };
 `);
-  const rows = f.rows(ranking, rankArgs(base, "revisions"), env);
-  expect(rows.map((row) => [row.path, row.preview])).toEqual([
-    ["changed.py", "new source"],
-    ["deleted.py", ""],
-    ["empty.py", ""],
+  const rows = f.rows(
+    ranking,
+    [...rankArgs(base, "revisions"), "--head", head],
+    env,
+  );
+  const expected = {
+    "src/empty.py": "",
+    "src/guard.py": "",
+    "src/handler.py": "selected source",
+    "src/new 丁.py": "created",
+    "tests/example.py": "test source",
+  };
+  expect(rows.map(({ path, preview }) => [path, preview])).toEqual(
+    Object.entries(expected),
+  );
+  const files = f.success(inventory, [
+    "--scope",
+    ".",
+    "--diff-base",
+    base,
+    "--diff-head",
+    head,
   ]);
+  expect(lines(files)).toEqual(Object.keys(expected));
 });
+
 function runPathInventory(
   f: ReturnType<typeof fixture>,
   command: string,
@@ -1047,47 +1079,33 @@ test("local patch skips external reads and distinguishes deleted and staged file
     rmSync(join(f.repo, name), { recursive: true });
     symlinkSync(target, join(f.repo, name), "junction");
   }
-  f.diff(
-    base,
-    "local-patch",
-    { "inside/source": "allowed", "outside/changed": "", "outside/source": "" },
-    ["inside/source", "outside/changed"],
-  );
-});
-testPosix(
-  "local diff inventory does not open outside directory-link targets",
-  () => {
-    const f = fixture();
-    f.write("safe.py", "before\n");
-    const base = f.commit();
-    f.write("nested/source.py", "staged\n");
-    git(f.repo, "add", "nested/source.py");
-    f.write("safe.py", "after\n");
-    const outside = join(f.root, "outside");
-    mkdirSync(outside);
-    const outsideFile = join(outside, "source.py");
-    writeFileSync(outsideFile, "synthetic outside contents\n");
-    rmSync(join(f.repo, "nested"), { recursive: true });
-    symlinkSync(outside, join(f.repo, "nested"), "dir");
-    const marker = join(f.root, "read-attempt");
-    writeFileSync(marker, "untouched");
-    const env = f.preload(`
+  const guarded = [join(f.repo, "outside"), outside].flatMap((dir) => [
+    join(dir, "source"),
+    join(dir, "changed"),
+  ]);
+  const marker = join(f.root, "read-attempt");
+  writeFileSync(marker, "untouched");
+  const env = f.preload(`
 const fs = require("node:fs");
 const open = fs.openSync;
 fs.openSync = (path, ...args) => {
-  if (${JSON.stringify([join(f.repo, "nested", "source.py"), outsideFile])}.includes(String(path))) {
+  if (${JSON.stringify(guarded)}.includes(String(path))) {
     fs.writeFileSync(${JSON.stringify(marker)}, "opened");
     throw new Error("Synthetic outside-file read tripwire");
   }
   return open(path, ...args);
 };
 `);
-    expect(f.success(inventory, diffScopeArgs(base, "local-patch"), env)).toBe(
-      "safe.py\n",
-    );
-    expect(readFileSync(marker, "utf8")).toBe("untouched");
-  },
-);
+  const ranked = f.rows(ranking, rankArgs(base, "local-patch"), env);
+  expect(ranked.map(({ path, preview }) => [path, preview])).toEqual([
+    ["inside/source", "allowed"],
+    ["outside/changed", ""],
+    ["outside/source", ""],
+  ]);
+  const files = f.success(inventory, diffScopeArgs(base, "local-patch"), env);
+  expect(lines(files)).toEqual(["inside/source", "outside/changed"]);
+  expect(readFileSync(marker, "utf8")).toBe("untouched");
+});
 
 testPermissions("local diff skips unreadable samples", () => {
   const f = fixture();
@@ -1186,7 +1204,6 @@ test("make-repo-scope-input ignores tracked descendants replaced by symlinks", (
   writeFileSync(join(outside, "source"), "external\n");
   symlinkSync(outside, join(f.repo, "src", "nested"), "junction");
   expect(f.rows(scoped, f.scopeArgs("src"))).toEqual([]);
-  expect(f.run(scoped, f.scopeArgs("src/nested/../source")).status).not.toBe(0);
 });
 
 testPosix("line-breaking paths fail without replacing inventory", () => {

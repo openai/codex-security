@@ -1,3 +1,4 @@
+import { viaCli } from "./support/commands.ts";
 import {
   createWorkbenchRunner,
   createWorkerFixture,
@@ -176,7 +177,7 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   let run = await store.begin({
     targetPath,
     scope: ".",

@@ -3093,6 +3093,76 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  for (const archivedCount of [1, 3]) {
+    test.each(["archive first", "archive last", "same poll"] as const)(
+      `worker rollouts keep the winning count and phase (archive ${archivedCount}/4, %s)`,
+      async (order) => {
+        const { home, worker, tracker, updates, poll } = await parentReplay();
+        const write = (archived: boolean) =>
+          writeSessionEvents(
+            home,
+            "resumed-worker",
+            [
+              archived
+                ? progressMessage(archivedCount, 4)
+                : progressMessage(3, 4, "validation"),
+            ],
+            {
+              parent: scanThreadId,
+              archived,
+              timestamp: archived
+                ? "2026-07-26T12:00:00Z"
+                : "2026-07-26T12:01:00Z",
+            },
+          );
+        await write(order === "archive first");
+        if (order !== "same poll") await tracker.refresh();
+        await write(order !== "archive first");
+        await tracker.refresh();
+        expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 8));
+        // A second worker must add to the winning receipt, even before the
+        // next inventory rebuild. Check the tied phase on its own first.
+        if (archivedCount === 3) {
+          tracker.setExpectedFilesTotal(9);
+          await tracker.refresh();
+          expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 9));
+        }
+        await poll(worker, progressMessage(1, 4));
+        expect(updates.at(-1)?.filesCompleted).toBe(4);
+        tracker.setExpectedFilesTotal(10);
+        await tracker.refresh();
+        expect(updates.at(-1)).toEqual(scanProgress("discovery", 4, 10));
+      },
+    );
+  }
+
+  test("a scope correction restores the winning rollout's phase at equal coverage", async () => {
+    const { home, tracker, updates } = await parentReplay(4);
+    await writeSessionEvents(
+      home,
+      "resumed-worker",
+      [progressMessage(3, 8, "validation")],
+      {
+        parent: scanThreadId,
+        timestamp: "2026-07-26T12:01:00Z",
+      },
+    );
+    await tracker.refresh();
+    await writeSessionEvents(home, "resumed-worker", [progressMessage(3, 4)], {
+      parent: scanThreadId,
+      archived: true,
+      timestamp: "2026-07-26T12:00:00Z",
+    });
+    await tracker.refresh();
+    for (const total of [8, 4, 8]) {
+      tracker.setExpectedFilesTotal(total);
+      await tracker.refresh();
+      expect(updates.at(-1)).toEqual(
+        scanProgress(total === 8 ? "validation" : "discovery", 3, total),
+      );
+    }
+  });
+
   test("inventory growth admits tied workers without replacing the parent phase", async () => {
     const { parent, worker, tracker, updates, poll } = await parentReplay(9);
     await appendRecord(parent, progressMessage(8, 9, "validation"));
