@@ -60,6 +60,9 @@ export async function run(ctx) {
     return { name, plan };
   }
 
+  // WORKDIR adds a zero-byte filesystem layer after both files. Metadata
+  // before the files also shows zero bytes, so sizing the shared first
+  // file on a last-file edit requires the image configuration.
   // Changing the lower layer also invalidates the unchanged upper layer.
   const both = programBytes + dictionaryBytes;
   const costs = {

@@ -7,10 +7,12 @@ ARG DICTIONARY=dictionary
 FROM base AS program-last
 COPY --chmod=644 ${DICTIONARY} /dictionary
 COPY --chmod=644 ${PROGRAM} /program
+WORKDIR /work
 
 FROM base AS dictionary-last
 COPY --chmod=644 ${PROGRAM} /program
 COPY --chmod=644 ${DICTIONARY} /dictionary
+WORKDIR /work
 
 FROM program-last AS source
 COPY --chmod=644 build-cache /build-cache

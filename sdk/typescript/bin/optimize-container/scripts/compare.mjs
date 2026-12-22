@@ -12,6 +12,7 @@ import {
   parseHosts,
   selectPair,
 } from "./layers.mjs";
+import { imageConfig } from "./archive.mjs";
 import { addTransferCosts } from "./transfer.mjs";
 import { selectDeployment } from "./deployment.mjs";
 
@@ -693,7 +694,9 @@ export function compare(input) {
 }
 
 async function compareDeployment(plans, configurations) {
-  const measureLayers = createLayerMeter(docker);
+  const measureLayers = createLayerMeter(docker, (image) =>
+    imageConfig(invokeDocker, image),
+  );
   const byId = new Map();
   async function image(id) {
     if (!byId.has(id)) byId.set(id, await inspect(id));
@@ -719,14 +722,15 @@ async function compareDeployment(plans, configurations) {
     }
   }
   const coInstalled = services[0].coInstalled;
-  const measurements = await measureLayers(byId.values());
-  const selection = selectDeployment(
-    services,
-    configurations,
-    coInstalled.map((id) => byId.get(id)),
-    byId,
-    measurements,
-    plans[0].hosts,
+  const selection = await measureLayers(byId.values(), (measurements) =>
+    selectDeployment(
+      services,
+      configurations,
+      coInstalled.map((id) => byId.get(id)),
+      byId,
+      measurements,
+      plans[0].hosts,
+    ),
   );
   return finish({
     services,

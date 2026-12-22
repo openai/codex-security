@@ -1,3 +1,4 @@
+import { imageConfig } from "../bin/optimize-container/scripts/archive.mjs";
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -189,4 +190,32 @@ test("a truncated export or a blob with the wrong contents cannot yield an estim
     measureTransfer([image("app", a)], save(a.record.subarray(0, 514)).invoke),
     /Truncated/,
   );
+});
+
+test("a local export reads only the requested image config in either archive layout", async () => {
+  const config = layer('{"history":[]}');
+  const ignored = layer("unrelated layer");
+  for (const name of [config.name, config.digest.slice(7) + ".json"]) {
+    const docker = save(
+      archive(
+        ignored.record,
+        tarRecord(Buffer.from('{"history":[]}'), { name }),
+      ),
+    );
+    const data = await imageConfig(docker.invoke, image(config.digest));
+    assert.equal(data.toString(), '{"history":[]}');
+    assert.deepEqual(docker.calls, [["image", "save", config.digest]]);
+  }
+  await assert.rejects(
+    imageConfig(save(archive(ignored.record)).invoke, image(config.digest)),
+    /did not include/,
+  );
+  const oversized = save(
+    archive(tarRecord(Buffer.alloc(2 ** 20 + 1), { name: config.name })),
+  );
+  await assert.rejects(
+    imageConfig(oversized.invoke, image(config.digest)),
+    /maxBuffer/,
+  );
+  assert.equal(oversized.killed(), true);
 });

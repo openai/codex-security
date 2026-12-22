@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 function sum(sizes) {
   return sizes.reduce((total, bytes) => total + bytes, 0);
 }
@@ -27,6 +29,42 @@ async function measure(docker, image) {
   return { sizes, nonempty: nonempty.length, last: nonempty.at(-1) };
 }
 
+// Docker reports history newest first. The config and our reversed sizes
+// are oldest first. Only an explicit empty_layer skips a filesystem layer.
+function layerSizes(image, sizes, raw) {
+  if ("sha256:" + createHash("sha256").update(raw).digest("hex") !== image.Id)
+    throw new Error("Image configuration digest mismatch");
+  const { rootfs, history } = JSON.parse(raw.toString("utf8"));
+  const layers = image.RootFS.Layers;
+  if (
+    rootfs?.type !== "layers" ||
+    !Array.isArray(rootfs.diff_ids) ||
+    rootfs.diff_ids.length !== layers.length ||
+    !layers.every((id, i) => id === rootfs.diff_ids[i]) ||
+    !Array.isArray(history) ||
+    history.length !== sizes.length
+  )
+    throw new Error(
+      "Image configuration disagrees with Docker layers or history",
+    );
+  const result = [];
+  for (const [i, entry] of history.entries()) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      (entry.empty_layer !== undefined &&
+        typeof entry.empty_layer !== "boolean") ||
+      (entry.empty_layer && sizes[i] !== 0)
+    )
+      throw new Error("Invalid image configuration history");
+    if (!entry.empty_layer) result.push(sizes[i]);
+  }
+  if (result.length !== layers.length || sum(result) !== image.Size)
+    throw new Error("Image configuration does not match layer count or size");
+  return result;
+}
+
 // Both metadata and filesystem layers (e.g. WORKDIR) can have size zero.
 // Consider cuts where each side has at least as many history entries as
 // filesystem layers, but no more nonempty entries than filesystem layers.
@@ -49,7 +87,7 @@ function prefixSizes(image, history, n) {
 
 // Reusable chains are nested prefixes of this image. Only the longest
 // prefix counts, even if several installed images contain the same layers.
-function sharedBytes(image, installed, group, measurements) {
+function sharedBytes(image, installed, group, measurements, resolve) {
   const layers = image.RootFS?.Layers;
   if (!layers?.length) return null;
   let longest = 0;
@@ -72,6 +110,19 @@ function sharedBytes(image, installed, group, measurements) {
     const sizes = prefixSizes(match, measurements.get(match.Id), longest);
     if (sizes) common = common ? common.intersection(sizes) : sizes;
   }
+  if (common?.size > 1) {
+    // A size-only history can admit several cuts. Refine only these
+    // ambiguous intersections, preserving any existing disagreements.
+    const exact = matches.map((match) =>
+      resolve(match, measurements.get(match.Id)),
+    );
+    if (exact.some((sizes) => !sizes)) return null;
+    const shared = exact[0].slice(0, longest);
+    if (!exact.every((sizes) => shared.every((size, i) => sizes[i] === size)))
+      return null;
+    const bytes = sum(shared);
+    return common.has(bytes) ? bytes : null;
+  }
   if (common?.size !== 1) return null;
   const [bytes] = common;
   return matches.every((match) => bytes <= match.Size) ? bytes : null;
@@ -79,9 +130,9 @@ function sharedBytes(image, installed, group, measurements) {
 
 // Keep one snapshot per immutable ID for all pairs and configurations.
 // A missing history prevents estimates, but needn't stop compatibility checks.
-export function createLayerMeter(docker) {
+export function createLayerMeter(docker, readConfig) {
   const measurements = new Map();
-  async function read(images) {
+  async function read(images, price = (meter) => meter) {
     const warnings = new Set();
     for (const image of images) {
       if (!measurements.has(image.Id)) {
@@ -93,24 +144,53 @@ export function createLayerMeter(docker) {
       const { warning } = measurements.get(image.Id);
       if (warning) warnings.add(warning);
     }
-    return { additional, last, warnings: [...warnings] };
-  }
-  function additional(requested, installed = []) {
-    const present = [...installed];
-    const group = [...installed, ...requested];
-    let total = 0;
-    for (const image of requested) {
-      if (present.some((other) => other.Id === image.Id)) continue;
-      const shared = present.length
-        ? sharedBytes(image, present, group, measurements)
-        : 0;
-      if (shared === null) return null;
-      total += image.Size - shared;
-      present.push(image);
+    // Pricing also covers fleets and multi-service configurations. Only
+    // export an image if an actual cost needs its ambiguous shared prefix.
+    const pending = new Map();
+    function resolve(image, history) {
+      if (!history?.sizes) return null;
+      if (readConfig && history.layers === undefined)
+        pending.set(image.Id, image);
+      return history.layers;
     }
-    return Number.isSafeInteger(total) ? total : null;
+    function additional(requested, installed = []) {
+      const present = [...installed];
+      const group = [...installed, ...requested];
+      let total = 0;
+      for (const image of requested) {
+        if (present.some((other) => other.Id === image.Id)) continue;
+        const shared = present.length
+          ? sharedBytes(image, present, group, measurements, resolve)
+          : 0;
+        if (shared === null) total = null;
+        else if (total !== null) total += image.Size - shared;
+        present.push(image);
+      }
+      return Number.isSafeInteger(total) ? total : null;
+    }
+    const last = (image) => measurements.get(image.Id)?.last ?? null;
+    // Retry the pure cost calculation after resolving the requested IDs.
+    // A short-circuited fleet cost may reveal another prefix on retry.
+    for (;;) {
+      const result = price({ additional, last, warnings: [...warnings] });
+      if (!pending.size) return result;
+      for (const image of pending.values()) {
+        const history = measurements.get(image.Id);
+        try {
+          history.layers = layerSizes(
+            image,
+            history.sizes,
+            await readConfig(image),
+          );
+        } catch (error) {
+          history.layers = null;
+          history.warning = image.Id + ": " + error.message;
+          warnings.add(history.warning);
+        }
+      }
+      pending.clear();
+    }
   }
-  const last = (image) => measurements.get(image.Id)?.last ?? null;
   return read;
 }
 
@@ -222,51 +302,53 @@ export async function layerCosts(
 ) {
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
-  const meter = await measureLayers(images);
-  const { additional, last, warnings } = meter;
-  const incremental = additional([app], [source]);
-  const pairBytes = additional([app, dev]);
-  const costs = {
-    sourceAppSharedBytes: incremental === null ? null : app.Size - incremental,
-    appIncrementalBytes: incremental,
-    appDevSharedBytes:
-      pairBytes === null ? null : app.Size + dev.Size - pairBytes,
-    pairBytes,
-    sourceLastNonemptyLayerBytes: last(source),
-    appLastNonemptyLayerBytes: last(app),
-    warnings,
-  };
-  if (coInstalled.length) {
-    costs.coInstalled = {
-      sourceAdditionalBytes: additional([source], coInstalled),
-      pairAdditionalBytes: additional([app, dev], coInstalled),
+  return measureLayers(images, (meter) => {
+    const { additional, last, warnings } = meter;
+    const incremental = additional([app], [source]);
+    const pairBytes = additional([app, dev]);
+    const costs = {
+      sourceAppSharedBytes:
+        incremental === null ? null : app.Size - incremental,
+      appIncrementalBytes: incremental,
+      appDevSharedBytes:
+        pairBytes === null ? null : app.Size + dev.Size - pairBytes,
+      pairBytes,
+      sourceLastNonemptyLayerBytes: last(source),
+      appLastNonemptyLayerBytes: last(app),
+      warnings,
     };
-    costs.appIncrementalBytes = additional([app], [...coInstalled, source]);
-  }
-  if (hosts)
-    costs.fleet = fleetCosts(hosts, meter, {
-      coInstalled,
-      sources: [source],
-      apps: [app],
-      devs: [dev],
-      updatedSources: update && [update.updatedSource],
-      updatedApps: update && [update.updatedApp],
-    });
-  if (!update) return costs;
-  const { updatedSource, updatedApp } = update;
-  if (source.Id === updatedSource.Id || app.Id === updatedApp.Id)
-    warnings.push(
-      "An unchanged image ID contributes zero update bytes. Verify the intended change in both rebuilds.",
-    );
-  return {
-    ...costs,
-    update: {
-      source: updatedSource.Id,
-      app: updatedApp.Id,
-      sourceBytes: additional([updatedSource], [source]),
-      appBytes: additional([updatedApp], [app]),
-    },
-  };
+    if (coInstalled.length) {
+      costs.coInstalled = {
+        sourceAdditionalBytes: additional([source], coInstalled),
+        pairAdditionalBytes: additional([app, dev], coInstalled),
+      };
+      costs.appIncrementalBytes = additional([app], [...coInstalled, source]);
+    }
+    if (hosts)
+      costs.fleet = fleetCosts(hosts, meter, {
+        coInstalled,
+        sources: [source],
+        apps: [app],
+        devs: [dev],
+        updatedSources: update && [update.updatedSource],
+        updatedApps: update && [update.updatedApp],
+      });
+    if (!update) return costs;
+    const { updatedSource, updatedApp } = update;
+    if (source.Id === updatedSource.Id || app.Id === updatedApp.Id)
+      warnings.push(
+        "An unchanged image ID contributes zero update bytes. Verify the intended change in both rebuilds.",
+      );
+    return {
+      ...costs,
+      update: {
+        source: updatedSource.Id,
+        app: updatedApp.Id,
+        sourceBytes: additional([updatedSource], [source]),
+        appBytes: additional([updatedApp], [app]),
+      },
+    };
+  });
 }
 
 // Compare two alternatives to keeping the original, without adding storage

@@ -53,7 +53,7 @@ Use the same Docker setup as the quick checks. To run just the self-contained tw
 node evals/optimize-container/run.mjs "$out/example" releases
 ```
 
-Both layouts save 32 KiB at installation. Editing only the program costs 4 KiB with the program last and 12 KiB with the dictionary last. Changing only the dictionary costs 12 KiB and 8 KiB respectively. The test checks the bytes against the known file lengths and requires a different winner for each change.
+Both layouts save 32 KiB at installation. A trailing `WORKDIR` adds a zero-byte filesystem layer with the classic Docker store. To price edits to the second file the CLI must distinguish that layer from metadata in the saved image configuration. This exercises local accounting without enabling gzip estimates. Editing only the program costs 4 KiB with the program last and 12 KiB with the dictionary last. Changing only the dictionary costs 12 KiB and 8 KiB respectively. The test checks the bytes against the known file lengths and requires a different winner for each change.
 
 For your own builds, use a clean PATH with trusted executables outside the checkout and all plan directories. Supply two or more measured [comparison plans](../../sdk/typescript/docs/cli.md#optimize-a-container-image) and keep the images tagged locally until the comparison finishes.
 

@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import { selectDeployment } from "../bin/optimize-container/scripts/deployment.mjs";
 import {
   assessSavings,
   layerCosts,
@@ -438,4 +440,131 @@ test("unknown and unsafe fleet totals block ranking only where the cost matters"
   for (const hosts of [{ app: 1 }, { dev: Number.MAX_SAFE_INTEGER }]) {
     assert.match((await assess(hosts)).blockers.join(" "), /Unknown fleet/);
   }
+});
+
+// The second history entry is metadata and the last is a zero-byte layer.
+// From sizes alone, the first two layers could total either 10 or 30 bytes.
+function version(
+  name: string,
+  flags: unknown[] = [false, true, false, false, false],
+  reverse = false,
+) {
+  const layers = ["base", "common", name, "workdir"];
+  const config = Buffer.from(
+    JSON.stringify({
+      rootfs: {
+        type: "layers",
+        diff_ids: reverse ? [...layers].reverse() : layers,
+      },
+      history: flags.map((empty) =>
+        empty === false ? {} : { empty_layer: empty },
+      ),
+    }),
+  );
+  const id = "sha256:" + createHash("sha256").update(config).digest("hex");
+  return { ...image(id, 60, ...layers), config };
+}
+const ambiguous = async () => "0\n30\n20\n0\n10";
+
+test("verified config distinguishes metadata from empty layers for pairs, updates and cached hosts", async () => {
+  const old = version("v1");
+  const next = version("v2");
+  const reads: string[] = [];
+  const meter = createLayerMeter(ambiguous, async (img: typeof old) => {
+    reads.push(img.Id);
+    return img.config;
+  });
+  const costs = await layerCosts(
+    meter,
+    old,
+    next,
+    old,
+    [old],
+    { updatedSource: next, updatedApp: old },
+    { app: 1, dev: 0, shared: 1 },
+  );
+  assert.equal(costs.sourceAppSharedBytes, 30);
+  assert.equal(costs.pairBytes, 90);
+  assert.equal(costs.coInstalled.pairAdditionalBytes, 30);
+  assert.equal(costs.update.sourceBytes, 30);
+  assert.equal(costs.update.appBytes, 30);
+  assert.equal(costs.fleet.sourceUpdateBytes, 60);
+  assert.equal(costs.fleet.updateBytes, 0);
+  assert.deepEqual(costs.warnings, []);
+  const reverse = await layerCosts(meter, next, old, next);
+  assert.equal(reverse.pairBytes, 90);
+  assert.deepEqual(reads.sort(), [old.Id, next.Id].sort());
+});
+
+test("definitive histories and unrelated chains never cause a configuration export", async () => {
+  const old = version("v1");
+  const next = version("v2");
+  let calls = 0;
+  const meter = createLayerMeter(
+    async (...args: string[]) =>
+      args.at(-1) === old.Id ? "0\n30\n20\n10" : ambiguous(),
+    async () => {
+      calls++;
+    },
+  );
+  const costs = await layerCosts(meter, old, next, image("other", 60, "other"));
+  assert.equal(costs.sourceAppSharedBytes, 30);
+  assert.equal(costs.pairBytes, 120);
+  assert.equal(calls, 0);
+});
+
+test("failed or inconsistent configuration evidence cannot supply a missing price", async () => {
+  const old = version("v1");
+  for (const bad of [
+    { ...version("v2"), config: Buffer.from("{}") },
+    version("v2", undefined, true),
+    version("v2", [false, true, false, false]),
+    version("v2", [false, "true", false, false, false]),
+    version("v2", [true, false, false, false, false]),
+    version("v2", [false, true, false, false, true]),
+    // Both configurations validate individually but disagree on the prefix.
+    version("v2", [false, false, false, false, true]),
+  ]) {
+    const calls: string[] = [];
+    const meter = createLayerMeter(ambiguous, async (img: typeof old) => {
+      calls.push(img.Id);
+      return img.config;
+    });
+    for (const [a, b] of [
+      [old, bad],
+      [bad, old],
+    ]) {
+      const result = await layerCosts(meter, a, a, b);
+      assert.equal(result.pairBytes, null);
+      assert.equal(result.appDevSharedBytes, null);
+    }
+    assert.equal(calls.length, 2);
+  }
+  const failed = createLayerMeter(ambiguous, async () => {
+    throw new Error("export failed");
+  });
+  const report = await layerCosts(failed, old, old, version("v2"));
+  assert.equal(report.pairBytes, null);
+  assert.match(report.warnings.join(" "), /export failed/);
+});
+
+test("separate services can first encounter ambiguity in the combined deployment", async () => {
+  const apps = [version("one"), version("two")];
+  const sources = [image("a", 100, "a"), image("b", 100, "b")];
+  const byId = new Map([...apps, ...sources].map((img) => [img.Id, img]));
+  const services = sources.map((source, i) => ({
+    source: { id: source.Id },
+    candidates: [{ id: apps[i]!.Id, dev: apps[i]!.Id, compatible: true }],
+  }));
+  const read = createLayerMeter(
+    async (...args: string[]) =>
+      args.at(-1)!.startsWith("sha256:") ? ambiguous() : "100",
+    async (img: (typeof apps)[number]) => img.config,
+  );
+  const report = await read(byId.values(), (meter) =>
+    selectDeployment(services, [[0, 0]], [], byId, meter),
+  );
+  assert.equal(report.selected.pairBytes, 90);
+  assert.equal(report.selected.savings.pairSavedBytes, 110);
+  assert.deepEqual(report.warnings, []);
 });

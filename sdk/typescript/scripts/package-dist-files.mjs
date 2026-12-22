@@ -340,6 +340,7 @@ export const packageDistFiles = [
   "package/bin/optimize-container/demo/run.mjs",
   "package/bin/optimize-container/demo/serve.sh",
   "package/bin/optimize-container/run.mjs",
+  "package/bin/optimize-container/scripts/archive.mjs",
   "package/bin/optimize-container/scripts/compare.mjs",
   "package/bin/optimize-container/scripts/deployment.mjs",
   "package/bin/optimize-container/scripts/layers.mjs",
