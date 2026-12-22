@@ -218,10 +218,18 @@ export class DeepScanCoordinator {
     }
   }
 
+  private markCanceled() {
+    this.state = { ...this.state, status: "canceled" };
+    if (this.state.resumeAvailable) {
+      delete this.state.resumeAvailable;
+      delete this.state.error;
+    }
+  }
+
   cancel(reason: string): void {
     if (this.canceled || this.terminal) return;
     this.canceled = true;
-    this.state = { ...this.state, status: "canceled" };
+    this.markCanceled();
     this.log({
       event: "coordinator_cancel_requested",
       scanId: this.state.scanId,
@@ -231,6 +239,16 @@ export class DeepScanCoordinator {
     this.observationAbortController.abort(reason);
     // The cancel operation returns promptly. Terminal waiters remain attached
     // until worker cleanup and stopped-result publication settle.
+  }
+
+  private canPersistCancellation() {
+    return (
+      !this.terminal &&
+      !this.canceled &&
+      !this.failurePersisted &&
+      this.state.status !== "canceled" &&
+      (this.state.status !== "interrupted" || this.state.resumeAvailable)
+    );
   }
 
   async cancelAfterPersistence(
@@ -248,14 +266,7 @@ export class DeepScanCoordinator {
       }
       return await this.settled();
     }
-    if (
-      this.terminal ||
-      this.canceled ||
-      this.failurePersisted ||
-      this.state.status === "canceled" ||
-      this.state.status === "interrupted"
-    )
-      return await this.settled();
+    if (!this.canPersistCancellation()) return await this.settled();
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     // Cancellation callers share operation errors; terminal waiters inspect only
     // persistence failures below. Handle a rejection even with no joined caller.
@@ -270,14 +281,11 @@ export class DeepScanCoordinator {
       if (parentStatus === "failed")
         this.failExternallyPersisted(parent.failureMessage);
       if (parentStatus === "canceled") this.cancel(reason);
-      if (
-        parentStatus === "running" &&
-        !this.failurePersisted &&
-        !["canceled", "interrupted"].includes(this.state.status)
-      ) {
-        // Terminal discovery has no active writers to stop. Keep its outcome
-        // until the parent actually accepts cancellation.
-        if (this.state.status === "running") this.cancel(reason);
+      if (parentStatus === "running" && this.canPersistCancellation()) {
+        // A quota pause can have a live successor. Abort observation before
+        // waiting for cleanup, which may be waiting for that successor.
+        if (this.state.status === "running" || this.state.resumeAvailable)
+          this.cancel(reason);
         await this.cancellationReady.promise;
         if (!this.failurePersisted) {
           try {
@@ -334,10 +342,12 @@ export class DeepScanCoordinator {
   }
 
   failExternallyPersisted(reason: string | undefined): void {
-    if (this.externallyFailed || this.terminal) return;
+    if (this.terminal || (this.externallyFailed && !this.state.resumeAvailable))
+      return;
     this.externallyFailed = true;
     this.failurePersisted = true;
     this.state = { ...this.state, status: "failed", error: reason };
+    delete this.state.resumeAvailable;
     this.log({
       event: "coordinator_external_failure",
       scanId: this.state.scanId,
@@ -517,8 +527,7 @@ export class DeepScanCoordinator {
       if (this.cancellationPersistence?.failure && !this.failurePersisted) {
         throw this.cancellationPersistence.failure.error;
       }
-      if (this.canceled && !this.failurePersisted)
-        this.state = { ...this.state, status: "canceled" };
+      if (this.canceled && !this.failurePersisted) this.markCanceled();
       if (unconfirmedPause && this.state.status === "running")
         throw unconfirmedPause;
       if (this.stopLocally())
@@ -679,7 +688,11 @@ export class DeepScanCoordinator {
     clearTimeout(this.heartbeatTimeout);
     this.heartbeatTimeout = undefined;
     this.abortController.abort("deep_scan_coordinator_lease_lost");
-    if (current.status === "running" && this.options.observeReplacement) {
+    if (
+      !this.canceled &&
+      current.status === "running" &&
+      this.options.observeReplacement
+    ) {
       try {
         this.state = await this.options.observeReplacement(
           current,

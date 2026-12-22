@@ -1781,6 +1781,59 @@ for (const reader of ["cleanup", "heartbeat"])
     assert.equal(terminal.resumeAvailable, undefined);
   });
 
+for (const outcome of ["takeover", "unavailable", "failed"])
+  test(`a quota pause admits parent cancellation during cleanup (${outcome})`, async (t) => {
+    const { fixture, store } = await coordinatorFixture();
+    const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+    const reading = pausePoint();
+    const takeover = outcome === "takeover";
+    store.fail = async () => {
+      store.run.coordinatorGeneration = 3;
+      const get = store.get.bind(store);
+      store.get = async (...args) => {
+        await reading.pause();
+        if (!takeover) throw new Error("cleanup unavailable");
+        return get(...args);
+      };
+      if (takeover) {
+        void coordinator.renewHeartbeat();
+        await reading.entered;
+      }
+      return { ...run, status: "interrupted", resumeAvailable: true };
+    };
+    const observeReplacement = t.mock.fn(async () => run);
+    const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+      run,
+      threadId: "owner",
+      onStopped: async () => assert.fail("must not seal another generation"),
+      observeReplacement,
+    });
+    await reading.entered;
+    await new Promise((resolve) => setImmediate(resolve));
+    const failed = outcome === "failed";
+    const cancel = coordinator.cancelAfterPersistence(
+      "stop",
+      async () => {
+        store.run.status = "canceled";
+      },
+      async () => ({
+        status: failed ? "failed" : "running",
+        failureMessage: "parent failed",
+      }),
+    );
+    reading.release();
+    const terminal = await cancel;
+    assert.equal(observeReplacement.mock.callCount(), 0);
+    assert.equal(store.run.status, failed ? "running" : "canceled");
+    assert.equal(terminal.status, failed ? "failed" : "canceled");
+    if (takeover) assert.equal(terminal.coordinatorGeneration, 3);
+    assert.equal(
+      terminal.error ?? undefined,
+      failed ? "parent failed" : undefined,
+    );
+    assert.equal(terminal.resumeAvailable, undefined);
+  });
+
 for (const confirmation of ["none", "retry", "cleanup"]) {
   test(`a pause retry must confirm the durable state (${confirmation})`, async () => {
     const { fixture, store } = await coordinatorFixture();
