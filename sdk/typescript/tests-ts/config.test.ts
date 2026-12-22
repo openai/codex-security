@@ -371,7 +371,10 @@ describe("Codex configuration", () => {
     expect(overridden["cli_auth_credentials_store"]).toBe("keyring");
 
     await writeFile(path, "\n# café", { encoding: "latin1", flag: "a" });
-    await expect(mergedCodexConfig({}, home, "login")).rejects.toThrow("UTF-8");
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
     expect(await mergedCodexConfig({}, home, "scan")).toEqual(config);
   });
 
