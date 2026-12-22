@@ -153,7 +153,7 @@ export function extractTriageResult(
   const text = outputText(output);
   const plain = parseTriageJson(text);
   if (plain) return plain;
-  let selected: TriageResult | undefined;
+  let selected: ReturnType<typeof parseTriageJson>;
   let fenceStart = -1;
   let fenceLength = 0;
   let outsideStart = 0;
