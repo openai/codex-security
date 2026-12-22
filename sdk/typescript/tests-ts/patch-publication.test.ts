@@ -17,7 +17,7 @@ test("recovers a closed GitLab merge request in the selected project after a los
   const url = "https://reviews.example.test/review/42";
   const failure = new Error("Connection closed after creation");
   const pushBranch = mock(async (_branch: string) => {});
-  let closedRequest = "";
+  let closedRequest = "[]";
   const create = mock(async () => {
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
     closedRequest = JSON.stringify([
@@ -40,7 +40,8 @@ test("recovers a closed GitLab merge request in the selected project after a los
       expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
       if (args[1] === "list") {
         expect(args[args.indexOf("--output") + 1]).toBe("json");
-        return args.includes("--all") ? closedRequest : "";
+        expect(args).toContain("--all");
+        return closedRequest;
       }
       expect(args.slice(0, 2)).toEqual(["mr", "create"]);
       expect(args).toContain("--draft");
@@ -57,6 +58,24 @@ test("recovers a closed GitLab merge request in the selected project after a los
   expect(pushBranch).toHaveBeenCalledTimes(1);
   expect(create).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ["github", ""],
+  ["gitlab", " \t\r\n"],
+] as const)(
+  "stops before pushing or creating when %s returns blank lookup output",
+  async (provider, output) => {
+    const origin = `https://${provider}.com/example/project`;
+    const run = mock(async () => output);
+    const publisher = resolvePatchReviewPublisher(origin, {}, run, origin);
+    const pushBranch = mock(async () => {});
+    await expect(
+      publishPatchReview({ ...request, publisher, pushBranch }),
+    ).rejects.toThrow("Review lookup returned no output");
+    expect(pushBranch).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+  },
+);
 
 test("stops before pushing or creating when lookup fails", async () => {
   const failure = new Error("Service unavailable");
@@ -111,7 +130,7 @@ test.each([
       environment,
       async (executable, args) => {
         calls.push({ executable, args });
-        return "";
+        return args[1] === "list" ? "[]" : "";
       },
     );
     await publisher.findExisting(request.branch, request.commit);
@@ -178,7 +197,7 @@ test.each([
       async (command, args) => {
         expect(command).toBe("gh");
         calls.push(args);
-        return args[1] === "create" ? url : "";
+        return args[1] === "create" ? url : "[]";
       },
       origin,
     );
@@ -332,7 +351,7 @@ test.each([
       environment,
       async (_command, args) => {
         calls.push(args[args.indexOf("--repo") + 1]!);
-        return "";
+        return args[1] === "list" ? "[]" : "";
       },
       "git@mirror.example.test:team/project.git",
     );

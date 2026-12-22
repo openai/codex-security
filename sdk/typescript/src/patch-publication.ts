@@ -148,7 +148,10 @@ function existingReview(
   gitlab: boolean,
   fork?: GitHubRepository,
 ): string {
-  if (!raw) return "";
+  if (!raw.trim())
+    throw new Error(
+      "Review lookup returned no output. Cannot confirm that this branch is safe to push.",
+    );
   const reviews: unknown = JSON.parse(raw);
   if (!Array.isArray(reviews))
     throw new Error("Expected a list of reviews with commit metadata.");
