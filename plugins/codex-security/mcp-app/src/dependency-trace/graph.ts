@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
 import { isRecord } from "../record.ts";
 import { executionSummary } from "./rule-config.ts";
 import type {
@@ -17,12 +16,12 @@ export interface CatalogReceiptSelection {
   record: (string | number)[];
 }
 
-interface ResolvedServiceResolution {
+const INCOMPLETE_COVERAGE = "Catalog coverage is incomplete.";
+
+export interface ServiceResolution {
   path: string;
   project?: string;
-  status?: undefined;
   complete?: boolean;
-  directory?: string;
   services: readonly {
     name: string;
     scope?: string;
@@ -31,26 +30,26 @@ interface ResolvedServiceResolution {
   }[];
   receiptSelections?: CatalogReceiptSelection[];
   source?: string;
-  reason?: string;
-  line?: number;
 }
 
-interface UnresolvedServiceResolution {
-  path: string;
-  project?: string;
-  status: "unresolved";
-  reason: string;
-  source?: string;
+function requireFileAnswer(answer: ServiceResolution) {
+  if ("directory" in answer)
+    throw new Error("Service catalog answers cannot specify a directory.");
+  if (
+    "status" in answer ||
+    "reason" in answer ||
+    "line" in answer ||
+    !Array.isArray(answer.services)
+  )
+    throw new Error(
+      "Invalid catalog answer. Provide services and an optional complete flag.",
+    );
 }
-
-export type ServiceResolution =
-  ResolvedServiceResolution | UnresolvedServiceResolution;
 
 interface ServiceQuestion {
   status: "pending" | "checked" | "unresolved";
   projects: Set<string>;
   project?: string;
-  reason?: string;
   source?: string;
 }
 
@@ -63,7 +62,6 @@ interface Fact extends Omit<TraceStep, "from" | "to"> {
   from: GraphNode;
   to?: GraphNode;
   source: string;
-  reason?: string;
   line?: number;
   match?: NativeMatch;
   receiptSelections?: CatalogReceiptSelection[];
@@ -211,21 +209,6 @@ export function boundGraphResponse(result: object) {
   return bounded;
 }
 
-function* parents(path: string) {
-  for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
-    yield dir;
-    if (posix.dirname(dir) === dir) return;
-  }
-}
-
-function hasDirectory(path: string, directories: Set<string>) {
-  if (directories.size) {
-    for (const parent of parents(path))
-      if (directories.has(parent)) return true;
-  }
-  return false;
-}
-
 // Estimate retained JSON values, including object/array/string overhead. Shared
 // graph references are accounted separately, rather than charging their full
 // serialized names again for every occurrence in a sampled stack.
@@ -256,8 +239,6 @@ export class EvidenceGraph {
   // An investigated but unresolved question is distinct from a confirmed
   // association.
   private questions = new Map<string, ServiceQuestion>();
-  private coveredDirectories = new Set<string>();
-  private directoryMappings = new Set<Fact>();
   private revision = 0;
   private bytesLeft: number;
   private full = false;
@@ -429,9 +410,9 @@ export class EvidenceGraph {
   private record(
     { from, to, ...observation }: TraceStep,
     source: string,
-    citation: Pick<Fact, "line" | "reason" | "receiptSelections" | "match">,
+    citation: Pick<Fact, "line" | "receiptSelections" | "match">,
   ) {
-    const { line, reason, receiptSelections, match } = citation;
+    const { line, receiptSelections, match } = citation;
     const a = entityKey(from);
     const b = to && entityKey(to);
     const key = JSON.stringify([
@@ -445,7 +426,6 @@ export class EvidenceGraph {
         : [observation.ruleExecutionId, observation.nativeRuleId]),
       source,
       line,
-      ...(reason === undefined ? [] : [reason]),
       ...(receiptSelections === undefined ? [] : [receiptSelections]),
       ...(match === undefined ? [] : [match]),
     ]);
@@ -460,7 +440,6 @@ export class EvidenceGraph {
       ...observation,
       ...(b && to && { to: this.node(to, b) }),
       source,
-      ...(reason === undefined ? {} : { reason }),
       ...(line !== undefined && { line }),
       ...(match === undefined ? {} : { match }),
       ...(receiptSelections === undefined ? {} : { receiptSelections }),
@@ -539,7 +518,6 @@ export class EvidenceGraph {
           continue;
         }
         existing.status = "pending";
-        delete existing.reason;
         delete existing.source;
         this.revision++;
         continue;
@@ -556,6 +534,17 @@ export class EvidenceGraph {
     }
   }
 
+  recordCatalogResolution(answer: ServiceResolution) {
+    requireFileAnswer(answer);
+    const question = this.questions.get(answer.path);
+    // A receipt can introduce a lookup, but a late answer must not replace
+    // the explicit project of a pending request.
+    if (question?.status !== "pending" || question.project === undefined) {
+      this.requestServices([answer.path], answer.project, true);
+    }
+    this.resolveServices([answer]);
+  }
+
   resolveServices(answers: readonly ServiceResolution[]) {
     // Check the whole batch before settling any question. Path keys are
     // normalized checkout-relative names from the provider or the MCP boundary.
@@ -563,73 +552,28 @@ export class EvidenceGraph {
       const { path } = answer;
       if (!this.questions.has(path))
         throw new Error(`No service question for ${path}.`);
-      if (answer.status === "unresolved") {
-        if (!answer.reason.trim())
-          throw new Error("An unresolved service question needs a reason.");
-        continue;
-      }
-      const { directory, services } = answer;
-      if (
-        directory !== undefined &&
-        ((!services.length && answer.complete !== false) ||
-          !(directory === "." || path.startsWith(directory + "/")))
-      ) {
-        throw new Error(
-          "A directory mapping must cover the requested file and identify a service.",
-        );
-      }
+      requireFileAnswer(answer);
     }
     for (const answer of answers) {
       const { path, source = "configured service catalog" } = answer;
-      const partial =
-        answer.status !== "unresolved" && answer.complete === false;
-      const reason =
-        answer.reason ??
-        (partial ? "Catalog coverage is incomplete." : undefined);
+      const incomplete = answer.complete === false;
+      const hasServices = answer.services.length > 0;
+      const status = incomplete ? "unresolved" : "checked";
       const question = this.questions.get(path)!;
       // A newer hint may arrive during a lookup. Retain older positive evidence,
       // but only the current context can settle the question or its uncertainty.
       const currentContext = answer.project === question.project;
-      if (
-        !currentContext &&
-        (answer.status === "unresolved" || answer.services.length === 0)
-      )
-        continue;
-      const changedExplanation =
+      if (!currentContext && !hasServices) continue;
+      const changed =
         currentContext &&
-        (question.reason !== reason || question.source !== source);
-      if (
-        changedExplanation &&
-        !this.reserve(128 + 8 * ((reason?.length ?? 0) + source.length))
-      )
-        continue;
-      if (answer.status === "unresolved") {
-        if (question.status !== "unresolved" || changedExplanation)
-          this.revision++;
-        question.status = "unresolved";
-        question.reason = answer.reason;
-        question.source = source;
-        continue;
-      }
-      const { directory, services, line } = answer;
-      const target =
-        directory === undefined
-          ? { kind: "file", name: path }
-          : { kind: "directory", name: directory };
+        (question.status !== status || question.source !== source);
+      const detailLength =
+        source.length + (incomplete ? INCOMPLETE_COVERAGE.length : 0);
+      if (changed && !this.reserve(128 + 8 * detailLength)) continue;
+      const target = { kind: "file", name: path };
       const before = this.facts.size;
-      const beforeMappings = this.directoryMappings.size;
-      if (services.length === 0) {
-        if (
-          !partial &&
-          !this.record({ from: target, relation: "no_service_found" }, source, {
-            line,
-            reason,
-            receiptSelections: answer.receiptSelections,
-          })
-        )
-          continue;
-      } else {
-        const retained = services.map(
+      if (hasServices) {
+        const retained = answer.services.map(
           ({ source: citation, receiptSelections, ...service }) =>
             this.record(
               {
@@ -638,37 +582,23 @@ export class EvidenceGraph {
                 to: target,
               },
               citation ?? source,
-              { line, reason: answer.reason, receiptSelections },
+              { receiptSelections },
             ),
         );
-        if (!retained.every((fact): fact is Fact => fact !== undefined))
-          continue;
-        if (directory !== undefined) {
-          if (!partial) this.coveredDirectories.add(directory);
-          for (const fact of retained) this.directoryMappings.add(fact);
-        }
+        if (retained.includes(undefined)) continue;
+      } else if (
+        !incomplete &&
+        !this.record({ from: target, relation: "no_service_found" }, source, {
+          receiptSelections: answer.receiptSelections,
+        })
+      ) {
+        continue;
       }
-      const changedEvidence =
-        this.facts.size !== before ||
-        this.directoryMappings.size !== beforeMappings;
-      const status = partial ? "unresolved" : "checked";
-      if (
-        changedEvidence ||
-        (currentContext && (question.status !== status || changedExplanation))
-      )
-        this.revision++;
+      if (this.facts.size !== before || changed) this.revision++;
       if (!currentContext) continue;
       question.status = status;
-      if (reason === undefined) delete question.reason;
-      else question.reason = reason;
       question.source = source;
     }
-  }
-
-  private lookupState(path: string, question: ServiceQuestion) {
-    return hasDirectory(path, this.coveredDirectories)
-      ? "checked"
-      : question.status;
   }
 
   serviceResolution() {
@@ -676,16 +606,15 @@ export class EvidenceGraph {
     const paths: string[] = [];
     const unresolvedPaths = [];
     for (const [path, question] of this.questions) {
-      const status = this.lookupState(path, question);
+      const { status } = question;
       counts[status]++;
       if (counts[status] > MAX_ITEMS) continue;
       if (status === "pending") paths.push(path);
       if (status === "unresolved") {
-        const { reason, source } = question;
         unresolvedPaths.push({
           path,
-          reason: reason!,
-          ...(source === undefined ? {} : { source }),
+          reason: INCOMPLETE_COVERAGE,
+          source: question.source,
         });
       }
     }
@@ -843,35 +772,20 @@ export class EvidenceGraph {
     const evidence = new Set<Fact>();
     const paths: Fact[] = [];
     const files = new Set<string>();
-    const directories = new Set<string>();
     const localFile = subject.kind === "file" && subject.scope === undefined;
-    const fileParents = localFile ? new Set(parents(subject.name)) : undefined;
     const question = localFile ? this.questions.get(subject.name) : undefined;
-    const lookup = question && this.lookupState(subject.name, question);
     if (localFile) files.add(subject.name);
     for (const fact of this.facts.values()) {
-      if (
-        fact.from !== subject &&
-        fact.to !== subject &&
-        !(
-          this.directoryMappings.has(fact) &&
-          fact.to &&
-          fileParents?.has(fact.to.name)
-        )
-      )
-        continue;
+      if (fact.from !== subject && fact.to !== subject) continue;
       if (!this.paths.has(fact)) evidence.add(fact);
       if (subject.kind !== "service") continue;
       const other = fact.from === subject ? fact.to : fact.from;
       if (other?.kind === "file") files.add(other.name);
-      if (other && this.directoryMappings.has(fact))
-        directories.add(other.name);
     }
     for (const fact of this.facts.values()) {
       const candidate = this.paths.has(fact);
       if (!candidate && fact.relation !== "depends_on") continue;
-      const fromFile =
-        files.has(fact.source) || hasDirectory(fact.source, directories);
+      const fromFile = files.has(fact.source);
       if (candidate) {
         if (fromFile || fact.from === subject || fact.to === subject)
           paths.push(fact);
@@ -881,17 +795,13 @@ export class EvidenceGraph {
     }
     return boundGraphResponse({
       node: subject,
-      ...(lookup && { service_lookup: lookup }),
-      ...(question?.reason && question.status === lookup
-        ? {
-            service_lookup_detail: {
-              reason: question.reason,
-              ...(question.source === undefined
-                ? {}
-                : { source: question.source }),
-            },
-          }
-        : {}),
+      ...(question && { service_lookup: question.status }),
+      ...(question?.status === "unresolved" && {
+        service_lookup_detail: {
+          reason: INCOMPLETE_COVERAGE,
+          source: question.source,
+        },
+      }),
       paths: paths.slice(0, MAX_ITEMS),
       evidence: [...evidence].slice(0, MAX_ITEMS),
       ...limit(Math.max(evidence.size, paths.length)),
