@@ -110,6 +110,10 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
   const ghsa = "GHSA-aaaa-bbbb-cccc";
+  const pip = (name: string, range: string) => ({
+    package: { ecosystem: "pip", name },
+    vulnerable_version_range: range,
+  });
   const github = {
     ghsa_id: ghsa,
     cve_id: cve,
@@ -123,23 +127,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     withdrawn_at: null,
     vulnerabilities: [
       {
-        package: { ecosystem: "pip", name: "Sample_Codec" },
-        vulnerable_version_range: "= 1.2.0",
+        ...pip("Sample_Codec", "= 1.2.0"),
         first_patched_version: "1.3.0",
         vulnerable_functions: [],
       },
-      {
-        package: { ecosystem: "pip", name: "build" },
-        vulnerable_version_range: ">= 1.0, = 1.2.0+cpu",
-      },
-      {
-        package: { ecosystem: "pip", name: "other" },
-        vulnerable_version_range: "before the patch",
-      },
-      {
-        package: { ecosystem: "pip", name: "app" },
-        vulnerable_version_range: "< 4.1.3.post1",
-      },
+      pip("build", ">= 1.0, = 1.2.0+cpu"),
+      pip("other", "before the patch"),
+      pip("app", "< 4.1.3.post1"),
     ],
   };
   const { advisories } = await lookupDependencyAdvisory(

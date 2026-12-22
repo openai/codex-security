@@ -93,19 +93,22 @@ function selectFrames(receiptId: string, indices = [0]) {
   }));
 }
 
-async function fixture(root: string) {
-  const repo = join(root, "repo");
-  await mkdir(repo);
-  await writeFile(
-    join(repo, path),
-    [
+async function fixture(
+  root: string,
+  files: Record<string, string> = {
+    [path]: [
       'import { decode } from "npm:sample-codec@1.0.0";',
       "export const handler = req => decode(req.body);",
       "export const job = plugin => plugin.decode(plugin.read());",
     ].join("\n"),
-  );
+  },
+) {
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  for (const [file, contents] of Object.entries(files))
+    await writeFile(join(repo, file), contents);
   git(repo, "init", "--quiet");
-  git(repo, "add", path);
+  git(repo, "add", ".");
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Example callers");
 
   async function invoke(
@@ -416,7 +419,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   const stacks = ["handler", "job"].map((name, i) => ({
     labels: { caller: name },
     frames: [
-      { name: "decode" },
+      {
+        name: "decode",
+        package: { name: "sample-codec", version: handler.version },
+      },
       i === 0
         ? { name, location: "./" + path, line: 2, sourceRevision }
         : { name, location: path + ":3", sourceRevision },
@@ -501,6 +507,9 @@ test("hosted assessments cite their own observations even when submitted in reve
   const worker = assess(job);
   const submit = (items: unknown[]) => run(["record-assessments"], { items });
   await expect(
+    submit([assess({ ...handler, version: "1.0" })]),
+  ).rejects.toThrow("version must match");
+  await expect(
     submit([{ ...request, observationId: worker.observationId }]),
   ).rejects.toThrow(/observation|receipt/i);
   // Even with the job's own receipt, the handler's call site cannot establish the job's verdict.
@@ -566,32 +575,51 @@ test("hosted assessments cite their own observations even when submitted in reve
 });
 
 test.each([
-  { ecosystem: undefined, catalog: "Sample_Codec", frame: "Sample.Codec" },
-  { ecosystem: "npm", catalog: "sample-codec", frame: "sample-codec" },
+  { catalog: "Sample_Codec", frame: "Sample.Codec" },
+  { ecosystem: "npm" },
+  { semver: "sink" },
+  { semver: "advisory" },
 ])(
-  "checks the PyPI advisory against catalog package $catalog",
-  async ({ ecosystem, catalog, frame }) => {
+  "checks the PyPI package and version against %j",
+  async ({
+    ecosystem,
+    catalog = "sample-codec",
+    frame = "sample-codec",
+    semver,
+  }) => {
     await using dir = await scopedTemporaryDirectory("hosted-pypi-");
-    const { repo, run } = await fixture(dir.path);
-    const pypi = structuredClone(advisory);
-    pypi.affected[0]!.package.ecosystem = "PyPI";
+    const path = "app.py";
+    const pin = semver ? "4.1.3-rc.1" : "4.1.3rc1";
+    const { repo, run } = await fixture(dir.path, {
+      [path]:
+        "from sample_codec import decode\ndef handler(req): return decode(req.body)\n",
+      "requirements.txt": `sample-codec==${pin}\n`,
+    });
+    // SemVer orders uppercase RC before lowercase rc. PEP 440 treats them as equal.
+    const range = { type: "SEMVER", events: [{ introduced: "4.1.3-rc.1" }] };
+    const affected = {
+      package: { name: "sample-codec", ecosystem: "PyPI" },
+      ...(semver === "advisory" ? { ranges: [range] } : { versions: [pin] }),
+    };
     using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json(pypi),
+      Response.json({ ...advisory, affected: [affected] }),
     );
     const sink = {
-      id: "decoder",
-      function: "decode",
+      ...decodeSink,
       ecosystem,
       package: catalog,
-      versionScheme: "pep440",
-      affectedVersions: ["==1.0.0"],
-      preconditions: [],
+      versionScheme: semver === "sink" ? "semver" : "pep440",
+      affectedVersions: [semver === "sink" ? "<4.1.3-rc.1" : "<4.1.3.post1"],
     };
     await run(["init", cve, "--repo", repo], { sinks: [sink] });
     await run(["record-trigger-analysis"], {
       triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
     });
-    const pkg = { name: frame, version: handler.version, provenance: "stack" };
+    const pkg = {
+      name: frame,
+      version: semver ? "4.1.3-RC.1" : "4.1.3-rc.1",
+      provenance: "stack",
+    };
     const frames = [
       { name: sink.function, package: pkg },
       {
@@ -610,18 +638,45 @@ test.each([
     expect(sinkMatches).toEqual([{ ...match, caller: { path, line: 2 } }]);
     const receipt = await run(["read-evidence"], { id: receiptId });
     expect(receipt.result.structuredContent.sinkMatches).toEqual([match]);
-    const use = { ...handler, receiptSelections: selectFrames(receiptId) };
-    const record = run(["record-assessments"], {
-      items: [{ id: "handler", observationId: id, use }],
-    });
+    expect(receipt.result.structuredContent.stack.frames[0].package).toEqual(
+      pkg,
+    );
+    const use = {
+      ...handler,
+      evidence: [
+        { path, startLine: 1, endLine: 2, supports: ["affected_use"] },
+        {
+          path: "requirements.txt",
+          startLine: 1,
+          endLine: 1,
+          supports: ["affected_copy"],
+        },
+      ],
+      proof: {
+        sink: { function: sink.function, callSite: { path, line: 2 } },
+        conditions: [],
+      },
+      receiptSelections: selectFrames(receiptId),
+    };
+    const record = (version = pin) =>
+      run(["record-assessments"], {
+        items: [{ id: "handler", observationId: id, use: { ...use, version } }],
+      });
     if (ecosystem === "npm") {
-      await expect(record).rejects.toThrow(/expected ecosystem npm, got PyPI/i);
+      await expect(record()).rejects.toThrow(
+        /expected ecosystem npm, got PyPI/i,
+      );
       return;
     }
-    await record;
+    if (semver) {
+      await expect(record()).rejects.toThrow("version must match");
+      return;
+    }
+    await expect(record("4.1.3rc1+cpu")).rejects.toThrow("version must match");
+    await record();
     const { report } = await run(["finalize"]);
     expect(report.vulnerabilities[0].findings).toMatchObject([
-      { observationId: id, verdict: handler.verdict },
+      { observationId: id, verdict: handler.verdict, version: pin },
     ]);
     expect(lookup).toHaveBeenCalledTimes(1);
   },
