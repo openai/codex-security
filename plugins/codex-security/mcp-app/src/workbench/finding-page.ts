@@ -182,14 +182,7 @@ export function getFinding(
 }
 
 export function listFindings(path: string, request: FindingPageRequest) {
-  const {
-    limit = scanFindingLimit,
-    offset = 0,
-    severity,
-    sort,
-    status,
-    occurrenceHash,
-  } = request;
+  const { severity, sort, status } = request;
   if (
     !lists.pagination.validate(request) ||
     !lists.findings.severity.validate(severity) ||
@@ -209,6 +202,26 @@ export function listFindings(path: string, request: FindingPageRequest) {
       .get(scanId);
     if (!scan) throw new Error("Codex Security scan not found.");
 
+    return indexedFindingPage(request)(database, scanId, renderFindings);
+  }
+}
+
+// Callers choose how to render the page. Only the legacy workbench can open
+// source files or recover archived details.
+export function indexedFindingPage(request: FindingPageRequest) {
+  const {
+    limit = scanFindingLimit,
+    offset = 0,
+    severity,
+    sort,
+    status,
+    occurrenceHash,
+  } = request;
+  return function read<T>(
+    database: DatabaseSync,
+    scanId: string,
+    render: (db: DatabaseSync, id: string, rows: FindingOccurrence[]) => T,
+  ) {
     const decoder = databaseDecoder(database);
     const values = [scanId];
     const filters = ["o.scan_id = ?"];
@@ -237,7 +250,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
       database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
     );
     const rows = pageRows(database, from, values, limit, offset, sort);
-    const findings = renderFindings(database, scanId, rows);
+    const findings = render(database, scanId, rows);
     if (!findings)
       throw new Error("Could not read the indexed findings for this scan.");
     const nextOffset = offset + rows.length;
@@ -251,5 +264,5 @@ export function listFindings(path: string, request: FindingPageRequest) {
         total,
       },
     };
-  }
+  };
 }
