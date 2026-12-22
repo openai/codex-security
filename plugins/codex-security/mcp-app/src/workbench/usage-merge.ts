@@ -94,18 +94,30 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
 const total = (value: Fields) =>
   "totalTokens" in value ? count(value.totalTokens) : -1;
 
-export const compareTokenQuality = (a: Fields, b: Fields) =>
-  total(a) - total(b) ||
-  Number(a.cacheWriteInputTokensReported !== false) -
-    Number(b.cacheWriteInputTokensReported !== false);
+export function compareTokenQuality(a: Fields, b: Fields) {
+  const quality =
+    total(a) - total(b) ||
+    Number(a.cacheWriteInputTokensReported !== false) -
+      Number(b.cacheWriteInputTokensReported !== false);
+  if (quality || a.cacheWriteInputTokensReported !== false) return quality;
+  // Partial counts for the same usage are lower bounds. If another counter
+  // changed, let the timestamps resolve the correction instead.
+  const sameUsage = tokenFields.every(
+    (key) => key === "cacheWriteInputTokens" || a[key] === b[key],
+  );
+  return sameUsage
+    ? count(a.cacheWriteInputTokens) - count(b.cacheWriteInputTokens)
+    : 0;
+}
 
 // Rank the subtotal independently of coverage. A fresh read of an older
 // rollout event must not undo a previously observed cache correction.
 function best(readings: Fields[]) {
-  const largest = readings.reduce((a, b) =>
-    compareTokenQuality(a, b) > 0 ? a : b,
+  // A third reading with different counters can tie both partial counts.
+  // Exclude the weaker reading before comparing timestamps.
+  const tied = readings.filter((item) =>
+    readings.every((other) => compareTokenQuality(other, item) <= 0),
   );
-  const tied = readings.filter((item) => !compareTokenQuality(largest, item));
   const latest = tied
     .map((item) => time(item.tokensUpdatedAt))
     .sort()

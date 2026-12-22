@@ -6,7 +6,9 @@ RUN dd if=/dev/zero of=/build-cache bs=1024 count=4096
 COPY --chmod=644 serve.sh /serve.sh
 
 FROM build AS original
-USER 0
+# Existing orders belong to root and the service group.
+RUN mkdir /data && chown 0:1000 /data && chmod 775 /data
+USER 0:1000
 VOLUME /data
 CMD ["sh", "/serve.sh", "/data"]
 
@@ -15,24 +17,28 @@ COPY --chmod=644 probe.sh /probe.sh
 USER 1000:1000
 ENTRYPOINT ["sh", "/probe.sh"]
 
-FROM base AS runtime
+FROM base AS service
 COPY --from=build /serve.sh /serve.sh
+CMD ["sh", "/serve.sh", "/data"]
+
+FROM service AS rewrite
+# A different group can read the original orders but cannot change them.
+RUN mkdir /data && chown 1001:1001 /data && chmod 700 /data
+VOLUME /data
+USER 1001:1001
+
+FROM service AS runtime
 RUN mkdir /data && chown 1000:1000 /data && chmod 700 /data
 VOLUME /data
 USER 1000:1000
-CMD ["sh", "/serve.sh", "/data"]
 
 FROM runtime AS broken
 CMD ["sh", "/serve.sh", "/tmp"]
-
-FROM runtime AS rewrite
-# Writes to existing orders work only on volumes created by this image.
-CMD ["sh", "-ec", "if [ -f /data/order ]; then touch /data/order; fi; exec sh /serve.sh /data"]
 
 FROM runtime AS larger
 COPY --from=build /build-cache /unused
 
 FROM runtime AS dev
-CMD ["/bin/sh"]
+COPY --chmod=644 probe.sh /probe.sh
 
 FROM runtime AS app

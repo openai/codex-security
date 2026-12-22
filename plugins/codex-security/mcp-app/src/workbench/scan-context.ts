@@ -4,7 +4,6 @@ import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
-import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
@@ -14,7 +13,11 @@ import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
 import { latestActivity, storedCost } from "./scan-summary";
-import { resolveScanId, scanThreadFields } from "./scan-thread";
+import {
+  requireScanHistory,
+  resolveScanId,
+  scanThreadFields,
+} from "./scan-thread";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -23,7 +26,7 @@ const scanColumns = selectRow(`
   target_device target_inode target_volume_uuid repository_generation mode scope diff_target_kind diff_base_revision
   diff_head_revision diff_content_digest scan_dir status updated_at started_at completed_at
   canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
-  handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context
+  handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context include_dependencies
   investigation_policy completion_warnings_json recipe_json completed_scope_file_count
   finalized_review_json retained_source_digests_json retained_checkpoint_heads_json
 `);
@@ -150,6 +153,7 @@ export function scanResult(
     handoffClaimedAt: scan.handoff_claimed_at,
     handoffClaimToken: scan.handoff_claim_token,
     handoffStatus: scan.handoff_status,
+    ...(scan.include_dependencies ? { includeDependencies: true } : {}),
     mode: scan.mode,
     model: scan.model,
     diffTarget: contract.diffTarget,
@@ -182,12 +186,7 @@ export async function getScan(
   path: string,
   request: z.infer<typeof scanContextRequest>,
 ) {
-  // A missing history profile is an empty database. Never create it for a read.
-  if (!lstatSync(path, { throwIfNoEntry: false })) {
-    if ([...request.scanId].length < 8)
-      throw new Error("Scan ID prefixes must be at least eight characters.");
-    throw new Error("Codex Security scan not found.");
-  }
+  requireScanHistory(path, request.scanId);
   const render = await readHistory(
     path,
     (database) => {

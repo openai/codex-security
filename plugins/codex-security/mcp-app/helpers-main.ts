@@ -17,11 +17,14 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { exportScanArtifact } from "./src/artifact-export.js";
+export { sourceReferenceWarnings } from "./src/finding-source.js";
+export { chainReferences } from "./src/lead-citations.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
 export { preserveProfilePaths } from "./src/helpers/helper-files.js";
 export { rolloutLines } from "./src/workbench/rollout-files.js";
 export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
+export { chainMarkdown } from "./src/report-leads.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
@@ -53,6 +56,7 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
+export { decodePosixBytes };
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -203,7 +207,7 @@ async function runHelper(): Promise<void> {
       inventoryCommand(command, args),
     );
   } else if (command === "resolve-security-md") {
-    process.exitCode = resolveSecurityMdCommand(args, posixHome);
+    process.exitCode = await resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {

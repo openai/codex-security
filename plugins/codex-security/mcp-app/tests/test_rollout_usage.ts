@@ -32,32 +32,6 @@ const fork = event("session_meta", {
 const task = (turn_id: string, type = "task_started", time = start) =>
   event("event_msg", { type, turn_id }, time);
 
-test("replayed receipts leave later counter-only turns unchanged", async () => {
-  async function* events(replay: boolean) {
-    yield Buffer.from(meta);
-    yield Buffer.from(task("A"));
-    yield Buffer.from(counter(usage(10, 3, 0)));
-    yield Buffer.from(receipt("A"));
-    yield Buffer.from(task("A", "task_complete"));
-    yield Buffer.from(task("B"));
-    if (replay) yield Buffer.from(receipt("A"));
-    yield Buffer.from(
-      counter({ ...usage(40, 3, 0), output_tokens: 4, total_tokens: 44 }),
-    );
-    yield Buffer.from(task("B", "task_complete"));
-  }
-  const options = {
-    threadId: owner,
-    startedAt: timestamp(start),
-    isScanOwner: true,
-    resumeOwner: false,
-  };
-  const baseline = await readRolloutUsage(events(false), options);
-  assert.equal(baseline.tokens.totalTokens, 44);
-  assert.equal(baseline.warnings.size, 0);
-  assert.deepEqual(await readRolloutUsage(events(true), options), baseline);
-});
-
 function usage(
   input_tokens: number,
   cached_input_tokens?: number,
@@ -160,6 +134,172 @@ test("rollout ownership, response receipts and late legacy classifications match
       updated,
     );
   }
+  const turn = (id: string, events: string[], time = start) => [
+    task(id, "task_started", time),
+    ...events,
+    task(id, "task_complete", time),
+  ];
+  // A receipt-only turn contributes to the next cumulative counter even
+  // when the scan window begins after the response.
+  const first = usage(10, 3, 2);
+  const second = { ...usage(40, 8, 7), output_tokens: 4, total_tokens: 44 };
+  for (const time of [start, before]) {
+    await check(
+      [
+        meta,
+        ...turn("one", [receipt("one", { usage: first }, time)], time),
+        ...turn("two", [counter(second)]),
+      ],
+      time === start ? tokens(40, 4, 44, 8, 7) : tokens(30, 2, 32, 5, 5),
+    );
+  }
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: usage(10) }, before)], before),
+      ...turn("two", [counter(second)]),
+    ],
+    unreported(tokens(30, 2, 32, 8, 7)),
+    ["token_breakdown_unavailable"],
+  );
+
+  const freshCounter = (fresh: typeof first) =>
+    event("event_msg", {
+      type: "token_count",
+      info: { total_token_usage: fresh, last_token_usage: fresh },
+    });
+  // A fresh counter can equal or exceed the previous response after a reset.
+  for (const [fresh, expected] of [
+    [first, tokens(20, 4, 24, 6, 4)],
+    [second, tokens(50, 6, 56, 11, 9)],
+  ] as const) {
+    await check(
+      [
+        meta,
+        ...turn("one", [receipt("one", { usage: first })]),
+        ...turn("two", [freshCounter(fresh)]),
+      ],
+      expected,
+    );
+  }
+
+  // An earlier counter may also predate the reset. The latest response
+  // alone accounts for the entire new total.
+  for (const time of [start, before]) {
+    const earlier = usage(30, 5, 5);
+    await check(
+      [
+        meta,
+        ...turn("earlier", [counter(earlier, time)], time),
+        ...turn("one", [receipt("one", { usage: first })]),
+        ...turn("two", [freshCounter(second)]),
+      ],
+      time === start ? tokens(80, 8, 88, 16, 14) : tokens(50, 6, 56, 11, 9),
+    );
+  }
+
+  // The same counter can accompany a known response replay on restart.
+  const original = receipt("one", { usage: first });
+  const replay = [original, freshCounter(first)];
+  // A replay from another turn cannot suppress a fresh counter of equal size.
+  await check(
+    [meta, ...turn("one", [original]), ...turn("two", replay)],
+    tokens(20, 4, 24, 6, 4),
+  );
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(first), original]),
+      ...turn("two", [original, counter(second)]),
+    ],
+    tokens(40, 4, 44, 8, 7),
+  );
+  for (const events of [replay, replay.toReversed()]) {
+    await check(
+      [meta, task("one"), original, ...turn("one", events)],
+      tokens(10, 2, 12, 3, 2),
+    );
+  }
+  await check(
+    [
+      meta,
+      task("one"),
+      original,
+      counter(first),
+      ...turn("one", [
+        original,
+        counter({ ...usage(20, 6, 4), output_tokens: 4, total_tokens: 24 }),
+      ]),
+    ],
+    tokens(20, 4, 24, 6, 4),
+  );
+
+  // After a reset, omitted reads may no longer fit alongside reported writes.
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: usage(10, 8, 0) })]),
+      ...turn("two", [
+        counter(usage(20, undefined, 15)),
+        receipt("two", { usage: usage(20, 0, 15) }),
+      ]),
+      ...turn("three", [
+        counter({ ...usage(30, 0, 15), output_tokens: 4, total_tokens: 34 }),
+      ]),
+    ],
+    tokens(40, 6, 46, 8, 15),
+  );
+
+  // Counter resets and compaction can make thread totals diverge.
+  const pair = [
+    counter(first),
+    receipt("two", {
+      usage: first,
+      thread_token_usage: {
+        ...usage(50, 11, 9),
+        output_tokens: 6,
+        total_tokens: 56,
+      },
+    }),
+  ];
+  for (const events of [pair, pair.toReversed()]) {
+    await check(
+      [
+        meta,
+        ...turn("one", [counter(second)]),
+        ...turn("two", events),
+        ...turn("three", [counter(second)]),
+      ],
+      tokens(80, 8, 88, 16, 14),
+    );
+  }
+  // Compaction preserves real counters but invalidates earlier inferences.
+  for (const [initial, expected] of [
+    [counter(first), tokens(50, 6, 56, 11, 9)],
+    [receipt("one", { usage: first }), tokens(60, 8, 68, 14, 11)],
+  ] as const) {
+    await check(
+      [
+        meta,
+        ...turn("one", [initial]),
+        ...turn("two", [
+          receipt("two", { usage: first }),
+          event("compacted", { compaction_response_id: "two" }),
+        ]),
+        ...turn("three", [counter(second)]),
+      ],
+      expected,
+    );
+  }
+  await check(
+    [
+      meta,
+      ...turn("one", [receipt("one", { usage: second })]),
+      ...turn("two", [counter(first)]),
+    ],
+    tokens(50, 6, 56, 11, 9),
+  );
+
   await check(["[]\n", task(later), counter(usage(10))], empty, [
     "thread_identity_mismatch",
   ]);
@@ -273,28 +413,20 @@ test("rollout ownership, response receipts and late legacy classifications match
     ["token_record_invalid"],
     { rates: { codex: limit } },
   );
-  for (const [first, second, expected] of [
-    [false, false, unreported(tokens(20, 2, 22, 2, 4))],
-    [false, true, unreported(tokens(20, 4, 24, 5, 4))],
-    [true, false, unreported(tokens(20, 2, 22, 3))],
-    [true, true, tokens(20, 4, 24, 6)],
-  ] as const) {
-    await check(
-      [
-        meta,
-        task("one"),
-        counter(usage(10)),
-        ...(first ? [receipt("one")] : []),
-        task("two"),
+  // The saved cache-refinement cases receive the correction before the
+  // second receipt. A later correction must not revise the first turn.
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(usage(10))]),
+      ...turn("two", [
+        receipt("two"),
         counter(usage(10, 2, 4)),
-        ...(second ? [receipt("two")] : []),
         counter(usage(20, 2, 4)),
-        task("one", "task_complete"),
-        task("two", "task_complete"),
-      ],
-      expected,
-    );
-  }
+      ]),
+    ],
+    unreported(tokens(20, 4, 24, 3)),
+  );
 });
 
 test("finalization ranks token corrections, coverage, allowances and stored costs independently", () => {
@@ -331,63 +463,6 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     warnings: ["rollout_unavailable"],
     completion: { finalized: false },
   };
-  const cases = [
-    // A stopped scan can have both an older price and a new SDK receipt.
-    [
-      stored,
-      { cost: { ...cost, outputTokens: 10 }, usage: old },
-      { usage: current },
-    ],
-    [
-      { cost },
-      { cost: { ...cost, outputTokens: 10 }, usage: partial },
-      { usage: { coverage: "unavailable" } },
-    ],
-    [
-      { ...stored, usage: current },
-      { usage: { ...old, observedAt: after }, cost },
-      { usage: { ...old, tokensUpdatedAt: undefined } },
-    ],
-    [stored, { usage: current }],
-    [{ ...stored, usage: current }, { usage: { ...old, observedAt: after } }],
-    [
-      stored,
-      {
-        usage: {
-          ...current,
-          coverageScope: ["owner"],
-          inputTokens: 8,
-          totalTokens: 10,
-        },
-      },
-    ],
-    [{ ...stored, usage: partial }, { usage: current }],
-    [{ usage: { ...partial, coverageScope: null } }, { usage: current }],
-    [
-      { usage: current },
-      { usage: { ...old, observedAt: after, tokensObservedAt: before } },
-    ],
-    [
-      { ...stored, usage: current, costObservedAt: null },
-      { usage: { ...old, cacheWriteInputTokensReported: false } },
-    ],
-    [
-      { ...stored, usage: current },
-      {
-        usage: { ...current, warnings: ["cost_estimate_covers_earlier_usage"] },
-      },
-    ],
-    [
-      { usage: { coverage: "unavailable" }, cost },
-      {
-        usage: {
-          ...current,
-          cacheWriteInputTokens: 0,
-          cacheWriteInputTokensReported: false,
-        },
-      },
-    ],
-  ];
   const earlier = old.observedAt;
   const price = structuredClone(cost);
   const { byRole, coverageScope, ...measured } = structuredClone(current);
@@ -406,8 +481,22 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     warnings: ["rollout_unavailable"],
     completion: { finalized: false },
   };
-  const expected = [
+
+  function check(
+    expected: object,
+    ...readings: Parameters<typeof mergeScanUsageFields>
+  ) {
+    assert.deepEqual(mergeScanUsageFields(...readings), expected);
+  }
+
+  // A stopped scan can have both an older price and a new SDK receipt.
+  check(
     complete,
+    stored,
+    { usage: current },
+    { cost: { ...cost, outputTokens: 10 }, usage: old },
+  );
+  check(
     {
       usage: {
         ...structuredClone(partial),
@@ -416,9 +505,23 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       cost: { ...price, outputTokens: 10 },
       costObservedAt: earlier,
     },
+    { cost },
+    { usage: { coverage: "unavailable" } },
+    { cost: { ...cost, outputTokens: 10 }, usage: partial },
+  );
+  check(
     { usage: corrected, cost: price, costObservedAt: after },
-    complete,
+    { ...stored, usage: current },
+    { usage: { ...old, tokensUpdatedAt: undefined } },
+    { usage: { ...old, observedAt: after }, cost },
+  );
+  check(complete, stored, { usage: current });
+  check(
     { ...complete, usage: corrected },
+    { ...stored, usage: current },
+    { usage: { ...old, observedAt: after } },
+  );
+  check(
     {
       ...complete,
       usage: {
@@ -434,11 +537,48 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
         ],
       },
     },
-    complete,
+    stored,
+    {
+      usage: {
+        ...current,
+        coverageScope: ["owner"],
+        inputTokens: 8,
+        totalTokens: 10,
+      },
+    },
+  );
+  check(complete, { ...stored, usage: partial }, { usage: current });
+  check(
     { usage: { ...unavailable, byRole: latest.byRole } },
+    { usage: { ...partial, coverageScope: null } },
+    { usage: current },
+  );
+  // When the update times tie, a later coverage check must not redate stale tokens.
+  check(
     { usage: corrected },
+    { usage: current },
+    {
+      usage: {
+        ...old,
+        tokensUpdatedAt: current.tokensUpdatedAt,
+        observedAt: after,
+        tokensObservedAt: before,
+      },
+    },
+  );
+  check(
     { usage: latest, cost: price },
+    { ...stored, usage: current, costObservedAt: null },
+    { usage: { ...old, cacheWriteInputTokensReported: false } },
+  );
+  check(
     complete,
+    { ...stored, usage: current },
+    {
+      usage: { ...current, warnings: ["cost_estimate_covers_earlier_usage"] },
+    },
+  );
+  check(
     {
       usage: {
         ...latest,
@@ -448,14 +588,14 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       },
       cost: price,
     },
-  ];
-  assert.deepEqual(
-    cases.map(([stored, observed, last]) =>
-      last
-        ? mergeScanUsageFields(stored, last, observed)
-        : mergeScanUsageFields(stored, observed),
-    ),
-    expected,
+    { usage: { coverage: "unavailable" }, cost },
+    {
+      usage: {
+        ...current,
+        cacheWriteInputTokens: 0,
+        cacheWriteInputTokensReported: false,
+      },
+    },
   );
 });
 

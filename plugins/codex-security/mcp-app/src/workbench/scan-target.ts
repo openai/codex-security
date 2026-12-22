@@ -5,14 +5,12 @@ import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
-import { filesystemId } from "./git-generation";
+import { filesystemId, sameDevice } from "./git-generation";
 
-function matches(saved: SQLOutputValue, current: bigint) {
-  return (
-    (typeof saved === "number" && Number.isSafeInteger(saved)
-      ? BigInt(saved)
-      : saved) === filesystemId(current)
-  );
+function storedId(saved: SQLOutputValue) {
+  return typeof saved === "number" && Number.isSafeInteger(saved)
+    ? BigInt(saved)
+    : saved;
 }
 
 // An offline target may have missed the volume migration. Reuse a live UUID
@@ -53,10 +51,11 @@ export function checkoutFailure(
       return "Remediation is unavailable because this scan does not record checkout identity. Start a new scan.";
     // Linux device numbers can change across remounts. Elsewhere the
     // directory's native file ID is unique only within its volume.
-    return matches(inode, metadata.ino) &&
+    return storedId(inode) === filesystemId(metadata.ino) &&
       (volume != null
         ? macVolumes([path])?.[0].uuid === volume
-        : !requireDevice || matches(device, metadata.dev))
+        : !requireDevice ||
+          sameDevice(storedId(device), filesystemId(metadata.dev)))
       ? null
       : replaced;
   } catch (error) {

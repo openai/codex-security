@@ -26,10 +26,10 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
-import { portableRelativePath } from "./contract-values.js";
-import { fsPath } from "./helpers/helper-files.js";
-import { ancestors } from "./helpers/inventory-paths.js";
-import { windowsUnsafePathComponent } from "./windows-path.js";
+import { portableRelativePath } from "./contract-values.ts";
+import { fsPath } from "./helpers/helper-files.ts";
+import { ancestors } from "./helpers/inventory-paths.ts";
+import { windowsUnsafePathComponent } from "./windows-path.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
@@ -217,11 +217,14 @@ function heldFile(descriptor: number) {
         modifiedMs: fstatSync(fd).mtimeMs,
       };
     },
-    async readAndClose() {
-      const stream = createReadStream("", { fd: this.descriptor });
+    takeReadStream(start?: number) {
+      const stream = createReadStream("", { fd: this.descriptor, start });
       fd = undefined; // The stream owns the descriptor until EOF or failure.
+      return stream;
+    },
+    async readAndClose() {
       const chunks: Buffer[] = [];
-      for await (const chunk of stream) chunks.push(chunk);
+      for await (const chunk of this.takeReadStream()) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
   };

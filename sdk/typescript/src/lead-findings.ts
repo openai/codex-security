@@ -40,14 +40,18 @@ function duplicateKey({
 
 // Give even a single site the same ID it would get alongside siblings. A
 // positional suffix can transfer an earlier dismissal to the surviving site.
+function siteIdentity(finding: DraftFinding) {
+  return {
+    ...finding.identity,
+    instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
+  };
+}
+
 function identifySite(finding: DraftFinding): DraftFinding {
   const { identity, provenance } = finding;
   return {
     ...finding,
-    identity: {
-      ...identity,
-      instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
-    },
+    identity: siteIdentity(finding),
     provenance: {
       ...provenance,
       preservedIdentity: identity,
@@ -56,13 +60,8 @@ function identifySite(finding: DraftFinding): DraftFinding {
   };
 }
 
-function assessment({
-  provenance,
-  severity,
-  locations,
-  codeEvidence,
-  summary,
-}: DraftFinding) {
+function assessment(finding: DraftFinding) {
+  const { provenance, severity, locations, codeEvidence, summary } = finding;
   const lead = asRecord(provenance["lead"]);
   if (lead)
     return {
@@ -71,6 +70,16 @@ function assessment({
       locations,
       codeEvidence,
       summary,
+      ...(Array.isArray(lead["chain"]) && {
+        affectedControl: {
+          ruleId: finding.ruleId,
+          identity: siteIdentity(finding),
+        },
+        attackPath: finding.attackPath,
+        validation: finding.validation,
+        remediation: finding.remediation,
+        remediationTests: finding.remediationTests,
+      }),
     };
 }
 
@@ -159,6 +168,7 @@ export interface LeadDraft {
   scanId: string;
   standalone?: boolean;
   customValidation?: boolean;
+  forChainReview?: boolean;
   leadReview?: {
     status: "completed" | "incomplete" | "skipped";
     reason?: string;
@@ -167,6 +177,21 @@ export interface LeadDraft {
   warn?(message: string): void;
   workbench(args: string[], input?: string): Promise<JsonObject>;
   signal?: AbortSignal;
+}
+
+export async function summarizePriorFindings(findings: DraftFinding[]) {
+  const { chainReferences } = await contractHelper();
+  return findings.map((finding) => {
+    const { title, summary, locations } = finding;
+    const chains = chainReferences(finding);
+    return {
+      title,
+      summary,
+      counterEvidence: finding.validation?.counterEvidence,
+      locations: locations.map(({ path, startLine }) => ({ path, startLine })),
+      ...(chains.length && { chains }),
+    };
+  });
 }
 
 async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
@@ -284,7 +309,7 @@ export async function appendLeadFindings(
 
   let standardInScope = standard;
   if (
-    leads.length &&
+    (leads.length || (options.forChainReview && standard.length)) &&
     (scan.mode !== "repository" || scan.scope?.excludePaths?.length)
   ) {
     // Compare only in-scope findings. Keep the full Standard draft for
@@ -358,5 +383,6 @@ export async function appendLeadFindings(
     };
   }
   helper.parseCanonicalScanDraft({ scanId, ...draft });
-  return writeDraft(options, expectedDraftDigest, draft);
+  if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
+  return [...standardInScope, ...additions];
 }

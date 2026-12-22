@@ -1,4 +1,16 @@
 import {
+  chmod,
+  cp,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import {
   basicUsage,
   legacyUsageRecord,
   appendRecord,
@@ -12,18 +24,6 @@ import { Database } from "bun:sqlite";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { hash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
-import {
-  chmod,
-  cp,
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -36,7 +36,7 @@ import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { saveScanKnowledge, scanInputIdentity } from "../src/scan-inputs.js";
-import { workflowDigest } from "../src/finding-workflow.js";
+import { scanRequestDigest, workflowDigest } from "../src/finding-workflow.js";
 import {
   OperationTelemetry,
   readOperationTelemetry,
@@ -58,6 +58,7 @@ type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
   overrun?: boolean;
+  batchOptions?: ScanOptions;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -73,6 +74,7 @@ type ResumeOptions = {
     config?: JsonObject;
     providerProfile?: JsonObject;
     requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+    scanRequestMaxCostUsd?: number;
   };
   resolvedDeep?: boolean;
   legacyKnowledge?: boolean;
@@ -127,6 +129,7 @@ async function interruptedScan({
   bulk = false,
   overrun = false,
   settings = {},
+  batchOptions,
   resolvedDeep = false,
   legacyKnowledge = false,
   beforeCheckpoint = false,
@@ -186,6 +189,17 @@ async function interruptedScan({
     },
     pluginVersion: "0.1.0",
     requiresScanPrompt: true,
+    ...(bulk && {
+      scanRequestDigest: scanRequestDigest(
+        { codexOverrides: {} },
+        {
+          mode,
+          outputDir: scanDir,
+          knowledgeBaseSnapshot: knowledge,
+          ...batchOptions,
+        },
+      ),
+    }),
     ...settings,
     ...(knowledgeSnapshot === undefined
       ? {}
@@ -349,6 +363,8 @@ async function finishDiscovery(f: Scan, keepFinding = false) {
   using db = new Database(
     join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
+  // The CLI can still be writing scan state when discovery finishes.
+  db.exec("PRAGMA busy_timeout = 5000");
   db.query(
     "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00+00:00' WHERE scan_id=?",
   ).run(f.scanId);
@@ -1063,40 +1079,6 @@ test("canceling Standard resume keeps the scan canceled", async () => {
   );
 });
 
-test.each(["completed", "failed"])(
-  "bulk recovery records warnings from a %s resumed scan",
-  async (status) => {
-    const f = await interruptedScan({ bulk: true });
-    const warning = "Could not update repository findings.";
-    const deps = dependencies({
-      environment: f.environment,
-      currentDirectory: f.root,
-      onTurn: (_repo, options) => {
-        options.onWarning?.(warning);
-        if (status === "failed") throw new Error("Resume failed");
-      },
-    });
-    const { code, error, output } = await f.resume({
-      ...deps,
-      runWorkbench: f.command,
-    });
-    expect(code, error).toBe(status === "completed" ? 0 : 2);
-    expect(error).toContain(warning);
-    const summary = JSON.parse(output);
-    const receipts = await readJsonLines(summary.resultsPath);
-    expect(receipts.at(-1)).toMatchObject({
-      attempt: 1,
-      status,
-      warnings: [warning],
-    });
-    expect(summary.warnings).toEqual(
-      status === "completed"
-        ? [{ repository: "repo", warnings: [warning] }]
-        : undefined,
-    );
-  },
-);
-
 test.each([
   [3, 2],
   [1, 1],
@@ -1120,16 +1102,25 @@ test.each([
       "--max-total-cost",
       "4",
     );
+    // The synthetic result is unregistered. The fresh attempt receives
+    // its own reservation after recovery verifies the saved result.
     expect(
       error.split("\n").filter((line) => line.includes("repo started")),
     ).toEqual([
       expect.stringContaining(`$${expected}.00 per repository attempt`),
+      expect.stringContaining("$2.00 per repository attempt"),
     ]);
     expect(error.match(/Model-based finding matching/g)).toHaveLength(1);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
         maxCostUsd: expected,
+        skipFindingMatching: true,
+        ownerSuggestions: false,
+      },
+      {
+        outputDir: join(f.root, "artifacts", "repo", "attempt-2"),
+        maxCostUsd: 2,
         skipFindingMatching: true,
         ownerSuggestions: false,
       },
@@ -1182,7 +1173,7 @@ test("Bedrock resume retains provider context for the account advisory", async (
   expect(error).toContain(disconnected);
 });
 test.each(["completed", "failed"] as const)(
-  "bulk recovery retains original correlation and unpriced usage after %s without a ledger",
+  "bulk recovery retains warnings, original correlation and unpriced usage after %s without a ledger",
   async (outcome) => {
     const f = await interruptedScan({
       bulk: true,
@@ -1203,33 +1194,50 @@ test.each(["completed", "failed"] as const)(
     await original.bindScan(f.scanId);
 
     let resumed = 0;
-    const { code, error, output } = await f.resume(
-      resumeDependencies(
-        f,
-        () =>
-          resumingCodex(f.threadId, async () => {
-            resumed++;
-            await appendRecord(
-              f.sessionPath,
-              legacyUsageRecord(basicUsage(10000, 2000)),
-            );
-            if (outcome === "failed")
-              throw new Error("Synthetic resumed failure");
-            await finishDiscovery(f);
-            return completed(f);
-          }),
-        {},
-        {
-          createOperationTelemetry: (options) =>
-            new OperationTelemetry(options),
-        },
-      ),
+    const deps = resumeDependencies(
+      f,
+      () =>
+        resumingCodex(f.threadId, async () => {
+          resumed++;
+          await appendRecord(
+            f.sessionPath,
+            legacyUsageRecord(basicUsage(10000, 2000)),
+          );
+          if (outcome === "failed")
+            throw new Error("Synthetic resumed failure");
+          await finishDiscovery(f);
+          return completed(f);
+        }),
+      {},
+      {
+        createOperationTelemetry: (options) => new OperationTelemetry(options),
+      },
     );
+    const warning = "Could not update repository findings.";
+    const { code, error, output } = await f.resume({
+      ...deps,
+      createSecurity(config) {
+        const client = deps.createSecurity(config);
+        const run = client.run.bind(client);
+        client.run = (repository, options) => {
+          options?.onWarning?.(warning);
+          return run(repository, options);
+        };
+        return client;
+      },
+    });
     expect(code, error).toBe(outcome === "completed" ? 0 : 2);
     expect(resumed).toBe(1);
     const result = JSON.parse(output);
     const receipts = await readJsonLines(result.resultsPath);
     expect(receipts).toHaveLength(1);
+    expect(error).toContain(warning);
+    expect(receipts[0]!["warnings"]).toContain(warning);
+    if (outcome === "completed")
+      expect(result.warnings).toMatchObject([
+        { repository: "repo", warnings: expect.arrayContaining([warning]) },
+      ]);
+    else expect(result.warnings).toBeUndefined();
     const { events } = await readOperationTelemetry(
       f.environment.CODEX_SECURITY_STATE_DIR,
     );
@@ -1912,7 +1920,13 @@ test("missing session logs leave the scan running without exposing the output di
   );
 });
 
-test.each(["failed", "missing-checkout", "missing-session", "standard"])(
+test.each([
+  "failed",
+  "missing-checkout",
+  "missing-session",
+  "standard",
+  "replaced-registration",
+])(
   "bulk recovery retries an unavailable %s scan without overwriting its attempt",
   async (scenario) => {
     const f = await interruptedScan({
@@ -1939,10 +1953,28 @@ test.each(["failed", "missing-checkout", "missing-session", "standard"])(
     });
     const { code, error, output } = await f.resume({
       ...deps,
-      runWorkbench: f.command,
+      runWorkbench: async (args, input) => {
+        const result = await f.command(args, input);
+        if (
+          scenario === "replaced-registration" &&
+          args[0] === "list-scans" &&
+          args.includes("--scan-root")
+        ) {
+          const scans = result["scans"] as JsonObject[];
+          expect(scans).toHaveLength(1);
+          return { ...result, scans: [{ ...scans[0], scanId: randomUUID() }] };
+        }
+        return result;
+      },
     });
     expect(code, error).toBe(0);
-    const checkout = join(f.root, "recovery-checkouts", "repo", "attempt-2");
+    const checkout = join(
+      f.root,
+      "recovery-checkouts",
+      "repo",
+      "attempt-2",
+      "repo",
+    );
     expect(attempts).toMatchObject([
       {
         repo: checkout,
@@ -1983,3 +2015,91 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
   expect(sealed.scan.producer.version).toBe(plugin.version);
   expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
 });
+
+test.each([false, true])(
+  "bulk recovery resumes a saved budgeted Deep session without an invocation cap (approved increases: %s)",
+  async (increaseLimit) => {
+    const budget = { maxCostUsd: 6, ownerSuggestions: false };
+    const f = await interruptedScan({
+      bulk: true,
+      batchOptions: { ...budget, skipFindingMatching: true },
+      settings: {
+        ...budget,
+        ...(increaseLimit && { scanRequestMaxCostUsd: 6 }),
+      },
+    });
+    {
+      using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
+      sessions.run(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER)",
+      );
+      sessions.run(
+        "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)",
+      );
+      sessions.run("INSERT INTO threads VALUES (?, ?, ?, ?)", [
+        f.threadId,
+        f.sessionPath,
+        f.scanDir,
+        Math.floor(Date.now() / 1000),
+      ]);
+    }
+    if (increaseLimit) {
+      for (const limit of [12, 18])
+        await f.scanCommand(
+          "set-scan-cost-limit",
+          "--max-cost-usd",
+          String(limit),
+        );
+      expect(await f.scanCommand("get-scan-recipe")).toMatchObject({
+        recipe: {
+          maxCostUsd: 18,
+          scanRequestMaxCostUsd: 6,
+          scanRequestDigest: f.recipe.scanRequestDigest,
+        },
+      });
+    }
+    let resumed = 0;
+    const { code, error, output } = await f.resume(
+      resumeTurn(f, async () => {
+        resumed++;
+        await appendRecord(f.sessionPath, {
+          ...legacyUsageRecord({
+            ...basicUsage(10000, 2000),
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            total_tokens: 12000,
+          }),
+          timestamp: new Date().toISOString(),
+        });
+        await finishDiscovery(f);
+        expect(
+          await f.scanCommand("read-scan-usage", "--thread-id", f.threadId),
+        ).toMatchObject({ coverage: "complete" });
+        return completed(f);
+      }),
+    );
+    expect(code, error).toBe(0);
+    expect(resumed).toBe(1);
+    const result = JSON.parse(output);
+    expect(result).toMatchObject({ completed: 1, failed: 0 });
+    const receipts = await readJsonLines(result.resultsPath);
+    expect(receipts).toHaveLength(2);
+    expect(receipts[1]).toMatchObject({
+      attempt: 1,
+      outputDir: f.scanDir,
+      status: "completed",
+      scanId: f.scanId,
+    });
+    expect(await readdir(join(f.root, "artifacts", "repo"))).toEqual([
+      "attempt-1",
+    ]);
+    const repeated = await f.resume(noLaunch(f));
+    expect(repeated.code, repeated.error).toBe(0);
+    expect(JSON.parse(repeated.output)).toMatchObject({
+      completed: 1,
+      failed: 0,
+    });
+    expect(await readJsonLines(result.resultsPath)).toEqual(receipts);
+  },
+);

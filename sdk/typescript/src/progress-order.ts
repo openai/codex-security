@@ -1,4 +1,4 @@
-import { type ScanProgress } from "./worker-progress.js";
+import type { ScanProgress } from "./worker-progress.js";
 
 // A position identifies the saved event. Multiple progress markers can
 // share that event, so its position alone does not order the markers.

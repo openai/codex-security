@@ -1,10 +1,12 @@
+import type { WorkflowSource } from "../finding-store.js";
+import { nodeErrorCode } from "../record.js";
 import type { JsonObject } from "../config.js";
 import { configuredCodexHome } from "../auth.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "../errors.js";
 import type { FindingSearchScope } from "../finding-retrieval.js";
-import { FindingWorkflow, workflowDigest } from "../finding-workflow.js";
+import { type FindingWorkflow, workflowDigest } from "../finding-workflow.js";
 import { CODEX_EXECUTABLE_VERSION } from "../version.js";
 import {
   codexSecurityCredentialHome,
@@ -37,7 +39,7 @@ export async function reviewSettingsDigest(
         try {
           return await readFile(join(home, "config.toml"), "utf8");
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+          if (nodeErrorCode(error) === "ENOENT") return null;
           throw error;
         }
       }),
@@ -53,19 +55,16 @@ export class CheckpointedReviewRunner {
   constructor(
     private readonly workflow: FindingWorkflow,
     private readonly runner: Pick<CodexReviewRunner, "run">,
-    private readonly source: JsonObject,
+    private readonly source: WorkflowSource,
     private readonly scope: FindingSearchScope,
     private readonly settingsDigest?: string,
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
   ) {}
 
   async assertSourceUnchanged(): Promise<void> {
-    const current = await this.workflow.sourceSnapshot(
-      this.source["repository"] as string,
-      {
-        privateStatePaths: (this.source["privateStatePaths"] ?? []) as string[],
-      },
-    );
+    const current = await this.workflow.sourceSnapshot(this.source.repository, {
+      privateStatePaths: this.source.privateStatePaths ?? [],
+    });
     if (workflowDigest(current) !== workflowDigest(this.source))
       throw new CodexSecurityError(
         "Source changed during deduplication. Restart the workflow to review the changed inputs.",

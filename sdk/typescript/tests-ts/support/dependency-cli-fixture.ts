@@ -38,8 +38,6 @@ export const answer: OnCodex = async (_args, output, _env, prompt) => {
   return 0;
 };
 
-export const enabled = { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" };
-
 export async function checkPackage(
   path: string,
   flags: string[],
@@ -64,7 +62,7 @@ export async function checkPackage(
     stderr.stream,
     dependencies({
       currentDirectory: path,
-      environment: { ...enabled, TERM: "dumb", ...options.environment },
+      environment: { TERM: "dumb", ...options.environment },
       onCodex: options.onCodex ?? answer,
     }),
   );

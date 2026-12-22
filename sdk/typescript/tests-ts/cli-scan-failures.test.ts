@@ -18,7 +18,11 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const message = "Synthetic execution failure: token=SYNTHETIC_SAVED_FAILURE";
 const scanError = { code: "SCAN_FAILED", message };
-const savedLaunch = () => ({ ...savedRecipe(), scanDir: "/tmp/saved-scan" });
+const savedLaunch = () => ({
+  ...savedRecipe(),
+  scanId: "saved",
+  scanDir: "/tmp/saved-scan",
+});
 
 async function failureOutput(
   args: string[],
@@ -158,7 +162,8 @@ async function registeredFailure(
     onTurn: (_repository, options) => options.onScanRegistered?.(scan),
     onRun: throwing(message),
   });
-  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  const selected = args.map((arg) => (arg === "saved" ? scan.scanId : arg));
+  const { stdout, stderr } = await expectCliExit(2, selected, deps);
   expect(stderr).toContain(message);
   expect(stderr).toContain(scan.scanId);
   if (invalid === "missing findings")
@@ -345,7 +350,7 @@ test.each([
   { verb: "rerun", ownerSuggestions: false },
   { verb: "rerun", ownerSuggestions: undefined },
 ])(
-  "restores saved owner suggestions (%j)",
+  "restores saved owner suggestions and disabled chaining (%j)",
   async ({ verb, ownerSuggestions }) => {
     const saved = savedLaunch();
     const observed: (boolean | undefined)[] = [];
@@ -354,10 +359,12 @@ test.each([
         ...saved,
         recipe: {
           ...saved.recipe,
+          chaining: false,
           ...(ownerSuggestions === undefined ? {} : { ownerSuggestions }),
         },
       }),
       onTurn: (_repository, options) => {
+        expect(options.chaining).toBe(false);
         observed.push(options.ownerSuggestions);
       },
     });

@@ -5,7 +5,7 @@ import {
   checkReportSchema,
   findingAssessmentSchema,
   firstPartyReportSchema,
-} from "../src/exploitability/report/schema.js";
+} from "../src/validation/report/schema.js";
 
 test("first-party verdict requirements agree across model answers and published reports", () => {
   const ajv = new Ajv2020({ strict: false, validateFormats: false });

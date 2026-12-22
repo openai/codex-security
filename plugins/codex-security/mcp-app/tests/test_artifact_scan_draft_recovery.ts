@@ -46,6 +46,43 @@ const findingFor = (candidateId: string) =>
     provenance: { source: "local_plugin", candidateId },
   });
 
+test("recover severity change conditions from a frozen legacy worker checkpoint", async (t) => {
+  const f = await fixture(t, "worker");
+  const row = findingFor("legacy");
+  const replay = async (changeConditions: unknown, legacy = true) => {
+    const value = {
+      scanId,
+      complete: false,
+      findings: [{ ...row, severity: { ...row.severity, changeConditions } }],
+      [legacy ? "coverage" : "reviewState"]: {
+        surfaces: [],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    };
+    const contents = JSON.stringify(value);
+    const name = hash("sha256", contents) + ".json";
+    const warnings: string[] = [];
+    const { input } = await draftApi.recoverSavedDraft(f.context, warnings, {
+      checkpoints: [{ modifiedMs: 100, name, contents, value }],
+    });
+    assert.ok(
+      warnings.includes(
+        "Recovered finding 1: normalized severity change conditions.",
+      ),
+    );
+    assert.equal(JSON.stringify(value), contents);
+    return input.findings[0].severity.changeConditions;
+  };
+  const conditions = ["  Raise if exposed.", "Lower if isolated. "];
+  assert.equal(
+    await replay(conditions),
+    "Raise if exposed. Lower if isolated.",
+  );
+  await assert.rejects(replay(["Raise if exposed.", null]), /changeConditions/);
+  await assert.rejects(replay(conditions, false), /changeConditions/);
+});
+
 test("standard rejects candidate substitutions before saving and replays old task IDs once", async (t) => {
   const f = await fixture(t, "standard");
   const old = await fixture(t, "standard");
@@ -626,6 +663,31 @@ test("standard: malformed deferred identity cannot poison subsequent writes", as
   assert.equal(saved.findings[0].identity.anchor, "review");
 });
 
+test("summary-only recovery requires an exclusion list and retains each pattern", async (t) => {
+  const f = await fixture(t, "standard");
+  await writeJson(f.findingsPath, { scanId, findings: [] });
+  const recover = async (excludedPaths: unknown) => {
+    await writeJson(path.join(f.root, "scan-manifest.json"), {
+      scan: { id: scanId, review: { excludedPaths } },
+    });
+    return draftApi.recoverSavedDraft(f.context, []);
+  };
+  for (const paths of [[], ["vendor/", "docs/**"]]) {
+    const { canonical } = await recover(paths);
+    assert.deepEqual(canonical.reviewState, {
+      surfaces: [],
+      deferred: [],
+      explicitExclusions: paths.map((pattern) => ({
+        pattern,
+        reason: "Excluded from review",
+      })),
+    });
+  }
+  await assert.rejects(recover(undefined), /missing excludedPaths/);
+  for (const invalid of [null, "vendor/", [42]])
+    await assert.rejects(recover(invalid), /Invalid inline review/);
+});
+
 test("standard: parent checkpoint updates retain semantic scope metadata", async (t) => {
   const f = await fixture(t, "standard");
   await f.write({ ...f.draft(), scope: { summary: "Archive handling" } });
@@ -744,7 +806,7 @@ test("title, candidate and sibling metadata generate stable valid semantic ident
       saved.findings.map((row: FixtureFinding) => row.identity),
       [
         { anchor: "resume-review" },
-        { anchor: "finding-2" },
+        { anchor: "finding-b16cf917405dd423" },
         { anchor: "source-id", instance: "9valid._/instance" },
         { anchor: "fallback", instance: "finding-4" },
       ],
@@ -2411,6 +2473,35 @@ for (const [what, surfaces, deferred, expected] of [
     assert.deepEqual(checkpoint.reviewState.surfaces, expected);
   });
 }
+
+test("Standard file declarations reach the workbench only in the submitted checkpoint", async (t) => {
+  const scan = await fixture(t, "standard");
+  await scan.checkpoint(scan.draft({ reviewedFiles: ["previous.py"] }));
+  const paths = ["-source.py", "src/auth check.py"];
+  for (const reviewedFiles of [paths, undefined]) {
+    const input = scan.draft(
+      reviewedFiles === undefined ? {} : { reviewedFiles },
+    );
+    await recordCodexSecurityScanDraftViaWorkbench(
+      scan.context,
+      input,
+      async (args: string[]) => {
+        const staged = await readJson(args[args.indexOf("--draft-path") + 1]);
+        const submitted = await readJson(
+          args[args.indexOf("--checkpoint-path") + 1],
+        );
+        assert.deepEqual(submitted.reviewState.reviewedFiles, reviewedFiles);
+        assert.equal(Object.hasOwn(staged.reviewState, "reviewedFiles"), false);
+        return {};
+      },
+    );
+  }
+  assert.equal(
+    draftApi.scanDraftInputSchema.safeParse(scan.draft({ reviewedFiles: [1] }))
+      .success,
+    false,
+  );
+});
 
 test("finding scope distinguishes exact files, directories, excluded branches and frozen diffs", () => {
   const file = {

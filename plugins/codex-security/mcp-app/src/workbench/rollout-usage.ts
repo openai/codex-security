@@ -169,13 +169,22 @@ export async function readRolloutUsage(
       return;
     }
     const turn = payload.turn_id ?? undefined;
-    if (pastEnd(time, turn) || responseIds.has(id)) return;
+    if (pastEnd(time, turn)) return;
+    if (responseIds.has(id)) {
+      if (typeof turn === "string" && turn === current)
+        legacy.replayReceipt(usage);
+      return;
+    }
     const responses = (receipts ??= emptyTokens());
     if (current == null) {
       current = turn;
       if (typeof turn === "string") open.add(turn);
     }
     responseIds.add(id);
+    legacy.receipt(
+      usage,
+      time < startedAt && isRecord(payload.usage) ? payload.usage : undefined,
+    );
     addTokens(observed, usage);
     const turnUsage = usageCounts(payload.turn_token_usage);
     measure(turn, time);
@@ -308,6 +317,7 @@ export async function readRolloutUsage(
       )
         break;
     } else if (type === "compacted") {
+      legacy.compacted();
       const time = timestamp(event.timestamp);
       if (
         time !== undefined &&

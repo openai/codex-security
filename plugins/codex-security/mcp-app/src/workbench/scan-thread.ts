@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { databaseDecoder } from "./database";
@@ -14,12 +15,24 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-export function resolveScanId(database: DatabaseSync, requested: string) {
-  const id = scanUuid(requested, "lookup");
-  if (id) return id;
+function prefixLength(requested: string) {
   const length = Array.from(requested).length;
   if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
+  return length;
+}
+
+// Opening a missing profile would initialize it even when the scan lookup fails.
+export function requireScanHistory(path: string, requested: string) {
+  if (lstatSync(path, { throwIfNoEntry: false })) return;
+  prefixLength(requested);
+  throw new Error("Codex Security scan not found.");
+}
+
+export function resolveScanId(database: DatabaseSync, requested: string) {
+  const id = scanUuid(requested, "lookup");
+  if (id) return id;
+  const length = prefixLength(requested);
   const matches = database
     .prepare(
       "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",

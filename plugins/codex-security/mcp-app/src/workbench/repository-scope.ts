@@ -11,6 +11,7 @@ import {
   filesystemId,
   gitGeneration,
   repositoryTools,
+  sameDevice,
 } from "./git-generation";
 import { macAliases, macOwner } from "./mac-history";
 import {
@@ -301,6 +302,24 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   };
 }
 
+/** Inspect a checkout with the complete volume serials in its saved history. */
+export function liveGeneration(
+  database: DatabaseSync,
+  path: string,
+  { git, stat }: { git: string; stat: string | undefined },
+) {
+  let serials: (bigint | string)[] = [];
+  if (process.platform === "win32") {
+    // Serials above SQLite's integer range are text, which sorts after integers.
+    const rows = database.prepare(
+      "SELECT DISTINCT target_device AS serial FROM scans WHERE target_device>0xffffffff",
+    );
+    rows.setReadBigInts(true);
+    serials = rows.all().map((row) => row.serial as bigint | string);
+  }
+  return gitGeneration(path, git, stat, true, serials);
+}
+
 // A target's current checkout and historical rows must agree. Missing owner
 // pairs are possible on early scans. Partial pairs are always invalid.
 export function repositoryOwner(
@@ -352,7 +371,7 @@ export function repositoryOwner(
       purpose === "local-only" &&
       (row.target_id !== targetId ||
         row.target_revision !== "unversioned" ||
-        row.target_device !== device ||
+        !sameDevice(row.target_device, device) ||
         row.target_inode !== inode)
     )
       return;
@@ -373,7 +392,7 @@ export function repositoryOwner(
     // generation also allows a component directory to be recreated.
     if (
       row.target_inode !== inode ||
-      (process.platform !== "linux" && row.target_device !== device)
+      (process.platform !== "linux" && !sameDevice(row.target_device, device))
     )
       mismatch = true;
   }
@@ -532,7 +551,7 @@ export function repositoryScopeReader(
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
       }
       const inspect = (selected: string) =>
-        gitGeneration(selected, tools.git, tools.stat);
+        liveGeneration(database, selected, tools);
       let live = inspect(target?.path ?? path);
       if (!live) return;
       // A component with its own history, even in a sibling worktree, wins

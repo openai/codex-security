@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   mkdirSync,
@@ -141,6 +142,7 @@ test("retain the pinned notice and attribute the new ripgrep sources", async (t)
     ["0.175.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
     ["0.177.4-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
     ["0.178.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
+    ["0.179.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"],
   ] as const) {
     const legacy = version === "0.164.0-linux-x64";
     const { records, licenses } = await stage(t, version, "1.0.10", legacy);
@@ -255,4 +257,45 @@ test("require the direct pinned dependency for legacy tokenizers", () => {
   manifests.delete(SCANNER + "/node_modules/js-tiktoken");
   manifests.delete("node_modules/js-tiktoken");
   assert.throws(() => inventoryTokenizer(manifests));
+});
+
+test("release SBOM matches an exact image ID in documentDescribes", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sbom-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const image = { SPDXID: "SPDXRef-image", name: "image", custom: true };
+  writeFileSync(
+    join(dir, "inventory"),
+    JSON.stringify({
+      image_manifest: image.name,
+      installed_npm: [],
+      bundled_native: [],
+    }),
+  );
+  function enrich(documentDescribes: unknown) {
+    writeFileSync(
+      join(dir, "input"),
+      JSON.stringify({
+        documentDescribes,
+        packages: [image, { SPDXID: "SPDXRef-apk", name: "codex-security" }],
+        creationInfo: { creators: [] },
+        relationships: [],
+      }),
+    );
+    execFileSync(
+      process.execPath,
+      [
+        join(import.meta.dirname, "../release-sbom.mts"),
+        "input",
+        "inventory",
+        "output",
+      ],
+      { cwd: dir, stdio: "pipe" },
+    );
+  }
+  assert.throws(() => enrich("SPDXRef-image-other"), /documentDescribes/);
+  enrich([image.SPDXID]);
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(dir, "output"), "utf8")).packages[0],
+    image,
+  );
 });

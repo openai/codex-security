@@ -1,7 +1,7 @@
-import { workbenchArgs } from "./workbench-arguments.js";
+import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
@@ -56,13 +56,17 @@ export async function resolveWorkflowScan(
   return { scanId: workflow["scanId"], scanDir: workflow["scanDir"] };
 }
 
+type LatestScope = "repository" | "worktree";
+
 export async function latestCompletedScanId(
   dependencies: SavedScanDependencies,
+  scope: LatestScope,
   missingMessage = "No completed saved scan was found for this repository.",
 ): Promise<string> {
   const { scans } = await dependencies.runWorkbench(
     workbenchArgs("list-scans", {
       repository: resolve(dependencies.currentDirectory()),
+      preferWorktree: scope === "worktree",
       status: "complete",
       limit: 1,
     }),
@@ -70,14 +74,42 @@ export async function latestCompletedScanId(
   const latest = Array.isArray(scans) ? scans[0] : undefined;
   if (!isJsonObject(latest) || typeof latest["scanId"] !== "string")
     throw new CodexSecurityError(missingMessage);
+  if (scope === "worktree" && latest["inCurrentWorktree"] !== true)
+    throw new CodexSecurityError(
+      `No completed scan in this worktree. To use the saved checkout, pass --scan ${latest["scanId"]}.`,
+    );
   return latest["scanId"];
+}
+
+// Only user selectors may be prefixes. IDs returned by a previous lookup are exact.
+export function requireSelectedScan(
+  requested: string,
+  returned: string,
+  allowLookup: boolean,
+) {
+  if (requested && requested === returned) return;
+  if (allowLookup) {
+    const uuid = scanUuid(requested, "lookup");
+    if (
+      uuid
+        ? returned === uuid
+        : [...requested].length >= 8 &&
+          returned.startsWith(requested.toLowerCase())
+    )
+      return;
+  }
+  throw new CodexSecurityError(
+    "The workbench returned a different scan than requested.",
+  );
 }
 
 export async function resolveCompletedScan(
   scanId: string,
   dependencies: SavedScanDependencies,
+  scope: LatestScope = "repository",
 ): Promise<SavedScan> {
-  if (scanId === "latest") scanId = await latestCompletedScanId(dependencies);
+  const lookup = scanId !== "latest";
+  if (!lookup) scanId = await latestCompletedScanId(dependencies, scope);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId }),
   );
@@ -85,6 +117,7 @@ export async function resolveCompletedScan(
   if (!isJsonObject(scan) || typeof scan["scanId"] !== "string") {
     throw new CodexSecurityError(`Could not read saved scan ${scanId}.`);
   }
+  requireSelectedScan(scanId, scan["scanId"], lookup);
   scanId = scan["scanId"];
   const progress = scan["progress"];
   if (!isJsonObject(progress) || progress["status"] !== "complete") {
@@ -103,4 +136,26 @@ export async function resolveCompletedScan(
     );
   }
   return { ...scan, scanId, scanDir };
+}
+
+export function requireResumeContext(
+  saved: JsonObject,
+  requested: string,
+  directory?: string,
+) {
+  const { scanId, scanDir } = saved;
+  if (
+    typeof scanId !== "string" ||
+    typeof scanDir !== "string" ||
+    !isAbsolute(scanDir)
+  )
+    throw new CodexSecurityError(
+      "The workbench returned invalid scan resume context.",
+    );
+  requireSelectedScan(requested, scanId, directory === undefined);
+  if (directory !== undefined && resolve(scanDir) !== directory)
+    throw new CodexSecurityError(
+      "The workbench returned a different scan directory than requested.",
+    );
+  return { scanId, scanDir };
 }
