@@ -247,7 +247,11 @@ import {
   scanMetadataSchema,
   type ScanMetadata,
 } from "./workflow-receipts.js";
-import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
+import {
+  FindingWorkflow,
+  workflowDigest,
+  scanRequestDigest,
+} from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
@@ -965,29 +969,12 @@ export class CodexSecurity {
         leadsSha256: local.leads.recipe.leadsSha256,
         dependencySources: local.leads.preview.dependencySources,
       }),
-      target: options.target ?? "repository",
-      mode: options.mode ?? DEFAULT_SCAN_MODE,
-      workflowId: undefined,
-      severityRubric: undefined,
-      rubricPath: undefined,
-      signal: undefined,
-      auth: undefined,
-      archiveExisting: undefined,
     };
-    const { pythonPath, ...config } = this.config;
-    // Existing immutable bindings still require the exact original request.
-    const previous =
-      pythonPath === undefined
-        ? undefined
-        : (await workflow.get())?.scanRequestDigest;
-    const state = await workflow.bind({
-      repositoryPath: local.repository,
-      scanRequestDigest:
-        previous &&
-        previous === workflowDigest({ config: this.config, options: request })
-          ? previous
-          : workflowDigest({ config, options: request }),
-    });
+    const state = await workflow.bindScan(
+      local.repository,
+      this.config,
+      request,
+    );
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
     await this.#operationTelemetry?.activatePersistence(toolRoots);
     if (state.scanId && state.scanDir) {
@@ -2970,6 +2957,8 @@ export class CodexSecurity {
       checkOpen();
       const recipe = {
         ...scanRecipe(expectation, options, scanKnowledge),
+        scanRequestDigest: scanRequestDigest(this.config, options, repo),
+        scanRequestMaxCostUsd: options.maxCostUsd,
         config: recipeConfig,
         ...(deepScanConfiguration && {
           deepScan: deepScanConfiguration.settings,
