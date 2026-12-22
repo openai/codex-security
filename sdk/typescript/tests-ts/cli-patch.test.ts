@@ -2059,8 +2059,23 @@ describe("scan and patch workflow", () => {
     );
   });
 
+  function expectUncommittedPatch(
+    git: ReturnType<typeof repositoryGit>,
+    parent: string,
+    stderr: string,
+  ) {
+    expect(git("branch", "--show-current")).toBe("main");
+    expect(git("rev-parse", "HEAD")).toBe(parent);
+    expect(git("diff", "--name-only")).toBe("src/finding-1.ts");
+    expect(git("config", "--local", "--list")).not.toContain(
+      `branch.${branch}.`,
+    );
+    expect(stderr).not.toContain("--resume-pr");
+  }
+
   test("leaves edits for review when no origin was selected", async () => {
     const f = await publicationFixtures(initialPatchFiles);
+    const parent = f.git("rev-parse", "HEAD");
     f.git("remote", "remove", "origin");
     const result = await runWorkflow([...savedPatch, "--create-pr"], {
       ...f,
@@ -2068,8 +2083,7 @@ describe("scan and patch workflow", () => {
     });
     expect(result.exitCode, result.stderr).toBe(2);
     expect(result.stderr).toContain("requires an origin remote");
-    expect(f.git("branch", "--show-current")).toBe("main");
-    expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
+    expectUncommittedPatch(f.git, parent, result.stderr);
   });
 
   test.each([
@@ -2108,9 +2122,10 @@ describe("scan and patch workflow", () => {
     ["other.example.test:8443", undefined],
     ["forge.example.test:9443", "team/project"],
   ] as const)(
-    "stops before lookup or push when only the push URL selects %s",
+    "stops before committing when only the push URL selects %s",
     async (host, override) => {
       const f = await publicationFixtures(initialPatchFiles);
+      const parent = f.git("rev-parse", "HEAD");
       f.git(
         "remote",
         "set-url",
@@ -2142,11 +2157,13 @@ describe("scan and patch workflow", () => {
       expect(contacts).toEqual([]);
       expect(outcome.exitCode).toBe(2);
       expect(outcome.stderr).toContain("GitHub API host");
+      expectUncommittedPatch(f.git, parent, outcome.stderr);
     },
   );
 
-  test("refuses multiple push URLs before contacting the provider", async () => {
+  test("refuses multiple push URLs before committing or contacting the provider", async () => {
     const f = await publicationFixtures(initialPatchFiles);
+    const parent = f.git("rev-parse", "HEAD");
     f.git("remote", "set-url", "--push", "origin", f.remote);
     f.git(
       "remote",
@@ -2166,6 +2183,7 @@ describe("scan and patch workflow", () => {
     });
     expect(outcome.exitCode).toBe(2);
     expect(outcome.stderr).toContain("single push URL");
+    expectUncommittedPatch(f.git, parent, outcome.stderr);
   });
 
   test("rechecks the patch destination after provider lookup and on resume", async () => {
@@ -2393,6 +2411,7 @@ describe("scan and patch workflow", () => {
           : { verification: "Focused checks pass." }),
       };
       const fixtures = await publicationFixtures(initialPatchFiles);
+      if (status === "no_change") fixtures.git("remote", "remove", "origin");
       let commandStarted = false;
       const outcome = await runWorkflow([...args, "--create-pr", "--json"], {
         ...fixtures,

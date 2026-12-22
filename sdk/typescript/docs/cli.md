@@ -4186,7 +4186,9 @@ Before patching, the CLI records the selected Git checkout for assessment and
 publication. For `--create-pr`, it also records the effective `origin` fetch URL,
 the push URL, and the GitHub or GitLab host and repository overrides. If those
 selections change, the CLI stops and leaves local edits available for review.
-Keep the selected directory in place until the command finishes.
+Keep the selected directory in place until the command finishes. If the CLI
+cannot resolve the publication destination, it leaves the edits on the current
+branch without creating a commit or a retry receipt.
 
 After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
