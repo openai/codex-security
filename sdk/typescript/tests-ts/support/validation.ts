@@ -17,15 +17,8 @@ import { createApiTestFixtures } from "./temporary-directories.js";
 import { FindingWorkflow } from "../../src/finding-workflow.js";
 
 export function createValidationFixtures() {
-  const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-  async function repositoryDirectories() {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    await mkdir(repository);
-    return { root, repository };
-  }
-
+  const { cleanup, temporaryDirectory, repositoryDirectories } =
+    createApiTestFixtures();
   const actualLstat = fsPromises.lstat;
   let systemConfig: string | undefined;
   let guidanceLookup: ReturnType<typeof spyOn<typeof fsPromises, "lstat">>;

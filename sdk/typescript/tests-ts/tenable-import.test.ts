@@ -1,6 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import { main } from "../src/cli.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   createPublicationFixture,
   options,
@@ -227,8 +226,8 @@ test("Cloud excludes oversized Tenable fields and IDs while retaining eligible f
 
 test("the CLI publishes a Tenable finding with its literal ID, source and evidence", async () => {
   const cloud = await destination();
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
+  await expectCliExit(
+    0,
     [
       ...cloud.commandFor("tenable"),
       `--source-repository-url=${repositoryUrl}`,
@@ -236,7 +235,6 @@ test("the CLI publishes a Tenable finding with its literal ID, source and eviden
     ],
     cloud.cliDeps,
   );
-  expect(code, cli.stderr.text()).toBe(0);
   expect(cloud.reports.get(row.finding_id)).toMatchObject({
     source: { provider: "tenable", source_key: options.sourceKey },
     source_finding_id: "00017",

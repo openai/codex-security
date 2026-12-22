@@ -714,14 +714,19 @@ describe("scan and patch workflow", () => {
     expect(status).toBe(130);
   });
 
-  test.each([130, 143])("interrupt %i stops publication", async (status) => {
-    for (const [command, failSnapshot] of [
-      [savedPatch, false],
-      [savedPatch, true],
-      [[...savedPatch, "--full-output"], false],
-      [["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"], true],
-      [["scan", "--patch", "--json"], false],
-    ] as const) {
+  test.each([
+    [130, savedPatch, false],
+    [143, savedPatch, true],
+    [143, [...savedPatch, "--full-output"], false],
+    [
+      130,
+      ["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"],
+      true,
+    ],
+    [143, ["scan", "--patch", "--json"], false],
+  ] as const)(
+    "interrupt %i stops publication for %p (snapshot failure: %p)",
+    async (status, command, failSnapshot) => {
       const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
       const args = [...command, "--create-pr"];
@@ -761,8 +766,8 @@ describe("scan and patch workflow", () => {
         expect(outcome.stderr).toContain("2 files changed");
       }
       expect(f.git("ls-remote", "origin")).toBe("");
-    }
-  });
+    },
+  );
 
   test.each([
     [0, false, 0],
@@ -1029,6 +1034,7 @@ describe("scan and patch workflow", () => {
         applied: true,
         error: { code: "PATCH_FAILED" },
       });
+      expect(fixtures.git("ls-remote", "origin")).toBe("");
       expect(fixtures.git("branch", "--show-current")).toBe("main");
     },
   );
@@ -3148,16 +3154,8 @@ describe("supplied patch integrity", () => {
       const fixture = await publicationFixtures(initialPatchFiles);
       const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
         currentDirectory: fixture.currentDirectory,
-        onCodex: withAssessment(
-          async () => {
-            await writeFile(
-              join(fixture.currentDirectory, "src", "finding-1.ts"),
-              "fixed",
-            );
-            return 0;
-          },
-          (patch) =>
-            patchRiskAssessment(summary, receipt({ ...patch, [field]: value })),
+        onCodex: withAssessment(fixture.onCodex, (patch) =>
+          patchRiskAssessment(summary, receipt({ ...patch, [field]: value })),
         ),
         onRepositoryCommand: runGitRepositoryCommand,
       });
@@ -3176,17 +3174,11 @@ test.each([
   { flags: ["--format", "yaml", "--filter-output", "filesChanged"] },
   { flags: ["--full-output"] },
 ])("formats the patch report once for %p", async ({ flags }) => {
-  const { currentDirectory } = await publicationFixtures({
-    "app.ts": "unsafe",
-  });
   const marker = "Synthetic report text";
   const outcome = await runWorkflow(
     ["patch", "text:Synthetic issue", ...flags],
     {
-      currentDirectory,
-      onRepositoryCommand: runGitRepositoryCommand,
-      onCodex: async (_args, output) => {
-        await writeFile(join(currentDirectory, "app.ts"), "fixed");
+      onCodex: (_args, output) => {
         output!.stdout.write(`${marker}\u001b`);
         return 0;
       },

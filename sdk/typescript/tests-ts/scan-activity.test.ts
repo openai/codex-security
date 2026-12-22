@@ -2,7 +2,6 @@ import { describe, expect, mock, test } from "bun:test";
 import { shellEnvironmentReference } from "../src/codex-prompt.js";
 import {
   scanActivitiesFromEvent,
-  scanActivityFromEvent,
   scanActivityFromSessionEvent,
 } from "../src/scan-activity.js";
 
@@ -14,13 +13,14 @@ function live(
   item: Payload,
   repository = repo,
   type = "item.started",
-  verify?: Parameters<typeof scanActivityFromEvent>[2],
+  verify?: Parameters<typeof scanActivitiesFromEvent>[2],
 ) {
-  return scanActivityFromEvent(
+  const [activity] = scanActivitiesFromEvent(
     { type, item: { id: "live", ...item } },
     repository,
     verify,
   );
+  return activity ?? null;
 }
 
 function command(cmd: string, shell?: string, repository = repo) {
@@ -347,16 +347,16 @@ describe("scan activity", () => {
         'cat "/code/scan project/src/a b.ts" "$CODEX_SECURITY_REPOSITORY/src/a b.ts"',
       paths: ["src/a  b.ts", "src/a\u00a0b.ts"],
     };
-    expect(
-      command("/bin/zsh -lc '" + script + "'", undefined, repository),
-    ).toMatchObject(expected);
-    expect(
-      call(
-        "exec_command",
-        { cmd: "/usr/bin/sh -c '" + script + "'" },
-        repository,
-      ),
-    ).toMatchObject(expected);
+    for (const launcher of [
+      "/bin/zsh -lc",
+      "/usr/bin/sh -c",
+      "/opt/homebrew/bin/zsh -lc",
+      "/nix/store/abc-bash-5.3/bin/bash -lc",
+    ]) {
+      const cmd = `${launcher} '${script}'`;
+      expect(command(cmd, undefined, repository)).toMatchObject(expected);
+      expect(call("exec_command", { cmd }, repository)).toMatchObject(expected);
+    }
   });
 
   test("extracts operands from partially quoted launcher output", () => {
@@ -402,6 +402,7 @@ describe("scan activity", () => {
       "/bin/zsh -lc unquoted-script",
       "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
+      "/opt/bin/notbash -lc 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
       "pwsh -f example.ps1 -c 'argument'",
