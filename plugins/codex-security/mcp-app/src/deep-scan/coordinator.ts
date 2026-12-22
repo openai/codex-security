@@ -454,8 +454,17 @@ export class DeepScanCoordinator {
           } catch (error) {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
+          // A heartbeat may have begun observing a successor during get().
+          await this.ownershipCheck;
         } while (persistence !== this.cancellationPersistence?.promise);
-        if (unconfirmedPause && current) await this.lostOwnership(current);
+        // The owner can resume from progress before the pause reply arrives.
+        if (
+          current &&
+          !this.canceled &&
+          ((unconfirmedPause && this.state.status === "running") ||
+            this.state.resumeAvailable)
+        )
+          await this.followOwner(current);
         const stopped =
           current?.status === "failed" || current?.status === "canceled";
         if (current && stopped) {
@@ -653,19 +662,24 @@ export class DeepScanCoordinator {
       return this.externallyFailed;
     }
     if (this.externallyFailed || this.terminal) return this.externallyFailed;
-    const replacementConfirmed =
-      current.status === "running" &&
+    return this.followOwner(current);
+  }
+
+  private async followOwner(current: DeepScanRunState) {
+    const newer =
       current.coordinatorGeneration !== undefined &&
       this.state.coordinatorGeneration !== undefined &&
       current.coordinatorGeneration > this.state.coordinatorGeneration;
-    if (current.status === "running" && !replacementConfirmed) return false;
+    if (!newer && current.status === "running") return false;
+    if (!newer && this.state.resumeAvailable && current.resumeAvailable)
+      return true;
 
     this.externallyFailed = true;
     this.state = current;
     clearTimeout(this.heartbeatTimeout);
     this.heartbeatTimeout = undefined;
     this.abortController.abort("deep_scan_coordinator_lease_lost");
-    if (replacementConfirmed && this.options.observeReplacement) {
+    if (current.status === "running" && this.options.observeReplacement) {
       try {
         this.state = await this.options.observeReplacement(
           current,

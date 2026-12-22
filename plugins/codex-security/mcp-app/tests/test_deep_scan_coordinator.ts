@@ -1748,6 +1748,39 @@ for (const mode of [
     }
   });
 
+for (const reader of ["cleanup", "heartbeat"])
+  test(`a delayed quota reply follows the resumed owner (${reader})`, async () => {
+    const observed = Promise.withResolvers<void>();
+    const { fixture, store } = await coordinatorFixture();
+    const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+    store.fail = async () => {
+      store.run.coordinatorGeneration = 3;
+      if (reader === "heartbeat") {
+        const get = store.get.bind(store);
+        store.get = async (...args) => {
+          store.get = get;
+          await observed.promise;
+          return get(...args);
+        };
+      }
+      return { ...run, status: "interrupted", resumeAvailable: true };
+    };
+    const terminal = await runCoordinator(fixture, store, new FakeExecutor(), {
+      run,
+      threadId: "owner",
+      heartbeatIntervalMs: reader === "heartbeat" ? 10 : 60000,
+      onStopped: async () => assert.fail("must not seal another generation"),
+      observeReplacement: async (next) => {
+        observed.resolve();
+        await new Promise((resolve) => setImmediate(resolve));
+        return { ...next, status: "succeeded" };
+      },
+    });
+    assert.equal(terminal?.status, "succeeded");
+    assert.equal(terminal.coordinatorGeneration, 3);
+    assert.equal(terminal.resumeAvailable, undefined);
+  });
+
 for (const confirmation of ["none", "retry", "cleanup"]) {
   test(`a pause retry must confirm the durable state (${confirmation})`, async () => {
     const { fixture, store } = await coordinatorFixture();
