@@ -570,6 +570,24 @@ test("rediscovery after a reviewed fix reopens only the selected target and reta
   }
 });
 
+test("feedback includes linked aliases but only the requested target's unbound scans", async (t) => {
+  const { db } = await history(t, true);
+  const bind = db.prepare(
+    "UPDATE scans SET repository_generation=? WHERE id=?",
+  );
+  bind.run("current", ids[1]);
+  bind.run("alias", ids[2]);
+  db.exec(`INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+    SELECT id,'closed','false_positive','Reviewed',created_at FROM finding_occurrences`);
+  const read = () =>
+    reviewedFeedback(db, "current", ids[1], "target0", new Set(["alias"]))
+      .falsePositives.map((row: { findingId: string }) => row.findingId)
+      .sort();
+  assert.deepEqual(read(), ["finding-0", "finding-2"]);
+  bind.run(null, ids[2]);
+  assert.deepEqual(read(), ["finding-0"]);
+});
+
 test("only explained prior false positives become feedback, with later decisions taking precedence", async (t) => {
   const { db, path, occurrence } = await history(t, true);
   const read = () => scanFeedback(path, ids[1]);

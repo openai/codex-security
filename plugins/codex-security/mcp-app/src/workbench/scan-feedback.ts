@@ -77,7 +77,7 @@ export function reviewedFeedback(
   targetId: string,
   aliases?: Set<string>,
 ) {
-  const scope = scanFilter(generation, targetId, aliases);
+  const scope = { ...scanFilter(generation, targetId, aliases), targetId };
   const { root, groups, times } = findingGroups(database, scope);
   if (
     ![...groups.values()].some(
