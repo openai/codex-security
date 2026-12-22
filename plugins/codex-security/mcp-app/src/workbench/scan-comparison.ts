@@ -32,7 +32,8 @@ import {
 } from "./comparison-save";
 import {
   databaseDecoder,
-  withHistoryOrEmpty,
+  type DatabaseOptions,
+  historyLookup,
   withWorkbenchDatabase,
   requireSupportedHistory,
 } from "./database";
@@ -57,20 +58,10 @@ export const saveComparisonRequest = z.strictObject({
 
 async function withHistory<T>(
   path: string,
+  options: DatabaseOptions,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  return withWorkbenchDatabase(path, { deferred: true }, (db) => {
-    requireSupportedHistory(db);
-    return action(db);
-  });
-}
-
-// Comparison lookups may repair existing details but need no new profile.
-async function readSavedHistory<T>(
-  path: string,
-  action: (db: DatabaseSync) => Promise<T>,
-) {
-  return withHistoryOrEmpty(path, (db) => {
+  return withWorkbenchDatabase(path, options, (db) => {
     requireSupportedHistory(db);
     return action(db);
   });
@@ -137,7 +128,7 @@ function comparisonState(
 }
 
 export async function compareScans(path: string, request: CompareRequest) {
-  return readSavedHistory(path, async (db) => {
+  return withHistory(path, historyLookup, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after, repositoryMatcher(db));
@@ -206,7 +197,7 @@ export async function saveScanComparison(
   path: string,
   request: z.infer<typeof saveComparisonRequest>,
 ) {
-  return withHistory(path, async (db) => {
+  return withHistory(path, { deferred: true }, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,
       request.matchesJson,
@@ -263,7 +254,7 @@ export async function listUnmatchedScanPairs(
 ) {
   if (resolve(request.repository) !== request.repository)
     throw new Error("Expected a canonical absolute repository path.");
-  return readSavedHistory(path, async (db) => {
+  return withHistory(path, historyLookup, async (db) => {
     const repository = resolvedPathText(request.repository, false);
     const decoder = databaseDecoder(db);
     const select = () => {
