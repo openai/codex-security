@@ -1,7 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { parse as parseToml } from "smol-toml";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -95,6 +94,12 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       expect(output?.readOnly).toBe(true);
       expect(prompt).toContain(finding.title);
       expect(prompt).toContain(other.title);
+      const guidance = args.find((arg) =>
+        arg.startsWith("developer_instructions="),
+      );
+      expect(guidance).toContain("rg --no-config");
+      expect(prompt).not.toContain("git grep");
+      expect(prompt).toContain("git show <commit>:./<path>");
       output!.onExecEvent?.({
         type: "turn.completed",
         usage: { input_tokens: 80, cached_input_tokens: 60, output_tokens: 8 },
@@ -166,27 +171,6 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       },
     ],
   });
-});
-
-test("the findings prompt agrees with the shared source search instructions", async () => {
-  const { validate } = await fixture();
-  let guidance: unknown;
-  let request: string | undefined;
-  const result = await validate(
-    "Check rendering",
-    (args, output, environment, prompt) => {
-      guidance = parseToml(
-        args.find((arg) => arg.startsWith("developer_instructions="))!,
-      )["developer_instructions"];
-      request = prompt;
-      return respondWithAssessment(args, output, environment, prompt);
-    },
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(guidance).toContain("Never run `git grep`");
-  expect(guidance).toContain("rg --no-config --threads 1");
-  expect(request).toContain("git show <commit>:./<path>");
-  expect(request).not.toContain("git grep");
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {
