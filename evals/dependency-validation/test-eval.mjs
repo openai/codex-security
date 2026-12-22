@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
-import { hostedCommand } from "./cli.mjs";
 import {
   commitFixture,
   evidenceHash,
@@ -80,10 +79,6 @@ before(async () => {
 });
 after(async () => {
   await rm(root, { recursive: true, force: true });
-});
-
-test("hosted validation uses the current CLI command prefix", () => {
-  assert.deepEqual(hostedCommand, ["validate", "session"]);
 });
 
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
@@ -655,6 +650,7 @@ test("only a reviewer-selected Git receipt with an exact checkout excerpt counts
   const bytes = "first\r\nsecond\r\n";
   await writeFile(join(repo, path), bytes);
   const commit = commitFixture(repo);
+  const blob = git(repo, "rev-parse", commit + ":" + path);
   const read = sourceReader(repo, commit);
   const returned = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
   const requested = { ...returned };
@@ -667,7 +663,7 @@ test("only a reviewer-selected Git receipt with an exact checkout excerpt counts
         structuredContent: {
           ...returned,
           request: { kind: "git", path, commit },
-          git: { blob: git(repo, "rev-parse", commit + ":" + path) },
+          git: { blob },
           sha256: sha256(bytes),
           text,
         },

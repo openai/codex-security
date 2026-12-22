@@ -5,11 +5,11 @@ import { runComparison } from "./experiment.mts";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 
-async function trial(reasoningEffort: string, budgetMinutes = 5) {
+async function trial(reasoningEffort: string) {
   const experiment = {
     model: "example",
     pairs: 3,
-    budgetMinutes,
+    budgetMinutes: 5,
     reasoningEffort,
     source: { file: "original" },
     evaluator: { grade: "a" },
@@ -61,17 +61,16 @@ test("pair by allowance, retaining failed and one-sided results", () => {
   assert.deepEqual(rows[0].candidate?.usage, { input_tokens: 10 });
 });
 
-test("require the same fixture, runtime and allowance across efforts", async () => {
-  const changed = await trial("high", 10);
+test("require the same fixture, runtime and allowance across efforts", () => {
   assert.throws(() => pairEffortRuns(control, control), /Only reasoningEffort/);
-  assert.throws(() => pairEffortRuns(control, changed), /Only reasoningEffort/);
   for (const change of [
+    { budgetMinutes: 10 },
     { source: { file: "modified" } },
     { codexExecutable: { files: [{ path: "codex", sha256: "another" }] } },
   ]) {
     const experiment = { ...candidate.experiment, ...change };
     assert.throws(
-      () => pairEffortRuns(control, { ...candidate, experiment }),
+      () => pairEffortRuns(control, { experiment, runs: [] }),
       /Only reasoningEffort/,
     );
   }

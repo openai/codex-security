@@ -381,6 +381,9 @@ test(
   async (t) => {
     const { root, codex, load } = await nativeProvider(t);
     const provider = await load({ codex_path_override: "{{pkg}}" });
+    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const platform =
+      process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
     await Promise.all(
       ["first", "second", "vendored"].map(async (name) => {
         const modules = join(root, name, "node_modules/@openai");
@@ -392,7 +395,8 @@ test(
         const bundled = name === "vendored";
         const target = join(
           bundled ? pkg : optional,
-          "vendor/synthetic-target",
+          "vendor",
+          bundled ? `${arch}-${platform}` : "synthetic-target",
         );
         const native = write(join(target, "bin/codex"), "");
         const tools = join(target, "codex-path");
@@ -403,11 +407,7 @@ test(
         });
         if (!bundled) json(join(optional, "package.json"), {});
         const launcher = copy(codex, join(pkg, "bin/codex.js"));
-        const additional_directories = bundled ? [dirname(native), tools] : [];
-        const row = await launch(
-          provider,
-          context({ pkg: launcher }, { additional_directories }),
-        );
+        const row = await launch(provider, context({ pkg: launcher }));
         assert.equal(row.executable, launcher);
         assert.equal(row.searchPath, process.env.PATH);
         directories(
