@@ -507,7 +507,7 @@ test("stopped scans normalize recoverable fields, drop invalid rows and record d
 test("stopped scans keep findings whose anchors are written in other scripts", async (t) => {
   const { directory } = await fixture(t);
   const anchors = [
-    "Order Export Owner Check",
+    "Café Owner Check",
     "订单导出缺少所有者检查",
     "用户搜索缺少所有者检查",
     "sql-注入-订单导出",
@@ -518,18 +518,20 @@ test("stopped scans keep findings whose anchors are written in other scripts", a
     directory,
     anchors.map((anchor, index) => ({
       ...finding(`example-${index}`, `src/file-${index}.ts`),
-      ruleId: "missing-authorization",
-      identity: { anchor },
+      ruleId: "Café订单".normalize(index % 2 ? "NFC" : "NFD"),
+      identity: { anchor, instance: "src/订单" },
     })),
   );
   const prepared = await prepareScanFinalization(directory, stopped);
-  const recovered = prepared.findings.findings.map(
-    (row: Finding) => row.identity.anchor,
-  );
+  const recovered = prepared.findings.findings;
   assert.equal(recovered.length, anchors.length, prepared.warnings.join("\n"));
-  assert.equal(new Set(recovered).size, anchors.length);
-  // Saved scans already use this slug for Latin-script anchors.
-  assert.ok(recovered.includes("order-export-owner-check"));
+  const ids = new Set(recovered.map((row: Finding) => row.identity.anchor));
+  assert.equal(ids.size, anchors.length);
+  assert.ok(ids.has("caf-owner-check")); // Preserve legacy Latin slugs.
+  for (const row of recovered) {
+    assert.equal(row.ruleId, "cafe-e5f666a9cc63217a");
+    assert.equal(row.identity.instance, "src/-cef9d425fc9f25c4");
+  }
 });
 
 test("stopped scans retain valid evidence and remove ambiguous or unsafe references", async (t) => {
