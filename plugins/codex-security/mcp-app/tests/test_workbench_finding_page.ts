@@ -148,6 +148,23 @@ test(
       { query: "strasse", sort: "severity_asc", limit: 1, offset: 1 },
       ["b"],
     );
+    const setTitle = db.prepare(
+      "UPDATE finding_occurrences SET title=? WHERE id='c'",
+    );
+    const setPath = db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='b' AND sort_order=0",
+    );
+    for (const stored of ["NFC", "NFD"]) {
+      setTitle.run("Résumé 설정".normalize(stored));
+      setPath.run("docs/レポート.md".normalize(stored));
+      for (const typed of ["NFC", "NFD"]) {
+        await compare({ query: "RÉSUMÉ".normalize(typed) }, ["c"]);
+        await compare({ query: "설정".normalize(typed) }, ["c"]);
+        await compare({ query: "レポート".normalize(typed) }, ["b"]);
+      }
+    }
+    // An unaccented query still does not match an accented character.
+    await compare({ query: "resume" }, []);
     await compare({ severity: "high", status: "open" }, ["c"]);
     await compare({ occurrenceHash: hash("sha256", "b"), status: "closed" }, [
       "b",

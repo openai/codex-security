@@ -176,6 +176,31 @@ test(
     assert.equal(filtered[0].duplicateName, true);
     assert.equal(filtered[0].latestScan?.scanId, last);
 
+    const setPath = db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='c' AND sort_order=0",
+    );
+    const setTarget = db.prepare(
+      "UPDATE security_targets SET display_name=? WHERE current_path=?",
+    );
+    for (const [stored, typed] of [
+      ["NFC", "NFD"],
+      ["NFD", "NFC"],
+    ] as const) {
+      setPath.run("src/설정.py".normalize(stored));
+      setTarget.run("Café".normalize(stored), targetPath);
+      const query = "설정".normalize(typed);
+      assert.deepEqual(
+        (await compareFindings({ query })).map((row) => row.occurrenceId),
+        ["c"],
+      );
+      const named = await compareRepositories({
+        query: "CAFÉ".normalize(typed),
+      });
+      assert.deepEqual(
+        named.map((row) => row.latestScan?.scanId),
+        [last],
+      );
+    }
     assert.deepEqual(await compareFindings({ query: "\u1c89" }), []);
     assert.deepEqual(await compareRepositories({ query: "\u1c89" }), []);
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
