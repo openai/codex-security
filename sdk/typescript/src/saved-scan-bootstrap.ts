@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -273,31 +274,28 @@ export async function savedDiscoveryRoots(
   return [...new Set([...targets, ...currentRoots.flat()])];
 }
 
-export interface RegisteredScanAuthority {
-  id: string;
-  target_path: string;
-  target_revision: string;
-  status: string;
-  seal_manifest_digest: string | null;
-  recipe: Record<string, unknown>;
-}
+const registration = z.object({
+  id: z.string().min(1),
+  target_path: z.string().min(1),
+  target_revision: z.string(),
+  status: z.enum(["running", "complete", "failed"]),
+  seal_manifest_digest: z.string().nullable(),
+  recipe_json: z.string().nullable(),
+});
+
+export type RegisteredScanAuthority = NonNullable<
+  Awaited<ReturnType<typeof readRegisteredScanAuthority>>
+>;
 
 /** Read the original registration before recovery can start another worker. */
 export async function readRegisteredScanAuthority(
   scanDirectory: string,
   environment: ProcessEnvironment,
   signal?: AbortSignal,
-): Promise<RegisteredScanAuthority | undefined> {
+) {
   signal?.throwIfAborted();
   return readExistingSnapshot(environment, (database) => {
-    const fields = [
-      "id",
-      "target_path",
-      "target_revision",
-      "status",
-      "seal_manifest_digest",
-      "recipe_json",
-    ];
+    const fields = Object.keys(registration.shape);
     const columns = tableColumns(database, "scans");
     if (!columns.has("scan_dir") || fields.some((field) => !columns.has(field)))
       return undefined;
@@ -309,13 +307,16 @@ export async function readRegisteredScanAuthority(
       scanDirectory,
     );
     if (!row) return undefined;
-    const { recipe_json, ...scan } = JSON.parse(row.registration) as Omit<
-      RegisteredScanAuthority,
-      "recipe"
-    > & { recipe_json: string | null };
+    const stored: unknown = JSON.parse(row.registration);
+    if (!registration.validate(stored))
+      throw new CodexSecurityError("Invalid saved bulk scan registration.");
+    const { recipe_json, ...scan } = stored;
     if (!recipe_json) return undefined;
     const recipe: unknown = JSON.parse(recipe_json);
-    return isRecord(recipe) ? { ...scan, recipe } : undefined;
+    if (recipe === null) return undefined;
+    if (!isRecord(recipe))
+      throw new CodexSecurityError("Invalid saved bulk scan recipe.");
+    return { ...scan, recipe };
   });
 }
 

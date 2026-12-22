@@ -1,19 +1,14 @@
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "../dependency-validation/cli.mjs";
 import {
-  commitFixture,
-  jsonFile,
-} from "../dependency-validation/fixtures.mjs";
+  invokeCli,
+  runPaths,
+  startRun,
+  writeCliLogs,
+} from "../dependency-validation/cli.mjs";
+import { commitFixture, jsonFile } from "../dependency-validation/fixtures.mjs";
 import { cases, catalogServer, catalogTool } from "./cases.mts";
 import { gradeMapping, mappingEvidence } from "./grade.mts";
 
@@ -35,18 +30,8 @@ if (values.help) {
 if (!values.cli) throw Error(usage);
 const selected = cases.filter((c) => !values.case || values.case === c.id);
 if (!selected.length) throw Error("Unknown case " + values.case);
-const cli = await realpath(resolve(values.cli));
-const output = values.out
-  ? resolve(values.out)
-  : await mkdtemp(join(tmpdir(), "application-mapping-"));
-if (values.out) await mkdir(output, { mode: 0o700 });
-const controller = new AbortController();
-for (const name of ["SIGINT", "SIGTERM"])
-  process.once(name, () => {
-    process.exitCode = name === "SIGINT" ? 130 : 143;
-    controller.abort();
-  });
-console.log("Results: " + output);
+const { cli, out: output } = await runPaths(values, "application-mapping-");
+const signal = startRun(output);
 
 async function run(c) {
   const dest = join(output, c.id);
@@ -111,7 +96,7 @@ async function run(c) {
     ];
     if (values.model) args.push("--model", values.model);
     const proc = await invokeCli(cli, repo, args, {
-      signal: controller.signal,
+      signal,
     });
     await writeCliLogs(dest, proc);
     if (proc.code !== 0)

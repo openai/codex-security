@@ -114,6 +114,7 @@
     "fflate": "0.8.4",
     "incur": "0.12.1",
     "ink": "8.0.0",
+    "jsonc-parser": "3.3.1",
     "papaparse": "5.7.2",
     "pdfjs-dist": "6.5.438",
     "prismjs": "1.30.0",

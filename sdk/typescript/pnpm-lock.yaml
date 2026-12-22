@@ -47,6 +47,9 @@ importers:
       ink:
         specifier: 8.0.0
         version: 8.0.0(@types/react@19.3.3)(react@19.3.1)
+      jsonc-parser:
+        specifier: 3.3.1
+        version: 3.3.1
       papaparse:
         specifier: 5.7.2
         version: 5.7.2

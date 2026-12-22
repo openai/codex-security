@@ -1,7 +1,10 @@
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { recordingCodex } from "./support/codex.js";
 import { describe, expect, spyOn, test } from "bun:test";
-import type { ComparisonFinding } from "../src/finding-catalogue.js";
+import {
+  compactFinding,
+  type ComparisonFinding,
+} from "../src/finding-catalogue.js";
 import {
   matchScanFindings,
   matchScanFindingsInternal,
@@ -65,6 +68,24 @@ function conversation(
 }
 
 describe("finding catalogue", () => {
+  test("only string roles identify control locations", () => {
+    const control = { path: "owner", role: "expected_control" };
+    const card = compactFinding(
+      finding("old", {
+        locations: [{ path: "other", role: ["expected_control"] }, control],
+      }),
+    );
+    expect(card["locations"]).toEqual([control]);
+  });
+
+  test("falls back to the first valid location when no control is present", () => {
+    const first = { path: "first" };
+    const card = compactFinding(
+      finding("old", { locations: [null, [], first, { path: "next" }] }),
+    );
+    expect(card["locations"]).toEqual([first]);
+  });
+
   test("an unmatched lead prevents an implicit match between its Standard siblings", async () => {
     const identity = { anchor: "image decoder" };
     const common = { ruleId: "image", identity, findingId: "shared" };
@@ -251,7 +272,7 @@ describe("finding catalogue", () => {
             occurrenceCount: 3,
             earlierDescriptions: [{ title: "Earlier" }],
           },
-          expect.objectContaining({ occurrenceId: "unrelated" }),
+          expect.objectContaining({ occurrenceId: "unrelated", issueId: "d" }),
         ]);
         expect(prompt).not.toContain("PRIVATE");
         return evidenceResponse(["latest"], ["new"]);

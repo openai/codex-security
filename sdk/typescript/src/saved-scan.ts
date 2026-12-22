@@ -1,7 +1,7 @@
 import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
@@ -119,4 +119,26 @@ export async function resolveCompletedScan(
     );
   }
   return { ...scan, scanId, scanDir };
+}
+
+export function requireResumeContext(
+  saved: JsonObject,
+  requested: string,
+  directory?: string,
+) {
+  const { scanId, scanDir } = saved;
+  if (
+    typeof scanId !== "string" ||
+    typeof scanDir !== "string" ||
+    !isAbsolute(scanDir)
+  )
+    throw new CodexSecurityError(
+      "The workbench returned invalid scan resume context.",
+    );
+  requireSelectedScan(requested, scanId, directory === undefined);
+  if (directory !== undefined && resolve(scanDir) !== directory)
+    throw new CodexSecurityError(
+      "The workbench returned a different scan directory than requested.",
+    );
+  return { scanId, scanDir };
 }

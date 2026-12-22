@@ -114,10 +114,6 @@ export function semgrepPlatformReportScope(
   };
 }
 
-export function semgrepPlatformReportRepository(input: ExternalFindings) {
-  return semgrepPlatformReportScope(input)?.url;
-}
-
 export interface SemgrepPlatformScope {
   deployment: string;
   project: { id: string; name: string; url: string };
@@ -778,7 +774,7 @@ function readScope(
     );
   if (mapping && projectUrl != null) {
     const key = native && repositoryContext(native, references, target).key;
-    if (key ? key(native!) !== key(mapping) : projectUrl !== mapping)
+    if (key ? key(native) !== key(mapping) : projectUrl !== mapping)
       throw new Error(
         "Semgrep project does not match its recorded source repository URL.",
       );
@@ -897,15 +893,6 @@ export function storedSemgrepCloudEvidence(
   if (title("local") !== evidence.title) return;
   const cloud = title("cloud");
   if (cloud && cloud !== evidence.title) return { ...evidence, title: cloud };
-}
-
-/** Recheck the source repository when an SDK caller supplies normalized evidence directly. */
-export function semgrepPlatformFindingRepository(
-  finding: ExternalFinding,
-  provider: string,
-  references: SemgrepRepositoryReference = [],
-): string | undefined {
-  return semgrepPlatformFindingBinding(finding, provider, references)?.url;
 }
 
 export function platformLocationPath(value: unknown) {

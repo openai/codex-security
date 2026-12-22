@@ -2,7 +2,7 @@ import { checkmarxEvidence } from "./checkmarx-evidence.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import {
   array,
-  normalizeRecords,
+  normalizeScannerFindings,
   record,
   requiredText,
   stableId,
@@ -60,30 +60,26 @@ export function normalizeCheckmarxOne(
     sourceRepositoryUrl: repository,
     totalCount: rows.length,
   } as const;
-  return normalizeRecords(
+  return normalizeScannerFindings(
     rows,
     (value) => {
       const row = record(value, "Checkmarx One result");
       const data = record(row["data"], "Checkmarx One SAST data");
       for (const node of array(data["nodes"] ?? [], "Checkmarx One SAST nodes"))
         record(node, "Checkmarx One SAST node");
-      return checkmarxEvidence(
-        report,
-        {
-          title: requiredText(data["queryName"], "Checkmarx One queryName"),
-          ruleId: data["queryId"],
-          severity: row["severity"],
-          description: row["description"],
-          status: row["status"],
-          verdict: row["state"],
-          cwe: record(
-            row["vulnerabilityDetails"] ?? {},
-            "Checkmarx One vulnerability details",
-          )["cweId"],
-          sourceData: { row },
-        },
-        target,
-      );
+      return checkmarxEvidence(report, {
+        title: requiredText(data["queryName"], "Checkmarx One queryName"),
+        ruleId: data["queryId"],
+        severity: row["severity"],
+        description: row["description"],
+        status: row["status"],
+        verdict: row["state"],
+        cwe: record(
+          row["vulnerabilityDetails"] ?? {},
+          "Checkmarx One vulnerability details",
+        )["cweId"],
+        sourceData: { row },
+      });
     },
     checkmarxOneId,
     target,

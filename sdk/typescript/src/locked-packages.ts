@@ -17,10 +17,15 @@ const parsers = new Map<string, Parser>([
 ]);
 export const lockfileNames = [...parsers.keys()];
 
-export function lockfileParser(path: string): Parser | undefined {
-  if (/(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path))
-    return (text) => pnpmPackages(text, true);
-  return parsers.get(posix.basename(path));
+export function lockfileParser(
+  path: string,
+  warn?: (message: string) => void,
+): Parser | undefined {
+  const parser = parsers.get(posix.basename(path));
+  const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
+  if (!shard && parser !== pnpmPackages) return parser;
+  const report = warn && ((message: string) => warn(`${path}: ${message}`));
+  return (text) => pnpmPackages(text, shard, report);
 }
 
 export function isLockfile(path: string): boolean {
@@ -41,7 +46,9 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
       const registry = asRecord(source)?.["registry"];
       if (
         registry !== "https://pypi.org/simple" &&
-        registry !== "https://pypi.org/simple/"
+        registry !== "https://pypi.org/simple/" &&
+        registry !== "https://pypi.python.org/simple" &&
+        registry !== "https://pypi.python.org/simple/"
       )
         continue;
     } else if (
@@ -56,32 +63,99 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
   return pins;
 }
 
+// Only a quote at the start of a token opens a string. Keep the quotes
+// until we distinguish literal text from comments, parentheses and arrows.
+function goWords(line: string) {
+  const punctuation = "()[]{},";
+  const words: string[] = [];
+  for (let i = 0; i < line.length;) {
+    if (line.startsWith("//", i)) break;
+    const start = i;
+    const first = line[i++]!;
+    if (/\s/u.test(first)) continue;
+    if (first === '"') {
+      while (i < line.length && line[i] !== '"') i += line[i] === "\\" ? 2 : 1;
+      if (i >= line.length) throw new Error("Unclosed quote in go.mod.");
+      i++;
+    } else if (!punctuation.includes(first)) {
+      while (
+        i < line.length &&
+        !punctuation.includes(line[i]!) &&
+        !/\s/u.test(line[i]!) &&
+        !line.startsWith("//", i)
+      ) {
+        if (line[i] === '"') throw new Error("Invalid quote in go.mod.");
+        i++;
+      }
+    }
+    words.push(line.slice(start, i));
+  }
+  return words;
+}
+
+// Go module paths and versions can themselves be quoted. Decode escapes
+// before matching a requirement to its replacement or exclusion.
+function goArgument(word: string) {
+  if (!word.startsWith('"')) return word;
+  return word
+    .slice(1, -1)
+    .replace(
+      /\\(x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-3][0-7]{2}|.)/gsu,
+      (_, code: string) => {
+        if (code.length === 1) {
+          const index = 'abfnrtv\\"'.indexOf(code);
+          if (index !== -1) return '\x07\b\f\n\r\t\v\\"'[index]!;
+        } else if (code.length >= 3) {
+          const point = /^[0-3]/u.test(code)
+            ? parseInt(code, 8)
+            : parseInt(code.slice(1), 16);
+          if (point < 0xd800 || point > 0xdfff)
+            return String.fromCodePoint(point);
+        }
+        throw new Error("Invalid escape in go.mod.");
+      },
+    );
+}
+
 // Resolve directives after parsing the whole module. A replacement may follow
 // its requirement, and an exact replacement takes precedence over a wildcard.
 function goRequirements(text: string) {
   const required: string[] = [];
   const excluded = new Set<string>();
-  const replacements = new Map<string, string>();
+  const exact = new Map<string, string[]>();
+  const wildcard = new Map<string, string[]>();
   let block: string | undefined;
   for (const line of text.split(/\r?\n/u)) {
-    const code = line.split("//", 1)[0]!.trim();
-    if (!code) continue;
-    if (code === ")") {
+    const words = goWords(line);
+    if (!words.length) continue;
+    if (words.length === 1 && words[0] === ")") {
       if (!block) throw new Error("Unexpected closing parenthesis in go.mod.");
       block = undefined;
       continue;
     }
-    const words = code.split(/\s+/u);
     const directive = block ?? words.shift()!;
-    const value = words.join(" ").replace(/"([^"]*)"/gu, "$1");
-    if (!block && value === "(") block = directive;
-    else if (directive === "require") required.push(value);
-    else if (directive === "exclude") excluded.add(value);
-    else if (directive === "replace") {
-      const [from, to, extra] = value.split(" => ");
-      if (!from || !to || extra !== undefined)
+    if (directive.startsWith('"')) throw new Error("Invalid go.mod directive.");
+    if (!block && words[0] === "(") {
+      if (words.length === 2 && words[1] === ")") continue;
+      if (words.length !== 1) throw new Error("Invalid go.mod directive.");
+      block = directive;
+    } else if (directive === "require" || directive === "exclude") {
+      if (words.length !== 2) throw new Error("Invalid go.mod module release.");
+      const pair = words.map(goArgument).join(" ");
+      if (directive === "require") required.push(pair);
+      else excluded.add(pair);
+    } else if (directive === "replace") {
+      const arrow = words.indexOf("=>");
+      if ((arrow !== 1 && arrow !== 2) || words.lastIndexOf("=>") !== arrow)
         throw new Error("Invalid go.mod replacement.");
-      replacements.set(from, to);
+      const from = words.slice(0, arrow).map(goArgument);
+      const to = words.slice(arrow + 1).map(goArgument);
+      // A lockfile may come from a different OS than the scanner.
+      const local = /^(?:\.\.?(?:[/\\]|$)|[/\\]|[A-Za-z]:)/u.test(to[0] ?? "");
+      if (from.includes("") || to.includes("") || to.length !== (local ? 1 : 2))
+        throw new Error("Invalid go.mod replacement.");
+      if (arrow === 1) wildcard.set(from[0]!, to);
+      else exact.set(from.join(" "), to);
     }
   }
   if (block) throw new Error("Unclosed go.mod directive.");
@@ -89,15 +163,10 @@ function goRequirements(text: string) {
   const pins: PackagePin[] = [];
   for (const pair of required) {
     if (excluded.has(pair)) continue;
-    const replacement =
-      replacements.get(pair) ?? replacements.get(pair.split(" ", 1)[0]!);
-    // A local replacement does not establish a version. Never follow its path.
-    if (
-      replacement &&
-      /^(?:\.\.?(?:[/\\]|$)|[/\\]|[A-Za-z]:[/\\])/u.test(replacement)
-    )
-      continue;
-    const pin = goModule(replacement ?? pair);
+    const replacement = exact.get(pair) ?? wildcard.get(pair.split(" ", 1)[0]!);
+    // A single replacement operand is a local directory. Never follow it.
+    if (replacement?.length === 1) continue;
+    const pin = goModule(replacement?.join(" ") ?? pair);
     if (!pin) throw new Error("Invalid go.mod module release.");
     pins.push(pin);
   }

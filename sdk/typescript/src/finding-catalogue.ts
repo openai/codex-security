@@ -171,16 +171,12 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const locations = Array.isArray(finding["locations"])
     ? finding["locations"].filter(isRecord)
     : [];
-  let controls = locations.filter(
-    (location) => location["role"] === "root_control",
-  );
-  if (controls.length === 0) {
-    controls = locations.filter((location) =>
-      ["expected_control", "concrete_implementation"].includes(
-        String(location["role"]),
-      ),
+  let controls = locations.filter(({ role }) => role === "root_control");
+  if (controls.length === 0)
+    controls = locations.filter(
+      ({ role }) =>
+        role === "expected_control" || role === "concrete_implementation",
     );
-  }
   if (controls.length === 0) controls = locations.slice(0, 1);
 
   return {
@@ -212,22 +208,19 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   };
 }
 
-function pick(value: unknown, fields: readonly string[]): unknown {
+function pick(value: unknown, fields: readonly string[]) {
   if (typeof value === "string") return value;
-  const object = asRecord(value);
-  return object === undefined
-    ? undefined
-    : present(
-        Object.fromEntries(fields.map((field) => [field, object[field]])),
-      );
+  if (isRecord(value)) return present(value, fields);
 }
 
-function present(value: Record<string, unknown>): Record<string, unknown> {
+function present(value: Record<string, unknown>, fields?: readonly string[]) {
+  const entries = fields
+    ? fields.map((key) => [key, value[key]] as const)
+    : Object.entries(value);
   return Object.fromEntries(
-    Object.entries(value).filter(
+    entries.filter(
       ([, item]) =>
-        item !== undefined &&
-        item !== null &&
+        item != null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
         (!isRecord(item) || Object.keys(item).length > 0),

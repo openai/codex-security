@@ -4,6 +4,16 @@ import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import {
+  assessSavings,
+  layerCosts,
+  createLayerMeter,
+  parseHosts,
+  selectPair,
+} from "./layers.mjs";
+import { addTransferCosts } from "./transfer.mjs";
+import { selectDeployment } from "./deployment.mjs";
 
 function requireThat(condition, message) {
   if (!condition) throw new Error(message);
@@ -20,7 +30,7 @@ export async function withDocker(planPath, action) {
   if (planPath) {
     roots.push(
       dirname(resolve(planPath)),
-      dirname(realpathSync(planPath)),
+      dirname(realpathSync.native(planPath)),
       ...(await gitProtectionRoots(planPath)),
     );
   }
@@ -72,6 +82,10 @@ async function readOutput(child, stream) {
 }
 
 export async function docker(...args) {
+  return (await invokeDocker(args)).stdout.trim();
+}
+
+async function invokeDocker(args, input, readStdout = readOutput) {
   const { executable, environment, signal } = dockerClient.getStore();
   const operation =
     args[0] === "volume" || args[0] === "image" ? args[1] : args[0];
@@ -82,7 +96,7 @@ export async function docker(...args) {
   const finish = removing || operation === "create" || operation === "build";
   const child = spawn(executable, args, {
     env: environment,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     detached: finish && process.platform !== "win32",
     signal: finish ? undefined : signal,
     timeout: 180_000,
@@ -91,10 +105,11 @@ export async function docker(...args) {
   try {
     const [[code, termination], stdout, stderr] = await Promise.all([
       once(child, "close"),
-      readOutput(child, child.stdout),
+      readStdout(child, child.stdout),
       readOutput(child, child.stderr),
+      input === undefined ? undefined : pipeline([input], child.stdin),
     ]);
-    if (code === 0) return stdout.trim();
+    if (code === 0) return { stdout, stderr };
     const reason = child.killed
       ? "timed out"
       : `failed (${code ?? termination})`;
@@ -172,14 +187,18 @@ async function container(options, command, action) {
   );
 }
 
-function runOnce(options, command) {
-  return container(options, command, async (id) => {
-    const output = await docker("start", "-a", id);
+export function runOnce(options, command, input) {
+  const interactive = input === undefined ? [] : ["-i"];
+  return container([...interactive, ...options], command, async (id) => {
+    const { stdout } = await invokeDocker(
+      ["start", "-a", ...interactive, id],
+      input,
+    );
     requireThat(
       (await inspectContainer(id)) === "exited 0 false",
-      "Probe or shell did not exit successfully",
+      "Container did not exit successfully",
     );
-    return output;
+    return stdout.trim();
   });
 }
 
@@ -207,20 +226,22 @@ export function parseProbe(raw) {
   return actual;
 }
 
-export function differences(expected, actual, checks) {
+export function differences(expected, actual, checks, observations = []) {
   requireThat(
-    Object.keys(actual).every((key) => checks.includes(key)),
+    Object.keys(actual).every(
+      (key) => checks.includes(key) || observations.includes(key),
+    ),
     "Unexpected check",
   );
-  return checks.filter(
-    (key) =>
-      !Object.hasOwn(actual, key) ||
-      !(
-        actual[key] === true ||
-        (typeof actual[key] === "string" && actual[key].trim())
-      ) ||
-      (expected && actual[key] !== expected[key]),
-  );
+  return [
+    ...checks.filter((key) => actual[key] !== true),
+    ...observations.filter(
+      (key) =>
+        typeof actual[key] !== "string" ||
+        !actual[key].trim() ||
+        (expected && actual[key] !== expected[key]),
+    ),
+  ];
 }
 
 function identityOf(image) {
@@ -295,26 +316,59 @@ export function checkIdentity({ uids, gids }, { uid, gid = gids[0] }, label) {
   return { uid, gid };
 }
 
-async function runDeployment(plan, run, expected, identity) {
+function evaluate(plan, run, expected, raw) {
+  const actual = parseProbe(raw);
+  run.failed = differences(expected, actual, plan.checks, plan.observations);
+  requireThat(!run.failed.length, "Functional regression or failed check");
+  return actual;
+}
+
+async function runCommand(plan, run, expected, mounts) {
+  // Keep the image's entrypoint and command intact, even for shellless apps.
+  // Docker wait succeeds for nonzero exits. Check the actual exit and OOM state
+  // independently of the trusted probe's output and artifact assertions.
+  await docker("wait", run.id);
+  const status = await inspectContainer(run.id);
+  run.status = status;
+  requireThat(
+    status === `exited ${plan.exitCode} false`,
+    `Expected command exit ${plan.exitCode} without OOM: ${status}`,
+  );
+  const { stdout, stderr } = await invokeDocker(["logs", run.id]);
+  const raw = await runOnce(
+    [
+      "--network=none",
+      // Keep app-controlled files away from the trusted probe's entrypoint.
+      ...mounts.flatMap(({ volume, path }) => [
+        "--mount",
+        `type=volume,source=${volume},target=/run/optimizer-state${path},readonly,volume-nocopy`,
+      ]),
+    ],
+    [plan.probe, run.phase],
+    JSON.stringify({ stdout, stderr, exitCode: plan.exitCode }),
+  );
+  return evaluate(plan, run, expected, raw);
+}
+
+async function runDeployment(plan, run, expected, identity, mounts) {
   const { id, phase } = run;
   await docker("start", id);
   const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
     await inspectContainer(id, "{{json .HostConfig}}"),
   );
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
+  if (plan.mode === "command") return runCommand(plan, run, expected, mounts);
   run.before = await observe(plan.probe, id);
   const raw = await runOnce(
     ["--network", `container:${id}`],
     [plan.probe, phase],
   );
-  const actual = parseProbe(raw);
-  run.failed = differences(expected, actual, plan.checks);
   run.after = await observe(plan.probe, id);
   if (identity) {
     checkIdentity(run.before, identity, "Runtime");
     checkIdentity(run.after, identity, "Runtime");
   }
-  requireThat(!run.failed.length, "Functional regression or failed check");
+  const actual = evaluate(plan, run, expected, raw);
   requireThat(
     (await inspectContainer(id, "{{.State.Running}}")) === "true",
     "Service exited",
@@ -324,9 +378,25 @@ async function runDeployment(plan, run, expected, identity) {
   return actual;
 }
 
-async function exercise(plan, result, reference, identity, upgrade = false) {
-  const volumes = [];
-  const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
+// If the service exits before the PID observer can attach, Docker reports a
+// namespace error. Preserve the service's own failure before cleanup.
+async function recordExit(run) {
+  const status = await inspectContainer(run.id);
+  if (!status.startsWith("exited ")) return;
+  run.status = status;
+  const { stdout, stderr } = await invokeDocker([
+    "logs",
+    "--tail",
+    "10",
+    run.id,
+  ]);
+  run.startupLogs = (stdout + stderr).trimEnd().slice(-4096);
+}
+
+async function exercise(plan, result, reference, identity, seedFrom) {
+  const upgrade = Boolean(seedFrom);
+  const mounts = [];
+  const options = ["--network=none"];
   const observations = {};
   return withCleanup(
     async () => {
@@ -336,31 +406,44 @@ async function exercise(plan, result, reference, identity, upgrade = false) {
           "create",
           `codex-security-${randomUUID()}`,
         );
-        volumes.push(volume);
+        mounts.push({ volume, path });
         options.push("--mount", `type=volume,source=${volume},target=${path}`);
       }
       for (const phase of ["fresh", "replacement"]) {
         // Seed new volumes per candidate so one upgrade cannot affect the next.
         const seed = upgrade && phase === "fresh";
-        const image = seed ? plan.source : result.id;
+        const workload = seed ? seedFrom.plan : plan;
+        const image = seed ? seedFrom.id : result.id;
+        const env = workload.env.flatMap((e) => ["--env", e]);
         observations[phase] = await container(
-          options,
-          [image, ...plan.args],
-          (id) => {
+          [...options, ...env],
+          [image, ...workload.args],
+          async (id) => {
             const run = { phase, id, image, upgrade };
             result.deployments.push(run);
-            return runDeployment(
-              plan,
-              run,
-              reference?.[phase],
-              seed ? undefined : identity,
-            );
+            try {
+              return await runDeployment(
+                workload,
+                run,
+                seed ? seedFrom.reference.fresh : reference?.[phase],
+                seed ? seedFrom.identity : identity,
+                mounts,
+              );
+            } catch (error) {
+              if (plan.mode === "service" && !(error instanceof CleanupError))
+                await recordExit(run).catch(() => {});
+              throw error;
+            }
           },
         );
       }
       return observations;
     },
-    () => remove("volume", volumes),
+    () =>
+      remove(
+        "volume",
+        mounts.map(({ volume }) => volume),
+      ),
   );
 }
 
@@ -375,35 +458,105 @@ function describe({ Id, Size, Config }) {
   return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
 }
 
-function validatePlan({ source, probe, checks, candidates, args, env, state }) {
-  const strings = (list) =>
-    Array.isArray(list) && list.every((x) => typeof x === "string");
+function hasOnly(value, options) {
+  return (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).every((key) => options.includes(key))
+  );
+}
+
+const strings = (list) =>
+  Array.isArray(list) && list.every((x) => typeof x === "string");
+
+function checkImage(id) {
   requireThat(
-    strings(checks) &&
-      checks.length &&
-      new Set(checks).size === checks.length &&
-      checks.every((x) => /^[\w-]{1,80}$/.test(x)),
+    typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
+    "Expected a local image ID",
+  );
+}
+
+const workloadFields = [
+  "args",
+  "env",
+  "checks",
+  "observations",
+  "probe",
+  "exitCode",
+];
+
+function validateWorkload({
+  mode,
+  exitCode,
+  checks,
+  observations,
+  args,
+  env,
+  state,
+  probe,
+}) {
+  requireThat(
+    mode === "command"
+      ? Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255
+      : exitCode === undefined,
+    "exitCode must be a command exit status from 0 to 255",
+  );
+  requireThat(
+    strings(checks) && checks.length && strings(observations),
     "Invalid check names",
   );
+  const names = [...checks, ...observations];
   requireThat(
-    Array.isArray(candidates) &&
-      candidates.length >= 1 &&
-      candidates.length <= 5,
-    "Provide one to five candidates",
+    new Set(names).size === names.length &&
+      names.every((x) => /^[\w-]{1,80}$/.test(x)),
+    "Invalid check names",
   );
-  for (const pair of candidates) {
-    requireThat(
-      pair &&
-        typeof pair === "object" &&
-        !Array.isArray(pair) &&
-        Object.keys(pair).every((key) => key === "app" || key === "dev"),
-      "Candidates accept only app and dev. Set shared runtime options on the plan.",
-    );
-  }
   requireThat(
     strings(args) && strings(env) && env.every((x) => /^[a-zA-Z_]\w*=/.test(x)),
     "Invalid runtime arguments or environment",
   );
+  requireThat(
+    !state.length ||
+      (checks.includes("stateRead") && checks.includes("stateWrite")),
+    "Stateful plans must include stateRead and stateWrite checks",
+  );
+  checkImage(probe);
+}
+
+function servicePlan(input) {
+  requireThat(
+    hasOnly(input, [
+      ...workloadFields,
+      "state",
+      "mode",
+      "coInstalled",
+      "source",
+      "updatedSource",
+      "candidates",
+      "validation",
+      "updateValidation",
+      "hosts",
+      "transfer",
+    ]),
+    "Unrecognized comparison option",
+  );
+  const plan = {
+    mode: "service",
+    coInstalled: [],
+    args: [],
+    env: [],
+    state: [],
+    observations: [],
+    validation: [],
+    ...input,
+  };
+  const { mode, state, coInstalled, candidates, updatedSource } = plan;
+  requireThat(
+    mode === "command" || mode === "service",
+    "Invalid workload mode",
+  );
+  if (mode === "command" && plan.exitCode === undefined) plan.exitCode = 0;
   requireThat(
     strings(state) &&
       state.length <= 32 &&
@@ -415,76 +568,374 @@ function validatePlan({ source, probe, checks, candidates, args, env, state }) {
       ),
     "Invalid volume path",
   );
-  const images = candidates.flatMap(({ app, dev }) => [app, dev]);
-  for (const id of [source, probe, ...images]) {
-    requireThat(
-      typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
-      "Expected a local image ID",
-    );
-  }
-}
-
-export function smallerPair(candidate, current) {
-  return (
-    !current ||
-    candidate.bytes < current.bytes ||
-    (candidate.bytes === current.bytes && candidate.devBytes < current.devBytes)
+  requireThat(
+    strings(coInstalled),
+    "Expected coInstalled to be an array of local image IDs",
   );
+  plan.hosts = parseHosts(plan.hosts);
+  requireThat(
+    plan.transfer === undefined || plan.transfer === "gzip",
+    "Expected transfer to be gzip",
+  );
+  validateWorkload(plan);
+  checkImage(plan.source);
+  coInstalled.forEach(checkImage);
+  if (updatedSource !== undefined) checkImage(updatedSource);
+  requireThat(
+    Array.isArray(candidates) &&
+      candidates.length >= 1 &&
+      candidates.length <= 5,
+    "Provide one to five candidates",
+  );
+  for (const pair of candidates) {
+    requireThat(
+      hasOnly(pair, ["app", "dev", "updatedApp"]),
+      "Candidates accept only app and dev image IDs plus an optional updatedApp. Set shared runtime options on the plan.",
+    );
+    requireThat(
+      (pair.updatedApp === undefined) === (updatedSource === undefined),
+      "Provide updatedSource and an updatedApp for every candidate together",
+    );
+    checkImage(pair.app);
+    checkImage(pair.dev);
+    if (updatedSource !== undefined) checkImage(pair.updatedApp);
+  }
+  requireThat(
+    Array.isArray(plan.validation),
+    "Expected validation to be an array of workloads",
+  );
+  function extraWorkload(extra) {
+    requireThat(
+      hasOnly(extra, workloadFields),
+      "Invalid validation workload options",
+    );
+    const workload = {
+      mode,
+      state,
+      source: plan.source,
+      args: plan.args,
+      env: plan.env,
+      exitCode: plan.exitCode,
+      observations: [],
+      ...extra,
+    };
+    validateWorkload(workload);
+    return workload;
+  }
+  plan.validation = plan.validation.map(extraWorkload);
+  requireThat(
+    !updatedSource || plan.updateValidation !== undefined,
+    "Measured rebuilds require updateValidation with a probe for the intended release",
+  );
+  if (plan.updateValidation !== undefined) {
+    requireThat(
+      updatedSource !== undefined,
+      "updateValidation requires updatedSource and updatedApp",
+    );
+    plan.updateValidation = extraWorkload(plan.updateValidation);
+  }
+  return plan;
 }
 
 export function compare(input) {
-  const plan = { args: [], env: [], state: [], ...input };
+  if (input?.services === undefined)
+    return compareDeployment([servicePlan(input)]);
+  const { services, configurations, coInstalled = [], hosts, transfer } = input;
   requireThat(
-    Object.keys(plan).every((key) =>
-      [
-        "args",
-        "env",
-        "state",
-        "checks",
-        "source",
-        "probe",
-        "candidates",
-      ].includes(key),
-    ),
-    "Unrecognized comparison option",
+    hasOnly(input, [
+      "services",
+      "configurations",
+      "coInstalled",
+      "hosts",
+      "transfer",
+    ]),
+    "Unrecognized deployment option",
   );
-  validatePlan(plan);
-  return compareImages(plan);
+  requireThat(
+    Array.isArray(services) && services.length > 0,
+    "Expected service plans",
+  );
+  const plans = services.map((service) => {
+    requireThat(
+      service && service.coInstalled === undefined,
+      "Set coInstalled once on the deployment",
+    );
+    requireThat(
+      service.hosts === undefined && service.transfer === undefined,
+      "Set hosts and transfer once on the deployment",
+    );
+    return servicePlan({ ...service, coInstalled, hosts, transfer });
+  });
+  requireThat(
+    plans.every(
+      (p) => Boolean(p.updatedSource) === Boolean(plans[0].updatedSource),
+    ),
+    "Provide rebuilds for all services or none",
+  );
+  requireThat(
+    Array.isArray(configurations) &&
+      configurations.length > 0 &&
+      configurations.every(
+        (row) =>
+          Array.isArray(row) &&
+          row.length === plans.length &&
+          row.every(
+            (index, i) =>
+              index === null ||
+              (Number.isInteger(index) &&
+                index >= 0 &&
+                index < plans[i].candidates.length),
+          ),
+      ),
+    "Each configuration must have one zero-based candidate index or null per service",
+  );
+  return compareDeployment(plans, configurations);
 }
 
-async function compareImages(plan) {
-  const source = await inspect(plan.source);
+async function compareDeployment(plans, configurations) {
+  const measureLayers = createLayerMeter(docker);
+  const byId = new Map();
+  async function image(id) {
+    if (!byId.has(id)) byId.set(id, await inspect(id));
+    return byId.get(id);
+  }
+  async function finish(report) {
+    if (plans[0].transfer && !report.error && !report.source?.error)
+      await addTransferCosts(report, byId, invokeDocker);
+    return report;
+  }
+  const services = [];
+  for (const plan of plans) {
+    const service = await compareImages(plan, image, measureLayers);
+    if (!configurations) return finish(service);
+    services.push(service);
+    if (service.source.error || service.error) {
+      return {
+        services,
+        configurations: [],
+        selected: null,
+        error: service.source.error ?? service.error,
+      };
+    }
+  }
+  const coInstalled = services[0].coInstalled;
+  const measurements = await measureLayers(byId.values());
+  const selection = selectDeployment(
+    services,
+    configurations,
+    coInstalled.map((id) => byId.get(id)),
+    byId,
+    measurements,
+    plans[0].hosts,
+  );
+  return finish({
+    services,
+    coInstalled,
+    selectionPolicy: services[0].selectionPolicy,
+    hosts: plans[0].hosts,
+    ...selection,
+  });
+}
+
+function samePlatform(source, other) {
+  requireThat(
+    other.Architecture === source.Architecture &&
+      other.Variant === source.Variant,
+    "Image architecture or variant differs",
+  );
+}
+
+function describeWorkload({ probe, checks, observations, exitCode }) {
+  return { probe, checks, observations, exitCode };
+}
+
+// Scope reuse to one service and one workload. Cache complete successful
+// trials only. A dev, app or upgrade never substitutes for a different role.
+async function runWorkloads(plan, result, references, identity, passed) {
+  const observed = [];
+  if (plan.validation.length) result.validation = [];
+  for (const [index, workload] of [plan, ...plan.validation].entries()) {
+    const trial =
+      index === 0
+        ? result
+        : { ...describeWorkload(workload), id: result.id, deployments: [] };
+    if (index) {
+      result.validation.push(trial);
+      if (identity)
+        Object.assign(trial, {
+          dev: result.dev,
+          devDeployments: [],
+          compatible: false,
+        });
+    }
+    try {
+      if (!identity) {
+        observed.push(await exercise(workload, trial));
+        continue;
+      }
+      const reference = references[index];
+      for (const [role, field] of [
+        ["id", "deployments"],
+        ["dev", "devDeployments"],
+      ]) {
+        const id = trial[role];
+        const key = [index, role, id, identity.uid, identity.gid].join("/");
+        if (passed.has(key)) {
+          trial[field] = passed.get(key);
+          (trial.reused ??= []).push(field);
+          continue;
+        }
+        const target = { id, deployments: trial[field] };
+        await exercise(workload, target, reference, identity);
+        if (plan.state.length && id !== plan.source) {
+          await exercise(workload, target, reference, identity, {
+            id: plan.source,
+            plan: workload,
+            reference,
+          });
+        }
+        passed.set(key, target.deployments);
+      }
+      if (index) trial.compatible = true;
+    } catch (error) {
+      if (index) trial.error = error.message;
+      throw error;
+    }
+  }
+  return observed;
+}
+
+// Only select a release after checking the actual rebuilt artifacts. The
+// original and app each upgrade their own v1 volume. The seed runs the v1
+// probe, including its args, and only the replacement runs the new probe.
+async function verifyUpdate(
+  plan,
+  result,
+  updated,
+  reference,
+  expected,
+  identity,
+  passed,
+) {
+  const workload = plan.updateValidation;
+  const trial = {
+    ...describeWorkload(workload),
+    id: updated.Id,
+    deployments: [],
+    verified: false,
+  };
+  result.updateValidation = trial;
+  const key = [result.id, updated.Id, identity?.uid, identity?.gid].join("/");
+  try {
+    requireThat(
+      result.id !== updated.Id,
+      "Cannot verify an unchanged rebuild ID",
+    );
+    checkVolumes(updated, plan.state);
+    if (identity) {
+      requireThat(
+        updated.Config.User === result.user,
+        "Rebuilt app user differs",
+      );
+      if (passed.has(key)) {
+        trial.deployments = passed.get(key);
+        trial.reused = ["deployments"];
+        trial.verified = true;
+        return;
+      }
+    }
+    const clean = await exercise(workload, trial, expected?.clean, identity);
+    let upgrade;
+    if (plan.state.length) {
+      upgrade = await exercise(workload, trial, expected?.upgrade, identity, {
+        id: result.id,
+        plan,
+        reference,
+        identity,
+      });
+    }
+    trial.verified = true;
+    if (identity) passed.set(key, trial.deployments);
+    return { clean, upgrade };
+  } catch (error) {
+    trial.error = error.message;
+    throw error;
+  }
+}
+
+async function compareImages(plan, image, measureLayers) {
+  const source = await image(plan.source);
   checkVolumes(source, plan.state);
-  await inspect(plan.probe);
+  const updatedSource = plan.updatedSource && (await image(plan.updatedSource));
+  if (updatedSource) samePlatform(source, updatedSource);
+  for (const workload of [plan, ...plan.validation, plan.updateValidation])
+    if (workload) await inspect(workload.probe);
+  const coInstalled = [];
+  for (const id of new Set(plan.coInstalled)) coInstalled.push(await image(id));
   const report = {
-    source: describe(source),
-    probe: plan.probe,
-    checks: plan.checks,
+    mode: plan.mode,
+    ...describeWorkload(plan),
+    source: { ...describe(source), update: updatedSource?.Id },
+    updateMode: updatedSource ? "measured" : "estimated",
     state: plan.state,
+    coInstalled: coInstalled.map((image) => image.Id),
     candidates: [],
+    hosts: plan.hosts,
+    selectionPolicy: plan.hosts
+      ? "Require a smaller compatible app and no fleet regression. Maximize fleet savings after one production update."
+      : "Require a smaller compatible app and no regression in either scenario. Within 1024 bytes of the best minimum saving, prefer production savings after one update.",
     selected: null,
     vulnerabilities: "not scanned",
   };
-  let reference;
+  let reference, updateReference;
+  const passed = new Map();
+  const verifiedUpdates = new Map();
   try {
-    reference = await exercise(plan, report.source);
+    reference = await runWorkloads(plan, report.source);
+    if (updatedSource)
+      updateReference = await verifyUpdate(
+        plan,
+        report.source,
+        updatedSource,
+        reference[0],
+      );
   } catch (error) {
     if (dockerClient.getStore().signal.aborted) throw error;
     report.source.error = error.message;
     return report;
   }
   for (const pair of plan.candidates) {
-    const result = {};
+    const result = { compatible: false, devDeployments: [] };
     report.candidates.push(result);
     try {
-      const app = await inspect(pair.app);
+      const app = await image(pair.app);
       Object.assign(result, describe(app));
       checkVolumes(app, plan.state);
       const user = identityOf(app);
-      const dev = await inspect(pair.dev);
+      if (plan.mode === "command")
+        requireThat(
+          user.gid,
+          "Command images must specify numeric USER uid:gid",
+        );
+      const dev = await image(pair.dev);
+      checkVolumes(dev, plan.state);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
+      samePlatform(source, app);
+      samePlatform(source, dev);
+      const updatedApp = pair.updatedApp && (await image(pair.updatedApp));
+      if (updatedApp) samePlatform(source, updatedApp);
       result.dev = dev.Id;
       result.devBytes = dev.Size;
+      result.savedBytes = source.Size - app.Size;
+      result.layerCosts = await layerCosts(
+        measureLayers,
+        source,
+        app,
+        dev,
+        coInstalled,
+        updatedSource ? { updatedSource, updatedApp } : undefined,
+        plan.hosts,
+      );
       const shell = await runOnce(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
@@ -496,19 +947,29 @@ async function compareImages(plan) {
       // A numeric USER without a group uses the image's account database.
       const identity = checkIdentity(fieldsOf(shell), user, "Dev shell");
       result.devShell = true;
-      await exercise(plan, result, reference, identity);
-      if (plan.state.length && app.Id !== source.Id)
-        await exercise(plan, result, reference, identity, true);
-      result.savedBytes = source.Size - app.Size;
-      if (smallerPair(result, report.selected)) report.selected = result;
+      await runWorkloads(plan, result, reference, identity, passed);
+      if (updatedApp)
+        await verifyUpdate(
+          plan,
+          result,
+          updatedApp,
+          reference[0],
+          updateReference,
+          identity,
+          verifiedUpdates,
+        );
+      result.compatible = true;
+      result.savings = assessSavings(source.Size, result);
     } catch (error) {
       if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
       if (error instanceof CleanupError) {
+        report.error = error.message;
         report.selected = null;
         return report;
       }
     }
   }
+  report.selected = selectPair(report.candidates);
   return report;
 }
