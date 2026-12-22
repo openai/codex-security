@@ -33,7 +33,7 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   await fixture(
     "plan.json",
     JSON.stringify({
-      checks: ["ok"],
+      checks: ["stateRead", "stateWrite"],
       state: ["/data"],
       source: id,
       probe: id,

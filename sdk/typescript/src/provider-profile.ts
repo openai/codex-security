@@ -3,12 +3,13 @@ import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
-import { parse } from "smol-toml";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  parseCodexSettings,
+  jsonCodexConfig,
   deepMerge,
   modelProviderConfigOverride,
   removeReplayApprovalPolicy,
@@ -124,10 +125,7 @@ export function privateReplayOverrides(
     if (value === null || saved === undefined) {
       result[key] = structuredClone(value);
     } else if (isRecord(value) && isRecord(saved)) {
-      const nested = privateReplayOverrides(
-        value as JsonObject,
-        saved as JsonObject,
-      );
+      const nested = privateReplayOverrides(value, saved);
       if (Object.keys(nested).length > 0) result[key] = nested;
     }
   }
@@ -212,7 +210,9 @@ export async function privateLaunchProfile(
   const native = await nativePermissionPreflight();
   const settings = native.takePrivateProfile(config);
   if (!settings) return;
-  const pinned = provider ? parse(await readUtf8File(provider.path)) : {};
+  const pinned = provider
+    ? parseCodexSettings(await readUtf8File(provider.path))
+    : {};
   const { name, path } = await native.createTemporaryProfile(
     home,
     { ...pinned, ...settings },
@@ -253,7 +253,7 @@ export async function restoreProviderProfile(
   const json = await readUtf8File(`${base}.json`).catch(nullIfMissingFile);
   const saved: unknown =
     json === null
-      ? parse(await readUtf8File(`${base}.toml`))
+      ? parseCodexSettings(await readUtf8File(`${base}.toml`))
       : JSON.parse(json);
   if (
     !isRecord(saved) ||
@@ -265,7 +265,7 @@ export async function restoreProviderProfile(
       "The saved provider profile contains no provider configuration.",
     );
   }
-  const { model_providers: providers, ...overrides } = saved as JsonObject;
+  const { model_providers: providers, ...overrides } = jsonCodexConfig(saved);
   removeReplayApprovalPolicy(overrides, config);
   return {
     ...deepMerge({ ...config }, overrides),

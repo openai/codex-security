@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import { z } from "zod";
 import { isRecord } from "../record.js";
 import type { FindingNeighborhood } from "../finding-store.js";

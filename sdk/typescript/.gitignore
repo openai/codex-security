@@ -17,6 +17,7 @@
 /src/codex-prompt.ts
 /src/deduplication/refusal.ts
 /src/finding-prompt.ts
+/src/json-keys.ts
 /src/multi-pass/contracts.ts
 /src/multi-pass/controller.ts
 /src/multi-pass/environment.ts

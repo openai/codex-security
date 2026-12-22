@@ -24,12 +24,12 @@ import {
   premiseEvidence,
   reportedDisposition,
   reportedUse,
-  verifyProposedDisposition,
-  verifyProposedUse,
+  verifyAssessment,
   type Claim,
 } from "./analyzers/repository/claims.js";
 import {
   claimDependencies,
+  claimFinding,
   preparePremises,
   reference,
   sameRevision,
@@ -73,11 +73,19 @@ import {
   evidencePageSize,
   type DependencyEvidenceRecord,
 } from "./evidence-sources.js";
-import { selectedReceiptKey, selectedReceiptValue } from "./evidence.js";
+import {
+  receiptBindings,
+  selectedReceiptKey,
+  selectedReceiptValue,
+} from "./evidence.js";
 import { createInvestigationWorkspace } from "./investigation-workspace.js";
 import { planSchema } from "./record-schemas.js";
-import { matchesPackage, parseDependencyPackage } from "./package.js";
-import { exploitabilityReportSchema } from "./report/schema.js";
+import {
+  matchesPackage,
+  parseDependencyPackage,
+  parseSubject,
+} from "./package.js";
+import { hostedReportSchema, hostedVerdict } from "./report/schema.js";
 import { readDependencyTarget } from "./source-identity.js";
 import { versionTools } from "./version-tools.js";
 
@@ -97,7 +105,7 @@ type Options = EndpointScope & {
   input?: unknown;
   signal?: AbortSignal;
   packet?: StackPacket;
-  reviewedDraft?: z.infer<typeof exploitabilityReportSchema>;
+  reviewedDraft?: HostedReport["report"];
   stackInput?: string;
   subject?: StackSubject;
 };
@@ -332,11 +340,31 @@ function citedEvidence(
 ) {
   const sources = new Map<string, unknown>();
   const receipts = new Map<string, unknown>();
+  const { bind, payloadDigest } = receiptBindings();
+  const read = (id: string) =>
+    records.get(id) ?? fail("Missing cited receipt " + id);
   for (const claim of claims) {
+    // A receipt ID can identify an import before wrapping. Compare the actual
+    // payload and origin with the evidence saved when verifying the claim.
+    for (const ref of claimFinding(claim.value)?.observations ?? []) {
+      const record = read(ref.sha256);
+      if (
+        record.server !== ref.server ||
+        record.tool !== ref.tool ||
+        payloadDigest(record) !== ref.originalPayloadSha256
+      )
+        fail("Changed cited receipt " + ref.sha256);
+    }
     const inputs = claimInputs(claim);
     for (const { id, source } of inputs.sources) sources.set(id, source);
     for (const id of inputs.wholeReceiptIds) {
-      const record = records.get(id)!;
+      const record = read(id);
+      if (
+        claim.value.kind === "premise" &&
+        claim.value.receiptHashes &&
+        claim.value.receiptHashes[id] !== dependencyRecordHash(record)
+      )
+        fail("Changed cited receipt " + id);
       receipts.set(id, {
         server: record.server,
         tool: record.tool,
@@ -344,20 +372,22 @@ function citedEvidence(
       });
     }
     for (const row of inputs.selected) {
-      const record = records.get(row.receiptId)!;
+      const record = read(row.receiptId);
+      if (canonicalJson(bind(record, row.selection)) !== canonicalJson(row))
+        fail("Changed cited receipt " + row.receiptId);
       const value = selectedReceiptValue(record, row.selection);
+      const frame =
+        record.server === "stack-packet" &&
+        selectedFrameIndex(row.selection.record) !== undefined;
       receipts.set(selectedReceiptKey(row), {
         receiptId: row.receiptId,
         server: record.server,
         tool: record.tool,
         selection: row.selection,
         originalPayloadSha256: row.originalPayloadSha256,
-        ...(value !== undefined &&
-          ((record.server === "stack-packet" &&
-            selectedFrameIndex(row.selection.record) !== undefined) ||
-            JSON.stringify(value).length <= evidencePageSize) && {
-            result: value,
-          }),
+        ...((frame || JSON.stringify(value).length <= evidencePageSize) && {
+          result: value,
+        }),
       });
     }
   }
@@ -463,19 +493,8 @@ function finalize(
     },
     uses,
   );
-  const draft = assembleExploitabilityReport(
-    metadata.cve ?? metadata.hypothesis.package,
-    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
-  );
-  const verdict = uses.some((u) => u.verdict === "exploitable")
-    ? "exploitable"
-    : uses.some((u) => u.verdict === "potentially_exploitable")
-      ? "potentially_exploitable"
-      : uses.some((u) => u.verdict === "unknown") || limitations.length
-        ? "unknown"
-        : "ruled_out";
-  draft.vulnerabilities[0]!.result = {
-    verdict,
+  vulnerability.result = {
+    verdict: hostedVerdict(uses, limitations),
     reason: [...new Set([...uses.map((u) => u.reason), ...limitations])].join(
       "\n",
     ),
@@ -488,7 +507,11 @@ function finalize(
     findingRefs: uses.map((_, i) => i),
     review: { status: "not_reviewed" },
   };
-  return { report: exploitabilityReportSchema.parse(draft) };
+  const draft = assembleExploitabilityReport(
+    metadata.cve ?? metadata.hypothesis.package,
+    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
+  );
+  return { report: hostedReportSchema.parse(draft) };
 }
 
 type ReportCommand = "draft" | "finalize";
@@ -506,6 +529,21 @@ async function executeHosted(
   const finalized = ["init", "next", "draft", "finalize"].includes(command)
     ? store.get("investigation", "final")
     : undefined;
+  if (finalized) {
+    const { report } = finalized;
+    const [issue] = report.vulnerabilities;
+    const subject = hostedReportSchema.shape.subject.parse(
+      parseSubject(metadata.cve ?? metadata.hypothesis.package),
+    );
+    if (
+      canonicalJson(report.target) !== canonicalJson(target) ||
+      canonicalJson(report.subject) !== canonicalJson(subject) ||
+      (issue.kind === "advisory"
+        ? issue.id !== metadata.cve
+        : issue.description !== metadata.hypothesis?.description.trim())
+    )
+      fail("Saved report does not match the pinned investigation.");
+  }
   if ((await readDependencyTarget(repo, signal))?.sha !== target.sha)
     fail("The pinned investigation checkout changed.");
   function readPacket() {
@@ -514,10 +552,16 @@ async function executeHosted(
       fail("The saved investigation is missing its stack packet.")
     );
   }
-  const { packet, batchCount } = store.read(() => ({
-    packet: readPacket(),
-    batchCount: store.size("observation-batch"),
-  }));
+  const { packet, batchCount, captureSources } = store.read(() => {
+    const packet = readPacket();
+    return {
+      packet,
+      batchCount: store.size("observation-batch"),
+      captureSources: packet.stacks.captures.map((_, index) =>
+        store.get("capture-source", String(index)),
+      ),
+    };
+  });
   const triggerAnalysis =
     context.triggerAnalysis ?? store.get("investigation", "triggers");
   const indexed = indexStackPacket({
@@ -527,7 +571,7 @@ async function executeHosted(
   const records = new Map(store.values("evidence").map((r) => [r.sha256, r]));
   const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
-    const source = store.get("capture-source", String(item.captureIndex));
+    const source = captureSources[item.captureIndex];
     const receiptId = dependencyRecordHash([
       source?.key ?? packet.inputDigest,
       item.id,
@@ -828,16 +872,7 @@ async function executeHosted(
                 fail("Unknown observation " + item.observationId))
               : undefined,
           };
-          const value: Claim["value"] =
-            "use" in item
-              ? { kind: "use", use: await verifyProposedUse(context, item.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    item.disposition,
-                  ),
-                };
+          const value = await verifyAssessment(context, item);
           return { item, value };
         }),
       );

@@ -42,55 +42,48 @@ export function truncateUtf8(text: string, budget: number): string {
 
 export function renderTextPreview(data: Buffer, budget: number): string {
   if (budget <= 0) return "";
-  let lines = decodeSource(data).replace(/\r\n?/gu, "\n").split("\n");
-  let first = 0,
-    last = lines.length;
-  while (first < last && !lines[first]!.trim()) first++;
-  while (last > first && !lines[last - 1]!.trim()) last--;
-  if (last - first === 1) {
-    const line = lines[first]!;
-    if (Buffer.byteLength(line) > budget) return truncateUtf8(line, budget);
-    // Joining a single substring can keep the whole decoded sample alive.
-    return lines.length === 1 ? line : Buffer.from(line).toString();
+  const raw = decodeSource(data).split(/\r\n?|\n/u);
+  const first = raw.findIndex((line) => line.trim());
+  if (first < 0) return "";
+  const last = raw.findLastIndex((line) => line.trim());
+  if (first === last) {
+    // Copy a trimmed substring so it doesn't retain the whole sample.
+    const line = truncateUtf8(raw[first], budget);
+    return raw.length === 1 ? line : Buffer.from(line).toString();
   }
-  lines = lines.slice(first, last);
-  const complete = lines.join("\n");
-  if (Buffer.byteLength(complete) <= budget) return complete;
-  const nonblank = lines.filter((line) => line.trim());
-  const remainder = nonblank.slice(12);
-  lines =
-    remainder.length <= 10
-      ? nonblank
-      : [
-          ...nonblank.slice(0, 12),
-          "...",
-          ...Array.from(
-            { length: 10 },
-            (_, index) =>
-              remainder[Math.floor((index * (remainder.length - 1)) / 9)]!,
-          ),
-        ];
-  if (!lines.length) return "";
-  const sampled = lines.join("\n");
+  let bytes = last - first; // newlines
+  for (let i = first; i <= last && bytes <= budget; i++)
+    bytes += Buffer.byteLength(raw[i]);
+  if (bytes <= budget) return raw.slice(first, last + 1).join("\n");
+  const selected = raw.filter((line) => line.trim());
+  if (selected.length > 22) {
+    const rest = selected.splice(12);
+    selected.push("...");
+    for (let i = 0; i < 10; i++)
+      selected.push(rest[Math.floor((i * (rest.length - 1)) / 9)]);
+  }
+  const sampled = selected.join("\n");
   if (Buffer.byteLength(sampled) <= budget) return sampled;
-  const render = (size: number) =>
-    lines
-      .map((line) => (line === "..." ? line : truncateUtf8(line, size)))
-      .join("\n");
+  // Find the widest common cap without allocating a preview for each guess.
+  const scratch = Buffer.allocUnsafe(budget);
   let low = 0,
-    high = Math.max(...lines.map((line) => Buffer.byteLength(line))),
-    best = "";
+    high = budget;
   while (low <= high) {
-    const middle = Math.floor((low + high) / 2),
-      candidate = render(middle);
-    if (Buffer.byteLength(candidate) <= budget) {
-      best = candidate;
-      low = middle + 1;
-    } else high = middle - 1;
+    const width = Math.floor((low + high) / 2);
+    let size = selected.length - 1; // newlines
+    for (const line of selected) {
+      size += line === "..." ? 3 : scratch.write(line, 0, width);
+      if (size > budget) break;
+    }
+    if (size <= budget) low = width + 1;
+    else high = width - 1;
   }
-  return best.trim() && best.trim() !== "..."
-    ? best
-    : truncateUtf8(sampled, budget);
+  if (high < 0) return truncateUtf8(sampled, budget);
+  const best = selected
+    .map((line) => (line === "..." ? line : truncateUtf8(line, high)))
+    .join("\n");
+  const content = best.trim();
+  return content && content !== "..." ? best : truncateUtf8(sampled, budget);
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */

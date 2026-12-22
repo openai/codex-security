@@ -489,7 +489,15 @@ describe("CodexSecurity headless patching", () => {
     "C:\\outside.ts",
     "C:outside.ts",
     "\\\\server\\share\\outside.ts",
-  ])("rejects a non-relative changed-file path: %s", async (changedFile) => {
+    "src/../",
+    "dir/",
+    "dir/.",
+    "src/dir/..",
+    "dir\\",
+    "dir\\.",
+    "src\\dir\\..",
+    "src/a\0.ts",
+  ])("rejects an invalid changed-file path: %p", async (changedFile) => {
     const { client, options } = await patchClient(() =>
       patchEvents({ ...verifiedResponse, changedFiles: [changedFile] }),
     );

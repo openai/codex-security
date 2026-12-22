@@ -505,8 +505,8 @@ test("full scan output retrieves dismissed occurrences beyond the preview", asyn
       expect(args[args.indexOf("--scan-id") + 1]).toBe(completedId);
       return {
         findingsPage: args.includes("--offset")
-          ? { findings: [dismissed] }
-          : { findings: [{}], nextOffset: 1 },
+          ? { scanId: completedId, findings: [dismissed] }
+          : { scanId: completedId, findings: [{}], nextOffset: 1 },
       };
     },
   });

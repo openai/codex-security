@@ -28,7 +28,10 @@ import {
   repositorySkill,
 } from "../src/validation/instructions.js";
 import { main } from "../src/cli.js";
-import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import {
+  exploitabilityReportSchema,
+  hostedReportSchema,
+} from "../src/validation/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -265,6 +268,26 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     time_budget_ms: 5000,
   });
   expect(trace).toHaveProperty("coverage");
+  // A bad dismissal in a mixed batch must also leave the valid use uncommitted.
+  await expect(
+    run(["record-assessments"], {
+      items: [
+        { id: "request", use: handler },
+        {
+          id: "dismissal",
+          disposition: {
+            scope: handler.scope,
+            kind: "dismissed",
+            reason: "No candidate identified.",
+            locations: [],
+            evidence: [],
+            observations: [],
+          },
+        },
+      ],
+    }),
+  ).rejects.toThrow(/coverage disposition requires original source/);
+  expect((await run(["next"])).assessments).toEqual([]);
   await run(["record-assessments"], {
     items: [{ id: "request", use: handler }],
   });
@@ -273,6 +296,7 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     observed_calls_found: 0,
   });
   const { report } = await run(["finalize", "--json"]);
+  expect(await run(["finalize", "--json"])).toEqual({ report });
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
     id: cve,
@@ -424,7 +448,11 @@ test("hosted assessments cite their own observations even when submitted in reve
   ];
   const { graph } = await run(init);
   expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
+  using read = spyOn(DependencyAttemptStore.prototype, "get");
   const { observations } = await run(["next"]);
+  expect(read.mock.calls.filter(([kind]) => kind === "capture-source")).toEqual(
+    [["capture-source", "0"]],
+  );
   expect(observations).toMatchObject(
     [2, 3].map((line) => ({
       leads: [{ sinkId: "decode", rawIndex: 0, caller: { path, line } }],
@@ -885,6 +913,60 @@ test("a finalized investigation from another report version gives recovery instr
   }
 });
 
+test("saved reports must match the pinned investigation and their findings", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-final-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-assessments"], {
+    items: [{ id: "handler", use: handler }],
+  });
+  const report = hostedReportSchema.parse((await run(["finalize"])).report);
+  const [issue] = report.vulnerabilities;
+  const [analysis] = issue.analyses;
+  using db = openSqliteDatabase(state);
+  const replace = db.prepare(
+    "UPDATE records SET value=? WHERE kind='investigation' AND id='final'",
+  );
+  const current = db.prepare(
+    "SELECT value FROM records WHERE kind='investigation' AND id='final'",
+  );
+  async function reject(changes: object, error: RegExp) {
+    const value = JSON.stringify({ report: { ...report, ...changes } });
+    replace.run(value);
+    await expect(run(["finalize", "--json"])).rejects.toThrow(error);
+    expect(current.get()?.["value"]).toBe(value);
+  }
+  for (const change of [
+    { target: { ...report.target, sha: "a".repeat(40) } },
+    { target: { ...report.target, repository: "other" } },
+    { subject: { kind: "advisory", id: cve } },
+    { vulnerabilities: [{ ...issue, description: "Different hypothesis" }] },
+  ])
+    await reject(change, /does not match the pinned investigation/u);
+
+  const invalid = /Invalid investigation record investigation\/final/u;
+  await reject({ target: undefined }, invalid);
+  await reject({ vulnerabilities: [] }, invalid);
+  await reject({ vulnerabilities: [issue, issue] }, invalid);
+  for (const change of [
+    { analyses: [] },
+    { analyses: [analysis, analysis] },
+    { analyses: [{ ...analysis, coverage: undefined }] },
+    { analyses: [{ ...analysis, audit: undefined }] },
+    { findings: [{ ...issue.findings[0], analyzer: "stacks" }] },
+    { findings: [{ ...issue.findings[0], conclusionClaim: undefined }] },
+    { result: { ...issue.result, verdict: "ruled_out" } },
+    { result: { ...issue.result, verdict: "exploitable" } },
+    { result: { ...issue.result, review: { status: "approved" } } },
+    ...[[], [0, 0], [9]].map((findingRefs) => ({
+      result: { ...issue.result, findingRefs },
+    })),
+  ])
+    await reject({ vulnerabilities: [{ ...issue, ...change }] }, invalid);
+  replace.run(JSON.stringify({ report }));
+  expect(await run(["finalize", "--json"])).toEqual({ report });
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
@@ -1154,6 +1236,7 @@ test("empty searches stay in coverage and require current evidence at export", a
   const { report } = await run(["finalize"]);
   const [issue] = report.vulnerabilities;
   expect(issue.findings).toEqual([]);
+  expect(await run(["finalize"])).toEqual({ report });
   expect(issue.result.verdict).toBe("unknown");
   expect(issue.analyses[0].coverage).toMatchObject({
     observations: { ids: [id], observed: 0, noMatch: 0, noCoverage: 1 },
@@ -1166,6 +1249,75 @@ test("empty searches stay in coverage and require current evidence at export", a
       },
     ],
   });
+});
+
+test("export rechecks premise receipts and observations before sealing", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-bindings-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const tool = { server: "debugger", tool: "inspect" };
+  const capture = async (value: string) =>
+    (await run(["record-evidence"], { ...tool, result: { value } })).receiptId;
+  const selected = await capture("projection");
+  const whole = await capture("quote");
+  const premise = await capture("premise");
+  const { claims } = await run(["record-claims"], {
+    claims: [
+      {
+        id: "scope",
+        scope: "decoder",
+        expectedRevision: 0,
+        statement: "The decoder is in scope.",
+        sources: [],
+        receiptIds: [premise],
+        dependencies: [],
+        receiptSelections: [
+          { receiptId: selected, textBlock: null, record: ["value"] },
+        ],
+      },
+    ],
+  });
+  const observation = {
+    ...tool,
+    sha256: whole,
+    supports: ["context"],
+    reason: "Observed in the debugger.",
+    quote: "quote",
+  };
+  const use = { ...handler, premises: claims, observations: [observation] };
+  await run(["record-assessments"], { items: [{ id: "request", use }] });
+  const draft = await run(["draft"]);
+  const store = new DependencyAttemptStore(state);
+  try {
+    const result = { structuredContent: { value: "changed" } };
+    for (const [id, change] of [
+      [selected, { result }],
+      [selected, { arguments: { changed: true } }],
+      [whole, { result }],
+      [whole, { tool: "other" }],
+      [premise, { result }],
+    ] as const) {
+      const original = store.get("evidence", id)!;
+      store.set("evidence", id, { ...original, ...change });
+      await expect(run(["finalize"])).rejects.toThrow(
+        "Changed cited receipt " + id,
+      );
+      expect(store.has("investigation", "final")).toBe(false);
+      store.set("evidence", id, original);
+    }
+    const projection = store.get("evidence", selected)!;
+    using db = openSqliteDatabase(state);
+    db.prepare("DELETE FROM records WHERE kind = 'evidence' AND id = ?").run(
+      selected,
+    );
+    await expect(run(["draft"])).rejects.toThrow(
+      "Missing cited receipt " + selected,
+    );
+    store.set("evidence", selected, projection);
+    expect(await run(["finalize"])).toEqual(draft);
+  } finally {
+    store.close();
+  }
 });
 
 test("a file receipt must match the supplied digest and cannot impersonate a host capture", async () => {

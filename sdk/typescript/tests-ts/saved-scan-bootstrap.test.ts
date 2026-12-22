@@ -1390,3 +1390,28 @@ test("generation-bound history survives removal and replacement of a linked work
   git(linked, "init", "-q");
   expect(await f.select("latest")).toBe(other!.scanId);
 });
+
+test("scan lookups preserve prefixes and UUID spellings but resolved IDs are exact", async () => {
+  const scanId = "deadbeef-aaaa-4000-8000-aaaaaaaaaaaa";
+  const scanDir = process.cwd();
+  const dependencies = {
+    currentDirectory: () => scanDir,
+    runWorkbench: async (): Promise<JsonObject> => ({
+      scans: [{ scanId: "deadbeef" }],
+      scan: { scanId, scanDir, progress: { status: "complete" } },
+    }),
+  };
+  for (const selector of [
+    "DEADBEEF",
+    scanId.replaceAll("-", ""),
+    "urn:uuid:" + scanId,
+    "{" + scanId.toUpperCase() + "}",
+  ])
+    expect((await resolveCompletedScan(selector, dependencies)).scanId).toBe(
+      scanId,
+    );
+  for (const selector of ["deadbee", "badbeef0", "latest"])
+    await expect(resolveCompletedScan(selector, dependencies)).rejects.toThrow(
+      "different scan",
+    );
+});

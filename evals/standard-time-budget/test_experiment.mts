@@ -291,6 +291,13 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
   assert.equal(baseline.reference.missing, 1);
   assert.equal(unsuccessful.reference.delivery.recall, 0.25);
 
+  assert.equal(unsuccessful.reference.meanElapsedMs, null);
+  await saveJson(join(cwd, "after", "runs.json"), [
+    { ...runs[1], elapsedMs: "20" },
+    { ...runs[2], elapsedMs: 30 },
+  ]);
+  assert.throws(() => compare("after"), /Invalid elapsedMs/u);
+
   for (const mixed of [
     { ...runs[0], advisoryBudgetMinutes: config.budgetMinutes },
     { ...runs[1], reasoningEffort: "low" },

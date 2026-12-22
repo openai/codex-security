@@ -1,6 +1,8 @@
+import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
 import { isNumberObject } from "node:util/types";
-import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import Ajv2020 from "ajv/dist/2020.js";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import schema from "../schemas/external-findings.schema.json" with { type: "json" };
 import type {
   Provider,
@@ -8,7 +10,25 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import { isRecord, wireJson } from "./record.js";
+
+const SCANNER_IMPORT_MEDIA_TYPE =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+
+export function scannerImportMediaType(provider: Provider) {
+  return provider === "crowdstrike" || provider === "tenable"
+    ? SCANNER_IMPORT_MEDIA_TYPE
+    : "application/json";
+}
+
+export function checkScannerImportMedia(response: Response, expected: string) {
+  if (expected !== SCANNER_IMPORT_MEDIA_TYPE) return;
+  const actual = response.headers.get("Content-Type")?.split(";", 1)[0];
+  if (actual?.trim().toLowerCase() !== expected)
+    throw new CodexSecurityError(
+      "Cloud returned an unexpected scanner import representation.",
+    );
+}
 
 const ajv = new Ajv2020({
   strict: false,
@@ -134,7 +154,7 @@ function materializeDetailDefaults(
   const name = reference.split("/").at(-1)!;
   const modelSchema = target === "local" ? localSchema : schema;
   const definition: ModelSchema =
-    modelSchema.$defs[name as keyof typeof schema.$defs]!;
+    modelSchema.$defs[name as keyof typeof schema.$defs];
   const key = `${target}:${reference}`;
   let check = detailValidators.get(key);
   if (!check) {
@@ -401,9 +421,6 @@ type ValidateNumber = (value: number) => void;
 const evidenceNumber: ValidateNumber = (value) =>
   requireJsonNumber(value, "Evidence");
 
-const rawJson = JSON as JSON & {
-  isRawJSON?(value: unknown): value is { rawJSON: string };
-};
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
 export function checkEmittedJsonNumber(
   value: unknown,
@@ -413,7 +430,7 @@ export function checkEmittedJsonNumber(
     check(value);
     return value;
   }
-  if (!rawJson.isRawJSON?.(value)) return;
+  if (!wireJson.isRawJSON?.(value)) return;
   const token: unknown = JSON.parse(value.rawJSON);
   if (typeof token !== "number") return;
   check(token);
