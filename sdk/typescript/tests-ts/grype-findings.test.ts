@@ -319,7 +319,15 @@ test("nested Java members keep their identity across Syft path formats and point
   const legacy = path + ":lib/a.jar:b.jar";
   const fullPath = path + "!/lib/a.jar!/b.jar";
   const modern = jar({ path, fullPath }, "", "pkg:maven/org.example/parser@1");
+  const mixed = path + ":lib/a.jar!/b.jar";
+  const literal = "!/lib/x:one.jar";
+  expect(jar({ path, fullPath: mixed + literal }).source_finding_id).toBe(
+    jar({ path, fullPath: fullPath + literal }).source_finding_id,
+  );
   for (const variant of [
+    jar({ path, fullPath: mixed }),
+    jar({ path, fullPath: path + "!/lib/a.jar" }, path + "!/lib/a.jar:b.jar"),
+    jar({ path, fullPath: path + "!/lib/a.jar", accessPath: "/" + fullPath }),
     jar({ path }, legacy + ":parser"),
     jar({ path }, legacy + ":org.example:parser"),
     jar({ path, fullPath: path, accessPath: "/" + path }, legacy),
@@ -341,6 +349,7 @@ test("nested Java members keep their identity across Syft path formats and point
     expect(variant.evidence.locations).toEqual([{ path, line: null }]);
   }
   for (const other of [
+    jar({ path, fullPath, accessPath: fullPath + "!/lib/a.jar!/b.jar" }),
     jar({ path }, path + ":other.jar"),
     jar({ path, fullPath }, "", "pkg:maven/org.other/parser@1"),
   ])

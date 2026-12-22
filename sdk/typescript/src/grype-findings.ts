@@ -88,13 +88,13 @@ function archivePaths(raw: string, access: string, java: boolean) {
     "/" + path.replace(/^(?:\.?\/)?(?:[a-z]:\/?)?/iu, "");
   const resolved = nameOf(raw);
   const literal = raw && nameOf(access).startsWith(resolved);
-  const separator = java ? /!\/|:/gu : /!\//gu;
+  const separator = java ? /!\/|:(?![\\/])/gu : /!\//gu;
   return (path: string, member = "") => {
     if (!path) return "";
     let name = nameOf(path);
     // The literal outer filename may end in the same bytes as the member.
     if (resolved.endsWith(name)) return "";
-    if (member && name.endsWith(member)) return member;
+    if (!literal && member && name.endsWith(member)) return member;
     if (literal || resolved.search(separator) >= 0) {
       const start = name.indexOf(resolved);
       if (start >= 0) name = name.slice(start + resolved.length);
@@ -107,10 +107,21 @@ function archivePaths(raw: string, access: string, java: boolean) {
           name = name.slice(resolved.length - offset);
       }
     }
-    const index = name.indexOf("!/");
-    if (index >= 0) return name.slice(index);
-    return java ? (name.match(/:(?![\\/]).*/su)?.[0] ?? "") : "";
+    const first = name.search(separator);
+    if (first < 0) return "";
+    // A colon before !/ is a member boundary only after a known outer name.
+    const modern = name.indexOf("!/");
+    return modern > first && !resolved.endsWith(name.slice(0, first))
+      ? name.slice(modern)
+      : name.slice(first);
   };
+}
+
+// A modern member can contain a literal colon. Convert only the legacy prefix.
+function modernMember(suffix: string) {
+  return suffix.replace(/^:.*?(?=!\/|$)/su, (legacy) =>
+    legacy.replaceAll(":", "!/"),
+  );
 }
 
 function parseArtifact(artifact: Record<string, unknown>, source: Source) {
@@ -166,11 +177,16 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
     if (location) paths.add(location);
     const outer =
       location || raw || file || full.slice(0, full.length - member.length);
-    const suffix = member || tail || suffixOf(native(virtual));
-    const entry = suffix.startsWith(":")
-      ? suffix.replaceAll(":", "!/")
-      : suffix;
     if (!outer) continue;
+    // Syft may name a parent archive in fullPath and a deeper member
+    // in accessPath or Java metadata. Extend only a matching parent.
+    let entry = "";
+    for (const name of [member, tail, suffixOf(native(virtual))]) {
+      const suffix = modernMember(name);
+      if (suffix.startsWith(entry + "!/")) entry = suffix;
+      else if (java && suffix.startsWith(entry + ":"))
+        entry += modernMember(suffix.slice(entry.length));
+    }
     members.add(locationId(entry ? outer + "\0" + entry : outer));
   }
   const manifests = [...paths].filter(manifestPath);
