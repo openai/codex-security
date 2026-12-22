@@ -336,6 +336,17 @@ describe("scan activity", () => {
     expect(call("exec_command", { cmd })?.paths).toEqual(["c"]);
   });
 
+  test.each(["/opt/homebrew/bin/zsh", "/nix/store/abc-bash-5.3/bin/bash"])(
+    "keeps paths in live and saved commands launched by %s",
+    (shell) => {
+      const script = 'cat "/repo/source file.ts"';
+      const cmd = `${shell} -lc '${script}'`;
+      const expected = { description: script, paths: ["source file.ts"] };
+      expect(command(cmd)).toMatchObject(expected);
+      expect(call("exec_command", { cmd })).toMatchObject(expected);
+    },
+  );
+
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
     const python = "python -c 'print(1)'";
     expect(command(python)?.description).toBe(python);
@@ -402,6 +413,7 @@ describe("scan activity", () => {
       "/bin/zsh -lc unquoted-script",
       "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
+      "/opt/bin/notbash -lc 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
       "pwsh -f example.ps1 -c 'argument'",
