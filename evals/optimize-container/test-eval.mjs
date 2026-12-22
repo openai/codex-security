@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { trials } from "./experiment.mjs";
+import { compareReleases } from "./releases.mjs";
 import { evaluate, grade } from "./grade.mjs";
 import { layoutDockerfile, layoutPrompt } from "./fixtures/proposal/index.mjs";
 
@@ -140,4 +141,155 @@ test("require Docker evidence, preserve missing trials and detect edited prompts
   for (const arm of Object.values(result.scores)) assert.equal(arm.invalid, 15);
   await writeFile(join(out, "01", "prompt.txt"), "edited");
   await assert.rejects(evaluate(out, [out]), /Modified prompt/);
+});
+
+function releases() {
+  return ["program", "dependency"].map((name) => ({
+    name,
+    plan: {
+      source: "original",
+      probe: "smoke",
+      validation: [{ probe: "reserved", checks: ["locale"] }],
+      candidates: [{ app: "app", dev: "dev", updatedApp: "app-" + name }],
+      updatedSource: "original-" + name,
+      updateValidation: { probe: name, checks: ["version"] },
+    },
+  }));
+}
+
+function measuredReport() {
+  const candidate = {
+    id: "app",
+    dev: "dev",
+    compatible: true,
+    updateValidation: { verified: true },
+    layerCosts: { pairBytes: 100, update: { appBytes: 10, sourceBytes: 20 } },
+    savings: { minimumSavedBytes: 10, blockers: [] },
+  };
+  return {
+    source: { updateValidation: { verified: true } },
+    updateMode: "measured",
+    candidates: [candidate],
+    selected: structuredClone(candidate),
+  };
+}
+
+test("review all releases before running any comparison", async () => {
+  let calls = 0;
+  const run = (entries) =>
+    compareReleases(entries, () => {
+      calls++;
+      return measuredReport();
+    });
+  await assert.rejects(run(releases().slice(0, 1)), /at least two/);
+  const [pair] = releases()[1].plan.candidates;
+  for (const [change, reason] of [
+    [{ updatedSource: undefined }, /measured rebuilds/],
+    [{ updateValidation: undefined }, /measured rebuilds/],
+    [{ candidates: [{ ...pair, updatedApp: undefined }] }, /measured rebuilds/],
+    [{ updatedSource: "original-program" }, /Repeated source rebuild/],
+    [{ source: "other" }, /may differ/],
+    [{ candidates: [{ ...pair, dev: "other" }] }, /may differ/],
+    [{ validation: [] }, /may differ/],
+    [{ hosts: { shared: 1 } }, /may differ/],
+  ]) {
+    const entries = releases();
+    Object.assign(entries[1].plan, change);
+    await assert.rejects(run(entries), reason);
+  }
+  assert.equal(calls, 0);
+});
+
+test("a verified keep decision counts as a change, a failed reference does not", async () => {
+  const entries = releases();
+  const original = structuredClone(entries);
+  const stable = await compareReleases(entries, measuredReport);
+  assert.equal(stable.status, "stable");
+  assert.deepEqual(entries, original);
+  const changed = await compareReleases(entries, (name) => {
+    const report = measuredReport();
+    if (name === "dependency") {
+      report.selected = null;
+      Object.assign(report.candidates[0], {
+        compatible: false,
+        error: "failed release check",
+        updateValidation: { verified: false },
+      });
+    }
+    return report;
+  });
+  assert.equal(changed.status, "changed");
+  assert.deepEqual(
+    changed.releases.map((r) => r.selected),
+    [0, null],
+  );
+  assert.equal(changed.releases[1].options[0].error, "failed release check");
+  assert.equal(changed.releases[1].options[0].updateBytes, undefined);
+  assert.equal(changed.releases[1].sourceUpdateBytes, 20);
+  const failed = await compareReleases(entries, (name) =>
+    name === "program"
+      ? { source: { error: "missing migration" }, selected: null }
+      : measuredReport(),
+  );
+  assert.equal(failed.status, "inconclusive");
+  assert.equal(failed.releases[0].error, "missing migration");
+  assert.equal(failed.releases[1].selected, 0);
+});
+
+test("unknown costs and unverified rebuilds cannot establish a stable result", async () => {
+  const entries = releases();
+  const incomplete = measuredReport();
+  incomplete.selected = null;
+  incomplete.candidates[0].savings.minimumSavedBytes = null;
+  assert.equal(
+    (await compareReleases(entries, () => incomplete)).status,
+    "inconclusive",
+  );
+  for (const target of [incomplete.source, incomplete.candidates[0]]) {
+    target.updateValidation.verified = false;
+    await assert.rejects(
+      compareReleases(entries, () => incomplete),
+      assert.AssertionError,
+    );
+    target.updateValidation.verified = true;
+  }
+});
+
+test("a joint deployment compares top-level configurations and fleet costs", async () => {
+  const entries = releases().map(({ name, plan }) => ({
+    name,
+    plan: {
+      services: [plan],
+      configurations: [[null], [0]],
+      hosts: { app: 10, dev: 1 },
+    },
+  }));
+  const fleet = { savedBytes: 200, afterOneUpdateSavedBytes: 180 };
+  const option = {
+    compatible: true,
+    indexes: [0],
+    savings: {},
+    layerCosts: { fleet },
+    updateBytes: 24,
+  };
+  const result = await compareReleases(entries, () => ({
+    services: [measuredReport()],
+    configurations: [
+      {
+        compatible: true,
+        indexes: [null],
+        layerCosts: { fleet: { savedBytes: 0, afterOneUpdateSavedBytes: 0 } },
+        savings: { blockers: ["No production image savings"] },
+      },
+      option,
+    ],
+    selected: structuredClone(option),
+    sourceUpdateBytes: 22,
+  }));
+  assert.equal(result.status, "stable");
+  assert.equal(result.releases[0].selected, 1);
+  assert.deepEqual(result.releases[0].options[1].fleet, fleet);
+  assert.equal(result.releases[1].options[1].updateBytes, 24);
+  entries[0].plan.configurations.reverse();
+  await assert.rejects(compareReleases(entries, measuredReport), /may differ/);
 });

@@ -25,6 +25,12 @@ Use one agent for the Dockerfile and proposed tests. Keep the acceptance decisio
 - Freeze the recipes and image IDs before final validation. Have the operator or an independent test harness supply a reserved workload. Include it in `validation` so the same app and dev must pass every workload. If that failure informs another repair, reserve new cases before retesting. If independent validation is unavailable, report that gap and mark the proposal unverified. Keep the original if there is no validated improvement.
 - Rebuild the source and each production candidate after the same representative change, such as a version bump or dependency update. Check that each rebuilt image actually includes the change. Supply the IDs as `updatedSource` and `updatedApp` and a reviewer-owned `updateValidation` workload in the final comparison. Keep stable data and tools below frequently changed files. A tiny last COPY can hide an expensive update.
 
+## Compare representative releases
+
+Test a frequent application edit and a dependency or base refresh when both occur in practice. Start each change from the same original and the same frozen app/dev pairs. Keep order, workloads, host counts, peers and configurations fixed. Only change `updatedSource`, each `updatedApp` and the release-specific `updateValidation`. Run a separate `--plan` comparison for each and retain both reports.
+
+Report the selected pair or configuration, update bytes and blockers for each release. Distinguish a failed original from a verified decision to keep it. If the selection changes, explain which layers or checks caused it. Avoid picking an overall winner without evidence about release frequency. Never add the cold install cost once per update.
+
 ## Executable comparison
 
 Use full sha256 IDs for immutable local Docker images. Supply only synthetic, non-secret env and args shared by both deployments.

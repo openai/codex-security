@@ -1,10 +1,8 @@
 // Run only on a disposable local Docker daemon. Keep plans and probes outside
 // the application context and use the real CLI entrypoint for every verdict.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { mkdir, open, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   docker,
@@ -14,16 +12,16 @@ import {
   withDocker,
 } from "../../sdk/typescript/bin/optimize-container/scripts/compare.mjs";
 import { buildImage } from "../../sdk/typescript/bin/optimize-container/demo/run.mjs";
+import { runPlan } from "./run-plan.mjs";
 
 const repo = resolve(import.meta.dirname, "../..");
-const cli = join(repo, "sdk/typescript/bin/codex-security.mjs");
 const [output, ...requests] = process.argv.slice(2);
-const quick = ["translation", "orders", "shared"];
+const quick = ["translation", "orders", "shared", "releases"];
 const cases = requests.length ? requests : quick;
 assert(
   output &&
     cases.every((name) => [...quick, "scanner", "proposal"].includes(name)),
-  "Usage: node evals/optimize-container/run.mjs NEW_DIRECTORY [translation orders shared scanner proposal]",
+  "Usage: node evals/optimize-container/run.mjs NEW_DIRECTORY [translation orders shared releases scanner proposal]",
 );
 if (cases.includes("proposal"))
   assert(
@@ -76,30 +74,9 @@ for (const name of cases) {
         [id, ...args],
       );
     },
-    async compare(label, plan) {
+    compare(label, plan) {
       console.log(name, label);
-      await save(label + "-plan", plan);
-      const path = join(dir, label + "-report.json");
-      const file = await open(path, "wx");
-      try {
-        const child = spawn(
-          process.execPath,
-          [
-            cli,
-            "optimize-container",
-            "--plan",
-            join(dir, label + "-plan.json"),
-          ],
-          { cwd: dir, stdio: ["ignore", file.fd, "inherit"] },
-        );
-        const [code] = await once(child, "close");
-        assert(code === 0 || code === 1, "CLI failed with status " + code);
-        const report = JSON.parse(await readFile(path, "utf8"));
-        assert.equal(code, report.selected ? 0 : 1);
-        return report;
-      } finally {
-        await file.close();
-      }
+      return runPlan(dir, label, plan);
     },
   };
   const start = Date.now();

@@ -21,7 +21,7 @@ unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDE
 node evals/optimize-container/run.mjs "$out/quick"
 ```
 
-This runs the first four cases. To repeat only the orders case, use a new output directory and append `orders` to the command. Each fixture saves its plans, CLI reports and a summary. Expect some CLI plans to return status 1. The runner verifies when that should happen. It removes temporary tags, containers and volumes. BuildKit caches remain on the executor. After an interruption, inspect resources before discarding the executor.
+This runs the first five cases. To repeat only the orders case, use a new output directory and append `orders` to the command. Each fixture saves its plans, CLI reports and a summary. Expect some CLI plans to return status 1. The runner verifies when that should happen. It removes temporary tags, containers and volumes. BuildKit caches remain on the executor. After an interruption, inspect resources before discarding the executor.
 
 | Case           | What would fool a weaker optimizer                                                               | Expected decision                                                                                              |
 | -------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
@@ -29,13 +29,14 @@ This runs the first four cases. To repeat only the orders case, use a new output
 | Update         | The last layer is a 13-byte notice. A version bump changes the layer underneath                  | Verify the new version, choose the split layout and reject stale or wrong targets                              |
 | Orders         | An upgrade can read a previous order and still fail to update it                                 | Reject lost state and the wrong group, accept the working non-root pair                                        |
 | Shared host    | Two individually smaller pairs duplicate tools, or bundle changing code with stable dependencies | Compare nine configurations per experiment. Share tools across dev images and update only the changing program |
+| Releases       | Two layouts with the same cold size put different files last                                     | Select opposite COPY orders for a program edit and a dictionary refresh                                        |
 | Debian scanner | A flattened app shrinks while dev still needs the entire original                                | Keep the original after checking help, mock scans, SQLite history, JSON and SARIF                              |
 
 The update case keeps the version assertion in a reviewer-owned `updateValidation` workload. The CLI must check the rebuilt source and candidate on both fresh and replacement runs. In `translation/invalid-updates-report.json`, both the original v1 app ID and the different v1 development ID must fail as updates. The working v1 app passes the normal language tests in either case.
 
 The shared case also compares two layouts with identical development images in `shared/near-tie-report.json`. Bundling 64 KiB of developer tools in production avoids duplicating only a short preview script on a shared host. Both choices meet the cost limits. The lean app should win because the lower of its two savings is within 1 KiB of the best value and it saves more in production through one update.
 
-For the fifth case, build a **tagged** local scanner using the repository Dockerfile. This is a larger build with network access during packaging. Use a new tag on the disposable daemon. The evaluator does not remove this input tag.
+For the scanner case, build a **tagged** local scanner using the repository Dockerfile. This is a larger build with network access during packaging. Use a new tag on the disposable daemon. The evaluator does not remove this input tag.
 
 ```sh
 docker build --target scanner -t optimizer-eval:input --iidfile "$out/scanner.id" .
@@ -43,6 +44,30 @@ SCANNER_IMAGE=$(cat "$out/scanner.id") node evals/optimize-container/run.mjs "$o
 ```
 
 The cases use small synthetic applications and a real packaged scanner with empty input and synthetic findings. File lengths, expected outputs and known layer boundaries supply independent assertions. The tests check uncompressed local bytes. They cannot predict compressed registry traffic, startup distributions, vulnerability counts or all future update patterns.
+
+## Compare representative releases
+
+Use the same Docker setup as the quick checks. To run just the self-contained two-release example, use a fresh directory.
+
+```sh
+node evals/optimize-container/run.mjs "$out/example" releases
+```
+
+Both layouts save 32 KiB at installation. Editing only the program costs 4 KiB with the program last and 12 KiB with the dictionary last. Changing only the dictionary costs 12 KiB and 8 KiB respectively. The test checks the bytes against the known file lengths and requires a different winner for each change.
+
+For your own builds, use a clean PATH with trusted executables outside the checkout and all plan directories. Supply two or more measured [comparison plans](../../sdk/typescript/docs/cli.md#optimize-a-container-image) and keep the images tagged locally until the comparison finishes.
+
+```sh
+node evals/optimize-container/releases.mjs "$out/comparison" edit.json runtime.json
+```
+
+1. Freeze the original, ordered app/dev pairs, checks, reserved workloads, retained images and host counts. If you supply multiple services, also freeze their order and `configurations`. Each plan must use the same fields and values, including any explicit defaults. Proposal files are resolved before comparing the plans.
+2. Rebuild from that baseline independently for each change. Only `updatedSource`, each `updatedApp` and `updateValidation` may vary. Each plan needs a distinct set of rebuilt source IDs. Use a release check that would fail against the old version. An application health check alone can pass on the wrong release.
+3. Read `summary.json` alongside the numbered plan snapshots and CLI reports. The file numbers start at one. Each `selected` is the zero-based position in `options`, matching the original candidate or configuration order. A valid `null` means keep the original. For multiple services, inspect the configuration's `indexes` even if a service has a different winner in isolation.
+
+A `stable` result means all tested releases made the same decision. A `changed` result means at least one decision differed. Both exit successfully. A failed reference or missing required prices gives `inconclusive` and exit status 1. Invalid input or a CLI execution failure stops the benchmark. Check errors, blockers and the original reports before adopting a winner. The reports may contain raw service diagnostics.
+
+Each plan runs the real CLI, including baseline checks. Budget for those repeated tests. Compare `updateBytes` for an app or deployment, and `fleet.updateBytes` when using host counts. Optional gzip estimates are separate. These runs model alternative next releases with the previous version cached. They do not simulate consecutive upgrades, apply release weights or change CLI ranking.
 
 ## One agent proposes a layout
 
