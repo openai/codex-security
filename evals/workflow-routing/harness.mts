@@ -1,11 +1,12 @@
 import { hash } from "node:crypto";
 import { cp, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  ThreadEvent,
-  ThreadOptions,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { codexSettings, threadSettings } from "../secret-discovery/harness.mts";
+import type { ThreadEvent } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import {
+  codexSettings,
+  threadSettings,
+  type StreamedEvalClient,
+} from "../secret-discovery/harness.mts";
 import { deepScanPermissionProfileFallbackError } from "../secret-discovery/runtime.mts";
 import { cases, routingPrompt, type RoutingCase } from "./cases.mts";
 
@@ -132,14 +133,7 @@ export function gradeRoutingTrace(
   };
 }
 
-export interface RoutingCodex {
-  startThread(options: ThreadOptions): {
-    runStreamed(
-      prompt: string,
-      options: { signal: AbortSignal },
-    ): Promise<{ events: AsyncIterable<ThreadEvent> }>;
-  };
-}
+export type RoutingCodex = StreamedEvalClient;
 
 export async function runRoutingCase(
   prepared: Awaited<ReturnType<typeof prepareRoutingEval>>,

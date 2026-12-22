@@ -18,6 +18,14 @@ security plugin, and TypeScript declarations, and uses ES modules.
 The [CLI reference](cli.md), [findings guide](findings-service.md), and
 [online documentation](https://learn.chatgpt.com/docs/security) include more examples.
 
+For releases published under both names, `@openai/daybreak` provides the
+same SDK exports, including `CodexSecurity`, `/server` and the schema paths.
+Existing `@openai/codex-security` imports remain supported. To switch, use
+the matching version, change your dependency and imports together, update
+local schema references and regenerate the lockfile. Use one package name
+across libraries that exchange SDK instances or check errors with `instanceof`.
+Each installation has its own class identities.
+
 Before version `1.0.0`, minor releases may change the public API.
 
 ## Install
@@ -351,6 +359,14 @@ cites submitted text. Both provenance and record freshness can omit `validatedAt
 
 Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
 Custom providers implement `validate()` and optionally `validateBatch()`.
+Return a disposition, a nonblank report, and provider provenance for each finding.
+When the finding has an `occurrenceId`, any supplied `record.itemId` must match it.
+Return batch assessments in input order. The SDK passes copies of findings to
+the provider and validates copies of its replies. Findings and replies,
+including extension fields, must support `structuredClone()`. The context's
+abort signal stays live. A malformed or uncopyable reply is deferred
+individually. If any input cannot be copied, the SDK skips that provider call.
+If a batch returns the wrong number of replies, the SDK defers the entire batch.
 External registry discovery is unsupported. Other public types include
 `ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
 `ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
@@ -555,9 +571,16 @@ using the file-only handoff can first surface findings when the SDK seals its
 result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
 to read from a saved cursor.
 
-Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
-subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
-totals. `onUsageObservation` reports the native token measurement time
+Use `onProgress` for scan progress. File counts describe the scan scope and
+progress reported by workers. The optional `reviewItems` counts come from
+saved workbench checkpoints. A file can require multiple reviews. On a
+failed or canceled local Standard scan with default validation, use
+`scans show SCAN_ID` to see the last phase reported directly by the primary
+model when available.
+
+Use `onMeasurement` for observed token/cost subtotals, coverage, and
+collection time. `onCost` and `onUsage` report complete totals.
+`onUsageObservation` reports the native token measurement time
 (`tokensUpdatedAt`) and account-wide allowance readings (`accountRateLimits`).
 Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
@@ -958,14 +981,22 @@ preview changes, show the new preview for review.
 
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Local imports support
-custom provider names and Tenable. Cloud eligibility depends on the provider
-contract and selected destination.
+custom provider names.
+Cloud eligibility depends on the provider contract and selected destination.
 
 To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
+
+For CrowdStrike FCS reports, set `sourceCheckout` in the third argument of
+`prepareExternalPublication` or `prepareNormalizedExternalPublication` to
+the directory that FCS scanned. It defaults to the current working directory.
+Cloud publication checks the files and Git remote against the report and
+destination. Saved imports use their original checkout. The standalone
+`readCrowdStrikeFindings(path, url, "cloud")` reader applies Cloud limits
+per detection. Omitting the third argument preserves local limits.
 
 In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
@@ -1004,6 +1035,12 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For Tenable files, set `sourceRepositoryUrl` to the independently verified
+clone URL. When calling `prepareNormalizedExternalPublication()` for Tenable,
+pass that URL in `options.sourceRepositoryUrl` or in the third argument's
+`sourceRepositories`. The SDK checks the report and each finding against
+that URL. Stored findings reuse the repository verified during local import.
+
 For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
 when mapping a report to a custom Git server. If the hosting service is unknown,
 `/team/project` and `/team/project.git` can identify different repositories.
@@ -1011,6 +1048,9 @@ For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
 when preparing a file or normalized report. This lets the reader and checkout
 use the same rules for SSH remotes and the `.git` suffix. The standalone
 `readTenableFindings()` reader accepts this list as its third argument.
+Its optional fourth argument selects the validation target, `"local"` by
+default. Pass `"cloud"` to apply Cloud limits and report excluded rows
+before publication.
 
 #### Collect and normalize scanner evidence
 
