@@ -141,6 +141,72 @@ export async function appServerCyberAccessProgram(
     : undefined;
 }
 
+function supportsEffort(entry: Record<string, unknown>, config: JsonObject) {
+  const efforts = entry["supportedReasoningEfforts"];
+  return (
+    Array.isArray(efforts) &&
+    efforts.some(
+      (effort) =>
+        isRecord(effort) &&
+        effort["reasoningEffort"] === config["model_reasoning_effort"],
+    )
+  );
+}
+
+function daybreakAvailable(access: Record<string, unknown> | undefined) {
+  const availability = access?.["daybreakAvailability"];
+  return (
+    availability !== "enrollmentRequired" &&
+    availability !== "unavailableForModel"
+  );
+}
+
+export type MultiPassModels = { solver: string; reviewer: string };
+
+// A caller may have Red access on a different model while requesting Blue for
+// this patch. Use that information for model preference only, never for access.
+export async function preferredMultiPassModels(
+  defaults: { blue: MultiPassModels; red: MultiPassModels },
+  config: JsonObject,
+  program: CyberAccessProgram | undefined,
+  request: AppServerRequest,
+): Promise<MultiPassModels | undefined> {
+  if (program === "standard" || config["daybreak"] === false) return;
+  if (!program) {
+    if (config["daybreak"] !== true) return;
+    const features = await daybreakFeatures(request).catch(() => undefined);
+    if (features?.get("cli_daybreak") !== true) return;
+  }
+
+  let blue = false;
+  let red = false;
+  const compatible = new Set<string>();
+  // Inspect every page before deciding that a caller has Blue only.
+  try {
+    for await (const entry of listEntries(request, "model/list", {
+      includeHidden: false,
+    })) {
+      if (entry["hidden"] === true || typeof entry["model"] !== "string")
+        continue;
+      const access = asRecord(entry["availableAccessPrograms"]);
+      const programs = access?.["cyber"];
+      if (!Array.isArray(programs) || !daybreakAvailable(access)) continue;
+      blue ||= programs.includes("daybreakBlue");
+      red ||= programs.includes("daybreakRed");
+      if (
+        (program ? programs.includes(program) : daybreakProgram(programs)) &&
+        supportsEffort(entry, config)
+      )
+        compatible.add(entry["model"]);
+    }
+  } catch {
+    return;
+  }
+  if (!blue && !red) return;
+  const pair = red ? defaults.red : defaults.blue;
+  if (compatible.has(pair.solver) && compatible.has(pair.reviewer)) return pair;
+}
+
 // A catalog row is a hint. Inference still enforces model and program access.
 export async function preferredPatchModel(
   config: JsonObject,
@@ -162,30 +228,19 @@ export async function preferredPatchModel(
     return {
       reason: `Codex did not list ${PREFERRED_PATCH_MODEL} as available`,
     };
-  const efforts = entry["supportedReasoningEfforts"];
-  if (
-    !Array.isArray(efforts) ||
-    !efforts.some(
-      (effort) =>
-        isRecord(effort) &&
-        effort["reasoningEffort"] === config["model_reasoning_effort"],
-    )
-  )
+  if (!supportsEffort(entry, config))
     return {
       reason: `Codex did not confirm effort support for ${PREFERRED_PATCH_MODEL}`,
     };
 
   const access = asRecord(entry["availableAccessPrograms"]);
   const programs = Array.isArray(access?.["cyber"]) ? access["cyber"] : [];
-  const availability = access?.["daybreakAvailability"];
   const requested =
     program ?? (daybreak ? daybreakProgram(programs) : "standard");
   if (
     !requested ||
     !programs.includes(requested) ||
-    (daybreak &&
-      (availability === "enrollmentRequired" ||
-        availability === "unavailableForModel"))
+    (daybreak && !daybreakAvailable(access))
   )
     return {
       reason: `Codex did not confirm the requested access for ${PREFERRED_PATCH_MODEL}`,

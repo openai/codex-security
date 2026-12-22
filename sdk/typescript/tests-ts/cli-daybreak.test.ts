@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import {
   appServerCyberAccessProgram,
+  preferredMultiPassModels,
   preferredPatchModel,
 } from "../src/cli-daybreak.js";
 import type { JsonObject } from "../src/config.js";
+import { flow } from "../src/multi-pass/prompts.js";
 
 type Request = Parameters<typeof appServerCyberAccessProgram>[4];
 
@@ -46,6 +48,103 @@ function catalog(
     ],
   };
 }
+
+const defaults = flow.modelDefaults;
+const effort = { model_reasoning_effort: "high" };
+function offered(model: string, ...cyber: string[]) {
+  return {
+    model,
+    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+    availableAccessPrograms: { cyber },
+  };
+}
+
+test("multi-pass chooses Sol for Blue only, ignoring hidden and unavailable Red entries", async () => {
+  const models = await preferredMultiPassModels(
+    defaults,
+    effort,
+    "daybreakBlue",
+    async () => ({
+      data: [
+        offered("gpt-6-sol", "daybreakBlue"),
+        { ...offered("hidden", "daybreakRed"), hidden: true },
+        {
+          model: "other",
+          availableAccessPrograms: {
+            cyber: ["daybreakRed"],
+            daybreakAvailability: "enrollmentRequired",
+          },
+        },
+      ],
+    }),
+  );
+  expect(models).toEqual({ solver: "gpt-6-sol", reviewer: "gpt-6-sol" });
+});
+
+test("Red on a later page selects Astra without requiring a Red turn", async () => {
+  const request: Request = async (_method, params): Promise<JsonObject> =>
+    params["cursor"] === "next"
+      ? { data: [offered("another-model", "daybreakRed")] }
+      : {
+          data: [
+            offered("gpt-6-sol", "daybreakBlue"),
+            offered("gpt-6.3-astra", "daybreakBlue"),
+            offered("gpt-6-astra", "daybreakBlue"),
+          ],
+          nextCursor: "next",
+        };
+  expect(
+    await preferredMultiPassModels(defaults, effort, "daybreakBlue", request),
+  ).toEqual({
+    solver: "gpt-6.3-astra",
+    reviewer: "gpt-6-astra",
+  });
+});
+
+test("multi-pass falls back for Standard, an incomplete pair or an interrupted catalog", async () => {
+  const solver = offered(defaults.red.solver, "daybreakBlue", "daybreakRed");
+  const reviewer = offered(defaults.red.reviewer, "daybreakBlue");
+  const request = withFeatures(async () => ({ data: [solver, reviewer] }));
+  expect(
+    await preferredMultiPassModels(defaults, effort, "standard", request),
+  ).toBeUndefined();
+  expect(
+    await preferredMultiPassModels(
+      defaults,
+      { ...effort, daybreak: true },
+      undefined,
+      request,
+    ),
+  ).toEqual(defaults.red);
+  for (const data of [
+    [solver],
+    [solver, { ...reviewer, supportedReasoningEfforts: [] }],
+    [solver, offered(defaults.red.reviewer, "daybreakRed")],
+  ]) {
+    expect(
+      await preferredMultiPassModels(
+        defaults,
+        effort,
+        "daybreakBlue",
+        async () => ({ data }),
+      ),
+    ).toBeUndefined();
+  }
+  expect(
+    await preferredMultiPassModels(
+      defaults,
+      effort,
+      "daybreakBlue",
+      async (_, params) => {
+        if (params["cursor"]) throw new Error("catalog failed");
+        return {
+          data: [offered(defaults.blue.solver, "daybreakBlue")],
+          nextCursor: "next",
+        };
+      },
+    ),
+  ).toBeUndefined();
+});
 
 test("prefers Blue for the selected hidden model on a later catalog page", async () => {
   const program = await select(

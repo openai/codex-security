@@ -20,7 +20,9 @@ import {
 import {
   appServerCyberAccessProgram,
   daybreakAccountType,
+  preferredMultiPassModels,
   preferredPatchModel,
+  type MultiPassModels,
 } from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
@@ -1792,6 +1794,9 @@ type SkillThreadSource = Extract<
 interface SkillAppServer {
   readonly patchSchema?: JsonObject;
   readonly patchRole?: PatchRole["role"];
+  /** Catalog-only invocation. It ends before thread/start. */
+  readonly onMultiPassModels?: (models: MultiPassModels | undefined) => void;
+  readonly multiPassModel?: string;
   readonly prompt: string;
   readonly threadSource: SkillThreadSource;
   readonly onAutomaticPatchModel?: (
@@ -1850,6 +1855,8 @@ interface SkillRunOptions {
   readonly onFailure?: (message: string) => void;
   patchProgress?: ReturnType<typeof findingProgress>;
   patchRole?: PatchRole;
+  onMultiPassModels?: SkillAppServer["onMultiPassModels"];
+  multiPassModel?: string;
   skillOverrides?: JsonObject;
   readonly signal?: AbortSignal;
   context?: string;
@@ -2940,6 +2947,8 @@ async function runCodexSkillProcess(
             ),
           );
         }
+        if (output.appServer?.onMultiPassModels && events?.completed)
+          return status;
         if (
           (output.appServer !== undefined && events?.completed !== true) ||
           events?.message === undefined ||
@@ -8608,7 +8617,7 @@ export async function main(
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
+          `Pin the patch model for all roles. On OpenAI, prefer Daybreak Blue when available. Multi-pass prefers solver and reviewer models by available Daybreak tier. Otherwise prefer ${PREFERRED_PATCH_MODEL} for patching when compatible, then ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -12877,6 +12886,49 @@ function skillOverrides(configuration: SkillConfiguration) {
   return overrides;
 }
 
+async function discoverMultiPassModels(
+  options: MultiPassOptions,
+  overrides: JsonObject,
+  environment: NodeJS.ProcessEnv,
+) {
+  // Use the same authenticated app-server launch as the role turns, outside
+  // the target checkout. No finding or model prompt is sent during discovery.
+  const directory = await mkdtemp(
+    join(tmpdir(), "codex-security-patch-models-"),
+  );
+  try {
+    const diagnostic = captureOutput();
+    let models: MultiPassModels | undefined;
+    const status = await runSkill(
+      "fix-finding",
+      [],
+      options,
+      captureOutput().stream,
+      diagnostic.stream,
+      options.snapshots.dependencies,
+      {
+        auth: options.auth,
+        signal: options.signal,
+        environment,
+        directory,
+        skillOverrides: overrides,
+        onMultiPassModels: (choice) => {
+          models = choice;
+        },
+      },
+    );
+    options.signal.throwIfAborted();
+    if (status !== 0)
+      throw new CodexSecurityError(
+        diagnostic.text().trimEnd() ||
+          "Could not read the patch model catalog.",
+      );
+    return models;
+  } finally {
+    await cleanupSdkDirectory(directory);
+  }
+}
+
 async function prepareMultiPassRuntime(
   options: MultiPassOptions,
   repository: string,
@@ -12899,12 +12951,19 @@ async function prepareMultiPassRuntime(
   );
   const effective = mergeCodexOverrides(ambient, overrides);
   const provider = String(effective["model_provider"] ?? "openai");
+  const models =
+    overrides["model"] === undefined &&
+    provider === "openai" &&
+    effective["daybreak"] !== false
+      ? await discoverMultiPassModels(options, overrides, environment)
+      : undefined;
   // Only a digest crosses into the controller or binds a checkpoint.
   const digest = workflowDigest({
     ...scanModelConfiguration(
       await mergedCodexConfig({ codexOverrides: overrides }),
     ),
     automaticPatchModel: overrides["model"] === undefined,
+    multiPassModels: models,
     provider,
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
@@ -12921,6 +12980,12 @@ async function prepareMultiPassRuntime(
     onEvent,
     ...patchRole
   }) => {
+    const multiPassModel =
+      patchRole.role === "judge"
+        ? undefined
+        : patchRole.role === "solver"
+          ? models?.solver
+          : models?.reviewer;
     const response = captureOutput();
     const diagnostic = captureOutput();
     const status = await runSkill(
@@ -12938,6 +13003,7 @@ async function prepareMultiPassRuntime(
         signal,
         onEvent,
         patchRole,
+        multiPassModel,
         skillOverrides: overrides,
       },
     );
@@ -13392,6 +13458,7 @@ async function runSkill(
   let overrides = options.skillOverrides
     ? structuredClone(options.skillOverrides)
     : skillOverrides(configuration);
+  if (options.multiPassModel) overrides["model"] = options.multiPassModel;
   Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
@@ -13451,7 +13518,7 @@ async function runSkill(
     () => undefined,
   );
   const preparedPrompt =
-    patchRole ??
+    (options.onMultiPassModels ? { prompt: "" } : patchRole) ??
     (await prepareFindingPrompt(
       JSON.stringify(contents),
       async (findingData) => {
@@ -13617,6 +13684,8 @@ async function runSkill(
                 threadSource,
                 patchSchema: patchRole?.outputSchema,
                 patchRole: patchRole?.role,
+                onMultiPassModels: options.onMultiPassModels,
+                multiPassModel: options.multiPassModel,
                 cyberAccessProgram:
                   options.cyberAccessProgram ?? configuration.patchAccess,
                 onAccessWarning: (message: string) =>
@@ -13965,6 +14034,22 @@ export async function readSkillCommandOutput(
       );
       if (connectionClosed) return;
     }
+    if (appServer.onMultiPassModels) {
+      const choice =
+        openAi && config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model
+          ? await preferredMultiPassModels(
+              (await import("./multi-pass/prompts.js")).flow.modelDefaults,
+              config,
+              selectedProgram(),
+              request,
+            )
+          : undefined;
+      if (connectionClosed) return;
+      appServer.onMultiPassModels(choice);
+      completed = true;
+      appServer.input.end();
+      return;
+    }
     if (!coordinator && appServer.sandbox !== "read-only") {
       if (
         appServer.onAutomaticPatchModel &&
@@ -14108,9 +14193,12 @@ export async function readSkillCommandOutput(
           coordinator?.register(threadId);
           model = result.model;
           provider = result.modelProvider;
+          const expectedModel = patchChoice?.entry
+            ? PREFERRED_PATCH_MODEL
+            : appServer.multiPassModel;
           if (
-            patchChoice?.entry &&
-            (model !== PREFERRED_PATCH_MODEL || provider !== "openai")
+            expectedModel &&
+            (model !== expectedModel || provider !== "openai")
           ) {
             fail(
               "Codex did not start the patch with the requested model and provider.",

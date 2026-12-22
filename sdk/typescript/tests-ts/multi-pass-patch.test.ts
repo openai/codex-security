@@ -21,6 +21,7 @@ import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
+import { flow } from "../src/multi-pass/prompts.js";
 import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import {
   capture,
@@ -1272,11 +1273,49 @@ test.each([
   },
 );
 
+test("multi-pass discovers one pair for parallel solvers and all reviewers, leaving the judge alone", async () => {
+  const f = await fixture({ automaticModel: true });
+  let lookups = 0;
+  const roles: string[] = [];
+  const { exitCode, stderr } = await f.cli(parallel, {
+    async runCodex(args, output) {
+      const session = output!.appServer!;
+      const pair = flow.modelDefaults.red;
+      if (session.onMultiPassModels) {
+        lookups++;
+        expect(session.prompt).toBe("");
+        session.onMultiPassModels(pair);
+        return 0;
+      }
+      const role = session.patchRole!;
+      roles.push(role);
+      if (role === "judge") {
+        expect(session.multiPassModel).toBeUndefined();
+        expect(args).not.toContain(`model="${pair.reviewer}"`);
+        expect(args).not.toContain(`model="${pair.solver}"`);
+      } else {
+        const model = role === "solver" ? pair.solver : pair.reviewer;
+        expect(args).toContain(`model="${model}"`);
+        expect(session.onAutomaticPatchModel).toBeUndefined();
+      }
+      return f.codex(args, output);
+    },
+  });
+  expect(exitCode, stderr).toBe(0);
+  expect(lookups).toBe(1);
+  const candidate = ["solver", ...flow.reviewers];
+  expect(roles.sort()).toEqual([...candidate, ...candidate, "judge"].sort());
+});
+
 test("automatic solver model selection stays local to one turn", async () => {
   const f = await fixture({ automaticModel: true });
   const { exitCode, stderr } = await f.cli([finding], {
     async runCodex(args, output) {
       const session = output!.appServer!;
+      if (session.onMultiPassModels) {
+        session.onMultiPassModels(undefined);
+        return 0;
+      }
       if (session.patchSchema!["title"] === "SolverReport")
         session.onAutomaticPatchModel!("solver-model", "fixture");
       else expect(args).not.toContain('model="solver-model"');

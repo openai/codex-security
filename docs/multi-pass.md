@@ -37,6 +37,25 @@ an existing fix. Each report needs an empty diff, an explanation and results
 from a successful command. The judge checks the base even if all solvers
 agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
 
+## Solver and reviewer models
+
+On OpenAI, the CLI and plugin prefer the same pair for every round when
+both models are available for your settings.
+
+| Available Daybreak access | Solver | All three reviewers |
+| --- | --- | --- |
+| Blue only | `gpt-6-sol` | `gpt-6-sol` |
+| Red, with or without Blue | `gpt-6.3-astra` | `gpt-6-astra` |
+
+The CLI checks the programs offered on visible models in your signed-in
+catalog. The plugin checks current ChatGPT grants when the account tool is
+available and the host supports model selection. Model preferences do not
+enable Red or change the judge's default. An explicit CLI `--model` pins
+all roles, including the judge.
+
+With Standard, unknown access or an unavailable pair, the plugin inherits
+the session model and the CLI uses its [usual patch defaults](../sdk/typescript/docs/cli.md#choose-a-patch-model).
+
 ## Propose a patch in the plugin
 
 Select [Fix Security Finding (Multipass)](../plugins/codex-security/skills/fix-finding-multipass/SKILL.md)

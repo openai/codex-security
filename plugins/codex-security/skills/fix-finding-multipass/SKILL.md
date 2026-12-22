@@ -19,6 +19,12 @@ Keep agent identities, progress and transcripts out of all handoffs.
 
 Read the [round settings](../../multi-pass/flows/latest.yaml) and [transitions](../../multi-pass/flows/graph.yaml). Resolve role prompts and the scoring rubric under `../../multi-pass/prompt/` relative to this skill. Skip `upstream_comparison`. Give each agent the pinned base, finding, execution constraints, [evidence rules](../../multi-pass/prompt/runtime/evidence.txt) and its role prompt. Where prompts mention a runtime, container or output path, use the assignment's disposable copy and exchange reports in messages.
 
+## Choose models once
+
+Honor explicit user model choices. For automatic OpenAI selection, use `get_codex_security_daybreak_access` once if available for the active ChatGPT account. Skip the account check for API keys, other providers or an explicit Standard selection. Use only a fresh, granted result. Choose `model_defaults.red` from the round settings if the programs include Daybreak Red, even alongside Blue. Otherwise choose `model_defaults.blue` for Daybreak Blue.
+
+Check that both models are available for the current settings with `list_agent_models`. When supported, pass the pair's `solver` as the model for every solver and `reviewer` for every completeness, behavior and maintainability reviewer, including later rounds. Keep the judge's model unchanged. If access is unknown or the pair cannot be selected, keep normal model inheritance. Never change the access program or retry a refusal with another model.
+
 ## Run a round
 
 Use the `parallel` route with three independent solvers in the first round, or use the candidate count the user requests. If the user explicitly asks for serial mode, start with one solver and use the `serial` route instead. Keep the chosen route throughout. Queue assignments when all subagent slots are busy. Run them as slots open without changing the route, reducing the candidate count or combining roles.
